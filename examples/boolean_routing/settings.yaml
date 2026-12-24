@@ -43,3 +43,5 @@ sinks:
         - 'approved: str'
 landscape:
   url: sqlite:///examples/boolean_routing/runs/audit.db
+payload_store:
+  base_path: examples/boolean_routing/runs/payloads

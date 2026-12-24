@@ -2,9 +2,11 @@
 
 import json
 from dataclasses import replace
+from uuid import uuid4
 
 import pytest
 
+from elspeth.contracts.composer_effect_receipts import ProposalAcceptance
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.hashing import stable_hash
 from elspeth.web.catalog.policy_view import PolicyCatalogView
@@ -17,6 +19,7 @@ from elspeth.web.composer.tools import transforms as transform_tools
 from elspeth.web.composer.tools._common import _serialize_set_pipeline_arguments
 from elspeth.web.interpretation_state import (
     InterpretationReviewPending,
+    ReviewContractError,
     approved_prompt_artifact_hash_from_options,
     materialize_state_for_authoring,
     materialize_state_for_execution,
@@ -518,6 +521,10 @@ def _forced_refusal(*_args: object, **_kwargs: object) -> str:
     return "forced refusal"
 
 
+def _forced_review_contract_refusal(*_args: object, **_kwargs: object) -> ReviewContractError:
+    return ReviewContractError("interpretation_review_contract_unsatisfied", "forced refusal")
+
+
 def _forced_coded_refusal(*_args: object, **_kwargs: object) -> tuple[str, str]:
     return ("forced refusal", "plugin_options_invalid")
 
@@ -775,7 +782,7 @@ _REFUSAL_SEAMS = [
     ("_prevalidate_transform_for_context", _forced_coded_refusal, "plugin_options_invalid"),
     ("_post_mutation_invariant_error", _forced_coded_refusal, "plugin_options_invalid"),
     ("reconcile_authoritative_reviews", _forced_value_error, "review_reconciliation_failed"),
-    ("composition_review_contract_error", _forced_refusal, "interpretation_review_contract_unsatisfied"),
+    ("composition_review_contract_error", _forced_review_contract_refusal, "interpretation_review_contract_unsatisfied"),
 ]
 
 
@@ -1251,7 +1258,7 @@ def test_accepting_a_proposed_replace_call_replays_it() -> None:
     args = _replace_call("patch_node_options", state)
 
     direct = execute_tool("patch_node_options", args, state, _mock_catalog())
-    replayed = execute_tool("patch_node_options", args, state, _mock_catalog(), executing_proposal_id="proposal-1")
+    replayed = execute_tool("patch_node_options", args, state, _mock_catalog(), effect_origin=ProposalAcceptance(uuid4()))
 
     _assert_prompt_replaced(replayed, superseded=["category"])
     assert replayed.updated_state.nodes[0].options == direct.updated_state.nodes[0].options

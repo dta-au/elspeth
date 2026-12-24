@@ -45,6 +45,7 @@ from elspeth.contracts import (
 from elspeth.contracts import audit as audit_contracts
 from elspeth.contracts.audit import validate_token_outcome_persisted_fields
 from elspeth.contracts.enums import _LEGAL_TERMINAL_PAIRS, TerminalOutcome, TerminalPath
+from elspeth.contracts.rate_limit import NO_RATE_LIMIT_REGISTRY
 
 
 class TestAuditEnumValidation:
@@ -58,6 +59,7 @@ class TestAuditEnumValidation:
                 started_at=datetime.now(UTC),
                 config_hash="a" * 64,
                 settings_json="{}",
+                rate_limit_policy_json=NO_RATE_LIMIT_REGISTRY.to_json(),
                 canonical_version="1.0",
                 status=None,  # type: ignore[arg-type]
             )
@@ -69,6 +71,7 @@ class TestAuditEnumValidation:
             started_at=datetime.now(UTC),
             config_hash="a" * 64,
             settings_json="{}",
+            rate_limit_policy_json=NO_RATE_LIMIT_REGISTRY.to_json(),
             canonical_version="1.0",
             status=RunStatus.RUNNING,
             reproducibility_grade=None,
@@ -86,6 +89,7 @@ class TestAuditEnumValidation:
                 started_at=datetime.now(UTC),
                 config_hash="a" * 64,
                 settings_json="{}",
+                rate_limit_policy_json=NO_RATE_LIMIT_REGISTRY.to_json(),
                 canonical_version="1.0",
                 status=RunStatus.COMPLETED,
                 seeded_from_cache=True,
@@ -103,6 +107,7 @@ class TestNodeStateVariants:
             node_id="node-1",
             step_index=0,
             attempt=1,
+            claim_first_attempt=0,
             status=NodeStateStatus.OPEN,
             input_hash="abc123",
             started_at=datetime.now(UTC),
@@ -118,6 +123,7 @@ class TestNodeStateVariants:
             node_id="node-1",
             step_index=0,
             attempt=1,
+            claim_first_attempt=0,
             status=NodeStateStatus.COMPLETED,
             input_hash="abc123",
             started_at=now,
@@ -136,6 +142,7 @@ class TestNodeStateVariants:
             node_id="node-1",
             step_index=0,
             attempt=1,
+            claim_first_attempt=0,
             status=NodeStateStatus.FAILED,
             input_hash="abc123",
             started_at=now,
@@ -155,6 +162,7 @@ class TestNodeStateVariants:
             node_id="node-1",
             step_index=0,
             attempt=1,
+            claim_first_attempt=0,
             status=NodeStateStatus.OPEN,
             input_hash="abc123",
             started_at=datetime.now(UTC),
@@ -702,6 +710,7 @@ class TestNodeStatePending:
             node_id="node-1",
             step_index=0,
             attempt=1,
+            claim_first_attempt=0,
             status=NodeStateStatus.PENDING,
             input_hash="abc123",
             started_at=now,
@@ -720,6 +729,7 @@ class TestNodeStatePending:
             node_id="node-1",
             step_index=0,
             attempt=1,
+            claim_first_attempt=0,
             status=NodeStateStatus.PENDING,
             input_hash="abc123",
             started_at=started,
@@ -746,6 +756,7 @@ class TestNodeStatePending:
             node_id="node-1",
             step_index=0,
             attempt=1,
+            claim_first_attempt=0,
             status=NodeStateStatus.PENDING,
             input_hash="abc123",
             started_at=now,
@@ -766,6 +777,7 @@ class TestNodeStatePending:
             node_id="node-1",
             step_index=0,
             attempt=1,
+            claim_first_attempt=0,
             status=NodeStateStatus.PENDING,
             input_hash="abc123",
             started_at=now,
@@ -786,6 +798,7 @@ class TestNodeStatePending:
             node_id="node-1",
             step_index=0,
             attempt=1,
+            claim_first_attempt=0,
             status=NodeStateStatus.PENDING,
             input_hash="abc123",
             started_at=now,
@@ -1406,6 +1419,7 @@ class TestHashFields:
             started_at=datetime.now(UTC),
             config_hash=self.VALID_SHA256_REAL,
             settings_json="{}",
+            rate_limit_policy_json=NO_RATE_LIMIT_REGISTRY.to_json(),
             canonical_version="1.0",
             status=RunStatus.RUNNING,
         )
@@ -1452,6 +1466,7 @@ class TestHashFields:
             node_id="node-1",
             step_index=0,
             attempt=1,
+            claim_first_attempt=0,
             status=NodeStateStatus.OPEN,
             input_hash=self.VALID_SHA256,
             started_at=now,
@@ -1465,6 +1480,7 @@ class TestHashFields:
             node_id="node-1",
             step_index=0,
             attempt=1,
+            claim_first_attempt=0,
             status=NodeStateStatus.COMPLETED,
             input_hash=self.VALID_SHA256,
             output_hash=self.VALID_SHA256_REAL,
@@ -1552,6 +1568,7 @@ class TestRequiredFieldValidation:
                 started_at=datetime.now(UTC),
                 config_hash="a" * 64,
                 settings_json="{}",
+                rate_limit_policy_json=NO_RATE_LIMIT_REGISTRY.to_json(),
                 canonical_version="1.0",
                 status=RunStatus.RUNNING,
             )
@@ -1564,6 +1581,7 @@ class TestRequiredFieldValidation:
                 # started_at missing
                 config_hash="a" * 64,
                 settings_json="{}",
+                rate_limit_policy_json=NO_RATE_LIMIT_REGISTRY.to_json(),
                 canonical_version="1.0",
                 status=RunStatus.RUNNING,
             )
@@ -1576,6 +1594,7 @@ class TestRequiredFieldValidation:
                 started_at=datetime.now(UTC),
                 config_hash="a" * 64,
                 settings_json="{}",
+                rate_limit_policy_json=NO_RATE_LIMIT_REGISTRY.to_json(),
                 canonical_version="1.0",
                 # status missing
             )
@@ -1626,6 +1645,7 @@ class TestRequiredFieldValidation:
                 node_id="n1",
                 step_index=0,
                 attempt=1,
+                claim_first_attempt=0,
                 status=NodeStateStatus.OPEN,
                 # input_hash missing - critical for audit!
                 started_at=datetime.now(UTC),
@@ -1641,6 +1661,7 @@ class TestRequiredFieldValidation:
                 node_id="n1",
                 step_index=0,
                 attempt=1,
+                claim_first_attempt=0,
                 status=NodeStateStatus.COMPLETED,
                 input_hash="a" * 64,
                 # output_hash missing - required for COMPLETED state
@@ -1768,6 +1789,7 @@ class TestPropertyBasedAuditContracts:
             started_at=datetime.now(UTC),
             config_hash=config_hash,
             settings_json=settings_json,
+            rate_limit_policy_json=NO_RATE_LIMIT_REGISTRY.to_json(),
             canonical_version=canonical_version,
             status=RunStatus.RUNNING,
         )
@@ -1859,6 +1881,7 @@ class TestPropertyBasedAuditContracts:
             node_id=node_id,
             step_index=step_index,
             attempt=attempt,
+            claim_first_attempt=0,
             status=NodeStateStatus.COMPLETED,
             input_hash=input_hash,
             output_hash=output_hash,
@@ -2532,6 +2555,7 @@ class TestRequireIntValidation:
                 node_id="node-1",
                 step_index=0,
                 attempt=-1,
+                claim_first_attempt=0,
                 status=NodeStateStatus.OPEN,
                 input_hash="abc123",
                 started_at=datetime.now(UTC),
@@ -2545,6 +2569,7 @@ class TestRequireIntValidation:
             node_id="node-1",
             step_index=0,
             attempt=0,
+            claim_first_attempt=0,
             status=NodeStateStatus.OPEN,
             input_hash="abc123",
             started_at=datetime.now(UTC),
@@ -2560,6 +2585,7 @@ class TestRequireIntValidation:
                 node_id="node-1",
                 step_index=0,
                 attempt=True,
+                claim_first_attempt=0,
                 status=NodeStateStatus.OPEN,
                 input_hash="abc123",
                 started_at=datetime.now(UTC),

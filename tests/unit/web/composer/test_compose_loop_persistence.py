@@ -12,23 +12,24 @@ from pathlib import Path
 from types import MappingProxyType, SimpleNamespace
 from typing import Any, cast
 from unittest.mock import patch
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import pytest
 from sqlalchemy import select, text, update
 
 from elspeth.contracts.composer_audit import ComposerToolInvocation, ComposerToolStatus, ToolArgumentErrorCategory
+from elspeth.contracts.composer_effect_receipts import UserRequest
 from elspeth.contracts.composer_interpretation import InterpretationChoice, InterpretationKind
 from elspeth.contracts.composer_llm_audit import ToolContractDialect
 from elspeth.contracts.composer_progress import ComposerProgressEvent
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.freeze import deep_thaw
-from elspeth.contracts.prompt_guard import PromptGuardContentPart, PromptGuardToolArgumentParts
+from elspeth.contracts.prompt_guard import DetachedPromptGuardEvidence
 from elspeth.core.canonical import canonical_json
 from elspeth.web.async_workers import run_sync_in_worker
 from elspeth.web.composer import tool_batch as tool_batch_module
 from elspeth.web.composer import turn_audit as turn_audit_module
-from elspeth.web.composer._compose_loop_carriers import _AdmittedLLMCompletion
+from elspeth.web.composer._compose_loop_carriers import UnusableModelResponse, _AdmittedLLMCompletion
 from elspeth.web.composer.audit import ComposerToolFailure
 from elspeth.web.composer.audit_storage import redacted_tool_invocation_content_and_envelope
 from elspeth.web.composer.authority_hashing import composer_authority_canonical_json
@@ -37,12 +38,13 @@ from elspeth.web.composer.protocol import ComposerConvergenceError, ComposerPlug
 from elspeth.web.composer.provider_gateway import _admit_composer_llm_completion, _MalformedLLMResponseError
 from elspeth.web.composer.redaction import redact_tool_call_arguments, redact_tool_call_response
 from elspeth.web.composer.service import ComposerServiceImpl, _ComposeLoopDiagnostics
-from elspeth.web.composer.state import CompositionState, NodeSpec, PipelineMetadata, ValidationSummary
+from elspeth.web.composer.state import CompositionState, NodeSpec, PipelineMetadata, SourceSpec, ValidationSummary
 from elspeth.web.composer.tools._common import ToolResult
 from elspeth.web.composer.tools.wire_projection import encode_semantic_arguments
 from elspeth.web.composer.visible_tool_event import VisibleToolEvent
 from elspeth.web.coordination.contracts import SessionOperationContext, SessionOperationFence, SessionOperationKind
 from elspeth.web.credential_guard import CredentialMaterialRefused
+from elspeth.web.required_work import required_failure_leaves
 from elspeth.web.sessions.models import (
     blobs_table,
     chat_messages_table,
@@ -55,7 +57,11 @@ from elspeth.web.sessions.models import (
 )
 from elspeth.web.sessions.protocol import ComposerSessionPreferencesRecord, CompositionStateData
 from elspeth.web.sessions.service import SessionServiceImpl
+from tests.helpers.async_rendezvous import at_worker_gate, drain_after_failure
+from tests.helpers.proposal_admission import admitted
 from tests.helpers.session_fences import acquire_compose_context, seed_live_compose_context
+from tests.helpers.stage_entry import require_stage_entry
+from tests.helpers.tool_calls import admit_stand_in
 from tests.unit.web.composer._helpers import _stub_advisor_end_gate_clean  # noqa: F401  (autouse end-gate CLEAN stub)
 
 
@@ -273,7 +279,7 @@ async def test_committed_effect_comparison_failure_preserves_saved_rows_and_orig
     monkeypatch.setattr(sessions, "persist_compose_turn_async", persist)
     monkeypatch.setattr(TurnEvidence, "accept_checkpoint", accept)
     monkeypatch.setattr(tool_batch_module, "execute_tool", execute)
-    expected_error = ComposerPluginCrashError if plugin_failure else AuditIntegrityError
+    expected_error = ExceptionGroup if plugin_failure else AuditIntegrityError
     with pytest.raises(expected_error) as caught:
         await _run_one_turn(composer, llm=completion, session_id=result_session_id)
     assert provider_calls == 1
@@ -282,15 +288,18 @@ async def test_committed_effect_comparison_failure_preserves_saved_rows_and_orig
     assert persisted[0].checkpoint is not None
     assert evidence_owners[0].effects.saved_revision_count == 1
     assert evidence_owners[0].effects.verification == "unavailable"
-    assert caught.value.failed_turn.tool_responses_persisted == (2 if plugin_failure else 1)
     if plugin_failure:
-        assert caught.value.original_exc is original_failure
-        assert isinstance(caught.value.__cause__, BaseExceptionGroup)
-        assert caught.value.__cause__.exceptions[0] is original_failure
-        verification_failure = caught.value.__cause__.exceptions[1]
+        crash, verification_failure = caught.value.exceptions
+        assert isinstance(crash, ComposerPluginCrashError)
+        assert crash.original_exc is original_failure
+        assert crash.__cause__ is original_failure
+        assert crash.failed_turn.tool_responses_persisted == 2
         assert isinstance(verification_failure, AuditIntegrityError)
+        assert verification_failure.failed_turn is crash.failed_turn
         assert verification_failure.__cause__ is comparison_failure
+        assert required_failure_leaves(caught.value) == (crash, verification_failure)
     else:
+        assert caught.value.failed_turn.tool_responses_persisted == 1
         assert caught.value.__cause__ is comparison_failure
     messages = await sessions.get_messages(UUID(result_session_id), limit=None)
     assert len([row for row in messages if row.role == "assistant"]) == 1
@@ -376,29 +385,32 @@ async def test_pending_advisor_failure_retains_committed_effect_outcome(
     expected_error = (
         BaseExceptionGroup if failure_kind == "early_group" else ValueError if failure_kind == "early" else ComposerConvergenceError
     )
-    with pytest.raises(expected_error) as caught:
+    with pytest.raises(BaseExceptionGroup if verification_fails else expected_error) as caught:
         await _run_one_turn(composer, llm=completion, session_id=result_session_id)
-    if failure_kind in ("early", "early_group"):
-        assert caught.value is original_failure
-        if failure_kind == "early_group":
-            assert caught.value.exceptions == original_leaves
-    else:
-        assert caught.value.budget_exhausted == "timeout"
-        assert caught.value.partial_state.metadata.name == "Saved before failure"
-        assert caught.value.tool_invocations == ()
-        assert caught.value.failed_turn.assistant_message_id == persisted[0].assistant_id
-        assert caught.value.failed_turn.tool_responses_persisted == (2 if failure_kind.startswith("dispatch_deadline") else 1)
-    assert len(persisted) == 1
-    assert persisted[0].checkpoint_disposition == "committed"
-    assert owners[0].effects.saved_revision_count == 1
-    assert owners[0].effects.verification == ("unavailable" if verification_fails else "verified")
     if verification_fails:
-        cause = caught.value.__cause__
-        secondary = cause.exceptions[-1] if isinstance(cause, BaseExceptionGroup) else cause
+        primary, secondary = caught.value.exceptions
+        assert isinstance(primary, expected_error)
         assert isinstance(secondary, AuditIntegrityError)
         assert secondary.__cause__ is comparison_failure
         assert secondary.failed_turn.assistant_message_id == persisted[0].assistant_id
         assert secondary.failed_turn.tool_responses_persisted == (2 if failure_kind.startswith("dispatch_deadline") else 1)
+        assert required_failure_leaves(caught.value)[-1] is secondary
+    else:
+        primary = caught.value
+    if failure_kind in ("early", "early_group"):
+        assert primary is original_failure
+        if failure_kind == "early_group":
+            assert primary.exceptions == original_leaves
+    else:
+        assert primary.budget_exhausted == "timeout"
+        assert primary.partial_state.metadata.name == "Saved before failure"
+        assert primary.tool_invocations == ()
+        assert primary.failed_turn.assistant_message_id == persisted[0].assistant_id
+        assert primary.failed_turn.tool_responses_persisted == (2 if failure_kind.startswith("dispatch_deadline") else 1)
+    assert len(persisted) == 1
+    assert persisted[0].checkpoint_disposition == "committed"
+    assert owners[0].effects.saved_revision_count == 1
+    assert owners[0].effects.verification == ("unavailable" if verification_fails else "verified")
     rows = await sessions.get_messages(UUID(result_session_id), limit=None)
     assert len([row for row in rows if row.role == "assistant"]) == 1
     assert len([row for row in rows if row.role == "tool"]) == (2 if failure_kind.startswith("dispatch_deadline") else 1)
@@ -466,27 +478,39 @@ async def test_pending_cancel_and_plugin_retain_early_and_committed_effect_failu
     task.cancel("Synthetic caller cancellation")
     await asyncio.sleep(0)
     release.set()
-    with pytest.raises(ComposerPluginCrashError if plugin_fails else asyncio.CancelledError) as caught:
+    expected_error = ComposerPluginCrashError if plugin_fails else asyncio.CancelledError
+    with pytest.raises(BaseExceptionGroup if plugin_fails and verification_fails else expected_error) as caught:
         await task
     assert len(persisted) == 1
     assert persisted[0].checkpoint_disposition == "committed"
-    cause = caught.value.__cause__
-    assert isinstance(cause, BaseExceptionGroup)
     expected_originals = (plugin_failure, early_failure) if plugin_fails else (early_failure,)
-    assert cause.exceptions[: len(expected_originals)] == expected_originals
-    if plugin_fails:
-        assert caught.value.original_exc is plugin_failure
-        assert caught.value.tool_invocations == ()
-        assert caught.value.failed_turn.assistant_message_id == persisted[0].assistant_id
+    if plugin_fails and verification_fails:
+        primary, early_error, secondary, cancellation = caught.value.exceptions
+        assert isinstance(primary, ComposerPluginCrashError)
+        assert primary.__cause__ is plugin_failure
+        assert early_error is early_failure
+        assert isinstance(cancellation, asyncio.CancelledError)
+        assert cancellation.args == ("Synthetic caller cancellation",)
+        assert required_failure_leaves(caught.value) == (primary, early_error, secondary, cancellation)
     else:
-        assert caught.value.args == ("Synthetic caller cancellation",)
+        primary = caught.value
+        cause = primary.__cause__
+        assert isinstance(cause, BaseExceptionGroup)
+        assert cause.exceptions[: len(expected_originals)] == expected_originals
+        if verification_fails:
+            secondary = cause.exceptions[-1]
+        else:
+            assert len(cause.exceptions) == len(expected_originals)
+    if plugin_fails:
+        assert primary.original_exc is plugin_failure
+        assert primary.tool_invocations == ()
+        assert primary.failed_turn.assistant_message_id == persisted[0].assistant_id
+    else:
+        assert primary.args == ("Synthetic caller cancellation",)
     if verification_fails:
-        secondary = cause.exceptions[-1]
         assert isinstance(secondary, AuditIntegrityError)
         assert secondary.__cause__ is comparison_failure
         assert secondary.failed_turn.assistant_message_id == persisted[0].assistant_id
-    else:
-        assert len(cause.exceptions) == len(expected_originals)
     rows = await sessions.get_messages(UUID(result_session_id), limit=None)
     assert len([row for row in rows if row.role == "assistant"]) == 1
     assert len([row for row in rows if row.role == "tool"]) == (2 if plugin_fails else 1)
@@ -502,8 +526,11 @@ async def _capture_tool_batch_rejection(
     response: Any,
     current_state_id: str | None = None,
     model_feedback: list[dict[str, Any]] | None = None,
+    repeated: bool = False,
 ) -> BaseException | None:
-    responses = [response, _raw_text_response("Done.")]
+    # A response the loop cannot use is requested again twice, so a model that
+    # never repairs it sends the same response three times.
+    responses = [response] * 3 if repeated else [response, _raw_text_response("Done.")]
 
     async def _raw_completion(**_kwargs: Any) -> Any:
         if model_feedback is not None:
@@ -644,7 +671,12 @@ async def _blob_deletion_calls(
     for index in range(count):
         with fenced_operation_context(sessions_service._engine, session_id, operation_kind=SessionOperationKind.CREATE) as context:
             blob = await BlobServiceImpl(sessions_service._engine, data_dir).create_blob(
-                UUID(session_id), f"{prefix}-{index}.txt", b"must remain untouched", "text/plain", session_operation_context=context
+                UUID(session_id),
+                f"{prefix}-{index}.txt",
+                b"must remain untouched",
+                "text/plain",
+                session_operation_context=context,
+                origin=UserRequest(),
             )
         calls.append((f"{prefix}_{index}", "delete_blob", {"blob_id": str(blob.id)}))
     return tuple(calls)
@@ -653,8 +685,13 @@ async def _blob_deletion_calls(
 def _assert_provider_tool_batch_rejection(caught: BaseException | None, expected_message: str) -> None:
     assert type(caught) is _MalformedLLMResponseError
     assert str(caught) == f"LLM tool batch failed admission: {expected_message}"
-    assert type(caught.__cause__) is AuditIntegrityError
+    assert type(caught.__cause__) is UnusableModelResponse
     assert str(caught.__cause__) == expected_message
+
+
+def _assert_reused_call_id_rejection(caught: BaseException | None) -> None:
+    assert type(caught) is _MalformedLLMResponseError
+    assert str(caught) == "Composer tool batch reuses a provider tool-call ID already persisted in this session"
 
 
 def _private_evidence_for_call(service: ComposerServiceImpl, session_id: str, call_id: str) -> ComposerDiagnosticEvidence:
@@ -687,18 +724,32 @@ async def test_private_evidence_keeps_original_inline_blob_content_before_audit_
     fake_llm_one_set_pipeline_tool_call: Any,
     result_session_id: str,
 ) -> None:
-    original = await fake_llm_one_set_pipeline_tool_call(None, None)
+    original = fake_llm_one_set_pipeline_tool_call.take_response()
     arguments = json.loads(original.tool_batch.calls[0].function.arguments)
     pipeline = arguments["pipeline"]
     content = "value\noriginal authored row\nsecond authored row\n"
+    base = CompositionState(
+        source=SourceSpec.from_dict(pipeline["source"]), nodes=(), edges=(), outputs=(), metadata=PipelineMetadata(), version=1
+    )
     pipeline["source"]["options"].pop("path")
     pipeline["source"]["inline_blob"] = {"filename": "authored.csv", "mime_type": "text/csv", "content": content}
-    caught = await _capture_tool_batch_rejection(
-        composer_service_with_real_sessions,
-        session_id=result_session_id,
-        response=_tool_batch_response(("private-inline", "set_pipeline", arguments)),
-    )
-    assert caught is None
+    sessions_service = composer_service_with_real_sessions._sessions_service
+    assert sessions_service is not None
+    responses = [_tool_batch_response(("private-inline", "set_pipeline", arguments)), _raw_text_response("Done.")]
+    async with acquire_compose_context(sessions_service, UUID(result_session_id)) as context:
+        message = await sessions_service.add_message(
+            UUID(result_session_id), "user", "Replace the source.", writer_principal="route_user_message", session_operation_context=context
+        )
+        with patch("litellm.acompletion", autospec=True, side_effect=responses):
+            await composer_service_with_real_sessions.compose(
+                message.content,
+                [],
+                base,
+                session_id=result_session_id,
+                user_id="phase3-test-user",
+                user_message_id=str(message.id),
+                session_operation_context=context,
+            )
     evidence = _private_evidence_for_call(composer_service_with_real_sessions, result_session_id, "private-inline")
     assert evidence.arguments.content == canonical_json(pipeline)
     assert evidence.authority_arguments is not None
@@ -711,8 +762,6 @@ async def test_private_evidence_keeps_original_inline_blob_content_before_audit_
     result = json.loads(evidence.result.content)
     assert result["success"] is False
     assert "inline_blob requires session context" in result["validation"]["errors"][0]["message"]
-    sessions_service = composer_service_with_real_sessions._sessions_service
-    assert sessions_service is not None
     with cast(Any, sessions_service)._engine.connect() as conn:
         display_calls = conn.execute(
             select(chat_messages_table.c.tool_calls)
@@ -722,47 +771,6 @@ async def test_private_evidence_keeps_original_inline_blob_content_before_audit_
         ).scalar_one()
     display_arguments = json.loads(display_calls[0]["function"]["arguments"])
     assert display_arguments["source"]["inline_blob"] == "[redacted inline content held for custody]"
-
-
-@pytest.mark.asyncio
-async def test_private_evidence_keeps_received_ids_when_real_finalizer_rebinds_candidate(
-    composer_service_with_real_sessions: ComposerServiceImpl,
-    fake_llm_one_set_pipeline_tool_call: Any,
-    result_session_id: str,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    original = await fake_llm_one_set_pipeline_tool_call(None, None)
-    arguments = json.loads(original.tool_batch.calls[0].function.arguments)
-    pipeline = arguments["pipeline"]
-    finalized_ids: list[str] = []
-    real_wire_controls = tool_batch_module.wire_required_controls
-
-    def rename_required_candidate(*args: Any, **kwargs: Any) -> Any:
-        finalized = deep_thaw(real_wire_controls(*args, **kwargs))
-        finalized["nodes"][0]["id"] = "finalized_t1"
-        finalized["edges"][0]["to_node"] = "finalized_t1"
-        finalized_ids.append(finalized["nodes"][0]["id"])
-        return finalized
-
-    monkeypatch.setattr(tool_batch_module, "wire_required_controls", rename_required_candidate)
-    caught = await _capture_tool_batch_rejection(
-        composer_service_with_real_sessions,
-        session_id=result_session_id,
-        response=_tool_batch_response(("private-rebound", "set_pipeline", arguments)),
-    )
-    assert caught is None
-    assert finalized_ids == ["finalized_t1"]
-    sessions_service = composer_service_with_real_sessions._sessions_service
-    assert sessions_service is not None
-    current = await sessions_service.get_current_state(UUID(result_session_id))
-    assert current is not None
-    assert current.nodes is not None
-    assert current.nodes[0]["id"] == "finalized_t1"
-    evidence = _private_evidence_for_call(composer_service_with_real_sessions, result_session_id, "private-rebound")
-    assert evidence.arguments.content == canonical_json(pipeline)
-    assert evidence.authority_arguments is not None
-    assert evidence.authority_arguments.content == composer_authority_canonical_json(pipeline)
-    assert json.loads(evidence.arguments.content)["nodes"][0]["id"] == "t1"
 
 
 @pytest.mark.asyncio
@@ -827,9 +835,7 @@ async def test_mixed_internal_tool_batch_refuses_atomically_before_any_handler_o
         *,
         provider_custody: object | None = None,
         credential_state: object | None = None,
-        prompt_guard_trusted_message_indexes: frozenset[int] = frozenset(),
-        prompt_guard_content_parts: tuple[tuple[PromptGuardContentPart, ...] | None, ...] | None = None,
-        prompt_guard_tool_argument_parts: tuple[tuple[PromptGuardToolArgumentParts, ...] | None, ...] | None = None,
+        prompt_guard_evidence: DetachedPromptGuardEvidence,
     ) -> _AdmittedLLMCompletion:
         return completion
 
@@ -947,9 +953,7 @@ async def test_internal_completion_control_metadata_refuses_atomically_before_an
         *,
         provider_custody: object | None = None,
         credential_state: object | None = None,
-        prompt_guard_trusted_message_indexes: frozenset[int] = frozenset(),
-        prompt_guard_content_parts: tuple[tuple[PromptGuardContentPart, ...] | None, ...] | None = None,
-        prompt_guard_tool_argument_parts: tuple[tuple[PromptGuardToolArgumentParts, ...] | None, ...] | None = None,
+        prompt_guard_evidence: DetachedPromptGuardEvidence,
     ) -> _AdmittedLLMCompletion:
         nonlocal delivered
         if delivered:
@@ -990,7 +994,7 @@ async def test_internal_completion_control_metadata_refuses_atomically_before_an
             {
                 "surface": "composer_provider_response",
                 "category": "token_shape",
-                "detector_version": "2",
+                "detector_version": "3",
                 "field_class": credential_field,
             }
         ]
@@ -1054,9 +1058,7 @@ async def test_internal_no_tool_completion_is_refused_before_audit_or_history(
         *,
         provider_custody: object | None = None,
         credential_state: object | None = None,
-        prompt_guard_trusted_message_indexes: frozenset[int] = frozenset(),
-        prompt_guard_content_parts: tuple[tuple[PromptGuardContentPart, ...] | None, ...] | None = None,
-        prompt_guard_tool_argument_parts: tuple[tuple[PromptGuardToolArgumentParts, ...] | None, ...] | None = None,
+        prompt_guard_evidence: DetachedPromptGuardEvidence,
     ) -> _AdmittedLLMCompletion:
         return completion
 
@@ -1245,24 +1247,26 @@ async def test_current_planner_persistence_rejects_malformed_bound_content_hash(
             "pipeline_content_hash": "RAW_CURRENT_PLANNER_HASH_/private/operator/path_sk-secret",
         }
     )
-    invocation = ComposerToolInvocation(
-        tool_call_id="call_current_planner_hash_canary",
-        tool_name="set_pipeline",
-        arguments_canonical=arguments_canonical,
-        arguments_hash=hashlib.sha256(arguments_canonical.encode()).hexdigest(),
-        result_canonical=result_canonical,
-        result_hash=hashlib.sha256(result_canonical.encode()).hexdigest(),
-        status=ComposerToolStatus.SUCCESS,
-        error_class=None,
-        error_message=None,
-        version_before=0,
-        version_after=1,
-        started_at=datetime(2026, 7, 27, tzinfo=UTC),
-        finished_at=datetime(2026, 7, 27, tzinfo=UTC),
-        latency_ms=12,
-        actor="composer-web:user-test",
-        authority_arguments_canonical=authority_arguments_canonical,
-        authority_arguments_hash=hashlib.sha256(authority_arguments_canonical.encode()).hexdigest(),
+    invocation = admitted(
+        ComposerToolInvocation(
+            tool_call_id="call_current_planner_hash_canary",
+            tool_name="set_pipeline",
+            arguments_canonical=arguments_canonical,
+            arguments_hash=hashlib.sha256(arguments_canonical.encode()).hexdigest(),
+            result_canonical=result_canonical,
+            result_hash=hashlib.sha256(result_canonical.encode()).hexdigest(),
+            status=ComposerToolStatus.SUCCESS,
+            error_class=None,
+            error_message=None,
+            version_before=0,
+            version_after=1,
+            started_at=datetime(2026, 7, 27, tzinfo=UTC),
+            finished_at=datetime(2026, 7, 27, tzinfo=UTC),
+            latency_ms=12,
+            actor="composer-web:user-test",
+            authority_arguments_canonical=authority_arguments_canonical,
+            authority_arguments_hash=hashlib.sha256(authority_arguments_canonical.encode()).hexdigest(),
+        )
     )
 
     # P4-D6 family A2b: the planner-audit cohort is a fenced session write, so
@@ -1335,6 +1339,7 @@ async def test_tool_batch_rejects_duplicate_ids_before_real_handlers_or_blob_sta
     monkeypatch.setattr(tool_batch_module, "emit_progress", _record_batch_progress)
     caught = await _capture_tool_batch_rejection(
         composer_service_with_real_sessions,
+        repeated=True,
         session_id=result_session_id,
         response=_tool_batch_response(
             (
@@ -1399,6 +1404,7 @@ async def test_tool_batch_rejects_duplicate_ids_before_durable_proposal_creation
     monkeypatch.setattr(sessions_service, "create_composition_proposal", _record_real_proposal)
     caught = await _capture_tool_batch_rejection(
         composer_service_with_real_sessions,
+        repeated=True,
         session_id=result_session_id,
         response=_tool_batch_response(
             ("call_duplicate_proposal", "set_metadata", {"patch": {"name": "first"}}),
@@ -1489,11 +1495,11 @@ async def test_explicit_approval_batch_caps_after_first_ten_admitted_publication
     if proposal_count == 11:
         retry_caught = await _capture_tool_batch_rejection(
             composer_service_with_real_sessions,
+            repeated=True,
             session_id=result_session_id,
             response=response,
         )
-        assert type(retry_caught) is AuditIntegrityError
-        assert "reuses a provider tool-call ID" in str(retry_caught)
+        _assert_reused_call_id_rejection(retry_caught)
         assert proposal_calls == 10
         assert [event.model_dump(mode="json") for event in events] == [_REQUESTED_EDIT_PROGRESS]
         with sessions_service._engine.connect() as conn:  # type: ignore[attr-defined]
@@ -1589,7 +1595,10 @@ async def test_proposal_cap_excludes_schema_errors_and_semantic_refusals(
         "call_semantic_invalid_attempt",
     ]
     assert json.loads(feedback[-2].content)["error_class"] == "ToolArgumentError"
-    assert json.loads(feedback[-2].content)["error_category"] == "missing_required_path"
+    assert json.loads(feedback[-2].content)["error_category"] == "schema_shape"
+    assert model_feedback[-2]["payload"]["validation_errors"] == [
+        {"loc": ["blob_id"], "msg": "Required value is missing", "type": "missing"}
+    ]
     assert [item["tool_call_id"] for item in model_feedback] == [row.tool_call_id for row in feedback]
     refusal = model_feedback[-1]["payload"]
     assert refusal["success"] is True
@@ -1678,7 +1687,12 @@ async def test_proposal_attempt_cap_includes_approval_required_blob_only_mutatio
     if blob_case != "invalid-at-cap":
         with fenced_operation_context(sessions_service._engine, result_session_id, operation_kind=SessionOperationKind.CREATE) as context:
             blob = await BlobServiceImpl(sessions_service._engine, tmp_path).create_blob(
-                UUID(result_session_id), "retained.txt", b"must remain untouched", "text/plain", session_operation_context=context
+                UUID(result_session_id),
+                "retained.txt",
+                b"must remain untouched",
+                "text/plain",
+                session_operation_context=context,
+                origin=UserRequest(),
             )
         arguments = {"blob_id": str(blob.id)}
     change_count = 9 if blob_case == "admitted-tenth" else 10
@@ -1740,9 +1754,14 @@ async def test_proposal_attempt_cap_includes_approval_required_blob_only_mutatio
         payload = json.loads(blob_feedback[0].content)
         if blob_case == "invalid-at-cap":
             assert payload["error_class"] == "ToolArgumentError"
-            assert payload["error_category"] == "missing_required_path"
+            assert payload["error_category"] == "schema_shape"
             assert model_feedback[-1]["tool_call_id"] == "call_approval_required_blob_only"
-            assert model_feedback[-1]["payload"] == {"error": "Tool 'delete_blob' missing required argument(s): blob_id"}
+            assert model_feedback[-1]["payload"] == {
+                "success": False,
+                "error_code": "schema_validation",
+                "error": "Tool 'delete_blob' arguments do not match the declared schema.",
+                "validation_errors": [{"loc": ["blob_id"], "msg": "Required value is missing", "type": "missing"}],
+            }
         else:
             assert payload["success"] is True
             assert payload["version"] == 1
@@ -1782,6 +1801,7 @@ async def test_tool_batch_rejects_invalid_id_before_real_handler_or_blob_side_ef
     handler_calls = _record_real_tool_handlers(monkeypatch)
     caught = await _capture_tool_batch_rejection(
         composer_service_with_real_sessions,
+        repeated=True,
         session_id=result_session_id,
         response=_tool_batch_response(
             (
@@ -1837,9 +1857,7 @@ async def test_tool_batch_snapshots_calls_before_first_await(
         *,
         provider_custody: object | None = None,
         credential_state: object | None = None,
-        prompt_guard_trusted_message_indexes: frozenset[int] = frozenset(),
-        prompt_guard_content_parts: tuple[tuple[PromptGuardContentPart, ...] | None, ...] | None = None,
-        prompt_guard_tool_argument_parts: tuple[tuple[PromptGuardToolArgumentParts, ...] | None, ...] | None = None,
+        prompt_guard_evidence: DetachedPromptGuardEvidence,
     ) -> Any:
         return responses.pop(0)
 
@@ -1915,9 +1933,7 @@ async def test_tool_batch_snapshots_calls_before_preference_await(
         *,
         provider_custody: object | None = None,
         credential_state: object | None = None,
-        prompt_guard_trusted_message_indexes: frozenset[int] = frozenset(),
-        prompt_guard_content_parts: tuple[tuple[PromptGuardContentPart, ...] | None, ...] | None = None,
-        prompt_guard_tool_argument_parts: tuple[tuple[PromptGuardToolArgumentParts, ...] | None, ...] | None = None,
+        prompt_guard_evidence: DetachedPromptGuardEvidence,
     ) -> Any:
         return responses.pop(0)
 
@@ -1997,8 +2013,9 @@ async def test_tool_batch_rejects_session_reused_id_before_current_turn_proposal
                 ),
             )
         ),
-        _text_response("Done."),
     ]
+    # The model never repairs the reused ID, so both bounded re-requests see it again.
+    responses.extend([responses[-1]] * 2)
 
     async def _fake_llm(
         _messages: Any,
@@ -2006,9 +2023,7 @@ async def test_tool_batch_rejects_session_reused_id_before_current_turn_proposal
         *,
         provider_custody: object | None = None,
         credential_state: object | None = None,
-        prompt_guard_trusted_message_indexes: frozenset[int] = frozenset(),
-        prompt_guard_content_parts: tuple[tuple[PromptGuardContentPart, ...] | None, ...] | None = None,
-        prompt_guard_tool_argument_parts: tuple[tuple[PromptGuardToolArgumentParts, ...] | None, ...] | None = None,
+        prompt_guard_evidence: DetachedPromptGuardEvidence,
     ) -> Any:
         return responses.pop(0)
 
@@ -2058,8 +2073,7 @@ async def test_tool_batch_rejects_session_reused_id_before_current_turn_proposal
         session_id=result_session_id,
         tmp_path=tmp_path,
     )
-    assert type(caught) is AuditIntegrityError
-    assert str(caught) == "Composer tool batch reuses a provider tool-call ID already persisted in this session"
+    _assert_reused_call_id_rejection(caught)
 
 
 @pytest.mark.asyncio
@@ -2086,6 +2100,7 @@ async def test_tool_batch_rejects_id_reserved_by_prior_proposal_without_tool_row
 
     caught = await _capture_tool_batch_rejection(
         composer_service_with_real_sessions,
+        repeated=True,
         session_id=result_session_id,
         response=_tool_batch_response(
             (
@@ -2120,8 +2135,7 @@ async def test_tool_batch_rejects_id_reserved_by_prior_proposal_without_tool_row
         session_id=result_session_id,
         tmp_path=tmp_path,
     )
-    assert type(caught) is AuditIntegrityError
-    assert str(caught) == "Composer tool batch reuses a provider tool-call ID already persisted in this session"
+    _assert_reused_call_id_rejection(caught)
 
 
 @pytest.mark.parametrize(
@@ -2196,6 +2210,7 @@ async def test_tool_batch_rejects_id_owned_only_by_prior_interpretation_event(
     monkeypatch.setattr(tool_batch_module, "emit_progress", _record_progress)
     caught = await _capture_tool_batch_rejection(
         composer_service_with_real_sessions,
+        repeated=True,
         session_id=result_session_id,
         current_state_id=str(current_state_id),
         response=_tool_batch_response(
@@ -2238,8 +2253,7 @@ async def test_tool_batch_rejects_id_owned_only_by_prior_interpretation_event(
                 select(interpretation_events_table.c.tool_call_id).where(interpretation_events_table.c.session_id == result_session_id)
             ).scalars()
         ) == ["call_interpretation_orphan"]
-    assert type(caught) is AuditIntegrityError
-    assert str(caught) == "Composer tool batch reuses a provider tool-call ID already persisted in this session"
+    _assert_reused_call_id_rejection(caught)
 
 
 @pytest.mark.asyncio
@@ -2279,6 +2293,7 @@ async def test_tool_batch_rejects_non_string_or_unicode_whitespace_id(
     handler_calls = _record_real_tool_handlers(monkeypatch)
     caught = await _capture_tool_batch_rejection(
         composer_service_with_real_sessions,
+        repeated=True,
         session_id=result_session_id,
         response=_tool_batch_response(
             (call_id, "get_pipeline_state", {}),
@@ -2315,6 +2330,7 @@ async def test_tool_batch_rejects_missing_id_with_leak_safe_audit_error(
     handler_calls = _record_real_tool_handlers(monkeypatch)
     caught = await _capture_tool_batch_rejection(
         composer_service_with_real_sessions,
+        repeated=True,
         session_id=result_session_id,
         response=response,
     )
@@ -2381,7 +2397,8 @@ async def test_current_loop_schema_valid_semantic_arg_error_persists_only_closed
     }
 
     def _semantic_arg_error(*_args: Any, **_kwargs: Any) -> ToolResult:
-        raise ToolArgumentError(argument="content", expected="semantic constraint", actual_type="str")
+        entered()
+        raise ToolArgumentError(argument="content", expected="semantic constraint", actual_type="str", code="semantic_rule")
 
     monkeypatch.setattr("elspeth.web.composer.tool_batch.execute_tool", _semantic_arg_error)
     responses = [
@@ -2411,17 +2428,16 @@ async def test_current_loop_schema_valid_semantic_arg_error_persists_only_closed
         *,
         provider_custody: object | None = None,
         credential_state: object | None = None,
-        prompt_guard_trusted_message_indexes: frozenset[int] = frozenset(),
-        prompt_guard_content_parts: tuple[tuple[PromptGuardContentPart, ...] | None, ...] | None = None,
-        prompt_guard_tool_argument_parts: tuple[tuple[PromptGuardToolArgumentParts, ...] | None, ...] | None = None,
+        prompt_guard_evidence: DetachedPromptGuardEvidence,
     ) -> Any:
         return responses.pop(0)
 
-    result = await _run_one_turn(
-        composer_service_with_real_sessions,
-        llm=_llm,
-        session_id=result_session_id,
-    )
+    with require_stage_entry() as entered:
+        result = await _run_one_turn(
+            composer_service_with_real_sessions,
+            llm=_llm,
+            session_id=result_session_id,
+        )
 
     expected_arguments = {
         "_redaction_status": "invalid_tool_arguments",
@@ -2481,9 +2497,7 @@ async def test_current_loop_non_object_arg_error_matches_durable_projection_and_
         *,
         provider_custody: object | None = None,
         credential_state: object | None = None,
-        prompt_guard_trusted_message_indexes: frozenset[int] = frozenset(),
-        prompt_guard_content_parts: tuple[tuple[PromptGuardContentPart, ...] | None, ...] | None = None,
-        prompt_guard_tool_argument_parts: tuple[tuple[PromptGuardToolArgumentParts, ...] | None, ...] | None = None,
+        prompt_guard_evidence: DetachedPromptGuardEvidence,
     ) -> Any:
         return responses.pop(0)
 
@@ -2585,15 +2599,13 @@ async def test_current_loop_plugin_crash_with_invalid_arguments_uses_closed_clas
     plugin_error = type(error_class_canary, (RuntimeError,), {})
 
     def _plugin_crash(*_args: Any, **_kwargs: Any) -> ToolResult:
+        entered()
         raise plugin_error("RAW_PLUGIN_MESSAGE_/private/operator/path_sk-secret")
 
     monkeypatch.setattr("elspeth.web.composer.tool_batch.execute_tool", _plugin_crash)
-    invalid_arguments = {
-        "plugin": "csv",
-        "options": [],
-        "on_success": "rows",
-        "on_validation_failure": "discard",
-    }
+    # The wire permits a positive offset on its own. The redaction model
+    # requires the accompanying content hash for continuation.
+    invalid_arguments = {"blob_id": str(uuid4()), "offset_chars": 1}
     responses = [
         _admit_composer_llm_completion(
             SimpleNamespace(
@@ -2603,8 +2615,8 @@ async def test_current_loop_plugin_crash_with_invalid_arguments_uses_closed_clas
                             content=None,
                             tool_calls=[
                                 SimpleNamespace(
-                                    id="call_invalid_set_source_plugin_crash",
-                                    function=SimpleNamespace(name="set_source", arguments=json.dumps(invalid_arguments)),
+                                    id="call_invalid_read_plugin_crash",
+                                    function=SimpleNamespace(name="get_blob_content", arguments=json.dumps(invalid_arguments)),
                                 )
                             ],
                         )
@@ -2620,13 +2632,11 @@ async def test_current_loop_plugin_crash_with_invalid_arguments_uses_closed_clas
         *,
         provider_custody: object | None = None,
         credential_state: object | None = None,
-        prompt_guard_trusted_message_indexes: frozenset[int] = frozenset(),
-        prompt_guard_content_parts: tuple[tuple[PromptGuardContentPart, ...] | None, ...] | None = None,
-        prompt_guard_tool_argument_parts: tuple[tuple[PromptGuardToolArgumentParts, ...] | None, ...] | None = None,
+        prompt_guard_evidence: DetachedPromptGuardEvidence,
     ) -> Any:
         return responses.pop(0)
 
-    with pytest.raises(ComposerPluginCrashError):
+    with require_stage_entry() as entered, pytest.raises(ComposerPluginCrashError):
         await _run_one_turn(
             composer_service_with_real_sessions,
             llm=_llm,
@@ -2636,7 +2646,7 @@ async def test_current_loop_plugin_crash_with_invalid_arguments_uses_closed_clas
     expected_arguments = {
         "_redaction_status": "invalid_tool_arguments",
         "error_class": "<redacted-plugin-crash-class>",
-        "field_count": 4,
+        "field_count": 2,
     }
     sessions_service = composer_service_with_real_sessions._sessions_service
     assert isinstance(sessions_service, SessionServiceImpl)
@@ -2649,22 +2659,24 @@ async def test_current_loop_plugin_crash_with_invalid_arguments_uses_closed_clas
     persisted_call = persisted_calls[0]
     assert json.loads(persisted_call["function"]["arguments"]) == expected_arguments
     arguments_canonical = canonical_json(invalid_arguments)
-    durable_invocation = ComposerToolInvocation(
-        tool_call_id="call_invalid_set_source_plugin_crash",
-        tool_name="set_source",
-        arguments_canonical=arguments_canonical,
-        arguments_hash=hashlib.sha256(arguments_canonical.encode()).hexdigest(),
-        result_canonical=None,
-        result_hash=None,
-        status=ComposerToolStatus.PLUGIN_CRASH,
-        error_class=error_class_canary,
-        error_message=error_class_canary,
-        version_before=1,
-        version_after=None,
-        started_at=datetime(2026, 7, 27, tzinfo=UTC),
-        finished_at=datetime(2026, 7, 27, tzinfo=UTC),
-        latency_ms=12,
-        actor="composer-web:user-test",
+    durable_invocation = admitted(
+        ComposerToolInvocation(
+            tool_call_id="call_invalid_read_plugin_crash",
+            tool_name="get_blob_content",
+            arguments_canonical=arguments_canonical,
+            arguments_hash=hashlib.sha256(arguments_canonical.encode()).hexdigest(),
+            result_canonical=None,
+            result_hash=None,
+            status=ComposerToolStatus.PLUGIN_CRASH,
+            error_class=error_class_canary,
+            error_message=error_class_canary,
+            version_before=1,
+            version_after=None,
+            started_at=datetime(2026, 7, 27, tzinfo=UTC),
+            finished_at=datetime(2026, 7, 27, tzinfo=UTC),
+            latency_ms=12,
+            actor="composer-web:user-test",
+        )
     )
     _content, audit_envelope = redacted_tool_invocation_content_and_envelope(durable_invocation)
     persisted_invocation = audit_envelope["invocation"]
@@ -2753,9 +2765,7 @@ async def test_step2_persists_intercepted_advisor_tool_call_rows(
         *,
         provider_custody: object | None = None,
         credential_state: object | None = None,
-        prompt_guard_trusted_message_indexes: frozenset[int] = frozenset(),
-        prompt_guard_content_parts: tuple[tuple[PromptGuardContentPart, ...] | None, ...] | None = None,
-        prompt_guard_tool_argument_parts: tuple[tuple[PromptGuardToolArgumentParts, ...] | None, ...] | None = None,
+        prompt_guard_evidence: DetachedPromptGuardEvidence,
     ) -> Any:
         return responses.pop(0)
 
@@ -2839,9 +2849,7 @@ async def test_step2_advisor_compose_timeout_persists_recovery_envelope(
         *,
         provider_custody: object | None = None,
         credential_state: object | None = None,
-        prompt_guard_trusted_message_indexes: frozenset[int] = frozenset(),
-        prompt_guard_content_parts: tuple[tuple[PromptGuardContentPart, ...] | None, ...] | None = None,
-        prompt_guard_tool_argument_parts: tuple[tuple[PromptGuardToolArgumentParts, ...] | None, ...] | None = None,
+        prompt_guard_evidence: DetachedPromptGuardEvidence,
     ) -> Any:
         return responses.pop(0)
 
@@ -2929,9 +2937,7 @@ async def test_step2_advisor_compose_timeout_preserves_audit_failure_primacy(
         *,
         provider_custody: object | None = None,
         credential_state: object | None = None,
-        prompt_guard_trusted_message_indexes: frozenset[int] = frozenset(),
-        prompt_guard_content_parts: tuple[tuple[PromptGuardContentPart, ...] | None, ...] | None = None,
-        prompt_guard_tool_argument_parts: tuple[tuple[PromptGuardToolArgumentParts, ...] | None, ...] | None = None,
+        prompt_guard_evidence: DetachedPromptGuardEvidence,
     ) -> Any:
         return responses.pop(0)
 
@@ -2999,9 +3005,7 @@ async def test_step2_redacts_intercepted_advisor_unknown_arguments_before_persis
         *,
         provider_custody: object | None = None,
         credential_state: object | None = None,
-        prompt_guard_trusted_message_indexes: frozenset[int] = frozenset(),
-        prompt_guard_content_parts: tuple[tuple[PromptGuardContentPart, ...] | None, ...] | None = None,
-        prompt_guard_tool_argument_parts: tuple[tuple[PromptGuardToolArgumentParts, ...] | None, ...] | None = None,
+        prompt_guard_evidence: DetachedPromptGuardEvidence,
     ) -> Any:
         return responses.pop(0)
 
@@ -3057,9 +3061,7 @@ async def test_step2_unknown_tool_display_is_redacted_and_visible_evidence_retai
         *,
         provider_custody: object | None = None,
         credential_state: object | None = None,
-        prompt_guard_trusted_message_indexes: frozenset[int] = frozenset(),
-        prompt_guard_content_parts: tuple[tuple[PromptGuardContentPart, ...] | None, ...] | None = None,
-        prompt_guard_tool_argument_parts: tuple[tuple[PromptGuardToolArgumentParts, ...] | None, ...] | None = None,
+        prompt_guard_evidence: DetachedPromptGuardEvidence,
     ) -> Any:
         return responses.pop(0)
 
@@ -3071,12 +3073,15 @@ async def test_step2_unknown_tool_display_is_redacted_and_visible_evidence_retai
 
     assert len(result.persisted_assistant_tool_calls) == 1
     persisted_call = result.persisted_assistant_tool_calls[0]
-    assert json.loads(persisted_call["function"]["arguments"]) == {"_redaction_status": "unknown_tool"}
+    # The request did not offer the name, so the stored call has the one
+    # value-free marker in place of its arguments.
+    assert json.loads(persisted_call["function"]["arguments"]) == {"_redaction_status": "tool_not_offered"}
     persisted_content = json.loads(result.persisted_tool_row_content[0])
     assert persisted_content == {
-        "_redaction_status": "unknown_tool",
-        "success": False,
-        "data": {"error": "Unknown tool"},
+        "_redaction_status": "arg_error",
+        "error_category": "tool_not_offered",
+        "error_class": "ToolArgumentError",
+        "error_message": "<redacted-arg-error-message>",
     }
 
     sessions_service = composer_service_with_real_sessions._sessions_service  # type: ignore[attr-defined]
@@ -3103,7 +3108,7 @@ async def test_step2_unknown_tool_display_is_redacted_and_visible_evidence_retai
     assert event.tool_call_id == "call_unknown_canary"
     evidence = json.loads(event.payload_json)
     assert json.loads(evidence["received_arguments"]) == {canary_key: canary_value}
-    assert json.loads(evidence["effective_arguments"]) == {"_redaction_status": "unknown_tool"}
+    assert json.loads(evidence["effective_arguments"]) == {"_redaction_status": "tool_not_offered"}
     display_rows = [
         {"role": row["role"], "content": row["content"], "tool_calls": row["tool_calls"] if row["role"] == "assistant" else None}
         for row in rows
@@ -3114,7 +3119,7 @@ async def test_step2_unknown_tool_display_is_redacted_and_visible_evidence_retai
     assert canary_value not in durable_blob
     assert canary_key not in result_blob
     assert canary_value not in result_blob
-    assert "Unknown tool" in durable_blob
+    assert "tool_not_offered" in durable_blob
 
 
 @pytest.mark.asyncio
@@ -3137,9 +3142,7 @@ async def test_step2_registered_tool_missing_manifest_fails_before_persistence(
         *,
         provider_custody: object | None = None,
         credential_state: object | None = None,
-        prompt_guard_trusted_message_indexes: frozenset[int] = frozenset(),
-        prompt_guard_content_parts: tuple[tuple[PromptGuardContentPart, ...] | None, ...] | None = None,
-        prompt_guard_tool_argument_parts: tuple[tuple[PromptGuardToolArgumentParts, ...] | None, ...] | None = None,
+        prompt_guard_evidence: DetachedPromptGuardEvidence,
     ) -> Any:
         return response
 
@@ -3252,15 +3255,14 @@ async def test_overlapping_composes_keep_tool_audits_with_their_own_sessions(
 
     turns = {"alpha": 0, "beta": 0}
 
+    # The two direct loop calls carry session leases for persistence only.
     async def _llm(
         messages: Any,
         _tools: Any,
         *,
         provider_custody: object | None = None,
         credential_state: object | None = None,
-        prompt_guard_trusted_message_indexes: frozenset[int] = frozenset(),
-        prompt_guard_content_parts: tuple[tuple[PromptGuardContentPart, ...] | None, ...] | None = None,
-        prompt_guard_tool_argument_parts: tuple[tuple[PromptGuardToolArgumentParts, ...] | None, ...] | None = None,
+        prompt_guard_evidence: DetachedPromptGuardEvidence,
     ) -> _AdmittedLLMCompletion:
         prompt = json.dumps(messages)
         label = "alpha" if "overlap alpha 8472" in prompt else "beta"
@@ -3433,8 +3435,9 @@ async def test_cancellation_during_sync_tool_waits_for_result_audit_persist(
     worker_finished = threading.Event()
     worker_invocations = 0
 
-    def _blocking_tool(*args: Any, **_kwargs: Any) -> ToolResult:
+    def _blocking_tool(*args: Any, **kwargs: Any) -> ToolResult:
         nonlocal worker_invocations
+        admit_stand_in(kwargs["admission"])
         worker_invocations += 1
         state = cast(Any, args[2])
         loop.call_soon_threadsafe(worker_started.set)
@@ -3464,9 +3467,7 @@ async def test_cancellation_during_sync_tool_waits_for_result_audit_persist(
         *,
         provider_custody: object | None = None,
         credential_state: object | None = None,
-        prompt_guard_trusted_message_indexes: frozenset[int] = frozenset(),
-        prompt_guard_content_parts: tuple[tuple[PromptGuardContentPart, ...] | None, ...] | None = None,
-        prompt_guard_tool_argument_parts: tuple[tuple[PromptGuardToolArgumentParts, ...] | None, ...] | None = None,
+        prompt_guard_evidence: DetachedPromptGuardEvidence,
     ) -> Any:
         nonlocal llm_calls
         llm_calls += 1
@@ -3507,18 +3508,21 @@ async def test_cancellation_during_sync_tool_waits_for_result_audit_persist(
             session_id=result_session_id,
         )
     )
-    await asyncio.wait_for(worker_started.wait(), timeout=2.0)
-    compose_task.cancel()
-    await asyncio.sleep(0)
+    async with at_worker_gate(compose_task, worker_started, release_worker.set, label="the synchronous tool start"):
+        compose_task.cancel()
+        await asyncio.sleep(0)
+        assert not compose_task.done(), "cancellation escaped while the synchronous tool still owned an in-flight side effect"
 
     try:
-        assert not compose_task.done(), "cancellation escaped while the synchronous tool still owned an in-flight side effect"
-    finally:
-        release_worker.set()
-        await run_sync_in_worker(worker_finished.wait, 5.0)
-
-    with pytest.raises(asyncio.CancelledError):
-        await asyncio.wait_for(compose_task, timeout=5.0)
+        if worker_started.is_set():
+            await run_sync_in_worker(worker_finished.wait, 5.0)
+        # Only the compose task's own cancellation satisfies the assertion.
+        done, _ = await asyncio.wait({compose_task}, timeout=5.0)
+        assert compose_task in done, "compose turn did not finish within 5 seconds of the worker wait"
+        with pytest.raises(asyncio.CancelledError):
+            compose_task.result()
+    except BaseException as failure:
+        await drain_after_failure(compose_task, failure, label="the compose turn")
 
     assert worker_invocations == 1, "deferred cancellation must not start another tool"
     assert llm_calls == 1, "deferred cancellation must stop before another model turn"
@@ -3750,6 +3754,7 @@ async def test_plugin_crash_remains_primary_when_a_concurrent_writer_stales_the_
 
     async def _concurrent_advance_then_persist(**kwargs: Any) -> Any:
         if kwargs.get("plugin_crash_pending"):
+            entered()
             # The concurrent writer: advance the session's state head before
             # the unwind write reaches its expected-state check.
             #
@@ -3794,7 +3799,7 @@ async def test_plugin_crash_remains_primary_when_a_concurrent_writer_stales_the_
     monkeypatch.setattr(sessions_service, "persist_compose_turn_async", _concurrent_advance_then_persist)
     starting = observed_value(sessions_service._telemetry.tool_row_persist_failed_during_unwind_total)  # type: ignore[attr-defined]
 
-    with pytest.raises(ComposerPluginCrashError) as excinfo:
+    with require_stage_entry() as entered, pytest.raises(ComposerPluginCrashError) as excinfo:
         await _run_one_turn(
             composer_service_with_real_sessions,
             llm=fake_llm_runtime_error_on_second,
@@ -3864,20 +3869,20 @@ async def test_unwind_failure_retains_only_current_turn_after_committed_prefix(
         *,
         provider_custody: object | None = None,
         credential_state: object | None = None,
-        prompt_guard_trusted_message_indexes: frozenset[int] = frozenset(),
-        prompt_guard_content_parts: tuple[tuple[PromptGuardContentPart, ...] | None, ...] | None = None,
-        prompt_guard_tool_argument_parts: tuple[tuple[PromptGuardToolArgumentParts, ...] | None, ...] | None = None,
+        prompt_guard_evidence: DetachedPromptGuardEvidence,
     ) -> Any:
         return responses.pop(0)
 
-    with pytest.raises(ComposerPluginCrashError) as excinfo:
-        await _run_one_turn(
-            composer_service_with_real_sessions,
-            llm=_llm,
-            session_id=result_session_id,
-        )
-
-    assert persist_calls == 2
+    try:
+        with pytest.raises(ComposerPluginCrashError) as excinfo:
+            await _run_one_turn(
+                composer_service_with_real_sessions,
+                llm=_llm,
+                session_id=result_session_id,
+            )
+    finally:
+        assert execute_calls == 2
+        assert persist_calls == 2
     assert [invocation.tool_call_id for invocation in excinfo.value.tool_invocations] == ["call_unpersisted_crash"]
     with sessions_service._engine.connect() as conn:  # type: ignore[attr-defined]
         rows = conn.execute(

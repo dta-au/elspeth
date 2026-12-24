@@ -6,6 +6,7 @@ import multiprocessing
 import os
 from collections.abc import Iterator
 from multiprocessing.connection import Connection
+from pathlib import Path
 from uuid import uuid4
 
 import pytest
@@ -15,10 +16,12 @@ from tests.helpers.postgres_target import postgres_test_target
 
 from elspeth.contracts import RunStatus
 from elspeth.contracts.coordination import CoordinationToken
+from elspeth.contracts.payload_admission import RunPayloadAdmission
 from elspeth.contracts.run_start import RunStartPermitBinding
 from elspeth.core.landscape import RecorderFactory
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.schema import calls_table, nodes_table, run_coordination_events_table, run_start_admissions_table, runs_table
+from elspeth.core.payload_ledger.permit import stage_for_permit
 from elspeth.engine.orchestrator.bootstrap import prepare_for_run
 
 pytestmark = pytest.mark.testcontainer
@@ -30,7 +33,13 @@ def postgres_url() -> Iterator[str]:
         yield url
 
 
-def _create_then_die(url: str, binding: RunStartPermitBinding, ready: Connection) -> None:
+@pytest.fixture(scope="module")
+def payload_root(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """The module's PostgreSQL database owns a single payload namespace."""
+    return tmp_path_factory.mktemp("permit-payloads")
+
+
+def _create_then_die(url: str, binding: RunStartPermitBinding, payload: RunPayloadAdmission, ready: Connection) -> None:
     prepare_for_run()
     with LandscapeDB.from_url(url, create_tables=False) as db:
         RecorderFactory(db).run_lifecycle.begin_run(
@@ -38,6 +47,7 @@ def _create_then_die(url: str, binding: RunStartPermitBinding, ready: Connection
             "v1",
             run_id=binding.run_id,
             run_start_permit=binding,
+            payload_admission=payload,
             openrouter_catalog_sha256="a" * 64,
             openrouter_catalog_source="bundled",
         )
@@ -45,12 +55,13 @@ def _create_then_die(url: str, binding: RunStartPermitBinding, ready: Connection
         os._exit(19)
 
 
-def test_killed_after_baseline_exact_retry_then_cancel_uses_new_authority(postgres_url: str) -> None:
+def test_killed_after_baseline_exact_retry_then_cancel_uses_new_authority(postgres_url: str, payload_root: Path) -> None:
     binding = RunStartPermitBinding(str(uuid4()), str(uuid4()), 1, "a" * 64)
     with LandscapeDB.from_url(postgres_url) as db:
+        payload = stage_for_permit(db, root=payload_root, permit=binding).admission
         context = multiprocessing.get_context("spawn")
         receive, send = context.Pipe(duplex=False)
-        child = context.Process(target=_create_then_die, args=(postgres_url, binding, send))
+        child = context.Process(target=_create_then_die, args=(postgres_url, binding, payload, send))
         child.start()
         send.close()
         try:
@@ -73,6 +84,7 @@ def test_killed_after_baseline_exact_retry_then_cancel_uses_new_authority(postgr
             "v1",
             run_id=binding.run_id,
             run_start_permit=binding,
+            payload_admission=payload,
             openrouter_catalog_sha256="a" * 64,
             openrouter_catalog_source="bundled",
         )
@@ -87,6 +99,7 @@ def test_killed_after_baseline_exact_retry_then_cancel_uses_new_authority(postgr
             binding,
             {},
             "v1",
+            payload_admission=payload,
             openrouter_catalog_sha256="a" * 64,
             openrouter_catalog_source="bundled",
         )
@@ -109,7 +122,7 @@ def test_killed_after_baseline_exact_retry_then_cancel_uses_new_authority(postgr
             assert max(epoch for epoch in epochs if epoch is not None) == 2
 
 
-def _race_create(url: str, binding: RunStartPermitBinding, control: Connection) -> None:
+def _race_create(url: str, binding: RunStartPermitBinding, payload: RunPayloadAdmission, control: Connection) -> None:
     prepare_for_run()
     with LandscapeDB.from_url(url, create_tables=False) as db:
         control.send("ready")
@@ -119,20 +132,22 @@ def _race_create(url: str, binding: RunStartPermitBinding, control: Connection) 
             "v1",
             run_id=binding.run_id,
             run_start_permit=binding,
+            payload_admission=payload,
             openrouter_catalog_sha256="a" * 64,
             openrouter_catalog_source="bundled",
         )
         control.send(result.run_id)
 
 
-def test_two_processes_materialize_one_exact_permit(postgres_url: str) -> None:
+def test_two_processes_materialize_one_exact_permit(postgres_url: str, payload_root: Path) -> None:
     from elspeth.core.landscape.schema import run_workers_table
 
     binding = RunStartPermitBinding(str(uuid4()), str(uuid4()), 1, "b" * 64)
     with LandscapeDB.from_url(postgres_url) as db:
+        payload = stage_for_permit(db, root=payload_root, permit=binding).admission
         context = multiprocessing.get_context("spawn")
         controls = [context.Pipe(), context.Pipe()]
-        children = [context.Process(target=_race_create, args=(postgres_url, binding, pair[1])) for pair in controls]
+        children = [context.Process(target=_race_create, args=(postgres_url, binding, payload, pair[1])) for pair in controls]
         try:
             for child in children:
                 child.start()

@@ -9,7 +9,7 @@ persisted quarantine rows, and the error read models.
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from typing import TYPE_CHECKING, Any, get_args
+from typing import TYPE_CHECKING, Any
 
 from sqlalchemy import select
 from sqlalchemy.engine import Connection
@@ -23,16 +23,18 @@ from elspeth.contracts import (
 )
 from elspeth.contracts.audit import TokenRef
 from elspeth.contracts.coordination import DEFAULT_RUN_LIVENESS_WINDOW_SECONDS, CoordinationToken, WorkerMembershipToken
-from elspeth.contracts.errors import AuditIntegrityError, TransformErrorCategory
+from elspeth.contracts.errors import AuditIntegrityError
+from elspeth.contracts.safe_validation_errors import escape_validation_error_text
 from elspeth.contracts.scheduler import TokenWorkItem
 from elspeth.core.ids import generate_id
 from elspeth.core.landscape._database_ops import DatabaseOps
 from elspeth.core.landscape._helpers import now
 from elspeth.core.landscape.data_flow.ownership import RowTokenOwnership
 from elspeth.core.landscape.data_flow.serialization import (
-    canonical_or_recorded_error_details_json,
     canonical_or_recorded_hash,
     canonical_or_recorded_json,
+    record_transform_reason,
+    recorded_text,
 )
 from elspeth.core.landscape.errors import LandscapeRecordError
 from elspeth.core.landscape.item_fencing import fenced_item_transaction
@@ -42,27 +44,17 @@ from elspeth.core.landscape.run_coordination_repository import fenced_leader_tra
 from elspeth.core.landscape.schema import rows_table, transform_errors_table, validation_errors_table
 
 if TYPE_CHECKING:
-    from elspeth.contracts.errors import ContractViolation
+    from elspeth.contracts.errors import ContractViolation, RecordedReason
     from elspeth.contracts.schema_contract import PipelineRow
 
 __all__ = ["ErrorAuditRepository", "insert_batch_transform_errors_on"]
 
 
-def _require_transform_error_category(error_details: TransformErrorReason) -> None:
-    """Refuse a transform error whose reason is not a known TransformErrorCategory.
-
-    Tier 1 write guard shared by the per-row and batch writers. TypedDict has
-    zero runtime enforcement — the Literal annotation only helps at compile
-    time. Invalid reasons must crash before persisting.
-    """
-    reason = error_details["reason"]
-    valid_reasons = get_args(TransformErrorCategory)
-    if reason not in valid_reasons:
-        raise AuditIntegrityError(
-            f"Invalid TransformErrorCategory '{reason}' at Tier 1 write boundary. "
-            f"This is a plugin bug — transforms must use a valid error category. "
-            f"Valid categories: {sorted(valid_reasons)}"
-        )
+def _transform_error_text(error_details: TransformErrorReason, recorded_reason: RecordedReason | None) -> str:
+    if recorded_reason is None:
+        recorded_reason = record_transform_reason(error_details)
+        error_details = recorded_reason.reason
+    return recorded_text(recorded_reason, error_details)
 
 
 def insert_batch_transform_errors_on(
@@ -73,6 +65,7 @@ def insert_batch_transform_errors_on(
     transform_id: str,
     error_details: TransformErrorReason,
     destination: str,
+    recorded_reason: RecordedReason | None = None,
 ) -> tuple[str, ...]:
     """Insert one transform error per member of a FAILED aggregation batch, on ``conn``.
 
@@ -105,11 +98,7 @@ def insert_batch_transform_errors_on(
         raise AuditIntegrityError("insert_batch_transform_errors_on: a failed batch has at least one member")
     if any(ref.run_id != run_id for ref, _row_data in members):
         raise AuditIntegrityError("insert_batch_transform_errors_on: token reference does not belong to the authority's run")
-    _require_transform_error_category(error_details)
-
-    # Coerce-and-record exactly as record_transform_error does: the reason
-    # and each member's row are canonicalised before the INSERT runs.
-    error_details_json = canonical_or_recorded_error_details_json(error_details)
+    error_details_json = _transform_error_text(error_details, recorded_reason)
     created_at = now()
     values = [
         {
@@ -200,6 +189,8 @@ class ErrorAuditRepository:
         # explicit non-canonical fallback recorded in the audit trail.
         row_hash = canonical_or_recorded_hash(row_data)
         row_data_json = canonical_or_recorded_json(row_data)
+
+        error = escape_validation_error_text(error)
 
         # Extract contract violation details if provided
         violation_type: str | None = None
@@ -316,6 +307,7 @@ class ErrorAuditRepository:
         error_details: TransformErrorReason,
         destination: str,
         *,
+        recorded_reason: RecordedReason | None = None,
         member_token: WorkerMembershipToken,
         work_item: TokenWorkItem,
     ) -> str:
@@ -343,8 +335,6 @@ class ErrorAuditRepository:
         # Validate token belongs to the specified run (Tier 1 invariant)
         self._ownership.validate_token_run_ownership(ref)
 
-        _require_transform_error_category(error_details)
-
         error_id = f"terr_{generate_id()[:12]}"
 
         # error_details may contain NaN/Infinity or non-serializable values
@@ -352,7 +342,7 @@ class ErrorAuditRepository:
         # error_details originates from transform results which may carry
         # arbitrary row-derived data. The helper returns canonical JSON or an
         # explicit __non_canonical__ envelope recorded in the audit trail.
-        error_details_json = canonical_or_recorded_error_details_json(error_details)
+        error_details_json = _transform_error_text(error_details, recorded_reason)
 
         # row_data may contain NaN/Infinity (valid floats that passed source
         # validation). The coerce-and-record helpers return the canonical

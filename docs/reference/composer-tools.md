@@ -56,6 +56,15 @@ live under `tests/unit/scripts/`, `tests/unit/web/composer/`, and the frontend
 tests. Tool responses have their own owned shape and redaction checks; an
 argument check does not certify a response.
 
+The 55 tools are listed in `config/cicd/composer-tool-contracts/`, one file per
+tool. No tool has a tested contract yet: all 55 are open in
+`config/cicd/composer-tool-contract-backlog.yaml`.
+
+A tool call runs only when its tool was in the list sent with that provider
+request. In the Composer loop and the planner, any other call changes nothing
+and is answered with
+`error_code: "tool_not_offered"` and the tools offered in that request.
+
 ---
 
 ## Discovery Tools
@@ -85,13 +94,17 @@ to inspect validation when state inspection diagnostics exceed the budget.
 
 ### `list_sources`
 
-List available source plugins with their full catalog summaries.
+Find source plugins that can read the user's data.
 
 **Parameters:** None
 
-**Returns:** Array of full `PluginSummary` entries — `name`, `description`, `config_fields` (name, type, required, description, default per option), usage guidance, `composer_hints`, and `secret_requirements` — plus a `prohibited` array naming any source banned from the web authoring surface, with its closed reason. `get_plugin_schema` is needed only for enum values, nested option shapes, or the raw JSON schema.
+The `available` array lists each source's `name`, `description`, `config_fields`,
+usage guidance and `secret_requirements`. The `prohibited` array names sources
+that web policy prohibits and explains why. Neither array includes Composer hints.
 
-**When to use:** At the start of composition to discover what source types are available, or when the user asks what data formats are supported.
+**When to use:** Check which input formats are available. Once you choose a
+source, call `get_plugin_schema` for its options and hints or
+`get_plugin_assistance` for guidance.
 
 ---
 
@@ -109,13 +122,17 @@ List available transform plugins as a selection index.
 
 ### `list_sinks`
 
-List available sink plugins with their full catalog summaries.
+Find sink plugins that can write to the user's destination.
 
 **Parameters:** None
 
-**Returns:** Array of full `PluginSummary` entries — `name`, `description`, `config_fields` (name, type, required, description, default per option), usage guidance, `composer_hints`, and `secret_requirements` — plus a `prohibited` array naming any sink banned from the web authoring surface, with its closed reason. `get_plugin_schema` is needed only for enum values, nested option shapes, or the raw JSON schema.
+The `available` array lists each sink's `name`, `description`, `config_fields`,
+usage guidance and `secret_requirements`. The `prohibited` array names sinks
+that web policy prohibits and explains why. Neither array includes Composer hints.
 
-**When to use:** When the user describes where output should go — CSV files, databases, cloud storage.
+**When to use:** Check which destinations are available. Once you choose a
+sink, call `get_plugin_schema` for its options and hints or
+`get_plugin_assistance` for guidance.
 
 ---
 
@@ -128,7 +145,10 @@ Get the full configuration schema for a specific plugin.
 | `plugin_type` | string | **Yes** | `"source"`, `"transform"`, or `"sink"` |
 | `name` | string | **Yes** | Plugin name (e.g. `"csv"`, `"llm"`, `"database"`) |
 
-**Returns:** Full JSON Schema for the plugin's `options` configuration — field names, types, defaults, enums, and descriptions — plus `usage_when_not_to_use`, the plugin's own stated prohibition (null when it states none). The discovery digest points an omitted transform prohibition here.
+The result includes the JSON Schema for the plugin's `options`, applicable
+`composer_hints` as strings and `usage_when_not_to_use`, the plugin's own
+stated prohibition (null when it states none). The discovery digest points
+an omitted transform prohibition here.
 
 **When to use:** Before configuring any plugin. The schema is the source of truth for what options a plugin accepts. Do not guess option names — always check the schema first.
 
@@ -275,7 +295,7 @@ row unions, queues, or collectors.
 
 **Behaviour:** If a node with the given `id` already exists, it is replaced. The `id` must be unique across all node types.
 
-**Routing-only edits.** With `routing_only: true` the call rewires an existing transform without re-sending it: send `id`, `node_type` (`"transform"`), `input` (the current one when it does not change) and only the routes that change. The stored plugin, options (a file-held prompt included), description and every route left out are kept; every authored option stays byte-identical. Any other field, an explicit `null` route, an unknown node or a node that is not a transform is refused (`routing_only_edit_invalid`, or `node_not_found`). Plugin admission is not re-run, because nothing it checks can change; the result's whole-graph `validation` reports a rewire the step cannot accept. Review reconciliation runs as for any node write: a prompt-shield review of a downstream LLM step, or the disclosure of an auto-wired control that is itself re-pointed, re-opens when the rewire changes the fact it binds. The result carries no `applied_component`; its `data` is `routing_update` (`id`, `input`, `on_success`, `on_error`), `options_preserved: true`, `reopened_reviews` (up to 32 entries of `component_id`, `kind`, `user_term`, each a review the run now waits on that it did not wait on before) and `reopened_review_count` (all of them). The server-derived `approved_prompt_artifact_hash` follows the rule every tool write follows: beside a file-held prompt it is re-derived as `null`.
+**Routing-only edits.** With `routing_only: true` the call rewires an existing transform without re-sending it: send `id`, `node_type` (`"transform"`), `input` (the current one when it does not change) and only the routes that change. The stored plugin, options (a file-held prompt included), description and every route left out are kept; every authored option stays byte-identical. Any other field, an explicit `null` route, an unknown node or a node that is not a transform is refused (`routing_only_edit_invalid`, or `node_not_found`). Plugin admission is not re-run, because nothing it checks can change; the result's whole-graph `validation` reports a rewire the step cannot accept. Review reconciliation runs as for any node write: a prompt-shield review of a downstream LLM step re-opens when the rewire changes the fact it binds. The result carries no `applied_component`; its `data` is `routing_update` (`id`, `input`, `on_success`, `on_error`), `options_preserved: true`, `reopened_reviews` (up to 32 entries of `component_id`, `kind`, `user_term`, each a review the run now waits on that it did not wait on before) and `reopened_review_count` (all of them). The server-derived `approved_prompt_artifact_hash` follows the rule every tool write follows: beside a file-held prompt it is re-derived as `null`.
 
 **Node type specifics:**
 
@@ -372,6 +392,8 @@ Add or replace a pipeline output (sink).
 **Behaviour:** If a sink with the given name exists, it is replaced. A pipeline must have at least one sink.
 
 **File sink collision control:** For generated `csv` and `json` file sinks, include `options.collision_policy` explicitly. Use `fail_if_exists` when the requested filename must be free, `auto_increment` when repeated runs may create `name-1.ext`, or `append_or_create` with `mode: "append"`.
+
+Two outputs may name one file only if each uses `append_or_create` or `auto_increment`. Validation refuses any other pair with the code `outputs_share_write_target` and names both outputs, the path and the repairs.
 
 ---
 
@@ -531,6 +553,7 @@ Wire a blob as the pipeline source. Resolves the blob's storage path internally 
 | `plugin` | string | No | Source plugin override. Inferred from MIME type if omitted. |
 | `on_success` | string | **Yes** | Connection name for downstream nodes |
 | `on_validation_failure` | string | For new sources | Explicit `"discard"` or an eligible named route. Omission preserves the same existing source's choice; null/empty is invalid. |
+| `options` | object | No | Plugin options. When rebinding an existing source of the same plugin, omission keeps its configured options and the result names them; supplied options replace all of them. When the new file differs, the kept options are checked against its first 8 KiB: settings that do not fit refuse the call with `source_options_file_mismatch`, which names them and changes nothing. When that part of the file does not show whether they fit, the options stay and a note says they were not checked. When the change needs approval, the proposal's summary carries the note. This is always so for a headerless file (`columns`). The result also says when a column promise given for the earlier file was dropped. The file binding, its reviews and values derived from the earlier file always follow the new file. `set_source_from_blobs` keeps and replaces options in the same way; it reads no file content, so it checks none. |
 
 **When to use:** When the user has uploaded a file through the web UI and wants to use it as the pipeline input. Prefer this over `set_source` for uploaded files — it handles path resolution and plugin inference.
 
@@ -547,7 +570,7 @@ Wire a ready blob into a plugin option as audited inline content.
 | `encoding` | string | No | One of `utf-8`, `utf-8-sig`, `utf-16`, or `latin-1`; defaults to `utf-8` |
 
 **When to use:** When a long-form config field, such as an LLM prompt template or SQL query, should be supplied from a session blob without exposing the bytes to the composer LLM. The tool pins `sha256` from blob metadata. A user-created or agent-authored UTF-8 text file may bind to `llm` `prompt_template`, `system_prompt`, or one `queries.<name>.template` / `queries.<index>.template` scalar. Binding opens a mandatory card with the full file text. The user approves it before validation or Run admits the file. A content change or re-point opens a new card and requires another approval. The server checks current file bytes again at run admission and records their hash in Landscape.
-Binary MIME, `model`, whole `queries` and malformed markers are refused. `wire_blob_inline_ref` onto `prompt_template` replaces the whole prompt, including a structured one: its `prompt_template_parts` and every vague-term review of the old text (pending or accepted) are removed, and the file gets its own review card, which supersedes them. Onto `system_prompt` or one query template it replaces only that text and removes no term review. A query template is refused with `vague_term_query_override` while the node-level prompt has a pending term review; approve that review first, then wire again. Bind the file to `prompt_template` instead only if it is meant to be the prompt for every query: that replaces the whole node-level prompt and retires its term reviews. To keep a structured prompt, edit its text parts in place with `change_substring` or `patch_node_options`, preserving `interpretation_ref` entries; the prompt review card reopens, and a term whose row is still `resolved` kept its definition. To replace it with new text rather than a file, see `patch_node_options`. A file marker written straight onto a structured prompt by `patch_node_options`, `upsert_node`, `set_pipeline` or imported YAML is refused (`prompt_template_parts_required`) and the refusal points at `wire_blob_inline_ref`. Substring editing inside a file is not supported in this release.
+Binary MIME, `model`, whole `queries` and malformed markers are refused. `wire_blob_inline_ref` onto `prompt_template` replaces the whole prompt, including a structured one: its `prompt_template_parts` and every vague-term review of the old text (pending or accepted) are removed, and the file gets its own review card, which supersedes them. Onto `system_prompt` or one query template it replaces only that text and removes no term review. A query template is refused with `vague_term_query_override` while the node-level prompt has a pending term review; approve that review first, then wire again. Bind the file to `prompt_template` instead only if it is meant to be the prompt for every query: that replaces the whole node-level prompt and retires its term reviews. To keep a structured prompt, edit its text parts in place with `change_substring` or `patch_node_options`, preserving `interpretation_ref` entries; the prompt review card reopens, and a term whose row is still `resolved` kept its definition. To replace it with new text rather than a file, see `patch_node_options`. A file marker written straight onto a structured prompt by `patch_node_options`, `upsert_node`, `set_pipeline` or imported YAML is refused (`prompt_template_parts_required`) and the refusal points at `wire_blob_inline_ref`. `change_substring` accepts only inline prompt options (`node_option`) and structured prompt text parts (`prompt_part`), not files.
 YAML import (`POST /api/sessions/{id}/state/yaml`) imports nothing when a prompt file's review card cannot be prepared. `malformed_inline_blob_content` (400, the validation code, here raised before anything is saved) names the option fields whose `blob_ref` mapping is not a complete file marker: at most five field paths, each shown whole with characters outside letters, digits and `_ . : -` shown as `?`, then the exact count of the rest (import again after fixing those to see the next); values are never echoed. `import_prompt_file_unverified` (409) means a referenced prompt file is missing, not ready, or differs from the `sha256` in the YAML; it names the file-backed prompt fields of the first step that could not be verified: remove the reference and import again, then attach the file in the session, or bind it by id in `inline_blob_bindings`. A source bound by `source_blob_ids` stores `path` and `blob_ref` without `mode`; that is a source binding, not a file marker.
 The session owner can edit a bound prompt file in the graph node inspector; Save records that the user saved these bytes for this step, carries the approval of the step's other prompt files, and does not raise a separate card. The save refuses files also used outside a prompt (`prompt_file_mixed_use`), files bound to more than one prompt (`prompt_file_shared_binding`, so a save never approves a prompt the user is not looking at), and prompts that read the file with an encoding other than UTF-8 (`prompt_file_encoding_unsupported`). A node may use several prompt files; each is edited and saved on its own, and the save re-records the approval of the node's other prompt files with their unchanged bytes. Every prompt file on the node must already be approved (`prompt_file_stale` otherwise). If a pending card covers other prompt content on the node, the user must approve the card first: `prompt_file_review_pending_inline` for inline prompt text, `prompt_file_review_pending` for another prompt file; `prompt_file_binding_changed` asks the user to reload after a re-point.
 
@@ -569,7 +592,7 @@ Record a suspected mismatch between the composer's guidance (the skill or a tool
 
 **Where the text is kept:** the prose fields are redacted only from the assistant message's tool-call record, which keeps a length placeholder for each. As for every tool, the full arguments are also kept in the tool message's visible tool event (`received_arguments`) and in the audit message, and the visible event feeds the advisor transcript. The report file holds the text as well.
 
-**Behaviour:** Saves one JSON file (`application/json`, named `composer-bug-report-<uuid>.json`) in the session's files, created by the assistant with the usual composer provenance. The file holds `report_type` `suspected_composer_bug`, `status` `suspected_unverified`, the time of the report, the observations as supplied, and the context that produced them: session, state id and version, user message, composer model, version and provider, skill hash and tool-arguments hash. The pipeline state is returned unchanged; nothing is repaired or verified. Blank, over-length, mistyped or extra fields are refused. The field limits count characters; the saved file, written as UTF-8 JSON, is limited to 16,384 bytes, so long text in several fields can reach the file limit before the field limits (ordinary ASCII at every field limit takes about 10 KB, and one behaviour field at its limit fits in two- or three-byte text but not in four-byte text such as emoji). A refused report writes nothing. A session keeps at most 20 reports; past that the call fails with a message telling the model to stop reporting and continue the task, and nothing is written. The session file quota applies. Credential-shaped text in any argument ends the whole turn (the composer request is refused, as for every tool call), so the model is told to describe error messages in its own words and never paste tokens, keys, passwords or connection strings. Like other changes, a successful report in a tool batch blocks a later `inspect_prompt_targets` in the same batch, so the description asks for reports after reads. Like `create_blob`, it runs immediately when the session requires approval for changes, because it only adds a file; `update_blob` and `delete_blob` still need approval.
+**Behaviour:** Saves one JSON file (`application/json`, named `composer-bug-report-<uuid>.json`) in the session's files, created by the assistant with the usual composer provenance. The file holds `report_type` `suspected_composer_bug`, `status` `suspected_unverified`, the time of the report, the observations as supplied, and the context that produced them: session, state id and version, user message, composer model, version and provider, skill hash and tool-arguments hash. The pipeline state is returned unchanged; nothing is repaired or verified. Blank, over-length, mistyped or extra fields are refused. The field limits count characters; the saved file, written as UTF-8 JSON, is limited to 16,384 bytes, so long text in several fields can reach the file limit before the field limits (ordinary ASCII at every field limit takes about 10 KB, and one behaviour field at its limit fits in two- or three-byte text but not in four-byte text such as emoji). A refused report writes nothing. A session keeps at most 20 reports; past that the call fails with a message telling the model to stop reporting and continue the task, and nothing is written. The session file quota applies. A known key format, a private key, or an address with a login or a credential parameter in any argument ends the whole turn (the composer request is refused, as for every tool call), and the report keeps any other text as written, so the model is told to describe error messages in its own words and never paste tokens, keys, passwords or connection strings. Like other changes, a successful report in a tool batch blocks a later `inspect_prompt_targets` in the same batch, so the description asks for reports after reads. Like `create_blob`, it runs immediately when the session requires approval for changes, because it only adds a file; `update_blob` and `delete_blob` still need approval.
 
 **When to use:** Once per distinct mismatch, then continue the user's task.
 
@@ -610,7 +633,7 @@ Place a secret reference marker in the pipeline config. The secret is resolved a
 | `name` | string | **Yes** | Secret reference name |
 | `target` | string | **Yes** | `"source"`, `"node"`, or `"output"` |
 | `target_id` | string | No | Node ID or output name (required for `"node"` and `"output"` targets) |
-| `option_key` | string | **Yes** | Config option key to set (e.g. `"api_key"`) |
+| `option_key` | string | **Yes** | Top-level config option key to set (e.g. `"api_key"`). A key that contains a dot or is spelled like a list position such as `[0]` is refused (`secret_ref_unaddressable`). |
 
 **When to use:** When a plugin needs a credential. Always use `list_secret_refs` first to check availability, then `validate_secret_ref` to confirm access, then `wire_secret_ref` to connect it.
 
@@ -618,8 +641,9 @@ Place a secret reference marker in the pipeline config. The secret is resolved a
 
 ## Tool Result Format
 
-Every tool returns a `ToolResult`. The model receives it serialized verbatim;
-the audit row receives the redaction manifest's projection of the same object.
+Every tool returns a `ToolResult`. For each model or MCP request, Composer
+delivers hints as strings only when the request offers all the tools each hint
+requires. The audit row receives the redaction manifest's projection.
 The key vocabulary is one registry (`src/elspeth/web/composer/tool_result_envelope.py`)
 that the producer, the redaction manifest, and the planner's closed discovery
 twin all derive from, and this section is pinned to it by
@@ -650,7 +674,7 @@ Always present:
 | Field | Description |
 |-------|-------------|
 | `success` | Whether the tool call succeeded |
-| `validation` | Whole-document validation after this change: `is_valid`, `errors` / `warnings` / `suggestions` (entries with `component`, `message`, `severity`, `error_code` when the entry has one, `rejected_component` when the rejection is about one component (`source` / `source:<name>` / `node:<id>` / `output:<name>`) and absent when it is about the whole candidate, and, when the code carries facts, a `contract`, `row_union_schema`, or `coalesce_union_type` block), `semantic_contracts` (one check per producer, consumer and required field), `graph_repair_suggestions` (the facts of a duplicate consumer: the connection and the steps reading it; no repair is proposed). Absent on a successful `get_blob_content` or `read_attachment`. |
+| `validation` | Whole-document validation after this change: `is_valid`, `errors` / `warnings` / `suggestions` (entries with `component`, `message`, `severity`, `error_code` when the entry has one, `rejected_component` when the rejection is about one component (`source` / `source:<name>` / `node:<id>` / `output:<name>`) and absent when it is about the whole candidate, and, when the code carries facts, a `contract`, `row_union_schema`, or `coalesce_union_type` block), `semantic_contracts` (one check per producer, consumer and required field), `graph_repair_suggestions` (empty, or one entry with `code` and `reason` when a `duplicate_connection_consumer` error is shown). Each matching error names its connection in `component` and its readers in `message`. No repair is proposed. Absent on a successful `get_blob_content` or `read_attachment`. |
 | `affected_nodes` | Component ids the call touched |
 | `version` | Pipeline state version (increments on each mutation) |
 
@@ -661,7 +685,7 @@ Present only when set:
 | `data` | most tools | The tool-specific payload; each tool's description names its keys. A failure carries `error`, and `error_code` when the failure has a closed code; a credential-wiring failure adds `credential_fields`, `components`, and `repair`; a proposal under approval custody carries `status: "APPROVAL_REQUIRED"` with `proposal_id`; a prevalidation rejection carries `status: "PREVALIDATION_REJECTED"` with `applied: false` |
 | `runtime_preflight` | `preview_pipeline` | Runtime readiness check: `is_valid`, `checks`, `readiness`, `errors`, `warnings`, `semantic_contracts` |
 | `validation_delta` | successful mutations | `new_errors`, `resolved_errors`, `new_warnings`, `resolved_warnings` relative to the state before the call |
-| `post_call_hints` | successful mutations whose plugin returns them | Plugin-authored next steps |
+| `post_call_hints` | when guidance applies, including after mutations and incomplete blob listings | A list of strings with next steps or notices about omitted files |
 | `plugin_schemas` | failed option-shape mutations | `"<kind>/<plugin>"` → the plugin's schema (`json_schema`, `knob_schema`, `composer_hints`, `secret_requirements`, …) |
 | `validation_guidance` | failed mutations | `codes`: each `error_code` → `explanation` and `suggested_fix`; `explain_tool` when a code had no catalogue entry |
 | `applied_component` | successful incremental mutations | The stored `source` / `sources` / `nodes` / `outputs` / `edges` the call touched — the authoritative post-change state, so no confirming read is needed |

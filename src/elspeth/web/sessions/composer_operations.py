@@ -15,6 +15,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.errors import ComposerOwnedSettlementFailure as ComposerOwnedSettlementFailure
 from elspeth.contracts.hashing import is_lower_sha256_hex
+from elspeth.contracts.literal_values import literal_values
 from elspeth.contracts.session_operation import SessionOperationContext, SessionOperationKind
 from elspeth.web.sessions.operation_codec import session_operation_request_hash, strict_response_hash
 from elspeth.web.sessions.time_normalization import restore_utc
@@ -25,14 +26,10 @@ type ComposerOperationFailureCode = Literal["http_error", "operation_failed", "w
 type ComposerOperationSettledBy = Literal[
     "owner_terminal", "settle_unstarted", "request_cancel", "settle_lost", "settle_own_lapsed", "settle_lost_inactive_session"
 ]
-COMPOSER_OPERATION_KINDS: Final[frozenset[str]] = frozenset(("compose_message", "compose_recompose"))
-COMPOSER_OPERATION_STATUSES: Final[frozenset[str]] = frozenset(("queued", "running", "completed", "failed"))
-COMPOSER_OPERATION_FAILURE_CODES: Final[frozenset[str]] = frozenset(
-    ("http_error", "operation_failed", "worker_lost", "request_cancelled", "deadline_expired")
-)
-COMPOSER_OPERATION_SETTLED_BY: Final[frozenset[str]] = frozenset(
-    ("owner_terminal", "settle_unstarted", "request_cancel", "settle_lost", "settle_own_lapsed", "settle_lost_inactive_session")
-)
+COMPOSER_OPERATION_KINDS: Final[frozenset[str]] = frozenset(literal_values(ComposerOperationKind))
+COMPOSER_OPERATION_STATUSES: Final[frozenset[str]] = frozenset(literal_values(ComposerOperationStatus))
+COMPOSER_OPERATION_FAILURE_CODES: Final[frozenset[str]] = frozenset(literal_values(ComposerOperationFailureCode))
+COMPOSER_OPERATION_SETTLED_BY: Final[frozenset[str]] = frozenset(literal_values(ComposerOperationSettledBy))
 COMPOSER_OPERATION_REQUEST_SCHEMA: Final = "composer-operation-request.v1"
 COMPOSER_OPERATION_RESULT_SCHEMA_SUCCESS: Final = "message_with_state.v1"
 COMPOSER_OPERATION_RESULT_SCHEMA_ERROR: Final = "composer_operation_error.v1"
@@ -83,9 +80,18 @@ def require_canonical_operation_id(value: object) -> str:
     return value
 
 
+_DURABLE_ERROR_HTTP_STATUS_MIN: Final = 400
+_DURABLE_ERROR_HTTP_STATUS_MAX: Final = 599
+
+
+def is_durable_error_http_status(status: int) -> bool:
+    """Return whether a status fits the durable composer error DTO."""
+    return _DURABLE_ERROR_HTTP_STATUS_MIN <= status <= _DURABLE_ERROR_HTTP_STATUS_MAX
+
+
 class ComposerOperationError(BaseModel):
     model_config = ConfigDict(strict=True, extra="forbid")
-    http_status: int = Field(ge=400, le=599)
+    http_status: int = Field(ge=_DURABLE_ERROR_HTTP_STATUS_MIN, le=_DURABLE_ERROR_HTTP_STATUS_MAX)
     failure_code: ComposerOperationFailureCode
     error_type: str | None
     body: dict[str, JsonValue]
@@ -138,21 +144,7 @@ type ComposerOperationPublicFailureType = Literal[
     "secret_decryption_failed",
     "context_budget_exceeded",
 ]
-COMPOSER_OPERATION_PUBLIC_FAILURE_TYPES: Final[frozenset[str]] = frozenset(
-    (
-        "request_cancelled",
-        "composer_operation_deadline_expired",
-        "composer_operation_worker_lost",
-        "operation_failed",
-        "audit_integrity_error",
-        "database_unavailable",
-        "storage_unavailable",
-        "stale_compose_state",
-        "fingerprint_key_missing",
-        "secret_decryption_failed",
-        "context_budget_exceeded",
-    )
-)
+COMPOSER_OPERATION_PUBLIC_FAILURE_TYPES: Final[frozenset[str]] = frozenset(literal_values(ComposerOperationPublicFailureType))
 # The closed failure code of a request the context budget refused, carried in
 # the HTTP error body of both refusal sources (the compose loop and the
 # planner). The operation's own ``failure_code`` stays ``http_error``; the
@@ -421,6 +413,14 @@ class ComposerOperationAssistantWrite:
     content: str
     raw_content: str | None
     composition_state_id: UUID | None
+
+
+class ComposerOperationDamagedError(AuditIntegrityError):
+    """One stored operation cannot be read as the record its writers store.
+
+    It names damage to that operation alone, so a caller can refuse its
+    session and keep serving the others. The stored row is not changed.
+    """
 
 
 class ComposerOperationConflictError(RuntimeError):

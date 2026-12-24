@@ -263,10 +263,10 @@ class TestExplicitSinkRouting:
         Setup: source → aggregation(count=2, on_success=output) → output
         Verify: Flushed batch results arrive at on_success sink.
 
-        Uses the standard aggregation wiring pattern: the transform is a
-        regular transform in the graph with on_success set, and
-        aggregation_settings tells the Orchestrator to batch it.
+        The graph declares the aggregation as production assembly does, so a
+        held row belongs to a known barrier.
         """
+        from elspeth.contracts.types import AggregationName
         from elspeth.core.dag import ExecutionGraph
 
         db = make_landscape_db()
@@ -276,26 +276,26 @@ class TestExplicitSinkRouting:
         transform.on_success = "output"
         sink = CollectSink(name="output")
 
-        # Build graph with transform as regular transform (on_success wires to sink)
-        graph = ExecutionGraph.from_plugin_instances(
-            sources={"primary": cast(SourceProtocol, source)},
-            source_settings_map={"primary": SourceSettings(plugin=source.name, on_success="source_out", options={})},
-            transforms=wire_transforms(cast("list[TransformProtocol]", [transform]), source_connection="source_out", final_sink="output"),
-            sinks=cast("dict[str, SinkProtocol]", {"output": sink}),
-            aggregations={},
-            gates=[],
-        )
-
-        transform_node_id = graph.get_transform_id_map()[0]
-
         agg_settings = AggregationSettings(
             name="batch",
             plugin="batch_passthrough",
             input="source_out",
+            on_success="output",
             on_error="discard",
             trigger=TriggerConfig(count=2),
             output_mode="transform",
         )
+        graph = ExecutionGraph.from_plugin_instances(
+            sources={"primary": cast(SourceProtocol, source)},
+            source_settings_map={"primary": SourceSettings(plugin=source.name, on_success="source_out", options={})},
+            transforms=[],
+            sinks=cast("dict[str, SinkProtocol]", {"output": sink}),
+            aggregations={"batch": (as_transform(transform), agg_settings)},
+            gates=[],
+        )
+        transform_node_id = graph.get_aggregation_id_map()[AggregationName("batch")]
+        transform.node_id = transform_node_id
+        transform.on_error = "discard"
 
         config = PipelineConfig(
             sources={"primary": as_source(source)},
@@ -383,8 +383,8 @@ class TestExplicitSinkRouting:
         assert run_result.status == RunStatus.COMPLETED
         assert run_result.rows_processed == 3
 
-        # Checkpoints were created (run-start baseline + one per row, F1/D4)
-        assert len(checkpoint_calls) == 4, f"Expected 4 checkpoint calls (run-start baseline + one per row), got {len(checkpoint_calls)}"
+        # Checkpoints were created: the run-start baseline and one for the output write
+        assert [call["kwargs"]["draft"].sequence_number for call in checkpoint_calls] == [0, 1]
 
         # All results routed to the correct on_success sink
         assert len(sink.results) == 3

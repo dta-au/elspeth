@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from dataclasses import replace as dataclass_replace
 from types import SimpleNamespace
 
 import pytest
@@ -184,7 +185,7 @@ async def test_structured_reply_records_counts_before_any_terminal_publication(m
     assert verdict.findings_text == "TECHNICAL_CANARY: rate needs page content."
     assert verdict.ok and verdict.blocking
     assert verdict.note is not None and "USER_CANARY" in verdict.note
-    assert "https://" not in verdict.note and "person@example.org" not in verdict.note
+    assert "https://" not in verdict.note
     record = service._sessions_service.add_message.calls[0].kwargs["tool_calls"][0]["pass"]
     expected = {
         "provider_attempts": 1,
@@ -195,7 +196,6 @@ async def test_structured_reply_records_counts_before_any_terminal_publication(m
         "step_ids_kept": 1,
         "note_present": True,
         "url_redactions": 1,
-        "email_redactions": 1,
     }
     event = next(item for item in events if item["event"] == "composer.advisor_checkpoint_pass")
     for field, value in expected.items():
@@ -274,7 +274,7 @@ async def test_retry_wording_distinguishes_schema_from_contract_violation(make_s
         "Return only the required JSON object, following the output contract in the system instructions."
     )
     expected = contract_reprompt if schema_valid else schema_reprompt
-    assert retry.args[0] == {**first.args[0], "problem_summary": f"{first.args[0]['problem_summary']} {expected}"}
+    assert retry.args[0] == dataclass_replace(first.args[0], problem_summary=f"{first.args[0].problem_summary} {expected}")
     assert "PROVIDER_REJECTION_CANARY" not in repr(retry.args[0])
     record = service._sessions_service.add_message.calls[0].kwargs["tool_calls"][0]["pass"]
     assert record["provider_attempts"] == 2
@@ -391,8 +391,8 @@ async def test_every_invalid_contract_uses_format_retry_then_malformed(make_serv
     from elspeth.web.composer import advisor_policy
 
     reprompts = (advisor_policy._ADVISOR_VERDICT_FORMAT_REPROMPT, advisor_policy._ADVISOR_VERDICT_CONTRACT_REPROMPT)
-    assert all(reprompt not in first.args[0]["problem_summary"] for reprompt in reprompts)
-    assert sum(reprompt in retry.args[0]["problem_summary"] for reprompt in reprompts) == 1
+    assert all(reprompt not in first.args[0].problem_summary for reprompt in reprompts)
+    assert sum(reprompt in retry.args[0].problem_summary for reprompt in reprompts) == 1
 
 
 @pytest.mark.asyncio
@@ -461,7 +461,7 @@ async def test_ordinary_input_uses_guarded_provider_verdict(make_service, simple
     assert record["step_ids_offered"] == (0 if clean else 3)
     assert record["step_ids_kept"] == (0 if clean else 1)
     assert record["note_present"] is (not clean)
-    assert record["url_redactions"] == record["email_redactions"] == (0 if clean else 1)
+    assert record["url_redactions"] == (0 if clean else 1)
     assert "TECHNICAL_CANARY" not in json.dumps(record)
     physical_advisor.coordinator.assert_completed()
 
@@ -478,7 +478,7 @@ async def test_rejected_attempt_does_not_contribute_final_counts(make_service, s
     assert record["first_attempt_schema_valid"] is True
     assert record["first_attempt_accepted"] is False
     assert record["note_present"] is False
-    for field in ("step_ids_offered", "step_ids_kept", "url_redactions", "email_redactions"):
+    for field in ("step_ids_offered", "step_ids_kept", "url_redactions"):
         assert record[field] == 0
 
 

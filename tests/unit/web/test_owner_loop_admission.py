@@ -15,18 +15,19 @@ import structlog
 from sqlalchemy.exc import OperationalError
 
 from elspeth.web import async_workers
-from elspeth.web.app import _periodic_orphan_cleanup
+from elspeth.web.app import _ORPHAN_CLEANUP_ESCALATE_AT_FAILURES, _periodic_orphan_cleanup
 from elspeth.web.application_finalizers import ApplicationFinalizerOwner
 from elspeth.web.coordination import membership_lifecycle
 from elspeth.web.coordination.membership_authority import RepositoryWebInstanceMembershipAuthority
 from elspeth.web.coordination.membership_lifecycle import RegisteredWebInstanceMembership, heartbeat_interval_seconds
 from elspeth.web.process_recovery import ProcessRecovery
-from elspeth.web.sessions.composer_async_worker import ComposerAsyncWorker
+from elspeth.web.sessions.composer_async_worker import ComposerAsyncWorker, _PollExit
 from elspeth.web.sessions.engine import create_session_engine
 from elspeth.web.sessions.schema import initialize_session_schema
 from elspeth.web.sessions.service import SessionServiceImpl
 from elspeth.web.sessions.telemetry import build_sessions_telemetry
 from tests.fixtures.process_watchdog import OwnedTestProcessWatchdog
+from tests.helpers.session_store_errors import sqlite_engine
 from tests.unit.web.coordination.test_membership_authority import _identity
 from tests.unit.web.execution.test_session_operation_lease import _eventually
 
@@ -69,6 +70,7 @@ def _sweep(sessions: SessionServiceImpl, recover: Any) -> asyncio.Task[None]:
             sessions,
             execution,
             build_sessions_telemetry(),
+            session_engine=sqlite_engine(),
             interval_seconds=0,
             max_age_seconds=3600,
             recovery_coordinator=coordinator,
@@ -117,18 +119,14 @@ async def test_sweep_retries_preacquire_refusal(tmp_path: Path) -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.timing_sensitive
-async def test_sweep_escalates_at_refusal_cap(tmp_path: Path) -> None:
+async def test_sweep_outlives_any_number_of_refusals(tmp_path: Path) -> None:
+    """Refusals are real: each waits its whole time for a worker. More of them than the one from which the log escalates."""
     sessions = _sessions(tmp_path)
     calls = 0
-    fifth_entered = asyncio.Event()
-    fifth_allowed = asyncio.Event()
 
     async def recover() -> None:
         nonlocal calls
         calls += 1
-        if calls == 5:
-            fifth_entered.set()
-            await fifth_allowed.wait()
         await sessions.list_recoverable_run_records()
 
     hold = _PoolHold()
@@ -136,14 +134,9 @@ async def test_sweep_escalates_at_refusal_cap(tmp_path: Path) -> None:
     try:
         await hold.hold()
         sweep = task = _sweep(sessions, recover)
-        assert await _eventually(lambda: fifth_entered.is_set() or sweep.done(), seconds=9)
-        assert calls == 5 and not sweep.done(), "four refusals must leave the sweep active"
-        fifth_allowed.set()
-        with pytest.raises(async_workers.AsyncWorkerAdmissionTimeoutError):
-            await asyncio.wait_for(sweep, timeout=3)
-        assert calls == 5
+        assert await _eventually(lambda: calls == _ORPHAN_CLEANUP_ESCALATE_AT_FAILURES + 2 or sweep.done(), seconds=20)
+        assert not sweep.done(), "a refused pass decides nothing and ends nobody"
     finally:
-        fifth_allowed.set()
         try:
             await hold.free()
         finally:
@@ -152,7 +145,7 @@ async def test_sweep_escalates_at_refusal_cap(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
-async def test_archive_refusal_ends_sweep_on_fifth_attempt() -> None:
+async def test_archive_refusals_never_end_the_sweep_and_never_hold_up_recovery() -> None:
     attempts = 0
     recovered = 0
 
@@ -164,22 +157,19 @@ async def test_archive_refusal_ends_sweep_on_fifth_attempt() -> None:
     async def recover() -> None:
         nonlocal recovered
         recovered += 1
+        assert recovered == attempts
 
-    sessions = SimpleNamespace(reconcile_consumed_archives=reconcile_consumed_archives)
-    task = _sweep(sessions, recover)
+    task = _sweep(SimpleNamespace(reconcile_consumed_archives=reconcile_consumed_archives), recover)
     try:
-        with pytest.raises(async_workers.AsyncWorkerAdmissionTimeoutError):
-            await asyncio.wait_for(task, timeout=2)
-        assert attempts == 5
-        assert recovered == 4
+        assert await _eventually(lambda: recovered > 2 * _ORPHAN_CLEANUP_ESCALATE_AT_FAILURES or task.done(), seconds=5)
+        assert not task.done()
     finally:
-        if not task.done():
-            await _stop(task)
+        await _stop(task)
 
 
 @pytest.mark.asyncio
 @pytest.mark.timing_sensitive
-async def test_sweep_counts_only_all_refusal_exception_groups(tmp_path: Path) -> None:
+async def test_sweep_outlives_a_group_of_refusals_only(tmp_path: Path) -> None:
     sessions = _sessions(tmp_path)
     hold = _PoolHold()
     try:
@@ -193,27 +183,17 @@ async def test_sweep_counts_only_all_refusal_exception_groups(tmp_path: Path) ->
     finally:
         await hold.free()
     calls = 0
-    fifth_entered = asyncio.Event()
-    fifth_allowed = asyncio.Event()
 
     async def recover() -> None:
         nonlocal calls
         calls += 1
-        if calls == 5:
-            fifth_entered.set()
-            await fifth_allowed.wait()
         raise ExceptionGroup("admission refused", refusals)
 
     task = _sweep(sessions, recover)
     try:
-        assert await _eventually(lambda: fifth_entered.is_set() or task.done(), seconds=5)
-        assert calls == 5 and not task.done(), "four refusal groups must leave the sweep active"
-        fifth_allowed.set()
-        with pytest.raises(ExceptionGroup):
-            await asyncio.wait_for(task, timeout=2)
-        assert calls == 5
+        assert await _eventually(lambda: calls > _ORPHAN_CLEANUP_ESCALATE_AT_FAILURES or task.done(), seconds=5)
+        assert not task.done(), "a group of refusals decides nothing and ends nobody"
     finally:
-        fifth_allowed.set()
         await _stop(task)
 
 
@@ -274,10 +254,10 @@ async def test_composer_loop_survives_refusal_below_cap() -> None:
     refusals = 0
     actual = async_workers._acquire_admission
 
-    async def observe_refusal() -> None:
+    async def observe_refusal(run_call: async_workers.RunWorkerCall | None) -> None:
         nonlocal refusals
         try:
-            await actual()
+            await actual(run_call)
         except async_workers.AsyncWorkerAdmissionTimeoutError:
             refusals += 1
             raise
@@ -301,41 +281,51 @@ async def test_composer_loop_survives_refusal_below_cap() -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.timing_sensitive
-async def test_composer_loop_escalates_at_refusal_cap() -> None:
+@pytest.mark.parametrize("ended_by", ["its stop", "the server's drain"])
+async def test_composer_loop_is_not_ended_by_refused_places_and_ends_when_it_is_stopped(
+    ended_by: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A scan that finds no free worker says nothing about the store: ten of them in a row leave the loop at work.
+
+    The loop then serves its scans again, and it ends when it is stopped or the
+    server drains. What else ends it is a fault the store answers with, five
+    scans in a row; a refused place neither counts towards those five nor
+    starts their count again.
+    """
     hold = _PoolHold()
     owner = _composer_loop()
-    calls = 0
-    fifth_entered = asyncio.Event()
-    fifth_allowed = asyncio.Event()
+    scans = 0
 
     async def reap_once() -> None:
-        nonlocal calls
-        calls += 1
-        if calls == 5:
-            fifth_entered.set()
-            await fifth_allowed.wait()
+        nonlocal scans
+        scans += 1
         await async_workers.run_sync_in_worker(lambda: None)
 
     owner.reap_once = reap_once
-    task: asyncio.Task[None] | None = None
+    # The pool is full before the loop makes its first scan. A scan that is let in while the places fill would wait in
+    # the pool's queue behind the holders, and no scan would follow it.
+    await hold.hold()
+    loop_task = asyncio.create_task(ComposerAsyncWorker._loop(owner))
     try:
-        await hold.hold()
-        loop_task = task = asyncio.create_task(ComposerAsyncWorker._loop(owner))
-        assert await _eventually(lambda: fifth_entered.is_set() or loop_task.done(), seconds=9)
-        assert calls == 5 and not loop_task.done(), "four refusals must leave the composer loop active"
-        fifth_allowed.set()
-        with pytest.raises(async_workers.AsyncWorkerAdmissionTimeoutError):
-            await asyncio.wait_for(loop_task, timeout=3)
-        assert calls == 5
-    finally:
-        fifth_allowed.set()
         try:
-            await hold.free()
+            # A place is refused after the ordinary wait, shortened here so that ten refusals take about a second and
+            # no wall-clock bound decides the case. The eleventh scan begins after ten refusals.
+            monkeypatch.setattr(async_workers, "ADMISSION_WAIT_SECONDS", 0.05)
+            assert await _eventually(lambda: scans > 10 or loop_task.done(), seconds=25)
+            assert not loop_task.done(), "refused places in a row ended the Composer loop"
         finally:
-            if task is not None and not task.done():
-                owner._stopping = True
-                owner._wake.set()
-                await _stop(task)
+            await hold.free()
+        served_from = scans
+        assert await _eventually(lambda: scans > served_from + 3 or loop_task.done(), seconds=5)
+        assert not loop_task.done(), "the Composer loop ended although workers were free again"
+        if ended_by == "its stop":
+            owner._stopping = True
+        else:
+            owner._instance_draining.set()
+        owner._wake.set()
+        assert await asyncio.wait_for(loop_task, timeout=5) is _PollExit.DRAINED
+    finally:
+        await _stop(loop_task)
 
 
 @pytest.mark.asyncio

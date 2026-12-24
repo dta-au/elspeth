@@ -38,12 +38,14 @@ from elspeth.contracts.barrier_scalars import BarrierScalars, CoalescePendingSca
 from elspeth.contracts.coordination import CoordinationToken
 from elspeth.contracts.enums import FrameKind, NodeStateStatus, TerminalOutcome, TerminalPath, TriggerType
 from elspeth.contracts.errors import AuditIntegrityError, OrchestrationInvariantError
+from elspeth.contracts.group_binding_view import GroupBindingView
 from elspeth.contracts.identity import LineageFrame
 from elspeth.contracts.results import RowResult, failed_barrier_group_results
 from elspeth.contracts.scheduler import GroupLossSpec, TokenWorkItem, TokenWorkStatus
 from elspeth.contracts.schema_contract import PipelineRow, SchemaContract
 from elspeth.contracts.types import CoalesceName, NodeID, RowUnionName
 from elspeth.core.config import GateSettings, RowUnionSettings
+from elspeth.core.dag.group_bindings import CloserKind, GroupBinding, GroupBindingRegistry
 from elspeth.core.landscape.data_flow_repository import DataFlowRepository
 from elspeth.core.landscape.execution_repository import ExecutionRepository
 from elspeth.core.landscape.scheduler import BarrierRestoreReadModel
@@ -59,6 +61,7 @@ from elspeth.engine.clock import MockClock
 from elspeth.engine.coalesce_executor import CoalesceExecutor, CoalesceOutcome
 from elspeth.engine.row_union_executor import RowUnionExecutor, RowUnionOutcome
 from elspeth.engine.work_items import WorkItem, WorkItemFactory
+from tests.fixtures.group_bindings import collector_binding
 
 _CONTRACT = SchemaContract(mode="OBSERVED", fields=(), locked=True)
 _NOW = datetime(2026, 7, 3, 12, 0, 0, tzinfo=UTC)
@@ -132,7 +135,7 @@ def _collector_blocked_row(token_id: str, group_id: str, *, adopted_epoch: int =
 class RecordingScheduler:
     """Scheduler fake recording the fenced-verb call sequence."""
 
-    def __init__(self, *, pending: list[TokenWorkItem], adopted: bool = True, losses: list[object] | None = None) -> None:
+    def __init__(self, *, pending: list[TokenWorkItem], adopted: bool = True, losses: list[SimpleNamespace] | None = None) -> None:
         self.pending = pending
         self.adopted = adopted
         self.losses = losses or []
@@ -153,7 +156,9 @@ class RecordingScheduler:
             self.release_contexts.append(dict(release_context))
         return len(tuple(token_ids))
 
-    def list_unadopted_group_losses(self, *, run_id: str) -> list[object]:
+    def list_unadopted_group_losses(
+        self, *, run_id: str, verify_lineage: bool = False, bindings: GroupBindingView | None = None
+    ) -> list[object]:
         return list(self.losses)
 
     def adopt_group_losses(self, **kwargs: object) -> None:
@@ -162,6 +167,11 @@ class RecordingScheduler:
     def database_now(self) -> datetime:
         """The Landscape database clock the engine measures hold ages against (ADR-047): the fake's stamp instant."""
         return _NOW
+
+    def list_group_losses(
+        self, *, run_id: str, closer_names: frozenset[str], group_id: str, verify_lineage: bool, frame_kind: FrameKind
+    ) -> list[SimpleNamespace]:
+        return [loss for loss in self.losses if loss.closer_name in closer_names and loss.group_id == group_id]
 
 
 class RecordingAggregationExecutor:
@@ -210,6 +220,9 @@ class RecordingCoalesceExecutor:
 
     def notify_branch_lost(self, **kwargs: object) -> CoalesceOutcome | None:
         return None
+
+    def closed_by_failure(self, coalesce_name: str, fork_group_id: str) -> bool:
+        return False
 
 
 class RecordingRowUnionExecutor:
@@ -268,7 +281,10 @@ def _make_coordinator(
     scheduler: RecordingScheduler,
     aggregation_executor: RecordingAggregationExecutor | None = None,
     coalesce_executor: RecordingCoalesceExecutor | None = None,
+    coalesce_branches: tuple[str, ...] = ("a", "b"),
+    coalesce_policy: str = "require_all",
     row_union_executor: RecordingRowUnionExecutor | None = None,
+    row_union_branches: tuple[str, ...] = ("control", "treatment"),
     collector_executor: object | None = None,
     nav: FakeNav | None = None,
     live_holds: dict[str, _LiveBarrierHold] | None = None,
@@ -327,6 +343,7 @@ def _make_coordinator(
         failure_reason: str,
         child_items: list[WorkItem],
         losses_ride_claim: bool,
+        resume_recorded_terminals: bool = False,
     ) -> list[RowResult]:
         if settle_failed_coalesce_group_calls is not None:
             settle_failed_coalesce_group_calls.append(
@@ -363,11 +380,45 @@ def _make_coordinator(
         get_max_node_state_attempts=lambda run_id, token_ids: {},
         row_id_for_token=lambda run_id, token_id: "row-1",
     )
+    bindings: list[GroupBinding] = []
+    if coalesce_executor is not None:
+        bindings.append(
+            GroupBinding(
+                kind=FrameKind.FORK,
+                opener_node_id=NodeID("gate::coalesce_fork"),
+                opener_name="coalesce_fork",
+                closer_node_id=NodeID("coalesce-node"),
+                closer_name=_COALESCE,
+                closer_kind=CloserKind.COALESCE,
+                member_roster=coalesce_branches,
+                policy=coalesce_policy,
+            )
+        )
+    if row_union_executor is not None:
+        bindings.append(
+            GroupBinding(
+                kind=FrameKind.FORK,
+                opener_node_id=NodeID("gate::variant_fork"),
+                opener_name="variant_fork",
+                closer_node_id=NodeID("row_union::variant_union"),
+                closer_name="variant_union",
+                closer_kind=CloserKind.ROW_UNION,
+                member_roster=row_union_branches,
+                policy="require_all",
+            )
+        )
+    if collector_executor is not None:
+        bindings.append(
+            collector_binding(
+                opener_node_id=NodeID("explode"), closer_node_id=NodeID("collector::stitch"), closer_name="stitch", policy="best_effort"
+            )
+        )
     return BarrierIntakeCoordinator(
         run_id="run-1",
         scheduler=scheduler,
-        data_flow=SimpleNamespace(record_token_outcome_leader=lambda **kwargs: None),
-        execution=SimpleNamespace(),
+        # These disposition doubles capture terminal writes without persisting them.
+        data_flow=SimpleNamespace(record_token_outcome_leader=lambda **kwargs: None, get_token_outcome=lambda token_id: None),
+        execution=SimpleNamespace(resolve_group_member_token=lambda *, run_id, kind, group_id, member_key: f"tok-{member_key}"),
         barrier_restore_reads=restore_reads,
         aggregation_executor=aggregation_executor or RecordingAggregationExecutor(),
         coalesce_executor=coalesce_executor,
@@ -388,6 +439,7 @@ def _make_coordinator(
         settle_failed_coalesce_group=_settle_failed_coalesce_group,
         record_group_member_terminals=_record_group_member_terminals,
         take_pending_group_losses=_take_pending_group_losses,
+        group_bindings=GroupBindingRegistry(bindings=tuple(bindings)),
         row_union_executor=row_union_executor,
         row_union_node_ids=({RowUnionName("variant_union"): NodeID("row_union::variant_union")} if row_union_executor is not None else {}),
         complete_row_union_fire=lambda **kwargs: None,
@@ -418,7 +470,8 @@ class TestAggregationIntakeOrdering:
         outcome = coordinator.run_intake_pass(_ctx())
 
         assert [d.kind for d in outcome.dispositions] == [BarrierIntakeDispositionKind.HELD]
-        assert outcome.results == []
+        [arrival] = outcome.results
+        assert (arrival.token.token_id, arrival.outcome, arrival.path) == (row.token_id, None, TerminalPath.BUFFERED)
         assert outcome.child_items == []
         # Ordering by construction: open batch -> fenced adopt -> feed memory
         # -> trigger evaluation, all within one intake step.
@@ -453,7 +506,10 @@ class TestAggregationIntakeOrdering:
 
         assert [d.kind for d in outcome.dispositions] == [BarrierIntakeDispositionKind.FLUSH_FIRED]
         assert flush_calls == [(_AGG_NODE, TriggerType.COUNT)]
-        assert len(outcome.results) == 1
+        assert [(r.token.token_id, r.outcome, r.path) for r in outcome.results] == [
+            (row.token_id, None, TerminalPath.BUFFERED),
+            ("tok-flush", TerminalOutcome.SUCCESS, TerminalPath.DEFAULT_FLOW),
+        ]
         assert len(outcome.child_items) == 1
 
     def _shared_log(self, *, should_flush: bool) -> tuple[RecordingScheduler, RecordingAggregationExecutor, list[str], dict]:
@@ -734,7 +790,12 @@ class TestCoalesceIntakeTaxonomy:
         holds = {row.token_id: _LiveBarrierHold(token=arriving, barrier_key=str(_COALESCE), arrived_monotonic=_LIVE_ARRIVAL_MONOTONIC)}
         settle_calls: list[dict[str, object]] = []
         coordinator = _make_coordinator(
-            scheduler=scheduler, coalesce_executor=coalesce, live_holds=holds, settle_failed_coalesce_group_calls=settle_calls
+            scheduler=scheduler,
+            coalesce_executor=coalesce,
+            coalesce_branches=("a", "b", "c"),
+            coalesce_policy="quorum",
+            live_holds=holds,
+            settle_failed_coalesce_group_calls=settle_calls,
         )
 
         outcome = coordinator.run_intake_pass(_ctx())
@@ -876,7 +937,11 @@ class TestRowUnionLossReplay:
                 outcomes_recorded=True,
             )
         )
-        coordinator = _make_coordinator(scheduler=RecordingScheduler(pending=[], losses=[loss]), row_union_executor=row_union)
+        coordinator = _make_coordinator(
+            scheduler=RecordingScheduler(pending=[], losses=[loss]),
+            row_union_executor=row_union,
+            row_union_branches=("control", "treatment_a", "treatment_b"),
+        )
 
         outcome = coordinator.run_intake_pass(_ctx())
 
@@ -958,6 +1023,9 @@ class TestGroupLossReplayAndRestore:
                 notified.append(kwargs)
                 return None
 
+            def closed_by_failure(self, coalesce_name: str, fork_group_id: str) -> bool:
+                return False
+
         loss = SimpleNamespace(
             loss_id="loss-1",
             closer_name="merge",
@@ -967,7 +1035,7 @@ class TestGroupLossReplayAndRestore:
             reason="quarantined",
         )
         scheduler = RecordingScheduler(pending=[], losses=[loss])
-        coordinator = _make_coordinator(scheduler=scheduler, coalesce_executor=_NotifyingCoalesce())
+        coordinator = _make_coordinator(scheduler=scheduler, coalesce_executor=_NotifyingCoalesce(), coalesce_branches=("path_a", "path_b"))
 
         coordinator.run_intake_pass(_ctx())
 
@@ -1250,6 +1318,10 @@ class TestCollectorAdoptionRecovery:
             if reset_error is None:
                 raise
             assert exc is reset_error
+        except OrchestrationInvariantError:
+            scheduler.reset_adoption_marker_to_pending.assert_not_called()
+            collector.restore_from_journal.assert_not_called()
+            raise
         return scheduler, reads, collector
 
     @pytest.mark.parametrize("shape", ("one", "mixed", "zero_holds", "two_groups"))
@@ -1314,12 +1386,15 @@ class TestCollectorAdoptionRecovery:
     @pytest.mark.parametrize("evidence", ("state", "settled", "release", "failure", "terminal", "adopted_loss"))
     def test_holdless_history_is_not_reset(self, evidence: str) -> None:
         row = _collector_blocked_row("tok-first", "group-a")
+        if evidence == "release":
+            with pytest.raises(OrchestrationInvariantError, match="Committed collector residual recovery requires"):
+                self._restore([row], open_ids={}, released_groups=frozenset({"group-a"}))
+            return
         scheduler, _, collector = self._restore(
             [row],
             open_ids={},
             state_tokens=frozenset({row.token_id}) if evidence == "state" else frozenset(),
             settled_groups=frozenset({("collector::stitch", "group-a")}) if evidence == "settled" else frozenset(),
-            released_groups=frozenset({"group-a"}) if evidence == "release" else frozenset(),
             failed_groups=frozenset({("collector::stitch", "group-a")}) if evidence == "failure" else frozenset(),
             terminal_tokens=frozenset({row.token_id}) if evidence == "terminal" else frozenset(),
             adopted_loss_groups=frozenset({("stitch", "group-a")}) if evidence == "adopted_loss" else frozenset(),
@@ -1462,6 +1537,8 @@ class TestRowUnionRecovery:
         scheduler.list_group_losses.assert_called_once_with(
             run_id="run-1",
             closer_names=frozenset({"merge"}),
+            verify_lineage=True,
+            frame_kind=FrameKind.FORK,
         )
 
     def test_intake_pending_row_union_group_is_left_for_next_intake(self) -> None:
@@ -2308,7 +2385,6 @@ class TestRowUnionRecovery:
         assert entries[0].token.resume_attempt_offset == 1
         assert entries[0].state_id == "state-1"
         scheduler.list_group_losses.assert_not_called()
-        row_union.restore_branch_losses.assert_not_called()
 
     def test_fully_adopted_group_commits_released_continuations(self) -> None:
         rows = [

@@ -43,9 +43,24 @@ HTTP(S) address in each row; `url` fixes the absolute address in the node.
 The latter is useful when many rows search the same site. Both use the same
 request-time SSRF validation and IP pinning. A fixed URL is also checked at
 config time without DNS resolution. `blob_fetch` supports the same URL choice.
-A URL containing an ASCII control character (C0 or DEL, including a trailing
-newline or tab) is refused before DNS as a `malformed_url` row error, whatever
-`allowed_origins` says; non-ASCII characters are unaffected.
+
+When either transform reads a malformed URL from `url_field`, it returns a
+non-retryable `validation_failed` row error with `cause: malformed_url`.
+The configured `on_error` route handles the row. No DNS lookup or HTTP request
+occurs for that URL. ELSPETH keeps the original value in the row.
+
+Correct the input before running those rows again.
+
+| If the input contains | How to correct it |
+| --- | --- |
+| Leading or trailing whitespace, tabs, newlines or other ASCII control characters | Remove them. |
+| A space inside a path or query value | Use `%20`. For example, write `https://example.org/annual%20report`. |
+| A backslash as a path separator | Use `/`. Encode a literal backslash in a value as `%5C`. |
+| A literal percent sign or a broken escape | Use `%25` for the percent sign, as in `?progress=75%25`. An escape must have two hexadecimal digits. |
+
+Keep existing valid escapes such as `%20` unchanged. Unicode text in a valid
+URL is accepted. For a search term supplied in its own column, `query_fields`
+handles the encoding.
 
 Set `http.allowed_origins` to restrict the initial URL and every redirect to
 the listed HTTP(S) origins. Matching uses the scheme, hostname, and effective
@@ -93,10 +108,12 @@ header_fields: {Accept-Language: preferred_language}
 The supported names are `Accept`, `Accept-Language`, `User-Agent`, and
 `X-Requested-With` (case-insensitive). Names that control transport, body
 framing, authentication, cookies, or ELSPETH's scraping identity are rejected
-at configuration time. Header values must be nonempty ASCII without control
-characters, at most 1,024 bytes each and 4,096 bytes together. Missing or
-invalid row values fail before DNS. Configured header values are sent unchanged;
-the request audit and telemetry contain only an HMAC fingerprint of each value.
+at configuration time. Fixed and row-supplied values must be nonempty
+printable ASCII with no leading or trailing spaces. Each value can occupy
+up to 1,024 bytes. The full header block, including names and separators,
+can occupy up to 4,096 bytes. Missing or invalid row values fail before DNS.
+ELSPETH sends configured header values unchanged. The request audit and
+telemetry contain only an HMAC fingerprint of each value.
 `ELSPETH_FINGERPRINT_KEY` is required for configured headers in every mode,
 including when `ELSPETH_ALLOW_RAW_SECRETS=true`, so replay and verify distinguish
 different values without exposing them through an unkeyed digest. Do not put
@@ -157,8 +174,10 @@ UTF-8 when none is declared. Supported charsets are UTF-8, ASCII, ISO-8859-1,
 Windows-1252 and UTF-16 variants. `charset_policy: utf8_only` rejects other
 declared charsets. `accepted_mime_types` narrows the response mode to a list of
 exact MIME types. Missing, binary, or unaccepted content types fail the row.
-The HTTP client accepts identity, gzip and deflate transfer encodings, bounds
-encoded and decoded bytes separately, and rejects excessive expansion. Empty,
+The HTTP client accepts identity, gzip and deflate content codings, bounds
+encoded and decoded bytes separately, and rejects excessive expansion. It
+checks each gzip member and applies the decoded byte cap across all members.
+It refuses more than 16 non-identity coding layers. Empty,
 partial (206), no-content (204/205), and 304 responses do not become page
 fingerprints. A 304 cannot be used until conditional content reuse has a
 versioned cache and audit contract.
@@ -290,10 +309,25 @@ joined with newlines. Paginated JSON emits an array of the admitted page
 documents. Paginated XML emits a `pages` element with one `page` child per
 response; each child's text preserves the original XML document. These
 envelopes also apply to a single page, and their size counts against the
-aggregate content limit. Audit metadata records every page and the stop reason.
-Repeated URLs and `max_pages` stop before another fetch; elapsed or aggregate
-limits fail the row. POST pagination and opaque credential or cursor links
-are refused.
+aggregate content limit. Repeated URLs and `max_pages` stop before another
+fetch. Elapsed or aggregate limits fail the row. POST pagination and opaque
+credential or cursor links are refused.
+
+On success, inspect `success_reason.metadata.pagination_pages` and
+`pagination_stop_reason`. A failed page walk records delivered pages under
+`reason.response.pagination_pages`. Each page records its own `stop` and
+`link_evidence`. For example, a page that advertises another page at the
+configured cap records `max_pages`. If a separate aggregate limit fails
+the row, the page keeps its own outcome.
+
+A well-formed `Link` field can contain a previous link the audit record
+cannot retain and a public next link the transform can follow. Each link
+gets either its retained value or a reason such as
+`not_retained.capability_query`. Multiple next targets stop pagination.
+A parameter other than `rel`, and a relation the reader does not know, are
+ignored: the record leaves out their text and has `not-retained` in its place.
+A link with an `anchor` belongs to another page and is not followed. Exact
+replay requires every other part of the header to be retained.
 
 ### Unavailable authenticated and browser execution
 

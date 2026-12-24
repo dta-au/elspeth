@@ -24,8 +24,7 @@ from uuid import uuid4
 
 from sqlalchemy import Engine, func, select
 
-from elspeth.contracts.composer_audit import ToolArgumentErrorCategory
-from elspeth.contracts.trust_boundary import trust_boundary
+from elspeth.contracts.composer_effect_receipts import EffectArgumentsDigest
 from elspeth.web.composer.protocol import (
     COMPOSER_BUG_REPORT_MAX_BYTES,
     COMPOSER_BUG_REPORT_TOO_LARGE_ACTUAL_TYPE,
@@ -46,8 +45,9 @@ from elspeth.web.composer.tools._common import (
     ToolResult,
     _discovery_result,
     _failure_result,
-    _validate_mutation_arguments,
 )
+from elspeth.web.composer.tools.binding import bind_arguments
+from elspeth.web.composer.tools.blob_mutation_responses import REPORT_COMPOSER_BUG_RESPONSE
 from elspeth.web.composer.tools.blobs import (
     _blob_creation_provenance,
     _persist_prepared_blob_create,
@@ -153,32 +153,19 @@ def _report_content(observations: Mapping[str, str], state: CompositionState, co
     return json.dumps(document, ensure_ascii=False, indent=2)
 
 
-@trust_boundary(
-    tier=3,
-    source="LLM composer tool-call arguments (report_composer_bug)",
-    source_param="arguments",
-    suppresses=(),
-    invariant=(
-        "raises ToolArgumentError when the arguments do not conform to ReportComposerBugArgumentsModel or the "
-        "rendered report exceeds COMPOSER_BUG_REPORT_MAX_BYTES; writes nothing in either case and never truncates or coerces"
-    ),
-    test_ref="tests/unit/web/composer/test_report_composer_bug.py::test_handler_refuses_malformed_or_oversize_arguments_without_writing",
-    test_fingerprint="01a93774a9f83313b9c8d02eaeff0c3f3df5c629fcd1f050e73d55cbb3240369",
-)
 def _execute_report_composer_bug(
-    arguments: dict[str, object],
+    report: ReportComposerBugArgumentsModel,
     state: CompositionState,
     context: ToolContext,
 ) -> ToolResult:
     """Save one suspected-mismatch report as a session file; never touch the pipeline."""
-    report = _validate_mutation_arguments(ReportComposerBugArgumentsModel, arguments, "report_composer_bug arguments")
     content = _report_content(_report_observations(report), state, context)
     if len(content.encode("utf-8")) > COMPOSER_BUG_REPORT_MAX_BYTES:
         raise ToolArgumentError(
             argument="report_composer_bug arguments",
             expected=COMPOSER_BUG_REPORT_TOO_LARGE_EXPECTATION,
             actual_type=COMPOSER_BUG_REPORT_TOO_LARGE_ACTUAL_TYPE,
-            category=ToolArgumentErrorCategory.SEMANTIC_RULE,
+            code="semantic_rule",
         )
 
     session_engine = context.session_engine
@@ -213,6 +200,14 @@ def _execute_report_composer_bug(
         prepared,
         session_engine=session_engine,
         session_id=session_id,
+        origin=context.require_effect_origin(),
+        effect_arguments=EffectArgumentsDigest.report_composer_bug(
+            summary=report.summary,
+            expected_behavior=report.expected_behavior,
+            observed_behavior=report.observed_behavior,
+            guidance_reference=report.guidance_reference,
+            related_tool=report.related_tool,
+        ),
         max_blob_storage_per_session_bytes=context.max_blob_storage_per_session_bytes,
         session_operation_context=context.session_operation_context,
         session_operation_authority=context.session_operation_authority,
@@ -224,7 +219,8 @@ def _execute_report_composer_bug(
 
 _REPORT_COMPOSER_BUG_DECLARATION: Final = ToolDeclaration(
     name="report_composer_bug",
-    handler=_execute_report_composer_bug,
+    response_contract=REPORT_COMPOSER_BUG_RESPONSE,
+    binding=bind_arguments(ReportComposerBugArgumentsModel, _execute_report_composer_bug, label="report_composer_bug arguments"),
     kind=ToolKind.BLOB_MUTATION,
     blob_store_only=True,
     description=(
@@ -242,7 +238,8 @@ _REPORT_COMPOSER_BUG_DECLARATION: Final = ToolDeclaration(
         f"The saved report is at most {COMPOSER_BUG_REPORT_MAX_BYTES:,} bytes of UTF-8 JSON. "
         "State factual observations only, and quote document content only where the mismatch needs it. "
         "Name error codes, describe error messages in your own words, and never paste tokens, keys, passwords "
-        "or connection strings: credential-shaped text ends the whole turn."
+        "or connection strings. A known key format, a private key, or an address with a login or a credential "
+        "parameter ends the whole turn; the report keeps any other text as you wrote it."
     ),
     json_schema={
         "type": "object",

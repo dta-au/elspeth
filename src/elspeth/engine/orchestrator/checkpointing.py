@@ -163,12 +163,13 @@ class CheckpointCoordinator:
         self,
         *,
         coordination_token: CoordinationToken,
-        barrier_scalars: BarrierScalars | None,
-    ) -> None:
-        """Create checkpoint if configured.
+        barrier_scalars_source: BarrierScalarsSource | None,
+    ) -> bool:
+        """Count one durably written token, and create a checkpoint when it is due.
 
-        Called after a token has been durably written to its terminal sink.
-        The checkpoint represents a durable progress marker.
+        Returns whether a checkpoint was created. The caller asks for the
+        tokens of one output write until one is created, and only counts the
+        others with :meth:`_count_written_token`.
 
         IMPORTANT: Checkpoints are created AFTER sink writes, not during
         the main processing loop. This ensures the checkpoint represents
@@ -177,23 +178,21 @@ class CheckpointCoordinator:
         Args:
             coordination_token: The run's current leader token; the run
                 being checkpointed is ``coordination_token.run_id``.
-            barrier_scalars: Composed barrier scalars from the live executors
-                (``processor.get_barrier_scalars()``, F1 Task 2.4). Passed to
-                ``create_checkpoint`` unconditionally — the manager serializes
-                NULL when ``has_state`` is False.
+            barrier_scalars_source: Supplies the live executors' barrier state
+                when this token is due for a checkpoint.
 
         F1: only scalar barrier metadata is persisted; buffered tokens live in
         journal BLOCKED rows.
         """
         gate = self._checkpoint_gate(action="checkpoint")
         if gate is None:
-            return
+            return False
         config, manager, graph = gate
 
-        self._sequence_number += 1
+        self._count_written_token()
 
         # RuntimeCheckpointConfig.frequency is an int:
-        # - 1 = every_row
+        # - 1 = every_row, so at the first row of each write
         # - 0 = aggregation_only
         # - N = every N rows
         frequency = config.frequency
@@ -210,16 +209,23 @@ class CheckpointCoordinator:
         elif frequency > 1:
             should_checkpoint = (self._sequence_number % frequency) == 0  # every_n
 
-        if should_checkpoint:
-            manager.create_checkpoint(
-                draft=self._build_checkpoint_draft(
-                    coordination_token=coordination_token,
-                    sequence_number=self._sequence_number,
-                    barrier_scalars=barrier_scalars,
-                    graph=graph,
-                ),
+        if not should_checkpoint:
+            return False
+        barrier_scalars = barrier_scalars_source.get_barrier_scalars() if barrier_scalars_source is not None else None
+        manager.create_checkpoint(
+            draft=self._build_checkpoint_draft(
                 coordination_token=coordination_token,
-            )
+                sequence_number=self._sequence_number,
+                barrier_scalars=barrier_scalars,
+                graph=graph,
+            ),
+            coordination_token=coordination_token,
+        )
+        return True
+
+    def _count_written_token(self) -> None:
+        """Advance the sequence for a token whose output is durable. ``every_n`` counts these."""
+        self._sequence_number += 1
 
     def make_checkpoint_after_sink_factory(
         self,
@@ -229,9 +235,9 @@ class CheckpointCoordinator:
     ) -> _CheckpointFactory:
         """Create a per-sink checkpoint-PROGRESS callback factory.
 
-        Returns a factory that, given a sink_node_id, produces a callback
-        invoked after each token is durably written to that sink. The callback
-        records checkpoint progress ONLY — scheduler terminalization used to
+        Returns a factory that, given a sink_node_id, produces the callback of
+        ONE output write, invoked for each token once the write is durable. The
+        callback records checkpoint progress ONLY — scheduler terminalization used to
         share this callback but is now a separate lifecycle composed at the
         sink-write call site (``SinkFlushCoordinator.flush_and_write_sinks``,
         elspeth-107a29d02e). Used by both the normal execution path and resume.
@@ -247,33 +253,49 @@ class CheckpointCoordinator:
         coordinator = self
 
         class CheckpointProgressCallback:
-            """Record checkpoint progress after each durable sink write.
+            """Record checkpoint progress of one durable output write, at most once.
+
+            A checkpoint does not say which rows are done: the recorded write,
+            the outcomes and the work items do. It holds the barrier scalars
+            and the run-start topology hash, and no row is processed between
+            two calls, so a second checkpoint of the same write would differ
+            from the first only in its number, at the price of one synced
+            commit per row. It is made at the first token that is due, not
+            after the last, so the trigger times of an open batch are safe as
+            early as possible.
 
             One of the two lifecycles that used to share the post-sink callback
             (elspeth-107a29d02e); the scheduler-terminalization sibling lives in
-            sink_flush.py. Progress checkpoints are created eagerly per call, so
+            sink_flush.py. The progress checkpoint is created inside a call, so
             ``flush`` is a no-op — the explicit flush boundary exists only to
             satisfy the :class:`CheckpointAfterSinkCallback` protocol shared with
             the batched terminalization callback.
             """
 
+            def __init__(self) -> None:
+                self._recorded = False
+
             def __call__(self, token: TokenInfo) -> None:
                 # token identity is not needed for checkpoint progress (it was
                 # only consumed by the terminalization lifecycle, now split out).
                 del token
-                coordinator.maybe_checkpoint(
+                if self._recorded:
+                    coordinator._count_written_token()
+                    return
+                self._recorded = coordinator.maybe_checkpoint(
                     coordination_token=coordination_token,
-                    barrier_scalars=barrier_scalars_source.get_barrier_scalars(),
+                    barrier_scalars_source=barrier_scalars_source,
                 )
 
             def flush(self) -> None:
-                # Progress checkpoints are written eagerly per call; nothing is
+                # The progress checkpoint is written inside a call; nothing is
                 # batched, so there is no deferred work to flush.
                 return
 
         def factory(sink_node_id: str) -> CheckpointAfterSinkCallback:
             # sink_node_id is the factory's per-sink discriminator; the callback
-            # itself no longer persists a per-sink anchor (F2).
+            # itself no longer persists a per-sink anchor (F2). A new callback
+            # each time: SinkFlushCoordinator asks once for every output write.
             del sink_node_id
             return CheckpointProgressCallback()
 

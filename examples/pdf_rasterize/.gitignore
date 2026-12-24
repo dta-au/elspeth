@@ -3,5 +3,3 @@ output/*
 !output/.gitkeep
 runs/*
 !runs/.gitkeep
-payloads/*
-!payloads/.gitkeep

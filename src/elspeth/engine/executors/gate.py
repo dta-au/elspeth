@@ -1,13 +1,10 @@
 """GateExecutor - wraps config-driven gates with audit recording and routing."""
 
-import logging
 import time
 from collections.abc import Mapping
 from dataclasses import dataclass
 from types import MappingProxyType
 from typing import TYPE_CHECKING
-
-import structlog
 
 from elspeth.contracts import (
     ConfigGateErrorReason,
@@ -23,21 +20,21 @@ from elspeth.contracts import (
     TokenInfo,
     error_edge_label,
 )
+from elspeth.contracts.audit import NodeAttempt
 from elspeth.contracts.enums import (
     NodeStateStatus,
     RoutingMode,
 )
 from elspeth.contracts.errors import OrchestrationInvariantError
 from elspeth.contracts.node_state_context import GateEvaluationContext
-from elspeth.contracts.plugin_context import PluginContext
+from elspeth.contracts.pending_decision import PendingDecisionKind, PendingDecisionRef
+from elspeth.contracts.plugin_context import PluginContext, plugin_context_scope
 from elspeth.contracts.types import NodeID, StepResolver
 from elspeth.core.config import GateSettings
 from elspeth.core.expression_parser import (
     ExpressionEvaluationError,
     ExpressionEvaluationKind,
     ExpressionParser,
-    ExpressionSecurityError,
-    ExpressionSyntaxError,
 )
 from elspeth.core.landscape.execution_repository import ExecutionRepository
 from elspeth.engine.executors.state_guard import NodeStateGuard
@@ -46,10 +43,6 @@ from elspeth.engine.spans import SpanFactory
 
 if TYPE_CHECKING:
     from elspeth.engine.tokens import TokenManager
-
-logger = logging.getLogger(__name__)
-slog = structlog.get_logger(__name__)
-
 
 _HANDLED_GATE_EVALUATION_ERRORS: Mapping[ExpressionEvaluationKind, str] = MappingProxyType(
     {
@@ -276,7 +269,9 @@ class GateExecutor:
         Raises:
             MissingEdgeError: If routing refers to an unregistered edge
             ValueError: If condition result doesn't match any route label
-            RuntimeError: If fork destination without token_manager
+            OrchestrationInvariantError: If a fork lacks branches or a token manager
+            ExpressionEvaluationError: If evaluation fails and on_error is unset
+            TypeError: If the result is neither a bool nor a string
         """
         # Resolve step position from node_id (injected StepResolver)
         step = self._step_resolver(NodeID(node_id))
@@ -285,13 +280,11 @@ class GateExecutor:
         # Landscape stores raw dicts, not PipelineRow objects
         input_dict = token.row_data.to_dict()
 
-        # Set ctx.contract for plugins that use fallback access (dual-name resolution)
-        ctx.contract = token.row_data.contract
-
         # NodeStateGuard guarantees the node state reaches terminal status.
         # If any unhandled exception occurs before guard.complete() is called,
         # the guard auto-completes the state as FAILED in __exit__.
         with (
+            plugin_context_scope(ctx, contract=token.row_data.contract),
             self._spans.gate_span(
                 gate_config.name,
                 node_id=node_id,
@@ -305,7 +298,7 @@ class GateExecutor:
                 member_token=ctx.require_member_token(),
                 step_index=step,
                 input_data=input_dict,
-                attempt=token.resume_attempt_offset + attempt_offset,
+                attempt=NodeAttempt.begins_claim(token.resume_attempt_offset + attempt_offset),
                 resume_checkpoint_id=token.resume_checkpoint_id,
                 auto_fail_phase="gate_evaluation_routing",
             ) as guard,
@@ -341,6 +334,7 @@ class GateExecutor:
                     reason=error_reason,
                 )
 
+                pending_decision = None
                 if on_error != "discard":
                     try:
                         edge_id = self._error_edge_ids[NodeID(node_id)]
@@ -349,13 +343,14 @@ class GateExecutor:
                             f"Gate '{node_id}' has on_error={on_error!r} but no DIVERT edge registered. "
                             "DAG construction should have created an __error_{name}__ edge."
                         ) from missing_edge
-                    self._execution.record_routing_event(
+                    event = self._execution.record_routing_event(
                         member_token=ctx.require_member_token(),
                         state_id=guard.state_id,
                         edge_id=edge_id,
                         mode=RoutingMode.DIVERT,
                         reason=error_reason,
                     )
+                    pending_decision = PendingDecisionRef(PendingDecisionKind.GATE_DIVERT, event.event_id)
 
                 guard.complete(
                     NodeStateStatus.FAILED,
@@ -382,10 +377,8 @@ class GateExecutor:
                     sink_name=on_error if on_error != "discard" else None,
                     discarded=on_error == "discard",
                     error=failure,
+                    pending_decision=pending_decision,
                 )
-            except (ExpressionSecurityError, ExpressionSyntaxError):
-                duration_ms = (time.perf_counter() - start) * 1000
-                raise
 
             # Convert evaluation result to route label
             if isinstance(eval_result, bool):

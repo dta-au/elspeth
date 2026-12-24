@@ -28,7 +28,7 @@ from pathlib import Path
 from typing import TypedDict
 from uuid import UUID
 
-from sqlalchemy import Engine, create_engine, text
+from sqlalchemy import Engine, text
 
 from ._acceptance_common.compatibility_gate import compatibility_record_gate
 from ._acceptance_common.compatibility_gate import main as _compatibility_gate_main
@@ -71,6 +71,7 @@ from ._azure_container_apps_acceptance.controller import (
     RoleRevocationPartition,
     SqlReader,
     SqlSession,
+    create_postgres_engine,
     label_url,
     require_even_label_split,
 )
@@ -198,7 +199,7 @@ def _required_env(env: Mapping[str, str], name: str) -> str:
 
 
 def _engine(env: Mapping[str, str], name: str) -> Engine:
-    return create_engine(_required_env(env, name), pool_pre_ping=True)
+    return create_postgres_engine(_required_env(env, name), variable_name=name)
 
 
 def _session_factory(engine: Engine) -> Callable[[], SqlSession]:
@@ -359,6 +360,7 @@ class AcceptanceErrorEnvelope(TypedDict, total=False):
     """The closed operator envelope: class name, a closed code or static check name, the step; never content."""
 
     error_class: str
+    database_url_reason: str
     step: str | None
     check: str
     missing: list[str]
@@ -370,6 +372,8 @@ def acceptance_error_envelope(exc: BaseException) -> AcceptanceErrorEnvelope:
     envelope: AcceptanceErrorEnvelope = {"error_class": type(exc).__name__, "step": current_acceptance_step()}
     if isinstance(exc, AcceptanceCheckError):
         envelope["check"] = exc.check
+        if exc.database_url_reason is not None:
+            envelope["database_url_reason"] = exc.database_url_reason.value
         if exc.missing:
             envelope["missing"] = sorted(exc.missing)
         return envelope

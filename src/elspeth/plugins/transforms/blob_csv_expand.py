@@ -12,12 +12,14 @@ from typing import Any, Literal, cast
 from pydantic import Field, field_validator, model_validator
 
 from elspeth.contracts import Determinism
+from elspeth.contracts.batch_runtime import TimeBoundedCall
 from elspeth.contracts.contexts import LifecycleContext, TransformContext
 from elspeth.contracts.contract_propagation import narrow_contract_to_output
 from elspeth.contracts.errors import FrameworkBugError, TransformErrorReason
+from elspeth.contracts.evidence_fields_complete import CompleteFields
 from elspeth.contracts.freeze import freeze_fields
 from elspeth.contracts.payload_store import IntegrityError, PayloadNotFoundError
-from elspeth.contracts.plugin_assistance import PluginAssistance
+from elspeth.contracts.plugin_assistance import ComposerHint, PluginAssistance
 from elspeth.contracts.schema import FieldDefinition, SchemaConfig
 from elspeth.contracts.schema_contract import PipelineRow
 from elspeth.plugins.infrastructure.base import BaseTransform
@@ -28,6 +30,7 @@ from elspeth.plugins.infrastructure.config_base import (
     TextEncoding,
     TransformDataConfig,
 )
+from elspeth.plugins.infrastructure.local_work import local_call_seconds
 from elspeth.plugins.infrastructure.results import TransformResult
 from elspeth.plugins.infrastructure.schema_factory import create_schema_from_config
 from elspeth.plugins.infrastructure.text_decoding import decoding_codec
@@ -229,9 +232,10 @@ def _source_identity(loaded: _CSVSourceText) -> dict[str, object]:
 
 
 class _BlobCSVParseError(Exception):
-    def __init__(self, reason: TransformErrorReason) -> None:
-        super().__init__(str(reason))
+    def __init__(self, reason: TransformErrorReason, *, complete_fields: CompleteFields | None = None) -> None:
+        super().__init__(reason["reason"])
         self.reason = reason
+        self.complete_fields = complete_fields
 
 
 def _csv_error_reason(reason: str, **details: object) -> TransformErrorReason:
@@ -284,7 +288,7 @@ def _build_blob_csv_output_schema_config(schema_config: SchemaConfig, cfg: BlobC
     )
 
 
-class BlobCSVExpand(BaseTransform):
+class BlobCSVExpand(BaseTransform, TimeBoundedCall):
     """Parse a CSV blob and emit one output row per CSV data row."""
 
     # blob_ref_field is the INPUT column ("Input field containing a payload-store
@@ -293,7 +297,7 @@ class BlobCSVExpand(BaseTransform):
     name = "blob_csv_expand"
     determinism = Determinism.IO_READ
     plugin_version = "2.0.0"
-    source_file_hash: str | None = "sha256:92ce0032bdc9635e"
+    source_file_hash: str | None = "sha256:d3596c3023822ba6"
     config_model = BlobCSVExpandConfig
     usage_when_to_use: str = (
         "Use when each input row carries a payload-store reference to a CSV blob and you need to "
@@ -397,10 +401,22 @@ class BlobCSVExpand(BaseTransform):
                 issue_code=None,
                 summary="Expand a payload-store CSV blob into one output row per CSV data row while preserving upstream fields.",
                 composer_hints=(
-                    "Use blob_csv_expand after blob_fetch or another transform that emits a payload-store blob_ref.",
-                    "The upstream URL or document id field is preserved on every emitted row for disambiguation.",
-                    "CSV headers are normalized like the csv source; use columns for headerless blobs and field_mapping for overrides.",
-                    "If a CSV column collides with an existing input field such as url, rename upstream or use field_mapping before expanding.",
+                    ComposerHint(
+                        "Use blob_csv_expand after blob_fetch or another transform that emits a payload-store blob_ref.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        "The upstream URL or document id field is preserved on every emitted row for disambiguation.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        "CSV headers are normalized like the csv source; use columns for headerless blobs and field_mapping for overrides.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        "If a CSV column collides with an existing input field such as url, rename upstream or use field_mapping before expanding.",
+                        requires_tools=frozenset(),
+                    ),
                 ),
             )
         return None
@@ -472,6 +488,10 @@ class BlobCSVExpand(BaseTransform):
                 raise FrameworkBugError("BlobCSVExpand requires payload_store — orchestrator must configure it before on_start().")
             self._payload_store = ctx.payload_store
 
+    @property
+    def longest_call_seconds(self) -> float:
+        return local_call_seconds(input_bytes=self._max_blob_bytes, output_rows=self._max_output_rows)
+
     def process(self, row: PipelineRow, ctx: TransformContext) -> TransformResult:
         del ctx
         base = row.to_dict()
@@ -479,7 +499,7 @@ class BlobCSVExpand(BaseTransform):
             loaded = self._load_csv_text(row)
             parsed = self._parse_csv(loaded, base_fields=frozenset(base))
         except _BlobCSVParseError as exc:
-            return TransformResult.error(exc.reason, retryable=False)
+            return TransformResult.error(exc.reason, retryable=False, complete_fields=exc.complete_fields)
 
         # Drop the consumed source document AFTER parsing, and after the
         # collision check has seen it: the emitted rows must not carry the whole
@@ -760,19 +780,21 @@ class BlobCSVExpand(BaseTransform):
             raise _BlobCSVParseError(_csv_error_reason("csv_config_error", **identity, error=str(exc))) from exc
 
         headers = tuple(field_resolution.final_headers)
-        collisions = sorted(base_fields & set(headers))
-        if self._include_row_index and self._row_index_field in base_fields:
-            collisions.append(self._row_index_field)
-        if self._include_row_index and self._row_index_field in headers:
-            collisions.append(self._row_index_field)
-        if collisions:
+        index_fields = frozenset({self._row_index_field}) if self._include_row_index else frozenset()
+        collisions = CompleteFields.collisions(
+            declared=index_fields.union(headers),
+            # A header spelled like the row index collides with this transform's own field.
+            available=base_fields | index_fields.intersection(headers),
+        )
+        if collisions is not None:
             raise _BlobCSVParseError(
                 _csv_error_reason(
                     "field_collision",
                     **identity,
-                    fields=sorted(set(collisions)),
+                    fields=list(collisions.names),
                     error="CSV output fields collide with existing input fields",
-                )
+                ),
+                complete_fields=collisions,
             )
 
         expected_count = len(headers)

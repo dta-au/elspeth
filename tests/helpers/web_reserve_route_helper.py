@@ -7,6 +7,8 @@ import inspect
 import json
 import types
 
+from tests.helpers.web_reserve_reviewed_outlines import reviewed_outline_failures
+
 HELPERS = "src/elspeth/web/sessions/routes/_helpers.py"
 TURN = "src/elspeth/web/sessions/composer_turn.py"
 HANDLERS = ("_handle_convergence_error", "_handle_plugin_crash", "_handle_runtime_preflight_failure")
@@ -87,10 +89,10 @@ def code_for(tree, owners):
 
 
 GRAMMARS = {
-    "_handle_convergence_error": "829a9f5cde2707ab04fb6a898a6a9e267246373a30f6f27a13974dda48f81058",
-    "_handle_plugin_crash": "c0345259ed743d014249dfc660177a0f614e7d48572bd85107b2dbf1cc33aa25",
-    "_handle_runtime_preflight_failure": "fd3578fce1748f626a5c0e09fab7f7f60f15c1e8ee0e8c950f580c378f553865",
-    "_run_composer_turn": "9a4df71b595da0af1df4f12320e674fece9f22e063b3c6a2a3477c9c59ae388a",
+    "_handle_convergence_error": "9e12f23964ad54ac563864d41e85be57c01af20dd130bcce3e1464f73e15a07d",
+    "_handle_plugin_crash": "40972d10e55958ef46a399227acce4b7051a2ada2d002ca9c470c64092e920c4",
+    "_handle_runtime_preflight_failure": "05d407fe6c105ba54eaafe2fa12dc501ccfc8215746902d3180c4a9c6653c79d",
+    "_run_composer_turn": "f6cd1bba1285bba6088ef9ff4ef7a5890ed4bd52c135f754005651e9f13f12a6",
 }
 IMPORT_GRAMMARS = {
     "src/elspeth/web/sessions/routes/_helpers.py|elspeth.web.required_work": "24c410aedf7d87072b30e0483a70191b9729d6d67166d1ef15b55ff0013b5199",
@@ -192,6 +194,8 @@ def _route1_local_contracts(units):
             )
             receipt["selected_definitions"].append((path, id(function)))
             selected[name] = function
+    if not failures:
+        failures.extend(reviewed_outline_failures("route helpers", selected))
     if failures:
         return (failures, receipt)
     for name in HANDLERS:
@@ -255,7 +259,7 @@ def _route1_local_contracts(units):
 
 
 WRAPPER_GRAMMARS = {
-    "_required_audit": "0eabd9b2c616c3c1d8f88c3e88eb90473f06bda2f5dca5ff1035411e3cc0d1a3",
+    "_required_audit": "e50654c29de2338935e22a293612577a4d061f28fde897251b2defe70ca3e058",
     "_join_freeform_owned_task": "a54704223659523840dc2a5d36040a795313f7043f66475e17b8d49486bb4040",
 }
 

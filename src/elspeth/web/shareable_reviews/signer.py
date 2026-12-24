@@ -6,11 +6,8 @@ NOT a reuse of the exporter's API. The exporter signs Tier-1 audit records
 (dict-keyed payloads with a ``signature`` key inserted alongside the data);
 this signer produces a URL-safe self-contained capability token.
 
-The signed envelope encodes ``(version, session_id, state_id, expires_at,
-nonce_hex, payload_digest, created_by_user_id)`` so verification is
-schema-free: signature math alone is authoritative. ``payload_digest`` is the
-content-address of the snapshot blob in the payload store — tampering with
-either the token fields OR the blob is detected on resolve.
+The signed envelope authenticates one exact dedicated SHARE grant and its
+snapshot. Resolution also requires a live grant and a bounded read pin.
 
 Threat-model discipline:
 
@@ -29,9 +26,7 @@ Threat-model discipline:
 * The payload version is a closed constant; unknown versions reject (no
   silent forward-compat).
 
-Rotating the signing key invalidates EVERY outstanding token — there is no
-dual-key acceptance window in v1. Documented behaviour; recovery is "re-issue
-the affected links."
+Rotating the signing key invalidates every outstanding token.
 
 Layer: L3 (web application).
 """
@@ -44,15 +39,14 @@ import hashlib
 import hmac
 import json
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Final
 from uuid import UUID
 
-# Closed enum: the v1 envelope schema. Bumping this requires landing a new
-# signer version side-by-side; do NOT alter v1 verify semantics in place.
-# Adjacent forward-compat concern: key rotation tooling is out of scope —
-# rotating the signing key invalidates EVERY outstanding token.
-_PAYLOAD_VERSION: Final[int] = 1
+from elspeth.contracts.payload_identity import HolderKey, PayloadHolderKind, PayloadLedgerError, ShareGrant
+from elspeth.core.payload_ledger.provisioning import SHARE_NAMESPACE
+
+SHARE_TOKEN_VERSION: Final[int] = 2
 
 # HMAC-SHA256 emits a 32-byte digest. The envelope appends the raw bytes.
 _SIGNATURE_BYTES: Final[int] = 32
@@ -96,7 +90,8 @@ class ShareTokenPayload:
 
     Field semantics:
 
-    * ``version`` — closed enum; only ``1`` is accepted in v1.
+    * ``version`` — only the current grant-bearing shape is accepted.
+    * ``grant`` — exact holder, scope, namespace and immutable expiry ceiling.
     * ``session_id`` / ``state_id`` — composition session and state the
       reviewer can inspect via the shared route.
     * ``created_at`` — when the token was minted (wall-clock at issuance).
@@ -118,6 +113,7 @@ class ShareTokenPayload:
     """
 
     version: int
+    grant: ShareGrant
     session_id: UUID
     state_id: UUID
     created_at: datetime
@@ -137,6 +133,12 @@ class ShareTokenPayload:
         """
         d = {
             "version": self.version,
+            "grant_id": self.grant.holder.holder_id,
+            "grant_generation": self.grant.holder.generation,
+            "grant_namespace": self.grant.namespace,
+            "grant_scope": self.grant.scope,
+            "grant_hash": self.grant.grant_hash,
+            "grant_expires_at": self.grant.expires_at.isoformat(),
             "session_id": str(self.session_id),
             "state_id": str(self.state_id),
             "created_at": self.created_at.isoformat(),
@@ -216,11 +218,26 @@ class ShareTokenSigner:
             raise InvalidToken("signature mismatch")
         try:
             payload_dict = json.loads(body)
-        except json.JSONDecodeError as exc:
+        except ValueError as exc:
             raise InvalidToken("payload decode failed") from exc
+        if type(payload_dict) is not dict:
+            raise InvalidToken("payload shape mismatch")
         try:
+            version = payload_dict["version"]
+            if type(version) is not int or version != SHARE_TOKEN_VERSION:
+                raise InvalidToken("unsupported version")
+            if type(payload_dict["session_id"]) is not str or type(payload_dict["state_id"]) is not str:
+                raise InvalidToken("payload shape mismatch")
+            grant = ShareGrant(
+                namespace=payload_dict["grant_namespace"],
+                holder=HolderKey(PayloadHolderKind.SHARE, payload_dict["grant_id"], payload_dict["grant_generation"]),
+                scope=payload_dict["grant_scope"],
+                grant_hash=payload_dict["grant_hash"],
+                expires_at=datetime.fromisoformat(payload_dict["grant_expires_at"]),
+            )
             payload = ShareTokenPayload(
-                version=payload_dict["version"],
+                version=version,
+                grant=grant,
                 session_id=UUID(payload_dict["session_id"]),
                 state_id=UUID(payload_dict["state_id"]),
                 created_at=datetime.fromisoformat(payload_dict["created_at"]),
@@ -229,10 +246,23 @@ class ShareTokenSigner:
                 payload_digest=payload_dict["payload_digest"],
                 created_by_user_id=payload_dict["created_by_user_id"],
             )
-        except (KeyError, ValueError, TypeError) as exc:
+        except (KeyError, ValueError, TypeError, PayloadLedgerError) as exc:
             raise InvalidToken("payload shape mismatch") from exc
-        if payload.version != _PAYLOAD_VERSION:
-            raise InvalidToken(f"unsupported version {payload.version}")
-        if payload.expires_at < datetime.now(UTC):
+        if (
+            grant.namespace != SHARE_NAMESPACE
+            or grant.scope not in ("inspect", "import")
+            or payload.payload_digest != f"sha256:{grant.grant_hash}"
+            or type(payload.created_by_user_id) is not str
+            or not payload.created_by_user_id
+            or type(payload.nonce_hex) is not str
+            or len(payload.nonce_hex) != 32
+            or any(c not in "0123456789abcdef" for c in payload.nonce_hex)
+            or payload.created_at.utcoffset() != timedelta(0)
+            or payload.expires_at.utcoffset() != timedelta(0)
+            or not payload.created_at < payload.expires_at <= grant.expires_at
+            or payload.to_canonical_json() != body
+        ):
+            raise InvalidToken("payload shape mismatch")
+        if payload.expires_at <= datetime.now(UTC):
             raise InvalidToken("token expired")
         return payload

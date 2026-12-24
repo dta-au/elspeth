@@ -36,6 +36,7 @@ from hypothesis import assume, given, settings
 from hypothesis import strategies as st
 
 from elspeth.contracts import Checkpoint, Determinism, NodeType, RunStatus
+from elspeth.contracts.rate_limit import NO_RATE_LIMIT_REGISTRY
 from elspeth.core.canonical import stable_hash
 from elspeth.core.checkpoint import CheckpointCompatibilityValidator, CheckpointManager
 from elspeth.core.dag import ExecutionGraph
@@ -123,6 +124,7 @@ def setup_checkpoint_prerequisites(
                 started_at=now,
                 config_hash=fake_sha256("test-config-hash"),
                 settings_json="{}",
+                rate_limit_policy_json=NO_RATE_LIMIT_REGISTRY.to_json(),
                 canonical_version="sha256-rfc8785-v1",
                 status=RunStatus.RUNNING,
                 openrouter_catalog_sha256="0" * 64,

@@ -23,6 +23,7 @@ from typer.testing import CliRunner
 
 from elspeth.config_loading import load_settings_from_yaml_string
 from elspeth.contracts import FrameworkBugError, RunStatus, TerminalOutcome, TerminalPath
+from elspeth.contracts.config.runtime import RuntimeRateLimitConfig
 from elspeth.contracts.coordination import WorkerMembershipToken
 from elspeth.contracts.plugin_context import PluginContext
 from elspeth.contracts.scheduler import SchedulerEventType, TokenWorkStatus
@@ -30,6 +31,7 @@ from elspeth.contracts.session_operation import SessionOperationKind
 from elspeth.core.config import RateLimitSettings
 from elspeth.core.landscape import LandscapeDB
 from elspeth.core.landscape.factory import RecorderFactory
+from elspeth.core.landscape.run_coordination_repository import RunCoordinationRepository
 from elspeth.core.landscape.scheduler_repository import TokenSchedulerRepository
 from elspeth.core.landscape.schema import (
     checkpoints_table,
@@ -43,7 +45,11 @@ from elspeth.core.landscape.schema import (
     token_outcomes_table,
     token_work_items_table,
 )
+from elspeth.core.payload_ledger.dependencies import PayloadDependencyPlan
+from elspeth.core.payload_ledger.provisioning import require_ready_payload_root
+from elspeth.core.payload_ledger.runtime import RunPayloadStore
 from elspeth.core.payload_store import FilesystemPayloadStore
+from elspeth.core.rate_limit import RateLimitRegistry
 from elspeth.engine.orchestrator import Orchestrator
 from elspeth.plugins.sinks.json_sink import JSONSink
 from elspeth.plugins.transforms.passthrough import PassThrough
@@ -62,8 +68,8 @@ from tests.e2e.recovery.test_follower_join_and_drain import (
     _build_runtime_graph,
     _real_follower_settings_text,
     _seed_real_follower_ready_item,
-    _work_item,
 )
+from tests.e2e.recovery.test_suspended_winner_fences import _work_item
 from tests.helpers import execution_custody
 from tests.helpers.execution_custody import ExecutionTestCustody
 from tests.helpers.web_cli_profile import create_profile_session
@@ -316,7 +322,7 @@ payload_store:
             blob_service=None,
             secret_service=None,
             plugin_snapshot_factory=lambda _user_id: snapshot,
-            operator_profile_registry=MagicMock(spec=OperatorProfileRegistry),
+            operator_profile_registry=MagicMock(spec=OperatorProfileRegistry, configured_profiles=frozenset()),
             web_plugin_policy=web_policy,
             catalog=catalog,
             execution_lease_release_registry=execution_fixture.registry(execution_fixture.loop),
@@ -416,6 +422,7 @@ payload_store:
     monkeypatch.setattr(TokenSchedulerRepository, "claim_ready", pause_leader_before_second_claim)
 
     submitted: list[Any] = []
+    assert service._executor is not None
     real_submit = service._executor.submit
 
     def capture_submit(*args: Any, **kwargs: Any) -> Any:
@@ -735,22 +742,26 @@ transforms:
     _plugins, graph, config = _build_runtime_graph(settings)
     db = LandscapeDB.from_url(settings.landscape.url)
     payload_store = FilesystemPayloadStore(settings.payload_store.base_path)
-    result = Orchestrator(db).run(config, graph=graph, settings=settings, payload_store=payload_store)
+    with contextlib.closing(RateLimitRegistry(RuntimeRateLimitConfig.from_settings(settings.rate_limit))) as registry:
+        leader = Orchestrator(db, rate_limit_registry=registry)
+        result = leader.run(config, graph=graph, settings=settings, payload_store=payload_store)
     run_id = result.run_id
-    factory = RecorderFactory(db, payload_store=payload_store)
+    binding = require_ready_payload_root(db, payload_store.base_path)
     with db.engine.begin() as conn:
         conn.execute(update(runs_table).where(runs_table.c.run_id == run_id).values(status=RunStatus.RUNNING.value, completed_at=None))
-    factory.run_coordination.acquire_run_leadership(
+    leader_token = RunCoordinationRepository(db.engine).acquire_run_leadership(
         run_id=run_id,
         worker_id=f"worker:{run_id}:exceptional-leader",
         window_seconds=_GUARD_LIVE_SEAT_WINDOW_SECONDS,
         entry_point="resume",
+        payload_binding=binding,
     )
+    leader_store = RunPayloadStore.resume(db, binding=binding, token=leader_token, dependencies=PayloadDependencyPlan.from_graph(graph))
     target_node_id = graph.get_next_node(graph.get_sources()[0])
     assert target_node_id is not None
     token_id = _seed_real_follower_ready_item(
         db=db,
-        factory=factory,
+        factory=RecorderFactory(db, payload_store=leader_store),
         run_id=run_id,
         row_data={"id": 5, "value": 50},
         target_node_id=str(target_node_id),

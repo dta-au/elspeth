@@ -21,6 +21,9 @@ Value objects threaded through the leader/follower coordination protocol
 - :class:`CoordinationSnapshot` — returned by an admitted ``worker_heartbeat`` so
   followers learn of seat handover on their existing cadence (§A.3;
   consumed by the slice-4 heartbeat thread).
+- :class:`StoreUnansweredPolicy` — what a leader does with its run when the
+  audit database gives no answer: record the run as failed, or leave it
+  RUNNING for a successor. Chosen by the caller of ``run`` and ``resume``.
 - :class:`RegisteredWorker` — forensic registry row surfaced by the §B.4
   BUSY-takeover diagnostic (``WriteLockHeldError``). The local CLI presents
   registered candidates, including host and PID; these may be stale and do
@@ -31,6 +34,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime
+from enum import Enum
 from typing import Final, Literal
 from uuid import uuid4
 
@@ -43,6 +47,7 @@ __all__ = [
     "LeaderInfo",
     "LiveLeader",
     "RegisteredWorker",
+    "StoreUnansweredPolicy",
     "WorkerMembershipLost",
     "WorkerMembershipToken",
     "mint_worker_id",
@@ -63,12 +68,55 @@ DEFAULT_RUN_LIVENESS_WINDOW_SECONDS: Final[float] = 80.0
 
 # Item-level stall budget (design §A.5 :140): a registry-LIVE worker holding
 # an item far past its lease emits ``worker_stalled`` and the item is rotated.
-# Default = 2x scheduler_lease_seconds (the caller threads the configured
-# lease length; the constant here is the MULTIPLIER). Expressed as an absolute
-# seconds constant (not a multiplier) so it can be imported without the
-# scheduler module — callers that want a different budget pass it explicitly.
-# Equals 2x DEFAULT scheduler lease (300 s) = 600 s by default.
+# This is the part for the engine's own work between two renewals. The leader
+# adds the longest call that a configured transform states
+# (``engine/item_stall.py``), so a call within its stated time keeps its row.
 DEFAULT_ITEM_STALL_BUDGET_SECONDS: Final[float] = 600.0
+
+
+class StoreUnansweredPolicy(Enum):
+    """What a leader does with its run when the audit database gives no answer.
+
+    ``FAIL`` records the run as failed, as any other error does. A later
+    ``elspeth resume`` continues it. This is the default: a command-line or
+    local run has nobody else to continue it.
+
+    ``LEAVE`` records nothing: the leader gives up its seat and the run stays
+    RUNNING for a successor that the caller provides. It applies only to a
+    run that has read all of its input, because only such a run can be
+    continued; any other run is recorded as failed. A caller passes ``LEAVE``
+    only if it continues its own runs.
+
+    Never stored: it is an argument of one invocation.
+    """
+
+    FAIL = "fail"
+    LEAVE = "leave"
+
+
+class StopCause(Enum):
+    """Who asked a run to stop, for a caller that sets the run's stop signal for more than one reason.
+
+    ``USER``: somebody cancelled this run, and it is not meant to go on. A
+    row in the middle of its work is decided by that stop, as a stop always
+    decided it.
+
+    ``HOST``: the process that runs the run is stopping, and the run is
+    meant to go on afterwards: a host that goes down, or a person who stops
+    the command at the terminal. The run ends in order and can be resumed;
+    a row in the middle of its work is not decided and goes back to be
+    taken up again.
+
+    A caller hands the engine a function that names the cause of the stop
+    in hand. The engine asks it only after it has seen the stop signal
+    set, so the caller settles the cause before it sets the signal. A
+    caller that hands over no function has only users' stops.
+
+    Never stored: it is an argument of one invocation.
+    """
+
+    USER = "user"
+    HOST = "host"
 
 
 def mint_worker_id(run_id: str) -> str:

@@ -64,3 +64,6 @@ sinks:
 
 landscape:
   url: sqlite:///examples/azure_search_rag/runs/audit.db
+
+payload_store:
+  base_path: examples/azure_search_rag/runs/payloads

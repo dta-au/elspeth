@@ -46,8 +46,11 @@ class DeadlineKey:
             raise ValueError(f"{self.kind.value} deadline identity requires {expected} nonempty strings")
 
 
-class LeaseDeadlineExpiredError(TimeoutError):
-    """A known-uncommitted deadline exhausted its completion reserve."""
+class LeaseDeadlineExpiredError(Exception):
+    """A known-uncommitted deadline exhausted its completion reserve.
+
+    This coordination verdict must propagate past plugin transport retries.
+    """
 
 
 @dataclass(frozen=True, slots=True)

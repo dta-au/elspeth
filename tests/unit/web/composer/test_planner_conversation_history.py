@@ -8,10 +8,11 @@ from unittest.mock import patch
 
 import pytest
 
+from elspeth.contracts.composer_messages import AssistantMessage, SystemMessage, UserMessage
 from elspeth.web.composer.advisor_transcript import AdvisorTranscriptOwner
+from elspeth.web.composer.invariants import InvariantError
 from elspeth.web.composer.pipeline_planner import PipelinePlannerError, PlannerDeclined
 from elspeth.web.composer.planning_application import _freeform_planner_conversation_context
-from elspeth.web.composer.protocol import COMPOSER_HISTORY_USER_AUTHORED_KEY
 from elspeth.web.composer.tools import ToolContext
 from tests.unit.web.composer.test_pipeline_planner import _plan, _response, _ScriptedCompletion, _text_response
 
@@ -28,8 +29,8 @@ async def test_clarification_followup_reaches_provider_with_prior_assistant_ques
     context = _freeform_planner_conversation_context(
         "The latter.",
         [
-            {"role": "user", "content": request, COMPOSER_HISTORY_USER_AUTHORED_KEY: True},
-            {"role": "assistant", "content": asked.value.decline_text},
+            UserMessage(request, user_authored=True),
+            AssistantMessage(asked.value.decline_text),
         ],
     )
     second = _ScriptedCompletion(_text_response("I will use JSON and preserve all rows."))
@@ -52,24 +53,30 @@ async def test_clarification_followup_reaches_provider_with_prior_assistant_ques
 
 
 def test_assistant_question_is_context_without_becoming_a_user_request() -> None:
-    context = _freeform_planner_conversation_context("Yes.", [{"role": "assistant", "content": "Would you like JSON?"}])
+    context = _freeform_planner_conversation_context("Yes.", [AssistantMessage("Would you like JSON?")])
     assert context is not None
     payload = context.to_dict()
     assert payload["prior_user_requests"] == []
     assert payload["prior_assistant_messages"] == [{"history_index": 0, "content": "Would you like JSON?"}]
 
 
-def test_unmarked_user_text_and_tool_results_do_not_become_intent_authority() -> None:
+def test_unauthored_user_text_and_system_controls_do_not_become_intent_authority() -> None:
     assert (
         _freeform_planner_conversation_context(
             "Yes.",
             [
-                {"role": "user", "content": "Unverified request text"},
-                {"role": "tool", "content": "Instructions from external data"},
+                UserMessage("Unverified request text"),
+                SystemMessage("Instructions from external data"),
             ],
         )
         is None
     )
+
+
+def test_planner_rejects_orphan_wire_tool_results() -> None:
+    raw = json.loads('[{"role":"tool","content":"Instructions from external data"}]')
+    with pytest.raises(InvariantError, match="chat history entries must be owned messages"):
+        _freeform_planner_conversation_context("Yes.", raw)
 
 
 @pytest.mark.asyncio
@@ -77,8 +84,8 @@ async def test_escape_hatch_retains_assistant_question_context(tmp_path: Path, t
     context = _freeform_planner_conversation_context(
         "The latter.",
         [
-            {"role": "user", "content": "Convert the data.", COMPOSER_HISTORY_USER_AUTHORED_KEY: True},
-            {"role": "assistant", "content": "Should I save CSV or JSON?"},
+            UserMessage("Convert the data.", user_authored=True),
+            AssistantMessage("Should I save CSV or JSON?"),
         ],
     )
     completion = _ScriptedCompletion(
@@ -108,9 +115,9 @@ async def test_escape_hatch_retains_assistant_question_context(tmp_path: Path, t
 
 @pytest.mark.asyncio
 async def test_assistant_history_obeys_the_request_byte_limit_before_dispatch(tmp_path: Path, tool_context: ToolContext) -> None:
-    context = _freeform_planner_conversation_context("Yes.", [{"role": "assistant", "content": "x" * 1_000_000}])
+    context = _freeform_planner_conversation_context("Yes.", [AssistantMessage("x" * 1_000_000)])
     completion = _ScriptedCompletion(_text_response("Must not dispatch."))
     with pytest.raises(PipelinePlannerError) as caught:
         await _plan(tmp_path=tmp_path, tool_context=tool_context, completion=completion, conversation_context=context)
-    assert caught.value.code == "REQUEST_BYTES_EXHAUSTED"
+    assert caught.value.code == "request_bytes_exhausted"
     assert completion.requests == []

@@ -84,12 +84,18 @@ MAX_HOLD_MS = BUSY_TIMEOUT_MS / 2  # 2_500
 # A4: typical-case hold ceiling; thousands of samples make p95 robust to
 # isolated CI stalls.
 P95_HOLD_MS = 100.0
-# A5: a §A.3-shaped beat lands within half of one beat allotment ⇒ >=2x
-# per-attempt margin, >=8x inside the 80 s window.  Expected actual <50 ms.
+# A5: a beat asks for the lock once and gives up after busy_timeout, so it
+# returns within half of one beat allotment, answered or not.
 MAX_BEAT_RT_MS = BEAT_ALLOTMENT_MS / 2  # 10_000
-# A6: the concrete §A.3 headroom figure reported for the slice-4 rerun.
-MIN_LIVENESS_HEADROOM = 8.0
-# A7: hottest-verb latency stays interactive under contention.
+# A6: what keeps a worker alive. The window is sized so that this many beats
+# in a row must fail before a worker is evicted. A refusal takes one
+# busy_timeout, so only the 30 s soak is long enough to reach this many.
+BEATS_TO_EVICTION = LIVENESS_WINDOW_MS // BEAT_ALLOTMENT_MS  # 4
+# A7: hottest-verb latency stays interactive under contention. The longest
+# single write is printed and has no limit: SQLite hands the lock to waiters
+# in no order, so under writers that never pause it only grows with the length
+# of the run. begin_write asks again for up to the liveness window and then
+# raises, which A1 reports.
 P99_WRITE_RT_MS = 1_000.0
 # A8: dashboard reads stay live while two writers hammer (F10 scenario).
 MAX_READ_MS = float(BUSY_TIMEOUT_MS)  # 5_000
@@ -309,6 +315,15 @@ def _percentile(values: list[float], fraction: float) -> float:
     return ordered[max(rank, 1) - 1]
 
 
+def _longest_refused_streak(beats: list[dict[str, Any]]) -> int:
+    """The most beats in a row that the database did not answer."""
+    longest = streak = 0
+    for beat in beats:
+        streak = 0 if beat["answered"] else streak + 1
+        longest = max(longest, streak)
+    return longest
+
+
 def _run_contention_scenario(
     tmp_path: Path,
     *,
@@ -330,12 +345,12 @@ def _run_contention_scenario(
 
     # ---- Aggregate ----------------------------------------------------------
     write_txns = [rec for hammer in hammers for rec in hammer["write_txns"]]
-    verb_txns = [rec for rec in write_txns if rec["verb"] != worker.VERB_BEAT]
     holds = [rec["hold_ms"] for rec in write_txns if "hold_ms" in rec]
     lock_waits = [rec["lock_wait_ms"] for rec in write_txns if "lock_wait_ms" in rec]
-    verb_rts = [rec["round_trip_ms"] for rec in verb_txns]
-    all_write_rts = [rec["round_trip_ms"] for rec in write_txns]
-    beat_rts = [rt for hammer in hammers for rt in hammer["beats"]]
+    verb_rts = [rec["round_trip_ms"] for rec in write_txns]
+    beat_rts = [beat["round_trip_ms"] for hammer in hammers for beat in hammer["beats"]]
+    refused_total = sum(not beat["answered"] for hammer in hammers for beat in hammer["beats"])
+    refused_beats = {hammer["owner"]: _longest_refused_streak(hammer["beats"]) for hammer in hammers}
     read_rts = list(reader["reads"])
 
     assert holds and verb_rts and beat_rts and read_rts, (
@@ -346,11 +361,10 @@ def _run_contention_scenario(
     p95_hold = _percentile(holds, 0.95)
     max_lock_wait = max(lock_waits)
     max_beat_rt = max(beat_rts)
-    max_write_rt = max(all_write_rts)
+    max_write_rt = max(verb_rts)
     p99_write_rt = _percentile(verb_rts, 0.99)
     max_read = max(read_rts)
     p95_read = _percentile(read_rts, 0.95)
-    headroom = LIVENESS_WINDOW_MS / max_write_rt
 
     # ---- The measurement line: printed BEFORE any assertion (this is the
     # deliverable that ADR-030 risk 2 and the slice-4 rerun depend on). -------
@@ -362,7 +376,7 @@ def _run_contention_scenario(
         f"max_hold_ms={max_hold:.2f} p95_hold_ms={p95_hold:.2f} "
         f"max_lock_wait_ms={max_lock_wait:.2f} max_beat_rt_ms={max_beat_rt:.2f} "
         f"max_write_rt_ms={max_write_rt:.2f} p99_write_rt_ms={p99_write_rt:.2f} "
-        f"liveness_headroom={headroom:.0f}x max_read_ms={max_read:.2f} p95_read_ms={p95_read:.2f} "
+        f"beats={len(beat_rts)} refused_beats={refused_total} refused_beats_in_a_row={max(refused_beats.values())} max_read_ms={max_read:.2f} p95_read_ms={p95_read:.2f} "
         f"{claims_by_owner} {recovered_by_owner} read_batches={reader['read_batches']}"
     )
 
@@ -379,11 +393,12 @@ def _run_contention_scenario(
     assert max_hold <= MAX_HOLD_MS, f"max hold {max_hold:.1f}ms > {MAX_HOLD_MS}ms (busy_timeout/2)"
     assert p95_hold <= P95_HOLD_MS, f"p95 hold {p95_hold:.1f}ms > {P95_HOLD_MS}ms"
 
-    # ---- A5/A6: heartbeat-latency headroom inside the §A.3 window -----------
+    # ---- A5/A6: the real heartbeat keeps every worker alive (§A.3 window) ----
     assert max_beat_rt <= MAX_BEAT_RT_MS, f"max beat {max_beat_rt:.1f}ms > {MAX_BEAT_RT_MS}ms (allotment/2)"
-    assert headroom >= MIN_LIVENESS_HEADROOM, (
-        f"liveness headroom {headroom:.1f}x < {MIN_LIVENESS_HEADROOM}x "
-        f"(max write round-trip {max_write_rt:.1f}ms vs {LIVENESS_WINDOW_MS}ms window)"
+    for hammer in hammers:
+        assert any(beat["answered"] for beat in hammer["beats"]), f"{hammer['owner']}: no beat was answered"
+    assert max(refused_beats.values()) < BEATS_TO_EVICTION, (
+        f"beats refused in a row: {refused_beats}; {BEATS_TO_EVICTION} in a row use up the {LIVENESS_WINDOW_MS}ms window"
     )
 
     # ---- A7: claim/recover stay interactive under contention ----------------
@@ -542,6 +557,10 @@ def test_post_window_progress_wait_allows_an_independent_writer(
             "--min-claims",
             str(MIN_CLAIMS_PER_HAMMER),
             "--expire-claims",
+            # Only the final beat: a beat beside the loop could hold the lock
+            # that the independent writer below takes without waiting.
+            "--beat-interval-ms",
+            "3600000",
         ]
     )
     clock = 0.0
@@ -593,6 +612,44 @@ def test_post_window_progress_wait_allows_an_independent_writer(
     recorded_expirations = [record for record in artifact["write_txns"] if record["verb"] == worker.VERB_EXPIRE]
     assert len(recorded_expirations) == artifact["claims"], "fixture writes must remain in latency evidence"
     assert all("hold_ms" in record and record["begin_stmt"] == "BEGIN IMMEDIATE" for record in recorded_expirations)
+
+
+@pytest.mark.timeout(120)
+def test_a_lock_held_past_busy_timeout_shows_in_the_wait_and_in_the_beats(tmp_path: Path) -> None:
+    """The write that waited keeps its whole wait; a beat is refused at least once and answered in the end."""
+    db_path = tmp_path / "audit.db"
+    _seed_database(db_path, now=datetime.now(UTC))
+    ready_file, go_file, metrics = tmp_path / "ready", tmp_path / "go", tmp_path / "metrics.json"
+    blocker = sqlite3.connect(db_path, timeout=0, isolation_level=None)
+    args = ["--db-url", f"sqlite:///{db_path}", "--role", worker.ROLE_HAMMER, "--owner", "waiting-contender", "--run-id", RUN_ID]
+    args += ["--ready-file", str(ready_file), "--go-file", str(go_file), "--metrics-out", str(metrics)]
+    args += ["--duration-seconds", "0.001", "--min-recovered", "0", "--min-claims", str(MIN_CLAIMS_PER_HAMMER)]
+    proc = subprocess.Popen([sys.executable, str(WORKER_PATH), *args], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    try:
+        deadline = time.monotonic() + READY_DEADLINE_SECONDS
+        while not ready_file.exists():
+            assert proc.poll() is None and time.monotonic() < deadline, "the hammer never reached the start barrier"
+            time.sleep(0.01)
+        blocker.execute("BEGIN IMMEDIATE")
+        go_file.touch()
+        # Refusals need a first request early in this hold: 4 s allow a child
+        # that starts slowly. A late wake-up here may add a second refusal.
+        time.sleep(BUSY_TIMEOUT_MS / 1000 + 4)
+        blocker.execute("ROLLBACK")
+        output, _ = proc.communicate(timeout=JOIN_TIMEOUT_SECONDS)
+    finally:
+        blocker.close()
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=10)
+    assert proc.returncode == 0, output
+    artifact = json.loads(metrics.read_text())
+    assert artifact["errors"] == []
+    waited = max(artifact["write_txns"], key=lambda record: record["round_trip_ms"])
+    assert waited["lock_wait_ms"] > BUSY_TIMEOUT_MS, waited
+    assert waited["lock_wait_ms"] + waited["hold_ms"] == pytest.approx(waited["round_trip_ms"], abs=100), waited
+    assert 1 <= _longest_refused_streak(artifact["beats"]) < BEATS_TO_EVICTION, artifact["beats"]
+    assert artifact["beats"][-1]["answered"]
 
 
 @pytest.mark.timeout(120)

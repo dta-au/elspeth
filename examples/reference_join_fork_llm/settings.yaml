@@ -158,3 +158,6 @@ sinks:
 
 landscape:
   url: sqlite:///examples/reference_join_fork_llm/runs/audit.db
+
+payload_store:
+  base_path: examples/reference_join_fork_llm/runs/payloads

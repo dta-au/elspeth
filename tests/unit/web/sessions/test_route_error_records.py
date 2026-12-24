@@ -75,11 +75,10 @@ def test_authoring_and_runtime_errors_use_owned_identity_without_message_parsing
 
 
 def test_runtime_crash_codes_only_known_sentinel_and_preserves_diagnostic_messages() -> None:
-    errors = _runtime_preflight_failure_errors("ValueError", "component=secret", ("frame=path:1:method",))
+    errors = _runtime_preflight_failure_errors("ValueError", ("frame=path:1:method",))
     assert errors == [
         CompositionValidationError(message="runtime_preflight_failed", error_code="runtime_preflight_failed", component=None),
         CompositionValidationError(message="exception_class=ValueError", error_code=None, component=None),
-        CompositionValidationError(message="exception_message=component=secret", error_code=None, component=None),
         CompositionValidationError(message="frame=path:1:method", error_code=None, component=None),
     ]
     assert _composer_persisted_validation(ValidationSummary(is_valid=True, errors=()), _RUNTIME_PREFLIGHT_FAILED) == (False, errors[:1])

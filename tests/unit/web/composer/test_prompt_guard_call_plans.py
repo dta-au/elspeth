@@ -7,11 +7,13 @@ import json
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from typing import Any
+from uuid import uuid4
 
 import httpx
 import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
+from pydantic import SecretStr
 
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.prompt_guard import (
@@ -24,7 +26,6 @@ from elspeth.contracts.prompt_guard import (
     PromptGuardRequestUnavailable,
     PromptGuardUnsupportedInput,
 )
-from elspeth.web.composer import prompt_guard_clients
 from elspeth.web.composer.prompt_guard import inspect_prompt_guard_request
 from elspeth.web.composer.prompt_guard_clients import AzurePromptGuardClient
 from elspeth.web.prompt_guard_config import AzurePromptGuardSettings, PromptGuardSettings
@@ -37,6 +38,18 @@ def _request(prompt: str, documents: tuple[str, ...]) -> PromptGuardRequest:
 
 def _settings() -> AzurePromptGuardSettings:
     return PromptGuardSettings.model_validate({"endpoint": "https://guard.example.test", "subscription_key": "fixture-key"})
+
+
+@pytest.mark.asyncio
+async def test_refused_subscription_header_has_own_reason() -> None:
+    marker = uuid4().hex
+    config = _settings().model_copy(update={"subscription_key": SecretStr(marker + "é")})
+    guard = AzurePromptGuardClient(config)
+    with pytest.raises(PromptGuardRequestUnavailable) as caught:
+        async with guard.request_context():
+            pytest.fail("Unexpected request context")
+    assert caught.value.decision == PromptGuardDecision("unavailable", "invalid_http_header_value")
+    assert marker not in repr((caught.value, caught.value.__context__))
 
 
 def test_adapter_must_declare_both_call_members() -> None:
@@ -167,7 +180,7 @@ async def test_azure_reuses_one_http_client_for_three_calls(monkeypatch: pytest.
             },
         )
 
-    monkeypatch.setattr(prompt_guard_clients.httpx, "AsyncClient", count_client)
+    monkeypatch.setattr("elspeth.plugins.infrastructure.clients.deadline.GuardedAsyncClient", count_client)
     client = AzurePromptGuardClient(_settings(), http_transport=httpx.MockTransport(serve))
     decision = await inspect_prompt_guard_request(client, _request("Prompt", tuple(str(index) * 6000 for index in range(3))))
     assert decision.disposition == "allow"
@@ -216,7 +229,7 @@ async def test_concurrent_checks_on_one_azure_client_each_use_their_own_http_cli
             },
         )
 
-    monkeypatch.setattr(prompt_guard_clients.httpx, "AsyncClient", RecordingClient)
+    monkeypatch.setattr("elspeth.plugins.infrastructure.clients.deadline.GuardedAsyncClient", RecordingClient)
     settings = PromptGuardSettings.model_validate(
         {"endpoint": "https://guard.example.test", "subscription_key": "fixture-key", "timeout_seconds": 2.0}
     )

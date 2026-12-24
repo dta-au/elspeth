@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import Any
@@ -14,6 +15,7 @@ from elspeth.contracts import (
     TokenInfo,
     TransformResult,
 )
+from elspeth.contracts.audit import NodeAttempt
 from elspeth.contracts.barrier_scalars import AggregationNodeScalars
 from elspeth.contracts.data import PluginSchema as _PermissiveSchema
 from elspeth.contracts.enums import (
@@ -37,6 +39,7 @@ from elspeth.contracts.schema import SchemaConfig
 from elspeth.contracts.schema_contract import PipelineRow, SchemaContract
 from elspeth.contracts.types import NodeID
 from elspeth.core.config import AggregationSettings, TriggerConfig
+from elspeth.core.landscape.data_flow.serialization import record_transform_reason
 from elspeth.core.landscape.scheduler_repository import TokenSchedulerRepository
 from elspeth.engine.clock import MockClock
 from elspeth.engine.executors import (
@@ -161,6 +164,7 @@ class TestAggregationExecutor:
         """Create an AggregationExecutor with a single configured node."""
         if factory is None:
             factory = _make_factory()
+        factory.execution.complete_aggregation_failure.side_effect = lambda **kwargs: record_transform_reason(kwargs["reason"])
         if span_factory is None:
             span_factory = _make_span_factory()
         nid = NodeID(node_id)
@@ -417,7 +421,7 @@ class TestAggregationExecutor:
         assert receipt_kwargs["output_rows"] == (result.row,)
         assert_stable_hash(receipt_kwargs["output_hash"], result.row)
         assert receipt_kwargs["expansion_parent_token_id"] == "t1"
-        assert receipt_kwargs["success_reason"] == {"action": "aggregated"}
+        assert receipt_kwargs["success_reason_json"] == '{"action":"aggregated"}'
         assert [(member.member_ref.token_id, member.action, member.error_hash) for member in receipt_kwargs["members"]] == [
             ("t1", AggregationMemberAction.CONSUME_BATCH, None),
             ("t2", AggregationMemberAction.CONSUME_BATCH, None),
@@ -426,6 +430,18 @@ class TestAggregationExecutor:
         # would break the single-transaction receipt guarantee.
         factory.execution.complete_batch.assert_not_called()
         factory.execution.complete_node_state.assert_not_called()
+
+    def test_a_flush_after_a_restore_begins_its_claim_above_the_recorded_attempts(self) -> None:
+        executor, factory, nid = self._make_agg_executor(count=1)
+        contract = _make_contract()
+        token = _make_token(data={"value": "a"}, token_id="t1", contract=contract)
+        _accept_adopted_aggregation_row(executor, nid, replace(token, resume_attempt_offset=2, resume_checkpoint_id="cp-0"))
+        transform = _make_aggregation_transform("agg_transform")
+        transform.process.return_value = TransformResult.success(
+            make_row({"value": "aggregated"}, contract=contract), success_reason={"action": "aggregated"}
+        )
+        executor.execute_flush(nid, transform, make_context(), TriggerType.COUNT)
+        assert factory.execution.begin_node_state.call_args.kwargs["attempt"] == NodeAttempt(number=2, claim_first=2)
 
     def test_execute_flush_success_passes_aggregation_flush_context(self) -> None:
         """Successful flush passes AggregationFlushContext as context_after."""
@@ -759,7 +775,7 @@ class TestAggregationExecutor:
         executor, _factory, nid = self._make_agg_executor(count=1, span_factory=spans)
         _accept_adopted_aggregation_row(executor, nid, _make_token(data={"value": "a"}, token_id="t1"))
         transform = _make_aggregation_transform("agg_transform")
-        transform.process.return_value = TransformResult.error(reason={"reason": "rejected"})
+        transform.process.return_value = TransformResult.error(reason={"reason": "invalid_input"})
 
         with spans.trace_scope("test-run", datetime.now(UTC)):
             result, _tokens, _batch_id = executor.execute_flush(
@@ -805,15 +821,14 @@ class TestAggregationExecutor:
         assert verdict["state_id"] == "state_001"
         assert verdict["divert_edge_id"] == "edge_err_1"
         assert verdict["destination"] == "quarantine"
-        assert verdict["reason"] == result.reason
+        assert result.recorded_reason is not None
+        assert result.recorded_reason.reason == result.reason
         assert verdict["trigger_type"] is TriggerType.COUNT
         assert verdict["duration_ms"] >= 0
 
     def test_failed_flush_reason_is_scrubbed_and_written_back(self) -> None:
-        """The scrubbed reason replaces result.reason (the processor builds the
-        routed FailureInfo, and so pending_error_message, from it) and is the
-        dict stored on the FAILED node_state — never a Python repr."""
-        executor, factory, nid = self._make_agg_executor(count=2, on_error="quarantine", error_edge_ids={NodeID("agg_1"): "edge_err_1"})
+        """The writer returns the scrubbed reason and the text used for disposition."""
+        executor, _factory, nid = self._make_agg_executor(count=2, on_error="quarantine", error_edge_ids={NodeID("agg_1"): "edge_err_1"})
 
         result, _tokens = self._flush_error_result(executor, nid)
 
@@ -821,7 +836,9 @@ class TestAggregationExecutor:
         assert self._SECRET_SHAPED not in repr(result.reason)
         assert result.reason["reason"] == "invalid_input"
         assert result.reason["field"] == "value"
-        assert self._verdict_kwargs(factory)["reason"] == result.reason
+        assert result.recorded_reason is not None
+        assert self._SECRET_SHAPED not in result.recorded_reason.text
+        assert result.recorded_reason.reason == result.reason
 
     @pytest.mark.parametrize("on_error", ["quarantine", "discard"])
     def test_failed_flush_records_one_transform_error_per_buffered_token(self, on_error: str) -> None:
@@ -837,7 +854,8 @@ class TestAggregationExecutor:
         assert [(ref.token_id, ref.run_id) for ref, _row in recorded["members"]] == [("t1", "test-run"), ("t2", "test-run")]
         assert [row for _ref, row in recorded["members"]] == [token.row_data for token in tokens]
         assert recorded["aggregation_node_id"] == "agg_1"
-        assert recorded["reason"] == result.reason
+        assert result.recorded_reason is not None
+        assert result.recorded_reason.reason == result.reason
         assert recorded["destination"] == on_error
         assert recorded["coordination_token"] == _AGGREGATION_LEADER
 
@@ -876,7 +894,8 @@ class TestAggregationExecutor:
 
         factory.execution.complete_aggregation_failure.assert_not_called()
 
-    def test_execute_flush_exception_marks_batch_failed_and_reraises(self) -> None:
+    @pytest.mark.parametrize("message", ["transform crash", ""])
+    def test_execute_flush_exception_marks_batch_failed_and_reraises(self, message: str) -> None:
         """Exception from transform marks batch as FAILED and re-raises."""
         executor, factory, nid = self._make_agg_executor(count=2)
         contract = _make_contract()
@@ -885,12 +904,16 @@ class TestAggregationExecutor:
         _accept_adopted_aggregation_row(executor, nid, _make_token(data={"value": "b"}, token_id="t2", contract=contract))
 
         transform = _make_aggregation_transform("agg_transform")
-        transform.process.side_effect = RuntimeError("transform crash")
+        failure = RuntimeError(message)
+        transform.process.side_effect = failure
         ctx = make_context()
 
-        with pytest.raises(RuntimeError, match="transform crash"):
+        with pytest.raises(RuntimeError) as caught:
             executor.execute_flush(nid, transform, ctx, TriggerType.COUNT)
 
+        assert caught.value is failure
+        recorded = _single_complete_node_state_kwargs(factory, status=NodeStateStatus.FAILED)["error"]
+        assert recorded.exception == (message or "RuntimeError")
         # Verify batch marked failed
         failed_calls = [c for c in factory.execution.complete_batch.call_args_list if c[1].get("status") == BatchStatus.FAILED]
         assert len(failed_calls) == 1
@@ -975,6 +998,10 @@ class TestAggregationExecutor:
 
             def process(self, rows: list[PipelineRow], ctx: PluginContext) -> TransformResult:
                 # ctx.aggregation_batch must be set by AggregationExecutor before process()
+                assert ctx.state_id is not None
+                assert ctx.operation_id is None
+                assert ctx.token is None
+                assert ctx.contract is None
                 if ctx.aggregation_batch is None:
                     raise AssertionError("ctx.aggregation_batch was None during transform.process()")
                 captured.append(ctx.aggregation_batch)
@@ -987,6 +1014,11 @@ class TestAggregationExecutor:
         contract = _make_contract()
 
         ctx = make_context()
+        outer_token = _make_token(contract=contract)
+        ctx.state_id = None
+        ctx.operation_id = "source_load"
+        ctx.token = outer_token
+        ctx.contract = contract
 
         # === First flush: 3 rows ===
         for i, label in enumerate(("a", "b", "c"), start=1):
@@ -997,6 +1029,10 @@ class TestAggregationExecutor:
 
         # ctx must be cleared after success
         assert ctx.aggregation_batch is None
+        assert ctx.state_id is None
+        assert ctx.operation_id == "source_load"
+        assert ctx.token is outer_token
+        assert ctx.contract is contract
 
         assert len(captured) == 1
         first = captured[0]
@@ -1038,11 +1074,17 @@ class TestAggregationExecutor:
         transform = _make_aggregation_transform("agg")
         transform.process.side_effect = RuntimeError("boom")
         ctx = make_context()
+        ctx.node_id = "outer_node"
+        ctx.state_id = "outer_state"
+        ctx.batch_token_ids = ("outer_token",)
 
         with pytest.raises(RuntimeError, match="boom"):
             executor.execute_flush(nid, transform, ctx, TriggerType.COUNT)
 
         assert ctx.aggregation_batch is None
+        assert ctx.node_id == "outer_node"
+        assert ctx.state_id == "outer_state"
+        assert ctx.batch_token_ids == ("outer_token",)
 
     def test_aggregation_batch_context_resumes_pagination_after_journal_restore(self) -> None:
         """After restore, the next flush emits flush_index = M+1 and rows_seen_total = N + new_rows.
@@ -1666,6 +1708,7 @@ class TestAggregationExecutorTerminality:
         """Create executor + mock factory + node_id."""
         nid = NodeID("agg_1")
         factory = _make_factory()
+        factory.execution.complete_aggregation_failure.side_effect = lambda **kwargs: record_transform_reason(kwargs["reason"])
         settings = AggregationSettings(
             name="test_agg",
             plugin="batch_stats",
@@ -1699,29 +1742,10 @@ class TestAggregationExecutorTerminality:
 
         transform = _make_aggregation_transform("agg_transform")
         transform.process.return_value = TransformResult.success(
-            make_row({"value": "aggregated"}, contract=contract),
+            make_row({"value": 2**60}, contract=contract),
             success_reason={"action": "aggregated"},
         )
-        ctx = make_context()
-
-        # Make output hash fail (simulating NaN in transform output)
-        import elspeth.engine.executors.aggregation as agg_mod
-
-        original_hash = agg_mod.stable_hash  # type: ignore[attr-defined]
-        call_count = 0
-
-        def failing_hash(data: Any) -> str:
-            nonlocal call_count
-            call_count += 1
-            if call_count == 1:
-                return original_hash(data)  # input hash succeeds
-            raise ValueError("NaN detected in output")
-
-        agg_mod.stable_hash = failing_hash  # type: ignore[attr-defined, assignment]
-        try:
-            result, _tokens, _batch_id = executor.execute_flush(nid, transform, ctx, TriggerType.COUNT)
-        finally:
-            agg_mod.stable_hash = original_hash  # type: ignore[attr-defined]
+        result, _tokens, _batch_id = executor.execute_flush(nid, transform, make_context(), TriggerType.COUNT)
 
         assert result.status == "error"
         assert result.reason is not None

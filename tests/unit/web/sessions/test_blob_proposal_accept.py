@@ -13,8 +13,9 @@ import structlog
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
 from pydantic import SecretBytes
-from sqlalchemy import select, update
+from sqlalchemy import and_, select, update
 
+from elspeth.contracts.composer_effect_receipts import ProposalAcceptance, UserRequest
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.hashing import stable_hash
 from elspeth.contracts.session_operation import SessionOperationKind
@@ -23,6 +24,7 @@ from elspeth.web.auth.models import UserIdentity
 from elspeth.web.blobs.protocol import BlobRecord
 from elspeth.web.blobs.service import BlobServiceImpl
 from elspeth.web.composer.progress import ComposerProgressRegistry
+from elspeth.web.composer.tools.binding import ReceivedToolArguments
 from elspeth.web.composer.tools.blobs import admit_blob_mutation
 from elspeth.web.config import WebSettings
 from elspeth.web.dependencies import create_catalog_service
@@ -30,7 +32,8 @@ from elspeth.web.middleware.rate_limit import ComposerRateLimiter
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
 from elspeth.web.plugin_policy.profiles import OperatorProfileRegistry
 from elspeth.web.sessions.engine import create_session_engine
-from elspeth.web.sessions.models import composition_proposals_table, proposal_blob_effect_receipts_table
+from elspeth.web.sessions.models import composition_proposals_table, proposal_blob_effect_receipts_table, proposal_events_table
+from elspeth.web.sessions.proposal_decoder import _tool_proposal_created_payload
 from elspeth.web.sessions.protocol import (
     CompositionProposalRecord,
     CompositionStateData,
@@ -146,6 +149,7 @@ async def _create_test_blob(
             mime_type="text/plain",
             created_by="user",
             session_operation_context=context,
+            origin=UserRequest(),
         )
     finally:
         await service._run_sync(service.session_operation_authority.release, context)
@@ -219,7 +223,7 @@ def _admit_test_blob_effect(service, blob_service, session_id, tmp_path, tool_na
             tool_arguments_hash=stable_hash(arguments),
         )
         before = _resources(service._engine, tmp_path / "blobs")
-        assert admit_blob_mutation(tool_name, arguments, _empty_state(), context) is None
+        assert admit_blob_mutation(tool_name, ReceivedToolArguments(arguments), _empty_state(), context) is None
         assert _resources(service._engine, tmp_path / "blobs") == before
     finally:
         service.session_operation_authority.release(operation)
@@ -378,8 +382,14 @@ def test_accept_blob_proposal_remains_blocked_by_second_pending_reference(tmp_pa
     }
 
 
+@pytest.mark.parametrize("staged_before_any_state", [False, True], ids=["staged-on-state", "staged-before-any-state"])
 @pytest.mark.parametrize("spelling", UUID_SPELLINGS)
-def test_accept_delete_blob_proposal_commits_without_composition_state_delta(tmp_path: Path, spelling: str) -> None:
+def test_accept_delete_blob_proposal_commits_without_composition_state_delta(
+    tmp_path: Path, spelling: str, staged_before_any_state: bool
+) -> None:
+    # Blob-store-only tools never change the graph, so a blob proposal staged
+    # before the session had any state is not refused as stale by the base
+    # guard; it commits exactly like one staged on the current state.
     app, service = _make_app(tmp_path)
     blob_service = BlobServiceImpl(
         service._engine,
@@ -418,7 +428,7 @@ def test_accept_delete_blob_proposal_commits_without_composition_state_delta(tmp
             affects=("blob",),
             arguments_json=arguments,
             arguments_redacted_json=arguments,
-            base_state_id=state_record.id,
+            base_state_id=None if staged_before_any_state else state_record.id,
             actor="composer-web:user:alice",
             tool_arguments_hash=stable_hash(arguments),
             user_message_id=None,
@@ -553,8 +563,11 @@ def test_retry_after_blob_effect_before_proposal_settlement_does_not_reexecute(
 
     monkeypatch.setattr(service, "accept_composition_proposal", fail_first_settlement)
 
-    with pytest.raises(RuntimeError, match="injected failure after blob effect"):
-        client.post(f"/api/sessions/{session_id}/proposals/{proposal.id}/accept")
+    try:
+        with pytest.raises(RuntimeError, match="injected failure after blob effect"):
+            client.post(f"/api/sessions/{session_id}/proposals/{proposal.id}/accept")
+    finally:
+        assert settlement_calls == 1
 
     proposals_after_fault = asyncio.run(service.list_composition_proposals(session_id))
     assert [item.status for item in proposals_after_fault] == ["pending"]
@@ -588,6 +601,19 @@ def test_retry_after_blob_effect_before_proposal_settlement_does_not_reexecute(
                 .where(composition_proposals_table.c.id == str(proposal.id))
                 .values(arguments_json=changed)
             )
+            # Keep the creation event's own binding consistent, so only the receipt's can refuse.
+            created = and_(
+                proposal_events_table.c.proposal_id == str(proposal.id), proposal_events_table.c.event_type == "proposal.created"
+            )
+            payload = conn.execute(select(proposal_events_table.c.payload).where(created)).scalar_one()
+            rebound = _tool_proposal_created_payload(
+                tool_call_id=payload["tool_call_id"],
+                tool_name=tool_name,
+                base_state_id=state_record.id,
+                arguments=changed,
+                admission=payload["admission"],
+            )
+            conn.execute(update(proposal_events_table).where(created).values(payload=rebound))
         elif tampered_receipt_field is not None:
             conn.execute(
                 update(proposal_blob_effect_receipts_table)
@@ -623,6 +649,10 @@ def test_retry_after_blob_effect_before_proposal_settlement_does_not_reexecute(
     )
 
     assert reject_response.status_code == 409, reject_response.text
+    # The applied effect is not a lost race: the proposal is still pending and
+    # must complete acceptance, so the refusal names that and changes nothing.
+    assert reject_response.json() == {"detail": f"Proposal {proposal.id} has an applied blob effect and must complete acceptance"}
+    assert asyncio.run(service.list_composition_proposals(session_id))[0].status == "pending"
 
     retry_response = client.post(f"/api/sessions/{session_id}/proposals/{proposal.id}/accept")
 
@@ -707,9 +737,9 @@ async def test_accept_update_blob_proposal_serializes_against_reject(
 
     def wrapper_factory(original):
         def gated_execute_tool(*args, **kwargs):
-            observed_tool_authority.update(
-                accepting_proposal_id=kwargs.get("executing_proposal_id"),
-            )
+            origin = kwargs["effect_origin"]
+            assert type(origin) is ProposalAcceptance
+            observed_tool_authority.update(accepting_proposal_id=str(origin.proposal_id))
             entered_tool.set()
             if not release_tool.wait(timeout=5):
                 raise TimeoutError("test timed out waiting to release execute_tool")

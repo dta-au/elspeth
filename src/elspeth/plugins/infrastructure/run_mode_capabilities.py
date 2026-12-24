@@ -1,19 +1,21 @@
 """Preconstruction plugin admission for replay and verify runs.
 
 The name check runs before registry discovery. The class check then compares
-the registered class with the built-in class object, so a third-party plugin
-cannot gain replay authority by using a built-in name.
+the registered class with the built-in class object, so a different class
+registered under a built-in name cannot gain replay authority.
 """
 
 from __future__ import annotations
 
-from collections.abc import Collection
+from collections.abc import Collection, Mapping
 from importlib import import_module
 from typing import TYPE_CHECKING, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, ValidationInfo, field_validator
 
+from elspeth.contracts.emitted_option import ENV_VAR_REFERENCE_PATTERN
 from elspeth.contracts.errors import OrchestrationInvariantError
+from elspeth.core.llm_profiles import LLMProfileSettings
 
 if TYPE_CHECKING:
     from elspeth.core.config import ElspethSettings
@@ -96,6 +98,28 @@ class _NonliveLLMOptions(BaseModel):
     model_config = ConfigDict(extra="ignore", strict=True, hide_input_in_errors=True)
 
     tracing: _NoTracingConfig | None = None
+    profile: str | None = None
+    query_input_mode: str | None = None
+    query_count: int = Field(default=0, alias="queries")
+    pool_size: int | None = Field(default=None, ge=1, strict=False)
+
+    @field_validator("query_count", mode="before")
+    @classmethod
+    def _count_queries(cls, value: object) -> int:
+        if value is None:
+            return 0
+        if isinstance(value, (Mapping, list, tuple)):
+            return len(value)
+        raise ValueError("LLM queries require a mapping or list")
+
+    @field_validator("pool_size", mode="before")
+    @classmethod
+    def _defer_environment_reference(cls, value: object, info: ValidationInfo) -> object:
+        # Raw YAML can contain a local reference. Effective settings are
+        # always checked after expansion, before plugin construction.
+        if info.context == "raw" and isinstance(value, str) and ENV_VAR_REFERENCE_PATTERN.search(value):
+            return None
+        return value
 
 
 class _RawPluginRef(BaseModel):
@@ -117,14 +141,28 @@ class _RawPluginSections(BaseModel):
     aggregations: list[_RawPluginRef] = Field(default_factory=list)
     collectors: list[_RawPluginRef] = Field(default_factory=list)
     sinks: dict[str, _RawPluginRef] = Field(default_factory=dict)
+    llm_profiles: dict[str, LLMProfileSettings] = Field(default_factory=dict)
 
 
-def _admit_nonlive_llm_tracing(options: object) -> None:
-    """Refuse tracer construction before a non-live LLM plugin is imported."""
+def _admit_nonlive_llm(options: object, *, transform_profiles: Mapping[str, LLMProfileSettings] | None = None, raw: bool = False) -> None:
+    """Refuse tracing and overlapping queries before any provider preflight."""
     try:
-        _NonliveLLMOptions.model_validate(options)
+        parsed = _NonliveLLMOptions.model_validate(options, context="raw" if raw else None)
     except ValidationError as exc:
         raise OrchestrationInvariantError("Replay/verify LLM tracing is unsupported or options are malformed") from exc
+    if transform_profiles is None or parsed.query_count < 2:
+        return
+
+    # Concurrent queries share the row's call indices. The order of nested
+    # transports and semantic completions depends on provider response timing.
+    size = parsed.pool_size
+    if parsed.profile is not None:
+        if parsed.profile not in transform_profiles:
+            raise OrchestrationInvariantError("Replay/verify LLM profile is unknown")
+        # Profile lowering omits the pool for ordered transforms.
+        size = None if parsed.query_input_mode == "ordered" else transform_profiles[parsed.profile].pool_size
+    if size is not None and size > 1:
+        raise OrchestrationInvariantError("Replay/verify requires pool_size=1 for LLM transforms with multiple queries")
 
 
 _SINK_CLASSES = {
@@ -192,12 +230,12 @@ def precheck_nonlive_plugin_names(settings: ElspethSettings) -> None:
                 raise OrchestrationInvariantError(f"Replay/verify does not support {kind} plugin {name!r}")
     for source_plugin in settings.sources.values():
         if source_plugin.plugin == "llm":
-            _admit_nonlive_llm_tracing(source_plugin.options)
+            _admit_nonlive_llm(source_plugin.options)
     # LLM is a row transform; aggregate/collector validation rejects it as
     # non-batch-aware before those sections can construct a runtime plugin.
     for transform_plugin in settings.transforms:
         if transform_plugin.plugin == "llm":
-            _admit_nonlive_llm_tracing(transform_plugin.options)
+            _admit_nonlive_llm(transform_plugin.options, transform_profiles=settings.llm_profiles)
 
 
 def precheck_nonlive_plugin_names_from_raw(raw_config: object) -> frozenset[str]:
@@ -220,7 +258,9 @@ def precheck_nonlive_plugin_names_from_raw(raw_config: object) -> frozenset[str]
             if name not in supported:
                 raise OrchestrationInvariantError(f"Replay/verify does not support {section_name} plugin {name!r}")
             if name == "llm":
-                _admit_nonlive_llm_tracing(entry.options)
+                _admit_nonlive_llm(
+                    entry.options, transform_profiles=parsed.llm_profiles if section_name == "transforms" else None, raw=True
+                )
             names.add(name)
     return frozenset(names)
 
@@ -249,27 +289,37 @@ def admit_nonlive_plugin_classes(settings: ElspethSettings) -> None:
                 raise OrchestrationInvariantError(f"Replay/verify {kind} plugin {name!r} is not the reviewed built-in class")
 
 
-def admit_nonlive_runtime_plugin_instances(config: PipelineConfig, settings: ElspethSettings) -> None:
-    """Refuse unreviewed instances passed directly to the orchestrator."""
+def admit_nonlive_runtime_plugin_instances(config: PipelineConfig, settings: ElspethSettings) -> tuple[tuple[object, type], ...]:
+    """Bind each runtime instance to the canonical class that admitted it."""
     precheck_nonlive_plugin_names(settings)
     if set(config.sources) != set(settings.sources) or set(config.sinks) != set(settings.sinks):
         raise OrchestrationInvariantError("Replay/verify runtime plugin names disagree with settings")
+    bindings: list[tuple[object, type]] = []
     for name, source_instance in config.sources.items():
         module_name, class_name = _SOURCE_CLASSES[settings.sources[name].plugin]
-        if type(source_instance) is not vars(import_module(module_name))[class_name]:
+        expected = vars(import_module(module_name))[class_name]
+        if type(source_instance) is not expected:
             raise OrchestrationInvariantError(f"Replay/verify source {name!r} is not the reviewed built-in class")
+        bindings.append((source_instance, expected))
     for name, sink_instance in config.sinks.items():
         module_name, class_name = _SINK_CLASSES[settings.sinks[name].plugin]
-        if type(sink_instance) is not vars(import_module(module_name))[class_name]:
+        expected = vars(import_module(module_name))[class_name]
+        if type(sink_instance) is not expected:
             raise OrchestrationInvariantError(f"Replay/verify sink {name!r} is not the reviewed built-in class")
+        bindings.append((sink_instance, expected))
     requested_transform_names = {
         plugin.plugin for collection in (settings.transforms, settings.aggregations, settings.collectors) for plugin in collection
     }
-    approved_transform_types = {
+    approved_transform_types = tuple(
         vars(import_module(_TRANSFORM_CLASSES[name][0]))[_TRANSFORM_CLASSES[name][1]] for name in requested_transform_names
-    }
+    )
     for transform_instance in config.transforms:
-        if type(transform_instance) not in approved_transform_types:
+        transform_type = type(transform_instance)
+        if not any(transform_type is expected for expected in approved_transform_types):
             raise OrchestrationInvariantError(
                 f"Replay/verify transform class {type(transform_instance).__qualname__!r} is not a reviewed built-in class"
             )
+        if transform_type.name == "llm":
+            _admit_nonlive_llm(transform_instance.config, transform_profiles=settings.llm_profiles)
+        bindings.append((transform_instance, transform_type))
+    return tuple(bindings)

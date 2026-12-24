@@ -48,8 +48,8 @@ These run immediately with no setup:
 | `multi_flow` | 4 | Two independent named source flows in one run |
 | `multi_source_queue` | 3 | Multiple named sources fan into a queue |
 | `large_scale_test` | 10,000 | Performance test — committed `input.csv` is 10k rows (observed ~4 min locally); regenerate larger via `generate_data.py` (default 50k) |
-| `retention_purge` | 5 | Payload retention policy demo |
-| `blob_transforms` | 200 + 3 + 5 + 5 + 3 offline expansion rows | FIVE offline configs, all COMPLETED/exit 0 — the point is the two ARMS, not just the three formats. Blob arm (bytes from the payload store via `blob_ref`): `settings_expand_csv_blobs.yaml` (2 -> 200), `settings_expand_json_blobs.yaml` (2 -> 3, format INFERRED from `blob_content_type`), `settings_expand_text_blobs.yaml` (2 -> 5, `skip_blank_lines: true` so `line_index` reads 0,2,3 and shows the index is a position in the BLOB, not a row counter). Inline arm (`source: field`, text already on the row, **no `payload_store:` block at all**): `settings_expand_inline_csv.yaml` (2 -> 5), `settings_expand_inline_json.yaml` (2 -> 3, `format` REQUIRED — a row field carries no content type to infer from). Run all five with `./examples/blob_transforms/run.sh`, which stages fixtures and checks each config against its own expected exit code. One at a time: run `scripts/prepare_csv_blob_manifest.py` and `scripts/prepare_expander_blobs.py` first for the three BLOB configs; the two inline configs need no staging. The hosted HTML fetch is opt-in via `./examples/blob_transforms/run_hosted_fetch.sh`. |
+| `retention_purge` | 5 | The pipeline completes with exit 0. The separate preview in step 3 exits 1 and points to `elspeth --managed purge`. The example is unenrolled and retains its payloads. |
+| `blob_transforms` | 200 + 3 + 5 + 5 + 3 offline expansion rows | Run all five with `./examples/blob_transforms/run.sh`. Each should complete with exit 0. The blob arm stages fixtures in each configuration's own registered payload store. CSV expands 2 → 200. JSON expands 2 → 3 with format inferred from `blob_content_type`. Text expands 2 → 5 with `skip_blank_lines: true`, so indexes 0, 2, 3 reflect original positions. The inline arm reads `source: field` directly from the input row and uses its store for audit. CSV expands 2 → 5 and JSON expands 2 → 3 with explicit `format`. For individual staging commands see `blob_transforms/README.md`. Hosted HTML fetch is opt-in via `./examples/blob_transforms/run_hosted_fetch.sh`. |
 | `pdf_rasterize` | 2 (1 fails) | Run `./examples/pdf_rasterize/run.sh`; it stages two committed mock PDFs into the payload store before executing. Fixture ends PARTIAL/exit 1 with 1 malformed document quarantined by design (3 page rows still succeed) |
 | `schema_contracts_demo` | 5 | Schema validation contracts |
 | `scope_collector` | 3 docs (8 pages) | `scopes:` + `collectors:` — an EXPAND group closed by a barrier; run one `settings*.yaml` at a time. Both variants end PARTIAL/exit 1 **by design** (one page is malformed by construction); the exit code does NOT distinguish them — the OUTPUT ROWS do. `settings.yaml` (`require_all`) writes 2 rows, withholding any statistic for the incomplete document; `settings_best_effort.yaml` writes 3, reporting that document's mean over a denominator of 2 |
@@ -292,3 +292,18 @@ workers — the heaviest of the three). For a bounded smoke, run `multi_worker`
 | `concurrent_scheduler` | 6 (2×3 CSV rows) | Count-6 rendezvous; proves concurrent scheduling; `elspeth run` only |
 | `multi_worker` | 120 (1 JSONL row → 120 exploded items) | `elspeth join` leader+follower; asserts ≥2 workers shared rows; `WORKERS` env |
 | `multi_worker_showcase` | 200 (10×20 exploded items) | 4-worker swarm + stats card; asserts ≥2 workers shared outcomes; NOT for dogfood gate |
+
+## One payload folder per database
+
+ELSPETH refuses a payload folder that belongs to another audit database. Every
+settings file here therefore names its own `payload_store.base_path`:
+`examples/<name>/runs/payloads`, or `examples/<name>/runs/payloads/<database>`
+in an example with several databases. Settings files share a folder only when
+they share a database. When you delete a database, delete its payload folder
+with it, and its change journal if it has one; `./examples/reset.sh` and the
+launchers do so. A new example follows
+the same rule (`tests/unit/examples/test_payload_folders.py` checks it).
+
+Git ignores everything in the run and output folders except a tracked
+`.gitkeep`, which keeps the folder. Never put a `.gitkeep` into a payload
+folder: ELSPETH provisions a payload folder only while it is empty.

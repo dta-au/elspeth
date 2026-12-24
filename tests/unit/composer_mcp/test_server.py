@@ -14,6 +14,7 @@ import yaml
 from elspeth.composer_mcp.server import _build_stdio_server, _build_tool_defs, _dispatch_tool, create_server
 from elspeth.composer_mcp.session import SessionCheckout, SessionManager
 from elspeth.contracts.composer_audit import ComposerToolRecorder
+from elspeth.contracts.composer_paths import McpConfiguredRootAuthority
 from elspeth.web.catalog.policy_view import PolicyCatalogView
 from elspeth.web.catalog.protocol import CatalogService
 from elspeth.web.catalog.schemas import PluginSummary
@@ -24,7 +25,7 @@ from elspeth.web.composer.state import (
     PipelineMetadata,
     SourceSpec,
 )
-from elspeth.web.credential_guard import CredentialMaterialRefused
+from elspeth.web.credential_guard import CREDENTIAL_REFUSAL_DETAIL, CredentialMaterialRefused
 from elspeth.web.interpretation_state import SOURCE_AUTHORING_KEY
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
 
@@ -73,6 +74,13 @@ def _empty_state() -> CompositionState:
         metadata=PipelineMetadata(),
         version=1,
     )
+
+
+def test_stdio_registered_tools_do_not_expose_run_or_execute() -> None:
+    names = {tool["name"] for tool in _build_tool_defs()}
+    assert "preview_pipeline" in names
+    assert "generate_yaml" in names
+    assert not {"run", "execute", "run_pipeline", "execute_pipeline"} & names
 
 
 def _invalid_contract_state() -> CompositionState:
@@ -300,7 +308,100 @@ class TestBuildToolDefs:
             assert parameters["additionalProperties"] is False, definition["name"]
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("credential_shaped", [False, True])
+async def test_mcp_refuses_blob_substring_target_at_schema_admission(tmp_path: Path, credential_shaped: bool) -> None:
+    from mcp.types import CallToolRequest, CallToolRequestParams, CallToolResult, TextContent
+
+    server = create_server(_mock_catalog(), tmp_path, runtime_preflight=None, runtime_preflight_settings_hash=None)
+
+    async def call(name: str, arguments: dict[str, Any]) -> CallToolResult:
+        request = CallToolRequest(method="tools/call", params=CallToolRequestParams(name=name, arguments=arguments))
+        result = (await server.request_handlers[CallToolRequest](request)).root
+        assert isinstance(result, CallToolResult)
+        return result
+
+    before = await call("get_pipeline_state", {})
+    assert not before.isError
+    candidate = "sk-" + "a" * 24 if credential_shaped else "original"
+    denied = await call(
+        "change_substring",
+        {
+            "target": {"kind": "blob", "blob_id": "old-file"},
+            "expected_sha256": "a" * 64,
+            "expected_state_id": "state",
+            "edits": [{"old": candidate, "replacement": "replacement", "replace_all": False}],
+        },
+    )
+
+    assert denied.isError
+    assert len(denied.content) == 1
+    content = denied.content[0]
+    assert isinstance(content, TextContent)
+    if credential_shaped:
+        assert content.text == CREDENTIAL_REFUSAL_DETAIL
+    else:
+        body = json.loads(content.text)
+        assert body["success"] is False and body["error_code"] == "schema_validation"
+        assert body["error"] == "Tool 'change_substring' arguments do not match the declared schema."
+    assert candidate not in content.text
+    assert await call("get_pipeline_state", {}) == before
+
+
 class TestDispatchTool:
+    @pytest.mark.asyncio
+    async def test_list_sessions_preserves_mcp_envelope_bytes(self, scratch_dir: Path) -> None:
+        from mcp.types import CallToolRequest, CallToolRequestParams, CallToolResult, TextContent
+
+        manager = SessionManager(scratch_dir)
+        _, later = manager.new_session(name="Second")
+        _, earlier = manager.new_session(name="First")
+        manager.save("bbbbbbbbbbbb", later.with_metadata({"description": "Version two"}))
+        path = manager.save("aaaaaaaaaaaa", earlier)
+        (scratch_dir / "not-a-session.json").write_bytes(path.read_bytes())
+        (scratch_dir / "000000000000.json").mkdir()  # A matching path that cannot be read as a file.
+        server = create_server(_mock_catalog(), scratch_dir, runtime_preflight=None, runtime_preflight_settings_hash=None)
+        request = CallToolRequest(method="tools/call", params=CallToolRequestParams(name="list_sessions", arguments={}))
+
+        result = (await server.request_handlers[CallToolRequest](request)).root
+
+        assert isinstance(result, CallToolResult)
+        assert not result.isError
+        assert len(result.content) == 1
+        content = result.content[0]
+        assert isinstance(content, TextContent)
+        assert (
+            content.text.encode("utf-8")
+            == b"""{
+  "success": true,
+  "data": {
+    "sessions": [
+      {
+        "session_id": "aaaaaaaaaaaa",
+        "name": "First",
+        "version": 1
+      },
+      {
+        "session_id": "bbbbbbbbbbbb",
+        "name": "Second",
+        "version": 2
+      }
+    ]
+  },
+  "state": {
+    "version": 1,
+    "metadata": {
+      "name": "Untitled Pipeline",
+      "description": ""
+    },
+    "sources": {},
+    "nodes": [],
+    "edges": [],
+    "outputs": []
+  }
+}"""
+        )
+
     @pytest.mark.asyncio
     async def test_live_session_manager_token_authorizes_save_after_mutation(self, scratch_dir: Path) -> None:
         recorder = MagicMock(spec_set=ComposerToolRecorder)
@@ -587,21 +688,21 @@ class TestDispatchTool:
             {
                 "sink_name": "main",
                 "plugin": "csv",
-                "options": {"path": "outputs/out.csv", "schema": {"mode": "observed"}},
+                "options": {"path": "outputs/out.csv", "schema": {"mode": "observed"}, "mode": "write"},
                 "on_write_failure": "discard",
             },
             _empty_state(),
             _mock_catalog(),
             scratch_dir,
+            mcp_root_authority=McpConfiguredRootAuthority(scratch_dir / "data"),
         )
 
         assert result["success"] is False
-        assert "collision_policy" in result["error"]
+        lead = result["validation"]["errors"][0]
+        assert lead["error_code"] == "file_sink_write_policy_invalid" and "collision_policy" in lead["message"]
         assert result["state"] == _empty_state().to_dict()
 
     def test_set_output_accepts_explicit_collision_policy(self, scratch_dir: Path) -> None:
-        from elspeth.contracts.composer_paths import McpConfiguredRootAuthority
-
         result = _dispatch_tool(
             "set_output",
             {
@@ -652,10 +753,12 @@ class TestDispatchTool:
             state,
             _mock_catalog(),
             scratch_dir,
+            mcp_root_authority=McpConfiguredRootAuthority(scratch_dir / "data"),
         )
 
         assert result["success"] is False
-        assert "collision_policy" in result["error"]
+        lead = result["validation"]["errors"][0]
+        assert lead["error_code"] == "file_sink_write_policy_invalid" and "collision_policy" in lead["message"]
         assert result["state"] == state.to_dict()
 
     def test_set_pipeline_requires_explicit_output_collision_policy(self, scratch_dir: Path) -> None:
@@ -665,7 +768,7 @@ class TestDispatchTool:
                 "source": {
                     "plugin": "csv",
                     "on_success": "main",
-                    "options": {"path": "/data/blobs/input.csv", "schema": {"mode": "observed"}},
+                    "options": {"path": "input.csv", "schema": {"mode": "observed"}},
                     "on_validation_failure": "discard",
                 },
                 "nodes": [],
@@ -674,7 +777,7 @@ class TestDispatchTool:
                     {
                         "sink_name": "main",
                         "plugin": "json",
-                        "options": {"path": "outputs/out.json", "schema": {"mode": "observed"}},
+                        "options": {"path": "outputs/out.json", "schema": {"mode": "observed"}, "mode": "write"},
                         "on_write_failure": "discard",
                     }
                 ],
@@ -682,11 +785,13 @@ class TestDispatchTool:
             _empty_state(),
             _mock_catalog(),
             scratch_dir,
+            mcp_root_authority=McpConfiguredRootAuthority(scratch_dir / "data"),
         )
 
         assert result["success"] is False
-        assert "Output 'main'" in result["error"]
-        assert "collision_policy" in result["error"]
+        lead = result["validation"]["errors"][0]
+        assert (lead["error_code"], lead["rejected_component"]) == ("file_sink_write_policy_invalid", "output:main")
+        assert "Output 'main'" in lead["message"] and "collision_policy" in lead["message"]
 
     def test_new_session_returns_session_id(self, scratch_dir: Path) -> None:
         session_manager, session_checkout_ref = _session_authority(scratch_dir)

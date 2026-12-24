@@ -22,7 +22,7 @@ source tree.
 | Examples | `examples/` | Runnable reference pipelines and configs for users (one folder per scenario). |
 | Developer & CI automation | `scripts/` | Runnable repo automation: CI check logic, eval drivers, git hooks, audits, deploy helpers. |
 | Deliverable-artifact build | `tools/` | Build pipelines that render *distributable artifacts* (currently `tools/pdf/`). |
-| CI/CD & governance config | `config/`, `.github/`, `.githooks/` | Declarative policy + workflow triggers + local hook bindings (see [§ CI three-way](#ci-the-three-way-split)). |
+| CI/CD & governance config | `config/`, `.github/`, `.pre-commit-config.yaml` | Declarative policy + workflow triggers + local hook bindings (see [§ CI three-way](#ci-the-three-way-split)). |
 | Deployment | `deploy/`, root `Dockerfile` / `docker-compose.yaml` | How the service is shipped and run: `deploy/compose/` adds the maintained PostgreSQL Compose bundle, `deploy/aws-ecs/terraform/` contains the supported disposable ECS cold-install source, `deploy/azure-container-apps/` contains the Container Apps Bicep source, and `deploy/linux-systemd/` contains the portable native-Linux unit and environment example. The root `deploy/elspeth-web.service` is a gitignored source-checkout development unit, not repository content. |
 | Internal evaluation | `evals/` | LLM/composer evaluation harness + dated run records. **Local-only (gitignored) as of 2026-06-28** — *except* `evals/__init__.py` and `evals/lib/`, which stay tracked because `tests/unit/evals/` import `evals.lib.*`, and the tracked scenario corpora `evals/composer-battery/`, `evals/composer-parity/` and `evals/composer-standard-battery/`. The dated run records and the harness directories live on contributors' machines, not in the repo. |
 | Engineering notes | `notes/` | Ad-hoc engineering memos and baselines — gitignored, never tracked. Design notes that code or ADRs cite live in `docs/architecture/design-notes/`. |
@@ -152,5 +152,5 @@ harness" and "engineering notes" are clear, distinct purposes.
 | 6 | `data/` vs `state/` runtime split not self-evident | **Done** — the CLI/MCP Landscape default moved under `data/` (`core/config.py`), retiring `state/`; there is no split left to adjudicate |
 
 Not flagged (clear, distinct purpose): `src/`, `tests/`, `docs/`,
-`examples/`, `scripts/`, `tools/`, `config/`, `.github/`, `.githooks/`, `deploy/`,
+`examples/`, `scripts/`, `tools/`, `config/`, `.github/`, `deploy/`,
 `evals/`, `notes/`, `elspeth-lints/`, `website/`.

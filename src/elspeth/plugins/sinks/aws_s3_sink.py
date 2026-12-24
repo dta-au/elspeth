@@ -25,7 +25,8 @@ from elspeth.contracts.contexts import SinkContext
 from elspeth.contracts.diversion import SinkWriteResult
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.header_modes import HeaderMode, parse_header_mode
-from elspeth.contracts.plugin_assistance import PluginAssistance
+from elspeth.contracts.plugin_assistance import ComposerHint, PluginAssistance
+from elspeth.contracts.sink import SinkWriteTarget
 from elspeth.contracts.sink_effects import (
     SINK_EFFECT_PROTOCOL_VERSION,
     ResolvedSinkEffectMode,
@@ -58,6 +59,7 @@ from elspeth.plugins.infrastructure.display_headers import (
     init_display_headers,
     set_resume_field_resolution,
 )
+from elspeth.plugins.infrastructure.sample_connection_options import require_deployment_connection_value
 from elspeth.plugins.infrastructure.schema_factory import create_schema_from_config
 from elspeth.plugins.sinks._diversion_attribution import DiversionAttribution, build_diversion_attribution
 from elspeth.plugins.sinks._remote_object_effects import (
@@ -71,12 +73,15 @@ from elspeth.plugins.sinks._remote_object_effects import (
     remote_stage_missing,
     require_commit_authority,
     restage_remote_object,
+    target_template_identity,
     validate_remote_plan,
 )
 
 _SPOOL_MEMORY_BYTES = 8 * 1024 * 1024
 _WRITE_CHUNK_BYTES = 64 * 1024
 _MAX_BUCKET_CHARS = 2048
+_EXAMPLE_BUCKET = "audit-output"
+SAMPLE_CONNECTION_VALUES = frozenset({_EXAMPLE_BUCKET})
 _MAX_KEY_TEMPLATE_BYTES = 4096
 _MAX_RENDERED_KEY_BYTES = 1024
 _MAX_ENDPOINT_CHARS = 2048
@@ -137,6 +142,11 @@ class AWSS3SinkConfig(DataPluginConfig):
         if not value.strip() or len(value) > _MAX_BUCKET_CHARS:
             raise ValueError("bucket must be nonblank and at most 2048 characters")
         return reject_operator_required_placeholder_value(value, field_name="bucket")
+
+    @field_validator("bucket")
+    @classmethod
+    def require_deployment_bucket(cls, value: str) -> str:
+        return require_deployment_connection_value(value, field_name="bucket", samples=SAMPLE_CONNECTION_VALUES)
 
     @field_validator("key")
     @classmethod
@@ -725,7 +735,7 @@ class AWSS3Sink(BaseSink, RestagingSinkEffectCapability):
     name = "aws_s3"
     determinism = Determinism.IO_WRITE
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:ef42f750a3679d1f"
+    source_file_hash: str | None = "sha256:887af0646cf7315a"
     config_model = AWSS3SinkConfig
     effect_protocol_version = SINK_EFFECT_PROTOCOL_VERSION
     effect_call_type = CallType.HTTP
@@ -741,17 +751,21 @@ class AWSS3Sink(BaseSink, RestagingSinkEffectCapability):
         "Do not use for per-row objects, multipart or unbounded uploads, append/resume, credentials embedded in YAML, "
         "or custom S3 endpoints in ordinary Web Composer."
     )
-    example_use: str = """sinks:
+    example_use: str = (
+        """sinks:
   results:
     plugin: aws_s3
     options:
-      bucket: audit-output
+      bucket: """
+        + _EXAMPLE_BUCKET
+        + """
       key: "runs/{{ run_id }}/results.csv"
       format: csv
       overwrite: false
       schema:
         mode: observed
 """
+    )
     capability_tags: tuple[str, ...] = ("aws", "s3", "cloud", "object-storage")
 
     @classmethod
@@ -773,12 +787,20 @@ class AWSS3Sink(BaseSink, RestagingSinkEffectCapability):
             issue_code=None,
             summary="Writes bounded pipeline output to an AWS S3 object as CSV, JSON, or JSONL.",
             composer_hints=(
-                "Use the default AWS credential chain and provide a real bucket plus key template.",
-                "endpoint_url is CLI/batch-only; web-authored pipelines must omit it or set it to null.",
-                "Choose format and headers for the downstream consumer; CSV can omit its header record.",
-                "Set overwrite=false for conditional create and cumulative ETag-protected rewrites.",
-                "Keep max_object_bytes appropriate for one bounded PutObject request.",
-                "Route row serialization faults with the output on_write_failure setting.",
+                ComposerHint(
+                    "Use the default AWS credential chain and provide a real bucket plus key template.", requires_tools=frozenset()
+                ),
+                ComposerHint(
+                    "endpoint_url is CLI/batch-only; web-authored pipelines must omit it or set it to null.", requires_tools=frozenset()
+                ),
+                ComposerHint(
+                    "Choose format and headers for the downstream consumer; CSV can omit its header record.", requires_tools=frozenset()
+                ),
+                ComposerHint(
+                    "Set overwrite=false for conditional create and cumulative ETag-protected rewrites.", requires_tools=frozenset()
+                ),
+                ComposerHint("Keep max_object_bytes appropriate for one bounded PutObject request.", requires_tools=frozenset()),
+                ComposerHint("Route row serialization faults with the output on_write_failure setting.", requires_tools=frozenset()),
             ),
         )
 
@@ -790,6 +812,7 @@ class AWSS3Sink(BaseSink, RestagingSinkEffectCapability):
         cfg = AWSS3SinkConfig.from_dict(config, plugin_name=self.name)
         self._bucket = cfg.bucket
         self._key_template = _compile_key_template(cfg.key)
+        self._key_template_source = cfg.key
         self._format = cfg.format
         self._overwrite = cfg.overwrite
         self._csv_options = cfg.csv_options
@@ -805,6 +828,8 @@ class AWSS3Sink(BaseSink, RestagingSinkEffectCapability):
             allow_coercion=False,
         )
         self.input_schema = self._schema_class
+        if self._format == "csv":
+            self.declared_header_fields = frozenset(self.input_schema.model_fields)
         self.declared_required_fields = self._schema_config.get_effective_required_fields()
         self._s3_client: _S3Client | None = None
         self._closed = False
@@ -856,7 +881,8 @@ class AWSS3Sink(BaseSink, RestagingSinkEffectCapability):
         size: int | None = None
         if "ContentLength" in response:
             size_value = response["ContentLength"]
-            if type(size_value) is not int or size_value < 0:
+            # The exact size becomes an integer in canonical inspection evidence.
+            if type(size_value) is not int or not 0 <= size_value < 2**53:
                 raise RemoteObjectPreconditionError("S3 object inspection returned malformed ContentLength")
             size = size_value
 
@@ -939,6 +965,13 @@ class AWSS3Sink(BaseSink, RestagingSinkEffectCapability):
                 return RemoteObjectObservation(False, None, None, None)
             raise RemoteObjectPreconditionError("S3 object inspection failed before effect dispatch") from None
         return self._observation_from_head(response)
+
+    def write_target(self) -> SinkWriteTarget:
+        return SinkWriteTarget(
+            location=f"s3:{self._endpoint_url or ''}:{self._bucket}/{target_template_identity(self._key_template_source)}",
+            display=f"s3://{self._bucket}/{self._key_template_source}",
+            on_existing="exclusive",
+        )
 
     def inspect_effect(
         self,

@@ -2,11 +2,11 @@
 """Tests for AuditedHTTPClient telemetry integration."""
 
 import itertools
+import json
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
-from unittest.mock import patch
 
 import httpx
 import pytest
@@ -18,6 +18,7 @@ from elspeth.contracts.events import ExternalCallCompleted
 from elspeth.contracts.scheduler import TokenWorkItem
 from elspeth.contracts.token_usage import UNKNOWN_TOKEN_USAGE, TokenUsage
 from elspeth.plugins.infrastructure.clients.http import AuditedHTTPClient
+from tests.fixtures.factories import accept_http_response, make_streaming_response, mock_http_stream
 from tests.fixtures.mock_audit import mock_audit_authority
 
 
@@ -53,6 +54,7 @@ class _RecordingExecution:
         error: Any | None = None,
         latency_ms: float | None = None,
         *,
+        limiter_wait_ms: float | None = None,
         request_ref: str | None = None,
         response_ref: str | None = None,
         approved_prompt_artifact_hash: str | None = None,
@@ -73,6 +75,7 @@ class _RecordingExecution:
             "response_data": response_data,
             "error": error,
             "latency_ms": latency_ms,
+            "limiter_wait_ms": limiter_wait_ms,
             "request_ref": request_ref,
             "response_ref": response_ref,
             "approved_prompt_artifact_hash": approved_prompt_artifact_hash,
@@ -101,6 +104,7 @@ class _RecordingExecution:
         error: Any | None = None,
         latency_ms: float | None = None,
         *,
+        limiter_wait_ms: float | None = None,
         call_index: int | None = None,
         request_ref: str | None = None,
         response_ref: str | None = None,
@@ -119,9 +123,9 @@ class _RecordingExecution:
 
 
 def _json_response(body: Mapping[str, Any], *, status_code: int = 200) -> httpx.Response:
-    return httpx.Response(
+    return make_streaming_response(
         status_code=status_code,
-        json=body,
+        body=json.dumps(body).encode("utf-8"),
         headers={"content-type": "application/json"},
     )
 
@@ -145,7 +149,7 @@ class TestHTTPClientTelemetry:
 
         response_from_server = _json_response({"result": "success"})
 
-        with patch("httpx.Client", autospec=True) as mock_client_class:
+        with mock_http_stream(response_from_server):
             client = AuditedHTTPClient(
                 **mock_audit_authority(),
                 execution=execution,
@@ -154,10 +158,8 @@ class TestHTTPClientTelemetry:
                 run_id="run_abc",
                 telemetry_emit=telemetry_emit,
             )
-            mock_client_instance = mock_client_class.return_value
-            mock_client_instance.post.return_value = response_from_server
 
-            response = client.post("/endpoint", json={"input": "test"})
+            response = client.post("/endpoint", response_classifier=accept_http_response, json={"input": "test"})
 
         # Verify response
         assert response.status_code == 200
@@ -199,7 +201,7 @@ class TestHTTPClientTelemetry:
         def telemetry_emit(event: ExternalCallCompleted) -> None:
             emitted_events.append(event)
 
-        with patch("httpx.Client", autospec=True) as mock_client_class:
+        with mock_http_stream(httpx.ConnectError("Connection failed")):
             client = AuditedHTTPClient(
                 **mock_audit_authority(),
                 execution=execution,
@@ -208,11 +210,9 @@ class TestHTTPClientTelemetry:
                 run_id="run_abc",
                 telemetry_emit=telemetry_emit,
             )
-            mock_client_instance = mock_client_class.return_value
-            mock_client_instance.post.side_effect = httpx.ConnectError("Connection failed")
 
             with pytest.raises(httpx.ConnectError):
-                client.post("/endpoint", json={"input": "test"})
+                client.post("/endpoint", response_classifier=accept_http_response, json={"input": "test"})
 
         # Verify telemetry event
         assert len(emitted_events) == 1
@@ -240,7 +240,7 @@ class TestHTTPClientTelemetry:
 
         response_from_server = _json_response({"result": "success"})
 
-        with patch("httpx.Client", autospec=True) as mock_client_class:
+        with mock_http_stream(response_from_server):
             client = AuditedHTTPClient(
                 **mock_audit_authority(),
                 execution=execution,
@@ -249,10 +249,8 @@ class TestHTTPClientTelemetry:
                 run_id="run_abc",
                 telemetry_emit=noop_callback,
             )
-            mock_client_instance = mock_client_class.return_value
-            mock_client_instance.post.return_value = response_from_server
 
-            response = client.post("/endpoint", json={"input": "test"})
+            response = client.post("/endpoint", response_classifier=accept_http_response, json={"input": "test"})
 
         # Call succeeds without error
         assert response.status_code == 200
@@ -281,7 +279,7 @@ class TestHTTPClientTelemetry:
 
         response_from_server = _json_response({"result": "success"})
 
-        with patch("httpx.Client", autospec=True) as mock_client_class:
+        with mock_http_stream(response_from_server):
             client = AuditedHTTPClient(
                 **mock_audit_authority(),
                 execution=execution,
@@ -290,10 +288,8 @@ class TestHTTPClientTelemetry:
                 run_id="run_abc",
                 telemetry_emit=telemetry_emit,
             )
-            mock_client_instance = mock_client_class.return_value
-            mock_client_instance.post.return_value = response_from_server
 
-            client.post("/endpoint", json={"input": "test"})
+            client.post("/endpoint", response_classifier=accept_http_response, json={"input": "test"})
 
         # Verify order: Landscape first, then telemetry
         assert call_order == ["landscape", "telemetry"]
@@ -317,7 +313,7 @@ class TestHTTPClientTelemetry:
 
         response_from_server = _json_response({"result": "success"})
 
-        with patch("httpx.Client", autospec=True) as mock_client_class:
+        with mock_http_stream(response_from_server):
             client = AuditedHTTPClient(
                 **mock_audit_authority(),
                 execution=execution,
@@ -326,12 +322,10 @@ class TestHTTPClientTelemetry:
                 run_id="run_abc",
                 telemetry_emit=telemetry_emit,
             )
-            mock_client_instance = mock_client_class.return_value
-            mock_client_instance.post.return_value = response_from_server
 
             # The call should fail (Landscape recording fails)
             with pytest.raises(Exception, match="Database connection failed"):
-                client.post("/endpoint", json={"input": "test"})
+                client.post("/endpoint", response_classifier=accept_http_response, json={"input": "test"})
 
         # CRITICAL: No telemetry should have been emitted
         assert len(emitted_events) == 0, "Telemetry was emitted before Landscape recording!"
@@ -354,7 +348,7 @@ class TestHTTPClientTelemetry:
 
         response_from_server = _json_response({"result": "success"})
 
-        with patch("httpx.Client", autospec=True) as mock_client_class:
+        with mock_http_stream(response_from_server):
             client = AuditedHTTPClient(
                 **mock_audit_authority(),
                 execution=execution,
@@ -363,11 +357,9 @@ class TestHTTPClientTelemetry:
                 run_id="run_abc",
                 telemetry_emit=failing_telemetry_emit,  # Will raise!
             )
-            mock_client_instance = mock_client_class.return_value
-            mock_client_instance.post.return_value = response_from_server
 
             # Call should succeed despite telemetry failure
-            response = client.post("/endpoint", json={"input": "test"})
+            response = client.post("/endpoint", response_classifier=accept_http_response, json={"input": "test"})
 
         # Verify call succeeded
         assert response.status_code == 200
@@ -386,7 +378,7 @@ class TestHTTPClientTelemetry:
 
         response_from_server = _json_response({"result": "success"})
 
-        with patch("httpx.Client", autospec=True) as mock_client_class:
+        with mock_http_stream(response_from_server):
             client = AuditedHTTPClient(
                 **mock_audit_authority(),
                 execution=execution,
@@ -395,11 +387,9 @@ class TestHTTPClientTelemetry:
                 run_id="run_abc",
                 telemetry_emit=failing_telemetry_emit,
             )
-            mock_client_instance = mock_client_class.return_value
-            mock_client_instance.post.return_value = response_from_server
 
             with pytest.raises(TypeError, match="telemetry bug"):
-                client.post("/endpoint", json={"input": "test"})
+                client.post("/endpoint", response_classifier=accept_http_response, json={"input": "test"})
 
         assert len(execution.record_call_calls) == 1
         call_kwargs = execution.record_call_calls[0]
@@ -416,7 +406,7 @@ class TestHTTPClientTelemetry:
 
         response_from_server = _json_response({"error": "Internal Server Error"}, status_code=500)
 
-        with patch("httpx.Client", autospec=True) as mock_client_class:
+        with mock_http_stream(response_from_server):
             client = AuditedHTTPClient(
                 **mock_audit_authority(),
                 execution=execution,
@@ -425,10 +415,8 @@ class TestHTTPClientTelemetry:
                 run_id="run_abc",
                 telemetry_emit=telemetry_emit,
             )
-            mock_client_instance = mock_client_class.return_value
-            mock_client_instance.post.return_value = response_from_server
 
-            response = client.post("/endpoint", json={"input": "test"})
+            response = client.post("/endpoint", response_classifier=accept_http_response, json={"input": "test"})
 
         # Response is returned (not raised as exception)
         assert response.status_code == 500
@@ -457,7 +445,7 @@ class TestHTTPClientTelemetry:
 
         response_from_server = _json_response({"result": "success"})
 
-        with patch("httpx.Client", autospec=True) as mock_client_class:
+        with mock_http_stream(response_from_server):
             # URL with embedded credentials
             client = AuditedHTTPClient(
                 **mock_audit_authority(),
@@ -467,10 +455,8 @@ class TestHTTPClientTelemetry:
                 run_id="run_abc",
                 telemetry_emit=telemetry_emit,
             )
-            mock_client_instance = mock_client_class.return_value
-            mock_client_instance.post.return_value = response_from_server
 
-            client.post("/endpoint", json={"input": "test"})
+            client.post("/endpoint", response_classifier=accept_http_response, json={"input": "test"})
 
         # Verify telemetry was emitted
         assert len(emitted_events) == 1
@@ -495,7 +481,7 @@ class TestHTTPClientTelemetry:
 
         response_from_server = _json_response({"result": "success"})
 
-        with patch("httpx.Client", autospec=True) as mock_client_class:
+        with mock_http_stream(response_from_server):
             # URL without credentials
             client = AuditedHTTPClient(
                 **mock_audit_authority(),
@@ -505,10 +491,8 @@ class TestHTTPClientTelemetry:
                 run_id="run_abc",
                 telemetry_emit=telemetry_emit,
             )
-            mock_client_instance = mock_client_class.return_value
-            mock_client_instance.post.return_value = response_from_server
 
-            client.post("/endpoint", json={"input": "test"})
+            client.post("/endpoint", response_classifier=accept_http_response, json={"input": "test"})
 
         # Verify provider is correct
         assert len(emitted_events) == 1
@@ -533,7 +517,7 @@ class TestHTTPClientPerCallTokenId:
 
         response_from_server = _json_response({"ok": True})
 
-        with patch("httpx.Client", autospec=True) as mock_client_class:
+        with mock_http_stream(response_from_server):
             client = AuditedHTTPClient(
                 **mock_audit_authority(),
                 execution=execution,
@@ -543,11 +527,9 @@ class TestHTTPClientPerCallTokenId:
                 telemetry_emit=emitted_events.append,
                 token_id="token-constructor",  # Client-level default
             )
-            mock_client_instance = mock_client_class.return_value
-            mock_client_instance.post.return_value = response_from_server
 
             # Call with per-call override
-            client.post("/v1/chat", json={"msg": "hello"}, token_id="token-row-42")
+            client.post("/v1/chat", response_classifier=accept_http_response, json={"msg": "hello"}, token_id="token-row-42")
 
         assert len(emitted_events) == 1
         assert emitted_events[0].token_id == "token-row-42"
@@ -559,7 +541,7 @@ class TestHTTPClientPerCallTokenId:
 
         response_from_server = _json_response({"ok": True})
 
-        with patch("httpx.Client", autospec=True) as mock_client_class:
+        with mock_http_stream(response_from_server):
             client = AuditedHTTPClient(
                 **mock_audit_authority(),
                 execution=execution,
@@ -569,10 +551,8 @@ class TestHTTPClientPerCallTokenId:
                 telemetry_emit=emitted_events.append,
                 token_id="token-constructor",
             )
-            mock_client_instance = mock_client_class.return_value
-            mock_client_instance.post.return_value = response_from_server
 
-            client.post("/v1/chat", json={"msg": "hello"})
+            client.post("/v1/chat", response_classifier=accept_http_response, json={"msg": "hello"})
 
         assert len(emitted_events) == 1
         assert emitted_events[0].token_id == "token-constructor"
@@ -582,7 +562,7 @@ class TestHTTPClientPerCallTokenId:
         execution = self._create_execution()
         emitted_events: list[ExternalCallCompleted] = []
 
-        with patch("httpx.Client", autospec=True) as mock_client_class:
+        with mock_http_stream(httpx.ConnectError("Connection failed")):
             client = AuditedHTTPClient(
                 **mock_audit_authority(),
                 execution=execution,
@@ -592,11 +572,9 @@ class TestHTTPClientPerCallTokenId:
                 telemetry_emit=emitted_events.append,
                 token_id="token-default",
             )
-            mock_client_instance = mock_client_class.return_value
-            mock_client_instance.post.side_effect = httpx.ConnectError("Connection failed")
 
             with pytest.raises(httpx.ConnectError):
-                client.post("/v1/chat", json={"msg": "hello"}, token_id="token-row-99")
+                client.post("/v1/chat", response_classifier=accept_http_response, json={"msg": "hello"}, token_id="token-row-99")
 
         assert len(emitted_events) == 1
         assert emitted_events[0].token_id == "token-row-99"

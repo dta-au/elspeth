@@ -22,7 +22,7 @@ database persistence: preserve both stores across every replacement.
 | --- | --- | --- | --- | --- |
 | Docker Compose | Bundled PostgreSQL sidecar, or operator external PostgreSQL; SQLite remains suitable for CLI/local work | Named `elspeth_state` volume | [Docker guide](../guides/docker.md) and [`deploy/compose`](../../deploy/compose) three-file bundle | Maintained |
 | AWS ECS | Terraform-provisioned Aurora PostgreSQL for a cold install, or the existing service's external PostgreSQL | Terraform-provisioned EFS for a cold install, or the existing service's persistent filesystem | [Cold install](../runbooks/aws-ecs-cold-install.md) with [`deploy/aws-ecs/terraform`](../../deploy/aws-ecs/terraform); [existing-service redeploy](../runbooks/aws-ecs-existing-service-redeploy.md); [full disposable acceptance](../runbooks/aws-ecs-deployment.md) | Maintained disposable single-replica package |
-| Azure Container Apps | Separate external Azure Database for PostgreSQL databases | Shared NFS 4.1 Azure Files share | [Bicep bundle](../../deploy/azure-container-apps/README.md), [cold install](../runbooks/azure-container-apps-cold-install.md), [redeploy](../runbooks/azure-container-apps-existing-service-redeploy.md), [disposable 0.8.20 acceptance](../runbooks/azure-container-apps-deployment.md) | Implemented; desktop acceptance for Single/sticky configuration with the limitations below |
+| Azure Container Apps | Separate external Azure Database for PostgreSQL databases | Shared NFS 4.1 Azure Files share | [Bicep bundle](../../deploy/azure-container-apps/README.md), [cold install](../runbooks/azure-container-apps-cold-install.md), [redeploy](../runbooks/azure-container-apps-existing-service-redeploy.md), [disposable 0.8.21 acceptance](../runbooks/azure-container-apps-deployment.md) | Implemented; desktop acceptance for Single/sticky configuration with the limitations below |
 | Azure Ubuntu VM | External Azure Database for PostgreSQL in production; SQLite only for explicitly non-production use on one persistent host | Persistent host storage | [Native Linux/Azure VM runbook](../runbooks/ansible-ubuntu-deployment.md) using [`deploy/linux-systemd/elspeth-web.service`](../../deploy/linux-systemd/elspeth-web.service) | Maintained as exactly one Azure Ubuntu VM |
 | Kubernetes (BYO manifests) | External PostgreSQL | Operator-provided persistent payload storage | BYO manifests only | Runtime contract only; no maintained bundle in this release |
 | Native Linux | SQLite on one single host, or external PostgreSQL | Persistent host directory | [Native Linux/Azure VM runbook](../runbooks/ansible-ubuntu-deployment.md) and [portable systemd unit](../../deploy/linux-systemd/elspeth-web.service) | Maintained |
@@ -30,6 +30,19 @@ database persistence: preserve both stores across every replacement.
 There is no generated deployment-profile schema in this release. The tracked
 deployment artifacts are the Compose and portable systemd bundles, the AWS ECS
 Terraform package, the ACA Bicep bundle, and their acceptance controllers.
+
+### Payload removal on shared network storage
+
+In 0.8.21 the payload folder on Amazon EFS (AWS ECS) or Azure Files (Azure
+Container Apps) only grows. Neither `elspeth --managed purge` nor
+`elspeth --managed reconcile-payloads` removes a payload file from shared
+network storage: each stops with exit code 1 and the message `A managed
+store needs local ext4, XFS or Btrfs storage`, and changes nothing. Plan
+space for every payload the deployment will store and watch the use of the
+share. Removal on shared network storage is planned for 0.8.22. Profiles
+with local ext4, XFS or Btrfs payload storage can purge as the
+[maintenance runbook](../runbooks/database-maintenance.md#payload-retention)
+describes.
 
 ## Shared production contract
 
@@ -200,9 +213,23 @@ process crashes. FAILED/INTERRUPTED reconciliation preserves the Landscape
 status through fresh Landscape authority and holds its row lock through web
 and output finalization to exclude concurrent CLI takeover.
 
-Unsafe or ambiguous external effects, incomplete source ingestion, and failed
-identity or compatibility checks require explicit `recovery_required`
-disposition; they do not silently replay work or invent a terminal result.
+A run that the next server cannot continue is ended with a message for its
+user, and its session can run again. This is so for incomplete source
+ingestion, saved progress that cannot be used, and a change of the ELSPETH
+version, the Python version, the machine type, the C library, the allowed
+plugins, the bound credentials, a used secret, the rate limits or the server
+settings that are recorded with a run. What the run has written stays. The
+kernel and the name of the host are not compared. A run is held as
+`recovery_required` until its user cancels it when ending it could be wrong: an
+external effect that may have happened, a kept input that is away,
+a changed principal, or a damaged admission record. A run also waits while a
+credential, the fingerprint key or the local package of a configured profile is
+missing, but each recovery pass looks at it again and continues it once that is
+back; each server logs `run_recovery_deferred` with the cause
+`secret_unavailable` once for the run. A credential
+with another value, or a profile that is gone from the settings, is a change
+and ends the run. Another value of a plugin key that belongs to no profile and
+that the run does not use changes nothing for the run.
 Cancellation before a baseline verifies the envelope's digest and identity but
 does not invoke plugins or require current secret, runtime or policy state.
 Retained input objects are content-addressed and fsynced; they currently

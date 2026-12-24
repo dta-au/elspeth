@@ -9,14 +9,18 @@ The actual resume logic (Orchestrator.resume()) is implemented separately.
 
 from __future__ import annotations
 
+import sys
 from collections import defaultdict
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass
+from enum import StrEnum
 from typing import TYPE_CHECKING, Any
 
 from sqlalchemy import or_, select
-from sqlalchemy.engine import Row
+from sqlalchemy.engine import Connection, Row
 
+from elspeth import UNINSTALLED_VERSION
+from elspeth import __version__ as ENGINE_VERSION
 from elspeth.contracts import (
     Checkpoint,
     ResumeCheck,
@@ -26,20 +30,36 @@ from elspeth.contracts import (
     hashing,
 )
 from elspeth.contracts.barrier_scalars import BarrierScalars
-from elspeth.contracts.checkpoint import ResumeRefusalCause
+from elspeth.contracts.checkpoint import ResumeRefusalCause, check_stored_rate_limit_policy, check_stored_run_mode_resumable
 from elspeth.contracts.enums import FrameKind
 from elspeth.contracts.errors import AuditIntegrityError, EmptyResumeStateError
 from elspeth.contracts.freeze import freeze_fields
+from elspeth.contracts.group_binding_view import GroupBindingView
+from elspeth.contracts.identity import LineageFrame
+from elspeth.contracts.json_parser import check_json_depth
+from elspeth.contracts.rate_limit import RateLimitPolicy
 from elspeth.core.checkpoint.compatibility import CheckpointCompatibilityValidator
 from elspeth.core.checkpoint.manager import CheckpointCorruptionError, CheckpointManager
-from elspeth.core.checkpoint.serialization import checkpoint_loads
+from elspeth.core.checkpoint.serialization import _reject_duplicate_object_pairs, checkpoint_loads
+from elspeth.core.dag.group_bindings import CloserKind
 from elspeth.core.landscape.database import LandscapeDB
+from elspeth.core.landscape.errors import LandscapeRecordError
 from elspeth.core.landscape.factory import RecorderFactory
+from elspeth.core.landscape.group_settlement import GroupSettlementReads, assert_expand_member_count
+from elspeth.core.landscape.lineage_frames import load_member_keys, require_member_key
+from elspeth.core.landscape.model_loaders import RunLoader
 from elspeth.core.landscape.run_coordination_repository import RunCoordinationRepository
 from elspeth.core.landscape.scheduler import BarrierJournalRepository, SchedulerEventStore, SchedulerReadModel
+from elspeth.core.landscape.scheduler.group_losses import (
+    group_loss_has_frame,
+    group_member_loss_query,
+    raise_misplaced_group_loss,
+    raise_unmatched_group_loss,
+    validated_member_loss_reasons,
+)
 from elspeth.core.landscape.scheduler.work_items import collector_barrier_key
+from elspeth.core.landscape.scheduler_repository import TokenSchedulerRepository
 from elspeth.core.landscape.schema import (
-    SOURCE_COMPLETE_LIFECYCLE_STATES,
     group_losses_table,
     group_records_table,
     node_states_table,
@@ -49,9 +69,12 @@ from elspeth.core.landscape.schema import (
     token_outcomes_table,
     token_work_items_table,
 )
+from elspeth.core.landscape.source_lifecycle import incomplete_sources as _incomplete_sources
 
 if TYPE_CHECKING:
     from elspeth.core.dag import ExecutionGraph
+    from elspeth.core.dag.bound_regions import BoundRegion
+    from elspeth.core.dag.group_bindings import GroupBinding
 
 _CHECKPOINT_STATE_CACHE_MAX = 16
 _RESUMABLE_RUN_STATUSES = frozenset({RunStatus.FAILED, RunStatus.INTERRUPTED})
@@ -61,7 +84,7 @@ _CheckpointStateCacheKey = tuple[str, str | None]
 
 
 __all__ = [
-    "GroupBindingView",
+    "GroupSatisfiabilityMode",
     "GroupSatisfiabilityResumeGate",
     "GroupUnsatisfiableResumeError",
     "NonResumableRunError",
@@ -72,9 +95,12 @@ __all__ = [
     "UnsatisfiableGroupMember",
     "check_group_satisfiability_resumable",
     "check_http_effects_resumable",
+    "check_recorded_work_resumable",
     "check_run_canonical_version_resumable",
+    "check_run_engine_version_resumable",
     "check_run_status_resumable",
     "check_source_lifecycle_resumable",
+    "group_binding_view_from_bindings",
     "group_binding_view_from_graph",
 ]
 
@@ -138,8 +164,13 @@ def _fetch_run(db: LandscapeDB, run_id: str) -> Row[Any] | None:
         return conn.execute(select(runs_table).where(runs_table.c.run_id == run_id)).fetchone()
 
 
-def check_run_status_resumable(db: LandscapeDB, run_id: str) -> tuple[RunStatus | None, ResumeCheck]:
-    """Existence + run-status portion of :meth:`RecoveryManager.can_resume`.
+def check_run_status_resumable(
+    db: LandscapeDB, run_id: str, *, rate_limit_policy: RateLimitPolicy | None = None
+) -> tuple[RunStatus | None, ResumeCheck]:
+    """Check existence, run status, payload retention, mode and any supplied operator policy.
+
+    Advisory callers may have no execution context. The enforcing resume
+    path always supplies the injected policy, including a disabled registry.
 
     SINGLE shared implementation for the advisory ``can_resume`` surface and
     the enforcing entry guard in ``ResumeCoordinator.resume()`` — the two
@@ -167,6 +198,20 @@ def check_run_status_resumable(db: LandscapeDB, run_id: str) -> tuple[RunStatus 
     if run_status == RunStatus.COMPLETED:
         return run_status, ResumeCheck(can_resume=False, reason="Run already completed successfully", cause=ResumeRefusalCause.RUN_TERMINAL)
 
+    if run_status is not RunStatus.RUNNING and run_status not in _RESUMABLE_RUN_STATUSES:
+        return run_status, ResumeCheck(
+            can_resume=False, reason=f"Run status {run_status.value!r} is not resumable", cause=ResumeRefusalCause.RUN_TERMINAL
+        )
+
+    if run.payloads_purged_at is not None:
+        return run_status, ResumeCheck(
+            can_resume=False, reason="Run payloads were purged. Start a new run.", cause=ResumeRefusalCause.PAYLOADS_PURGED
+        )
+
+    mode_check = check_stored_run_mode_resumable(run_id, RunLoader().load(run).run_mode)
+    if not mode_check.can_resume:
+        return run_status, mode_check
+
     if run_status == RunStatus.RUNNING:
         # §B.3 + §H test #2(c) (epoch 21, ADR-030, slice 4 flip):
         #
@@ -189,14 +234,8 @@ def check_run_status_resumable(db: LandscapeDB, run_id: str) -> tuple[RunStatus 
                 "use `elspeth join` to attach as a follower"
             )
             return run_status, ResumeCheck(can_resume=False, reason=reason, cause=ResumeRefusalCause.LEADER_LIVE)
-        # Seat is absent or expired: dead-leader takeover path → resumable.
-        return run_status, ResumeCheck(can_resume=True)
-
-    if run_status not in _RESUMABLE_RUN_STATUSES:
-        return run_status, ResumeCheck(
-            can_resume=False, reason=f"Run status {run_status.value!r} is not resumable", cause=ResumeRefusalCause.RUN_TERMINAL
-        )
-
+    if rate_limit_policy is not None:
+        return run_status, check_stored_rate_limit_policy(run.rate_limit_policy_json, rate_limit_policy)
     return run_status, ResumeCheck(can_resume=True)
 
 
@@ -212,6 +251,64 @@ def check_run_canonical_version_resumable(db: LandscapeDB, run_id: str) -> Resum
             cause=ResumeRefusalCause.CANONICAL_VERSION_CHANGED,
         )
     return ResumeCheck(can_resume=True)
+
+
+def check_run_engine_version_resumable(db: LandscapeDB, run_id: str) -> ResumeCheck:
+    """Check the recorded release without requiring frozen registries during CLI preflight."""
+    lifecycle = RecorderFactory.read_only(db).run_lifecycle
+    try:
+        recorded = lifecycle.get_runtime_val_manifest(run_id)
+    except LandscapeRecordError:
+        raise
+    except AuditIntegrityError as exc:
+        raise CheckpointCorruptionError(f"Run {run_id} has an unreadable runtime VAL manifest") from exc
+
+    # As in parse_json_strict, bound nesting even on decoders that can
+    # consume deeper documents than Python can traverse.
+    max_depth = sys.getrecursionlimit()
+    check_depth = recorded.count("[") + recorded.count("{") > max_depth
+    try:
+        if check_depth:
+            check_json_depth(recorded, max_depth=max_depth)
+        manifest = hashing.canonical_json_loads(recorded, object_pairs_hook=_reject_duplicate_object_pairs)
+    except (AuditIntegrityError, ValueError, RecursionError) as exc:
+        raise CheckpointCorruptionError(f"Run {run_id} has an unreadable runtime VAL manifest") from exc
+    if type(manifest) is not dict:
+        raise CheckpointCorruptionError(f"Run {run_id} runtime VAL manifest must be a JSON object")
+    # Only an intact registry envelope can establish release drift. The
+    # orchestrator compares the full registry contents before taking over.
+    if (
+        manifest.keys() - {"engine_version"} != {"declaration_contracts", "expected_contract_sites", "tier_1_errors"}
+        or type(manifest["declaration_contracts"]) is not list
+        or type(manifest["expected_contract_sites"]) is not dict
+        or type(manifest["tier_1_errors"]) is not list
+    ):
+        raise CheckpointCorruptionError(f"Run {run_id} runtime VAL manifest has invalid registry fields")
+
+    if "engine_version" not in manifest:
+        recorded_release = "an earlier release"
+    else:
+        version = manifest["engine_version"]
+        if type(version) is not str or not version or not version.isprintable() or any(char.isspace() for char in version):
+            raise CheckpointCorruptionError(f"Run {run_id} runtime VAL manifest has an invalid engine_version")
+        if UNINSTALLED_VERSION in (version, ENGINE_VERSION):
+            return ResumeCheck(
+                can_resume=False,
+                cause=ResumeRefusalCause.ENGINE_VERSION_CHANGED,
+                reason="The ELSPETH release is unknown for this run or installation. Restart the pipeline with an installed release.",
+            )
+        if version == ENGINE_VERSION:
+            return ResumeCheck(can_resume=True)
+        recorded_release = f"ELSPETH {version}"
+
+    return ResumeCheck(
+        can_resume=False,
+        cause=ResumeRefusalCause.ENGINE_VERSION_CHANGED,
+        reason=(
+            f"Checkpoints cannot be resumed across releases. This run was recorded by {recorded_release}. "
+            f"This is ELSPETH {ENGINE_VERSION}. Restart the pipeline from the beginning."
+        ),
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -263,7 +360,7 @@ def check_source_lifecycle_resumable(db: LandscapeDB, run_id: str) -> SourceLife
             select(run_sources_table.c.source_name, run_sources_table.c.lifecycle_state).where(run_sources_table.c.run_id == run_id)
         ).fetchall()
     lifecycle_by_source = {str(row.source_name): str(row.lifecycle_state) for row in rows}
-    incomplete_sources = {name: state for name, state in lifecycle_by_source.items() if state not in SOURCE_COMPLETE_LIFECYCLE_STATES}
+    incomplete_sources = _incomplete_sources(lifecycle_by_source)
     if incomplete_sources:
         source_summary = ", ".join(f"{source}={state}" for source, state in sorted(incomplete_sources.items()))
         reason = (
@@ -282,23 +379,42 @@ def check_source_lifecycle_resumable(db: LandscapeDB, run_id: str) -> SourceLife
     )
 
 
-@dataclass(frozen=True, slots=True)
-class GroupBindingView:
-    """Config-derived binding facts for the group-satisfiability gate.
+def _require_recorded_work(run_id: str, recorded_sources: Collection[str]) -> None:
+    """Refuse a run with no ``run_sources`` rows: it has no recorded work to resume.
 
-    Built from the builder's group-binding registry by
-    :func:`group_binding_view_from_graph` (the ONE seam coupling this gate to
-    the DAG layer); unit tests construct it directly. Boundness is a config
-    fact, never a durable one — ``group_records`` deliberately carries no
-    binding column (spec §4.3).
+    ADR-025 §3: this is the "nothing to resume, start fresh" outcome (an
+    ``on_start`` failure, a source-level abort before the first ingest, or a
+    crash between the run-start checkpoint and source registration). The audit
+    trail truthfully records that the run did no work, so it is not Tier-1
+    corruption. ``EmptyResumeStateError`` lets the CLI present a clean refusal.
+    Recovery and the advisory verdicts share this one decision.
+    """
+    if not recorded_sources:
+        raise EmptyResumeStateError(run_id=run_id)
+
+
+def check_recorded_work_resumable(run_id: str, recorded_sources: Collection[str]) -> ResumeCheck:
+    """Report recovery's empty-state refusal using the sources already read for guidance."""
+    try:
+        _require_recorded_work(run_id, recorded_sources)
+    except EmptyResumeStateError as exc:
+        return ResumeCheck(can_resume=False, reason=str(exc), cause=ResumeRefusalCause.NO_RECORDED_WORK)
+    return ResumeCheck(can_resume=True)
+
+
+class GroupSatisfiabilityMode(StrEnum):
+    """Which question the group-satisfiability gate answers; chosen at each call site.
+
+    ``ENTRY`` serves the resume entry gates (the advisory ``can_resume`` and
+    the enforcing guard in ``resume()``): can a resumed run still settle
+    every bound member? A member a failed inner group will settle once the
+    resumed run stages its loss is accepted there. ``TERMINAL`` serves the
+    end-of-run post-condition: has every bound member settled now? It never
+    accepts a member on the strength of work still owed.
     """
 
-    fork_branch_closers: Mapping[str, str]
-    fork_branch_rosters: Mapping[str, tuple[str, ...]]
-    scope_opener_closers: Mapping[str, str]
-
-    def __post_init__(self) -> None:
-        freeze_fields(self, "fork_branch_closers", "fork_branch_rosters", "scope_opener_closers")
+    ENTRY = "entry"
+    TERMINAL = "terminal"
 
 
 @dataclass(frozen=True, slots=True)
@@ -347,7 +463,7 @@ class GroupUnsatisfiableResumeError(Exception):
 
 
 def _group_member_is_settled_or_live(
-    conn: Any,
+    conn: Connection,
     *,
     run_id: str,
     closer_name: str,
@@ -356,8 +472,8 @@ def _group_member_is_settled_or_live(
 ) -> bool:
     """The three-limb satisfiability check for one minted member (spec §8).
 
-    Lost: named in ``group_losses``. Live: a frame-bearing token with no
-    completed terminal. Arrived: a journal row for the member that was HELD
+    The caller has already checked the group's recorded losses. Live: a
+    frame-bearing token with no completed terminal. Arrived: a journal row for the member that was HELD
     at this closer's barrier — the address columns name the barrier and
     ``barrier_blocked_at`` proves the hold. The address alone is not
     arrival: ``coalesce_name`` / ``row_union_name`` / ``collector_name`` /
@@ -369,21 +485,6 @@ def _group_member_is_settled_or_live(
     or failed-group member keeps its stamp after the hold resolves, a
     diverted or dropped member never gets one (elspeth-76e936568e).
     """
-    lost = conn.execute(
-        select(group_losses_table.c.loss_id)
-        .where(
-            group_losses_table.c.run_id == run_id,
-            group_losses_table.c.closer_name == closer_name,
-            group_losses_table.c.group_id == group_id,
-            group_losses_table.c.member_key == member_key,
-            # NO adopted_epoch filter: §6.2 full-table-read discipline —
-            # adoption is a leader-memory cursor, not a truth filter.
-        )
-        .limit(1)
-    ).fetchone()
-    if lost is not None:
-        return True
-
     frames = token_lineage_frames_table
     live = conn.execute(
         select(frames.c.token_id)
@@ -404,33 +505,37 @@ def _group_member_is_settled_or_live(
     if live is not None:
         return True
 
+    # Seek the member's frames before probing its work items. An inner join
+    # can make SQLite walk the entire run's journal before finding a frame.
+    work = token_work_items_table.c
     arrived = conn.execute(
-        select(token_work_items_table.c.work_item_id)
-        .select_from(
-            token_work_items_table.join(
-                frames,
-                (token_work_items_table.c.token_id == frames.c.token_id) & (token_work_items_table.c.run_id == frames.c.run_id),
-            )
-        )
+        select(frames.c.token_id)
         .where(
-            token_work_items_table.c.run_id == run_id,
+            frames.c.run_id == run_id,
             frames.c.group_id == group_id,
             frames.c.member_key == member_key,
-            token_work_items_table.c.barrier_blocked_at.is_not(None),
-            or_(
-                token_work_items_table.c.coalesce_name == closer_name,
-                token_work_items_table.c.row_union_name == closer_name,
-                # Collector rows: collector_name is the address column; their
-                # barrier_key is the compound "collector:<name>:<group-id>"
-                # (WS4 Task 6), so the bare-equality barrier_key disjunct
-                # below cannot match them — do not drop this disjunct.
-                token_work_items_table.c.collector_name == closer_name,
-                token_work_items_table.c.barrier_key == closer_name,
-                # The compound collector address itself, built by THE single
-                # construction site (never re-derived inline; the interlock
-                # canary pins this call).
-                token_work_items_table.c.barrier_key == collector_barrier_key(closer_name, group_id),
-            ),
+            select(work.work_item_id)
+            .where(
+                work.run_id == frames.c.run_id,
+                work.token_id == frames.c.token_id,
+                work.barrier_blocked_at.is_not(None),
+                or_(
+                    work.coalesce_name == closer_name,
+                    work.row_union_name == closer_name,
+                    # Collector rows: collector_name is the address column; their
+                    # barrier_key is the compound "collector:<name>:<group-id>"
+                    # (WS4 Task 6), so the bare-equality barrier_key disjunct
+                    # below cannot match them — do not drop this disjunct.
+                    work.collector_name == closer_name,
+                    work.barrier_key == closer_name,
+                    # The compound collector address itself, built by THE single
+                    # construction site (never re-derived inline; the interlock
+                    # canary pins this call).
+                    work.barrier_key == collector_barrier_key(closer_name, group_id),
+                ),
+            )
+            .correlate(frames)
+            .exists(),
         )
         .limit(1)
     ).fetchone()
@@ -441,19 +546,30 @@ def check_group_satisfiability_resumable(
     db: LandscapeDB,
     run_id: str,
     bindings: GroupBindingView,
+    *,
+    mode: GroupSatisfiabilityMode,
 ) -> GroupSatisfiabilityResumeGate:
     """Group-satisfiability portion of :meth:`RecoveryManager.can_resume` (spec §8).
 
     SINGLE shared implementation for the advisory ``can_resume`` surface and
     the enforcing ``GroupUnsatisfiableResumeError`` guard in
     ``ResumeCoordinator.resume()`` — the two must never drift (the
-    check_source_lifecycle_resumable two-surface precedent). Every minted
-    member of every bound group must be non-terminal, arrived at its closer,
-    or named in ``group_losses``; otherwise refuse with closer, group, and
-    member named. Unbound groups are inert provenance and never refuse.
+    check_source_lifecycle_resumable two-surface precedent) — and for the
+    end-of-run post-condition. Every minted member of every bound group must
+    be non-terminal, arrived at its closer, or named in ``group_losses``;
+    otherwise refuse with closer, group, and member named. Unbound groups are
+    inert provenance and never refuse.
+
+    In ``ENTRY`` mode a member that fails those three checks is still
+    accepted when restore can stage the loss owed by an enclosed bound
+    group (:meth:`GroupSettlementReads.member_recoverable`). This includes a
+    nonempty ``require_all`` collector roster whose every member loss is
+    recorded and whose failure verdict is still due. ``TERMINAL`` mode never
+    accepts on that ground.
     """
     unsatisfiable: list[UnsatisfiableGroupMember] = []
-    with db.engine.connect() as conn:
+    owners: dict[str, str] = {}
+    with db.read_only_connection() as conn:
         # --- FORK groups: roster authority is the declared branch list. ---
         fork_rows = conn.execute(
             select(token_lineage_frames_table.c.group_id, token_lineage_frames_table.c.member_key)
@@ -467,7 +583,9 @@ def check_group_satisfiability_resumable(
         # group made this check quadratic in the group count (#187).
         fork_members_by_group: defaultdict[str, set[str]] = defaultdict(set)
         for row in fork_rows:
-            fork_members_by_group[str(row.group_id)].add(str(row.member_key))
+            fork_members_by_group[str(row.group_id)].add(
+                require_member_key(row.member_key, context=f"token_lineage_frames for group {row.group_id!r} (run {run_id!r})")
+            )
 
         for group_id in sorted(fork_members_by_group):
             seen = fork_members_by_group[group_id]
@@ -481,10 +599,13 @@ def check_group_satisfiability_resumable(
                     f"{sorted(bound)} bind a closer. Config/audit disagreement."
                 )
             sample = next(iter(bound))
-            closer_name = bindings.fork_branch_closers[sample]
+            closer_name = owners[group_id] = bindings.fork_branch_closers[sample]
             roster = bindings.fork_branch_rosters[sample]
+            losses = validated_member_loss_reasons(
+                conn.execute(group_member_loss_query(run_id=run_id, closer_name=closer_name, group_id=group_id, kind=FrameKind.FORK))
+            )
             for member_key in roster:
-                if not _group_member_is_settled_or_live(
+                if member_key not in losses and not _group_member_is_settled_or_live(
                     conn, run_id=run_id, closer_name=closer_name, group_id=group_id, member_key=member_key
                 ):
                     unsatisfiable.append(
@@ -515,10 +636,9 @@ def check_group_satisfiability_resumable(
             ).fetchall()
             for row in expand_rows:
                 group_id = str(row.group_id)
-                closer_name = bindings.scope_opener_closers[str(row.node_id)]
-                minted = {
-                    str(r.member_key)
-                    for r in conn.execute(
+                closer_name = owners[group_id] = bindings.scope_opener_closers[str(row.node_id)]
+                minted = load_member_keys(
+                    conn.execute(
                         select(token_lineage_frames_table.c.member_key)
                         .where(
                             token_lineage_frames_table.c.run_id == run_id,
@@ -526,16 +646,16 @@ def check_group_satisfiability_resumable(
                             token_lineage_frames_table.c.kind == FrameKind.EXPAND.value,
                         )
                         .distinct()
-                    )
-                }
-                if len(minted) != int(row.member_count):
-                    raise AuditIntegrityError(
-                        f"Expand group {group_id!r} in run {run_id!r}: group_records.member_count="
-                        f"{int(row.member_count)} but {len(minted)} distinct member frames exist. "
-                        "Roster cross-check failed (spec §5)."
-                    )
+                    ),
+                    run_id=run_id,
+                    group_id=group_id,
+                )
+                assert_expand_member_count(run_id=run_id, group_id=group_id, declared=int(row.member_count), minted=len(minted))
+                losses = validated_member_loss_reasons(
+                    conn.execute(group_member_loss_query(run_id=run_id, closer_name=closer_name, group_id=group_id, kind=FrameKind.EXPAND))
+                )
                 for member_key in sorted(minted):
-                    if not _group_member_is_settled_or_live(
+                    if member_key not in losses and not _group_member_is_settled_or_live(
                         conn, run_id=run_id, closer_name=closer_name, group_id=group_id, member_key=member_key
                     ):
                         unsatisfiable.append(
@@ -544,6 +664,26 @@ def check_group_satisfiability_resumable(
                             )
                         )
 
+        # A group with no surviving frame of its bound kind can escape discovery above.
+        ledger = group_losses_table
+        unmatched = conn.execute(
+            select(ledger.c.run_id, ledger.c.closer_name, ledger.c.group_id, ledger.c.member_key, ledger.c.token_id)
+            .where(ledger.c.run_id == run_id, ~group_loss_has_frame(kind=bindings.closer_frame_kinds))
+            .limit(1)
+        ).first()
+        if unmatched is not None:
+            raise_unmatched_group_loss(unmatched._mapping)
+
+        # The frame proves the member, not the closer: two closers can bind the
+        # same kind. A loss filed under another one would leave its own group
+        # short of a loss and hand the other closer a group it never opened.
+        for row in conn.execute(select(ledger.c.closer_name, ledger.c.group_id).where(ledger.c.run_id == run_id).distinct()):
+            owner = owners[row.group_id] if row.group_id in owners else None
+            if owner != row.closer_name:
+                raise_misplaced_group_loss(run_id=run_id, group_id=row.group_id, closer_name=row.closer_name, owner=owner)
+
+    if unsatisfiable and mode is GroupSatisfiabilityMode.ENTRY:
+        unsatisfiable = _members_no_resume_can_settle(db, run_id, bindings, unsatisfiable)
     if unsatisfiable:
         shown = unsatisfiable[:5]
         detail = "; ".join(f"{m.kind.value} group {m.group_id!r} member {m.member_key!r} at closer {m.closer_name!r}" for m in shown)
@@ -559,20 +699,55 @@ def check_group_satisfiability_resumable(
     return GroupSatisfiabilityResumeGate(unsatisfiable_members=(), check=ResumeCheck(can_resume=True))
 
 
-def group_binding_view_from_graph(graph: ExecutionGraph) -> GroupBindingView:
-    """Project the builder's group-binding registry into the gate's input.
+def _members_no_resume_can_settle(
+    db: LandscapeDB,
+    run_id: str,
+    bindings: GroupBindingView,
+    unsatisfiable: list[UnsatisfiableGroupMember],
+) -> list[UnsatisfiableGroupMember]:
+    """Drop the members a resumed run will settle by staging an owed group-failure loss.
 
-    THE single seam coupling the satisfiability gate to the DAG layer: a
-    FORK binding contributes every declared branch (whole-roster, ruling
-    23); an EXPAND binding contributes its opener node. The discriminator
-    is ``GroupBinding.kind`` — an EXPAND binding's ``member_roster`` is
-    ``()`` by contract (runtime roster authority is ``group_records``),
-    so roster emptiness must never be used to tell the kinds apart.
+    Each member here is already neither lost, live nor arrived. Reads only;
+    the repositories are built on the first unsatisfiable member, so a run
+    whose members all settle issues no extra query.
+    """
+    factory = RecorderFactory(db)
+    reads = GroupSettlementReads(
+        execution=factory.execution,
+        data_flow=factory.data_flow,
+        scheduler=TokenSchedulerRepository(db.engine),
+        memoize_lineage_for_pass=True,
+    )
+    return [
+        member
+        for member in unsatisfiable
+        if not reads.member_recoverable(
+            run_id=run_id,
+            bindings=bindings,
+            restore=factory.barrier_restore,
+            member=LineageFrame(kind=member.kind, group_id=member.group_id, member_key=member.member_key),
+        )
+    ]
+
+
+def group_binding_view_from_bindings(bindings: Iterable[GroupBinding], *, regions: Sequence[BoundRegion] | None = None) -> GroupBindingView:
+    """Project group bindings into the binding facts the settlement reads take.
+
+    A FORK binding contributes every declared branch (whole-roster, ruling
+    23); an EXPAND binding contributes its opener node. The discriminator is
+    ``GroupBinding.kind`` — an EXPAND binding's ``member_roster`` is ``()``
+    by contract (runtime roster authority is ``group_records``), so roster
+    emptiness must never be used to tell the kinds apart. Coalesce and
+    collector closers also contribute their node ids; row-union closers do
+    not, because a failed row-union group is not recognised from the record.
     """
     fork_branch_closers: dict[str, str] = {}
     fork_branch_rosters: dict[str, tuple[str, ...]] = {}
     scope_opener_closers: dict[str, str] = {}
-    for binding in graph.get_group_bindings().bindings:
+    coalesce_closer_nodes: dict[str, str] = {}
+    collector_closer_nodes: dict[str, str] = {}
+    require_all_collectors: set[str] = set()
+    for binding in bindings:
         if binding.kind is FrameKind.FORK:
             roster = tuple(binding.member_roster)
             for branch in roster:
@@ -580,11 +755,46 @@ def group_binding_view_from_graph(graph: ExecutionGraph) -> GroupBindingView:
                 fork_branch_rosters[branch] = roster
         else:  # FrameKind.EXPAND
             scope_opener_closers[str(binding.opener_node_id)] = binding.closer_name
+        if binding.closer_kind is CloserKind.COALESCE:
+            coalesce_closer_nodes[binding.closer_name] = str(binding.closer_node_id)
+        elif binding.closer_kind is CloserKind.COLLECTOR:
+            collector_closer_nodes[binding.closer_name] = str(binding.closer_node_id)
+            if binding.policy == "require_all":
+                require_all_collectors.add(binding.closer_name)
+    enclosing_fork_closers: dict[str, str] | None = None
+    enclosing_expand_closers: dict[str, str] | None = None
+    if regions is not None:
+        enclosing_by_node = {
+            node: region.binding for region in sorted(regions, key=lambda region: region.depth) for node in region.member_node_ids
+        }
+        enclosing_fork_closers = {}
+        enclosing_expand_closers = {}
+        for region in regions:
+            if region.binding.closer_kind not in (CloserKind.COALESCE, CloserKind.COLLECTOR):
+                continue
+            enclosing = enclosing_by_node.get(region.binding.opener_node_id)
+            if enclosing is not None:
+                parents = enclosing_fork_closers if enclosing.kind is FrameKind.FORK else enclosing_expand_closers
+                parents[region.binding.closer_name] = enclosing.closer_name
     return GroupBindingView(
         fork_branch_closers=fork_branch_closers,
         fork_branch_rosters=fork_branch_rosters,
         scope_opener_closers=scope_opener_closers,
+        coalesce_closer_nodes=coalesce_closer_nodes,
+        collector_closer_nodes=collector_closer_nodes,
+        require_all_collectors=frozenset(require_all_collectors),
+        enclosing_fork_closers=enclosing_fork_closers,
+        enclosing_expand_closers=enclosing_expand_closers,
     )
+
+
+def group_binding_view_from_graph(graph: ExecutionGraph) -> GroupBindingView:
+    """Project the builder's group-binding registry into the gate's input.
+
+    THE single seam coupling the satisfiability gate to the DAG layer; the
+    projection itself is :func:`group_binding_view_from_bindings`.
+    """
+    return group_binding_view_from_bindings(graph.get_group_bindings().bindings, regions=graph.get_bound_regions())
 
 
 class RecoveryManager:
@@ -621,7 +831,8 @@ class RecoveryManager:
 
         A run can be resumed if:
         - It exists in the database
-        - Its status is "failed" (not "completed" or "running")
+        - Its mode is live and its status admits recovery
+        - Its canonical version and engine release match
         - At least one checkpoint exists for recovery
         - The checkpoint's upstream topology is compatible with current graph
         - Every declared source reached a complete lifecycle state
@@ -641,7 +852,7 @@ class RecoveryManager:
             or can_resume=False with reason explaining why not.
 
         Raises:
-            CheckpointCorruptionError: If schema contract integrity check fails.
+            CheckpointCorruptionError: If the manifest or schema contract fails integrity checks.
                 This is a Tier 1 failure - corruption cannot be silently ignored.
         """
         # Existence + status checks live in check_run_status_resumable so
@@ -654,6 +865,10 @@ class RecoveryManager:
         version_check = check_run_canonical_version_resumable(self._db, run_id)
         if not version_check.can_resume:
             return version_check
+
+        engine_check = check_run_engine_version_resumable(self._db, run_id)
+        if not engine_check.can_resume:
+            return engine_check
 
         checkpoint = self._checkpoint_manager.get_latest_checkpoint(run_id)
         if checkpoint is None:
@@ -686,10 +901,14 @@ class RecoveryManager:
 
         # Group satisfiability (spec §8; ADR-038 amendment, ADR-042 D4):
         # every minted member of every bound group must be non-terminal,
-        # arrived at its closer, or named in group_losses — otherwise no
+        # arrived at its closer, or named in group_losses, or owed a loss by
+        # a failed inner group that the resumed run will stage — otherwise no
         # resume can ever close the roster and the run would wedge at the
-        # barrier. Same shared implementation as resume()'s enforcing guard.
-        group_gate = check_group_satisfiability_resumable(self._db, run_id, group_binding_view_from_graph(graph))
+        # barrier. Same shared implementation and mode as resume()'s
+        # enforcing guard.
+        group_gate = check_group_satisfiability_resumable(
+            self._db, run_id, group_binding_view_from_graph(graph), mode=GroupSatisfiabilityMode.ENTRY
+        )
         if not group_gate.check.can_resume:
             return group_gate.check
 
@@ -746,14 +965,16 @@ class RecoveryManager:
             barrier_scalars=barrier_scalars,
         )
 
-    def count_active_scheduler_work(self, run_id: str) -> int:
-        """Count the run's non-terminal scheduler work items (READY / LEASED / BLOCKED / PENDING_SINK).
+    def count_work_awaiting_resume(self, run_id: str) -> tuple[int, int]:
+        """Count what a resume will drive on, as (scheduler work items, rows).
 
         Public resume-inspection surface: resume re-drives exactly this work
         (it never re-derives a source row), so the CLI resume preflight
-        reports it as what a resume will process.
+        reports it as what a resume will process. It is the run's non-terminal
+        work (READY / LEASED / BLOCKED / PENDING_SINK) and its FAILED work that
+        decided nothing, which resume returns to READY.
         """
-        return SchedulerReadModel(self._db.engine).count_active_work(run_id=run_id)
+        return SchedulerReadModel(self._db.engine).count_work_awaiting_resume(run_id=run_id)
 
     def count_blocked_barrier_items(self, run_id: str) -> int:
         """Count journal BLOCKED barrier holds for a run.
@@ -802,9 +1023,8 @@ class RecoveryManager:
         single authoritative writer/reader for per-source schema contracts;
         ``runs.schema_contract_json`` is no longer consulted. Every declared
         source in a run must have a recorded contract before any row from
-        that source enters the pipeline (Fix 2 in the multi-source-token-
-        scheduler change set), so missing rows here mean the audit trail
-        was never populated — Tier-1 corruption.
+        that source enters the pipeline. A run interrupted before source
+        registration has no recorded work to resume.
 
         Verifies hash integrity on every source's contract. Returns the
         contract of the lowest-ordered ``source_node_id`` (deterministic)
@@ -819,9 +1039,9 @@ class RecoveryManager:
             SchemaContract - the first source's contract, ordered by ``source_node_id``.
 
         Raises:
-            CheckpointCorruptionError: If no ``run_sources`` rows exist, if any
-                stored contract is missing, malformed, or has mismatched hash,
-                or if the run itself doesn't exist.
+            EmptyResumeStateError: If no ``run_sources`` rows exist.
+            CheckpointCorruptionError: If the run is missing or a recorded
+                source has a missing or malformed contract or a mismatched hash.
                 Per the Tier-1 trust model
                 (docs/guides/data-trust-and-error-handling.md §The Three-Tier Trust Model),
                 bad data in the audit trail crashes immediately.
@@ -852,29 +1072,7 @@ class RecoveryManager:
                 f"Resume aborted - stored per-source contract JSON is malformed (database corruption)."
             ) from e
 
-        if not source_records:
-            # ADR-025 §3: a run with no ``run_sources`` rows reflects the
-            # "nothing to resume, start fresh" outcome — typically an
-            # ``on_start`` failure, a source-level abort before the first
-            # ingest, or an infrastructure crash before any row was
-            # persisted. The audit DB is intact and truthfully records
-            # that the run did no work; it is NOT Tier-1 corruption.
-            #
-            # Raising ``EmptyResumeStateError`` here lets the CLI present
-            # a clean "this run is not resumable; start a fresh run"
-            # message rather than the audit-corruption traceback the
-            # legacy ``CheckpointCorruptionError`` produced — that was
-            # the reachability gap reported by elspeth-241608388f, where
-            # the CLI's outer ``try`` lacked any handler for the
-            # corruption-typed bubble and the operator saw a misleading
-            # invariant traceback for a benign outcome.
-            #
-            # ``EmptyResumeStateError`` is a subclass of
-            # ``OrchestrationInvariantError`` so any existing
-            # ``except OrchestrationInvariantError`` catch still
-            # matches it by type; the CLI catches the typed exception
-            # explicitly before the broader Tier-1 handler.
-            raise EmptyResumeStateError(run_id=run_id)
+        _require_recorded_work(run_id, source_records)
 
         # Deterministic single-source return for the legacy caller surface.
         # Multi-source callers should reach into ``get_run_source_resume_records``

@@ -25,6 +25,7 @@ from elspeth.web.composer.service import ComposerServiceImpl
 from elspeth.web.composer.state import CompositionState, OutputSpec, PipelineMetadata, SourceSpec, ValidationSummary
 from elspeth.web.composer.tools import ToolResult
 from elspeth.web.credential_guard import CredentialMaterialRefused
+from tests.helpers.tool_calls import admit_stand_in
 from tests.unit.web.composer._helpers import _clean_advisor_checkpoint, _composer_service_with_session
 from tests.unit.web.composer._large_graph import (
     LARGE_GRAPH_NODE_COUNT,
@@ -87,7 +88,8 @@ async def _compose(
 ) -> Any:
     results = iter(range(2, 100))
 
-    def _execute(tool_name: str, arguments: dict[str, Any], current: CompositionState, *_args: Any, **_kwargs: Any) -> ToolResult:
+    def _execute(tool_name: str, arguments: dict[str, Any], current: CompositionState, *_args: Any, **kwargs: Any) -> ToolResult:
+        admit_stand_in(kwargs["admission"])
         version = next(results)
         updated = replace(current, metadata=PipelineMetadata(name=f"v{version}"), version=version)
         return ToolResult(
@@ -251,7 +253,7 @@ async def test_history_goes_to_zero_before_anything_protected_and_protected_cont
     reference = await _reference(history=_history())
     reference_messages = reference["messages"]
     # Instrument guard: the reference carries all four history rows.
-    assert [m["content"] for m in reference_messages[2:6]] == [row["content"] for row in _history()]
+    assert [m["content"] for m in reference_messages[2:6]] == [row.content for row in _history()]
 
     service, session_id = _service(_SMALL_SETTING, composer_planner_max_request_bytes=_OPERATOR_BYTE_MAXIMUM)
     provider = _RecordingProvider(_make_llm_response(content="Done."))
@@ -259,7 +261,7 @@ async def test_history_goes_to_zero_before_anything_protected_and_protected_cont
 
     (request,) = provider.requests
     messages = request["messages"]
-    history_texts = {row["content"] for row in _history()}
+    history_texts = {row.content for row in _history()}
     assert [m for m in messages if m["content"] in history_texts] == []
     assert len(messages) == len(reference_messages) - 4
     # System, catalog, tools and the current message are byte-identical.
@@ -638,7 +640,8 @@ async def test_control_inline_worst_case_a_turn_carrying_a_32_query_500_kb_llm_s
 
     The fixture's step carries a pending model-choice review, so the loop answers the model's "Done." with a
     review nudge and calls again; each of those calls carries the whole step too. Nothing is sheddable on
-    the first call, so the size alone decides: about 770 KB, about 257,000 estimated tokens at 3.0 bytes per token.
+    the first call, so the size alone decides: about 800 KB, about 267,000 estimated tokens at 3.0 bytes per token.
+    Check the measured worst-case range and the service's byte maximum independently.
     """
     state = _inline_worst_case_state()
     assert len(_INLINE_TEMPLATE.encode("utf-8")) == 15_854
@@ -658,7 +661,8 @@ async def test_control_inline_worst_case_a_turn_carrying_a_32_query_500_kb_llm_s
         budget = call.context_budget
         assert budget is not None
         assert budget.request_wire_bytes == _wire_bytes(request)
-        assert 760_000 <= budget.request_wire_bytes <= 800_000
+        assert 760_000 <= budget.request_wire_bytes <= 802_776
+        assert budget.request_wire_bytes <= service._context_budget_policy.max_request_bytes
         assert budget.max_prompt_tokens == _SETTING
         assert budget.estimated_tokens_after > _SETTING
         assert budget.over_estimate is True

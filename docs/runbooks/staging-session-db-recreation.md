@@ -9,17 +9,26 @@ The current guidance below supersedes every legacy reset procedure later in
 this document. Those procedures are historical reference only and do not
 apply to the current candidate. They do not authorize a deployment or a reset.
 
-## Current Cutover: 0.8.15 candidate (session epoch 79, Landscape epoch 51)
+## Current Cutover: 0.8.21 candidate (session epoch 85, Landscape epoch 55)
 
-The candidate uses session epoch 79, which adds `prompt_review_snapshots` and
-`prompt_file_approvals`: a file-backed LLM prompt is reviewed and admitted only
-on the approved bytes. Landscape epoch 51 adds `run_prompt_inputs`, recording
-the hash of each approved prompt file a Web run read. The tables are additive;
-everything epoch 78 and Landscape epoch 50 carry remains.
-Preserve epoch-78 and older Sessions stores, epoch-50 and older Landscape stores
-and prior compatible application access; use explicitly new epoch-79 Sessions and
-epoch-51 Landscape targets. Drain and isolate old/new deployments: they must not
-share either store, and compatibility keys do not automatically evict existing replicas.
+Sessions epoch 85 records the version of the credential check as 3 and stores
+advisor checkpoint records without `email_redactions`. Epoch 84 records the
+operation that every completed web Composer tool call was admitted as. Epoch 83 records the tools required
+by each post-call hint and omits hints from source and sink inventories.
+Epoch 82 records shared pipeline
+imports, their files and publication attempts. It retains the Composer tool
+effect receipts from epoch 80 and the private replay indexes from epoch 81.
+ELSPETH refuses Sessions stores from earlier releases and epoch-80,
+epoch-81, epoch-82, epoch-83 and epoch-84 stores from earlier 0.8.21 builds. Preserve
+each old store with its compatible application. Provision a new epoch-85
+Sessions store.
+There is no migration. Preserve epoch-51, epoch-52, epoch-53 and epoch-54 Landscape stores and
+finish pending exports with the earlier application. Use a separate epoch-55
+Landscape target and an empty payload directory for staging. Keep each
+previous payload store with its original database. Drain and isolate old
+and new deployments.
+They must not share either store, and compatibility keys do not automatically
+evict existing replicas.
 A run interrupted before upgrading cannot be resumed after it.
 The ambiguous session epoch 73 is retired. Existing compatible stores
 may reopen after exact schema admission. Unsupported stores remain unchanged;
@@ -33,6 +42,11 @@ existing session, Landscape, authentication, blob, and payload data intact.
 Creation is allowed only for an object-free, unstamped target. PostgreSQL
 requires an empty, supported target namespace. This is not an upgrade of the
 preserved store, and it does not make predecessor rows readable by this code.
+
+Stop every worker and reader before a restore. Restore the database, matching
+payload store and grant state from one verified backup set. Keep all replicas
+offline until the entire set has been restored and verified. A matching store
+identity alone cannot establish that the components come from the same backup.
 
 SQLite read-only admission preserves committed database content while using
 normal WAL coordination. A reader can create an empty WAL and create or update
@@ -65,12 +79,12 @@ store automatically.
    create a database:
 
 ```bash
-sqlite3 -readonly "$DB_PATH" 'PRAGMA user_version;'         # expect 79 (== SESSION_SCHEMA_EPOCH)
-sqlite3 -readonly "$LANDSCAPE_PATH" 'PRAGMA user_version;'  # expect 51 (== SQLITE_SCHEMA_EPOCH)
+sqlite3 -readonly "$DB_PATH" 'PRAGMA user_version;'         # expect 85 (== SESSION_SCHEMA_EPOCH)
+sqlite3 -readonly "$LANDSCAPE_PATH" 'PRAGMA user_version;'  # expect 55 (== SQLITE_SCHEMA_EPOCH)
 ```
 
 These epoch probes supplement exact shape admission; they do not replace it.
-Record the session-epoch-79/Landscape-epoch-51 result for the candidate. On a
+Record the session-epoch-85/Landscape-epoch-55 result for the candidate. On a
 mismatch, preserve both stores and refuse candidate startup against them.
 After separately authorized startup, a fresh test session can complete the
 freeform Build step, run the pipeline, and inspect its recorded audit story.
@@ -80,6 +94,13 @@ All remaining cutovers and procedures below are historical reference. Their
 reset, deletion, and recreation instructions are not applicable to this
 candidate or to existing/user stores under the current preservation policy.
 
+## Prior Cutover: 0.8.15 candidate (session epoch 79, Landscape epoch 51)
+
+Session epoch 79 added `prompt_review_snapshots` and `prompt_file_approvals`
+to bind file-backed LLM prompt review to the approved bytes. Landscape epoch 51
+added `run_prompt_inputs` to record the hash of each approved prompt file a
+Web run read.
+
 ## Prior Cutover: 0.8.9 candidate (session epoch 78, Landscape epoch 50)
 
 The 0.8.9 candidate used session epoch 78, retaining authoritative committed
@@ -87,17 +108,15 @@ graph-review facts and strengthening quota custody, aggregate container storage
 and shared rate-limit policy binding, with Landscape epoch 50 recording durable
 provider-attempt identity on run calls. Epoch-75 readers ignore effective
 completion blockers; neither distinct epoch-76 predecessor nor epoch 77 has the
-combined contract. That historical boundary remains; the current candidate
-additionally requires Sessions epoch 79 and Landscape epoch 51. This history
-does not authorize restamping, resetting or converting any predecessor.
+combined contract. This history does not authorize restamping, resetting or
+converting any predecessor.
 
 ## Prior Cutover: 0.8.6 candidate (session epoch 76, Landscape epoch 49)
 
 The .6 candidate made committed terminal graph-review facts authoritative over
 immutable snapshots. Epoch-75 readers ignore those facts and cannot preserve
-effective completion blockers. That historical boundary remains; the current
-candidate additionally requires Sessions epoch 79 and Landscape epoch 51. This history
-does not authorize restamping, resetting or converting either predecessor.
+effective completion blockers. This history does not authorize restamping,
+resetting or converting either predecessor.
 
 ## Prior Cutover: 0.8.3 candidate (session epoch 72, Landscape epoch 49)
 

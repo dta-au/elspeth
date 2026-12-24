@@ -8,7 +8,7 @@ This contract registers for ONE dispatch site:
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Collection
 from typing import Any, ClassVar, cast
 
 from elspeth.contracts.declaration_contracts import (
@@ -54,7 +54,7 @@ def _build_contract(fields: tuple[str, ...]) -> SchemaContract:
 def verify_source_guaranteed_fields(
     *,
     declared_guaranteed_fields: frozenset[str],
-    row_data: Mapping[str, object],
+    row_field_names: Collection[str],
     row_contract: SchemaContract | None,
     plugin_name: str,
     node_id: str,
@@ -69,8 +69,7 @@ def verify_source_guaranteed_fields(
         )
 
     runtime_contract_fields = frozenset(fc.normalized_name for fc in row_contract.fields)
-    runtime_payload_fields = frozenset(row_data.keys())
-    runtime_observed = runtime_contract_fields & runtime_payload_fields
+    runtime_observed = runtime_contract_fields.intersection(row_field_names)
     missing = declared_guaranteed_fields - runtime_observed
     if not missing:
         return
@@ -110,15 +109,19 @@ class SourceGuaranteedFieldsContract(DeclarationContract):
         inputs: BoundaryInputs,
         outputs: BoundaryOutputs,
     ) -> None:
-        declared_guaranteed_fields = inputs.plugin.declared_guaranteed_fields
         source_node_id = inputs.plugin.node_id
         if source_node_id is None:
             raise OrchestrationInvariantError(
                 f"Source {inputs.plugin.name!r} has no node_id set at source-guaranteed-fields boundary check time."
             )
+        if inputs.node_id != source_node_id:
+            raise OrchestrationInvariantError(
+                f"Source {inputs.plugin.name!r} node_id drift at source-guaranteed-fields boundary check time: "
+                f"dispatcher passed {inputs.node_id!r}, plugin has {source_node_id!r}."
+            )
         verify_source_guaranteed_fields(
-            declared_guaranteed_fields=declared_guaranteed_fields,
-            row_data=cast(Mapping[str, object], inputs.row_data),
+            declared_guaranteed_fields=inputs.static_contract,
+            row_field_names=inputs.row_data.keys(),
             row_contract=cast(SchemaContract | None, inputs.row_contract),
             plugin_name=inputs.plugin.name,
             node_id=inputs.node_id,

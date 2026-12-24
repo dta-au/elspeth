@@ -15,8 +15,11 @@ from elspeth.contracts.checkpoint import ResumeCheck, ResumePoint
 from elspeth.contracts.coordination import CoordinationSnapshot, WorkerMembershipLost, WorkerMembershipToken
 from elspeth.contracts.errors import RunWorkerEvictedError
 from elspeth.core.landscape import LandscapeDB
+from elspeth.core.landscape.factory import RecorderFactory
+from elspeth.core.payload_ledger.provisioning import provision_payload_root
 from elspeth.engine.orchestrator.follower import FollowerProcessor
 from elspeth.engine.orchestrator.heartbeat import RunHeartbeatThread
+from tests.fixtures.run_payload_admission import active_run_payload
 from tests.integration.cli.test_cli import _make_jsonl_settings
 
 _RUN_ID = "run-loss-diagnostic"
@@ -79,8 +82,7 @@ def test_command_preserves_observed_loss(
     import json
 
     settings_path = _make_jsonl_settings(tmp_path)
-    db = LandscapeDB.from_url(f"sqlite:///{tmp_path / 'landscape.db'}")
-    db.close()
+    db_url = f"sqlite:///{tmp_path / 'landscape.db'}"
     error = _observed_error(loss)
     args = ["--no-dotenv", command]
     if command != "run":
@@ -93,6 +95,8 @@ def test_command_preserves_observed_loss(
         if command == "run":
             stack.enter_context(patch("elspeth.cli._execute_pipeline_with_instances", autospec=True, side_effect=error))
         elif command == "resume":
+            with LandscapeDB.from_url(db_url) as db:
+                provision_payload_root(db, tmp_path / "payloads")
             point = ResumePoint(
                 checkpoint=Checkpoint(
                     checkpoint_id="checkpoint-loss",
@@ -107,11 +111,21 @@ def test_command_preserves_observed_loss(
                 patch("elspeth.core.checkpoint.RecoveryManager.can_resume", autospec=True, return_value=ResumeCheck(can_resume=True))
             )
             stack.enter_context(patch("elspeth.core.checkpoint.RecoveryManager.get_resume_point", autospec=True, return_value=point))
-            stack.enter_context(patch("elspeth.core.checkpoint.RecoveryManager.count_active_scheduler_work", autospec=True, return_value=0))
+            stack.enter_context(
+                patch("elspeth.core.checkpoint.RecoveryManager.count_work_awaiting_resume", autospec=True, return_value=(0, 0))
+            )
             stack.enter_context(patch("elspeth.core.checkpoint.RecoveryManager.count_blocked_barrier_items", autospec=True, return_value=0))
             stack.enter_context(patch("elspeth.cli._execute_resume_with_instances", autospec=True, side_effect=error))
         else:
-            stack.enter_context(patch("elspeth.engine.Orchestrator.join_run", autospec=True, return_value=_TOKEN))
+            with LandscapeDB.from_url(db_url) as db:
+                store = active_run_payload(db, tmp_path / "payloads", _RUN_ID)
+                factory = RecorderFactory(db, payload_store=store)
+                run = factory.run_lifecycle.get_run(_RUN_ID)
+                assert run is not None
+                member = factory.run_coordination.admit_follower(
+                    run_id=_RUN_ID, worker_id=_WORKER_ID, config_hash=run.config_hash, window_seconds=60, payload_binding=store.binding
+                )
+            stack.enter_context(patch("elspeth.engine.Orchestrator.join_run", autospec=True, return_value=member))
             follower = create_autospec(FollowerProcessor, instance=True)
             follower.run.side_effect = error
             stack.enter_context(

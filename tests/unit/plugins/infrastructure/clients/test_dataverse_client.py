@@ -17,6 +17,9 @@ Covers all spec-required scenarios:
 from __future__ import annotations
 
 import json
+import socket
+import threading
+import time
 import urllib.parse
 import xml.etree.ElementTree as ET
 from collections.abc import Mapping
@@ -27,16 +30,24 @@ from unittest.mock import patch
 import httpx
 import pytest
 
-from elspeth.contracts.errors import AuditIntegrityError
+from elspeth.contracts.errors import AuditIntegrityError, LimiterWaitExceeded
+from elspeth.contracts.http_header_values import InvalidHTTPHeaderValue
+from elspeth.contracts.sink_effect_timing import MemberCallTiming, member_call_timing
 from elspeth.core.security.web import SSRFBlockedError, SSRFSafeRequest
 from elspeth.plugins.infrastructure.clients.dataverse import (
     DataverseAuthConfig,
     DataverseClient,
     DataverseClientError,
+    DataverseHeaderRefusal,
+    DataverseLimiterRefusal,
+    DataverseNotConnected,
     DataversePageResponse,
     _validate_domain_allowlist,
+    dataverse_request_headers,
     validate_additional_domain,
 )
+from elspeth.plugins.infrastructure.clients.deadline import deadline_bound_client
+from elspeth.plugins.infrastructure.clients.fingerprinting import fingerprint_headers
 
 # ---------------------------------------------------------------------------
 # Fixtures & helpers
@@ -214,6 +225,32 @@ def test_verify_callback_refuses_next_link_before_dns_or_http() -> None:
     assert dns.call_count == 1
     assert len(transport.requests) == 1
     client.close()
+
+
+def test_refused_odata_continuation_stops_after_one_preflight_before_dns_or_auth(
+    client: DataverseClient, transport: MockTransport, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    url = f"{ENV_URL}/api/data/v9.2/contacts"
+    next_url = f"{url}?$skiptoken=next"
+    transport.add_response(_make_json_response({"value": [{"contactid": "1"}], "@odata.nextLink": next_url}))
+    preflights: list[str] = []
+
+    def refuse() -> None:
+        raise LimiterWaitExceeded("dataverse_source", 1.25)
+
+    monkeypatch.setattr(client, "_before_request", lambda url, _headers: preflights.append(url))
+    pages = client.paginate_odata(url)
+    assert next(pages).next_link == next_url
+    monkeypatch.setattr(client, "_limiter", SimpleNamespace(acquire=refuse))
+    with (
+        patch.object(client, "_validate_url_ssrf", side_effect=AssertionError("DNS resolved")),
+        patch.object(client, "get_auth_headers", side_effect=AssertionError("token acquired")),
+        pytest.raises(DataverseLimiterRefusal) as raised,
+    ):
+        next(pages)
+    assert raised.value.request_url == next_url
+    assert preflights == [url, next_url]
+    assert len(transport.requests) == 1
 
 
 # ---------------------------------------------------------------------------
@@ -634,11 +671,40 @@ class TestSuccessfulResponses:
         page = client.get_page(f"{ENV_URL}/api/data/v9.2/accounts(42)")
         assert [dict(r) for r in page.rows] == [{"id": 42, "name": "test"}]
 
-    def test_204_no_content(self, client: DataverseClient, transport: MockTransport) -> None:
-        transport.add_response(_make_empty_response(204))
+    @pytest.mark.parametrize("status", [200, 204, 205])
+    def test_empty_success(self, client: DataverseClient, transport: MockTransport, status: int) -> None:
+        transport.add_response(_make_empty_response(status))
         page = client.get_page(f"{ENV_URL}/api/data/v9.2/accounts")
         assert len(page.rows) == 0
         assert page.more_records is None  # No body → no morerecords field
+
+    @pytest.mark.parametrize("charset", ["utf-8", "latin1"])
+    @pytest.mark.parametrize("method", ["GET", "PATCH"])
+    def test_invalid_utf8_cannot_become_row_data(
+        self, client: DataverseClient, transport: MockTransport, charset: str, method: str
+    ) -> None:
+        url = f"{ENV_URL}/api/data/v9.2/accounts"
+        transport.add_response(
+            httpx.Response(
+                200, content=b'{"value":[{"name":"private\xff"}]}', headers={"Content-Type": f"application/json; charset={charset}"}
+            )
+        )
+        with pytest.raises(DataverseClientError) as raised:
+            if method == "GET":
+                client.get_page(url)
+            else:
+                client.upsert(url, {"name": "test"})
+        error = raised.value
+        assert error.status_code == 200 and not error.retryable
+        assert error.latency_ms is not None and error.request_url == url
+        assert error.request_headers is not None and "private" not in str(error)
+
+    def test_error_status_precedes_character_decoding(self, client: DataverseClient, transport: MockTransport) -> None:
+        transport.add_response(httpx.Response(503, content=b"\xff", headers={"Retry-After": "7"}))
+        with pytest.raises(DataverseClientError) as raised:
+            client.get_page(f"{ENV_URL}/api/data/v9.2/accounts")
+        assert raised.value.status_code == 503
+        assert raised.value.retryable and raised.value.retry_after == 7.0
 
     def test_non_dict_json_rejected(self, client: DataverseClient, transport: MockTransport) -> None:
         """A JSON array at top level is rejected (expected object)."""
@@ -733,6 +799,7 @@ class TestPaginateOdata:
 
     def test_ssrf_ip_pinning_failure(self, client: DataverseClient, transport: MockTransport) -> None:
         """nextLink failing IP-pinning validation is rejected."""
+        first_url = f"{ENV_URL}/api/data/v9.2/accounts"
         next_url = f"{ENV_URL}/api/data/v9.2/accounts?$skiptoken=abc"
         transport.add_response(
             _make_json_response(
@@ -746,11 +813,13 @@ class TestPaginateOdata:
         with (
             patch(
                 "elspeth.plugins.infrastructure.clients.dataverse.validate_url_for_ssrf",
-                side_effect=SSRFBlockedError("DNS rebinding detected", kind="blocked_range"),
+                side_effect=[_make_ssrf_safe(first_url), SSRFBlockedError("DNS rebinding detected", kind="blocked_range")],
             ),
-            pytest.raises(DataverseClientError, match="IP-pinning SSRF validation"),
+            pytest.raises(DataverseClientError, match="IP-pinning SSRF validation") as exc_info,
         ):
-            list(client.paginate_odata(f"{ENV_URL}/api/data/v9.2/accounts"))
+            list(client.paginate_odata(first_url))
+        assert exc_info.value.request_url == next_url
+        assert len(transport.requests) == 1
 
     def test_ssrf_ip_pinning_failure_message_fingerprints_url(self, client: DataverseClient, monkeypatch: pytest.MonkeyPatch) -> None:
         """The IP-pinning rejection message persists via error_data['message'] —
@@ -1141,6 +1210,77 @@ class TestConnectionErrors:
             client.get_page(f"{ENV_URL}/api/data/v9.2/accounts")
         assert exc_info.value.retryable is True
 
+    @pytest.mark.parametrize("status", [302, 400])
+    @pytest.mark.parametrize("last", ["https://u:canary-value@c.example/", "https://c.example/?token=canary-value"])
+    @pytest.mark.parametrize("first", ["https://b.example/x", "https://b.example/x#part"])
+    def test_each_field_is_judged_by_itself(
+        self, client: DataverseClient, transport: MockTransport, first: str, last: str, status: int
+    ) -> None:
+        transport.add_response(httpx.Response(status, headers=[("location", first), ("location", last)]))
+        with pytest.raises(DataverseClientError) as exc_info:
+            client.get_page(f"{ENV_URL}/api/data/v9.2/accounts")
+        assert "canary-value" not in repr((str(exc_info.value), vars(exc_info.value)))
+        assert ("https://b.example/x, https://" in str(exc_info.value)) is (status == 302)
+
+    @pytest.mark.parametrize("error", [httpx.ConnectError, httpx.ReadTimeout, httpx.RemoteProtocolError])
+    def test_error_text_has_the_recorded_address(self, client: DataverseClient, error: type[httpx.TransportError]) -> None:
+        def fail(_: httpx.Request) -> httpx.Response:
+            raise error("line b'x: https://u:canary-value@c.example/a'")
+
+        client._client.close()
+        client._client = httpx.Client(transport=httpx.MockTransport(fail), timeout=30.0)
+
+        with pytest.raises(DataverseClientError) as exc_info:
+            client.get_page(f"{ENV_URL}/api/data/v9.2/accounts")
+        assert "https://c.example/a" in str(exc_info.value) and "canary-value" not in str(exc_info.value)
+
+    @pytest.mark.parametrize("peer", ["none", "no_tls", "closes_after_the_request"])
+    def test_only_a_write_that_never_had_a_connection_is_reported_as_unsent(
+        self, client: DataverseClient, monkeypatch: pytest.MonkeyPatch, peer: str
+    ) -> None:
+        """The real transport against a real socket, so that httpx itself names the failure."""
+        received: list[bytes] = []
+        listener = socket.create_server(("127.0.0.1", 0))
+        port = listener.getsockname()[1]
+
+        def answer() -> None:
+            connection, _ = listener.accept()
+            with connection:
+                received.append(connection.recv(65536))
+
+        server = threading.Thread(target=answer, daemon=True)
+        if peer == "none":
+            listener.close()
+        else:
+            server.start()
+        scheme = "https" if peer == "no_tls" else "http"
+        monkeypatch.setattr(client, "_validate_url_ssrf", lambda _url: _make_ssrf_safe(f"{scheme}://127.0.0.1:{port}/contacts"))
+        client._client.close()
+        client._client = deadline_bound_client(timeout=5.0)
+        try:
+            with member_call_timing() as measurements, pytest.raises(DataverseClientError) as raised:
+                client.upsert(f"{ENV_URL}/api/data/v9.2/contacts", {"name": "the value"})
+        finally:
+            client._client.close()
+            if peer != "none":
+                server.join(timeout=5.0)
+                listener.close()
+
+        may_have_left = peer == "closes_after_the_request"
+        assert isinstance(raised.value, DataverseNotConnected) is not may_have_left
+        assert measurements.total.nothing_was_sent is not may_have_left
+        assert (measurements.total.unsent, measurements.total.statuses) == ((0, (None,)) if may_have_left else (1, ()))
+        assert (b"PATCH /contacts" in b"".join(received)) is may_have_left
+
+    def test_a_write_refused_by_its_last_check_is_reported_as_unsent(self, client: DataverseClient, transport: MockTransport) -> None:
+        def refuse() -> None:
+            raise RuntimeError("the lease is lost")
+
+        with member_call_timing() as measurements, pytest.raises(RuntimeError, match="lease is lost"):
+            client.upsert(f"{ENV_URL}/api/data/v9.2/contacts", {}, before_send=refuse)
+        assert transport.requests == []
+        assert measurements.total == MemberCallTiming(unsent=1)
+
 
 # ---------------------------------------------------------------------------
 # Upsert (PATCH)
@@ -1179,12 +1319,78 @@ class TestUpsert:
 class TestAuthHeaders:
     """Credential token injection into requests."""
 
-    def test_bearer_token_in_headers(self, client: DataverseClient, transport: MockTransport) -> None:
+    @pytest.mark.parametrize("token", ["", b"sample"], ids=["empty", "bytes"])
+    def test_bearer_requires_nonempty_text_before_dns(
+        self, client: DataverseClient, monkeypatch: pytest.MonkeyPatch, token: object
+    ) -> None:
+        monkeypatch.setattr(client._credential, "get_token", lambda *_: SimpleNamespace(token=token))
+        with (
+            patch.object(client, "_validate_url_ssrf", side_effect=AssertionError("DNS reached before token admission")),
+            pytest.raises(DataverseClientError) as raised,
+        ):
+            client.get_page(f"{ENV_URL}/api/data/v9.2/accounts")
+        assert raised.value.error_category == InvalidHTTPHeaderValue.code
+        assert raised.value.latency_ms is None
+
+    @pytest.mark.parametrize("phase", ["credential", "request_hook", "accepted"])
+    def test_header_admission_preserves_wait_and_counts_only_sends(
+        self, client: DataverseClient, transport: MockTransport, monkeypatch: pytest.MonkeyPatch, phase: str
+    ) -> None:
+        now = 0.0
+        url = f"{ENV_URL}/api/data/v9.2/accounts"
+
+        def acquire() -> None:
+            nonlocal now
+            now += 0.25
+
+        def prepare(request: httpx.Request) -> None:
+            nonlocal now
+            now += 0.125
+            if phase == "request_hook":
+                request.headers["X-Test"] = "example\tvalue"
+
+        if phase == "credential":
+            monkeypatch.setattr(client._credential, "get_token", lambda *_: SimpleNamespace(token="example\tvalue"))
+        monkeypatch.setattr(client, "_limiter", SimpleNamespace(acquire=acquire))
+        monkeypatch.setattr(time, "perf_counter", lambda: now)
+        transport.add_response(_make_empty_response())
+        client._client.close()
+        with (
+            deadline_bound_client(timeout=1.0, transport=transport, event_hooks={"request": [prepare]}) as guarded,
+            member_call_timing() as measurements,
+        ):
+            client._client = guarded
+            if phase == "accepted":
+                assert client.upsert(url, {}).status_code == 204
+                assert [request.method for request in transport.requests] == ["PATCH"]
+                assert measurements.total == MemberCallTiming(latency_ms=125.0, limiter_wait_ms=250.0, statuses=(204,))
+            else:
+                with pytest.raises(DataverseHeaderRefusal) as raised:
+                    client.upsert(url, {})
+                error = raised.value
+                assert str(error) == InvalidHTTPHeaderValue.message and error.error_category == InvalidHTTPHeaderValue.code
+                assert not error.retryable and error.request_url == url and error.status_code is None
+                assert error.latency_ms is None and error.limiter_wait_ms == 250.0
+                if phase == "credential":
+                    assert error.request_headers == dataverse_request_headers()
+                else:
+                    assert error.request_headers == fingerprint_headers(
+                        {"Authorization": "Bearer fake-token-123", **dataverse_request_headers()}
+                    )
+                assert transport.requests == []
+                # The token failed before the send. The transport's own refusal is stored as such and is not counted.
+                assert measurements.total == MemberCallTiming(limiter_wait_ms=250.0, unsent=int(phase == "credential"))
+
+    @pytest.mark.parametrize("token", ["fake-token-123", "two words"])
+    def test_bearer_token_in_headers(
+        self, client: DataverseClient, transport: MockTransport, monkeypatch: pytest.MonkeyPatch, token: str
+    ) -> None:
+        monkeypatch.setattr(client._credential, "get_token", lambda *_: SimpleNamespace(token=token))
         transport.add_response(_make_json_response({"value": []}))
         client.get_page(f"{ENV_URL}/api/data/v9.2/accounts")
 
         request = transport.requests[0]
-        assert request.headers["authorization"] == "Bearer fake-token-123"
+        assert request.headers["authorization"] == f"Bearer {token}"
         assert request.headers["odata-version"] == "4.0"
 
 
@@ -1196,12 +1402,40 @@ class TestAuthHeaders:
 class TestRateLimiter:
     """Rate limiter is called before each request."""
 
+    @pytest.mark.parametrize("status", [200, 400])
+    def test_page_wait_is_separate_from_transport(self, client: DataverseClient, monkeypatch: pytest.MonkeyPatch, status: int) -> None:
+        now = 0.0
+
+        def acquire(*, timeout: float | None = None) -> None:
+            nonlocal now
+            if timeout is not None and timeout < 32.0:
+                raise TimeoutError("transport timeout leaked into limiter")
+            now += 32.0
+
+        def get(*_args: Any, **_kwargs: Any) -> httpx.Response:
+            nonlocal now
+            now += 0.125
+            return _make_json_response({"value": []}, status_code=status)
+
+        monkeypatch.setattr(time, "perf_counter", lambda: now)
+        monkeypatch.setattr(client, "_limiter", SimpleNamespace(acquire=acquire))
+        monkeypatch.setattr(client._client, "get", get)
+        url = f"{ENV_URL}/api/data/v9.2/accounts"
+        result: DataversePageResponse | DataverseClientError
+        if status == 400:
+            with pytest.raises(DataverseClientError) as raised:
+                client.get_page(url)
+            result = raised.value
+        else:
+            result = client.get_page(url)
+        assert (result.latency_ms, result.limiter_wait_ms) == (125.0, 32000.0)
+
     def test_rate_limiter_called(self, transport: MockTransport) -> None:
         acquire_calls = []
 
         class FakeLimiter:
             def acquire(self, *, timeout: float | None = None) -> None:
-                assert timeout == 30.0
+                assert timeout is None
                 acquire_calls.append(True)
 
         c = DataverseClient(
@@ -1217,26 +1451,27 @@ class TestRateLimiter:
 
         assert len(acquire_calls) == 1
 
-    def test_limiter_timeout_refuses_before_request(self, transport: MockTransport) -> None:
-        class RefusingLimiter:
-            def acquire(self, *, timeout: float | None = None) -> None:
-                assert timeout == 30.0
-                raise TimeoutError("no permit")
+    def test_limiter_refusal_precedes_authentication(
+        self, client: DataverseClient, transport: MockTransport, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        def refuse(**_kwargs: Any) -> None:
+            raise LimiterWaitExceeded("dataverse_source", 1.25)
 
-        client = DataverseClient(environment_url=ENV_URL, credential=FakeCredential(), limiter=RefusingLimiter())
-        client._client.close()
-        client._client = httpx.Client(transport=transport, timeout=30.0)
-        with pytest.raises(DataverseClientError, match=r"Rate-limiter wait exceeded 30\.0s; no request was sent") as raised:
+        monkeypatch.setattr(client, "_limiter", SimpleNamespace(acquire=refuse))
+        monkeypatch.setattr(client, "get_auth_headers", lambda: pytest.fail("unexpected credential acquisition"))
+        with pytest.raises(DataverseClientError) as raised:
             client.get_page(f"{ENV_URL}/api/data/v9.2/accounts")
-        assert raised.value.error_category == "timeout"
-        assert raised.value.retryable
+        assert raised.value.error_category == "limiter_wait_exceeded"
+        assert not raised.value.retryable and raised.value.status_code is None
+        assert raised.value.latency_ms is None and raised.value.limiter_wait_ms is not None
+        assert raised.value.request_headers is not None and "Authorization" not in raised.value.request_headers
         assert transport.requests == []
 
     def test_no_rate_limiter(self, client: DataverseClient, transport: MockTransport) -> None:
         """No limiter configured — should not raise."""
         transport.add_response(_make_json_response({"value": []}))
-        client.get_page(f"{ENV_URL}/api/data/v9.2/accounts")
-        # If we got here, no crash from missing limiter
+        result = client.get_page(f"{ENV_URL}/api/data/v9.2/accounts")
+        assert result.limiter_wait_ms is None
 
 
 # ---------------------------------------------------------------------------

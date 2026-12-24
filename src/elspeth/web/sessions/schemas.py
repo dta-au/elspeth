@@ -17,7 +17,7 @@ boundary instead of being silently reinterpreted by the route layer.
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Literal
+from typing import Final, Literal
 from uuid import UUID
 
 import pydantic
@@ -31,6 +31,12 @@ from elspeth.contracts.composer_interpretation import (
 )
 from elspeth.contracts.composer_progress import ComposerProgressPhase, ComposerProgressReason
 from elspeth.contracts.tool_calls import PROVIDER_TOOL_CALL_ID_MAX_LENGTH
+from elspeth.web.composer.advisor_checkpoint_telemetry import (
+    ADVISOR_PASS_MAX_PROVIDER_ATTEMPTS,
+    AdvisorCheckpointTelemetryVerdict,
+    AdvisorCheckpointVerdictSource,
+    AdvisorPublicationVerdict,
+)
 from elspeth.web.execution.schemas import (
     DiscardSummary,
     RunAccounting,
@@ -57,6 +63,12 @@ from elspeth.web.validation import (
     _validate_accepted_value_content,
     has_visible_content,
 )
+
+# The most characters of one chat message, on every route that takes one. The
+# page counts the same characters before it sends (lib/messageLength.ts). It
+# stays within PROMPT_GUARD_MAX_TEXT_CHARACTERS, so an admitted message is one
+# text the prompt guard can read whole.
+CHAT_MESSAGE_MAX_CHARACTERS: Final = 10_000
 
 
 class _StrictResponse(BaseModel):
@@ -164,7 +176,7 @@ def _canonical_request_uuid(value: object) -> UUID | None:
 class SendMessageRequest(_SessionOperationRequest):
     """Immutable strict body for durable message admission."""
 
-    content: str = Field(min_length=1, max_length=65536)
+    content: str = Field(min_length=1, max_length=CHAT_MESSAGE_MAX_CHARACTERS)
     state_id: UUID | None = None
 
     @field_validator("state_id", mode="before")
@@ -238,10 +250,10 @@ class AdvisorEndReviewPassResponse(_StrictResponse):
 
     phase: Literal["end"]
     pass_index: int = Field(ge=0)
-    verdict: Literal["clean", "flagged", "unavailable", "request_rejected", "malformed"]
-    source: Literal["prescan", "model"]
-    provider_attempts: int = Field(ge=0, le=3)
-    publication_verdict: Literal["ADMIT", "WITHHOLD"] | None
+    verdict: AdvisorCheckpointTelemetryVerdict
+    source: AdvisorCheckpointVerdictSource
+    provider_attempts: int = Field(ge=0, le=ADVISOR_PASS_MAX_PROVIDER_ATTEMPTS)
+    publication_verdict: AdvisorPublicationVerdict | None
 
 
 class ChatMessageResponse(_StrictResponse):
@@ -426,11 +438,21 @@ class CompositionStateVersionResponse(CompositionStateResponse):
     is_milestone: bool
 
 
+class UnavailableCompositionStateVersionResponse(_StrictResponse):
+    """A retained history entry without a graph, verdict or milestone."""
+
+    id: str
+    session_id: str
+    version: int = Field(gt=0)
+    created_at: datetime
+    error_type: Literal["composition_state_unavailable", "session_conversation_earlier_release"]
+
+
 class ForkSessionRequest(_SessionOperationRequest):
     """Request body for POST /api/sessions/{id}/fork."""
 
     from_message_id: UUID
-    new_message_content: str = pydantic.Field(min_length=1)
+    new_message_content: str = pydantic.Field(min_length=1, max_length=CHAT_MESSAGE_MAX_CHARACTERS)
 
     @field_validator("from_message_id", mode="before")
     @classmethod
@@ -460,24 +482,30 @@ class ForkSessionResponse(_StrictResponse):
 
 
 class RevertStateRequest(_SessionOperationRequest):
-    """Request body for POST /api/sessions/{id}/state/revert."""
+    """Select a checkpoint, or explicitly request an empty draft when none is usable."""
 
-    state_id: UUID
+    state_id: UUID | Literal["empty"]
+    # A confirmation binds its observed head into the receipt. Ordinary reverts
+    # without a confirmation retain their existing request identity.
+    expected_current_state_id: UUID | None = Field(default=None, exclude_if=lambda value: value is None)
+
+    @field_validator("expected_current_state_id", mode="before")
+    @classmethod
+    def _parse_expected_head(cls, value: object) -> UUID:
+        head = _canonical_request_uuid(value)
+        if head is None:
+            raise ValueError("expected_current_state_id must be a canonical UUID")
+        return head
 
     @field_validator("state_id", mode="before")
     @classmethod
-    def _parse_state_id(cls, value: object) -> UUID:
-        if type(value) is str:
-            try:
-                parsed = UUID(value)
-            except ValueError as exc:
-                raise ValueError("state_id must be a canonical UUID") from exc
-            if str(parsed) != value:
-                raise ValueError("state_id must be a canonical UUID")
-            return parsed
-        if type(value) is UUID:
-            return value
-        raise ValueError("state_id must be a canonical UUID")
+    def _parse_state_id(cls, value: object) -> UUID | Literal["empty"]:
+        if type(value) is str and value == "empty":
+            return "empty"
+        target = _canonical_request_uuid(value)
+        if target is None:
+            raise ValueError("state_id must be a canonical UUID")
+        return target
 
 
 class RunResponse(_StrictResponse):

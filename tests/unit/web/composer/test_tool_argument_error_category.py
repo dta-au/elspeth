@@ -20,6 +20,7 @@ from elspeth.contracts.composer_audit import ComposerToolStatus, ToolArgumentErr
 from elspeth.contracts.composer_llm_audit import ToolContractDialect
 from elspeth.contracts.errors import FrameworkBugError
 from elspeth.web.composer._compose_loop_carriers import AdvisorArgumentRejection
+from elspeth.web.composer.error_codes import REGISTERED_ERROR_CODES
 from elspeth.web.composer.protocol import ToolArgumentError
 from elspeth.web.composer.provider_gateway import composer_loop_tool_definitions
 from elspeth.web.composer.service import ComposerServiceImpl
@@ -47,72 +48,97 @@ from .conftest import (
 )
 
 
-def _error(*, code: str | None = None, category: object = None) -> ToolArgumentError:
+def _error(*, code: object, category: object = None) -> ToolArgumentError:
     # ``category`` is typed ``object`` so the tests can hand the constructor
     # values outside the closed enum; the constructor is the boundary under test.
-    return ToolArgumentError(argument="plugin", expected="a string", actual_type="int", code=code, category=cast(Any, category))
+    return ToolArgumentError(argument="plugin", expected="a string", actual_type="int", code=cast(Any, code), category=cast(Any, category))
 
 
 class TestConstruction:
-    def test_no_code_and_no_category_is_a_semantic_rule(self) -> None:
-        assert _error().category is ToolArgumentErrorCategory.SEMANTIC_RULE
+    def test_code_is_mandatory(self) -> None:
+        with pytest.raises(TypeError, match="code"):
+            cast(Any, ToolArgumentError)(argument="plugin", expected="a string", actual_type="int")
+
+    @pytest.mark.parametrize("code", [None, "schema_shape", "wire_envelope", "argument_error", ToolArgumentErrorCategory.SEMANTIC_RULE])
+    def test_only_explicit_argument_codes_are_admitted(self, code: object) -> None:
+        with pytest.raises(ValueError, match="unsupported code"):
+            _error(code=code)
 
     @pytest.mark.parametrize(
         ("code", "category"),
         [
-            ("DISCOVERY_ONLY", ToolArgumentErrorCategory.DISCOVERY_ONLY),
-            ("DUPLICATE_RESOLVED_INTERPRETATION", ToolArgumentErrorCategory.DUPLICATE_RESOLVED_INTERPRETATION),
-            ("RATE_CAP_PER_SESSION_DAY", ToolArgumentErrorCategory.RATE_CAP_PER_SESSION_DAY),
-            ("RATE_CAP_PER_TERM", ToolArgumentErrorCategory.RATE_CAP_PER_TERM),
+            ("discovery_only", ToolArgumentErrorCategory.DISCOVERY_ONLY),
+            ("duplicate_resolved_interpretation", ToolArgumentErrorCategory.DUPLICATE_RESOLVED_INTERPRETATION),
+            ("rate_cap_per_session_day", ToolArgumentErrorCategory.RATE_CAP_PER_SESSION_DAY),
+            ("rate_cap_per_term", ToolArgumentErrorCategory.RATE_CAP_PER_TERM),
+            ("invalid_metadata_name", ToolArgumentErrorCategory.MODEL_VALIDATION),
+            ("invalid_wire_envelope", ToolArgumentErrorCategory.WIRE_ENVELOPE),
+            ("wire_not_object", ToolArgumentErrorCategory.WIRE_NOT_OBJECT),
+            ("argument_canonicalization_failed", ToolArgumentErrorCategory.CANONICALIZATION),
+            ("model_validation", ToolArgumentErrorCategory.MODEL_VALIDATION),
+            ("semantic_rule", ToolArgumentErrorCategory.SEMANTIC_RULE),
+            ("prompt_budget", ToolArgumentErrorCategory.PROMPT_BUDGET),
         ],
     )
     def test_value_codes_carry_their_category_one_to_one(self, code: str, category: ToolArgumentErrorCategory) -> None:
+        assert code in REGISTERED_ERROR_CODES
+        assert _error(code=code).code == code
         assert _error(code=code).category is category
         assert _error(code=code, category=category).category is category
+        with pytest.raises(ValueError, match="unsupported code"):
+            _error(code=category.name)
 
     def test_explicit_category_is_kept(self) -> None:
-        exc = _error(category=ToolArgumentErrorCategory.MODEL_VALIDATION)
+        exc = _error(code="model_validation", category=ToolArgumentErrorCategory.MODEL_VALIDATION)
         assert exc.category is ToolArgumentErrorCategory.MODEL_VALIDATION
 
     @pytest.mark.parametrize("category", [ToolArgumentErrorCategory.SCHEMA_SHAPE, ToolArgumentErrorCategory.SCHEMA_BOUND])
     def test_schema_validation_code_takes_shape_or_bound(self, category: ToolArgumentErrorCategory) -> None:
-        assert _error(code="SCHEMA_VALIDATION", category=category).category is category
+        assert _error(code="schema_validation", category=category).category is category
+        with pytest.raises(ValueError, match="unsupported code"):
+            _error(code="SCHEMA_VALIDATION", category=category)
 
     def test_schema_validation_code_without_a_split_category_is_rejected(self) -> None:
         with pytest.raises(ValueError, match="category"):
-            _error(code="SCHEMA_VALIDATION")
+            _error(code="schema_validation")
         with pytest.raises(ValueError, match="category"):
-            _error(code="SCHEMA_VALIDATION", category=ToolArgumentErrorCategory.MODEL_VALIDATION)
+            _error(code="schema_validation", category=ToolArgumentErrorCategory.MODEL_VALIDATION)
 
     @pytest.mark.parametrize(
         ("code", "category"),
         [
-            ("DISCOVERY_ONLY", ToolArgumentErrorCategory.SEMANTIC_RULE),
-            (None, ToolArgumentErrorCategory.DISCOVERY_ONLY),
-            (None, ToolArgumentErrorCategory.SCHEMA_SHAPE),
-            (None, ToolArgumentErrorCategory.RATE_CAP_PER_TERM),
+            ("discovery_only", ToolArgumentErrorCategory.SEMANTIC_RULE),
+            ("model_validation", ToolArgumentErrorCategory.DISCOVERY_ONLY),
+            ("semantic_rule", ToolArgumentErrorCategory.SCHEMA_SHAPE),
+            ("invalid_wire_envelope", ToolArgumentErrorCategory.RATE_CAP_PER_TERM),
         ],
     )
-    def test_category_disagreeing_with_code_is_rejected(self, code: str | None, category: ToolArgumentErrorCategory) -> None:
+    def test_category_disagreeing_with_code_is_rejected(self, code: str, category: ToolArgumentErrorCategory) -> None:
         with pytest.raises(ValueError, match="category"):
             _error(code=code, category=category)
 
     @pytest.mark.parametrize("category", ["semantic_rule", "not_a_category", 3])
     def test_unknown_category_raises_at_construction(self, category: object) -> None:
         with pytest.raises(ValueError, match="category"):
-            _error(category=category)
+            _error(code="semantic_rule", category=category)
 
     def test_category_is_frozen(self) -> None:
-        exc = _error()
+        exc = _error(code="semantic_rule")
         with pytest.raises(AttributeError):
             exc.category = ToolArgumentErrorCategory.MODEL_VALIDATION
         assert exc.category is ToolArgumentErrorCategory.SEMANTIC_RULE
 
     def test_corrupt_private_category_raises_rather_than_misclassifying(self) -> None:
-        exc = _error()
+        exc = _error(code="semantic_rule")
         BaseException.__setattr__(exc, "_safe_category", "semantic_rule")
         with pytest.raises(FrameworkBugError, match="category"):
             _ = exc.category
+
+    def test_corrupt_private_code_raises_rather_than_supplying_a_category(self) -> None:
+        exc = _error(code="semantic_rule")
+        BaseException.__setattr__(exc, "_safe_code", None)
+        with pytest.raises(FrameworkBugError, match="code"):
+            _ = exc.code
 
 
 # ---------------------------------------------------------------------------
@@ -172,7 +198,7 @@ class TestSchemaShapeBoundSplit:
 
     def test_schema_error_carries_code_and_split_category(self) -> None:
         exc = _schema_error("set_metadata", {"patch": {}, "stray": 1})
-        assert exc.code == "SCHEMA_VALIDATION"
+        assert exc.code == "schema_validation"
         assert exc.category is ToolArgumentErrorCategory.SCHEMA_SHAPE
 
     def test_extra_key_on_a_live_tool_is_schema_shape(self) -> None:
@@ -232,7 +258,7 @@ class TestClosedRootLookup:
     def test_carve_out_extra_key_fails_schema_shape_before_pydantic(self, tool_name: str, arguments: dict[str, Any]) -> None:
         with pytest.raises(ToolArgumentError) as caught:
             require_schema_valid_arguments(tool_name, arguments)
-        assert caught.value.code == "SCHEMA_VALIDATION"
+        assert caught.value.code == "schema_validation"
         assert caught.value.category is ToolArgumentErrorCategory.SCHEMA_SHAPE
         # Raised by the S gate itself, not wrapped from a pydantic cause.
         assert caught.value.__cause__ is None
@@ -373,9 +399,7 @@ _FLAT_PIPELINE = {"source": {"plugin": "csv", "on_success": "rows"}, "nodes": []
         pytest.param(
             "set_metadata", '{"patch": {"name": NaN}}', "ValueError", ToolArgumentErrorCategory.WIRE_JSON_INVALID, id="non-finite"
         ),
-        pytest.param(
-            "set_source", json.dumps({}), "ToolArgumentError", ToolArgumentErrorCategory.MISSING_REQUIRED_PATH, id="required-paths"
-        ),
+        pytest.param("set_source", json.dumps({}), "ToolArgumentError", ToolArgumentErrorCategory.SCHEMA_SHAPE, id="required-paths"),
         pytest.param(
             "set_metadata",
             json.dumps({"patch": {}, "stray": 1}),
@@ -549,6 +573,7 @@ async def test_missing_session_id_invariant_names_the_real_guard() -> None:
 
 def test_every_closed_code_has_a_category_rule() -> None:
     """A new ToolArgumentError code must be given its category, not hit a KeyError."""
-    from elspeth.web.composer.protocol import _TOOL_ARGUMENT_CATEGORY_BY_CODE, _TOOL_ARGUMENT_ERROR_CODES
+    from elspeth.web.composer.error_codes import ARGUMENT_CATEGORY_BY_CODE, TOOL_ARGUMENT_ERROR_CODES
 
-    assert {"SCHEMA_VALIDATION", *_TOOL_ARGUMENT_CATEGORY_BY_CODE} == _TOOL_ARGUMENT_ERROR_CODES
+    assert {"schema_validation", *ARGUMENT_CATEGORY_BY_CODE} == TOOL_ARGUMENT_ERROR_CODES
+    assert TOOL_ARGUMENT_ERROR_CODES <= REGISTERED_ERROR_CODES

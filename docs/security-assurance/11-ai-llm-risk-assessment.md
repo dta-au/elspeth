@@ -309,7 +309,7 @@ can be physically deleted [EV-519]. See
 
 | Store or copy | Product behaviour | Deployment decision |
 |---|---|---|
-| Payload-store prompts, responses and retrieved content | Default purge eligibility is 90 days. `elspeth purge` is explicit, removes expired blobs and preserves Landscape hashes and metadata; missing payloads are reported as unavailable | Schedule, operator, exceptions and records authority |
+| Payload-store prompts, responses and retrieved content | Operators can purge eligible payloads on enrolled local deployments (default cutoff 90 days). Landscape hashes and metadata remain. Protected bytes can remain stored | Payload storage capacity, exceptions and records authority |
 | Composer session and transcript | Rows are immutable while the session exists. Durable-history sessions are soft-archived; sessions without durable history can be physically deleted | Session/archive schedule, authorised readers and request handling |
 | Landscape metadata and hashes | Audit metadata and hashes remain after payload purge | Retention, export and disposal authority |
 | Application logs and telemetry | Content depends on configured logging and telemetry granularity | Retention, access and redaction |

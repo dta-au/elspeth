@@ -1,11 +1,13 @@
 import { canonicalUuid, operationKind, validateComposerRecoveryBody, decodeComposerOperationAck, decodeComposerOperationSnapshot, decodeComposerOperationFailurePage } from "./composerOperationDecoder";
-import { authFetch, currentAuthGeneration, isCurrentAuthGeneration, responseOwnsCredential } from "./authSession";
+import { keyedRunId } from "@/utils/executionKeys";
+import { authFetch, currentAuthGeneration, getPageToken, isCurrentAuthGeneration, responseOwnsCredential } from "./authSession";
 import { BLOB_LIST_MAX_FILES, BLOB_LIST_PAGE_SIZE, BlobListTruncatedError } from "./blobListing";
 // ============================================================================
 // ELSPETH API Client
 //
-// Typed fetch wrappers for all backend endpoints. Auth token injection via
-// localStorage. Global 401 interceptor triggers authStore logout.
+// Typed fetch wrappers for all backend endpoints. Every request carries the
+// token of the sign-in this page shows (authSession.ts). Global 401
+// interceptor triggers authStore logout.
 // All fetch calls use relative paths -- Vite proxy forwards to FastAPI
 // in development; same-origin serving works in production.
 // ============================================================================
@@ -13,6 +15,7 @@ import { BLOB_LIST_MAX_FILES, BLOB_LIST_PAGE_SIZE, BlobListTruncatedError } from
 import { isValidationCheck, isValidationReadiness } from "./validationReadiness";
 import type {
   ApiError,
+  MissingRequiredControl,
   ApiStructuredError,
   AuthConfig,
   BlobCreationModalityWire,
@@ -21,7 +24,7 @@ import type {
   ComposerPreferences,
   CompositionProposal,
   CompositionState,
-  CompositionStateVersion,
+  CompositionHistoryEntry,
   ComposerProgressSnapshot,
   ExecutionFanoutAck,
   ExecutionFanoutGuard,
@@ -50,6 +53,7 @@ import type {
   MessageWithStateResponse,
 } from "@/types/index";
 import {
+  CANONICAL_SESSION_UUID,
   decodeCompositionState,
   decodeCompositionStateVersions,
   decodeCompositionHeadVersion,
@@ -79,19 +83,14 @@ import type {
 
 // ── Token Management ────────────────────────────────────────────────────────
 
-const TOKEN_KEY = "auth_token";
-
-function getToken(): string | null {
-  return localStorage.getItem(TOKEN_KEY);
-}
-
 /**
  * Build headers with auth token injection and optional content type.
- * Every authenticated request includes Authorization: Bearer {token}.
+ * Every authenticated request includes Authorization: Bearer {token}, with the
+ * token of the sign-in that this page shows.
  */
 export function authHeaders(contentType?: string): HeadersInit {
   const headers: Record<string, string> = {};
-  const token = getToken();
+  const token = getPageToken();
   if (token) {
     headers["Authorization"] = `Bearer ${token}`;
   }
@@ -129,11 +128,11 @@ function serializeReviewMutation<T>(
   externalSignal?: AbortSignal,
 ): Promise<T> {
   const authGeneration = currentAuthGeneration();
-  const token = getToken();
+  const token = getPageToken();
   const key = `${authGeneration}:${sessionId}`;
   const previous = reviewMutationTails.get(key) ?? Promise.resolve();
   const result = previous.then(async () => {
-    if (!isCurrentAuthGeneration(authGeneration) || getToken() !== token) {
+    if (!isCurrentAuthGeneration(authGeneration) || getPageToken() !== token) {
       throw { status: 0, detail: "Authentication changed before request dispatch" } satisfies ApiError;
     }
     if (ambiguousReviewMutations.has(key)) {
@@ -208,7 +207,7 @@ function firstStringField(
  * `msg` the backend already allowlisted as safe was dropped and every caller
  * fell back to `response.statusText` ("Unprocessable Entity", or "" over
  * HTTP/2). Map each entry with a string `msg` into a structured error,
- * loc-prefixed so "body -> content: String should have at most 65536
+ * loc-prefixed so "body -> content: String should have at most 10000
  * characters" beats a bare status phrase.
  */
 function fastApiValidationErrors(
@@ -275,7 +274,13 @@ export function isForkCommittedResponseError(error: unknown): error is ForkCommi
 }
 
 
-const CANONICAL_SESSION_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+function checkpointIdentity(value: unknown): { state_id: string; version: number } | undefined {
+  const stateId = ownField(value, "state_id");
+  const version = ownField(value, "version");
+  if (typeof stateId !== "string" || !CANONICAL_SESSION_UUID.test(stateId)
+    || typeof version !== "number" || !Number.isSafeInteger(version) || version <= 0) return undefined;
+  return { state_id: stateId, version };
+}
 
 function decodeForkSessionLocator(value: unknown): { session_id: string } {
   if (typeof value !== "object" || value === null || Array.isArray(value)) {
@@ -289,6 +294,43 @@ function decodeForkSessionLocator(value: unknown): { session_id: string } {
     throw new Error("fork locator session_id must be a canonical UUID");
   }
   return { session_id: record.session_id };
+}
+
+const MISSING_CONTROL_KEYS = ["control_capability", "control_role", "control_plugin", "uncovered_llm_steps"] as const;
+
+/**
+ * Decode a refusal's `missing_controls` exactly. Any other shape is a broken
+ * contract: it throws rather than being dropped, so no caller acts on a
+ * refusal whose controls it could not read.
+ */
+export function decodeMissingRequiredControls(value: unknown): MissingRequiredControl[] {
+  if (!Array.isArray(value) || value.length === 0) {
+    throw new Error("missing_controls must be a non-empty array");
+  }
+  return value.map((entry: unknown): MissingRequiredControl => {
+    if (typeof entry !== "object" || entry === null || Array.isArray(entry)) {
+      throw new Error("missing_controls entry must be an exact object");
+    }
+    const record = entry as Record<string, unknown>;
+    const keys = Object.keys(record);
+    if (keys.length !== MISSING_CONTROL_KEYS.length || !MISSING_CONTROL_KEYS.every((key) => Object.prototype.hasOwnProperty.call(record, key))) {
+      throw new Error("missing_controls entry has unexpected keys");
+    }
+    const { control_capability, control_role, control_plugin, uncovered_llm_steps } = record;
+    if (control_capability !== "prompt_shield" && control_capability !== "content_safety") {
+      throw new Error("missing_controls entry names an unknown control capability");
+    }
+    if (control_role !== "input" && control_role !== "output") {
+      throw new Error("missing_controls entry names an unknown control role");
+    }
+    if (typeof control_plugin !== "string" || control_plugin.length === 0) {
+      throw new Error("missing_controls entry needs its plugin name");
+    }
+    if (typeof uncovered_llm_steps !== "number" || !Number.isSafeInteger(uncovered_llm_steps) || uncovered_llm_steps < 1) {
+      throw new Error("missing_controls entry needs a positive step count");
+    }
+    return { control_capability, control_role, control_plugin, uncovered_llm_steps };
+  });
 }
 
 export async function parseResponse<T>(
@@ -321,6 +363,7 @@ function buildApiError(status: number, errorBody: unknown, statusText: string, s
     // responses.
     let detail = statusText;
     let errorType: string | undefined;
+    let earlierReleaseConversation: ApiError["earlier_release_conversation"];
     let currentState: string | undefined;
     let unavailableStateHead: ApiError["unavailable_state_head"];
     let storageQuota: ApiError["storage_quota"];
@@ -341,6 +384,7 @@ function buildApiError(status: number, errorBody: unknown, statusText: string, s
     let reason: string | undefined;
     let recoveryText: ApiError["recovery_text"];
     let timeoutSeconds: number | undefined;
+    let rawMissingControls: unknown;
     let retryAfter: number | undefined;
     let partialState: ApiError["partial_state"];
     let failedTurn: ApiError["failed_turn"];
@@ -357,13 +401,20 @@ function buildApiError(status: number, errorBody: unknown, statusText: string, s
         [body, nestedDetail],
         ["error_type", "error_code", "refusal", "code", "kind"],
       );
+      if (status === 409 && ownField(nestedDetail, "code") === "session_conversation_earlier_release") {
+        const message = ownField(nestedDetail, "message");
+        if (typeof message === "string" && message.trim().length > 0) {
+          earlierReleaseConversation = message;
+        }
+      }
       currentState = firstStringField([body, nestedDetail], ["current_state"]);
-      if (status === 409 && errorType === "composition_state_unavailable") {
-        const stateId = firstStringField([body, nestedDetail], ["state_id"]);
-        const version = firstDefined(ownField(body, "version"), ownField(nestedDetail, "version"));
-        if (stateId !== undefined && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(stateId)
-          && typeof version === "number" && Number.isSafeInteger(version) && version > 0) {
-          unavailableStateHead = { state_id: stateId, version };
+      if (status === 409 && errorType === "composition_state_unavailable" &&
+        nestedDetail?.error_type === errorType && typeof nestedDetail.detail === "string") {
+        const head = checkpointIdentity(nestedDetail);
+        const rawTarget = ownField(nestedDetail, "revert_target");
+        const target = rawTarget === "empty" ? "empty" : checkpointIdentity(rawTarget);
+        if (head && target && (target === "empty" || (target.state_id !== head.state_id && target.version < head.version))) {
+          unavailableStateHead = { ...head, revert_target: target };
         }
       }
       if (status === 413 && errorType === "storage_quota_exceeded") {
@@ -467,6 +518,8 @@ function buildApiError(status: number, errorBody: unknown, statusText: string, s
       validationErrors =
         (body.validation_errors ?? nestedDetail?.validation_errors) as ApiError["validation_errors"];
 
+      rawMissingControls = firstDefined(ownField(body, "missing_controls"), ownField(nestedDetail, "missing_controls"));
+
       const rawErrors = firstDefined(
         ownField(body, "errors"),
         ownField(nestedDetail, "errors"),
@@ -536,11 +589,16 @@ function buildApiError(status: number, errorBody: unknown, statusText: string, s
     } catch {
       // Response body wasn't JSON -- use statusText as detail fallback
     }
+    // Outside the fallback above on purpose: a malformed list rejects the
+    // whole response instead of yielding an error that silently lacks it.
+    const missingControls = rawMissingControls === undefined ? undefined : decodeMissingRequiredControls(rawMissingControls);
 
     const error: ApiError = {
       status: status,
       detail,
       error_type: errorType,
+      ...(missingControls === undefined ? {} : { missing_controls: missingControls }),
+      ...(earlierReleaseConversation === undefined ? {} : { earlier_release_conversation: earlierReleaseConversation }),
       current_state: currentState,
       unavailable_state_head: unavailableStateHead,
       storage_quota: storageQuota,
@@ -1204,7 +1262,7 @@ export async function fetchCompositionState(
 export async function fetchStateVersions(
   sessionId: string,
   onMovingHead?: () => void,
-): Promise<CompositionStateVersion[]> {
+): Promise<CompositionHistoryEntry[]> {
   const limit = 50;
   const readHead = async () => {
     const response = await authFetch(`/api/sessions/${sessionId}/state/head`, { headers: authHeaders() });
@@ -1217,6 +1275,9 @@ export async function fetchStateVersions(
       headers: authHeaders(),
     });
     const versions = decodeCompositionStateVersions(await parseResponse<unknown>(response));
+    if (versions.some((entry) => "error_type" in entry && entry.session_id !== sessionId)) {
+      throw new Error("Unavailable version has a different session_id");
+    }
     const latestHead = await readHead();
     if (latestHead <= headVersion) return versions;
     if (attempt === 2) {
@@ -1236,13 +1297,14 @@ export async function revertToVersion(
   sessionId: string,
   stateId: string,
   operationId: string,
+  expectedCurrentStateId?: string,
 ): Promise<CompositionState> {
   const response = await authFetch(
     `/api/sessions/${sessionId}/state/revert`,
     {
       method: "POST",
       headers: authHeaders("application/json"),
-      body: JSON.stringify({ operation_id: operationId, state_id: stateId }),
+      body: JSON.stringify({ operation_id: operationId, state_id: stateId, expected_current_state_id: expectedCurrentStateId }),
     },
   );
   return decodeCompositionState(await parseResponse<unknown>(response));
@@ -1429,7 +1491,13 @@ export async function executePipeline(
   fanoutAck?: ExecutionFanoutAck,
   secretAck?: ExecutionSecretAck,
   stateId?: string,
+  executionKey?: string,
 ): Promise<{ run_id: string }> {
+  const expectedRunId = executionKey === undefined ? null : keyedRunId(sessionId, executionKey);
+  if (executionKey !== undefined) {
+    if (!stateId) throw new Error("A keyed execution requires a reviewed state ID.");
+    if (expectedRunId === null) throw new Error("A keyed execution requires a valid session ID and execution key.");
+  }
   const params = new URLSearchParams();
   if (stateId) {
     params.set("state_id", stateId);
@@ -1439,10 +1507,11 @@ export async function executePipeline(
     method: "POST",
     headers: authHeaders("application/json"),
   };
-  if (fanoutAck || secretAck) {
+  if (fanoutAck || secretAck || executionKey) {
     // Both guards can fire on one run; an acknowledged re-send must carry
     // every token acquired so far, never just the most recent one.
     const body: Record<string, string> = {};
+    if (executionKey) body.execution_key = executionKey;
     if (fanoutAck) {
       body.fanout_ack_token = fanoutAck.token;
     }
@@ -1452,7 +1521,12 @@ export async function executePipeline(
     init.body = JSON.stringify(body);
   }
   const response = await authFetch(`/api/sessions/${sessionId}/execute${query}`, init);
-  return parseResponse<{ run_id: string }>(response);
+  const run = await parseResponse<{ run_id?: unknown } | null>(response);
+  const runId = canonicalUuid(run?.run_id);
+  if (expectedRunId !== null && runId !== expectedRunId) {
+    throw new Error("Execution confirmation identifies a different run.");
+  }
+  return { run_id: runId };
 }
 
 /** Get the status of a specific run. */
@@ -1600,7 +1674,7 @@ export async function uploadBlob(
   const formData = new FormData();
   formData.append("file", file);
 
-  const token = getToken();
+  const token = getPageToken();
   const headers: Record<string, string> = {};
   if (token) {
     headers["Authorization"] = `Bearer ${token}`;
@@ -2058,21 +2132,25 @@ export async function register(
 }
 
 /**
- * Consume an email-verification token and return a normal local-auth JWT.
+ * Verify an address with the token of an emailed link. This signs nobody in,
+ * and a refusal (401) concerns the link, not whoever is signed in here.
  */
-export async function verifyEmail(token: string): Promise<AuthTokenResponse> {
+export async function verifyEmail(token: string): Promise<{ status: "verified" }> {
   const response = await authFetch("/api/auth/verify-email", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ token }),
   });
-  return parseResponse<AuthTokenResponse>(response, { logoutOnUnauthorized: false });
+  return parseResponse<{ status: "verified" }>(response, { logoutOnUnauthorized: false });
 }
 
 /**
  * Exchange the single-use SSO handoff code (read from the `#/auth/callback`
  * fragment) for the session token. The code is spent by this call whether
  * or not the login is admitted, so a refusal here is final for that code.
+ *
+ * A sign-in completes in the browser that started it: the backend also needs
+ * the HttpOnly cookie its callback set, so this request must carry cookies.
  *
  * `logoutOnUnauthorized: false` for the same reason as `verifyEmail`: a 401
  * is the backend refusing THIS handoff (pending, disabled, already spent) and
@@ -2084,6 +2162,7 @@ export async function completeSsoLogin(code: string): Promise<AuthTokenResponse>
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ code }),
     cache: "no-store",
+    credentials: "same-origin",
   });
   return parseResponse<AuthTokenResponse>(response, { logoutOnUnauthorized: false });
 }

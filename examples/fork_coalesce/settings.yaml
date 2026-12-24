@@ -87,3 +87,6 @@ sinks:
 
 landscape:
   url: sqlite:///examples/fork_coalesce/runs/audit.db
+
+payload_store:
+  base_path: examples/fork_coalesce/runs/payloads/audit

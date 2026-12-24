@@ -14,11 +14,11 @@ Tests:
     correct epoch.  Companion: follower beat advances only its own row.
 
 2b. ``test_heartbeat_busy_is_liveness_unknown_never_evicts`` — the heartbeat
-    thread receives a busy OperationalError; the latch stays False; the
+    thread receives a HeartbeatUnansweredError; the latch stays False; the
     thread is still alive; check_and_raise does NOT raise.
 
 2c. ``test_heartbeat_degraded_event_after_k_consecutive_busy_failures`` —
-    after k=3 consecutive OperationalError ticks the thread calls
+    after k=3 consecutive unanswered ticks the thread calls
     ``record_heartbeat_degraded`` with consecutive_busy_failures=3 written
     to a FRESH connection into the real DB; the event is best-effort (an
     unwritable degraded event never raises).
@@ -49,17 +49,13 @@ from elspeth.contracts.coordination import (
     WorkerMembershipToken,
     mint_worker_id,
 )
-from elspeth.contracts.errors import AuditIntegrityError, RunWorkerEvictedError
+from elspeth.contracts.errors import AuditIntegrityError, HeartbeatUnansweredError, RunWorkerEvictedError
+from elspeth.contracts.payload_identity import PayloadRunMode
+from elspeth.contracts.rate_limit import NO_RATE_LIMIT_REGISTRY
 from elspeth.core.landscape.database import LandscapeDB, Tier1Engine
 from elspeth.core.landscape.database_clock import read_landscape_transaction_time
 from elspeth.core.landscape.run_coordination_repository import RunCoordinationRepository
-from elspeth.core.landscape.schema import (
-    metadata,
-    run_coordination_events_table,
-    run_coordination_table,
-    run_workers_table,
-    runs_table,
-)
+from elspeth.core.landscape.schema import metadata, run_coordination_events_table, run_coordination_table, run_workers_table, runs_table
 from elspeth.engine.orchestrator.heartbeat import RunHeartbeatThread
 from tests.fixtures.audit_hashing import fake_sha256
 from tests.fixtures.landscape import assert_stamped_between, landscape_database_now, member_token_for
@@ -92,9 +88,11 @@ def _seed_run(engine: Tier1Engine, *, run_id: str = RUN_ID, status: str = "runni
         conn.execute(
             insert(runs_table).values(
                 run_id=run_id,
+                payload_mode=PayloadRunMode.AUDIT_ONLY,
                 started_at=NOW,
                 config_hash=fake_sha256("config"),
                 settings_json="{}",
+                rate_limit_policy_json=NO_RATE_LIMIT_REGISTRY.to_json(),
                 canonical_version="v1",
                 status=status,
                 openrouter_catalog_sha256="0" * 64,
@@ -290,7 +288,7 @@ class TestLeaderHeartbeatBeatsBothRows:
 
 
 class TestBusyToleranceNeverEvicts:
-    """§A.3 :128-129 — OperationalError from worker_heartbeat is liveness-UNKNOWN."""
+    """§A.3 :128-129 — an unanswered worker_heartbeat is liveness-UNKNOWN."""
 
     def test_known_membership_loss_survives_post_refusal_read_failure(self) -> None:
         engine = _make_engine()
@@ -353,7 +351,7 @@ class TestBusyToleranceNeverEvicts:
         assert [field.name for field in fields(result)] == ["member_token"]
 
     def test_heartbeat_busy_is_liveness_unknown_never_evicts(self) -> None:
-        """The thread catches OperationalError (SQLITE_BUSY) at the tick
+        """The thread catches HeartbeatUnansweredError at the tick
         boundary and does NOT set the coordination-lost latch.
 
         Contrast arm: a refused membership outcome DOES set the latch.
@@ -364,7 +362,7 @@ class TestBusyToleranceNeverEvicts:
         repo = _StubRepo()
 
         # k-1 busy ticks then a success.
-        busy = OperationalError("statement", {}, Exception("database is locked"))
+        busy = HeartbeatUnansweredError("lock")
         healthy = CoordinationSnapshot(leader_worker_id="worker-busy", leader_epoch=1, seat_live=True, worker_active=True)
         repo.side_effects = [busy, busy, healthy]
 
@@ -435,7 +433,7 @@ class TestHeartbeatDegradedEvent:
         # while letting record_heartbeat_degraded write to the real DB.
         class _BusyStubRepo:
             def worker_heartbeat(self, *, member_token: WorkerMembershipToken, window_seconds: float) -> CoordinationSnapshot:
-                raise OperationalError("stmt", {}, Exception("database is locked"))
+                raise HeartbeatUnansweredError("lock")
 
             def record_heartbeat_degraded(self, *, member_token: WorkerMembershipToken, failures: int, now: datetime) -> None:
                 repo.record_heartbeat_degraded(member_token=member_token, failures=failures, now=now)
@@ -490,7 +488,7 @@ class TestHeartbeatDegradedEvent:
         """
         token = WorkerMembershipToken(run_id=RUN_ID, worker_id="worker-busy-2")
         repo = _StubRepo()
-        busy = OperationalError("stmt", {}, Exception("database is locked"))
+        busy = HeartbeatUnansweredError("lock")
         repo.side_effects = [busy, busy, busy]
         repo.degraded_raise = RuntimeError("degraded event write failed")
 

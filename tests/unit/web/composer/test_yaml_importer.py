@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import re
 from collections.abc import Mapping
 from datetime import UTC, date, datetime
@@ -8,7 +9,9 @@ from pathlib import Path
 import pytest
 import yaml
 
-from elspeth.core.config import ElspethSettings, SourceSettings
+from elspeth.config_loading import load_settings_from_yaml_string
+from elspeth.contracts.hashing import canonical_json
+from elspeth.core.config import ElspethSettings, PayloadStoreSettings, SourceSettings
 from elspeth.web.composer.state import CompositionState, NodeSpec, OutputSpec, PipelineMetadata, SourceSpec, queue_node_contract_error
 from elspeth.web.composer.yaml_generator import generate_public_yaml, generate_yaml
 from elspeth.web.composer.yaml_importer import (
@@ -35,6 +38,7 @@ from elspeth.web.composer.yaml_importer import (
     _string_tuple,
     composition_state_from_runtime_yaml,
 )
+from elspeth.web.execution.preflight import resolve_runtime_yaml_paths
 
 _REPO_ROOT = Path(__file__).resolve().parents[4]
 
@@ -1416,9 +1420,9 @@ _SECTION_PROBE_YAML: dict[str, str] = {
     "llm_profiles": "llm_profiles:\n  fast:\n    provider: openrouter\n    model: test\n",
     "max_bound_region_depth": "max_bound_region_depth: 3\n",
     "max_expand_group_width": "max_expand_group_width: 500\n",
-    "payload_store": "payload_store:\n  backend: filesystem\n",
+    "payload_store": "payload_store:\n  retention_days: 30\n",
     "queues": "queues:\n  inbound: {}\n",
-    "rate_limit": "rate_limit:\n  requests_per_minute: 60\n",
+    "rate_limit": "rate_limit:\n  default_limiter_wait_seconds: 2.5\n  services:\n    api:\n      limiter_wait_seconds: 1.5\n",
     "replay_from": "replay_from: run-123\n",
     "retry": "retry:\n  max_attempts: 2\n",
     "row_unions": "row_unions:\n- name: ru\n  branches: [left, right]\n  on_success: out\n",
@@ -1543,6 +1547,49 @@ def test_every_modelled_section_is_imported_or_refused_by_name(section: str) -> 
         composition_state_from_runtime_yaml(doc)
 
 
+_FOLDER_OF_THE_FILE = "/srv/folder-named-by-the-file"
+
+
+@pytest.mark.parametrize(
+    "section",
+    [
+        f"payload_store:\n  base_path: {_FOLDER_OF_THE_FILE}\n",
+        f"payload_store:\n  backend: filesystem\n  base_path: {_FOLDER_OF_THE_FILE}\n",
+        "payload_store: {}\n",
+    ],
+)
+def test_the_payload_folder_of_a_file_is_left_out_of_the_import(section: str) -> None:
+    """The deployment supplies the folder, so the file's own reaches neither state, export nor run settings."""
+    imported = composition_state_from_runtime_yaml(_minimal_pipeline_doc() + section)
+    exported = generate_yaml(imported)
+    run_settings = load_settings_from_yaml_string(resolve_runtime_yaml_paths(exported, "/srv/data"), expand_env_vars=False)
+
+    assert imported == composition_state_from_runtime_yaml(_minimal_pipeline_doc())
+    assert _FOLDER_OF_THE_FILE not in json.dumps(imported.to_dict())
+    assert "payload_store" not in yaml.safe_load(exported)
+    assert composition_state_from_runtime_yaml(exported).to_dict() == imported.to_dict()
+    assert run_settings.payload_store == PayloadStoreSettings()
+
+
+@pytest.mark.parametrize(
+    ("section", "named"),
+    [
+        ("payload_store:\n  base_path: payloads\n  retention_days: 30\n", "payload_store keys ['retention_days']"),
+        ("payload_store:\n  shared: true\n  retention_days: 30\n", "payload_store keys ['retention_days', 'shared']"),
+        ("payload_store:\n  base_paht: payloads\n", "payload_store keys ['base_paht']"),
+        ("payload_store:\n  7: payloads\n", "payload_store keys [7]"),
+        ("payload_store:\n  backend: s3\n  base_path: payloads\n", "payload_store keys ['backend']"),
+        ("payload_store:\n  backend:\n", "payload_store keys ['backend']"),
+        ("payload_store:\n", "payload_store is not a mapping"),
+        ("payload_store: payloads\n", "payload_store is not a mapping"),
+        ("payload_store: [base_path]\n", "payload_store is not a mapping"),
+    ],
+)
+def test_a_payload_store_wish_that_the_import_would_lose_is_refused_by_name(section: str, named: str) -> None:
+    with pytest.raises(RuntimeYamlImportError, match=re.escape(named)):
+        composition_state_from_runtime_yaml(_minimal_pipeline_doc() + section)
+
+
 def test_a_newly_modelled_section_is_refused_rather_than_dropped(monkeypatch: pytest.MonkeyPatch) -> None:
     """THE SIXTEENTH SECTION: an unclassified settings field must not pass through.
 
@@ -1642,3 +1689,111 @@ def test_composition_state_from_runtime_yaml_still_admits_a_whole_inline_marker(
     state = composition_state_from_runtime_yaml(_transform_options_doc(options))
 
     assert state.nodes[0].options["tables"]["t"]["reference_content"]["blob_ref"] == marker["blob_ref"]
+
+
+_CANONICAL_FORM_DRAFT = """
+sources:
+  rows_in:
+    plugin: csv
+    on_success: rows
+    on_validation_failure: discard
+    options: {path: input.csv, SOURCE_KEY: SOURCE}
+aggregations:
+  - name: NAME
+    plugin: batch_stats
+    input: rows
+    on_success: totals
+    on_error: discard
+    options: {value_field: amount, extra: [1, {deep: NODE}]}
+    trigger: {count: COUNT}
+    expected_output_count: EXPECTED
+sinks:
+  totals:
+    plugin: json
+    on_write_failure: discard
+    options: {path: out.jsonl, extra: SINK}
+"""
+_FITTING_VALUES = {
+    "SOURCE_KEY": "note",
+    "SOURCE": "1",
+    "NAME": "stats",
+    "NODE": "1",
+    "COUNT": "5",
+    "EXPECTED": "1",
+    "SINK": "1",
+}
+_LONG = "100000000000000000000"
+_HALF_PAIR = '"a\\ud800"'
+
+
+def _canonical_form_draft(**values: str) -> str:
+    text = _CANONICAL_FORM_DRAFT
+    for name, value in (_FITTING_VALUES | values).items():
+        text = text.replace(name, value)
+    return text
+
+
+@pytest.mark.parametrize(
+    "values",
+    [
+        pytest.param({}, id="ordinary"),
+        pytest.param({"NODE": "9007199254740991"}, id="largest-whole-number"),
+        pytest.param({"NODE": "-9007199254740991"}, id="smallest-whole-number"),
+        pytest.param({"NODE": "1.0e+30"}, id="large-decimal-number"),
+        pytest.param({"NODE": f"'{_LONG}'"}, id="long-number-in-quotes"),
+        pytest.param({"NODE": '"\\U0001F600"'}, id="character-outside-the-basic-plane"),
+        pytest.param({"NODE": '"\\ud83d\\ude00"'}, id="character-in-two-escapes"),
+        pytest.param({"SOURCE_KEY": '"\\ud83d\\ude00"'}, id="name-in-two-escapes"),
+    ],
+)
+def test_the_import_keeps_values_that_have_a_canonical_form(values: dict[str, str]) -> None:
+    state = composition_state_from_runtime_yaml(_canonical_form_draft(**values))
+    canonical_json(json.loads(json.dumps(state.to_dict())))
+
+
+def test_a_long_join_timeout_is_stored_as_a_decimal_number_and_kept() -> None:
+    text = f"""
+coalesce:
+  - {{name: join, branches: [left, right], policy: best_effort, merge: union, on_success: totals, timeout_seconds: {_LONG}}}
+sinks:
+  totals: {{plugin: json, on_write_failure: discard, options: {{path: out.jsonl}}}}
+"""
+    canonical_json(composition_state_from_runtime_yaml(text).to_dict())
+
+
+@pytest.mark.parametrize(
+    ("values", "field"),
+    [
+        pytest.param({"SINK": "9007199254740992"}, "sinks.totals.options.extra", id="first-number-too-large"),
+        pytest.param({"SINK": "-9007199254740992"}, "sinks.totals.options.extra", id="first-number-too-small"),
+        pytest.param({"SOURCE": _LONG}, "sources.rows_in.options.note", id="source"),
+        pytest.param({"NODE": _LONG}, "step stats.options.extra[1].deep", id="nested-step-option"),
+        pytest.param({"COUNT": _LONG}, "step stats.trigger.count", id="trigger"),
+        pytest.param({"EXPECTED": _LONG}, "step stats.expected_output_count", id="expected-output-count"),
+    ],
+)
+def test_the_import_refuses_a_whole_number_without_a_canonical_form(values: dict[str, str], field: str) -> None:
+    with pytest.raises(RuntimeYamlImportError) as refusal:
+        composition_state_from_runtime_yaml(_canonical_form_draft(**values))
+    assert str(refusal.value) == (
+        f"{field} is a whole number beyond \u00b19007199254740991, which cannot be stored exactly. "
+        "If the option takes text, put the number in quotes; otherwise use a smaller number"
+    )
+
+
+@pytest.mark.parametrize(
+    ("values", "field"),
+    [
+        pytest.param({"NODE": _HALF_PAIR}, "step stats.options.extra[1].deep", id="value"),
+        pytest.param({"SOURCE_KEY": _HALF_PAIR}, "sources.rows_in.options: the name a\\ud800", id="key"),
+        pytest.param({"NODE": f"1, {_HALF_PAIR}: 2"}, "step stats.options.extra[1]: the name a\\ud800", id="nested-step-option-key"),
+        pytest.param({"COUNT": f"5, condition: {_HALF_PAIR}"}, "step stats.trigger.condition", id="trigger"),
+        pytest.param({"COUNT": f"5, {_HALF_PAIR}: 2"}, "step stats.trigger: the name a\\ud800", id="trigger-key"),
+        pytest.param({"NAME": _HALF_PAIR}, "step a\\ud800.id", id="step-name"),
+    ],
+)
+def test_the_import_refuses_text_without_a_canonical_form_and_its_message_can_be_sent(values: dict[str, str], field: str) -> None:
+    with pytest.raises(RuntimeYamlImportError) as refusal:
+        composition_state_from_runtime_yaml(_canonical_form_draft(**values))
+    assert str(refusal.value) == f"{field} is not valid Unicode text (it contains half of a surrogate pair)"
+    assert str(refusal.value).encode("utf-8")

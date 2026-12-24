@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import importlib.util
 from collections.abc import Callable
+from contextlib import closing
 from typing import Any
 from unittest.mock import patch
 
@@ -21,6 +22,7 @@ from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.core.security.web import SSRFSafeRequest
 from elspeth.plugins.infrastructure.clients.http import AuditedHTTPClient
 from elspeth.plugins.infrastructure.clients.retrieval.azure_search import AzureSearchProvider, AzureSearchProviderConfig
+from tests.fixtures.factories import accept_http_response, make_streaming_response, mock_http_stream
 from tests.fixtures.mock_audit import mock_audit_authority
 from tests.unit.plugins.clients.test_http import _CallRecorder, _ExecutionRepositoryFake
 from tests.unit.plugins.infrastructure.clients.retrieval.test_azure_search import _FakeExecutionRecorder as _AzureFakeExecutionRecorder
@@ -76,10 +78,6 @@ class TestFinding141SingleReplayAuthority:
 # ---------------------------------------------------------------------------
 
 
-class _NetworkReached(Exception):
-    """Raised by the patched httpx.Client: the request got past admission."""
-
-
 def _ssrf_request() -> SSRFSafeRequest:
     return SSRFSafeRequest(
         original_url="https://api.example.com/submit",
@@ -102,14 +100,19 @@ def _admission_outcome(method: str, **kwargs: Any) -> str:
         run_id="test-run-001",
         telemetry_emit=_CallRecorder(),
     )
-    with patch("elspeth.plugins.infrastructure.clients.http.httpx.Client", side_effect=_NetworkReached("network reached")):
+    with closing(client), mock_http_stream(make_streaming_response(body=b"ok")) as requests:
         try:
-            client.request_ssrf_safe(method, _ssrf_request(), **kwargs)
+            response, _, _ = client.request_ssrf_safe(method, _ssrf_request(), response_classifier=accept_http_response, **kwargs)
         except ValueError as exc:
+            assert requests == []
             return f"refused: {exc}"
-        except _NetworkReached:
-            return "network"
-    return "returned"
+        (request,) = requests
+        assert request.method == method
+        assert str(request.url) == "https://93.184.216.34/submit"
+        assert request.headers["host"] == "api.example.com"
+        assert request.content == (b'{"q":1}' if method == "POST" else b"")
+        assert response.content == b"ok"
+        return "network"
 
 
 class TestFinding22NoRedirectFollowingForBodiesOrNonGet:
@@ -169,7 +172,7 @@ def _replay_client(error_data: dict[str, Any]) -> tuple[AuditedHTTPClient, Any]:
 
 
 def _replay_outcome(call: Callable[[AuditedHTTPClient], object], error_data: dict[str, Any]) -> tuple[BaseException | None, Any]:
-    with patch("elspeth.plugins.infrastructure.clients.http.httpx.Client", side_effect=AssertionError("network client constructed")):
+    with patch("elspeth.plugins.infrastructure.clients.deadline.GuardedClient", side_effect=AssertionError("network client constructed")):
         client, execution = _replay_client(error_data)
         try:
             call(client)
@@ -190,7 +193,7 @@ class TestFinding23ReplayReraisesRecordedTransportFailure:
     @pytest.mark.parametrize(("type_name", "expected"), _TRANSPORT_FAILURES)
     def test_plain_replay_reraises_recorded_transport_error(self, type_name: str, expected: type[Exception]) -> None:
         exc, execution = _replay_outcome(
-            lambda client: client.get("https://api.example.com/raw"),
+            lambda client: client.get("https://api.example.com/raw", response_classifier=accept_http_response),
             {"type": type_name, "message": "recorded transport failure"},
         )
         assert type(exc) is expected
@@ -204,7 +207,9 @@ class TestFinding23ReplayReraisesRecordedTransportFailure:
     @pytest.mark.parametrize(("type_name", "expected"), _TRANSPORT_FAILURES)
     def test_ssrf_replay_reraises_recorded_transport_error(self, type_name: str, expected: type[Exception]) -> None:
         exc, execution = _replay_outcome(
-            lambda client: client.request_ssrf_safe("GET", _ssrf_request(), follow_redirects=True),
+            lambda client: client.request_ssrf_safe(
+                "GET", _ssrf_request(), response_classifier=accept_http_response, follow_redirects=True
+            ),
             {"type": type_name, "message": "recorded transport failure"},
         )
         assert type(exc) is expected
@@ -219,7 +224,7 @@ class TestFinding23ReplayReraisesRecordedTransportFailure:
         # (e.g. an SSRF refusal whose kind was never recorded) cannot be
         # rebuilt faithfully and stays an audit-integrity refusal.
         exc, execution = _replay_outcome(
-            lambda client: client.get("https://api.example.com/raw"),
+            lambda client: client.get("https://api.example.com/raw", response_classifier=accept_http_response),
             {"type": "SSRFBlockedError", "message": "blocked"},
         )
         assert type(exc) is AuditIntegrityError

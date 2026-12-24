@@ -33,20 +33,28 @@ from typing import TYPE_CHECKING, Any, Literal, cast
 import pytest
 from sqlalchemy import insert, select
 
-from elspeth.contracts import Determinism, NodeType, RunStatus, TokenInfo
+from elspeth.contracts import Determinism, NodeType, RoutingMode, RunStatus, TokenInfo
 from elspeth.contracts.config.runtime import RuntimeCheckpointConfig
 from elspeth.contracts.enums import FrameKind, TerminalOutcome, TerminalPath
+from elspeth.contracts.group_binding_view import GroupBindingView
 from elspeth.contracts.hashing import CANONICAL_VERSION
 from elspeth.contracts.scheduler import TokenWorkStatus
 from elspeth.contracts.schema import SchemaConfig
 from elspeth.contracts.schema_contract import FieldContract, SchemaContract
 from elspeth.contracts.types import BranchName, CoalesceName, CollectorName, NodeID, RowUnionName
+from elspeth.core.canonical import stable_hash
 from elspeth.core.checkpoint import CheckpointManager, RecoveryManager
-from elspeth.core.checkpoint.recovery import GroupBindingView, check_group_satisfiability_resumable
+from elspeth.core.checkpoint.recovery import (
+    GroupSatisfiabilityMode,
+    check_group_satisfiability_resumable,
+    group_binding_view_from_bindings,
+)
 from elspeth.core.config import CheckpointSettings, CoalesceSettings, CollectorSettings, RowUnionSettings, ScopeSettings
+from elspeth.core.dag import ExecutionGraph
 from elspeth.core.dag.group_bindings import CloserKind, GroupBinding, GroupBindingRegistry
 from elspeth.core.landscape import LandscapeDB
 from elspeth.core.landscape.factory import RecorderFactory
+from elspeth.core.landscape.run_coordination_repository import RunCoordinationRepository
 from elspeth.core.landscape.scheduler.work_items import collector_barrier_key
 from elspeth.core.landscape.schema import (
     aggregation_results_table,
@@ -61,6 +69,10 @@ from elspeth.core.landscape.schema import (
     token_parents_table,
     token_work_items_table,
 )
+from elspeth.core.payload_ledger.dependencies import PayloadDependencyPlan
+from elspeth.core.payload_ledger.member import member_payload_store
+from elspeth.core.payload_ledger.provisioning import require_ready_payload_root
+from elspeth.core.payload_ledger.runtime import RunPayloadContext, RunPayloadStore
 from elspeth.core.payload_store import FilesystemPayloadStore
 from elspeth.engine.clock import MockClock
 from elspeth.engine.coalesce_executor import CoalesceExecutor
@@ -89,11 +101,12 @@ from tests.integration.pipeline.test_aggregation_recovery import (
 )
 from tests.integration.pipeline.test_barrier_intake_dispositions import (
     RUN_ID,
+    USURPER,
     _arrive_via_intake,
     _branch_token,
     _coalesce_processor,
     _real_coalesce_executor,
-    _usurp_seat,
+    _record_foreign_loss,
 )
 from tests.unit.engine.test_processor import (
     _claim_processor_token,
@@ -109,6 +122,7 @@ if TYPE_CHECKING:
 
 
 _CRASH_SEAM = "after-barrier-result-before-continuation"
+_BARRIER_CONFIG = {"test": "barrier-process-death"}
 _ROW_UNION = RowUnionName("variant_union")
 _ROW_UNION_NODE = NodeID("row_union::variant_union")
 _ROW_UNION_NEXT = NodeID("transform::after_union")
@@ -127,18 +141,42 @@ _LEADER_HOLDING_SEAM = "leader-holding-open-collector-group"
 _MEMBER_ROWS = [{"id": 1, "value": 10}, {"id": 1, "value": 20}]
 
 
+def _barrier_dependencies() -> PayloadDependencyPlan:
+    """Direct executor cases share these cursors and have no external payload readers."""
+    graph = ExecutionGraph()
+    graph.add_node("source-0", node_type=NodeType.SOURCE, plugin_name="test-source")
+    graph.add_node(_FORK_NODE, node_type=NodeType.GATE, plugin_name="split")
+    graph.add_node(_COLLECTOR_NODE, node_type=NodeType.COLLECTOR, plugin_name="stitch")
+    graph.add_node(_COALESCE_NODE, node_type=NodeType.COALESCE, plugin_name="merge")
+    graph.add_node(_ROW_UNION_NODE, node_type=NodeType.ROW_UNION, plugin_name="variant_union")
+    graph.add_node("sink::out", node_type=NodeType.SINK, plugin_name="out")
+    for node in (_OPENER_NODE, _ERR_NODE, _ERR_B_NODE, _ROW_UNION_NEXT):
+        graph.add_node(node, node_type=NodeType.TRANSFORM, plugin_name=node)
+    graph.add_edge(_FORK_NODE, _COALESCE_NODE, label="a", mode=RoutingMode.COPY)
+    graph.add_edge(_FORK_NODE, _ERR_B_NODE, label="b", mode=RoutingMode.COPY)
+    graph.add_edge(_ERR_B_NODE, _COALESCE_NODE, label="continue")
+    graph.add_edge(_COALESCE_NODE, _COLLECTOR_NODE, label="continue")
+    graph.set_collector_id_map({_COLLECTOR: _COLLECTOR_NODE})
+    graph.set_coalesce_id_map({_MERGE: _COALESCE_NODE})
+    graph.set_row_union_id_map({_ROW_UNION: _ROW_UNION_NODE})
+    return PayloadDependencyPlan.from_graph(graph)
+
+
 def _new_barrier_factory(db: LandscapeDB, payload_path: str) -> RecorderFactory:
     """Create the repository graph used by direct real-executor compositions."""
     prepare_for_run()
-    factory = RecorderFactory(db, payload_store=FilesystemPayloadStore(Path(payload_path)))
-    factory.run_lifecycle.begin_run(
-        config={"test": "barrier-process-death"},
+    stage = RunPayloadContext.stage(db, root=Path(payload_path), run_id=RUN_ID)
+    RecorderFactory(db, payload_store=stage.store).run_lifecycle.begin_run(
+        config=_BARRIER_CONFIG,
+        payload_admission=stage.admission,
         canonical_version=CANONICAL_VERSION,
         run_id=RUN_ID,
         openrouter_catalog_sha256="0" * 64,
         openrouter_catalog_source="bundled",
         leader_worker_id="test-leader",
     )
+    store = stage.activate(token=leader_token_for(db, RUN_ID), dependencies=_barrier_dependencies())
+    factory = RecorderFactory(db, payload_store=store)
     factory.data_flow.register_node(
         plugin_name="test-source",
         node_type=NodeType.SOURCE,
@@ -149,6 +187,20 @@ def _new_barrier_factory(db: LandscapeDB, payload_path: str) -> RecorderFactory:
         coordination_token=leader_token_for(factory._db, RUN_ID),
     )
     return factory
+
+
+def _resume_barrier_factory(db: LandscapeDB, payload_path: str, *, takeover: bool) -> RecorderFactory:
+    """Reopen the same generation under the existing leader or a newly acquired seat."""
+    binding = require_ready_payload_root(db, Path(payload_path))
+    if takeover:
+        expire_leader_seat(db, RUN_ID)
+        token = RunCoordinationRepository(db.engine).acquire_run_leadership(
+            run_id=RUN_ID, worker_id=USURPER, window_seconds=300, entry_point="resume", payload_binding=binding
+        )
+    else:
+        token = leader_token_for(db, RUN_ID)
+    store = RunPayloadStore.resume(db, binding=binding, token=token, dependencies=_barrier_dependencies())
+    return RecorderFactory(db, payload_store=store)
 
 
 def _run_aggregation_to_receipt_seam(
@@ -231,9 +283,8 @@ def _run_coalesce_to_completion_seam(db: LandscapeDB, pause: Callable[[], None],
 
 def _resume_coalesce_after_death(db: LandscapeDB, payload_path: str) -> None:
     """Reconcile completed merge evidence into one terminal continuation."""
-    factory = RecorderFactory(db, payload_store=FilesystemPayloadStore(Path(payload_path)))
+    factory = _resume_barrier_factory(db, payload_path, takeover=True)
     clock = MockClock(start=_T0 + 10)
-    _usurp_seat(db)
     executor = _real_coalesce_executor(factory, clock, policy="require_all")
     processor = _coalesce_processor(
         factory,
@@ -247,6 +298,61 @@ def _resume_coalesce_after_death(db: LandscapeDB, payload_path: str) -> None:
         stamp_blocked_rows_adopted=False,
     )
     assert processor.has_blocked_barrier_work() is False
+
+
+def _run_coalesce_to_failed_verdict(db: LandscapeDB, pause: Callable[[], None], payload_path: str) -> None:
+    factory = _new_barrier_factory(db, payload_path)
+    clock = MockClock(start=_T0)
+    processor = _coalesce_processor(factory, _real_coalesce_executor(factory, clock, policy="require_all"), clock)
+    assert _arrive_via_intake(factory, processor, _branch_token("a")) == []
+    _record_foreign_loss(db, clock, factory, branch="b", token_id="tok-branch-b", reason="quarantined")
+
+    def pause_before_settlement(*args: Any, **kwargs: Any) -> None:
+        pause()
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(processor._barrier_intake, "_settle_failed_coalesce_group", pause_before_settlement)
+        processor.run_barrier_intake(make_context(coordination_token=processor._require_coordination_token()))
+
+
+def _resume_failed_coalesce(db: LandscapeDB, payload_path: str) -> None:
+    factory = _resume_barrier_factory(db, payload_path, takeover=True)
+    clock = MockClock(start=_T0 + 10)
+    processor = _coalesce_processor(
+        factory,
+        _real_coalesce_executor(factory, clock, policy="require_all"),
+        clock,
+        barrier_restore=BarrierJournalRestoreContext(resume_checkpoint_id="coalesce-failure", barrier_scalars=None, batch_id_remap={}),
+        stamp_blocked_rows_adopted=False,
+    )
+    ctx = make_context(coordination_token=processor._require_coordination_token())
+    (result,) = processor.run_barrier_intake(ctx)
+    assert result.error is not None and result.error.message == "branch_lost:b"
+    assert processor.run_barrier_intake(ctx) == []
+    assert not processor.has_blocked_barrier_work()
+
+
+@pytest.mark.timing_sensitive
+def test_process_death_after_failed_coalesce_holds_before_settlement(tmp_path: Path) -> None:
+    url = f"sqlite:///{tmp_path / 'failure.db'}"
+    args = (str(tmp_path / "payloads"),)
+    with LandscapeDB(url):
+        pass
+    _kill_at_seam(url, _run_coalesce_to_failed_verdict, args)
+    with LandscapeDB.from_url(url, create_tables=False) as db, db.connection() as conn:
+        assert conn.execute(select(node_states_table.c.status).where(node_states_table.c.node_id == _COALESCE_NODE)).scalars().all() == [
+            "failed"
+        ]
+        assert conn.execute(select(token_work_items_table.c.status)).scalars().all() == ["blocked"]
+        assert conn.execute(select(token_outcomes_table.c.token_id).where(token_outcomes_table.c.completed == 1)).all() == []
+    _run_fresh_recovery(url, _resume_failed_coalesce, args)
+    with LandscapeDB.from_url(url, create_tables=False) as db, db.connection() as conn:
+        assert conn.execute(select(token_work_items_table.c.status)).scalars().all() == ["terminal"]
+        assert conn.execute(
+            select(token_outcomes_table.c.token_id, token_outcomes_table.c.outcome, token_outcomes_table.c.path).where(
+                token_outcomes_table.c.completed == 1
+            )
+        ).all() == [("tok-branch-a", "failure", "unrouted")]
 
 
 def _real_row_union_executor(factory: RecorderFactory, clock: MockClock) -> RowUnionExecutor:
@@ -327,9 +433,8 @@ def _run_row_union_to_release_seam(db: LandscapeDB, pause: Callable[[], None], p
 
 def _resume_row_union_after_death(db: LandscapeDB, payload_path: str) -> None:
     """Reconcile the released group into two ordered READY continuations."""
-    factory = RecorderFactory(db, payload_store=FilesystemPayloadStore(Path(payload_path)))
+    factory = _resume_barrier_factory(db, payload_path, takeover=True)
     clock = MockClock(start=_T0 + 10)
-    _usurp_seat(db)
     executor = _real_row_union_executor(factory, clock)
     processor = _row_union_processor(
         factory,
@@ -556,23 +661,15 @@ def _collector_registry(*, nested: bool = False, policy: Literal["require_all", 
 
 def _binding_view(registry: GroupBindingRegistry) -> GroupBindingView:
     """``group_binding_view_from_graph``'s projection over a bare registry (no graph here)."""
-    fork_closers: dict[str, str] = {}
-    fork_rosters: dict[str, tuple[str, ...]] = {}
-    scope_closers: dict[str, str] = {}
-    for binding in registry.bindings:
-        if binding.kind is FrameKind.FORK:
-            for branch in binding.member_roster:
-                fork_closers[branch] = binding.closer_name
-                fork_rosters[branch] = tuple(binding.member_roster)
-        else:
-            scope_closers[str(binding.opener_node_id)] = binding.closer_name
-    return GroupBindingView(fork_branch_closers=fork_closers, fork_branch_rosters=fork_rosters, scope_opener_closers=scope_closers)
+    return group_binding_view_from_bindings(registry.bindings)
 
 
 def _assert_satisfiable(db: LandscapeDB, *, nested: bool) -> None:
     """Spec §8: the shared gate must not refuse this image (both resume
-    surfaces call exactly this function)."""
-    gate = check_group_satisfiability_resumable(db, RUN_ID, _binding_view(_collector_registry(nested=nested)))
+    surfaces call exactly this function, in entry mode)."""
+    gate = check_group_satisfiability_resumable(
+        db, RUN_ID, _binding_view(_collector_registry(nested=nested)), mode=GroupSatisfiabilityMode.ENTRY
+    )
     assert gate.check.can_resume, gate.check.reason
     assert gate.unsatisfiable_members == ()
 
@@ -595,6 +692,7 @@ def _real_collector_executor(
         ScopeSettings(name="document_pages", opener="explode", closer=str(_COLLECTOR), policy=policy),
         _COLLECTOR_NODE,
         _RecordingSumBatch(),
+        opener_node_id=_OPENER_NODE,
     )
     return executor
 
@@ -1065,7 +1163,12 @@ def _run_follower_losing_member(db: LandscapeDB, payload_path: str) -> None:
     1 on its drain: the settle seam re-derives the EXPAND binding (META-9.1)
     and STAGES the loss; its claim disposition commits it with adopted_epoch
     NULL. The leader is alive and holds the seat — no takeover here."""
-    factory = RecorderFactory(db, payload_store=FilesystemPayloadStore(Path(payload_path)))
+    binding = require_ready_payload_root(db, Path(payload_path))
+    member = RunCoordinationRepository(db.engine).admit_follower(
+        run_id=RUN_ID, worker_id="worker-follower", config_hash=stable_hash(_BARRIER_CONFIG), window_seconds=300, payload_binding=binding
+    )
+    store = member_payload_store(db, binding=binding, member_token=member, dependencies=_barrier_dependencies())
+    factory = RecorderFactory(db, payload_store=store)
     clock = MockClock(start=_T0 + 5)
     processor = _collector_processor(
         factory,
@@ -1073,7 +1176,7 @@ def _run_follower_losing_member(db: LandscapeDB, payload_path: str) -> None:
         clock,
         page_transform=_page_transform(factory, fails=True),
         mode=ProcessorMode.FOLLOWER,
-        scheduler_lease_owner="worker-follower",
+        scheduler_lease_owner=member.worker_id,
     )
     member_1 = _rebuild_member(factory, db, 1)
     assert processor._group_bindings.binding_for(member_1.lineage_path[-1]) is None  # never ran the opener
@@ -1150,9 +1253,8 @@ def _takeover_collector_processor(
     checkpoint_id: str,
     policy: Literal["require_all", "best_effort"] = "require_all",
 ) -> tuple[RecorderFactory, RowProcessor, CollectorExecutor]:
-    factory = RecorderFactory(db, payload_store=FilesystemPayloadStore(Path(payload_path)))
+    factory = _resume_barrier_factory(db, payload_path, takeover=True)
     clock = MockClock(start=_T0 + 10)
-    _usurp_seat(db)
     executor = _real_collector_executor(factory, clock, policy=policy)
     processor = _collector_processor(
         factory,
@@ -1246,6 +1348,7 @@ def _write_pending_collector_output(factory: RecorderFactory) -> list[dict[str, 
         ),
         effect_mode="write",
         join_group_id_by_token={sink_token.token_id: pending.join_group_id},
+        error_hash_by_token={sink_token.token_id: None},
     )
     assert artifact is not None and diversions.total == 0
     assert (
@@ -1415,9 +1518,8 @@ def _takeover_and_lose_nested_branch(db: LandscapeDB, payload_path: str) -> None
     which the escalation walk resolves through the re-derivation (fresh
     registry) and fails the collector group — the unwrap crosses the
     FORK->EXPAND boundary in a process that never minted either group."""
-    factory = RecorderFactory(db, payload_store=FilesystemPayloadStore(Path(payload_path)))
+    factory = _resume_barrier_factory(db, payload_path, takeover=True)
     clock = MockClock(start=_T0 + 10)
-    _usurp_seat(db)
     _assert_satisfiable(db, nested=True)  # the open mid-unwrap image is resumable (spec §8)
     collector = _real_collector_executor(factory, clock)
     coalesce = _real_nested_coalesce_executor(factory, clock)

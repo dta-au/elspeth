@@ -6,6 +6,7 @@ from types import MappingProxyType
 from typing import Any, ClassVar
 
 from elspeth.contracts import Determinism, PipelineRow, SourceRow
+from elspeth.contracts.plugin_assistance import ComposerHint
 from elspeth.contracts.schema import SchemaConfig
 from elspeth.contracts.schema_contract import OutputFieldDeclaration
 from elspeth.testing import make_contract, make_pipeline_row
@@ -200,6 +201,7 @@ class TestTransformProtocol:
             requires_complete_source_batch = False
             max_batch_rows: int | None = None  # Largest flush accepted (None: uncapped)
             flush_emits_one_row_per_buffered_row = False  # One output row per buffered row (passthrough-capable)
+            flush_may_emit_multiple_rows = False
             requires_runtime_preflight = False  # Optional engine-time readiness check
             creates_tokens = False  # Deaggregation (multi-row output)
             passes_through_input = False  # ADR-007: pass-through contract flag
@@ -279,7 +281,7 @@ class TestTransformProtocol:
                 return None
 
             @classmethod
-            def get_post_call_hints(cls, *, tool_name: str, config_snapshot: Any) -> tuple[str, ...]:
+            def get_post_call_hints(cls, *, tool_name: str, config_snapshot: Any) -> tuple[ComposerHint, ...]:
                 return ()
 
         transform = DoubleTransform({})

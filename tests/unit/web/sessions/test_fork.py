@@ -6,6 +6,7 @@ import asyncio
 import json
 import threading
 import uuid
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -14,10 +15,12 @@ from unittest.mock import patch
 import pytest
 import structlog
 from fastapi import FastAPI
-from sqlalchemy import func, select, text, update
+from sqlalchemy import LargeBinary, cast, func, null, select, text, update
 from sqlalchemy.pool import StaticPool
 
 from elspeth.contracts.blobs import StorageAccountingUnavailableError
+from elspeth.contracts.composer_audit import PrivateToolAuthoring, ToolArgumentErrorCategory
+from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.session_operation import SessionOperationKind
 from elspeth.web.async_workers import run_sync_in_worker
 from elspeth.web.auth.middleware import get_current_user
@@ -25,12 +28,22 @@ from elspeth.web.auth.models import UserIdentity
 from elspeth.web.blobs.protocol import BlobForkWriteFence, fork_blob_id
 from elspeth.web.blobs.routes import create_blobs_router
 from elspeth.web.blobs.service import BlobServiceImpl
+from elspeth.web.composer._compose_loop_carriers import _AdmittedAssistantMessage, _AdmittedToolCall, _AdmittedToolFunction, _ToolOutcome
+from elspeth.web.composer.audit import begin_dispatch_or_arg_error, finish_arg_error
+from elspeth.web.composer.diagnostic_evidence import build_private_tool_evidence
+from elspeth.web.composer.redaction_telemetry import NoopRedactionTelemetry
+from elspeth.web.composer.turn_audit import persist_turn_audit
+from elspeth.web.composer.visible_tool_event import VISIBLE_TOOL_EVENT_KIND
 from elspeth.web.config import WebSettings
+from elspeth.web.coordination.repository import _ForkChildSessionMutations
+from elspeth.web.sessions._persist_payload import AuditMessageDraft
 from elspeth.web.sessions.composer_operations import ComposerOperationRunning
 from elspeth.web.sessions.engine import create_session_engine
 from elspeth.web.sessions.models import (
     blobs_table,
     chat_messages_table,
+    composition_states_table,
+    interpretation_events_table,
     message_ingress_receipts_table,
     session_operation_fences_table,
     session_operation_receipts_table,
@@ -50,9 +63,11 @@ from elspeth.web.sessions.routes import create_session_router
 from elspeth.web.sessions.schema import initialize_session_schema
 from elspeth.web.sessions.schemas import ForkSessionResponse
 from elspeth.web.sessions.service import SessionServiceImpl
+from elspeth.web.sessions.state_envelope import envelope_state_column
 from elspeth.web.sessions.telemetry import build_sessions_telemetry
+from elspeth.web.sessions.transcript_reads import validate_transcript_private_custody
 from tests.fixtures.identities import ensure_test_identity, wire_test_pipeline_user_authority
-from tests.helpers.session_fences import create_blob_under_fence, read_blob_content_under_fence
+from tests.helpers.session_fences import acquire_compose_context, create_blob_under_fence, read_blob_content_under_fence
 from tests.unit.web._sync_asgi_client import SyncASGITestClient as TestClient
 from tests.unit.web.sessions.session_test_authority import FencedSessionServiceHarness
 from tests.unit.web.sessions.test_service import _admit_durable_ingress
@@ -150,16 +165,106 @@ class TestForkSession:
     """Tests for SessionServiceImpl.fork_session."""
 
     @pytest.mark.asyncio
-    async def test_fork_does_not_copy_private_composer_evidence(self, service) -> None:
+    @pytest.mark.parametrize(
+        "envelope",
+        [
+            pytest.param({"_version": True, "data": []}, id="boolean-version"),
+            pytest.param({"_version": 1.0, "data": []}, id="float-version"),
+            pytest.param({"_version": 1, "data": [], "extra": None}, id="extra-field"),
+            pytest.param({"_version": 1, "data": None}, id="wrapped-null"),
+        ],
+    )
+    async def test_fork_refuses_a_noncanonical_state_envelope_without_staging(self, service, engine, envelope: object) -> None:
+        session = await service.create_session("alice", "Parent", "local")
+        saved = await service.save_composition_state(
+            session.id, CompositionStateData(metadata_={"name": "Draft", "description": ""}), provenance="session_seed"
+        )
+        message = await service.add_message(
+            session.id, "user", "Continue the draft", composition_state_id=saved.id, writer_principal="route_user_message"
+        )
+        with engine.begin() as conn:
+            conn.execute(update(composition_states_table).where(composition_states_table.c.id == str(saved.id)).values(edges=envelope))
+
+        tables = (sessions_table, composition_states_table, chat_messages_table, interpretation_events_table)
+        with engine.connect() as conn:
+            before = tuple(conn.execute(select(table).order_by(table.c.id)).all() for table in tables)
+
+        with pytest.raises(AuditIntegrityError, match="Saved composition state column has"):
+            await _fork_session(
+                service,
+                source_session_id=session.id,
+                fork_message_id=message.id,
+                new_message_content="Continue here instead",
+                user_id="alice",
+                auth_provider_type="local",
+            )
+
+        with engine.connect() as conn:
+            assert tuple(conn.execute(select(table).order_by(table.c.id)).all() for table in tables) == before
+
+    @pytest.mark.asyncio
+    async def test_fork_refuses_populated_singular_source_before_staging_a_child(self, service, engine) -> None:
+        session = await service.create_session("alice", "Parent", "local")
+        source = {"plugin": "csv", "on_success": "rows", "on_validation_failure": "discard", "options": {}}
+        saved = await service.save_composition_state(
+            session.id,
+            CompositionStateData(sources={"primary": source}, metadata_={"name": "Parent", "description": ""}),
+            provenance="session_seed",
+        )
+        message = await service.add_message(
+            session.id, "user", "Read the CSV", composition_state_id=saved.id, writer_principal="route_user_message"
+        )
+        bad_column = envelope_state_column(source)
+        with engine.begin() as conn:
+            conn.execute(update(composition_states_table).where(composition_states_table.c.id == str(saved.id)).values(source=bad_column))
+
+        with pytest.raises(AuditIntegrityError, match="populated singular source column"):
+            await _fork_session(
+                service,
+                source_session_id=session.id,
+                fork_message_id=message.id,
+                new_message_content="Read the CSV again",
+                user_id="alice",
+                auth_provider_type="local",
+            )
+
+        with engine.connect() as conn:
+            assert conn.execute(select(sessions_table.c.id)).scalars().all() == [str(session.id)]
+            assert conn.execute(select(composition_states_table.c.id, composition_states_table.c.source)).all() == [
+                (str(saved.id), bad_column)
+            ]
+
+    @pytest.mark.asyncio
+    async def test_fork_does_not_copy_private_composer_evidence(self, service, engine) -> None:
         session = await service.create_session("alice", "Private evidence", "local")
         await service.add_message(session.id, "user", "First", writer_principal="route_user_message")
-        private = await service.add_message(
-            session.id,
-            "audit",
-            "Private evidence recorded.",
-            tool_calls=({"_kind": "composer_diagnostic_evidence", "evidence": {"private": "source-only"}},),
-            writer_principal="compose_loop",
-        )
+        async with acquire_compose_context(service, session.id) as context:
+            envelope = build_private_tool_evidence(
+                session_id=str(session.id),
+                operation_id=context.fence.operation_id,
+                operation_epoch=context.fence.operation_epoch,
+                tool_call_id="source-only",
+                tool_name="patch_node_options",
+                status="success",
+                arguments_canonical="{}",
+                result_canonical='{"success":true}',
+            ).to_envelope()
+            await service.add_messages_atomic(
+                session.id,
+                (AuditMessageDraft(role="audit", content="Private evidence recorded.", tool_calls=(envelope,)),),
+                writer_principal="compose_loop",
+                session_operation_context=context,
+            )
+        private = (await service.get_messages(session.id, limit=None))[-1]
+        assert private.tool_calls[0]["evidence_id"] == envelope["evidence_id"]
+        envelope["evidence_sha256"] = "0" * 64
+        with engine.begin() as conn:
+            assert (
+                conn.execute(
+                    update(chat_messages_table).where(chat_messages_table.c.id == str(private.id)).values(tool_calls=[envelope])
+                ).rowcount
+                == 1
+            )
         await service.add_message(session.id, "audit", "Ordinary audit marker", writer_principal="compose_loop")
         fork_message = await service.add_message(session.id, "user", "Next", writer_principal="route_user_message")
 
@@ -178,8 +283,124 @@ class TestForkSession:
         child_rows = await service.get_messages(child.id, limit=None)
         assert all(message.content != private.content for message in child_rows)
         assert any(message.content == "Ordinary audit marker" for message in child_rows)
+        columns = chat_messages_table.c
+        with engine.connect() as conn:
+            validate_transcript_private_custody(conn, str(child.id))
+            keys = conn.execute(
+                select(columns.private_call_operation_id, columns.private_call_operation_epoch, columns.private_call_tool_call_id).where(
+                    columns.session_id == str(child.id)
+                )
+            ).all()
+        assert keys == [(None, None, None)] * len(child_rows)
         source_rows = await service.get_messages(session.id, limit=None)
-        assert any(message.id == private.id for message in source_rows)
+        (source_private,) = (message for message in source_rows if message.id == private.id)
+        assert source_private.tool_calls[0]["evidence_sha256"] == "0" * 64
+
+    @pytest.mark.asyncio
+    async def test_fork_copies_visible_tool_envelopes_byte_for_byte(self, service, engine) -> None:
+        session = await service.create_session("alice", "Visible tool evidence", "local")
+        await service.add_message(session.id, "user", "Inspect the pipeline", writer_principal="route_user_message")
+        call_id, tool_name = "visible-call", "get_pipeline_state"
+        arguments = {"limit": 2**60}
+        call = _AdmittedToolCall(call_id, _AdmittedToolFunction(tool_name, json.dumps(arguments)))
+        category = ToolArgumentErrorCategory.SCHEMA_BOUND
+        dispatch, _ = begin_dispatch_or_arg_error(call_id, tool_name, arguments, version_before=0, actor="test")
+        invocation = finish_arg_error(
+            dispatch,
+            error_class="ToolArgumentError",
+            error_category=category,
+            error_message="invalid number",
+            error_payload={"error": "invalid number"},
+        )
+        async with acquire_compose_context(service, session.id) as context:
+            await persist_turn_audit(
+                sessions_service=service,
+                redaction_telemetry=NoopRedactionTelemetry(),
+                tool_outcomes=(_ToolOutcome(call, None, "ToolArgumentError", category, "invalid number", 0, 0),),
+                decoded_args_by_call_id={call_id: arguments},
+                private_authorings=(PrivateToolAuthoring(call_id, tool_name, dispatch.arguments_canonical, None, call.function.arguments),),
+                private_invocations=(invocation,),
+                assistant_message=_AdmittedAssistantMessage("I will check the pipeline."),
+                raw_assistant_content=None,
+                assistant_tool_calls=(call,),
+                crash_pending=False,
+                session_id=str(session.id),
+                session_operation_context=context,
+                current_state_id=None,
+                persisted_tool_call_turn=False,
+                persisted_assistant_message_id=None,
+                persisted_assistant_content=None,
+                assistant_row_uses_current_dispatch=True,
+            )
+        fork_message = await service.add_message(session.id, "user", "Try again", writer_principal="route_user_message")
+        child, _, _ = await _fork_session(
+            service,
+            source_session_id=session.id,
+            fork_message_id=fork_message.id,
+            new_message_content="Try again with the default limit",
+            user_id="alice",
+            auth_provider_type="local",
+        )
+
+        columns = chat_messages_table.c
+        visible_rows = (
+            select(
+                columns.role,
+                cast(columns.tool_calls, LargeBinary),
+                columns.private_call_operation_id,
+                columns.private_call_operation_epoch,
+                columns.private_call_tool_call_id,
+            )
+            .where(columns.role.in_(("assistant", "tool")))
+            .order_by(columns.sequence_no)
+        )
+        with engine.connect() as conn:
+            source_rows = conn.execute(visible_rows.where(columns.session_id == str(session.id))).all()
+            child_rows = conn.execute(visible_rows.where(columns.session_id == str(child.id))).all()
+        (assistant_role, request_bytes, *assistant_keys), (tool_role, result_bytes, *tool_keys) = source_rows
+        assert (assistant_role, tool_role) == ("assistant", "tool")
+        (request,) = json.loads(request_bytes)
+        (result,) = json.loads(result_bytes)
+        assert (request["id"], request["function"]["name"]) == (call_id, tool_name)
+        assert (result["_kind"], result["tool_call_id"], result["tool_name"]) == (VISIBLE_TOOL_EVENT_KIND, call_id, tool_name)
+        assert assistant_keys == tool_keys == [None, None, None]
+        assert child_rows == source_rows
+
+    @pytest.mark.asyncio
+    async def test_fork_bulk_copy_refuses_private_evidence_after_preparation(self, service, engine, monkeypatch) -> None:
+        session = await service.create_session("alice", "Fork source", "local")
+        await service.add_message(session.id, "user", "First", writer_principal="route_user_message")
+        fork_message = await service.add_message(session.id, "user", "Next", writer_principal="route_user_message")
+        async with acquire_compose_context(service, session.id) as context:
+            evidence = build_private_tool_evidence(
+                session_id=str(session.id),
+                operation_id=context.fence.operation_id,
+                operation_epoch=context.fence.operation_epoch,
+                tool_call_id="source-only",
+                tool_name="patch_node_options",
+                status="success",
+                arguments_canonical="{}",
+                result_canonical='{"success":true}',
+            )
+        append = _ForkChildSessionMutations.append_child_messages
+
+        def inject_private(writer, messages):
+            first, *rest = messages
+            assert first.content == "First"
+            append(writer, (replace(first, tool_calls=(evidence.to_envelope(),)), *rest))
+
+        monkeypatch.setattr(_ForkChildSessionMutations, "append_child_messages", inject_private)
+        with pytest.raises(AuditIntegrityError, match="requires the typed chat writer"):
+            await _fork_session(
+                service,
+                source_session_id=session.id,
+                fork_message_id=fork_message.id,
+                new_message_content="Clarified next step",
+                user_id="alice",
+                auth_provider_type="local",
+            )
+        with engine.connect() as conn:
+            assert conn.execute(select(chat_messages_table.c.id).where(chat_messages_table.c.session_id != str(session.id))).all() == []
 
     @pytest.mark.asyncio
     async def test_fork_creates_new_session_with_provenance(self, service) -> None:
@@ -241,7 +462,8 @@ class TestForkSession:
         state_v1 = await service.save_composition_state(
             session.id,
             CompositionStateData(
-                source={"plugin": "csv", "options": {"path": "data.csv"}},
+                source={"plugin": "csv", "on_success": "rows", "on_validation_failure": "discard", "options": {"path": "data.csv"}},
+                metadata_={"name": "Draft", "description": ""},
                 is_valid=True,
             ),
             provenance="session_seed",
@@ -260,8 +482,19 @@ class TestForkSession:
         state_v2 = await service.save_composition_state(
             session.id,
             CompositionStateData(
-                source={"plugin": "json", "options": {"path": "data.json"}},
-                nodes=[{"id": "n1", "plugin": "llm"}],
+                source={"plugin": "json", "on_success": "rows", "on_validation_failure": "discard", "options": {"path": "data.json"}},
+                nodes=[
+                    {
+                        "id": "n1",
+                        "node_type": "transform",
+                        "plugin": "llm",
+                        "input": "rows",
+                        "on_success": None,
+                        "on_error": "discard",
+                        "options": {},
+                    }
+                ],
+                metadata_={"name": "Draft", "description": ""},
                 is_valid=True,
             ),
             provenance="session_seed",
@@ -303,7 +536,7 @@ class TestForkSession:
         }
         state = await service.save_composition_state(
             session.id,
-            CompositionStateData(sources=sources, is_valid=True),
+            CompositionStateData(sources=sources, metadata_={"name": "Draft", "description": ""}, is_valid=True),
             provenance="session_seed",
         )
         fork_msg = await service.add_message(
@@ -346,7 +579,8 @@ class TestForkSession:
         state_in_a = await service.save_composition_state(
             session_a.id,
             CompositionStateData(
-                source={"plugin": "csv", "options": {"path": "a.csv"}},
+                source={"plugin": "csv", "on_success": "rows", "on_validation_failure": "discard", "options": {"path": "a.csv"}},
+                metadata_={"name": "Draft", "description": ""},
                 is_valid=True,
             ),
             provenance="session_seed",
@@ -858,7 +1092,8 @@ class TestForkSession:
         state = await service.save_composition_state(
             session.id,
             CompositionStateData(
-                source={"plugin": "csv", "options": {"path": "data.csv"}},
+                source={"plugin": "csv", "on_success": "rows", "on_validation_failure": "discard", "options": {"path": "data.csv"}},
+                metadata_={"name": "Draft", "description": ""},
                 is_valid=True,
             ),
             provenance="session_seed",
@@ -916,7 +1151,8 @@ class TestForkSession:
         state = await service.save_composition_state(
             session.id,
             CompositionStateData(
-                sources={"s": {"plugin": "csv", "options": {"path": "x.csv"}}},
+                sources={"s": {"plugin": "csv", "on_success": "rows", "on_validation_failure": "discard", "options": {"path": "x.csv"}}},
+                metadata_={"name": "Draft", "description": ""},
                 is_valid=True,
                 composer_meta={"repair_turns_used": 2},
             ),
@@ -1136,6 +1372,149 @@ class TestForkEndpoint:
         )
         assert failing.call_count == 1
         assert len(await service.list_sessions("alice", "local")) == 1
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("damage", [None, "null_metadata", "malformed_edges"])
+    async def test_fork_refuses_earlier_release_checkpoint_before_reservation(self, tmp_path, damage: str | None) -> None:
+        """The fork point's checkpoint holds a decision review an earlier release wrote, with a term this release does not register.
+
+        The earlier-release 409 applies only to a readable checkpoint.
+        """
+        from elspeth.web.middleware.request_id import RequestIdMiddleware
+        from tests.helpers.earlier_release_reviews import (
+            EARLIER_RELEASE_PUBLIC_DETAIL,
+            assert_checkpoint_integrity_body,
+            earlier_release_state_dict,
+        )
+        from tests.unit.web.sessions.test_routes import _install_stored_review_handlers
+
+        app, service, _blob_service = _make_fork_app(tmp_path)
+        app.add_middleware(RequestIdMiddleware)
+        _install_stored_review_handlers(app, tmp_path)
+        session = await service.create_session("alice", "Earlier release", "local")
+        data = earlier_release_state_dict()
+        saved = await service.save_composition_state(
+            session.id,
+            CompositionStateData(
+                sources=data["sources"],
+                nodes=data["nodes"],
+                edges=data["edges"],
+                outputs=data["outputs"],
+                metadata_=data["metadata"],
+                is_valid=False,
+            ),
+            provenance="session_seed",
+        )
+        message = await service.add_message(
+            session.id, "user", "Continue the draft", composition_state_id=saved.id, writer_principal="route_user_message"
+        )
+        with service._engine.begin() as conn:
+            checkpoint = update(composition_states_table).where(composition_states_table.c.id == str(saved.id))
+            if damage == "null_metadata":
+                conn.execute(checkpoint.values(metadata_=null()))
+            elif damage == "malformed_edges":
+                conn.execute(checkpoint.values(edges=envelope_state_column({})))
+            history = conn.exec_driver_sql("SELECT * FROM composition_states ORDER BY version").all()
+            messages = conn.execute(select(chat_messages_table)).all()
+            ingress = conn.execute(select(message_ingress_receipts_table)).all()
+        body = {"operation_id": str(uuid.uuid4()), "from_message_id": str(message.id), "new_message_content": "Continue differently"}
+        client = TestClient(app)
+        first = client.post(f"/api/sessions/{session.id}/fork", json=body)
+        repeat = client.post(f"/api/sessions/{session.id}/fork", json=body)
+
+        for response in (first, repeat):
+            if damage is None:
+                assert response.status_code == 409, response.text
+                detail = response.json()["detail"]
+                assert type(detail.pop("request_id")) is str
+                assert detail == EARLIER_RELEASE_PUBLIC_DETAIL
+            else:
+                assert response.status_code == 500, response.text
+                assert_checkpoint_integrity_body(response.json())
+        assert len(await service.list_sessions("alice", "local")) == 1
+        with service._engine.connect() as conn:
+            assert conn.execute(select(func.count()).select_from(session_operation_receipts_table)).scalar_one() == 0
+            assert conn.exec_driver_sql("SELECT * FROM composition_states ORDER BY version").all() == history
+            assert conn.execute(select(chat_messages_table)).all() == messages
+            assert conn.execute(select(message_ingress_receipts_table)).all() == ingress
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "damage", ["unreadable_envelope", "malformed_edges", "nontext_checkpoint_term", "cross_session_checkpoint", "null_metadata"]
+    )
+    async def test_fork_from_a_damaged_checkpoint_answers_and_repeats_the_audit_integrity_500(self, tmp_path, damage: str) -> None:
+        """The fork point's checkpoint is unreadable, or belongs to another session.
+
+        The fork route reads the checkpoint before an operation is reserved, so
+        the damaged row fails closed with the audit-integrity 500 on the first
+        request and on a repeat of the same operation id; no child session and
+        no operation row exist.
+        """
+        from elspeth.web.interpretation_state import INTERPRETATION_REQUIREMENTS_KEY
+        from elspeth.web.middleware.request_id import RequestIdMiddleware
+        from tests.helpers.earlier_release_reviews import earlier_release_node
+        from tests.unit.web.sessions.test_routes import _install_stored_review_handlers
+
+        app, service, _blob_service = _make_fork_app(tmp_path)
+        app.add_middleware(RequestIdMiddleware)
+        _install_stored_review_handlers(app, tmp_path)
+        session = await service.create_session("alice", "Damaged", "local")
+        if damage != "cross_session_checkpoint":
+            saved = await service.save_composition_state(
+                session.id, CompositionStateData(metadata_={"name": "Draft", "description": ""}), provenance="session_seed"
+            )
+            message = await service.add_message(
+                session.id, "user", "Continue the draft", composition_state_id=saved.id, writer_principal="route_user_message"
+            )
+            with service._engine.begin() as conn:
+                checkpoint = update(composition_states_table).where(composition_states_table.c.id == str(saved.id))
+                if damage == "nontext_checkpoint_term":
+                    node = earlier_release_node()
+                    node["options"][INTERPRETATION_REQUIREMENTS_KEY][0]["user_term"] = 17
+                    conn.execute(checkpoint.values(nodes=envelope_state_column([node])))
+                elif damage == "null_metadata":
+                    conn.execute(checkpoint.values(metadata_=null()))
+                else:
+                    edges = {"_version": True, "data": []} if damage == "unreadable_envelope" else envelope_state_column({})
+                    conn.execute(checkpoint.values(edges=edges))
+        else:
+            other = await service.create_session("alice", "Other", "local")
+            foreign = await service.save_composition_state(
+                other.id, CompositionStateData(metadata_={"name": "Foreign", "description": ""}), provenance="session_seed"
+            )
+            message = await service.add_message(session.id, "user", "Continue the draft", writer_principal="route_user_message")
+            raw = service._engine.raw_connection()
+            try:
+                cursor = raw.cursor()
+                try:
+                    cursor.execute("PRAGMA foreign_keys=OFF")
+                    cursor.execute("UPDATE chat_messages SET composition_state_id = ? WHERE id = ?", (str(foreign.id), str(message.id)))
+                    raw.commit()
+                    cursor.execute("PRAGMA foreign_keys=ON")
+                    raw.commit()
+                finally:
+                    cursor.close()
+            finally:
+                raw.close()
+        if damage == "null_metadata":
+            history_before = await service.get_state_versions(session.id)
+            messages_before = await service.get_messages(session.id, limit=None)
+        body = {"operation_id": str(uuid.uuid4()), "from_message_id": str(message.id), "new_message_content": "Continue differently"}
+        client = TestClient(app, raise_server_exceptions=False)
+        first = client.post(f"/api/sessions/{session.id}/fork", json=body)
+        repeat = client.post(f"/api/sessions/{session.id}/fork", json=body)
+
+        assert first.status_code == 500, first.text
+        assert first.json()["error_type"] == "audit_integrity_error"
+        assert repeat.status_code == 500, repeat.text
+        assert repeat.json()["error_type"] == "audit_integrity_error"
+        expected_sessions = 2 if damage == "cross_session_checkpoint" else 1
+        assert len(await service.list_sessions("alice", "local")) == expected_sessions
+        with service._engine.connect() as conn:
+            assert conn.execute(select(func.count()).select_from(session_operation_receipts_table)).scalar_one() == 0
+        if damage == "null_metadata":
+            assert await service.get_state_versions(session.id) == history_before
+            assert await service.get_messages(session.id, limit=None) == messages_before
 
     @pytest.mark.asyncio
     async def test_partial_copy_stale_worker_takeover_completes_without_stale_cleanup(self, tmp_path) -> None:
@@ -1712,12 +2091,15 @@ class TestForkEndpoint:
                 sources={
                     "my_csv": {
                         "plugin": "csv",
+                        "on_success": "rows",
+                        "on_validation_failure": "discard",
                         "options": {
                             "blob_ref": str(blob.id),
                             "path": blob.storage_path,
                         },
                     }
                 },
+                metadata_={"name": "Draft", "description": ""},
                 is_valid=True,
             ),
             provenance="session_seed",
@@ -1880,10 +2262,13 @@ class TestForkEndpoint:
             CompositionStateData(
                 source={
                     "plugin": "csv",
+                    "on_success": "rows",
+                    "on_validation_failure": "discard",
                     "options": {
                         source_key: original_blob.storage_path,
                     },
                 },
+                metadata_={"name": "Draft", "description": ""},
                 is_valid=True,
             ),
             provenance="session_seed",
@@ -1945,6 +2330,8 @@ class TestForkEndpoint:
             CompositionStateData(
                 source={
                     "plugin": "csv",
+                    "on_success": "rows",
+                    "on_validation_failure": "discard",
                     "options": {
                         "path": original_blob.storage_path,
                     },
@@ -1954,6 +2341,9 @@ class TestForkEndpoint:
                         "id": "classify",
                         "node_type": "transform",
                         "plugin": "llm",
+                        "input": "rows",
+                        "on_success": "results",
+                        "on_error": "discard",
                         "options": {"prompt_template": marker},
                     }
                 ],
@@ -1961,9 +2351,11 @@ class TestForkEndpoint:
                     {
                         "name": "results",
                         "plugin": "json",
+                        "on_write_failure": "discard",
                         "options": {"header": marker},
                     }
                 ],
+                metadata_={"name": "Draft", "description": ""},
                 is_valid=True,
             ),
             provenance="session_seed",
@@ -2003,7 +2395,7 @@ class TestForkEndpoint:
             "encoding": "utf-16",
         }
         assert copied_output_marker == copied_node_marker
-        state_blob_refs = repr((copied_state.source, copied_state.nodes, copied_state.outputs))
+        state_blob_refs = repr((copied_state.sources, copied_state.nodes, copied_state.outputs))
         assert str(original_blob.id) not in state_blob_refs
 
     @pytest.mark.asyncio
@@ -2021,6 +2413,9 @@ class TestForkEndpoint:
                         "id": "classify",
                         "node_type": "transform",
                         "plugin": "llm",
+                        "input": "rows",
+                        "on_success": "results",
+                        "on_error": "discard",
                         "options": {
                             "prompt_template": {
                                 "blob_ref": str(missing_blob_id),
@@ -2030,6 +2425,7 @@ class TestForkEndpoint:
                         },
                     }
                 ],
+                metadata_={"name": "Draft", "description": ""},
                 is_valid=True,
             ),
             provenance="session_seed",
@@ -2235,8 +2631,11 @@ class TestForkEndpoint:
             CompositionStateData(
                 source={
                     "plugin": "csv",
+                    "on_success": "rows",
+                    "on_validation_failure": "discard",
                     "options": {"blob_ref": "not-a-valid-uuid", "path": "/data/x.csv"},
                 },
+                metadata_={"name": "Draft", "description": ""},
                 is_valid=True,
             ),
             provenance="session_seed",
@@ -2290,8 +2689,11 @@ class TestForkEndpoint:
             CompositionStateData(
                 source={
                     "plugin": "csv",
+                    "on_success": "rows",
+                    "on_validation_failure": "discard",
                     "options": {"blob_ref": 123, "path": "/data/x.csv"},
                 },
+                metadata_={"name": "Draft", "description": ""},
                 is_valid=True,
             ),
             provenance="session_seed",
@@ -2398,8 +2800,11 @@ class TestForkEndpoint:
             CompositionStateData(
                 source={
                     "plugin": "csv",
+                    "on_success": "rows",
+                    "on_validation_failure": "discard",
                     "options": {"blob_ref": str(blob.id), "path": blob.storage_path},
                 },
+                metadata_={"name": "Draft", "description": ""},
                 is_valid=True,
             ),
             provenance="session_seed",
@@ -2583,12 +2988,15 @@ class TestForkEndpoint:
                 sources={
                     "my_csv": {
                         "plugin": "csv",
+                        "on_success": "rows",
+                        "on_validation_failure": "discard",
                         "options": {
                             "blob_ref": str(missing_blob_id),
                             "path": "/data/deleted.csv",
                         },
                     }
                 },
+                metadata_={"name": "Draft", "description": ""},
                 is_valid=True,
             ),
             provenance="session_seed",

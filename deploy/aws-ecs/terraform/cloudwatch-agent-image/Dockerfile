@@ -5,11 +5,9 @@
 # `python -c`. The base must therefore supply a POSIX shell, coreutils
 # (base64, sha256sum, mkdir, printf) and python -- and nothing else.
 #
-# This is deliberately the same digest the application image pins, which is
-# the only base with a zero-finding ECR Basic scan on record for this
-# registry. A Debian-derived base (python:3.13-slim) made the runbook's
-# require_clean_scan gate unsatisfiable: 33 findings, all OS packages with no
-# upstream fix, none of them reachable by the agent (elspeth-878dedd7f5).
+# The application image runs on a different base (distroless cc-debian13, in
+# the root Dockerfile), so the two digests are pinned and updated separately.
+# The runbook's require_clean_scan gate judges the scan of the built image.
 FROM amazon/cloudwatch-agent@sha256:4722a6621bc05c94a852513a8c463dc7a69e3f15b99702aa347e5f8a0d994e7f AS agent
 FROM gcr.io/distroless/python3-debian13:debug-nonroot@sha256:6418f576f2011f5d265d03f53aee812b4efcba5c6646a3f4d855b9fb51cd2d72
 

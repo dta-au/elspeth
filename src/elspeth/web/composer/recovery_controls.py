@@ -3,13 +3,19 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Mapping
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from jsonschema import Draft202012Validator
+from pydantic import BaseModel, ConfigDict, Field, JsonValue
 
 from elspeth.contracts.composer_llm_audit import ToolContractDialect
+from elspeth.web.composer._compose_loop_carriers import UnusableModelResponse
+from elspeth.web.composer.bounded_json import JsonBoundaryError, bounded_tool_arguments
 from elspeth.web.composer.graph_recovery import GraphRecoveryContext, GraphRecoveryIntent
+from elspeth.web.composer.protocol import ToolArgumentError
+from elspeth.web.composer.tool_error_payloads import arg_error_payload
+from elspeth.web.composer.tools._common import _validate_mutation_arguments
+from elspeth.web.composer.tools._dispatch import require_arguments_conform_to_schema
 from elspeth.web.credential_guard import require_no_credential_material
 
 if TYPE_CHECKING:
@@ -66,18 +72,32 @@ def recovery_tool_definitions(dialect: ToolContractDialect) -> list[dict[str, ob
     return result
 
 
-def parse_recovery_tool_call(name: str, arguments: Mapping[str, Any], tool_call_id: str) -> GraphRecoveryIntent | None:
+_VALIDATORS = {
+    "handoff_to_user": Draft202012Validator(HandoffArguments.model_json_schema()),
+    "restore_parked_graph": Draft202012Validator(RestoreArguments.model_json_schema()),
+}
+
+
+def _admit[M: BaseModel](name: str, model: type[M], arguments: JsonValue) -> M:
+    try:
+        require_arguments_conform_to_schema(name, _VALIDATORS[name], arguments)
+        return _validate_mutation_arguments(model, arguments, f"{name} arguments")
+    except ToolArgumentError as exc:
+        raise UnusableModelResponse(json.dumps(arg_error_payload(exc, name))) from exc
+
+
+def parse_recovery_tool_call(name: str, arguments: JsonValue, tool_call_id: str) -> GraphRecoveryIntent | None:
     """Validate external arguments before constructing the owned request."""
     if name == "handoff_to_user":
-        handoff = HandoffArguments.model_validate(dict(arguments))
+        handoff = _admit(name, HandoffArguments, arguments)
         if not handoff.message.strip():
-            raise ValueError("Recovery message must not be blank")
+            raise UnusableModelResponse(f"{name} needs a message that is not blank")
         require_no_credential_material(handoff.message, surface="composer_recovery_reply")
         return GraphRecoveryIntent(handoff.action, handoff.message, None, tool_call_id)
     if name == "restore_parked_graph":
-        restore = RestoreArguments.model_validate(dict(arguments))
+        restore = _admit(name, RestoreArguments, arguments)
         if not restore.message.strip() or not restore.park_id.strip():
-            raise ValueError("Recovery message and parked identity must not be blank")
+            raise UnusableModelResponse(f"{name} needs a message and a park_id that are not blank")
         require_no_credential_material(restore.message, surface="composer_recovery_reply")
         return GraphRecoveryIntent("restore_parked_graph", restore.message, restore.park_id, tool_call_id)
     return None
@@ -85,15 +105,17 @@ def parse_recovery_tool_call(name: str, arguments: Mapping[str, Any], tool_call_
 
 def parse_recovery_tool_batch(batch: _AdmittedToolBatch) -> GraphRecoveryIntent | None:
     """Reject mixed control batches before any mutation or discovery effect."""
-    if not any(call.function.name in RECOVERY_TOOL_NAMES for call in batch.calls):
+    call = next((call for call in batch.calls if call.function.name in RECOVERY_TOOL_NAMES), None)
+    if call is None:
         return None
+    name = call.function.name
     if len(batch.calls) != 1:
-        raise ValueError("Recovery controls must be the sole tool call in a response")
-    call = batch.calls[0]
-    arguments = json.loads(call.function.arguments)
-    if type(arguments) is not dict:
-        raise ValueError("Recovery arguments must be an object")
-    return parse_recovery_tool_call(call.function.name, arguments, call.id)
+        raise UnusableModelResponse(f"{name} must be the only tool call in its response")
+    try:
+        arguments = bounded_tool_arguments(call.function.arguments, label=f"{name} arguments")
+    except (ValueError, JsonBoundaryError) as exc:
+        raise UnusableModelResponse(f"{name} arguments are not valid JSON within the size and nesting limits") from exc
+    return parse_recovery_tool_call(name, arguments, call.id)
 
 
 def recovery_context_message(context: GraphRecoveryContext) -> str:
@@ -104,7 +126,7 @@ def recovery_context_message(context: GraphRecoveryContext) -> str:
             "turn_start_version": context.turn_start_version,
             "current_state_id": context.current_state_id,
             "current_version": context.current_version,
-            "malformed_head": context.malformed_head,
+            "malformed_head": False,
             "parked_graphs": [
                 {"park_id": park.park_id, "state_id": park.state_id, "version": park.version} for park in context.parked_graphs
             ],

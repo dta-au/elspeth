@@ -35,24 +35,8 @@ class AzureAuthConfig(BaseModel):
     3. use_managed_identity + account_url - Azure Managed Identity
     4. tenant_id + client_id + client_secret + account_url - Service Principal
 
-    Example configurations:
-
-        # Option 1: Connection string (simplest)
-        connection_string: "${AZURE_STORAGE_CONNECTION_STRING}"
-
-        # Option 2: SAS token
-        sas_token: "${AZURE_STORAGE_SAS_TOKEN}"
-        account_url: "https://mystorageaccount.blob.core.windows.net"
-
-        # Option 3: Managed Identity (for Azure-hosted workloads)
-        use_managed_identity: true
-        account_url: "https://mystorageaccount.blob.core.windows.net"
-
-        # Option 4: Service Principal
-        tenant_id: "${AZURE_TENANT_ID}"
-        client_id: "${AZURE_CLIENT_ID}"
-        client_secret: "${AZURE_CLIENT_SECRET}"
-        account_url: "https://mystorageaccount.blob.core.windows.net"
+    For methods that require account_url, use the URL the user supplied
+    for this deployment or ask for it.
     """
 
     # hide_input_in_errors: a refused value can carry a credential (a pasted
@@ -135,10 +119,10 @@ class AzureAuthConfig(BaseModel):
         # Check for partial configurations BEFORE the method-counting logic,
         # so users get specific "missing field X" messages instead of generic "no auth"
         if self.sas_token and not self.account_url:
-            raise ValueError("SAS token auth requires account_url. Example: https://mystorageaccount.blob.core.windows.net")
+            raise ValueError("SAS token auth requires account_url. Supply the URL for this deployment.")
 
         if self.use_managed_identity and not self.account_url:
-            raise ValueError("Managed Identity auth requires account_url. Example: https://mystorageaccount.blob.core.windows.net")
+            raise ValueError("Managed Identity auth requires account_url. Supply the URL for this deployment.")
 
         # Only check SP-specific fields (tenant_id, client_id, client_secret).
         # account_url is shared across SAS, managed identity, and SP auth methods,
@@ -155,7 +139,7 @@ class AzureAuthConfig(BaseModel):
                 missing.append("client_secret")
             raise ValueError(f"Service Principal auth requires all fields. Missing: {', '.join(missing)}")
         if sp_specific_count == 3 and self.account_url is None:
-            raise ValueError("Service Principal auth requires account_url. Example: https://mystorageaccount.blob.core.windows.net")
+            raise ValueError("Service Principal auth requires account_url. Supply the URL for this deployment.")
 
         methods = [has_conn_string, has_sas_token, has_managed_identity, has_service_principal]
         active_count = sum(methods)
@@ -256,6 +240,22 @@ class AzureAuthConfig(BaseModel):
                 client_secret=client_secret,
             )
             return BlobServiceClient(account_url, credential=sp_credential)
+
+    def storage_endpoint(self) -> str | None:
+        """Host and path of the storage account, without scheme or credential.
+
+        None when a connection string names no account; the client then refuses it.
+        """
+        if not self._is_set(self.connection_string):
+            return cast(str, self.account_url).split("://", 1)[1].rstrip("/").lower()
+        pairs = (part.partition("=") for part in cast(str, self.connection_string).split(";"))
+        settings = {key.strip().upper(): value.strip() for key, _separator, value in pairs}
+        if "BLOBENDPOINT" in settings:
+            return settings["BLOBENDPOINT"].split("://", 1)[-1].rstrip("/").lower()
+        if "ACCOUNTNAME" not in settings:
+            return None
+        suffix = settings["ENDPOINTSUFFIX"] if "ENDPOINTSUFFIX" in settings else "core.windows.net"
+        return f"{settings['ACCOUNTNAME']}.blob.{suffix}".lower()
 
     def close_blob_service_client(self, service_client: BlobServiceClient) -> None:
         """Close a client from ``create_blob_service_client`` and the credential it created.

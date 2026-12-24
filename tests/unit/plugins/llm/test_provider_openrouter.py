@@ -30,6 +30,7 @@ from elspeth.plugins.infrastructure.clients.llm import (
     EmptyCompletionError,
     FilteredCompletionError,
     LLMClientError,
+    MalformedGenerationError,
     NetworkError,
     RateLimitError,
     ServerError,
@@ -41,7 +42,10 @@ from elspeth.plugins.transforms.llm.provider import (
     LLMQueryResult,
     UnrecognizedFinishReason,
 )
-from elspeth.plugins.transforms.llm.providers.openrouter import OpenRouterLLMProvider, _validate_chat_completion_response
+from elspeth.plugins.transforms.llm.providers.openrouter import (
+    OpenRouterLLMProvider,
+    _validate_chat_completion_response,
+)
 
 if TYPE_CHECKING:
     from elspeth.plugins.infrastructure.clients.http import AuditedHTTPClient
@@ -67,19 +71,22 @@ def test_replay_mode_reaches_openrouter_http_transport() -> None:
     assert transport.call_args.kwargs["call_mode_session"] is session
 
 
-def test_replay_semantic_llm_record_binds_source_call() -> None:
+@pytest.mark.parametrize("latency,wait", [(None, None), (0.0, 0.0), (125.0, 2500.0)])
+def test_replay_semantic_llm_record_binds_source_call(latency: float | None, wait: float | None) -> None:
     response = RawCallPayload({"content": "answer"})
 
     class ReplaySession:
         mode = RunMode.REPLAY
 
-        def replay_call(self, **kwargs: Any) -> SimpleNamespace:
+        def replay_call(self, **kwargs: Any) -> ReplayCallEvidence:
             assert kwargs["call_type"] is CallType.LLM
-            return SimpleNamespace(
+            return ReplayCallEvidence(
                 source_call_id="original-semantic-call",
                 status=CallStatus.SUCCESS,
                 response_data=response.to_dict(),
                 error_data=None,
+                latency_ms=latency,
+                limiter_wait_ms=wait,
             )
 
     recorder = FakeAuditRecorder()
@@ -92,9 +99,13 @@ def test_replay_semantic_llm_record_binds_source_call() -> None:
         request_data=RawCallPayload({"model": "gpt-4"}),
         response_data=response,
         call_mode_session=ReplaySession(),
+        latency_ms=42.0,
+        limiter_wait_ms=3.0,
     )
 
-    assert recorder.operation_calls[0]["source_call_id"] == "original-semantic-call"
+    [recorded] = recorder.operation_calls
+    assert recorded["source_call_id"] == "original-semantic-call"
+    assert (recorded["latency_ms"], recorded["limiter_wait_ms"]) == (latency, wait)
 
 
 def test_replay_semantic_llm_record_accepts_frozen_nested_response() -> None:
@@ -126,13 +137,15 @@ def test_replay_semantic_llm_row_record_keeps_claim_authority() -> None:
     class ReplaySession:
         mode = RunMode.REPLAY
 
-        def replay_call(self, **kwargs: Any) -> SimpleNamespace:
+        def replay_call(self, **kwargs: Any) -> ReplayCallEvidence:
             assert kwargs["current_state_id"] == "state-1"
-            return SimpleNamespace(
+            return ReplayCallEvidence(
                 source_call_id="original-row-call",
                 status=CallStatus.SUCCESS,
                 response_data=response.to_dict(),
                 error_data=None,
+                latency_ms=12.5,
+                limiter_wait_ms=25.0,
             )
 
     recorder = FakeAuditRecorder()
@@ -149,6 +162,7 @@ def test_replay_semantic_llm_row_record_keeps_claim_authority() -> None:
 
     recorded = recorder.calls[0]
     assert recorded["source_call_id"] == "original-row-call"
+    assert (recorded["latency_ms"], recorded["limiter_wait_ms"]) == (12.5, 25.0)
     assert recorded["member_token"] is _MEMBER_TOKEN
     assert recorded["work_item"] is _WORK_ITEM
 
@@ -242,7 +256,11 @@ class FakeAuditRecorder:
 
     def record_call(self, **call: Any) -> SimpleNamespace:
         self.calls.append(call)
-        return SimpleNamespace(request_ref=f"request-{len(self.calls)}", response_ref=f"response-{len(self.calls)}")
+        return SimpleNamespace(
+            call_id=call.get("call_id") or f"call-{len(self.calls)}",
+            request_ref=f"request-{len(self.calls)}",
+            response_ref=f"response-{len(self.calls)}",
+        )
 
     def record_operation_call(self, **call: Any) -> SimpleNamespace:
         self.operation_calls.append(call)
@@ -468,6 +486,15 @@ def _make_error_response(
     )
 
 
+def test_completion_envelope_requires_a_choice_object() -> None:
+    from elspeth.contracts.malformed_response import MalformedResponseError
+    from elspeth.plugins.transforms.llm.provider import CompletionParser
+
+    response = _make_error_response(200, body='{"choices":[false]}')
+    with pytest.raises(MalformedResponseError, match=r"choices\[0\]"):
+        CompletionParser().transport(response)
+
+
 def _assert_provider_body_redacted(message: str, *forbidden_fragments: str) -> None:
     assert "provider error body redacted" in message
     assert "body_present=true" in message
@@ -599,7 +626,7 @@ class TestExecuteQuery:
         audit_recorder: FakeAuditRecorder,
     ) -> None:
         http_client = FakeHTTPClient(response=_make_http_response())
-        with patch("elspeth.plugins.infrastructure.clients.http.httpx.Client", autospec=True) as client_class:
+        with patch("elspeth.plugins.infrastructure.clients.deadline.GuardedClient", autospec=True) as client_class:
             client_class.return_value = http_client
 
             provider.execute_query(
@@ -621,7 +648,7 @@ class TestExecuteQuery:
         audit_recorder: FakeAuditRecorder,
     ) -> None:
         http_client = FakeHTTPClient(response=_make_error_response(500))
-        with patch("elspeth.plugins.infrastructure.clients.http.httpx.Client", autospec=True) as client_class:
+        with patch("elspeth.plugins.infrastructure.clients.deadline.GuardedClient", autospec=True) as client_class:
             client_class.return_value = http_client
 
             with pytest.raises(ServerError):
@@ -702,7 +729,7 @@ class TestExecuteQuery:
             request=httpx.Request("POST", "https://openrouter.ai/api/v1/chat/completions"),
         )
         http_client = FakeHTTPClient(response=resp)
-        with _provider_http_client(provider, http_client), pytest.raises(EmptyCompletionError, match="without an explicit refusal"):
+        with _provider_http_client(provider, http_client), pytest.raises(MalformedGenerationError, match="without an explicit refusal"):
             provider.execute_query(
                 messages=[ChatMessage(role="user", content="hi")],
                 model="gpt-4o",
@@ -770,37 +797,21 @@ class TestExecuteQuery:
             )
 
     def test_validates_usage_non_finite_float(self, provider: OpenRouterLLMProvider) -> None:
-        """Non-finite float that survives JSON parsing (e.g., provider returns huge float)
-        is caught by the post-parse usage validation."""
-        http_client = FakeHTTPClient(response=_make_http_response())
-        with _provider_http_client(provider, http_client):
-            # Inject non-finite value after JSON parse
-            import elspeth.plugins.transforms.llm.providers.openrouter as mod
-
-            original_loads = json.loads
-
-            def patched_loads(s: Any, **kwargs: Any) -> Any:
-                result = original_loads(s, **kwargs)
-                if isinstance(result, dict) and "usage" in result:
-                    result["usage"]["prompt_tokens"] = float("inf")
-                return result
-
-            with (
-                patch.object(mod.json, "loads", side_effect=patched_loads),  # type: ignore[attr-defined]
-                pytest.raises(LLMClientError, match="Non-finite value in usage"),
-            ):
-                provider.execute_query(
-                    messages=[ChatMessage(role="user", content="hi")],
-                    model="gpt-4o",
-                    temperature=0.0,
-                    max_tokens=100,
-                    audit_parent=LLMAuditParent.for_row(
-                        member_token=_MEMBER_TOKEN,
-                        work_item=_WORK_ITEM,
-                        state_id="state-1",
-                        token_id="tok-1",
-                    ),
-                )
+        """An overflowing JSON number in reported usage rejects the completion."""
+        response = _make_error_response(
+            200, body='{"choices":[{"message":{"content":"hi"}}],"model":"gpt-4o","usage":{"prompt_tokens":1e309}}'
+        )
+        with (
+            _provider_http_client(provider, FakeHTTPClient(response=response)),
+            pytest.raises(MalformedGenerationError, match="Non-finite value in usage"),
+        ):
+            provider.execute_query(
+                messages=[ChatMessage(role="user", content="hi")],
+                model="gpt-4o",
+                temperature=0.0,
+                max_tokens=100,
+                audit_parent=LLMAuditParent.for_row(member_token=_MEMBER_TOKEN, work_item=_WORK_ITEM, state_id="state-1", token_id="tok-1"),
+            )
 
     def test_empty_string_content_raises_content_policy_error(
         self, provider: OpenRouterLLMProvider, audit_recorder: FakeAuditRecorder
@@ -920,7 +931,7 @@ class TestExecuteQuery:
         )
 
         http_client = FakeHTTPClient(response=_make_http_response())
-        with patch("elspeth.plugins.infrastructure.clients.http.httpx.Client", autospec=True) as client_class:
+        with patch("elspeth.plugins.infrastructure.clients.deadline.GuardedClient", autospec=True) as client_class:
             client_class.return_value = http_client
 
             provider.execute_query(
@@ -1277,7 +1288,7 @@ class TestRuntimePreflight:
         ("finish_reason", "refusal", "expected_type", "diagnostic"),
         [
             ("length", None, EmptyCompletionError, "output token budget"),
-            ("stop", None, EmptyCompletionError, "without an explicit refusal"),
+            ("stop", None, MalformedGenerationError, "without an explicit refusal"),
             ("content_filter", None, FilteredCompletionError, "provider refused or filtered"),
             ("stop", "private refusal detail", FilteredCompletionError, "provider refused or filtered"),
         ],
@@ -1315,7 +1326,7 @@ class TestRuntimePreflight:
                     coordination_token=_LEADER_TOKEN, operation_id="op-1", temperature=0.0, model="test-reasoning-model"
                 )
         assert type(exc_info.value) is expected_type
-        assert exc_info.value.retryable is False
+        assert exc_info.value.retryable is (expected_type is MalformedGenerationError)
         assert "private refusal detail" not in str(exc_info.value)
 
     def test_preflight_reserves_bounded_reasoning_allowance(self, provider: OpenRouterLLMProvider) -> None:

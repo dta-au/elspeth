@@ -9,11 +9,10 @@ enriched AND every input field is preserved.
 
 from __future__ import annotations
 
-from unittest.mock import Mock
-
 from elspeth.contracts import Determinism
 from elspeth.plugins.transforms.azure.document_intelligence import AzureDocumentIntelligence
 from elspeth.testing import make_pipeline_row
+from tests.fixtures.factories import make_context
 
 
 def _probe_transform() -> AzureDocumentIntelligence:
@@ -35,11 +34,7 @@ def test_forward_invariant_probe_enriches_and_passes_through() -> None:
     rows = t.forward_invariant_probe_rows(probe)
     assert len(rows) == 1
 
-    ctx = Mock(spec_set=["state_id", "token"])
-    ctx.state_id = "probe-state"
-    ctx.token = None
-
-    result = t.execute_forward_invariant_probe(rows, ctx)
+    result = t.execute_forward_invariant_probe(rows, make_context(state_id="probe-state"))
 
     assert result.status == "success"
     out = result.row.to_dict()
@@ -53,8 +48,5 @@ def test_forward_invariant_probe_enriches_and_passes_through() -> None:
 def test_forward_invariant_probe_success_reason_action() -> None:
     t = _probe_transform()
     rows = t.forward_invariant_probe_rows(make_pipeline_row({}))
-    ctx = Mock(spec_set=["state_id", "token"])
-    ctx.state_id = "probe-state"
-    ctx.token = None
-    result = t.execute_forward_invariant_probe(rows, ctx)
+    result = t.execute_forward_invariant_probe(rows, make_context(state_id="probe-state"))
     assert result.success_reason["action"] == "enriched"

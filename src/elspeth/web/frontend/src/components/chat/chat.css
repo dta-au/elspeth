@@ -182,6 +182,7 @@
 
 .interpretation-approval-check {
   color: var(--color-success);
+  vertical-align: -0.125em;
 }
 
 .interpretation-approval-time {
@@ -606,6 +607,7 @@
 .chat-input-upload-alert,
 .chat-input-upload-status,
 .chat-input-bootstrapping,
+.chat-message-length,
 .chat-input-composer-unavailable {
   padding: var(--space-1-5) var(--space-2-5);
   margin-bottom: var(--space-sm);
@@ -620,6 +622,7 @@
    (backend reachable but it reported no usable compose wall clock, so Send
    can never ungate — a misconfiguration to notice, not a transient). */
 .chat-input-upload-alert,
+.chat-message-length--over,
 .chat-input-composer-unavailable {
   border-color: var(--color-error-border);
   background-color: var(--color-error-bg);
@@ -628,6 +631,10 @@
 
 /* .chat-input-upload-status — "Uploading <file>…" while a chat upload is in
    flight; shown only then, in the same muted neutral register. */
+
+/* .chat-message-length — the count of a message near the length limit, in the
+   muted register; over the limit it takes the error register above, because
+   Send stays disabled until the text is shorter. Also in the edit form. */
 
 /* .chat-input-bootstrapping — the compose-timeout bootstrap notice, a soft,
    transient "connecting" status shown while the backend wall clock is still
@@ -1498,6 +1505,7 @@
   min-height: var(--size-control);
   display: inline-flex;
   align-items: center;
+  gap: var(--space-xs);
 }
 
 .message-tools-list {
@@ -2089,6 +2097,15 @@
 .decision-panel-reviewer-note {
   flex: 1 1 100%;
   min-width: 0;
+}
+
+/* A suggestion whose request is too long to send says so on its own line. */
+.decision-panel-item:has(> .chat-message-length) {
+  flex-wrap: wrap;
+}
+
+.decision-panel-item > .chat-message-length {
+  flex: 1 1 100%;
 }
 
 .decision-panel-reviewer-note-label {
@@ -2985,7 +3002,7 @@
 }
 
 .pipeline-validation-summary-glyph {
-  font-weight: 700;
+  vertical-align: -0.125em;
 }
 
 .pipeline-validation-summary--ok .pipeline-validation-summary-glyph {

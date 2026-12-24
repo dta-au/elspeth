@@ -20,7 +20,6 @@ from elspeth.contracts.coordination import CoordinationToken
 from elspeth.contracts.diversion import RowDiversion
 from elspeth.contracts.errors import (
     AuditIntegrityError,
-    FrameworkBugError,
     OrchestrationInvariantError,
     SinkTransactionalInvariantError,
 )
@@ -40,6 +39,7 @@ from elspeth.contracts.sink_effects import (
     SinkEffectState,
 )
 from elspeth.contracts.types import NodeID, SinkName
+from elspeth.core.dag.group_bindings import GroupBindingRegistry
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.errors import LandscapeRecordError
 from elspeth.core.landscape.execution import sink_effect_reservation as sink_effect_reservation_module
@@ -61,7 +61,7 @@ from elspeth.engine.orchestrator.sink_flush import SinkFlushCoordinator
 from elspeth.engine.orchestrator.types import ExecutionCounters, PipelineConfig
 from elspeth.engine.processor import DAGTraversalContext, RowProcessor
 from elspeth.engine.spans import SpanFactory
-from tests.fixtures.base_classes import create_observed_contract
+from tests.fixtures.base_classes import as_sink, create_observed_contract
 from tests.fixtures.landscape import leader_coordination_token, leader_token_for, make_factory, member_token_for, register_test_node
 from tests.fixtures.plugins import ListSource
 from tests.fixtures.sink_effects import (
@@ -69,6 +69,7 @@ from tests.fixtures.sink_effects import (
     DuplicateObservableTarget,
     PartitioningObservableSink,
     ReaffirmingObservableSink,
+    reach_the_check_at_the_write,
 )
 from tests.fixtures.stores import MockPayloadStore
 
@@ -143,6 +144,7 @@ def test_fresh_pipeline_executor_reuses_interrupted_open_state_and_publishes_onc
                 pending_outcome=PendingOutcome(outcome=TerminalOutcome.SUCCESS, path=TerminalPath.DEFAULT_FLOW),
                 effect_mode="write",
                 join_group_id_by_token={t.token_id: None for t in [token]},
+                error_hash_by_token={t.token_id: None for t in [token]},
             )
 
         recovered_factory = make_factory(db)
@@ -165,6 +167,7 @@ def test_fresh_pipeline_executor_reuses_interrupted_open_state_and_publishes_onc
             pending_outcome=PendingOutcome(outcome=TerminalOutcome.SUCCESS, path=TerminalPath.DEFAULT_FLOW),
             effect_mode="write",
             join_group_id_by_token={t.token_id: None for t in [token]},
+            error_hash_by_token={t.token_id: None for t in [token]},
         )
 
         assert target.publication_count == 1
@@ -315,10 +318,13 @@ def test_ts14_resume_terminalizes_callback_loss_without_republishing_sink_effect
             run_id=run_id,
             source_node_id=source_node_id,
             source_on_success="output",
+            group_bindings=GroupBindingRegistry(bindings=()),
             traversal=traversal,
             scheduler=recovered_factory.scheduler,
             scheduler_lease_owner=leader.worker_id,
             coordination_token=leader,
+            check_coordination_latch=None,
+            stop_cause=None,
         )
 
         ctx.member_token = leader.membership
@@ -500,6 +506,7 @@ def test_primary_finalizes_once_while_diverted_token_waits_for_linked_failsink(t
                 failsink_effect_mode="write",
                 failsink_edge_id=edge.edge_id,
                 join_group_id_by_token={t.token_id: None for t in [accepted, diverted]},
+                error_hash_by_token={t.token_id: None for t in [accepted, diverted]},
             )
 
         effects = factory.execution.sink_effects.get_effects_for_run(run.run_id)
@@ -536,6 +543,7 @@ def test_primary_finalizes_once_while_diverted_token_waits_for_linked_failsink(t
             failsink_effect_mode="write",
             failsink_edge_id=edge.edge_id,
             join_group_id_by_token={t.token_id: None for t in [accepted, diverted]},
+            error_hash_by_token={t.token_id: None for t in [accepted, diverted]},
         )
 
         assert artifact is not None and artifact.sink_effect_id == primary_effect.effect_id
@@ -624,6 +632,7 @@ def test_recovered_two_primary_batch_preserves_per_member_failsink_provenance(tm
                 failsink_effect_mode="write",
                 failsink_edge_id=edge.edge_id,
                 join_group_id_by_token={t.token_id: None for t in [first_token]},
+                error_hash_by_token={t.token_id: None for t in [first_token]},
             )
 
         recovered_factory = make_factory(db)
@@ -652,6 +661,7 @@ def test_recovered_two_primary_batch_preserves_per_member_failsink_provenance(tm
             failsink_effect_mode="write",
             failsink_edge_id=edge.edge_id,
             join_group_id_by_token={t.token_id: None for t in [first_token, second_token]},
+            error_hash_by_token={t.token_id: None for t in [first_token, second_token]},
         )
 
         effects = recovered_factory.execution.sink_effects.get_effects_for_run(run.run_id)
@@ -681,11 +691,13 @@ class _RejectingFailsink(PartitioningObservableSink):
     declared_required_fields = frozenset({"must_exist"})
 
 
-def test_failsink_validation_rejection_terminalizes_states_and_outcomes(tmp_path: Path) -> None:
+def test_failsink_validation_rejection_terminalizes_states_and_outcomes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """When the linked failsink rejects the enriched rows at the validation
     boundary, the diverted token must receive a failure outcome and every
     opened primary/quarantine node state must be terminalized
     (elspeth-2a75af7f8f)."""
+    # With the first check on, the fallback discards the row and nothing stops the run: the second check needs its own way in.
+    reach_the_check_at_the_write(monkeypatch)
     db = LandscapeDB(f"sqlite:///{tmp_path / 'reject.db'}")
     try:
         factory = make_factory(db)
@@ -732,6 +744,7 @@ def test_failsink_validation_rejection_terminalizes_states_and_outcomes(tmp_path
                 failsink_effect_mode="write",
                 failsink_edge_id=edge.edge_id,
                 join_group_id_by_token={t.token_id: None for t in [accepted, diverted]},
+                error_hash_by_token={t.token_id: None for t in [accepted, diverted]},
             )
 
         assert failsink_target.publication_count == 0
@@ -814,6 +827,7 @@ def test_retry_with_mixed_interrupted_and_fresh_members_progresses(tmp_path: Pat
                 pending_outcome=pending,
                 effect_mode="write",
                 join_group_id_by_token={t.token_id: None for t in tokens[:1]},
+                error_hash_by_token={t.token_id: pending.error_hash for t in tokens[:1]},
             )
 
         recovered_factory = make_factory(db)
@@ -836,6 +850,7 @@ def test_retry_with_mixed_interrupted_and_fresh_members_progresses(tmp_path: Pat
             pending_outcome=pending,
             effect_mode="write",
             join_group_id_by_token={t.token_id: None for t in tokens},
+            error_hash_by_token={t.token_id: pending.error_hash for t in tokens},
         )
 
         assert artifact is not None
@@ -922,6 +937,7 @@ def test_redrive_after_crash_before_reservation_recovers(
                 pending_outcome=pending,
                 effect_mode="write",
                 join_group_id_by_token={t.token_id: None for t in tokens},
+                error_hash_by_token={t.token_id: pending.error_hash for t in tokens},
             )
 
         # Wedge-state precondition: every token's node state is still OPEN
@@ -966,6 +982,7 @@ def test_redrive_after_crash_before_reservation_recovers(
             pending_outcome=pending,
             effect_mode="write",
             join_group_id_by_token={t.token_id: None for t in tokens},
+            error_hash_by_token={t.token_id: pending.error_hash for t in tokens},
         )
 
         assert artifact is not None
@@ -1033,6 +1050,7 @@ def test_recovery_batch_spanning_effects_keys_dispositions_by_effect_and_ordinal
             pending_outcome=pending,
             effect_mode="write",
             join_group_id_by_token={t.token_id: None for t in tokens[:2]},
+            error_hash_by_token={t.token_id: pending.error_hash for t in tokens[:2]},
         )
         assert first_counts.discard_mode == 1
 
@@ -1068,6 +1086,7 @@ def test_recovery_batch_spanning_effects_keys_dispositions_by_effect_and_ordinal
                 pending_outcome=pending,
                 effect_mode="write",
                 join_group_id_by_token={t.token_id: None for t in tokens[2:]},
+                error_hash_by_token={t.token_id: pending.error_hash for t in tokens[2:]},
             )
 
         # Recover the union batch: both effects' dispositions must be applied.
@@ -1092,6 +1111,7 @@ def test_recovery_batch_spanning_effects_keys_dispositions_by_effect_and_ordinal
             effect_mode="write",
             on_token_written=lambda token: None,
             join_group_id_by_token={t.token_id: None for t in tokens},
+            error_hash_by_token={t.token_id: pending.error_hash for t in tokens},
         )
 
         assert artifact is not None
@@ -1147,6 +1167,7 @@ def test_all_diverted_primary_finalizes_virtual_no_publication_before_discard(tm
             pending_outcome=PendingOutcome(outcome=TerminalOutcome.SUCCESS, path=TerminalPath.DEFAULT_FLOW),
             effect_mode="write",
             join_group_id_by_token={t.token_id: None for t in [token]},
+            error_hash_by_token={t.token_id: None for t in [token]},
         )
 
         assert artifact is not None
@@ -1200,6 +1221,7 @@ def test_reaffirmed_effect_finalizes_no_publication_without_lease_commit_or_reco
             pending_outcome=PendingOutcome(outcome=TerminalOutcome.SUCCESS, path=TerminalPath.DEFAULT_FLOW),
             effect_mode="write",
             join_group_id_by_token={t.token_id: None for t in [token]},
+            error_hash_by_token={t.token_id: None for t in [token]},
         )
 
         assert artifact is not None
@@ -1322,6 +1344,7 @@ def test_redrive_with_missing_node_state_witness_fails_closed(tmp_path: Path) ->
                 pending_outcome=_PENDING_SUCCESS,
                 effect_mode="write",
                 join_group_id_by_token={t.token_id: None for t in tokens},
+                error_hash_by_token={t.token_id: None for t in tokens},
             )
 
         # Corrupt the durable image: the interrupted member row survives while
@@ -1343,6 +1366,7 @@ def test_redrive_with_missing_node_state_witness_fails_closed(tmp_path: Path) ->
                 pending_outcome=_PENDING_SUCCESS,
                 effect_mode="write",
                 join_group_id_by_token={t.token_id: None for t in tokens},
+                error_hash_by_token={t.token_id: None for t in tokens},
             )
         assert target.publication_count == 0
     finally:
@@ -1382,7 +1406,7 @@ def test_durable_partition_dropping_a_requested_token_fails_closed(tmp_path: Pat
         sink = PartitioningObservableSink(DuplicateObservableTarget(), name="primary")
         sink.node_id = sink_id
 
-        with pytest.raises(AuditIntegrityError, match="does not cover every requested primary token"):
+        with pytest.raises(AuditIntegrityError, match="does not cover every requested token"):
             _executor_for(factory, run_id, fault_hook=arm).write(
                 sink,  # type: ignore[arg-type]
                 tokens,
@@ -1392,6 +1416,7 @@ def test_durable_partition_dropping_a_requested_token_fails_closed(tmp_path: Pat
                 pending_outcome=_PENDING_SUCCESS,
                 effect_mode="write",
                 join_group_id_by_token={t.token_id: None for t in tokens},
+                error_hash_by_token={t.token_id: None for t in tokens},
             )
     finally:
         db.close()
@@ -1416,6 +1441,7 @@ def test_finalized_member_stripped_of_disposition_fails_accepted_checkpoint(tmp_
             pending_outcome=_PENDING_SUCCESS,
             effect_mode="write",
             join_group_id_by_token={t.token_id: None for t in tokens},
+            error_hash_by_token={t.token_id: None for t in tokens},
         )
         assert artifact is not None
 
@@ -1447,6 +1473,7 @@ def test_finalized_member_stripped_of_disposition_fails_accepted_checkpoint(tmp_
                 effect_mode="write",
                 on_token_written=lambda token: None,
                 join_group_id_by_token={t.token_id: None for t in tokens},
+                error_hash_by_token={t.token_id: None for t in tokens},
             )
     finally:
         db.close()
@@ -1488,6 +1515,7 @@ def test_durable_partition_referencing_missing_effect_fails_closed(tmp_path: Pat
                 pending_outcome=_PENDING_SUCCESS,
                 effect_mode="write",
                 join_group_id_by_token={t.token_id: None for t in tokens},
+                error_hash_by_token={t.token_id: None for t in tokens},
             )
     finally:
         db.close()
@@ -1526,9 +1554,19 @@ class _TaintedCommitEvidenceSink(PartitioningObservableSink):
             id="mistyped-ordinal",
         ),
         pytest.param(
+            ({"ordinal": -1, "reason_hash": "a" * 64, "error_hash": "a" * 16},),
+            "effect diversion attribution is incomplete",
+            id="negative-ordinal",
+        ),
+        pytest.param(
             ({"ordinal": 0, "reason_hash": "b" * 64, "error_hash": "b" * 16},),
             "effect diversion attribution sources diverge for one durable member",
             id="divergent-sources",
+        ),
+        pytest.param(
+            ({"ordinal": 1, "reason_hash": "b" * 64, "error_hash": "b" * 16},),
+            "effect attributes a diversion to a member it did not divert",
+            id="accepted-member",
         ),
     ),
 )
@@ -1538,8 +1576,9 @@ def test_malformed_commit_diversion_attribution_fails_closed(
     match: str,
 ) -> None:
     """Commit-returned diversion attribution is durable audit evidence: a
-    non-mapping entry, an incompletely typed entry, or an entry disagreeing
-    with the plan's attribution for the same durable member must fail closed
+    non-mapping entry, an incompletely typed entry, an entry disagreeing with
+    the plan's attribution for the same durable member, or an entry for a
+    member the effect accepted must fail closed
     rather than silently re-attribute a diversion."""
     db = LandscapeDB(f"sqlite:///{tmp_path / 'attribution.db'}")
     try:
@@ -1557,6 +1596,7 @@ def test_malformed_commit_diversion_attribution_fails_closed(
                 pending_outcome=_PENDING_SUCCESS,
                 effect_mode="write",
                 join_group_id_by_token={t.token_id: None for t in tokens},
+                error_hash_by_token={t.token_id: None for t in tokens},
             )
     finally:
         db.close()
@@ -1567,7 +1607,7 @@ class _PhantomDiversionLogSink(PartitioningObservableSink):
 
     def prepare_effect(self, request: SinkEffectPrepareRequest, ctx: RestrictedSinkEffectContext) -> SinkEffectPlan:
         plan = super().prepare_effect(request, ctx)
-        self._diversions = (RowDiversion(row_index=0, reason="phantom diversion", row_data={"value": 1}),)
+        self._diversion_log = [RowDiversion(row_index=0, reason="phantom diversion", row_data={"value": 1})]
         return plan
 
 
@@ -1591,6 +1631,7 @@ def test_in_memory_diversion_log_disagreeing_with_durable_partition_fails_closed
                 pending_outcome=_PENDING_SUCCESS,
                 effect_mode="write",
                 join_group_id_by_token={t.token_id: None for t in tokens},
+                error_hash_by_token={t.token_id: None for t in tokens},
             )
     finally:
         db.close()
@@ -1622,6 +1663,7 @@ def test_live_diversion_without_durable_attribution_fails_closed(tmp_path: Path)
                 pending_outcome=_PENDING_SUCCESS,
                 effect_mode="write",
                 join_group_id_by_token={t.token_id: None for t in tokens},
+                error_hash_by_token={t.token_id: None for t in tokens},
             )
     finally:
         db.close()
@@ -1630,7 +1672,7 @@ def test_live_diversion_without_durable_attribution_fails_closed(tmp_path: Path)
 class _DivergentLiveReasonSink(PartitioningObservableSink):
     def prepare_effect(self, request: SinkEffectPrepareRequest, ctx: RestrictedSinkEffectContext) -> SinkEffectPlan:
         plan = super().prepare_effect(request, ctx)
-        self._diversions = (RowDiversion(row_index=1, reason="tampered live reason", row_data={"value": 2, "divert": True}),)
+        self._diversion_log = [RowDiversion(row_index=1, reason="tampered live reason", row_data={"value": 2, "divert": True})]
         return plan
 
 
@@ -1651,6 +1693,7 @@ def test_live_diversion_reason_must_match_durable_attribution(tmp_path: Path) ->
                 pending_outcome=_PENDING_SUCCESS,
                 effect_mode="write",
                 join_group_id_by_token={t.token_id: None for t in tokens},
+                error_hash_by_token={t.token_id: None for t in tokens},
             )
     finally:
         db.close()
@@ -1678,6 +1721,7 @@ def test_recovered_diversion_without_durable_attribution_fails_closed(tmp_path: 
                 pending_outcome=_PENDING_SUCCESS,
                 effect_mode="write",
                 join_group_id_by_token={t.token_id: None for t in tokens},
+                error_hash_by_token={t.token_id: None for t in tokens},
             )
 
         with db.write_connection() as conn:
@@ -1711,15 +1755,20 @@ def test_recovered_diversion_without_durable_attribution_fails_closed(tmp_path: 
                 pending_outcome=_PENDING_SUCCESS,
                 effect_mode="write",
                 join_group_id_by_token={t.token_id: None for t in tokens},
+                error_hash_by_token={t.token_id: None for t in tokens},
             )
     finally:
         db.close()
 
 
-def test_failsink_diverting_a_linked_member_is_a_framework_bug(tmp_path: Path) -> None:
-    """A linked failsink is the terminal quarantine for already-diverted rows:
-    it must accept every member. One that diverts again is a framework bug,
-    not a routable diversion."""
+@pytest.mark.parametrize("refused_by", ["its write", "its required fields"])
+def test_a_row_the_failsink_refuses_too_is_discarded_there(tmp_path: Path, refused_by: str) -> None:
+    """A failsink discards what it cannot write either: the row ends as a failure
+    with both refusals on record, and it is reported as written only once.
+
+    Decided with f2d30f4919: a refused row that lacks a field its fallback
+    requires is discarded, and the run goes on.
+    """
     db = LandscapeDB(f"sqlite:///{tmp_path / 'requarantine.db'}")
     try:
         factory, run_id, primary_id, failsink_id, edge_id, tokens, ctx = _failsink_setup(
@@ -1728,26 +1777,50 @@ def test_failsink_diverting_a_linked_member_is_a_framework_bug(tmp_path: Path) -
         )
         primary = PartitioningObservableSink(DuplicateObservableTarget(), name="primary")
         primary.node_id = primary_id
-        # divert_rows stays True: the enriched quarantine row still carries the
-        # original ``divert`` marker, so the failsink re-diverts its member.
-        failsink = PartitioningObservableSink(DuplicateObservableTarget(), name="failsink")
+        # The enriched row still carries the ``divert`` marker, so the failsink refuses it as well.
+        failsink = (
+            PartitioningObservableSink(DuplicateObservableTarget(), name="failsink")
+            if refused_by == "its write"
+            else _RejectingFailsink(DuplicateObservableTarget(), name="failsink", divert_rows=False)
+        )
         failsink.node_id = failsink_id
+        finished: list[str] = []
 
-        with pytest.raises(FrameworkBugError, match="diverted a linked failsink member"):
-            _executor_for(factory, run_id).write(
-                primary,  # type: ignore[arg-type]
-                tokens,
-                ctx,
-                1,
-                sink_name="output",
-                pending_outcome=_PENDING_SUCCESS,
-                effect_mode="write",
-                failsink=failsink,  # type: ignore[arg-type]
-                failsink_name="failsink",
-                failsink_effect_mode="write",
-                failsink_edge_id=edge_id,
-                join_group_id_by_token={t.token_id: None for t in tokens},
-            )
+        _artifact, counts = _executor_for(factory, run_id).write(
+            as_sink(primary),
+            tokens,
+            ctx,
+            1,
+            sink_name="output",
+            pending_outcome=_PENDING_SUCCESS,
+            effect_mode="write",
+            failsink=as_sink(failsink),
+            failsink_name="failsink",
+            failsink_effect_mode="write",
+            failsink_edge_id=edge_id,
+            join_group_id_by_token={t.token_id: None for t in tokens},
+            error_hash_by_token={t.token_id: None for t in tokens},
+            on_token_written=lambda token: finished.append(token.token_id),
+        )
+
+        assert (counts.failsink_mode, counts.discard_mode) == (0, 1)
+        assert failsink.external_target.publication_count == 0
+        assert finished == [token.token_id for token in tokens]
+        refused = tokens[1].token_id
+        states = {state.node_id: state for state in factory.query.get_node_states_for_token(refused)}
+        assert {node_id: state.status for node_id, state in states.items()} == {
+            primary_id: NodeStateStatus.FAILED,
+            failsink_id: NodeStateStatus.FAILED,
+        }
+        assert len(factory.query.get_routing_events(states[primary_id].state_id)) == 1
+        assert factory.query.get_routing_events(states[failsink_id].state_id) == []
+        outcome = factory.data_flow.get_token_outcome(refused)
+        assert outcome is not None
+        assert (outcome.outcome, outcome.path, outcome.sink_name) == (
+            TerminalOutcome.FAILURE,
+            TerminalPath.SINK_DISCARDED,
+            "__discard__",
+        )
     finally:
         db.close()
 
@@ -1782,6 +1855,7 @@ def test_redrive_with_missing_divert_routing_event_fails_closed(tmp_path: Path) 
             failsink_effect_mode="write",
             failsink_edge_id=edge_id,
             join_group_id_by_token={t.token_id: None for t in tokens},
+            error_hash_by_token={t.token_id: None for t in tokens},
         )
         assert counts.failsink_mode == 1
 
@@ -1811,6 +1885,7 @@ def test_redrive_with_missing_divert_routing_event_fails_closed(tmp_path: Path) 
                 failsink_effect_mode="write",
                 failsink_edge_id=edge_id,
                 join_group_id_by_token={t.token_id: None for t in tokens},
+                error_hash_by_token={t.token_id: None for t in tokens},
             )
     finally:
         db.close()
@@ -1847,19 +1922,19 @@ def test_redrive_with_completed_failsink_primary_anchor_fails_closed(tmp_path: P
                 failsink_effect_mode="write",
                 failsink_edge_id=edge_id,
                 join_group_id_by_token={t.token_id: None for t in tokens},
+                error_hash_by_token={t.token_id: None for t in tokens},
             )
 
-        # Corrupt the interrupted image through the repository itself: close
-        # the still-open divert anchor as COMPLETED, as a buggy rival caller
-        # could have done.
-        open_ids = factory.execution.get_open_node_state_ids(run_id, node_ids=(primary_id,), token_ids=(diverted.token_id,))
-        factory.execution.complete_node_state(
-            state_id=open_ids[diverted.token_id],
-            status=NodeStateStatus.COMPLETED,
-            output_data={"rival": True},
-            duration_ms=0.0,
-            member_token=leader_token_for(factory._db, run_id).membership,
-        )
+        # Corrupt the interrupted image: the refusal is recorded before the
+        # failsink writes, so the anchor is FAILED. Turn it into COMPLETED.
+        anchor = (node_states_table.c.node_id == primary_id) & (node_states_table.c.token_id == diverted.token_id)
+        with db.write_connection() as conn:
+            assert conn.execute(select(node_states_table.c.status).where(anchor)).scalars().all() == [NodeStateStatus.FAILED.value]
+            conn.execute(
+                update(node_states_table)
+                .where(anchor)
+                .values(status=NodeStateStatus.COMPLETED.value, output_hash=contracts_stable_hash({"rival": True}), error_json=None)
+            )
 
         recovered_factory = make_factory(db)
         recovered_primary = PartitioningObservableSink(primary_target, name="primary")
@@ -1880,6 +1955,7 @@ def test_redrive_with_completed_failsink_primary_anchor_fails_closed(tmp_path: P
                 failsink_effect_mode="write",
                 failsink_edge_id=edge_id,
                 join_group_id_by_token={t.token_id: None for t in tokens},
+                error_hash_by_token={t.token_id: None for t in tokens},
             )
     finally:
         db.close()
@@ -1911,6 +1987,7 @@ def test_redrive_with_completed_discard_primary_anchor_fails_closed(tmp_path: Pa
                 pending_outcome=_PENDING_SUCCESS,
                 effect_mode="write",
                 join_group_id_by_token={t.token_id: None for t in tokens},
+                error_hash_by_token={t.token_id: None for t in tokens},
             )
 
         open_ids = factory.execution.get_open_node_state_ids(run_id, node_ids=(sink_id,), token_ids=(diverted.token_id,))
@@ -1925,7 +2002,7 @@ def test_redrive_with_completed_discard_primary_anchor_fails_closed(tmp_path: Pa
         recovered_factory = make_factory(db)
         recovered_sink = PartitioningObservableSink(target, name="primary")
         recovered_sink.node_id = sink_id
-        with pytest.raises(AuditIntegrityError, match="discard primary anchor is not OPEN or FAILED"):
+        with pytest.raises(AuditIntegrityError, match="discard anchor is not OPEN or FAILED"):
             _executor_for(recovered_factory, run_id).write(
                 recovered_sink,  # type: ignore[arg-type]
                 tokens,
@@ -1935,6 +2012,7 @@ def test_redrive_with_completed_discard_primary_anchor_fails_closed(tmp_path: Pa
                 pending_outcome=_PENDING_SUCCESS,
                 effect_mode="write",
                 join_group_id_by_token={t.token_id: None for t in tokens},
+                error_hash_by_token={t.token_id: None for t in tokens},
             )
     finally:
         db.close()
@@ -1965,6 +2043,7 @@ def test_redrive_with_divergent_discard_outcome_fails_closed(tmp_path: Path) -> 
                 pending_outcome=_PENDING_SUCCESS,
                 effect_mode="write",
                 join_group_id_by_token={t.token_id: None for t in tokens},
+                error_hash_by_token={t.token_id: None for t in tokens},
             )
 
         # A rival recorded a discard outcome that disagrees with the durable
@@ -1991,6 +2070,7 @@ def test_redrive_with_divergent_discard_outcome_fails_closed(tmp_path: Path) -> 
                 pending_outcome=_PENDING_SUCCESS,
                 effect_mode="write",
                 join_group_id_by_token={t.token_id: None for t in tokens},
+                error_hash_by_token={t.token_id: None for t in tokens},
             )
     finally:
         db.close()
@@ -2024,6 +2104,7 @@ def test_failsink_execution_requires_name_mode_and_routing_edge(tmp_path: Path) 
                 failsink_effect_mode="write",
                 failsink_edge_id=edge_id,
                 join_group_id_by_token={t.token_id: None for t in tokens},
+                error_hash_by_token={t.token_id: None for t in tokens},
             )
     finally:
         db.close()
@@ -2053,6 +2134,7 @@ def test_on_token_written_checkpoints_every_token_exactly_once_discard_mode(tmp_
             effect_mode="write",
             on_token_written=lambda token: checkpointed.append(token.token_id),
             join_group_id_by_token={t.token_id: None for t in tokens},
+            error_hash_by_token={t.token_id: None for t in tokens},
         )
 
         assert artifact is not None
@@ -2090,6 +2172,7 @@ def test_on_token_written_checkpoints_every_token_exactly_once_failsink_mode(tmp
             failsink_edge_id=edge_id,
             on_token_written=lambda token: checkpointed.append(token.token_id),
             join_group_id_by_token={t.token_id: None for t in tokens},
+            error_hash_by_token={t.token_id: None for t in tokens},
         )
 
         assert artifact is not None
@@ -2128,6 +2211,7 @@ def test_primary_tokens_checkpointed_before_diverted_tokens(tmp_path: Path) -> N
             effect_mode="write",
             on_token_written=lambda token: checkpointed.append(token.token_id),
             join_group_id_by_token={t.token_id: None for t in tokens},
+            error_hash_by_token={t.token_id: None for t in tokens},
         )
 
         assert counts.discard_mode == 2
@@ -2144,12 +2228,14 @@ class _RequiredFieldsPrimarySink(PartitioningObservableSink):
     declared_required_fields = frozenset({"must_exist"})
 
 
-def test_primary_validation_rejection_terminalizes_states_and_outcomes(tmp_path: Path) -> None:
+def test_primary_validation_rejection_terminalizes_states_and_outcomes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """PRIMARY-sink mirror of the failsink Layer 2 backstop test above
     (ADR-010 F3): a row missing a declared required field at the transactional
     commit boundary must raise SinkTransactionalInvariantError (Tier 1 — never
     absorbed into diversion), terminalize every opened node state as FAILED,
     and record FAILED token outcomes for the whole batch."""
+    # With the first check on, it finds the same row and raises first (both on: test_sink_boundary_redrive.py).
+    reach_the_check_at_the_write(monkeypatch)
     db = LandscapeDB(f"sqlite:///{tmp_path / 'primary-reject.db'}")
     try:
         factory, run_id, sink_id, tokens, ctx = _primary_setup(db, [{"value": 1, "must_exist": True}, {"value": 2}])
@@ -2167,6 +2253,7 @@ def test_primary_validation_rejection_terminalizes_states_and_outcomes(tmp_path:
                 pending_outcome=_PENDING_SUCCESS,
                 effect_mode="write",
                 join_group_id_by_token={t.token_id: None for t in tokens},
+                error_hash_by_token={t.token_id: None for t in tokens},
             )
 
         # The rejection happened before any effect was reserved or published.
@@ -2251,6 +2338,7 @@ def test_engine_hands_resolved_members_to_the_reservation_identity_on_failsink_r
                 failsink_effect_mode="write",
                 failsink_edge_id=edge.edge_id,
                 join_group_id_by_token={t.token_id: None for t in [accepted, diverted]},
+                error_hash_by_token={t.token_id: pending.error_hash for t in [accepted, diverted]},
             )
 
         profiler = cProfile.Profile()

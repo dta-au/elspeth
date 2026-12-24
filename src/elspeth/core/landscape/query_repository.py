@@ -25,14 +25,15 @@ from elspeth.contracts import (
     TokenOutcome,
     TokenParent,
 )
-from elspeth.contracts.enums import FrameKind
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.hashing import canonical_json_loads
 from elspeth.contracts.identity import LineageFrame
 from elspeth.contracts.payload_store import IntegrityError as PayloadIntegrityError
 from elspeth.contracts.payload_store import PayloadNotFoundError, PayloadStore
+from elspeth.contracts.row_data import RowDataResult, RowDataState
 from elspeth.contracts.scheduler import TokenWorkItem
 from elspeth.core.landscape._database_ops import ReadOnlyDatabaseOps
+from elspeth.core.landscape.lineage_frames import load_lineage_frame
 from elspeth.core.landscape.model_loaders import (
     CallLoader,
     NodeStateLoader,
@@ -43,7 +44,6 @@ from elspeth.core.landscape.model_loaders import (
     TokenOutcomeLoader,
     TokenParentLoader,
 )
-from elspeth.core.landscape.row_data import RowDataResult, RowDataState
 from elspeth.core.landscape.scheduler.work_items import item_from_mapping
 from elspeth.core.landscape.schema import (
     artifacts_table,
@@ -169,6 +169,15 @@ class QueryRepository:
         if r is None:
             return None
         return self._row_loader.load(r)
+
+    def get_rows_by_ids(self, row_ids: Sequence[str]) -> list[Row]:
+        """Get rows by ID with one query per chunk. A missing row is left out, and the order is not defined."""
+        ordered = tuple(dict.fromkeys(row_ids))
+        rows: list[Row] = []
+        for offset in range(0, len(ordered), self._QUERY_CHUNK_SIZE):
+            query = select(rows_table).where(rows_table.c.row_id.in_(ordered[offset : offset + self._QUERY_CHUNK_SIZE]))
+            rows.extend(self._row_loader.load(row) for row in self._ops.execute_fetchall(query))
+        return rows
 
     def _retrieve_and_parse_payload(self, row_id: str, source_data_ref: str) -> dict[str, object]:
         """Retrieve and parse a payload, returning the validated dict.
@@ -299,15 +308,14 @@ class QueryRepository:
             chunk = ordered_token_ids[offset : offset + self._QUERY_CHUNK_SIZE]
             query = select(
                 token_lineage_frames_table.c.token_id,
+                token_lineage_frames_table.c.run_id,
                 token_lineage_frames_table.c.depth,
                 token_lineage_frames_table.c.kind,
                 token_lineage_frames_table.c.group_id,
                 token_lineage_frames_table.c.member_key,
             ).where(token_lineage_frames_table.c.token_id.in_(chunk))
             for row in self._ops.execute_fetchall(query):
-                paths[str(row.token_id)].append(
-                    (int(row.depth), LineageFrame(kind=FrameKind(row.kind), group_id=str(row.group_id), member_key=str(row.member_key)))
-                )
+                paths[row.token_id].append(load_lineage_frame(row, run_id=row.run_id))
         result: dict[str, tuple[LineageFrame, ...]] = {}
         for token_id, entries in paths.items():
             entries.sort(key=lambda entry: entry[0])

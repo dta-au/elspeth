@@ -32,9 +32,10 @@ if TYPE_CHECKING:
     from elspeth.contracts.call_data import CallPayload
     from elspeth.contracts.call_governance import LLMCallGovernance
     from elspeth.contracts.call_mode import CallModeSession
-    from elspeth.contracts.config.runtime import RuntimeConcurrencyConfig
+    from elspeth.contracts.config.runtime import RuntimeConcurrencyConfig, RuntimeRetryConfig
     from elspeth.contracts.coordination import CoordinationToken, WorkerMembershipToken
     from elspeth.contracts.enums import RunMode
+    from elspeth.contracts.errors import RejectedAttempt
     from elspeth.contracts.identity import TokenInfo
     from elspeth.contracts.node_state_context import AggregationBatchContext
     from elspeth.contracts.payload_store import PayloadStore
@@ -46,7 +47,7 @@ if TYPE_CHECKING:
 class LimiterProtocol(Protocol):
     """Behavior-level limiter surface shared by concrete and no-op limiters."""
 
-    def acquire(self, weight: int = 1, timeout: float | None = None) -> None:
+    def acquire(self, weight: int = 1, timeout: float | None = None, *, shutdown_event: threading.Event | None = None) -> None:
         """Acquire rate-limit capacity, blocking until available or timeout."""
         ...
 
@@ -116,6 +117,9 @@ class SourceContext(Protocol):
     @property
     def shutdown_event(self) -> threading.Event | None: ...
 
+    @property
+    def retry_config(self) -> RuntimeRetryConfig: ...
+
     def record_validation_error(
         self,
         row: Any,
@@ -135,6 +139,7 @@ class SourceContext(Protocol):
         error: dict[str, Any] | None = None,
         latency_ms: float | None = None,
         *,
+        limiter_wait_ms: float | None = None,
         provider: str = "unknown",
     ) -> Call | None: ...
 
@@ -153,6 +158,12 @@ class TransformContext(Protocol):
 
     def require_work_item(self) -> TokenWorkItem: ...
 
+    @property
+    def max_attempts(self) -> int: ...
+
+    @property
+    def rejected_attempts(self) -> tuple[RejectedAttempt, ...]: ...
+
     def allocate_call_index(self) -> int: ...
 
     def record_row_call(
@@ -164,6 +175,7 @@ class TransformContext(Protocol):
         request_data: CallPayload,
         response_data: CallPayload | None = None,
         latency_ms: float | None = None,
+        limiter_wait_ms: float | None = None,
         source_call_id: str | None = None,
     ) -> Call: ...
 
@@ -209,6 +221,7 @@ class TransformContext(Protocol):
         error: dict[str, Any] | None = None,
         latency_ms: float | None = None,
         *,
+        limiter_wait_ms: float | None = None,
         provider: str = "unknown",
     ) -> Call | None: ...
 
@@ -250,6 +263,7 @@ class SinkContext(Protocol):
         error: dict[str, Any] | None = None,
         latency_ms: float | None = None,
         *,
+        limiter_wait_ms: float | None = None,
         provider: str = "unknown",
     ) -> Call | None: ...
 

@@ -27,7 +27,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, replace
 from hashlib import sha256
 from pathlib import Path
-from typing import Any
+from typing import Any, NoReturn
 from unittest.mock import patch
 from uuid import UUID
 
@@ -35,15 +35,20 @@ import pytest
 import structlog
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import select
+from tests.fixtures.composer_fakes import StaticPluginSnapshotFactory
+from tests.helpers.composer_lease import install_fenced_compose_adapter
 from tests.helpers.session_fences import acquire_compose_context
+from tests.helpers.stage_entry import require_stage_entry
 from tests.integration.web.composer.test_freeform_proposal_prevalidation import _clean_advisor_checkpoint
+from tests.unit.web.composer._helpers import _make_llm_response, _make_settings
 from tests.unit.web.composer.test_prompt_patch_reviews import _approved_state
-from tests.unit.web.composer.test_service import _make_llm_response, _make_settings
 from tests.unit.web.composer.test_tools import _mock_catalog
 from tests.unit.web.sessions.test_blob_proposal_accept import _save_composition_state
 from tests.unit.web.sessions.test_routes import _make_app
 
-from elspeth.contracts.composer_interpretation import InterpretationChoice, InterpretationKind
+from elspeth.contracts.blobs import BlobNotFoundError, InlineBlobNotAdmittedError
+from elspeth.contracts.composer_effect_receipts import UserRequest
+from elspeth.contracts.composer_interpretation import InterpretationChoice, InterpretationEventRecord, InterpretationKind
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.core.blobs_inline import BLOB_INLINE_PER_REF_BYTE_CAP
 from elspeth.web.blobs.service import BlobServiceImpl
@@ -55,7 +60,6 @@ from elspeth.web.composer.interpretation_surfacing import (
 from elspeth.web.composer.invariants import InvariantError
 from elspeth.web.composer.service import ComposerAvailability, ComposerServiceImpl
 from elspeth.web.composer.state import CompositionState, NodeSpec
-from elspeth.web.composer.tools import execute_tool as production_execute_tool
 from elspeth.web.coordination.repository import _RepositoryInterpretationMutations
 from elspeth.web.interpretation_state import (
     PROMPT_SHIELD_USER_TERM,
@@ -70,13 +74,15 @@ from elspeth.web.interpretation_state import (
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
 from elspeth.web.sessions.converters import state_from_record
 from elspeth.web.sessions.models import interpretation_events_table
+from elspeth.web.sessions.prompt_file_review import PromptFileReviewStale
 from elspeth.web.sessions.protocol import (
     CompositionStateData,
     InterpretationDraftMismatchError,
     InterpretationPlaceholderConsumedError,
     PromptFileTooLargeError,
+    SessionPendingInterpretationCommand,
+    SessionPendingInterpretationValidator,
 )
-from elspeth.web.sessions.routes.composer import proposals as proposal_routes
 
 NODE = "code_themes"
 FILE_TEXT = "Assess this row from a file: {{ row.text }}"
@@ -105,7 +111,7 @@ class _ScriptedProvider:
     def load(self, *responses: Any) -> None:
         self._responses = list(responses)
 
-    async def __call__(self, messages: list[dict[str, Any]], _tools: Any, **_kwargs: Any) -> Any:
+    async def __call__(self, *, messages: list[dict[str, Any]], **_kwargs: Any) -> Any:
         self.calls += 1
         if not self._responses:
             return _make_llm_response(content="Done.")
@@ -349,6 +355,8 @@ TOOL_ROWS = [
 
 async def _harness(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, trust_mode: str, seed: Seed = _seed_resolved) -> _Harness:
     app, service = _make_app(tmp_path)
+    # Bind a fresh provider owner to each turn's existing COMPOSE context.
+    install_fenced_compose_adapter(monkeypatch)
     # One blob service behind both readers, as ``create_app`` wires it: the
     # composer's runtime preflight, and the session service's custody read
     # that a file-backed prompt card snapshots the file through.
@@ -356,7 +364,7 @@ async def _harness(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, trust_mode: 
     monkeypatch.setattr(service, "_inline_blob_read", lambda context, blob_id: blob_service.read_blob_content_sync(blob_id, context))
     catalog = _mock_catalog()
     snapshot = PluginAvailabilitySnapshot.for_trained_operator(catalog)
-    policy_catalog = PolicyCatalogView.for_trained_operator(catalog, snapshot)
+    PolicyCatalogView.for_trained_operator(catalog, snapshot)
     with patch(
         "elspeth.web.composer.service.compute_availability",
         return_value=ComposerAvailability(available=True, model="test-model", provider="test"),
@@ -372,12 +380,10 @@ async def _harness(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, trust_mode: 
     provider = _ScriptedProvider()
     # The provider seam stays scripted for the whole test, so a provider call
     # made by ANY transition, the accept included, is counted.
-    monkeypatch.setattr(composer._provider_gateway, "_call_llm", provider)
+    monkeypatch.setattr("litellm.acompletion", provider)
 
-    def trained_dispatch(name: str, arguments: dict[str, object], state: object, _route_catalog: object, **kwargs: Any) -> object:
-        return production_execute_tool(name, arguments, state, policy_catalog, **{**kwargs, "plugin_snapshot": snapshot})
-
-    monkeypatch.setattr(proposal_routes, "execute_tool", trained_dispatch)
+    app.state.catalog_service = catalog
+    app.state.plugin_snapshot_factory = StaticPluginSnapshotFactory(snapshot)
     session = await service.create_session("alice", "Prompt edit", "local")
     await service.update_composer_preferences(session.id, trust_mode=trust_mode, density_default="high", actor="user:alice")
 
@@ -416,8 +422,9 @@ async def _compose_turn(harness: _Harness, script: Script, text: str = "Edit the
     state = state_from_record(head)
     message = await harness.service.add_message(harness.session_id, "user", text, writer_principal="route_user_message")
     harness.provider.load(*script(state, head.id))
+    calls_before = harness.provider.calls
     async with acquire_compose_context(harness.service, harness.session_id) as compose_context:
-        return await harness.composer.compose(
+        result = await harness.composer.compose(
             text,
             [],
             state,
@@ -427,12 +434,17 @@ async def _compose_turn(harness: _Harness, script: Script, text: str = "Edit the
             user_message_id=str(message.id),
             session_operation_context=compose_context,
         )
+    assert harness.provider.calls > calls_before, "compose did not reach litellm.acompletion"
+    return result
 
 
 async def _accept(harness: _Harness, proposal_id: UUID) -> Any:
+    calls_before = harness.provider.calls
     transport = ASGITransport(app=harness.app, raise_app_exceptions=False)
     async with AsyncClient(transport=transport, base_url="http://test") as client:
-        return await client.post(f"/api/sessions/{harness.session_id}/proposals/{proposal_id}/accept")
+        response = await client.post(f"/api/sessions/{harness.session_id}/proposals/{proposal_id}/accept")
+    assert harness.provider.calls == calls_before, "proposal accept called litellm.acompletion"
+    return response
 
 
 async def _pending_cards(harness: _Harness) -> list[Any]:
@@ -463,6 +475,7 @@ async def _upload_prompt_file(harness: _Harness, content: bytes) -> UUID:
             mime_type="text/plain",
             created_by="user",
             session_operation_context=upload_context,
+            origin=UserRequest(),
         )
     return record.id
 
@@ -569,12 +582,22 @@ def _prompt_card_refused(_original: Any) -> Any:
     return writer
 
 
+def _prompt_requirement_consumed(_original: object) -> Callable[..., NoReturn]:
+    """Another owned refusal of the writer: the prompt card's requirement is no longer pending."""
+
+    def writer(*_args: object, **_kwargs: object) -> NoReturn:
+        raise InterpretationPlaceholderConsumedError("injected: the prompt review requirement is no longer pending")
+
+    return writer
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("fault", "status_code"),
     [
         pytest.param(_storage_fault, 500, id="storage_fault"),
         pytest.param(_prompt_card_refused, 409, id="prompt_card_refused_by_writer"),
+        pytest.param(_prompt_requirement_consumed, 409, id="prompt_requirement_consumed_by_writer"),
     ],
 )
 async def test_fault_while_recording_the_card_leaves_no_new_head(
@@ -585,12 +608,14 @@ async def test_fault_while_recording_the_card_leaves_no_new_head(
     await _compose_turn(harness, _change_substring)
     proposal = await _only_pending_proposal(harness, "change_substring")
 
-    with monkeypatch.context() as injected:
-        injected.setattr(
-            _RepositoryInterpretationMutations,
-            "create_or_reconcile_pending",
-            fault(_RepositoryInterpretationMutations.create_or_reconcile_pending),
-        )
+    writer = fault(_RepositoryInterpretationMutations.create_or_reconcile_pending)
+
+    def failing_writer(*args: Any, **kwargs: Any) -> Any:
+        entered()
+        return writer(*args, **kwargs)
+
+    with monkeypatch.context() as injected, require_stage_entry("create_or_reconcile_pending") as entered:
+        injected.setattr(_RepositoryInterpretationMutations, "create_or_reconcile_pending", failing_writer)
         failed = await _accept(harness, proposal.id)
 
     assert failed.status_code == status_code, failed.text
@@ -601,6 +626,68 @@ async def test_fault_while_recording_the_card_leaves_no_new_head(
     # Nothing was consumed: the same proposal accepts once the fault is gone.
     retried = await _accept(harness, proposal.id)
     assert retried.status_code == 200, retried.text
+    head = await harness.service.get_current_state(harness.session_id)
+    assert str(head.id) == retried.json()["committed_state_id"]
+    cards = await _pending_cards(harness)
+    assert _card_sites(cards) == [PROMPT_SITE]
+    assert cards[0].composition_state_id == head.id
+
+
+@pytest.mark.asyncio
+async def test_prompt_file_unverifiable_at_accept_is_a_conflict_and_leaves_no_new_head(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A prompt file whose bytes cannot be verified at accept makes its card stale: 409, nothing committed.
+
+    The session's custody read of the bound file fails, so the accept's
+    snapshot holds no verified bytes for it and the card writer itself
+    refuses the prompt card with ``PromptFileReviewStale``
+    (``_live_prompt_review_snapshot`` in the coordination repository). That
+    is the stale-file refusal every other route answers 409. The head and its
+    card are one transaction, so nothing is written, and the same proposal
+    accepts once the file reads again.
+
+    The failing read is injected; the test pins the route's answer to the
+    writer's refusal, not a reproduced production sequence.
+    """
+    harness = await _harness(tmp_path, monkeypatch, "explicit_approve")
+    await _compose_turn(harness, _wire_created_file)
+    proposal = await _only_pending_proposal(harness, "wire_blob_inline_ref")
+    original = _RepositoryInterpretationMutations.create_or_reconcile_pending
+    refusals: list[tuple[type[BaseException], type[BaseException] | None]] = []
+
+    def recording_writer(
+        mutations: _RepositoryInterpretationMutations,
+        command: SessionPendingInterpretationCommand,
+        validator: SessionPendingInterpretationValidator,
+    ) -> InterpretationEventRecord:
+        try:
+            return original(mutations, command, validator)
+        except BaseException as refusal:
+            cause = refusal.__cause__
+            refusals.append((type(refusal), type(cause) if cause is not None else None))
+            raise
+
+    def unreadable(_context: object, blob_id: UUID) -> NoReturn:
+        entered()
+        raise BlobNotFoundError(str(blob_id))
+
+    monkeypatch.setattr(_RepositoryInterpretationMutations, "create_or_reconcile_pending", recording_writer)
+    with monkeypatch.context() as injected, require_stage_entry("_inline_blob_read") as entered:
+        injected.setattr(harness.service, "_inline_blob_read", unreadable)
+        failed = await _accept(harness, proposal.id)
+
+    assert failed.status_code == 409, failed.text
+    # The refusal came from the real writer: the stale-file type, raised from
+    # the snapshot's refusal to hand over unverified bytes.
+    assert refusals == [(PromptFileReviewStale, InlineBlobNotAdmittedError)]
+    assert (await harness.service.get_current_state(harness.session_id)).id == harness.seed_state_id
+    assert (await _only_pending_proposal(harness, "wire_blob_inline_ref")).id == proposal.id
+    assert _event_rows(harness) == []
+
+    retried = await _accept(harness, proposal.id)
+    assert retried.status_code == 200, retried.text
+    assert refusals == [(PromptFileReviewStale, InlineBlobNotAdmittedError)]
     head = await harness.service.get_current_state(harness.session_id)
     assert str(head.id) == retried.json()["committed_state_id"]
     cards = await _pending_cards(harness)
@@ -718,8 +805,10 @@ async def test_review_tool_is_refused_for_a_row_inside_a_pending_proposal(tmp_pa
 
     assert seen["staged"]["data"]["status"] == "APPROVAL_REQUIRED"
     assert seen["review"] == {
+        "success": False,
+        "error_code": "semantic_rule",
         "error": "Tool 'request_interpretation_review' failed: 'affected_node_id' must be a pending llm_model_choice "
-        "interpretation requirement or placeholder, got missing pending llm_model_choice review site"
+        "interpretation requirement or placeholder, got missing pending llm_model_choice review site",
     }
     assert seen["resend"]["success"] is False
     assert [error["error_code"] for error in seen["resend"]["validation"]["errors"]] == ["approval_proposal_pending"]

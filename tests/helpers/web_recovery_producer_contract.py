@@ -134,8 +134,10 @@ CALL = """configure_required_executor_recovery(
 )"""
 
 APP_PREFIX = """
+from elspeth.web.managed_launch import admitted_web_settings
 configure_process_logging = settings is None
-resolved_settings = settings_from_env() if settings is None else settings
+admitted = admitted_web_settings(settings)
+resolved_settings = settings_from_env() if admitted is None else admitted
 instance_draining = threading.Event()
 watchdog_factory = create_process_watchdog if process_watchdog_factory is None else process_watchdog_factory
 watchdog = watchdog_factory(instance_draining)
@@ -151,8 +153,10 @@ finalizer_owner = ApplicationFinalizerOwner()
 APP_CONTRACT = """
 def create_app(settings: WebSettings | None = None, *, process_watchdog_factory: ProcessWatchdogFactory | None = None) -> FastAPI:
     global _FAILED_BOOTSTRAP_RECOVERY
+    from elspeth.web.managed_launch import admitted_web_settings
     configure_process_logging = settings is None
-    resolved_settings = settings_from_env() if settings is None else settings
+    admitted = admitted_web_settings(settings)
+    resolved_settings = settings_from_env() if admitted is None else admitted
     instance_draining = threading.Event()
     watchdog_factory = create_process_watchdog if process_watchdog_factory is None else process_watchdog_factory
     watchdog = watchdog_factory(instance_draining)
@@ -771,8 +775,12 @@ def recovery_cell_contract(units):
     if not body or not isinstance(body[0], ast.Global) or body[0].names != ["_FAILED_BOOTSTRAP_RECOVERY"]:
         return ["recovery caller scope contract changed"], frozenset(), frozenset()
     expected_prefix = ast.parse(APP_PREFIX).body
-    if [_dump(node) for node in body[1 : 1 + len(expected_prefix)]] != [_dump(node) for node in expected_prefix]:
+    prefix = body[1 : 1 + len(expected_prefix)]
+    if [_dump(node) for node in prefix] != [_dump(node) for node in expected_prefix]:
         return ["recovery caller retained constructor prefix changed"], frozenset(), frozenset()
+    # The exact prefix fixes both order and target uniqueness. Keep the live
+    # nodes for the source-origin and transfer checks below.
+    producers = {node.targets[0].id: node.value for node in prefix if isinstance(node, ast.Assign)}
     expected_call = ast.parse(CALL, mode="eval").body
     tries = [
         node
@@ -789,7 +797,7 @@ def recovery_cell_contract(units):
     protected_locals = {"instance_draining", "generation_unavailable", "finalizer_owner", "process_recovery", "watchdog"}
     allowed_stores = {
         id(target)
-        for statement in body[1 : 1 + len(expected_prefix)]
+        for statement in prefix
         if isinstance(statement, ast.Assign)
         for target in statement.targets
         if isinstance(target, ast.Name) and target.id in protected_locals
@@ -823,7 +831,7 @@ def recovery_cell_contract(units):
             and isinstance(parent, ast.Call)
             and isinstance(parent.func, ast.Name)
             and parent.func.id == "watchdog_factory"
-            and parent is body[5].value
+            and parent is producers["watchdog"]
         ):
             continue
         if (
@@ -847,10 +855,11 @@ def recovery_cell_contract(units):
         failures.append("recovery retained caller capability has unsupported transfer " + node.id)
     for node, expected in [
         (call.func, WORKER + ".configure_required_executor_recovery"),
-        (body[3].value.func, "threading.Event"),
-        (body[7].value.func, RECOVERY),
-        (body[8].value.func, "threading.Event"),
-        (body[9].value.func, OWNER),
+        (producers["admitted"].func, "elspeth.web.managed_launch.admitted_web_settings"),
+        (producers["instance_draining"].func, "threading.Event"),
+        (producers["process_recovery"].func, RECOVERY),
+        (producers["generation_unavailable"].func, "threading.Event"),
+        (producers["finalizer_owner"].func, OWNER),
     ]:
         if references.get(id(node)) != frozenset({expected}):
             failures.append("recovery caller constructor/call source origin changed " + expected)

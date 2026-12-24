@@ -20,28 +20,37 @@ from collections.abc import Mapping
 from copy import deepcopy
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
-from unittest.mock import AsyncMock
+from typing import Any, cast
+from unittest.mock import AsyncMock, Mock
 from uuid import UUID, uuid4
 
 import litellm
 import pytest
 import structlog
 from litellm.exceptions import APIError as LiteLLMAPIError
+from pydantic import SecretStr
 from sqlalchemy import func, select
 
-from elspeth.contracts.composer_progress import CONTEXT_BUDGET_PROVIDER_REFUSAL_DETAIL
+from elspeth.contracts.composer_messages import ComposerMessage, ToolResultMessage, lower_for_provider
+from elspeth.contracts.composer_planner_audit import ComposerPlannerCode
+from elspeth.contracts.composer_progress import CONTEXT_BUDGET_PROVIDER_REFUSAL_DETAIL, ComposerProgressReason
+from elspeth.contracts.composer_result_origin import ToolResultVariant
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.core.canonical import canonical_json, stable_hash
 from elspeth.plugins.infrastructure.manager import get_shared_plugin_manager
 from elspeth.web.auth.middleware import get_current_user
 from elspeth.web.auth.models import UserIdentity
+from elspeth.web.composer import hint_projection, pipeline_planner
+from elspeth.web.composer.audit_storage import redacted_tool_invocation_content_and_envelope
 from elspeth.web.composer.diagnostic_evidence import ComposerDiagnosticEvidence, diagnostic_evidence_identity
-from elspeth.web.composer.pipeline_planner import _PROSE_NUDGE_BUDGET
+from elspeth.web.composer.discovery_response import admit_discovery_result, serialize_admitted_discovery_result
+from elspeth.web.composer.pipeline_planner import _HATCH_TRANSCRIPT_HEADER, _RESPONSE_REREQUEST_BUDGET
 from elspeth.web.composer.progress import ComposerProgressRegistry
 from elspeth.web.composer.service import ComposerAvailability, ComposerServiceImpl
 from elspeth.web.composer.state import CompositionState, PipelineMetadata
+from elspeth.web.composer.visible_tool_event import VisibleToolEvent
 from elspeth.web.config import WebSettings
+from elspeth.web.coordination.contracts import FenceLossReason, SessionOperationFenceLost
 from elspeth.web.dependencies import create_catalog_service
 from elspeth.web.middleware.rate_limit import ComposerRateLimiter
 from elspeth.web.plugin_policy.availability import build_plugin_snapshot
@@ -54,6 +63,7 @@ from elspeth.web.sessions.models import (
     composition_proposals_table,
     composition_states_table,
 )
+from elspeth.web.sessions.protocol import CompositionStateData
 from elspeth.web.sessions.routes import create_session_router
 from elspeth.web.sessions.schema import initialize_session_schema
 from elspeth.web.sessions.service import SessionServiceImpl
@@ -62,7 +72,9 @@ from tests.fixtures.composer_fakes import StaticPluginSnapshotFactory
 from tests.fixtures.identities import ensure_test_identity, wire_test_pipeline_user_authority
 from tests.helpers.advisor_review import parse_advisor_publication_review
 from tests.helpers.composer_operations import install_composer_async_worker, settle_sync
+from tests.helpers.session_fences import fenced_operation_context
 from tests.unit.web._sync_asgi_client import SyncASGITestClient
+from tests.unit.web.composer.test_operation_outcome_persistence import _web_dispatch
 from tests.unit.web.sessions.session_test_authority import FencedSessionServiceHarness
 
 # Distinctive token planted in every scripted provider payload / error so the
@@ -127,7 +139,7 @@ class _Response:
 def _malformed_completion() -> Any:
     """An empty-reply overrun whose escape-hatch turn is also unusable.
 
-    Three empty no-tool-call replies exhaust the nudge budget and engage the escape
+    Empty no-tool-call replies exhaust the shared response budget and engage the escape
     hatch; the advisor then answers with malformed tool-call arguments, so the
     hatch is spent and the overrun's terminal MALFORMED_RESPONSE disposition
     stands. The malformed arguments carry the leak sentinel.
@@ -160,7 +172,7 @@ def _malformed_completion() -> Any:
             usage={"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15, "cost": 0.01},
         )
 
-    responses = [*(_empty_reply() for _ in range(_PROSE_NUDGE_BUDGET + 1)), _malformed_arguments()]
+    responses = [*(_empty_reply() for _ in range(_RESPONSE_REREQUEST_BUDGET + 1)), _malformed_arguments()]
 
     async def completion(**_kwargs: Any) -> _Response:
         return responses.pop(0)
@@ -219,9 +231,11 @@ def _build_app(
     completion: Any,
     *,
     pending_llm_review: bool = False,
+    composer_model: str = "test/planner",
     context_max_prompt_tokens: int = 200_000,
     planner_max_request_bytes: int = 960 * 1024,
     expose_provider_errors: bool = False,
+    configure_endpoint: bool = False,
 ) -> tuple[SyncASGITestClient, Any, SessionServiceImpl]:
     """Wire a minimal real FastAPI app whose composer is a real ComposerServiceImpl.
 
@@ -244,7 +258,9 @@ def _build_app(
 
     settings = WebSettings(
         data_dir=tmp_path,
-        composer_model="test/planner",
+        composer_model=composer_model,
+        composer_endpoint_base_url="https://example.test/v1" if configure_endpoint else None,
+        composer_endpoint_api_key=SecretStr(uuid4().hex) if configure_endpoint else None,
         composer_boot_probe_enabled=False,
         composer_prompt_guard_mode="debug-when-unconfigured",
         llm_profiles={
@@ -268,9 +284,10 @@ def _build_app(
 
     monkeypatch.setattr(
         "elspeth.web.composer.service.compute_availability",
-        lambda **_kwargs: ComposerAvailability(available=True, provider="test", model="test/planner", reason=None),
+        lambda **_kwargs: ComposerAvailability(available=True, provider=composer_model.split("/", 1)[0], model=composer_model, reason=None),
     )
-    monkeypatch.setattr("litellm.acompletion", completion)
+    if completion is not None:
+        monkeypatch.setattr("litellm.acompletion", completion)
 
     composer = ComposerServiceImpl.for_trained_operator(
         create_catalog_service(),
@@ -545,7 +562,7 @@ def _assert_withheld_prose_is_not_visible_or_replayed(client: SyncASGITestClient
     assert all_views.status_code == 200, all_views.text
     assert _PROVIDER_LEAK_SENTINEL not in all_views.text
     stored = asyncio.run(sessions.get_messages(UUID(session_id)))
-    assert _PROVIDER_LEAK_SENTINEL not in json.dumps(_composer_chat_history(stored))
+    assert _PROVIDER_LEAK_SENTINEL not in json.dumps(lower_for_provider(_composer_chat_history(stored)).messages)
 
 
 def _empty_state() -> CompositionState:
@@ -856,17 +873,17 @@ def test_complete_multi_clause_request_enters_empty_pipeline_planner(
         "expected_withheld_replies",
     ),
     [
-        # An empty (no-tool-call) reply is nudge-retried on its own bounded
+        # An empty (no-tool-call) reply is re-requested on the shared response
         # budget, the overrun engages the escape hatch, and the advisor's
         # malformed reply spends it — so every nudged attempt AND the hatch
         # call land as durable audit evidence alongside the terminal
         # MALFORMED_RESPONSE.
-        (_malformed_completion, 502, "invalid_provider_response", "MALFORMED_RESPONSE", _PROSE_NUDGE_BUDGET + 2, 0),
-        (_timeout_completion, 504, "provider_timeout", "TIMEOUT", 1, 0),
+        (_malformed_completion, 502, "invalid_provider_response", "malformed_response", _RESPONSE_REREQUEST_BUDGET + 2, 0),
+        (_timeout_completion, 504, "provider_timeout", "timeout", 1, 0),
         # LiteLLM API errors are the declared retryable provider failure, so
         # every configured physical attempt must be present in the audit.
-        (_provider_error_completion, 503, "provider_unavailable", "PROVIDER_ERROR", 3, 0),
-        (_cost_unavailable_completion, 503, "cost_unavailable", "COST_UNAVAILABLE", 1, 0),
+        (_provider_error_completion, 503, "provider_unavailable", "provider_error", 3, 0),
+        (_cost_unavailable_completion, 503, "cost_unavailable", "cost_unavailable", 1, 0),
     ],
     ids=["malformed", "timeout", "provider_error", "cost_unavailable"],
 )
@@ -926,8 +943,8 @@ def test_send_message_freeform_planner_failure_is_translated(
     assert len(_llm_audit_rows(engine)) == expected_llm_audit_rows
 
     # (d) refused prose and nonsensitive failure facts retain dedicated private custody.
-    expected_provider_failures = expected_llm_audit_rows if expected_planner_code in {"PROVIDER_ERROR", "TIMEOUT"} else 0
-    expected_failure_class = "TimeoutError" if expected_planner_code == "TIMEOUT" else "APIError"
+    expected_provider_failures = expected_llm_audit_rows if expected_planner_code in {"provider_error", "timeout"} else 0
+    expected_failure_class = "TimeoutError" if expected_planner_code == "timeout" else "APIError"
     _assert_no_sentinel_leak(
         engine,
         settled.final.text,
@@ -1022,6 +1039,402 @@ def test_send_message_freeform_planner_failure_is_translated(
         )
 
 
+def test_hatch_integrity_failure_is_publicly_static_and_session_can_continue_and_revert(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    canary = "sample hatch integrity detail 719"
+    fail_completion = _malformed_completion()
+    continue_completion = _conversational_completion()
+    following_turn = False
+
+    async def completion(**kwargs: Any) -> _Response:
+        if not following_turn:
+            return await fail_completion(**kwargs)
+        if "response_format" in kwargs:
+            return _Response(
+                choices=[
+                    _Choice(
+                        message=_Message(
+                            content=json.dumps(
+                                {
+                                    "verdict": "CLEAN",
+                                    "category": "other",
+                                    "steps": [],
+                                    "findings": "",
+                                    "note": None,
+                                    "publication_verdict": "ADMIT",
+                                }
+                            )
+                        )
+                    )
+                ],
+                usage={"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15, "cost": 0.01},
+            )
+        return await continue_completion(**kwargs)
+
+    hatch_projection = Mock(spec=hint_projection.project_hatch_transcript, side_effect=AuditIntegrityError(canary))
+    client, _engine, sessions = _build_app(tmp_path, monkeypatch, completion)
+    session = client.post("/api/sessions", json={"title": "Planner integrity recovery"})
+    assert session.status_code == 201, session.text
+    session_id = session.json()["id"]
+
+    async def seed_versions() -> tuple[str, str]:
+        version_ids = []
+        for name in ("Earlier checkpoint", "Current checkpoint"):
+            record = await sessions.save_composition_state(
+                UUID(session_id),
+                CompositionStateData(metadata_={"name": name, "description": ""}),
+                provenance="session_seed",
+            )
+            version_ids.append(str(record.id))
+        earlier_id, current_id = version_ids
+        return earlier_id, current_id
+
+    earlier_id, current_id = asyncio.run(seed_versions())
+    session_path = f"/api/sessions/{session_id}"
+    with monkeypatch.context() as hatch_patch:
+        hatch_patch.setattr(hint_projection, "project_hatch_transcript", hatch_projection)
+        failed = settle_sync(
+            client,
+            client.app,
+            path=f"{session_path}/messages",
+            body={"content": _EMPTY_INTENT, "operation_id": str(uuid4()), "state_id": current_id},
+        )
+
+    hatch_projection.assert_called_once()
+    status, body = failed.error()
+    assert failed.final.json()["status"] == "failed"
+    assert status == 500
+    assert body["error_type"] == "audit_integrity_error"
+    assert body["detail"] == "ELSPETH stopped before replying because it could not verify this session's audit trail."
+    assert canary not in failed.final.text
+
+    following_turn = True
+    following = settle_sync(
+        client,
+        client.app,
+        path=f"{session_path}/messages",
+        body={"content": "What is in this pipeline?", "operation_id": str(uuid4()), "state_id": current_id},
+    )
+    assert following.final.json()["status"] == "completed", following.final.text
+    assert following.result()["message"]["content"] == "No pipeline changes were requested."
+
+    reverted = client.post(f"{session_path}/state/revert", json={"operation_id": str(uuid4()), "state_id": earlier_id})
+    assert reverted.status_code == 200, reverted.text
+    restored = reverted.json()
+    assert restored["version"] == 3
+    assert restored["derived_from_state_id"] == earlier_id
+    assert restored["metadata"]["name"] == "Earlier checkpoint"
+
+
+def test_hatch_session_fence_loss_reaches_worker_as_lease_lapsed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fit_request = pipeline_planner._fit_planner_context_budget
+    hatch_attempts = 0
+
+    def fit_with_fence_loss(**kwargs: Any) -> Any:
+        nonlocal hatch_attempts
+        if kwargs["surface"] == "hatch":
+            hatch_attempts += 1
+            raise SessionOperationFenceLost(FenceLossReason.TOKEN_MISMATCH)
+        return fit_request(**kwargs)
+
+    monkeypatch.setattr(pipeline_planner, "_fit_planner_context_budget", fit_with_fence_loss)
+    client, _engine, _sessions = _build_app(tmp_path, monkeypatch, _malformed_completion())
+    created = client.post("/api/sessions", json={"title": "Planner session lease"})
+    assert created.status_code == 201, created.text
+    session_id = created.json()["id"]
+
+    settled = settle_sync(
+        client,
+        client.app,
+        path=f"/api/sessions/{session_id}/messages",
+        body={"content": _EMPTY_INTENT, "operation_id": str(uuid4())},
+    )
+
+    assert hatch_attempts == 1
+    assert settled.final.json()["status"] == "failed"
+    status, body = settled.error()
+    assert status == 503, settled.final.text
+    assert body["detail"]["error_type"] == "operation_failed"
+    assert body["detail"]["detail"] == (
+        "This request stopped because the server was too busy to keep its hold on the session. Reload to see what was saved, then resubmit."
+    )
+
+
+@pytest.mark.parametrize("stored_shape", ["earlier-release", "current", "invalid-variant"])
+def test_compose_turn_refuses_earlier_tool_history_and_projects_current_history(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    stored_shape: str,
+) -> None:
+    fail_completion = _malformed_completion()
+    ordinary_completion = _conversational_completion()
+    requests: list[dict[str, Any]] = []
+
+    async def completion(**kwargs: Any) -> _Response:
+        assert stored_shape != "earlier-release", "Earlier-release history must fail before provider dispatch"
+        if "response_format" in kwargs:
+            return _Response(
+                choices=[
+                    _Choice(
+                        message=_Message(
+                            content=json.dumps(
+                                {
+                                    "verdict": "CLEAN",
+                                    "category": "other",
+                                    "steps": [],
+                                    "findings": "",
+                                    "note": None,
+                                    "publication_verdict": "ADMIT",
+                                }
+                            )
+                        )
+                    )
+                ],
+                usage={"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15, "cost": 0.01},
+            )
+        requests.append(deepcopy(kwargs))
+        if len(requests) <= _RESPONSE_REREQUEST_BUDGET + 1:
+            return await fail_completion(**kwargs)
+        return await ordinary_completion(**kwargs)
+
+    client, engine, sessions = _build_app(tmp_path, monkeypatch, completion)
+    created = client.post("/api/sessions", json={"title": "Stored discovery evidence"})
+    assert created.status_code == 201, created.text
+    session_id = UUID(created.json()["id"])
+    path = f"/api/sessions/{session_id}/messages"
+
+    async def seed() -> tuple[str, str, str, list[dict[str, object]]]:
+        result, invocation = await _web_dispatch("get_plugin_schema")
+        content, envelope = redacted_tool_invocation_content_and_envelope(invocation)
+        selected = serialize_admitted_discovery_result(admit_discovery_result("get_plugin_schema", result))
+        with fenced_operation_context(engine, session_id) as context:
+            visible = VisibleToolEvent.capture(
+                context=context,
+                request_id=None,
+                tool_call_id=invocation.tool_call_id,
+                tool_name=invocation.tool_name,
+                received_arguments=invocation.arguments_canonical,
+                effective_arguments=invocation.arguments_canonical,
+                selected_result=selected,
+                result_variant=ToolResultVariant.COMPLETED,
+                display_arguments=envelope["invocation"]["arguments_canonical"],
+                display_result=content,
+            )
+            payload = json.loads(visible.payload_json)
+            selected_result = payload["selected_result"]
+            assert type(selected_result) is str
+            envelopes = [envelope, visible.to_envelope()]
+            row = await sessions.add_message(
+                session_id,
+                "audit",
+                content,
+                tool_calls=envelopes,
+                writer_principal="compose_loop",
+                session_operation_context=context,
+            )
+        if stored_shape == "earlier-release":
+            del envelope["invocation"]["result_variant"], envelope["invocation"]["display_result_variant"]
+            with engine.begin() as conn:
+                conn.execute(chat_messages_table.update().where(chat_messages_table.c.id == str(row.id)).values(tool_calls=envelopes))
+        elif stored_shape == "invalid-variant":
+            invalid = visible.to_envelope()
+            payload = json.loads(visible.payload_json)
+            payload["result_variant"] = "unknown"
+            serialized = json.dumps(payload, ensure_ascii=False)
+            invalid.update(payload_json=serialized, payload_hash=hashlib.sha256(serialized.encode()).hexdigest())
+            with engine.begin() as conn:
+                conn.execute(
+                    chat_messages_table.update().where(chat_messages_table.c.id == str(row.id)).values(tool_calls=[envelope, invalid])
+                )
+        return str(row.id), selected_result, content, envelopes
+
+    event_id, selected, display, envelopes = asyncio.run(seed())
+    settled = settle_sync(client, client.app, path=path, body={"content": _EMPTY_INTENT, "operation_id": str(uuid4())})
+    if stored_shape == "earlier-release":
+        assert settled.final.json()["status"] == "failed", settled.final.text
+        status, body = settled.error()
+        assert status == 409
+        assert body["detail"]["code"] == "session_conversation_earlier_release"
+        assert body["detail"]["message"] == (
+            "This session was recorded by an earlier release. Start a new session to continue in this release."
+        )
+        assert requests == []
+        return
+    if stored_shape == "invalid-variant":
+        status, body = settled.error()
+        assert status == 500 and body["error_type"] == "audit_integrity_error"
+        assert not any(
+            message["role"] == "user" and message["content"].startswith(_HATCH_TRANSCRIPT_HEADER)
+            for request in requests
+            for message in request["messages"]
+        )
+        return
+
+    assert settled.final.json()["status"] == "completed", settled.final.text
+    assert settled.result()["message"]["content"] == "No pipeline changes were requested."
+    assert len(requests) == _RESPONSE_REREQUEST_BUDGET + 2
+    hatch_request = requests[-1]
+    (hatch_message,) = (
+        message["content"]
+        for message in hatch_request["messages"]
+        if message["role"] == "user" and message["content"].startswith(_HATCH_TRANSCRIPT_HEADER)
+    )
+    packet = json.loads(hatch_message.removeprefix(_HATCH_TRANSCRIPT_HEADER))
+    (event,) = (event for event in packet["events"] if event["event_id"] == event_id)
+    assert event["tool_name"] == "get_plugin_schema"
+    (invocation,) = event["legacy_invocations"]
+    assert json.loads(invocation["arguments_canonical"]) == {"plugin_type": "source", "name": "csv"}
+    assert invocation["result_hash"] == hashlib.sha256(display.encode()).hexdigest()
+
+    def csv_hints(result: str) -> list[Any]:
+        card = json.loads(result)["data"]
+        assert card["name"] == "csv"
+        return card["composer_hints"]
+
+    offered = {tool["function"]["name"] for tool in hatch_request["tools"]}
+    assert "get_plugin_schema" in offered
+    selected_hints = csv_hints(selected)
+    excluded_hints = [hint for hint in selected_hints if not set(hint["requires_tools"]) <= offered]
+    assert excluded_hints
+    assert all(json.dumps(hint["text"], ensure_ascii=False)[1:-1] not in hatch_message for hint in excluded_hints)
+    with engine.connect() as conn:
+        stored = conn.execute(
+            select(chat_messages_table.c.content, chat_messages_table.c.tool_calls).where(chat_messages_table.c.id == event_id)
+        ).one()
+    assert stored.content == display
+    assert stored.tool_calls == envelopes
+
+    assert event["history_availability"] == "ordinary_visible_event_secret_redacted"
+    assert csv_hints(event["content"]) == [hint["text"] for hint in selected_hints if set(hint["requires_tools"]) <= offered]
+    assert invocation["result_canonical"] == display
+    canonical = json.loads(invocation["result_canonical"])
+    assert canonical["success"] is True
+    assert "_unknown_response" in canonical
+    assert "data" not in canonical
+
+
+@pytest.mark.parametrize("reader", ["hatch-transcript", "hatch-request-build", "advisor", "loop-request-build"])
+def test_stored_earlier_planner_schema_fails_the_turn_with_the_earlier_release_code(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reader: str
+) -> None:
+    from elspeth.contracts.composer_result_origin import ToolResultOrigin
+    from elspeth.contracts.prompt_guard import PromptGuardContentPart
+    from elspeth.web.composer import service as composer_service
+    from elspeth.web.composer.advisor_transcript import AdvisorVisibleTranscript
+    from tests.unit.web.composer.test_discovery_only_hint_projection import _earlier_planner_card
+
+    requests: list[dict[str, Any]] = []
+    empty = _malformed_completion()
+    conversational = _conversational_completion()
+
+    async def completion(**kwargs: Any) -> _Response:
+        requests.append(deepcopy(kwargs))
+        return cast(_Response, await (conversational if reader == "advisor" else empty)(**kwargs))
+
+    client, engine, sessions = _build_app(tmp_path, monkeypatch, completion)
+    created = client.post("/api/sessions", json={"title": "Stored planner schema"})
+    assert created.status_code == 201, created.text
+    session_id = UUID(created.json()["id"])
+
+    async def seed() -> None:
+        result, invocation = await _web_dispatch("get_plugin_schema")
+        content, envelope = redacted_tool_invocation_content_and_envelope(invocation)
+        selected = json.loads(serialize_admitted_discovery_result(admit_discovery_result("get_plugin_schema", result)))
+        assert selected["success"] is True
+        selected["data"] = _earlier_planner_card()
+        with fenced_operation_context(engine, session_id) as context:
+            event = VisibleToolEvent.capture(
+                context=context,
+                request_id=None,
+                tool_call_id=invocation.tool_call_id,
+                tool_name=invocation.tool_name,
+                received_arguments=envelope["invocation"]["arguments_canonical"],
+                effective_arguments=envelope["invocation"]["arguments_canonical"],
+                selected_result=json.dumps(selected),
+                result_variant=ToolResultVariant.PLANNER_SCHEMA,
+                display_arguments=envelope["invocation"]["arguments_canonical"],
+                display_result=content,
+                display_result_variant=ToolResultVariant.COMPLETED,
+            )
+            await sessions.add_message(
+                session_id,
+                "audit",
+                content,
+                tool_calls=[envelope, event.to_envelope()],
+                writer_principal="compose_loop",
+                session_operation_context=context,
+            )
+
+    asyncio.run(seed())
+    rebuilt_tool_rows: list[ToolResultMessage] = []
+
+    def rebuild_stored_tool_row(transcript: AdvisorVisibleTranscript) -> ToolResultMessage:
+        (event,) = [
+            event
+            for event in json.loads(transcript.provider_json)["events"]
+            if event["source"] == "persisted_session" and event.get("selected_variant") == "planner_schema"
+        ]
+        (invocation,) = event["legacy_invocations"]
+        return ToolResultMessage(
+            invocation["tool_call_id"],
+            event["content"],
+            (PromptGuardContentPart(event["content"]),),
+            ToolResultOrigin("get_plugin_schema", ToolResultVariant.PLANNER_SCHEMA),
+        )
+
+    if reader == "hatch-request-build":
+        # The real hatch transcript renders first. Carry its stored selected
+        # result as an attributed tool row for the later request-build reader,
+        # so the test exercises the exception handler around await call_model.
+        project_messages = hint_projection.project_request_messages
+
+        def retain_stored_as_message(transcript: AdvisorVisibleTranscript, _offered: frozenset[str]) -> AdvisorVisibleTranscript:
+            rebuilt_tool_rows.append(rebuild_stored_tool_row(transcript))
+            return transcript
+
+        def project_with_stored_tool(messages: list[ComposerMessage], offered: frozenset[str]) -> list[ComposerMessage]:
+            return project_messages([*messages, *rebuilt_tool_rows], offered)
+
+        monkeypatch.setattr(hint_projection, "project_hatch_transcript", retain_stored_as_message)
+        monkeypatch.setattr(hint_projection, "project_request_messages", project_with_stored_tool)
+    elif reader == "loop-request-build":
+        # Ordinary loop history omits stored tool rows. Use the same stored
+        # selected result to exercise the loop's in-request tool-row reader.
+        prepare_delivery = ComposerServiceImpl._prepare_primary_delivery
+
+        async def prepare_with_stored_tool(service: ComposerServiceImpl, **kwargs: Any) -> Any:
+            evidence = kwargs["turn_evidence"]
+            assert evidence is not None
+            row = rebuild_stored_tool_row(evidence.transcript.snapshot())
+            rebuilt_tool_rows.append(row)
+            return await prepare_delivery(service, **(kwargs | {"messages": [*kwargs["messages"], row]}))
+
+        monkeypatch.setattr(composer_service, "_state_is_structurally_empty", lambda _state: False)
+        monkeypatch.setattr(ComposerServiceImpl, "_prepare_primary_delivery", prepare_with_stored_tool)
+
+    settled = settle_sync(
+        client,
+        client.app,
+        path=f"/api/sessions/{session_id}/messages",
+        body={"content": _EMPTY_INTENT, "operation_id": str(uuid4())},
+    )
+    terminal = settled.final.json()
+    assert terminal["status"] == "failed", settled.final.text
+    assert terminal["error"]["http_status"] == 409
+    detail = terminal["error"]["body"]["detail"]
+    assert detail["code"] == "session_conversation_earlier_release"
+    assert detail["message"] == "This session was recorded by an earlier release. Start a new session to continue in this release."
+    expected_requests = {"advisor": 1, "loop-request-build": 0}
+    assert len(requests) == expected_requests.get(reader, _RESPONSE_REREQUEST_BUDGET + 1)
+    if reader in {"hatch-request-build", "loop-request-build"}:
+        assert len(rebuilt_tool_rows) == 1
+
+
 _CONTEXT_BUDGET_DETAIL = "This conversation is too large for the composer to continue. Start a new session, or shorten your request."
 
 
@@ -1054,7 +1467,7 @@ def test_send_message_planner_context_budget_refusal_names_its_cause_on_the_oper
     assert status == 422, settled.final.text
     assert detail["error_type"] == "composer_planner_failure"
     assert detail["failure_code"] == "context_budget_exceeded"
-    assert detail["planner_code"] == "CONTEXT_BUDGET_EXHAUSTED"
+    assert detail["planner_code"] == "context_budget_exhausted"
     assert detail["detail"] == _CONTEXT_BUDGET_DETAIL
     assert detail["detail_codes"] == ["context_ceiling_bytes", "largest_component_system"]
     provider.assert_not_awaited()
@@ -1094,8 +1507,271 @@ def test_send_message_planner_context_budget_refusal_names_its_cause_on_the_oper
 _PROVIDER_CAPACITY_DETAIL = CONTEXT_BUDGET_PROVIDER_REFUSAL_DETAIL
 
 
+@pytest.mark.parametrize("control", [False, True], ids=["refusal", "ascii-control"])
+@pytest.mark.usefixtures("clean_provider_environment")
+def test_openrouter_environment_header_refusal_on_real_turn(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, control: bool) -> None:
+    import httpx
+
+    marker = uuid4().hex
+    key = "OPENROUTER_API_KEY"
+    monkeypatch.setenv(key, "synthetic")  # secret-scan: allow-this-line
+    monkeypatch.setenv("OPENROUTER_API_BASE", "https://router.example.test/api/v1")
+    monkeypatch.setattr(litellm, "api_key", None)
+    monkeypatch.setattr(litellm, "openrouter_key", None)
+    monkeypatch.setattr(litellm, "api_base", None)
+    client, engine, _ = _build_app(tmp_path, monkeypatch, None, composer_model="openrouter/openai/gpt-4o-mini")
+    dispatched: list[bool] = []
+    builds: list[str] = []
+    encoding_markers: list[bool] = []
+    build = httpx.AsyncClient.build_request
+    transport_for_url = httpx.AsyncClient._transport_for_url
+
+    def record_build(self: httpx.AsyncClient, method: str, url: str | httpx.URL, **kwargs: Any) -> httpx.Request:
+        if httpx.URL(url).host == "router.example.test":
+            builds.append(method)
+        try:
+            return build(self, method, url, **kwargs)
+        except UnicodeEncodeError as error:
+            encoding_markers.append(marker in error.object)
+            raise
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        dispatched.append(request.headers.get("authorization") == f"Bearer {marker}")
+        return httpx.Response(401, json={"error": {"message": "Control response", "code": 401}})
+
+    def transport(self: httpx.AsyncClient, url: httpx.URL) -> httpx.AsyncBaseTransport:
+        selected = transport_for_url(self, url)
+        return selected if isinstance(selected, httpx.ASGITransport) else httpx.MockTransport(respond)
+
+    monkeypatch.setattr(httpx.AsyncClient, "build_request", record_build)
+    monkeypatch.setattr(httpx.AsyncClient, "_transport_for_url", transport)
+    session_id = client.post("/api/sessions", json={"title": "header admission"}).json()["id"]
+    gateway = pipeline_planner._litellm_acompletion
+    failures: list[Exception] = []
+
+    async def observed(**kwargs: Any) -> Any:
+        assert kwargs.get("api_key") is None
+        try:
+            return await gateway(**kwargs)
+        except Exception as exc:
+            failures.append(exc)
+            raise
+
+    monkeypatch.setattr(pipeline_planner, "_litellm_acompletion", observed)
+    monkeypatch.setenv(key, marker if control else marker + "é")
+    try:
+        settled = settle_sync(
+            client,
+            client.app,
+            path=f"/api/sessions/{session_id}/messages",
+            body={"content": _EMPTY_INTENT, "operation_id": str(uuid4()), "state_id": None},
+        )
+        if control:
+            assert builds and dispatched and all(dispatched)
+            return
+
+        with engine.connect() as conn:
+            rows = conn.execute(select(chat_messages_table)).all()
+            operations = conn.execute(select(composer_async_operations_table)).all()
+        calls = _llm_call_records(engine)
+        pending: list[BaseException] = list(failures)
+        seen: set[int] = set()
+        chain = []
+        while pending:
+            error = pending.pop()
+            if id(error) in seen:
+                continue
+            seen.add(id(error))
+            chain.append((error, str(error), error.args, vars(error)))
+            pending.extend(link for link in (error.__cause__, error.__context__) if link is not None)
+        evidence = {
+            "chain": repr(chain),
+            "messages": repr([tuple(row) for row in rows]),
+            "operations": repr([tuple(row) for row in operations]),
+            "calls": repr(calls),
+        }
+        marked = [name for name, data in evidence.items() if marker in data]
+        assert not marked, f"Unexpected marker {marker} in {marked} (request builds {builds}, encoding markers {encoding_markers})"
+        assert not builds and not encoding_markers and not dispatched
+        (operation,) = operations
+        assert operation.status == "failed"
+        (failure,) = failures
+        assert key in str(failure)
+        assert failure.__cause__ is failure.__context__ is None
+        status, body = settled.error()
+        assert status == 503 and body["detail"]["planner_code"] == "provider_error"
+        assert marker not in repr((body, settled.final.text))
+        (call,) = calls
+        assert call["call_id"] and call["status"] == "api_error"
+        assert call["error_class"] == "InvalidHTTPHeaderValue"
+        assert call["error_message"] == "Outbound HTTP header value rejected."
+        assert any(row.role == "user" and row.content == _EMPTY_INTENT for row in rows)
+        assert not any(
+            item.get("_kind") == "composer_diagnostic_evidence" and item["evidence"]["status"] == "provider_failure"
+            for row in rows
+            for item in row.tool_calls or ()
+        )
+    finally:
+        engine.dispose()
+
+
 def _llm_call_records(engine: Any) -> list[dict[str, Any]]:
     return [row.tool_calls[0]["call"] for row in _llm_audit_rows(engine)]
+
+
+@pytest.mark.usefixtures("clean_provider_environment")
+@pytest.mark.parametrize("route", ["messages", "recompose", "planner"])
+@pytest.mark.parametrize("failure", ["identity", "route"])
+def test_changed_provider_configuration_cancels_one_attempt_and_translates_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, route: str, failure: str
+) -> None:
+    provider = AsyncMock(spec=litellm.acompletion, side_effect=AssertionError("A cancelled attempt must not enter the SDK"))
+    client, engine, sessions = _build_app(
+        tmp_path, monkeypatch, provider, composer_model="azure/primary", configure_endpoint=True, expose_provider_errors=True
+    )
+    try:
+        if failure == "identity":
+            monkeypatch.setenv("AZURE_OPENAI_AD_TOKEN", _PROVIDER_LEAK_SENTINEL)
+        else:
+            monkeypatch.setattr(litellm, "get_llm_provider", lambda **_: ("primary", "openai", None, None))
+        session_id, status, body = _run_provider_failure_turn(client, sessions, tmp_path, route)
+        assert status == (503 if route == "planner" else 502), body
+        detail = body["detail"]
+        if route == "planner":
+            assert detail["error_type"] == "composer_planner_failure"
+            assert detail["planner_code"] == "provider_error"
+            [disposition] = _disposition_rows(engine)
+            assert disposition.tool_calls[0]["planner_code"] == "provider_error"
+        else:
+            assert detail["error_type"] == "llm_unavailable"
+            assert detail["detail"] == ("ProviderCredentialConflict" if failure == "identity" else "ProviderRouteMismatch")
+        assert "provider_detail" not in detail and "AZURE_OPENAI_AD_TOKEN" not in repr(body)
+        provider.assert_not_awaited()
+        assert _llm_call_records(engine) == []
+        rows = asyncio.run(sessions.get_messages(UUID(session_id), limit=None))
+        [cancelled] = [row for row in rows if row.role == "audit" and row.tool_calls is None]
+        assert json.loads(cancelled.content)["kind"] == "provider_attempt.cancelled_before_dispatch"
+        assert _PROVIDER_LEAK_SENTINEL not in repr((body, rows))
+    finally:
+        engine.dispose()
+
+
+def _run_provider_failure_turn(
+    client: SyncASGITestClient, sessions: SessionServiceImpl, tmp_path: Path, route: str
+) -> tuple[str, int, dict[str, Any]]:
+    session_id = client.post("/api/sessions", json={"title": "Provider response"}).json()["id"]
+    state_id = None
+    if route != "planner":
+        # An existing graph exercises the primary model without the empty-graph planner.
+        source_dir = tmp_path / "blobs" / session_id
+        source_dir.mkdir(parents=True)
+        (source_dir / "input.csv").write_text("name\nAlice\n", encoding="utf-8")
+        saved = asyncio.run(
+            sessions.save_composition_state(
+                UUID(session_id),
+                CompositionStateData(
+                    sources={
+                        "source": {
+                            "plugin": "csv",
+                            "on_success": "rows",
+                            "on_validation_failure": "discard",
+                            "options": {"path": str(source_dir / "input.csv"), "schema": {"mode": "observed"}},
+                        }
+                    },
+                    metadata_={"name": "Current", "description": ""},
+                ),
+                provenance="session_seed",
+            )
+        )
+        state_id = str(saved.id)
+    body: dict[str, Any] = {"operation_id": str(uuid4()), "state_id": state_id}
+    if route == "recompose":
+        user = asyncio.run(sessions.add_message(UUID(session_id), "user", _EMPTY_INTENT, writer_principal="route_user_message"))
+        body["expected_user_message_id"] = str(user.id)
+    else:
+        body["content"] = _EMPTY_INTENT
+    endpoint = "recompose" if route == "recompose" else "messages"
+    settled = settle_sync(client, client.app, path=f"/api/sessions/{session_id}/{endpoint}", body=body)
+    status, payload = settled.error()
+    return session_id, status, payload
+
+
+@pytest.mark.usefixtures("clean_provider_environment")
+@pytest.mark.parametrize("route", ["messages", "recompose"])
+@pytest.mark.parametrize("failure", ["transport", "header", "ordinary"])
+def test_primary_provider_failure_has_one_durable_receipt_and_safe_outcome(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, route: str, failure: str
+) -> None:
+    import httpx
+    from openai import APIConnectionError
+
+    async def dispatch(**kwargs: object) -> None:
+        if failure == "ordinary":
+            raise ValueError("ordinary callback error")
+        if failure == "transport":
+            raise APIConnectionError(request=httpx.Request("POST", "https://example.invalid")) from httpx.LocalProtocolError(
+                _PROVIDER_LEAK_SENTINEL
+            )
+        pytest.fail("header refusal reached the SDK")
+
+    provider = AsyncMock(spec=litellm.acompletion, side_effect=dispatch)
+    client, engine, sessions = _build_app(tmp_path, monkeypatch, provider, composer_model="openai/gpt-4o", expose_provider_errors=True)
+    try:
+        if failure == "header":
+            monkeypatch.setenv("OPENAI_ORG_ID", _PROVIDER_LEAK_SENTINEL + "é")
+        session_id, status, body = _run_provider_failure_turn(client, sessions, tmp_path, route)
+        assert status == (500 if failure == "ordinary" else 502), body
+        expected = {"transport": "ProviderTransportEncodingFailure", "header": "InvalidHTTPHeaderValue", "ordinary": "ValueError"}
+        assert provider.await_count == (0 if failure == "header" else 1)
+        [call] = _llm_call_records(engine)
+        assert call["status"] == "api_error" and call["error_class"] == expected[failure]
+        assert call["call_id"]
+        assert not _disposition_rows(engine)
+        if failure == "ordinary":
+            assert body["detail"]["error_type"] == "operation_failed"
+        else:
+            assert body["detail"]["error_type"] == "llm_unavailable"
+            assert body["detail"]["detail"] == expected[failure]
+            assert "provider_detail" not in body["detail"]
+            progress = client.get(f"/api/sessions/{session_id}/composer-progress").json()
+            assert progress["phase"] == "failed" and progress["reason"] == "provider_unavailable"
+        assert _PROVIDER_LEAK_SENTINEL not in repr((body, call))
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.usefixtures("clean_provider_environment")
+def test_planner_transport_encoding_failure(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    provider = AsyncMock(spec=litellm.acompletion, side_effect=UnicodeEncodeError("utf-8", "\ud800", 0, 1, _PROVIDER_LEAK_SENTINEL))
+    client, engine, _ = _build_app(tmp_path, monkeypatch, provider)
+    try:
+        session_id = client.post("/api/sessions", json={"title": "Planner transport"}).json()["id"]
+        settled = settle_sync(
+            client,
+            client.app,
+            path=f"/api/sessions/{session_id}/messages",
+            body={"content": _EMPTY_INTENT, "operation_id": str(uuid4()), "state_id": None},
+        )
+        status, body = settled.error()
+        assert status == 503 and body["detail"]["planner_code"] == "provider_error"
+        provider.assert_awaited_once()
+        (call,) = _llm_call_records(engine)
+        assert call["status"] == "api_error" and call["error_class"] == "ProviderTransportEncodingFailure"
+        assert call["error_message"] == "Provider request encoding or framing failed."
+        with engine.connect() as conn:
+            rows = conn.execute(select(chat_messages_table)).all()
+        assert _PROVIDER_LEAK_SENTINEL not in repr((body, settled.final.text, [tuple(row) for row in rows]))
+        receipts = {
+            item["evidence"]["status"]: item["evidence"]
+            for row in rows
+            for item in row.tool_calls or ()
+            if item.get("_kind") == "composer_diagnostic_evidence" and item["evidence"]["tool_call_id"] == call["call_id"]
+        }
+        assert receipts["provider_request"]["arguments"]["disposition"] == "retained"
+        graph = json.loads(receipts["provider_failure"]["result"]["content"])
+        assert graph["nodes"][0] == {"class": "builtins.UnicodeEncodeError", "id": 0, "relation": "exception"}
+    finally:
+        engine.dispose()
 
 
 def test_send_message_planner_request_over_the_token_estimate_is_sent_and_its_record_says_so(
@@ -1129,7 +1805,7 @@ def test_send_message_planner_request_over_the_token_estimate_is_sent_and_its_re
     status, body = settled.error()
     assert status == 503, settled.final.text
     assert body["detail"]["failure_code"] == "provider_unavailable"
-    assert body["detail"]["planner_code"] == "PROVIDER_ERROR"
+    assert body["detail"]["planner_code"] == "provider_error"
     assert provider.await_count == 1
     (call,) = _llm_call_records(engine)
     assert call["status"] == "bad_request_error"
@@ -1189,7 +1865,7 @@ def test_send_message_planner_gateway_length_rejection_is_the_provider_size_refu
     assert status == 422, settled.final.text
     assert detail["error_type"] == "composer_planner_failure"
     assert detail["failure_code"] == "context_budget_exceeded"
-    assert detail["planner_code"] == "CONTEXT_BUDGET_EXHAUSTED"
+    assert detail["planner_code"] == "context_budget_exhausted"
     assert detail["detail"] == _PROVIDER_CAPACITY_DETAIL
     assert detail["detail_codes"][0] == "context_ceiling_provider"
     assert "provider_detail" not in detail
@@ -1223,12 +1899,14 @@ def test_send_message_planner_gateway_length_rejection_is_the_provider_size_refu
 @pytest.mark.parametrize(
     ("code", "detail_codes"),
     [
-        ("CONTEXT_BUDGET_EXHAUSTED", ("context_ceiling_tokens", "largest_component_request")),
-        ("CONTEXT_BUDGET_EXHAUSTED", ("context_ceiling_bytes", "largest_component_transcript")),
-        ("REQUEST_BYTES_EXHAUSTED", ()),
+        (ComposerPlannerCode.CONTEXT_BUDGET_EXHAUSTED, ("context_ceiling_tokens", "largest_component_request")),
+        (ComposerPlannerCode.CONTEXT_BUDGET_EXHAUSTED, ("context_ceiling_bytes", "largest_component_transcript")),
+        (ComposerPlannerCode.REQUEST_BYTES_EXHAUSTED, ()),
     ],
 )
-def test_planner_context_budget_refusals_translate_to_context_budget_exceeded(code: str, detail_codes: tuple[str, ...]) -> None:
+def test_planner_context_budget_refusals_translate_to_context_budget_exceeded(
+    code: ComposerPlannerCode, detail_codes: tuple[str, ...]
+) -> None:
     from elspeth.web.composer.pipeline_planner import PipelinePlannerError
     from elspeth.web.sessions.routes._helpers import (
         _FREEFORM_PLANNER_FAILURE_HTTP,
@@ -1241,7 +1919,7 @@ def test_planner_context_budget_refusals_translate_to_context_budget_exceeded(co
     assert _freeform_planner_failure_code(exc) == "context_budget_exceeded"
     # 422, the status of the compose loop's refusal of the same condition.
     assert _FREEFORM_PLANNER_FAILURE_HTTP["context_budget_exceeded"] == (422, _CONTEXT_BUDGET_DETAIL)
-    assert freeform_planner_progress_reason(code) == "context_budget_exceeded"
+    assert freeform_planner_progress_reason(exc.code) == "context_budget_exceeded"
 
 
 def test_recompose_freeform_planner_failure_is_translated(
@@ -1290,87 +1968,65 @@ def test_recompose_freeform_planner_failure_is_translated(
     assert _PROVIDER_LEAK_SENTINEL not in captured.out + captured.err + caplog.text
 
 
-# Every ``code=`` value raised by PipelinePlannerError in pipeline_planner.py.
-# Keeping this explicit (rather than deriving) makes a newly-added planner code
-# fail loudly here until both surfaces classify it.
-_ALL_PLANNER_CODES = (
-    "COMPLETION_TOKENS_EXCEEDED",
-    "COMPOSITION_EXHAUSTED",
-    "CONTEXT_BUDGET_EXHAUSTED",
-    "COST_CAP_EXCEEDED",
-    "COST_UNAVAILABLE",
-    "DECLINED",
-    "DISCOVERY_CYCLE",
-    "DISCOVERY_EXHAUSTED",
-    "DISCOVERY_ONLY",
-    "MALFORMED_RESPONSE",
-    "PROVIDER_CALLS_EXHAUSTED",
-    "PROVIDER_ERROR",
-    "REPAIR_EXHAUSTED",
-    "REQUEST_BYTES_EXHAUSTED",
-    "RESPONSE_TRUNCATED",
-    "TIMEOUT",
-    "TOOL_CALLS_EXHAUSTED",
-    "VALIDATION_FAILED",
-)
+# Independent expectations for progress reason, HTTP failure code, and HTTP status.
+# The enum drives the cases, so a new code must be classified explicitly here.
+_EXPECTED_SURFACE_CLASSIFICATIONS: dict[ComposerPlannerCode, tuple[ComposerProgressReason, str, int]] = {
+    ComposerPlannerCode.CANDIDATE_CONSTRUCTION_ERROR: ("provider_unavailable", "operation_failed", 500),
+    ComposerPlannerCode.COMPLETION_TOKENS_EXCEEDED: ("provider_unavailable", "invalid_provider_response", 502),
+    ComposerPlannerCode.COMPOSITION_EXHAUSTED: ("convergence_composition_budget", "invalid_provider_response", 502),
+    ComposerPlannerCode.CONTEXT_BUDGET_EXHAUSTED: ("context_budget_exceeded", "context_budget_exceeded", 422),
+    ComposerPlannerCode.COST_CAP_EXCEEDED: ("provider_unavailable", "operation_failed", 500),
+    ComposerPlannerCode.COST_UNAVAILABLE: ("service_setup_failed", "cost_unavailable", 503),
+    ComposerPlannerCode.DECLINED: ("provider_unavailable", "operation_failed", 500),
+    ComposerPlannerCode.DISCOVERY_CYCLE: ("provider_unavailable", "invalid_provider_response", 502),
+    ComposerPlannerCode.DISCOVERY_EXHAUSTED: ("convergence_discovery_budget", "invalid_provider_response", 502),
+    ComposerPlannerCode.DISCOVERY_NO_GAIN: ("provider_unavailable", "operation_failed", 500),
+    ComposerPlannerCode.MALFORMED_RESPONSE: ("provider_unavailable", "invalid_provider_response", 502),
+    ComposerPlannerCode.PROSE_REPLY: ("provider_unavailable", "operation_failed", 500),
+    ComposerPlannerCode.PROVIDER_CALLS_EXHAUSTED: ("provider_unavailable", "invalid_provider_response", 502),
+    ComposerPlannerCode.PROVIDER_ERROR: ("provider_unavailable", "provider_unavailable", 503),
+    ComposerPlannerCode.REPAIR_BLIND_REPEAT: ("provider_unavailable", "operation_failed", 500),
+    ComposerPlannerCode.REPAIR_EXHAUSTED: ("planner_repair_exhausted", "planner_repair_exhausted", 500),
+    ComposerPlannerCode.REQUEST_BYTES_EXHAUSTED: ("context_budget_exceeded", "context_budget_exceeded", 422),
+    ComposerPlannerCode.RESPONSE_TRUNCATED: ("provider_unavailable", "invalid_provider_response", 502),
+    ComposerPlannerCode.TIMEOUT: ("convergence_wall_clock_timeout", "provider_timeout", 504),
+    ComposerPlannerCode.TOOL_CALLS_EXHAUSTED: ("tool_call_cap_exceeded", "invalid_provider_response", 502),
+    ComposerPlannerCode.VALIDATION_FAILED: ("provider_unavailable", "invalid_provider_response", 502),
+}
 
 
-def test_freeform_progress_reason_stops_blaming_the_provider_for_planner_faults() -> None:
-    """The freeform failed-progress event hardcoded ``provider_unavailable`` for EVERY planner code.
-
-    ``ComposerProgressReason`` already carries the codes this needs — ``planner_repair_exhausted``
-    exists verbatim to distinguish planner faults from provider faults. A discovery-budget exhaustion, a tool-call
-    cap, and a genuine provider outage were one indistinguishable reason on this surface. That is what
-    ``/composer-progress`` reports, which is the terminal a client reads when its request is cut
-    (elspeth-ad5628ecda).
-    """
+@pytest.mark.parametrize("code", tuple(ComposerPlannerCode))
+def test_freeform_progress_reason_preserves_planner_failure_classification(code: ComposerPlannerCode) -> None:
     from elspeth.web.sessions.routes._helpers import freeform_planner_progress_reason
 
-    planner_owned = {
-        "REPAIR_EXHAUSTED": "planner_repair_exhausted",
-        "COMPOSITION_EXHAUSTED": "convergence_composition_budget",
-        "DISCOVERY_EXHAUSTED": "convergence_discovery_budget",
-        "TOOL_CALLS_EXHAUSTED": "tool_call_cap_exceeded",
-        "TIMEOUT": "convergence_wall_clock_timeout",
-    }
-    for code, expected in planner_owned.items():
-        assert freeform_planner_progress_reason(code) == expected, code
-
-    # A genuine upstream fault still names the provider — the fix is attribution, not avoidance.
-    assert freeform_planner_progress_reason("PROVIDER_ERROR") == "provider_unavailable"
-    assert freeform_planner_progress_reason("MALFORMED_RESPONSE") == "provider_unavailable"
-
-    # Total over the live corpus: every code resolves to a member of the closed vocabulary.
-    from typing import get_args
-
-    from elspeth.contracts.composer_progress import ComposerProgressReason
-
-    allowed = set(get_args(ComposerProgressReason.__value__))
-    for code in _ALL_PLANNER_CODES:
-        assert freeform_planner_progress_reason(code) in allowed, code
+    assert code in _EXPECTED_SURFACE_CLASSIFICATIONS, f"classify the HTTP and progress surfaces for {code}"
+    expected_reason, _, _ = _EXPECTED_SURFACE_CLASSIFICATIONS[code]
+    assert freeform_planner_progress_reason(code.value) == expected_reason
 
 
 # The detail-code shapes a rejection can carry. ``policy_blocked`` is keyed on
 # THIS axis, not on the planner code, so test the full cross product.
-_DETAIL_CODE_CASES: tuple[tuple[str, ...], ...] = (
+_DETAIL_CODE_CASES: tuple[tuple[tuple[str, ...], bool], ...] = (
     # Non-rejection failure (timeout, provider error): no codes at all.
-    (),
+    ((), False),
     # Ordinary wiring rejection — must NOT read as a policy refusal.
-    ("interpretation_review_contract_unsatisfied",),
-    ("plugin_options_invalid", "schema_contract_violation"),
+    (("interpretation_review_contract_unsatisfied",), False),
+    (("plugin_options_invalid", "schema_contract_violation"), False),
     # Categorical deployment-policy refusals, from each of the two producing
     # seams (the authoritative source gate and the plugin snapshot).
-    ("aws_s3_source_not_allowed",),
-    ("plugin_not_allowed_on_web",),
+    (("aws_s3_source_not_allowed",), True),
+    (("plugin_not_allowed_on_web",), True),
     # A policy refusal alongside ordinary wiring noise: the policy code wins,
     # because no repair to the wiring can clear it.
-    ("plugin_options_invalid", "aws_s3_source_not_allowed"),
+    (("plugin_options_invalid", "aws_s3_source_not_allowed"), True),
 )
 
 
-@pytest.mark.parametrize("code", _ALL_PLANNER_CODES)
-@pytest.mark.parametrize("detail_codes", _DETAIL_CODE_CASES)
-def test_policy_detail_codes_decide_policy_blocked(code: str, detail_codes: tuple[str, ...]) -> None:
+@pytest.mark.parametrize("code", tuple(ComposerPlannerCode))
+@pytest.mark.parametrize(("detail_codes", "policy_blocked"), _DETAIL_CODE_CASES)
+def test_freeform_failure_http_envelope_respects_policy_precedence(
+    code: ComposerPlannerCode, detail_codes: tuple[str, ...], policy_blocked: bool
+) -> None:
     """A categorical policy refusal is permanent under EVERY planner code.
 
     The observed failure surfaced as ``VALIDATION_FAILED`` (the server-derived
@@ -1380,27 +2036,19 @@ def test_policy_detail_codes_decide_policy_blocked(code: str, detail_codes: tupl
     wiring rejection must NOT be promoted to a policy refusal.
     """
     from elspeth.web.composer.pipeline_planner import PipelinePlannerError
-    from elspeth.web.sessions.routes._helpers import PLANNER_POLICY_DETAIL_CODES, _freeform_planner_failure_code
-
-    exc = PipelinePlannerError("planner failure", code=code, detail_codes=detail_codes)
-    expected_policy = any(detail in PLANNER_POLICY_DETAIL_CODES for detail in detail_codes)
-
-    assert (_freeform_planner_failure_code(exc) == "policy_blocked") is expected_policy
-
-
-def test_every_reachable_failure_code_has_an_http_envelope() -> None:
-    """Every planner classification must have a safe HTTP envelope."""
-    from elspeth.web.composer.pipeline_planner import PipelinePlannerError
     from elspeth.web.sessions.routes._helpers import _FREEFORM_PLANNER_FAILURE_HTTP, _freeform_planner_failure_code
 
-    reachable: set[str] = set()
-    for code in _ALL_PLANNER_CODES:
-        for detail_codes in _DETAIL_CODE_CASES:
-            exc = PipelinePlannerError("planner failure", code=code, detail_codes=detail_codes)
-            reachable.add(_freeform_planner_failure_code(exc))
+    assert code in _EXPECTED_SURFACE_CLASSIFICATIONS, f"classify the HTTP and progress surfaces for {code}"
+    _, expected_failure, expected_status = _EXPECTED_SURFACE_CLASSIFICATIONS[code]
+    if policy_blocked:
+        expected_failure, expected_status = "policy_blocked", 422
+    exc = PipelinePlannerError("planner failure", code=code, detail_codes=detail_codes)
 
-    assert "policy_blocked" in reachable
-    assert reachable <= set(_FREEFORM_PLANNER_FAILURE_HTTP)
+    actual_failure = _freeform_planner_failure_code(exc)
+    assert actual_failure == expected_failure
+    status, safe_detail = _FREEFORM_PLANNER_FAILURE_HTTP[actual_failure]
+    assert status == expected_status
+    assert safe_detail
 
 
 def test_freeform_policy_blocked_copy_blames_neither_provider_nor_operation_id() -> None:
@@ -1669,7 +2317,8 @@ def test_send_message_ordinary_turn_natural_decline_is_a_normal_assistant_messag
     assert len(assistant_rows) == (1 if publication_verdict == "ADMIT" else 0)
     visible = client.get(f"/api/sessions/{session_id}/messages")
     assert visible.status_code == 200, visible.text
-    replay = json.dumps(_composer_chat_history(asyncio.run(sessions.get_messages(UUID(session_id)))))
+    history = _composer_chat_history(asyncio.run(sessions.get_messages(UUID(session_id))))
+    replay = json.dumps(lower_for_provider(history).messages)
     if publication_verdict == "WITHHOLD":
         assert _DECLINE_TEXT not in visible.text and _DECLINE_TEXT not in replay
         withheld = [
@@ -1817,7 +2466,6 @@ def test_freeform_auto_commit_surfaces_interpretation_reviews(
         token_usage_ledger_table,
     )
     from elspeth.web.sessions.pending_interpretation import _interpretation_hash_domain_v2
-    from elspeth.web.sessions.protocol import CompositionStateData
 
     # This test scripts only the physical planner SDK boundary. No provider
     # bootstrap, credential discovery, socket connect, or row execution is
@@ -2005,7 +2653,6 @@ def test_freeform_auto_commit_surfaces_interpretation_reviews(
                     outputs=[
                         {
                             "name": "rows",
-                            "sink_name": "rows",
                             "plugin": "json",
                             "on_write_failure": "discard",
                             "options": {

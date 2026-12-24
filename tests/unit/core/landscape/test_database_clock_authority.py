@@ -15,6 +15,7 @@ database's timestamp may cross the adapter boundary into the other.
 from __future__ import annotations
 
 import ast
+import copy
 import hashlib
 import importlib
 import inspect
@@ -29,7 +30,6 @@ from typing import Any
 import pytest
 
 from elspeth_lints.core.ast_dump import stable_ast_dump
-from tests.fixtures.audit_hashing import fake_sha256
 from tests.fixtures.landscape import leader_coordination_token
 from tests.helpers.tree_gate import iter_gate_files
 
@@ -63,7 +63,9 @@ _CLOCK_AUTHORITY_VERBS = frozenset(
         "peer_active_leases",
         "recover_expired_leases",
         "register_run_leader_on",
+        "renew_export_leadership",
         "release_seat",
+        "require_leader_fence_on",
         "takeover_expired",
         "verify_and_extend_leader_fence",
         "worker_heartbeat",
@@ -189,7 +191,14 @@ _AUTHORITY_SCOPE_PREFIXES = (
 # RunCoordinationRepository.live_leader admitted (a delegation facade over
 # seat_holder; no clock read of its own): 0449862b… → the value below, +1
 # identity. Re-derived by RUNNING the gate.
-_CLOCK_BOUNDARY_DIGEST = "930ed753d27e851444728c45e7a6ebeb0878280cff6484f710f16d8a9f1f08f1"
+# Coalesce failure settlement opens a fenced leader transaction to record
+# member holds and terminal outcomes together.
+# Export renewal, its live-seat predicate, fresh readback and the four
+# transaction callbacks that consume that readback.
+# Scheduler discovery and rotation preparation use their own decision clocks.
+# SinkEffectLifecycle.reopen_plan opens one fenced_leader_transaction: 68dc30ac… → the
+# value below, +1 identity. Re-derived by RUNNING the gate.
+_CLOCK_BOUNDARY_DIGEST = "173c8f2434dbcc24d7b3aad1d87d4bb4deaa95e8fd5959f00887ddfec290a934"
 
 
 def _name_has_clock_marker(name: str) -> bool:
@@ -300,6 +309,7 @@ _REVIEWED_CLOCK_BOUNDARY_IDENTITIES = frozenset(
         ("src/elspeth/core/landscape/execution/sink_effect_lifecycle.py", "SinkEffectLifecycle.heartbeat_lease"),
         ("src/elspeth/core/landscape/execution/sink_effect_lifecycle.py", "SinkEffectLifecycle.mark_response_lost"),
         ("src/elspeth/core/landscape/execution/sink_effect_lifecycle.py", "SinkEffectLifecycle.record_attempt_result"),
+        ("src/elspeth/core/landscape/execution/sink_effect_lifecycle.py", "SinkEffectLifecycle.reopen_plan"),
         ("src/elspeth/core/landscape/execution/sink_effect_lifecycle.py", "SinkEffectLifecycle.takeover_expired"),
         ("src/elspeth/core/landscape/execution/sink_effect_reservation.py", "SinkEffectReservation._reserve_export"),
         ("src/elspeth/core/landscape/execution/sink_effect_reservation.py", "SinkEffectReservation.reserve"),
@@ -310,6 +320,7 @@ _REVIEWED_CLOCK_BOUNDARY_IDENTITIES = frozenset(
         ("src/elspeth/core/landscape/execution/source_completion_recovery.py", "SourceCompletionReconciler.reconcile"),
         ("src/elspeth/core/landscape/execution_repository.py", "ExecutionRepository.complete_aggregation_failure"),
         ("src/elspeth/core/landscape/execution_repository.py", "ExecutionRepository.complete_aggregation_result"),
+        ("src/elspeth/core/landscape/execution_repository.py", "ExecutionRepository.complete_coalesce_failure"),
         ("src/elspeth/core/landscape/execution_repository.py", "ExecutionRepository.complete_collector_failure"),
         ("src/elspeth/core/landscape/reproducibility.py", "update_grade_after_purge"),
         ("src/elspeth/core/landscape/run_coordination_repository.py", "RunCoordinationRepository._acquire_terminal_leadership_on"),
@@ -317,6 +328,16 @@ _REVIEWED_CLOCK_BOUNDARY_IDENTITIES = frozenset(
         ("src/elspeth/core/landscape/run_coordination_repository.py", "RunCoordinationRepository._finalize_follower_admission_on"),
         ("src/elspeth/core/landscape/run_coordination_repository.py", "RunCoordinationRepository._finalize_leader_registration_on"),
         ("src/elspeth/core/landscape/run_coordination_repository.py", "RunCoordinationRepository._insert_worker_row"),
+        ("src/elspeth/core/landscape/run_coordination_repository.py", "RunCoordinationRepository.acquire_export_leadership.confirm"),
+        (
+            "src/elspeth/core/landscape/run_coordination_repository.py",
+            "RunCoordinationRepository.acquire_reconciliation_leadership.confirm",
+        ),
+        ("src/elspeth/core/landscape/run_coordination_repository.py", "RunCoordinationRepository.acquire_run_leadership.confirm"),
+        ("src/elspeth/core/landscape/run_coordination_repository.py", "RunCoordinationRepository.renew_export_leadership"),
+        ("src/elspeth/core/landscape/run_coordination_repository.py", "RunCoordinationRepository.renew_export_leadership.confirm"),
+        ("src/elspeth/core/landscape/run_coordination_repository.py", "_confirmed_seat"),
+        ("src/elspeth/core/landscape/run_coordination_repository.py", "_live_export"),
         ("src/elspeth/core/landscape/run_coordination_repository.py", "RunCoordinationRepository.acquire_export_leadership"),
         ("src/elspeth/core/landscape/run_coordination_repository.py", "RunCoordinationRepository.acquire_run_leadership"),
         ("src/elspeth/core/landscape/run_coordination_repository.py", "RunCoordinationRepository.admit_follower"),
@@ -329,6 +350,7 @@ _REVIEWED_CLOCK_BOUNDARY_IDENTITIES = frozenset(
         ("src/elspeth/core/landscape/run_coordination_repository.py", "RunCoordinationRepository.worker_heartbeat"),
         ("src/elspeth/core/landscape/run_coordination_repository.py", "_renew_leader_deadline_on"),
         ("src/elspeth/core/landscape/run_coordination_repository.py", "fenced_leader_transaction"),
+        ("src/elspeth/core/landscape/run_coordination_repository.py", "require_leader_fence_on"),
         ("src/elspeth/core/landscape/run_coordination_repository.py", "verify_and_extend_leader_fence"),
         ("src/elspeth/core/landscape/run_lifecycle_repository.py", "RunLifecycleRepository.complete_run"),
         ("src/elspeth/core/landscape/run_lifecycle_repository.py", "RunLifecycleRepository.finalize_run"),
@@ -367,7 +389,10 @@ _REVIEWED_CLOCK_BOUNDARY_IDENTITIES = frozenset(
         ("src/elspeth/core/landscape/scheduler/fencing.py", "fenced_write"),
         ("src/elspeth/core/landscape/scheduler/group_losses.py", "GroupLossRepository.adopt_group_losses"),
         ("src/elspeth/core/landscape/scheduler/group_losses.py", "GroupLossRepository.stage_escalation_loss"),
+        ("src/elspeth/core/landscape/scheduler/leases.py", "SchedulerLeaseRepository._candidate_on"),
+        ("src/elspeth/core/landscape/scheduler/leases.py", "SchedulerLeaseRepository._prepare_candidate"),
         ("src/elspeth/core/landscape/scheduler/leases.py", "SchedulerLeaseRepository._rotate_expired_leases"),
+        ("src/elspeth/core/landscape/scheduler/payloads.py", "SchedulerPayloads.prepare_rotations"),
         ("src/elspeth/core/landscape/scheduler/leases.py", "SchedulerLeaseRepository.claim_pending_sink"),
         ("src/elspeth/core/landscape/scheduler/leases.py", "SchedulerLeaseRepository.claim_ready"),
         ("src/elspeth/core/landscape/scheduler/leases.py", "SchedulerLeaseRepository.claim_ready_row"),
@@ -419,6 +444,7 @@ _REQUIRED_AUTHORITY_PUBLIC_SURFACE = frozenset(
         ("src/elspeth/core/landscape/run_coordination_repository.py", "RunCoordinationRepository.admit_follower"),
         ("src/elspeth/core/landscape/run_coordination_repository.py", "RunCoordinationRepository.seat_holder"),
         ("src/elspeth/core/landscape/run_coordination_repository.py", "RunCoordinationRepository.live_leader"),
+        ("src/elspeth/core/landscape/run_coordination_repository.py", "RunCoordinationRepository.renew_export_leadership"),
         ("src/elspeth/core/landscape/run_coordination_repository.py", "RunCoordinationRepository.worker_heartbeat"),
         ("src/elspeth/core/landscape/scheduler/fencing.py", "fenced_write"),
         ("src/elspeth/core/landscape/scheduler_repository.py", "TokenSchedulerRepository.claim_pending_sink"),
@@ -1172,6 +1198,16 @@ def _function_records(sources: dict[str, str]) -> tuple[_FunctionRecord, ...]:
                     )
                     is not None
                 )
+                # A caller-owned durability wrapper may invoke a bound
+                # transaction factory. Retain the underlying authority edge.
+                qualified |= frozenset(
+                    reference
+                    for candidate in ast.walk(node)
+                    if isinstance(candidate, ast.Call)
+                    and candidate.args
+                    and self.qualified_call(candidate.func) == "functools.partial"
+                    and (reference := self.qualified_call(candidate.args[0])) is not None
+                )
                 returned_names: set[str] = set()
                 returned_qualified: set[str] = set()
 
@@ -1568,6 +1604,15 @@ def _connection_context_identities(records: tuple[_FunctionRecord, ...], sources
         ):
             continue
         connection_name = yields[0].value.id
+        # The scoped opener is the one conditional context admitted here.
+        # Its complete recipe verifies the identical engine on both arms,
+        # the first seat CAS, yielded connection and recheck after yield.
+        scoped = (
+            record.path == _COORDINATION_SOURCE
+            and record.symbol == "fenced_leader_transaction"
+            and imports.get("begin_write") == "elspeth.core.landscape.database.begin_write"
+            and not _first_fence_contract_violations(sources[record.path])
+        )
         contexts = [
             node
             for node in nodes
@@ -1575,9 +1620,14 @@ def _connection_context_identities(records: tuple[_FunctionRecord, ...], sources
             and any(
                 isinstance(item.optional_vars, ast.Name)
                 and item.optional_vars.id == connection_name
-                and isinstance(item.context_expr, ast.Call)
-                and isinstance(item.context_expr.func, ast.Name)
-                and imports.get(item.context_expr.func.id) == "elspeth.core.landscape.database.begin_write"
+                and (
+                    (
+                        isinstance(item.context_expr, ast.Call)
+                        and isinstance(item.context_expr.func, ast.Name)
+                        and imports.get(item.context_expr.func.id) == "elspeth.core.landscape.database.begin_write"
+                    )
+                    or (scoped and isinstance(item.context_expr, ast.IfExp))
+                )
                 for item in node.items
             )
             and yields[0] in tuple(ast.walk(node))
@@ -1686,10 +1736,31 @@ def _clock_captured_alias_is_mutated(tree: ast.Module, protected: set[str]) -> b
                             changed = True
                         if binding not in declarations.setdefault(binding.id, []):
                             declarations[binding.id].append(binding)
-    for scope in _clock_lexical_scopes(tree):
-        bindings = _lexical_binding_sites(scope)
+    if not declarations:
+        return False
+    scopes = [(scope, _lexical_binding_sites(scope)) for scope in _clock_lexical_scopes(tree)]
+    for scope, bindings in scopes:
         for alias in aliases - protected:
-            if any(binding not in declarations[alias] for binding in bindings.get(alias, [])):
+            for binding in bindings.get(alias, []):
+                if binding in declarations[alias]:
+                    continue
+                # A fresh local in a disjoint function is not a write to a
+                # captured alias. Keep module, nested and indirect writes.
+                if (
+                    isinstance(scope, (ast.FunctionDef, ast.AsyncFunctionDef))
+                    and isinstance(binding, ast.Name)
+                    and isinstance(binding.ctx, ast.Store)
+                    and not any(isinstance(part, (ast.Global, ast.Nonlocal)) and alias in part.names for part in ast.walk(scope))
+                ):
+                    origins = [owner for owner, sites in scopes if any(item in declarations[alias] for item in sites.get(alias, []))]
+                    if origins and all(
+                        isinstance(owner, (ast.FunctionDef, ast.AsyncFunctionDef))
+                        and owner not in ast.walk(scope)
+                        and scope not in ast.walk(owner)
+                        and not any(isinstance(part, (ast.Global, ast.Nonlocal)) and alias in part.names for part in ast.walk(owner))
+                        for owner in origins
+                    ):
+                        continue
                 return True
     return False
 
@@ -2075,6 +2146,7 @@ class _ClockScanner(ast.NodeVisitor):
         external_sessions_callables: frozenset[str] = frozenset(),
         external_landscape_callables: frozenset[str] = frozenset(),
         proven_database_parameters: frozenset[tuple[str, str, str]] = frozenset(),
+        export_renewal_proven: bool = False,
     ) -> None:
         self._source = source
         self._path = path
@@ -2111,6 +2183,7 @@ class _ClockScanner(ast.NodeVisitor):
         self._external_sessions_callables = external_sessions_callables
         self._external_landscape_callables = external_landscape_callables
         self._proven_database_parameters = proven_database_parameters
+        self._export_renewal_proven = export_renewal_proven
         self.violations: list[ClockViolation] = []
         self._collect_bindings()
         self._build_flow_bindings()
@@ -2802,6 +2875,15 @@ class _ClockScanner(ast.NodeVisitor):
         return any(self._expression_uses_database_clock(child, seen=seen, scope=scope) for child in ast.iter_child_nodes(node))
 
     def _clock_sources(self, node: ast.AST, *, seen: frozenset[str] = frozenset(), scope: int | None = None) -> frozenset[str]:
+        # Only this reviewed CASE preserves the locked export deadline.
+        # Continue tracing the fresh timestamp for every other worker.
+        if (
+            self._export_renewal_proven
+            and self._symbol() == "_renew_leader_deadline_on"
+            and isinstance(node, ast.Call)
+            and ast.unparse(node) == "case((export, seat.leader_heartbeat_expires_at), else_=expires)"
+        ):
+            return self._clock_sources(node.keywords[0].value, seen=seen, scope=scope)
         sources: set[str] = set()
         if isinstance(node, ast.Subscript) and isinstance(node.value, ast.Name) and isinstance(node.slice, ast.Constant):
             container = self._lookup_assignment(node.value.id, scope=scope, at_node=node)
@@ -2984,6 +3066,10 @@ class _ClockScanner(ast.NodeVisitor):
 
     def _neutral_caller_parameters(self, node: ast.AST) -> set[str]:
         candidates = self._resolved_parameter_names(node)
+        if self._export_renewal_proven and self._symbol() == "RunCoordinationRepository.renew_export_leadership":
+            # This exact context takes a reserved Connection. Only the
+            # Landscape query after the two locks supplies the timestamp.
+            candidates = candidates - {"reserved"}
         resolved_node = self._resolved_value_expression(node)
         return {
             name
@@ -3117,6 +3203,91 @@ class _ClockScanner(ast.NodeVisitor):
                 self._emit(node, "authority-returns-nondatabase-clock", ast.unparse(node.value))
         self.generic_visit(node)
 
+    def _bounded_select(self, node: ast.Call, assignments: dict[str, ast.expr]) -> bool:
+        """Recognize execute(query.limit(n)) on a single local SELECT. Predicates are still visited."""
+        match node:
+            case ast.Call(
+                func=ast.Attribute(attr="execute"),
+                args=[ast.Call(func=ast.Attribute(value=ast.Name(id=name), attr="limit"), args=[ast.Constant(value=n)], keywords=[])],
+                keywords=[],
+            ) if type(n) is int and n > 0:
+                pass
+            case _:
+                return False
+        if not self._binding_scopes or len(self._binding_scopes[-1].get(name, [])) != 1:
+            return False
+        match assignments.get(name):
+            case ast.Call(func=ast.Attribute(value=ast.Call(func=ast.Name(id="select") as constructor), attr="where")):
+                return self._imports.get("select") == "sqlalchemy.select" and _reference_bindings_are_proven(
+                    constructor, assignments, self._imports, self._binding_scopes, self._path
+                )
+            case _:
+                return False
+
+    def _discovery_select(self, node: ast.Call, assignments: dict[str, ast.expr]) -> bool:
+        """Both discovery branches refine the same SELECT on the inspected connection.
+
+        Check every binding, including the two conditional assignments. The
+        ordinary comparison visitor still inspects the availability/expiry
+        clocks and the transaction owners still need fresh deadline samples.
+        """
+        key = (self._path, self._symbol())
+        if key == ("src/elspeth/core/landscape/scheduler/leases.py", "SchedulerLeaseRepository._candidate_on"):
+            shape = (
+                "select(token_work_items_table).where(items.run_id == run_id, waiting_work_clause(status))",
+                "query.where(items.available_at <= read_landscape_decision_time(conn))",
+                "query.add_columns(pending_sink_bundle_clause().label('_pending_sink_bundle_complete'))",
+                "conn.execute(query.order_by(items.ingest_sequence, items.step_index, items.created_at, items.work_item_id).limit(1))",
+            )
+            clauses = {
+                "waiting_work_clause": "elspeth.core.landscape.schema",
+                "pending_sink_bundle_clause": "elspeth.core.landscape.schema",
+            }
+        elif key == ("src/elspeth/core/landscape/scheduler/payloads.py", "SchedulerPayloads.prepare_rotations"):
+            shape = (
+                "select(token_work_items_table).where(items.run_id == run_id)",
+                "query.where(undecided_failed_work_clause())",
+                "query.where(items.status == TokenWorkStatus.LEASED.value, items.pending_sink_name.is_(None), "
+                "items.lease_owner.is_distinct_from(expired_peer_of), "
+                "or_(items.lease_expires_at < read_landscape_decision_time(conn), "
+                "held_by_departed_clause(read_departed_holders(conn, run_id=run_id))))",
+                "conn.execute(query)",
+            )
+            clauses = {
+                "undecided_failed_work_clause": "elspeth.core.landscape.schema",
+                "held_by_departed_clause": "elspeth.core.landscape.scheduler.ended_leases",
+                "read_departed_holders": "elspeth.core.landscape.scheduler.ended_leases",
+                "or_": "sqlalchemy",
+            }
+        else:
+            return False
+        if len(self._binding_scopes[-1].get("query", [])) != 3 or ast.unparse(node) != shape[-1]:
+            return False
+        query_values = sorted(
+            (
+                stmt
+                for stmt in ast.walk(self._tree)
+                if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and stmt.targets[0] in self._binding_scopes[-1]["query"]
+            ),
+            key=lambda stmt: stmt.lineno,
+        )
+        if tuple(ast.unparse(stmt.value) for stmt in query_values) != shape[:3] or query_values[-1].lineno >= node.lineno:
+            return False
+        origins = {
+            "select": "sqlalchemy.select",
+            "read_landscape_decision_time": "elspeth.core.landscape.database_clock.read_landscape_decision_time",
+            "token_work_items_table": "elspeth.core.landscape.schema.token_work_items_table",
+            "TokenWorkStatus": "elspeth.contracts.scheduler.TokenWorkStatus",
+            **{clause: f"{module}.{clause}" for clause, module in clauses.items()},
+        }
+        return all(
+            self._imports.get(name) == expected
+            and _reference_bindings_are_proven(
+                ast.Name(id=name, ctx=ast.Load()), assignments, self._imports, self._binding_scopes, self._path
+            )
+            for name, expected in origins.items()
+        )
+
     def visit_Call(self, node: ast.Call) -> None:
         called = self._call_terminal(node.func)
         dynamic_getattr = (
@@ -3228,6 +3399,8 @@ class _ClockScanner(ast.NodeVisitor):
             and not _is_sqlalchemy_statement_expression(
                 node.args[0], assignments, self._imports, set().union(*self._all_parameter_stack), self._binding_scopes, self._path
             )
+            and not self._bounded_select(node, assignments)
+            and not self._discovery_select(node, assignments)
         ):
             payload = ast.copy_location(
                 ast.Tuple(elts=list(node.args[1:]) + [keyword.value for keyword in node.keywords], ctx=ast.Load()),
@@ -3338,6 +3511,9 @@ def _scan_sources(sources: dict[str, str]) -> tuple[ClockViolation, ...]:
         if _worker_registration_sources_are_proven(sources)
         else frozenset()
     )
+    export_proven = _export_renewal_sources_are_proven(sources)
+    if export_proven:
+        proven_database_parameters |= {(_COORDINATION_SOURCE, "_live_export", "now")}
     for relative, source in sources.items():
         violations.extend(
             _ClockScanner(
@@ -3350,10 +3526,43 @@ def _scan_sources(sources: dict[str, str]) -> tuple[ClockViolation, ...]:
                 external_sessions_callables=sessions_callables,
                 external_landscape_callables=landscape_callables,
                 proven_database_parameters=proven_database_parameters,
+                export_renewal_proven=export_proven and relative == _COORDINATION_SOURCE,
             ).scan()
         )
-    forensic_transfers = _reviewed_call_created_at_transfers(sources)
+    forensic_transfers = _reviewed_call_created_at_transfers(sources) | _reviewed_source_row_transfers(sources)
     return tuple(sorted(set(violations) - forensic_transfers))
+
+
+def _reviewed_source_row_transfers(sources: dict[str, str]) -> set[ClockViolation]:
+    """One prepared row carries its creation time into the audit INSERTs.
+
+    The receiving writer runs under a seat that this transaction verified and
+    extended with database time before it reads the record. Require all four exact producer/consumer
+    bodies, including the INSERT mapping, and only the prepared keyword.
+    """
+    path = "src/elspeth/core/landscape/data_flow/tokens.py"
+    if path not in sources:
+        return set()
+    reviewed = {
+        "RowTokenRepository.prepare_source_row": "7f03bd70bd28d23114061c855322147f5ee89714457b555b33ee843106c6c6b8",
+        "RowTokenRepository._row_insert_values": "5f87f1a5bf1d49d2a5757d4650c63c9bceaa1797b164f08463deb4e7af788d0a",
+        "RowTokenRepository.create_row_with_token": "2b2ac79012c174e392c67a261c86d520709f65ee9adfb42e1534a769b9da8a1b",
+        "RowTokenRepository.insert_row_with_token_on": "99bbf57889e05a0d1d71d4dc65bfe350aaba45b89d455eccd35addfba31c8d4d",
+    }
+    records = [row for row in _function_records({path: sources[path]}) if row.symbol in reviewed]
+    if len(records) != len(reviewed) or {row.symbol for row in records} != reviewed.keys():
+        return set()
+    if any(hashlib.sha256(stable_ast_dump(row.node).encode()).hexdigest() != reviewed[row.symbol] for row in records):
+        return set()
+    return {
+        ClockViolation(path, row.symbol, keyword.value.lineno, "caller-clock-forwarding", "insert_row_with_token_on")
+        for row in records
+        if row.symbol == "RowTokenRepository.create_row_with_token"
+        for call in ast.walk(row.node)
+        if isinstance(call, ast.Call) and _terminal_name(call.func) == "insert_row_with_token_on"
+        for keyword in call.keywords
+        if keyword.arg == "prepared" and isinstance(keyword.value, ast.Name) and keyword.value.id == "prepared"
+    }
 
 
 def _reviewed_call_created_at_transfers(sources: dict[str, str]) -> set[ClockViolation]:
@@ -3362,21 +3571,22 @@ def _reviewed_call_created_at_transfers(sources: dict[str, str]) -> set[ClockVio
     Pin both facades and the complete final callee. Any new authority use,
     changed receiver, or altered forwarding body withdraws this admission.
     """
-    # record_operation_call re-derived by running this gate's digest on the tree after its
-    # index-reservation release came to cover the whole call; the created_at forward is unchanged.
+    # Both adapters forward provider latency and limiter wait separately. The timestamp
+    # still feeds the audit record only, under the existing database-time fence.
+    # Journal preparation receives the run subject and prepared payload references.
     reviewed = {
         (
             "src/elspeth/core/landscape/execution/calls.py",
             "CallAuditRepository.record_operation_call",
-        ): "80e1278ed195b24002b7ab6bcc22dde933f029ab4a010218e2b96f616c66174f",
+        ): "c8388ea02f667a177eed11febf2a0b1088ddde80102d8fede4e00c9dc1427969",
         (
             "src/elspeth/core/landscape/execution_repository.py",
             "ExecutionRepository.record_operation_call",
-        ): "d469b287eba0cb373c6fa251cac80e6f679294f073c266f1e04dae68e1acf9d2",
+        ): "30a0948a8c0c106085a248218120ca9737d59eb0168c21b617f272e0ae8b6729",
         (
             "src/elspeth/core/landscape/plugin_audit_writer.py",
             "PluginAuditWriterAdapter.record_operation_call",
-        ): "76cc2b3f0c5fba2a703bdbeba8725c4d7a31b537ba37451edb8cd5f6ab757d12",
+        ): "d9a82eca03a75bc2d5049d071b8dd0551ae7f5af0d25027cb92b0bad10f66427",
     }
     paths = {path for path, _symbol in reviewed}
     if not paths <= sources.keys():
@@ -3888,6 +4098,69 @@ def _is_owned_token_refusal_before_fence(statement: ast.stmt, tree: ast.Module, 
     return True
 
 
+_SCOPED_LEADER_TRANSACTION = """
+@contextmanager
+def fenced_leader_transaction(engine: Tier1Engine, *, token: CoordinationToken, window_seconds: float, verb: str, arbitration: ArbitrationScope | None = None) -> Iterator[Connection]:
+    if not isinstance(token, CoordinationToken):
+        raise TypeError("leader fencing requires a CoordinationToken")
+    if arbitration is not None and type(arbitration) is not ArbitrationScope:
+        raise PayloadBindingError("Expected a coordination arbitration scope")
+    try:
+        with begin_write(engine) if arbitration is None else arbitration.coordination_transaction(engine) as conn:
+            verify_and_extend_leader_fence(conn, token=token, window_seconds=window_seconds, verb=verb)
+            open_fenced_proofs(conn)[_leader_deadline_key(token)] = True
+            yield conn
+            if arbitration is not None:
+                arbitration.recheck_on(conn)
+            if has_issued_deadline(conn, key=_leader_deadline_key(token)):
+                _renew_leader_deadline_on(conn, token=token, window_seconds=window_seconds, verb=verb)
+    except RunLeadershipLostError:
+        _record_best_effort_event(engine, run_id=token.run_id, event_type="fence_refusal", worker_id=token.worker_id, leader_epoch=token.leader_epoch, recorded_at=datetime.now(UTC), context={"verb": verb}, arbitration=arbitration)
+        raise
+"""
+
+
+def _scoped_leader_owner(tree: ast.Module, owner: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
+    """Allow the optional opener only with the same CAS, yield, recheck and renewal sequence."""
+    if not isinstance(owner, ast.FunctionDef) or owner not in tree.body:
+        return False
+    expected = ast.parse(_SCOPED_LEADER_TRANSACTION).body[0]
+    actual = copy.copy(owner)
+    actual.body = list(_executable_statements(owner))
+    if stable_ast_dump(actual) != stable_ast_dump(expected):
+        return False
+    bindings = _lexical_binding_sites(tree)
+    required = {
+        "ArbitrationScope": "elspeth.core.payload_ledger.arbitration",
+        "PayloadBindingError": "elspeth.core.payload_ledger.binding",
+        "open_fenced_proofs": "elspeth.core.landscape.fenced_proofs",
+    }
+    for name, module in required.items():
+        imports = [
+            node
+            for node in tree.body
+            if isinstance(node, ast.ImportFrom) and node.level == 0 and node.module == module
+            for alias in node.names
+            if alias.name == name and alias.asname is None
+        ]
+        if len(imports) != 1 or bindings.get(name) != imports:
+            return False
+    return not bindings.get("type") and not _clock_captured_alias_is_mutated(tree, {*required, "type"})
+
+
+def _leader_fence_contexts(owner: ast.FunctionDef | ast.AsyncFunctionDef, *, scoped: bool) -> list[ast.With]:
+    return [
+        node
+        for node in ast.walk(owner)
+        if isinstance(node, ast.With)
+        and any(
+            (isinstance(item.context_expr, ast.Call) and _terminal_name(item.context_expr.func) == "begin_write")
+            or (scoped and isinstance(item.context_expr, ast.IfExp))
+            for item in node.items
+        )
+    ]
+
+
 def _first_fence_contract_violations(source: str) -> tuple[str, ...]:
     tree = ast.parse(source)
     problems: list[str] = []
@@ -3919,6 +4192,7 @@ def _first_fence_contract_violations(source: str) -> tuple[str, ...]:
         return tuple(problems)
     verify = verify_matches[0]
     owner = owner_matches[0]
+    scoped = _scoped_leader_owner(tree, owner)
     parameter_names = {parameter.arg for parameter in (*verify.args.posonlyargs, *verify.args.args, *verify.args.kwonlyargs)}
     if any(_name_has_clock_marker(parameter) for parameter in parameter_names):
         problems.append("caller-time-parameter")
@@ -3926,7 +4200,12 @@ def _first_fence_contract_violations(source: str) -> tuple[str, ...]:
         problems.append("decorated-verifier")
     if isinstance(verify, ast.AsyncFunctionDef) or any(isinstance(node, (ast.Yield, ast.YieldFrom)) for node in ast.walk(verify)):
         problems.append("async-or-generator-verifier")
-    if any(default is not None for function in (verify, owner) for default in (*function.args.defaults, *function.args.kw_defaults)):
+    if any(
+        default is not None
+        for function in (verify, owner)
+        for default in (*function.args.defaults, *function.args.kw_defaults)
+        if not (scoped and function is owner and default is owner.args.kw_defaults[-1])
+    ):
         problems.append("effectful-fence-default")
     if owner.decorator_list and not (
         len(owner.decorator_list) == 1
@@ -3993,12 +4272,7 @@ def _first_fence_contract_violations(source: str) -> tuple[str, ...]:
         if origin is not None and origin != expected_origin:
             problems.append(f"untrusted-first-fence-dependency:{dependency}")
 
-    transactions = [
-        node
-        for node in ast.walk(owner)
-        if isinstance(node, ast.With)
-        and any(isinstance(item.context_expr, ast.Call) and _terminal_name(item.context_expr.func) == "begin_write" for item in node.items)
-    ]
+    transactions = _leader_fence_contexts(owner, scoped=scoped)
     if len(transactions) != 1:
         problems.append("transaction-owner-cardinality")
     else:
@@ -4038,6 +4312,7 @@ def _first_fence_contract_violations(source: str) -> tuple[str, ...]:
                 if any(
                     isinstance(statement, (ast.Return, ast.Raise, ast.If, ast.For, ast.AsyncFor, ast.While, ast.Match))
                     and not _is_owned_token_refusal_before_fence(statement, tree, owner)
+                    and not (scoped and statement is _executable_statements(owner)[1])
                     for statement in preceding
                 ):
                     unreachable_or_conditional = True
@@ -4069,7 +4344,7 @@ def _first_fence_contract_violations(source: str) -> tuple[str, ...]:
         item = transaction.items[0]
         transaction_connection = item.optional_vars.id if isinstance(item.optional_vars, ast.Name) else None
         context = item.context_expr
-        exact_context = (
+        exact_context = scoped or (
             isinstance(context, ast.Call)
             and isinstance(context.func, ast.Name)
             and context.func.id == "begin_write"
@@ -4243,20 +4518,69 @@ def _first_fence_contract_violations(source: str) -> tuple[str, ...]:
     return tuple(problems)
 
 
+_EXPORT_STATUS_RECIPE = """
+_TAKEOVER_FLIPPABLE_RUN_STATUSES = (RunStatus.FAILED.value, RunStatus.INTERRUPTED.value)
+_IMMUTABLE_SUCCESS_RUN_STATUSES = (RunStatus.COMPLETED.value, RunStatus.COMPLETED_WITH_FAILURES.value, RunStatus.EMPTY.value)
+_EXPORT_SEAT_RUN_STATUSES = (*_TAKEOVER_FLIPPABLE_RUN_STATUSES, *_IMMUTABLE_SUCCESS_RUN_STATUSES)
+"""
+
 _LEADER_RENEWAL_RECIPE = """
+def _utc(value):
+    if value.tzinfo is None:
+        return value.replace(tzinfo=UTC)
+    return value
+
+def _export_worker(token):
+    worker = run_workers_table.c
+    return and_(worker.run_id == token.run_id, worker.worker_id == token.worker_id, worker.entry_point == "export")
+
+def _live_export(token, now):
+    worker, run = run_workers_table.c, runs_table.c
+    return and_(
+        run_coordination_table.c.leader_heartbeat_expires_at > now,
+        select(worker.worker_id)
+        .join(runs_table, run.run_id == worker.run_id)
+        .where(
+            _export_worker(token),
+            worker.status == "active",
+            worker.role == "leader",
+            worker.heartbeat_expires_at == run_coordination_table.c.leader_heartbeat_expires_at,
+            run.status.in_(_EXPORT_SEAT_RUN_STATUSES),
+            run.payloads_purged_at.is_(None),
+        )
+        .exists(),
+    )
+
 def _renew_leader_deadline_on(conn, *, token, window_seconds, verb):
     database_now = read_landscape_decision_time(conn)
     expires = database_now + timedelta(seconds=window_seconds)
+    export = select(run_workers_table.c.worker_id).where(_export_worker(token)).exists()
+    seat, worker = run_coordination_table.c, run_workers_table.c
+    member = select(worker.worker_id).where(
+        worker.run_id == token.run_id, worker.worker_id == token.worker_id, worker.role == "leader", worker.status == "active"
+    )
+    ordinary = member.where(worker.entry_point != "export").exists()
     renewed = conn.execute(
         update(run_coordination_table)
         .where(run_coordination_table.c.run_id == token.run_id,
                run_coordination_table.c.leader_worker_id == token.worker_id,
-               run_coordination_table.c.leader_epoch == token.leader_epoch)
-        .values(leader_heartbeat_expires_at=expires, updated_at=database_now)
-    )
-    if renewed.rowcount != 1:
+               run_coordination_table.c.leader_epoch == token.leader_epoch,
+               ordinary | _live_export(token, database_now))
+        .values(leader_heartbeat_expires_at=case((export, seat.leader_heartbeat_expires_at), else_=expires),
+                updated_at=case((export, seat.updated_at), else_=database_now))
+        .returning(seat.leader_heartbeat_expires_at)
+    ).scalar_one_or_none()
+    if renewed is None:
+        inconsistent = select(seat.run_id).where(
+            seat.run_id == token.run_id,
+            seat.leader_worker_id == token.worker_id,
+            seat.leader_epoch == token.leader_epoch,
+            ~member.where(worker.entry_point.is_not(None)).exists(),
+        )
+        if conn.scalar(inconsistent) is not None:
+            raise AuditIntegrityError(f"Leader seat for run {token.run_id!r} has no active run_workers row with its leadership purpose")
         raise RunLeadershipLostError(run_id=token.run_id, worker_id=token.worker_id, leader_epoch=token.leader_epoch, verb=verb)
-    record_issued_deadline(conn, key=_leader_deadline_key(token), expires_at=expires, window_seconds=window_seconds)
+    record_issued_deadline(conn, key=_leader_deadline_key(token), expires_at=_utc(renewed), window_seconds=window_seconds)
 """
 
 _LEADER_REGISTRATION_RECIPE = """
@@ -4284,6 +4608,7 @@ def _finalize_leader_registration_on(conn, *, token, window_seconds):
         raise AuditIntegrityError(f"Newly registered leader {token.worker_id!r} has no active same-run leader membership")
     record_issued_deadline(conn, key=_leader_deadline_key(token), expires_at=expires, window_seconds=window_seconds)
     record_issued_deadline(conn, key=_worker_deadline_key(run_id=token.run_id, worker_id=token.worker_id), expires_at=expires, window_seconds=window_seconds)
+    return expires
 """
 
 _DEADLINE_KEY_RECIPES = """
@@ -4417,6 +4742,16 @@ def _split_leader_issuance_violations(
         problems.append("split-fence-renewal-order-or-subject")
     if not _clock_recipe_matches(tree, "_renew_leader_deadline_on", _LEADER_RENEWAL_RECIPE):
         problems.append("unproven-leader-deadline-renewal")
+    for helper in ("_export_worker", "_live_export", "_utc"):
+        if not _clock_recipe_matches(tree, helper, _LEADER_RENEWAL_RECIPE):
+            problems.append(f"unproven-export-deadline-dependency:{helper}")
+    bindings = _lexical_binding_sites(tree)
+    for recipe in ast.parse(_EXPORT_STATUS_RECIPE).body:
+        assert isinstance(recipe, ast.Assign) and isinstance(recipe.targets[0], ast.Name)
+        name = recipe.targets[0].id
+        matching = [node for node in tree.body if isinstance(node, ast.Assign) and stable_ast_dump(node) == stable_ast_dump(recipe)]
+        if len(matching) != 1 or bindings.get(name) != matching[0].targets:
+            problems.append(f"unproven-export-status-set:{name}")
     if not _clock_recipe_matches(tree, "_leader_deadline_key", _DEADLINE_KEY_RECIPES):
         problems.append("unproven-leader-deadline-key")
     expected_refusal = ast.parse(
@@ -4429,15 +4764,11 @@ def _split_leader_issuance_violations(
         "if has_issued_deadline(conn, key=_leader_deadline_key(token)):\n"
         "    _renew_leader_deadline_on(conn, token=token, window_seconds=window_seconds, verb=verb)\n"
     ).body[0]
-    transactions = [
-        node
-        for node in ast.walk(owner)
-        if isinstance(node, ast.With)
-        and any(isinstance(item.context_expr, ast.Call) and _terminal_name(item.context_expr.func) == "begin_write" for item in node.items)
-    ]
+    scoped = _scoped_leader_owner(tree, owner)
+    transactions = _leader_fence_contexts(owner, scoped=scoped)
     if (
         len(transactions) != 1
-        or len(transactions[0].body) != 3
+        or len(transactions[0].body) != (5 if scoped else 3)
         or ast.dump(transactions[0].body[-1], include_attributes=False) != ast.dump(expected_tail, include_attributes=False)
     ):
         problems.append("missing-or-unconditional-leader-tail-renewal")
@@ -4454,10 +4785,18 @@ def _split_leader_issuance_violations(
         "has_issued_deadline": "elspeth.core.landscape.lease_deadlines.has_issued_deadline",
         "DeadlineKey": "elspeth.core.landscape.lease_deadlines.DeadlineKey",
         "DeadlineKind": "elspeth.core.landscape.lease_deadlines.DeadlineKind",
+        "RunStatus": "elspeth.contracts.enums.RunStatus",
+        "UTC": "datetime.UTC",
         "timedelta": "datetime.timedelta",
+        "and_": "sqlalchemy.and_",
+        "case": "sqlalchemy.case",
+        "select": "sqlalchemy.select",
         "update": "sqlalchemy.update",
         "run_coordination_table": "elspeth.core.landscape.schema.run_coordination_table",
+        "run_workers_table": "elspeth.core.landscape.schema.run_workers_table",
+        "runs_table": "elspeth.core.landscape.schema.runs_table",
         "RunLeadershipLostError": "elspeth.contracts.errors.RunLeadershipLostError",
+        "AuditIntegrityError": "elspeth.contracts.errors.AuditIntegrityError",
     }
     scopes = tuple(node for node in ast.walk(tree) if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)))
     for name, origin in dependencies.items():
@@ -4551,18 +4890,120 @@ def _leader_deadline_sources_are_proven(sources: dict[str, str]) -> bool:
     )
 
 
+_COORDINATION_SOURCE = "src/elspeth/core/landscape/run_coordination_repository.py"
+_CONFIRMED_SEAT_RECIPE = """
+def _confirmed_seat(conn: Connection, token: CoordinationToken, expires: datetime, *, export: bool) -> bool:
+    seat, worker = run_coordination_table.c, run_workers_table.c
+    statement = (
+        select(seat.run_id)
+        .join(run_workers_table, and_(worker.worker_id == seat.leader_worker_id, worker.run_id == seat.run_id))
+        .where(
+            seat.run_id == token.run_id,
+            seat.leader_worker_id == token.worker_id,
+            seat.leader_epoch == token.leader_epoch,
+            seat.leader_heartbeat_expires_at == expires,
+            worker.role == "leader",
+            worker.status == "active",
+            worker.heartbeat_expires_at == expires,
+        )
+    )
+    if export:
+        _bound_heartbeat_statement_waits(conn)
+        statement = statement.where(_live_export(token, read_landscape_decision_time(conn)))
+    return conn.scalar(statement) == token.run_id
+"""
+
+_EXPORT_RENEWAL_RECIPE = """
+def renew_export_leadership(self, *, token: CoordinationToken, window_seconds: float, reserved: Connection | None = None) -> None:
+    if type(token) is not CoordinationToken:
+        raise TypeError("Export renewal requires an exact CoordinationToken")
+
+    def confirm(conn: Connection) -> bool:
+        return _confirmed_seat(conn, token, expires, export=True)
+
+    seat, worker = run_coordination_table.c, run_workers_table.c
+    with durable_engine_transaction(self._engine, confirm=confirm, reserved=reserved) as conn:
+        _bound_heartbeat_statement_waits(conn)
+        conn.execute(select(seat.run_id).where(seat.run_id == token.run_id).with_for_update()).one_or_none()
+        conn.execute(select(worker.worker_id).where(_export_worker(token)).with_for_update()).one_or_none()
+        now = read_landscape_decision_time(conn)
+        expires = now + timedelta(seconds=window_seconds)
+        renewed = conn.execute(
+            update(run_coordination_table)
+            .where(
+                seat.run_id == token.run_id, seat.leader_worker_id == token.worker_id,
+                seat.leader_epoch == token.leader_epoch, _live_export(token, now),
+            )
+            .values(leader_heartbeat_expires_at=expires, updated_at=now)
+        )
+        if renewed.rowcount != 1:
+            raise RunLeadershipLostError(run_id=token.run_id, worker_id=token.worker_id, leader_epoch=token.leader_epoch, verb="renew_export")
+        member = conn.execute(
+            update(run_workers_table)
+            .where(_export_worker(token), worker.role == "leader", worker.status == "active")
+            .values(heartbeat_expires_at=expires)
+        )
+        if member.rowcount != 1:
+            raise AuditIntegrityError("Expected one active export worker")
+        record_issued_deadline(conn, key=_leader_deadline_key(token), expires_at=expires, window_seconds=window_seconds)
+        record_issued_deadline(
+            conn, key=_worker_deadline_key(run_id=token.run_id, worker_id=token.worker_id),
+            expires_at=expires, window_seconds=window_seconds,
+        )
+"""
+
+
+def _export_renewal_sources_are_proven(sources: dict[str, str]) -> bool:
+    """Only the two locked renewals and fresh confirmation may supply _live_export's time."""
+    if _COORDINATION_SOURCE not in sources:
+        return False
+    tree = ast.parse(sources[_COORDINATION_SOURCE])
+    if not _clock_recipe_matches(tree, "renew_export_leadership", _EXPORT_RENEWAL_RECIPE, instance_method=True):
+        return False
+    if not _clock_recipe_matches(tree, "_confirmed_seat", _CONFIRMED_SEAT_RECIPE):
+        return False
+    if not _leader_deadline_sources_are_proven(sources):
+        return False
+    if not any(
+        isinstance(node, ast.ImportFrom)
+        and node.module == "elspeth.core.payload_ledger.durability"
+        and any(alias.name == "durable_engine_transaction" and alias.asname is None for alias in node.names)
+        for node in tree.body
+    ):
+        return False
+    scopes = tuple(node for node in ast.walk(tree) if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)))
+    if _first_fence_dependency_is_rebound(tree, "durable_engine_transaction", scopes):
+        return False
+    # The three complete recipes each call the predicate once. Reject any
+    # additional reference, including an extracted or imported callable.
+    references = 0
+    for path, source in sources.items():
+        for part in ast.walk(tree if path == _COORDINATION_SOURCE else ast.parse(source)):
+            if isinstance(part, ast.Name) and part.id == "_live_export":
+                references += 1
+            if (
+                (isinstance(part, ast.Attribute) and part.attr == "_live_export")
+                or (isinstance(part, ast.alias) and part.name == "_live_export")
+                or (isinstance(part, ast.Constant) and part.value == "_live_export")
+            ):
+                return False
+    return references == 3
+
+
 _WORKER_HEARTBEAT_RECIPE = """
 def worker_heartbeat(self, *, member_token, window_seconds):
     if not isinstance(member_token, WorkerMembershipToken):
         raise TypeError("worker heartbeat requires a WorkerMembershipToken")
     try:
         with fenced_heartbeat_transaction(self._engine, member_token=member_token, verb="worker_heartbeat") as conn:
-            role = conn.execute(
-                select(run_workers_table.c.role).where(
+            role, entry_point = conn.execute(
+                select(run_workers_table.c.role, run_workers_table.c.entry_point).where(
                     run_workers_table.c.run_id == member_token.run_id,
                     run_workers_table.c.worker_id == member_token.worker_id,
                 )
-            ).scalar_one()
+            ).one()
+            if entry_point == "export" or (role == "leader" and entry_point is None):
+                raise RunMembershipLostError(run_id=member_token.run_id, worker_id=member_token.worker_id, verb="worker_heartbeat")
             database_now = read_landscape_decision_time(conn)
             expires = database_now + timedelta(seconds=window_seconds)
             conn.execute(
@@ -4593,6 +5034,13 @@ def worker_heartbeat(self, *, member_token, window_seconds):
         _record_best_effort_event(self._engine, run_id=member_token.run_id, event_type="fence_refusal", worker_id=member_token.worker_id,
                                   leader_epoch=None, recorded_at=datetime.now(UTC), context={"verb": "worker_heartbeat", "fence": "membership"})
         return WorkerMembershipLost(member_token=member_token)
+    except SQLiteBeginBusy as exc:
+        raise HeartbeatUnansweredError("lock") from exc
+    except DBAPIError as exc:
+        reason = transient_reason(exc, self._engine)
+        if reason is None:
+            raise
+        raise HeartbeatUnansweredError(reason) from exc
     return CoordinationSnapshot(leader_worker_id=seat.leader_worker_id, leader_epoch=int(seat.leader_epoch),
                                 seat_live=seat.leader_worker_id is not None and bool(seat.seat_live), worker_active=True, worker_role=role)
 """
@@ -4616,6 +5064,10 @@ def _worker_heartbeat_contract_violations(source: str) -> tuple[str, ...]:
         "WorkerMembershipLost": "elspeth.contracts.coordination.WorkerMembershipLost",
         "CoordinationSnapshot": "elspeth.contracts.coordination.CoordinationSnapshot",
         "RunMembershipLostError": "elspeth.contracts.errors.RunMembershipLostError",
+        "HeartbeatUnansweredError": "elspeth.contracts.errors.HeartbeatUnansweredError",
+        "SQLiteBeginBusy": "elspeth.core.landscape.database.SQLiteBeginBusy",
+        "transient_reason": "elspeth.core.payload_ledger.arbitration.transient_reason",
+        "DBAPIError": "sqlalchemy.exc.DBAPIError",
         "select": "sqlalchemy.select",
         "datetime": "datetime.datetime",
         "UTC": "datetime.UTC",
@@ -4803,24 +5255,117 @@ def _split_fence_source() -> str:
         "            _renew_leader_deadline_on(conn, token=token, window_seconds=window_seconds, verb=verb)\n",
     )
     imports = """
-from datetime import timedelta
-from sqlalchemy import select, update
+from datetime import UTC, timedelta
+from sqlalchemy import and_, case, select, update
+from elspeth.contracts.enums import RunStatus
 from elspeth.contracts.errors import AuditIntegrityError, RunLeadershipLostError
 from elspeth.core.landscape.database import begin_write
 from elspeth.contracts.errors import JoinRefusedError
 from elspeth.core.landscape.database_clock import read_landscape_decision_time
-from elspeth.core.landscape.schema import run_coordination_table, run_workers_table
+from elspeth.core.landscape.schema import run_coordination_table, run_workers_table, runs_table
 from elspeth.core.landscape.lease_deadlines import DeadlineKey, DeadlineKind, has_issued_deadline, record_issued_deadline
 """
     finalizer = "class RunCoordinationRepository:\n    @staticmethod\n" + "\n".join(
         "    " + line for line in _LEADER_REGISTRATION_RECIPE.strip().splitlines()
     )
     finalizer += "\n\n    @staticmethod\n" + "\n".join("    " + line for line in _FOLLOWER_ADMISSION_RECIPE.strip().splitlines())
-    return imports + source + _LEADER_RENEWAL_RECIPE + _DEADLINE_KEY_RECIPES + "\n" + finalizer + "\n"
+    return imports + source + _EXPORT_STATUS_RECIPE + _LEADER_RENEWAL_RECIPE + _DEADLINE_KEY_RECIPES + "\n" + finalizer + "\n"
 
 
 def test_split_first_fence_accepts_identity_cas_before_fresh_issuance() -> None:
     assert _first_fence_contract_violations(_split_fence_source()) == ()
+
+
+def test_arbitrated_leader_transaction_preserves_the_first_cas_and_precommit_recheck() -> None:
+    source = (_ROOT / _COORDINATION_SOURCE).read_text(encoding="utf-8")
+    assert _first_fence_contract_violations(source) == ()
+    for before, after in (
+        ("from elspeth.core.payload_ledger.arbitration import", "from foreign import"),
+        ("type(arbitration) is not ArbitrationScope", "type(arbitration) is ArbitrationScope"),
+        ("arbitration.coordination_transaction(engine)", "arbitration.coordination_transaction(other)"),
+        (
+            "if arbitration is None else arbitration.coordination_transaction",
+            "if arbitration is not None else arbitration.coordination_transaction",
+        ),
+        ("verify_and_extend_leader_fence(conn, token=token", "verify_and_extend_leader_fence(other, token=token"),
+        ("yield conn\n            if arbitration", "yield other\n            if arbitration"),
+        ("arbitration.recheck_on(conn)", "arbitration.recheck_on(other)"),
+        ("arbitration.recheck_on(conn)", "pass"),
+        ("open_fenced_proofs(conn)[_leader_deadline_key(token)] = True", "open_fenced_proofs(conn)[_leader_deadline_key(other)] = True"),
+        ("from elspeth.core.landscape.fenced_proofs import", "from foreign import"),
+        ("if has_issued_deadline(conn, key=_leader_deadline_key(token)):", "if True:"),
+        ('context={"verb": verb},\n            arbitration=arbitration', "context={}, arbitration=None"),
+        ("arbitration: ArbitrationScope | None = None", "arbitration: ArbitrationScope | None = new()"),
+    ):
+        assert before in source
+        assert _first_fence_contract_violations(source.replace(before, after)), before
+
+
+def test_clock_captured_alias_distinguishes_an_unrelated_local_from_a_mutation() -> None:
+    source = "def select_member():\n    seat, worker = seats.c, workers.c\n"
+    same_spelling = "def acquire():\n    seat = read()\n"
+    assert not _clock_captured_alias_is_mutated(ast.parse(source + same_spelling), {"workers"})
+    for changed in (
+        "    seat = read()",
+        "    def mutate():\n        nonlocal seat\n        seat = read()",
+        "    def mutate():\n        seat.expiry = other",
+        "    def mutate():\n        setattr(seat, 'expiry', other)",
+    ):
+        assert _clock_captured_alias_is_mutated(ast.parse(source + changed), {"workers"}), changed
+    assert _clock_captured_alias_is_mutated(ast.parse("seat = workers.c\n" + same_spelling), {"workers"})
+
+
+def test_export_clock_requires_locked_deadline_pair_and_fresh_confirmation() -> None:
+    sources = {path: (_ROOT / path).read_text(encoding="utf-8") for path in (_DECISION_CLOCK_MODULE, _COORDINATION_SOURCE)}
+    assert _export_renewal_sources_are_proven(sources)
+    assert not _scan_sources(sources)
+    source = sources[_COORDINATION_SOURCE]
+    for before, after in (
+        ("_live_export(token, now),", "_live_export(token, expires),"),
+        ("_live_export(token, read_landscape_decision_time(conn))", "_live_export(token, expires)"),
+        ("_export_worker(token)).with_for_update()", "_export_worker(token))"),
+        ("leader_heartbeat_expires_at == expires,", "leader_heartbeat_expires_at > expires,"),
+        ("_confirmed_seat(conn, token, expires, export=True)\n", "_confirmed_seat(conn, token, expires, export=False)\n"),
+        ("confirm=confirm, reserved=reserved", "confirm=confirm, reserved=other"),
+        ("from elspeth.core.payload_ledger.durability import", "from foreign import"),
+    ):
+        assert source.count(before) == 1, before
+        assert not _export_renewal_sources_are_proven(sources | {_COORDINATION_SOURCE: source.replace(before, after)}), before
+    extra = "from elspeth.core.landscape.run_coordination_repository import _live_export as live\n"
+    assert not _export_renewal_sources_are_proven(sources | {"src/elspeth/other.py": extra})
+
+
+def test_split_first_fence_preserves_the_export_deadline_and_registers_the_returned_value() -> None:
+    source = (_ROOT / "src/elspeth/core/landscape/run_coordination_repository.py").read_text(encoding="utf-8")
+    assert not _first_fence_contract_violations(source)
+    control = _split_fence_source()
+    for before, after in (
+        ('worker.entry_point == "export"', "True"),
+        ("worker.run_id == token.run_id", "worker.run_id == other.run_id"),
+        ("worker.worker_id == token.worker_id", "worker.worker_id == other.worker_id"),
+        ("leader_heartbeat_expires_at > now", "leader_heartbeat_expires_at >= now"),
+        ("worker.heartbeat_expires_at == run_coordination_table.c.leader_heartbeat_expires_at", "True"),
+        ('worker.status == "active"', 'worker.status == "departed"'),
+        ('worker.role == "leader"', 'worker.role == "follower"'),
+        ("run.payloads_purged_at.is_(None)", "True"),
+        ("run.status.in_(_EXPORT_SEAT_RUN_STATUSES)", "True"),
+        ("RunStatus.FAILED.value", "RunStatus.RUNNING.value"),
+        ("ordinary | _live_export(token, database_now)", "ordinary | True"),
+        ("ordinary | _live_export(token, database_now)", "~export | _live_export(token, database_now)"),
+        ('member.where(worker.entry_point != "export")', 'member.where(worker.entry_point == "export")'),
+        ("~member.where(worker.entry_point.is_not(None)).exists()", "~member.exists()"),
+        ("if conn.scalar(inconsistent) is not None:", "if False:"),
+        ("case((export, seat.leader_heartbeat_expires_at), else_=expires)", "expires"),
+        ("case((export, seat.updated_at), else_=database_now)", "database_now"),
+        (".returning(seat.leader_heartbeat_expires_at)", ".returning(seat.updated_at)"),
+        (".scalar_one_or_none()", ".scalar()"),
+        ("if renewed is None:", "if False:"),
+        ("expires_at=_utc(renewed)", "expires_at=expires"),
+        ("return value.replace(tzinfo=UTC)", "return datetime.now(UTC)"),
+        ("from sqlalchemy import and_, case,", "from foreign import and_, case,"),
+    ):
+        assert before in control, before
+        assert _first_fence_contract_violations(control.replace(before, after, 1)), before
 
 
 @pytest.mark.parametrize(
@@ -4831,12 +5376,12 @@ def test_split_first_fence_accepts_identity_cas_before_fresh_issuance() -> None:
         ("read_landscape_decision_time(conn)", "read_landscape_decision_time(other)"),
         ("read_landscape_decision_time(conn)", "func.clock_timestamp()"),
         ("database_now + timedelta(seconds=window_seconds)", "database_now + timedelta(seconds=1)"),
-        ("updated_at=database_now", "updated_at=func.current_timestamp()"),
-        ("leader_heartbeat_expires_at=expires", "leader_heartbeat_expires_at=foreign"),
-        ("renewed.rowcount != 1", "renewed.rowcount == 0"),
-        ("record_issued_deadline(conn, key=_leader_deadline_key(token), expires_at=expires, window_seconds=window_seconds)", "pass"),
-        ("expires_at=expires, window_seconds=window_seconds", "expires_at=foreign, window_seconds=window_seconds"),
-        ("expires_at=expires, window_seconds=window_seconds", "expires_at=expires, window_seconds=1"),
+        ("else_=database_now", "else_=func.current_timestamp()"),
+        ("else_=expires", "else_=foreign"),
+        ("renewed is None", "renewed is not None"),
+        ("record_issued_deadline(conn, key=_leader_deadline_key(token), expires_at=_utc(renewed), window_seconds=window_seconds)", "pass"),
+        ("expires_at=_utc(renewed), window_seconds=window_seconds", "expires_at=foreign, window_seconds=window_seconds"),
+        ("expires_at=_utc(renewed), window_seconds=window_seconds", "expires_at=_utc(renewed), window_seconds=1"),
         ("record_issued_deadline(conn,", "record_issued_deadline(other,"),
         ("if has_issued_deadline(conn, key=_leader_deadline_key(token)):", "if True:"),
         (
@@ -4911,6 +5456,17 @@ def test_paired_registration_finalizer_accepts_exact_positive_control() -> None:
     assert _leader_registration_contract_violations(_split_fence_source()) == ()
 
 
+def test_paired_registration_finalizer_returns_the_last_registered_expiry() -> None:
+    source = (_ROOT / "src/elspeth/core/landscape/run_coordination_repository.py").read_text(encoding="utf-8")
+    owner = _function(ast.parse(source), "_finalize_leader_registration_on")
+    assert ast.unparse(owner.body[-1]) == "return expires"
+    assert not _leader_registration_contract_violations(source)
+    control = _split_fence_source()
+    assert control.count("return expires") == 1
+    for changed in ("return database_now", "return expires + timedelta(seconds=1)", "return None", "pass"):
+        assert _leader_registration_contract_violations(control.replace("return expires", changed)), changed
+
+
 def test_follower_admission_finalizer_and_combined_source_proof_positive_control() -> None:
     source = _split_fence_source()
     assert _follower_admission_contract_violations(source) == ()
@@ -4943,9 +5499,12 @@ def test_worker_registration_source_and_all_callers_share_exact_sample_positive_
 
 def _worker_heartbeat_source() -> str:
     source = (
-        "from datetime import UTC, datetime\n"
+        "from datetime import datetime\n"
         "from elspeth.contracts.coordination import WorkerMembershipToken, WorkerMembershipLost, CoordinationSnapshot\n"
-        "from elspeth.contracts.errors import RunMembershipLostError\n"
+        "from elspeth.contracts.errors import HeartbeatUnansweredError, RunMembershipLostError\n"
+        "from elspeth.core.landscape.database import SQLiteBeginBusy\n"
+        "from elspeth.core.payload_ledger.arbitration import transient_reason\n"
+        "from sqlalchemy.exc import DBAPIError\n"
     ) + _split_fence_source()
     source += "\n" + "\n".join("    " + line for line in _WORKER_HEARTBEAT_RECIPE.strip().splitlines()) + "\n"
     return source
@@ -4959,6 +5518,9 @@ def test_worker_heartbeat_paired_issuance_positive_control() -> None:
     ("old", "new"),
     [
         ('if role == "leader":', 'if role == "follower":'),
+        ('if entry_point == "export" or (role == "leader" and entry_point is None):', "if False:"),
+        ('if entry_point == "export" or (role == "leader" and entry_point is None):', 'if entry_point == "export":'),
+        ("role, entry_point = conn.execute(", "entry_point, role = conn.execute("),
         ("leader_renewed = renewed.rowcount == 1", "leader_renewed = True"),
         ("if leader_renewed:", "if True:"),
         ("str(seat.leader_epoch)", '"1"'),
@@ -4969,6 +5531,10 @@ def test_worker_heartbeat_paired_issuance_positive_control() -> None:
         ("if seat is None:", "if False:"),
         ("return WorkerMembershipLost(member_token=member_token)", "return WorkerMembershipLost(member_token=other)"),
         ("worker_active=True", "worker_active=False"),
+        ("if reason is None:", "if False:"),
+        ("transient_reason(exc, self._engine)", "'lock'"),
+        ("raise HeartbeatUnansweredError(reason) from exc", "return WorkerMembershipLost(member_token=member_token)"),
+        ("arbitration import transient_reason", "foreign import transient_reason"),
     ],
 )
 def test_worker_heartbeat_refuses_paired_deadline_or_registration_drift(old: str, new: str) -> None:
@@ -7680,6 +8246,28 @@ def test_connection_context_provenance_does_not_become_an_unresolved_clock() -> 
     assert _scan_sources(_connection_context_clock_sources()) == ()
 
 
+def test_connection_context_provenance_requires_the_exact_scoped_fence_and_scheduler_relay() -> None:
+    scheduler = "src/elspeth/core/landscape/scheduler/fencing.py"
+    sources = {path: (_ROOT / path).read_text(encoding="utf-8") for path in (_COORDINATION_SOURCE, scheduler)}
+    owner = (_COORDINATION_SOURCE, "fenced_leader_transaction")
+    relay = (scheduler, "fenced_write")
+
+    def admitted(selected: dict[str, str]) -> set[tuple[str, str]]:
+        return _connection_context_identities(_function_records(selected), selected) & {owner, relay}
+
+    assert admitted(sources) == {owner, relay}
+    for before, after in (
+        ("arbitration.coordination_transaction(engine)", "arbitration.coordination_transaction(other)"),
+        ("from elspeth.core.payload_ledger.arbitration import", "from foreign import"),
+        ("yield conn\n            if arbitration", "yield other\n            if arbitration"),
+        ("arbitration.recheck_on(conn)", "arbitration.recheck_on(other)"),
+        ("verify_and_extend_leader_fence(conn, token=token", "verify_and_extend_leader_fence(other, token=token"),
+    ):
+        assert before in sources[_COORDINATION_SOURCE]
+        assert not admitted(sources | {_COORDINATION_SOURCE: sources[_COORDINATION_SOURCE].replace(before, after)}), before
+    assert admitted(sources | {scheduler: sources[scheduler].replace("return fenced_leader_transaction(", "return other(")}) == {owner}
+
+
 @pytest.mark.parametrize(
     "old,new",
     [
@@ -7881,6 +8469,113 @@ def test_connection_context_provenance_rejects_dependency_mutations(mutation: st
     assert "unresolved-clock-provenance" in {violation.kind for violation in _scan_sources(sources)}
 
 
+@pytest.mark.parametrize(
+    ("module", "symbol", "first", "second", "clauses"),
+    (
+        (
+            "leases",
+            "SchedulerLeaseRepository._candidate_on",
+            "query = query.where(",
+            "query = query.add_columns(",
+            ("waiting_work_clause", "pending_sink_bundle_clause"),
+        ),
+        (
+            "payloads",
+            "SchedulerPayloads.prepare_rotations",
+            "query = query.where(undecided_failed_work_clause())",
+            "query = query.where(\n",
+            ("undecided_failed_work_clause", "held_by_departed_clause", "read_departed_holders", "or_"),
+        ),
+    ),
+)
+def test_scheduler_clock_requires_the_exact_discovery_select_in_both_branches(
+    module: str, symbol: str, first: str, second: str, clauses: tuple[str, ...]
+) -> None:
+    path = f"src/elspeth/core/landscape/scheduler/{module}.py"
+    source = (_ROOT / path).read_text(encoding="utf-8")
+
+    def findings(candidate: str) -> set[str]:
+        clock = (_ROOT / _DECISION_CLOCK_MODULE).read_text(encoding="utf-8")
+        return {row.kind for row in _scan_sources({path: candidate, _DECISION_CLOCK_MODULE: clock}) if row.symbol == symbol}
+
+    assert not findings(source)
+    for before in ("query = select(token_work_items_table)", first, second):
+        assert before in source
+        changed = source.replace(before, before.replace("query = ", "query = other if flag else "))
+        assert "dynamic-authority-raw-sql" in findings(changed)
+    assert "dynamic-authority-raw-sql" in findings(source.replace("from sqlalchemy import ", "from foreign import "))
+    for clause in clauses:
+        assert "dynamic-authority-raw-sql" in findings(f"{source}\nfrom foreign import {clause}\n")
+    assert findings(source.replace("read_landscape_decision_time(conn)", "datetime.now()"))
+
+
+@pytest.mark.parametrize("limit", [1, 2])
+def test_bounded_select_requires_one_local_sqlalchemy_query_and_a_literal_limit(limit: int) -> None:
+    source = f"""
+from datetime import datetime
+from sqlalchemy import select
+def worker_heartbeat(conn, rows, other, flag):
+    query = select(rows.id).where(rows.id == 1)
+    conn.execute(query.limit({limit}))
+"""
+
+    def findings(candidate: str) -> set[str]:
+        return {row.kind for row in _scan_source(candidate)}
+
+    assert not findings(source)
+    for before, after in (
+        ("from sqlalchemy", "from foreign"),
+        ("select(rows.id)", "other(rows.id)"),
+        ("query = select", "query = other if flag else select"),
+        ("conn.execute", "if flag: query = other\n    conn.execute"),
+        (f"limit({limit})", "limit(other)"),
+        (f"limit({limit})", "limit(True)"),
+        ("query.limit", "query.other"),
+    ):
+        assert before in source
+        assert "dynamic-authority-raw-sql" in findings(source.replace(before, after))
+    assert "process-clock-authority" in findings(source.replace("rows.id == 1", "rows.heartbeat_expires_at < datetime.now()"))
+
+
+def test_operation_clock_discovery_follows_the_partial_bound_to_the_fence() -> None:
+    path = "src/elspeth/core/landscape/execution/operations.py"
+    source = (_ROOT / path).read_text(encoding="utf-8")
+    expected = "elspeth.core.landscape.run_coordination_repository.fenced_leader_transaction"
+
+    def owners(candidate: str) -> set[str]:
+        return {record.symbol for record in _function_records({path: candidate}) if expected in record.called_qualified}
+
+    assert owners(source) == {"OperationRepository.begin_operation", "OperationRepository.complete_operation"}
+    assert not owners(source.replace("from functools import partial", "from foreign import partial"))
+    assert not owners(source.replace("fenced_leader_transaction,", "foreign,"))
+
+
+def test_prepared_source_row_created_at_is_only_for_audit() -> None:
+    path = "src/elspeth/core/landscape/data_flow/tokens.py"
+    source = (_ROOT / path).read_text(encoding="utf-8")
+
+    def forwards(candidate: str) -> bool:
+        return any(
+            problem.symbol == "RowTokenRepository.create_row_with_token"
+            and problem.kind == "caller-clock-forwarding"
+            and problem.detail == "insert_row_with_token_on"
+            for problem in _scan_sources(
+                {path: candidate, _COORDINATION_SOURCE: (_ROOT / _COORDINATION_SOURCE).read_text(encoding="utf-8")}
+            )
+        )
+
+    assert not forwards(source)
+    for before, after in (
+        ("leader_payload_preparation(self._db.engine,", "leader_payload_preparation(other,"),
+        ("created_at=timestamp,", "created_at=now(),"),
+        ("prepared=prepared)", "prepared=prepared.row.created_at)"),
+        ('verb="insert_row_with_token_on"', "verb=prepared.row.created_at"),
+        ('"created_at": row.created_at,', '"deadline": row.created_at,'),
+    ):
+        assert before in source, before
+        assert forwards(source.replace(before, after, 1)), before
+
+
 def test_clock_authority_definition_inventory_is_closed_and_stable() -> None:
     live = _clock_boundary_inventory()
     identities = frozenset((boundary.path, boundary.symbol) for boundary in live)
@@ -7918,7 +8613,7 @@ def test_landscape_authority_has_no_process_or_caller_clock_ingress() -> None:
     assert not violations, "Landscape authority still trusts caller/process time:\n" + _format_violations(violations)
 
 
-@pytest.mark.parametrize("mutation", ["authority_use", "foreign_forward", "renamed_keyword"])
+@pytest.mark.parametrize("mutation", ["authority_use", "foreign_forward", "renamed_keyword", "journal_transfer"])
 def test_call_created_at_admission_withdraws_when_reviewed_audit_seam_changes(mutation: str) -> None:
     paths = (
         "src/elspeth/core/landscape/execution/calls.py",
@@ -7943,6 +8638,10 @@ def test_call_created_at_admission_withdraws_when_reviewed_audit_seam_changes(mu
             marker + "\n            conn.execute(update(run_workers_table).values(heartbeat_expires_at=created_at))",
         )
         ast.parse(sources[paths[0]])
+    elif mutation == "journal_transfer":
+        marker = "token=coordination_token, journal_hold=journal_hold"
+        assert sources[paths[0]].count(marker) == 1
+        sources[paths[0]] = sources[paths[0]].replace(marker, "token=coordination_token, journal_hold=created_at", 1)
     else:
         before = "created_at=created_at,"
         assert before in sources[paths[1]]
@@ -7990,12 +8689,14 @@ def test_production_worker_heartbeat_deadlines_are_source_proven() -> None:
 
 def test_divergent_sessions_and_landscape_clocks_never_cross_production_fence(
     monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
 ) -> None:
     from dataclasses import replace
 
-    from sqlalchemy import func, insert, select, update
+    from sqlalchemy import func, select, update
 
     from elspeth.contracts import NodeType
+    from elspeth.contracts.checkpoint import ResumeRefusalCause
     from elspeth.contracts.coordination import DEFAULT_RUN_LIVENESS_WINDOW_SECONDS
     from elspeth.contracts.schema_contract import PipelineRow, SchemaContract
     from elspeth.contracts.sink_effects import (
@@ -8006,6 +8707,7 @@ def test_divergent_sessions_and_landscape_clocks_never_cross_production_fence(
     )
     from elspeth.core.checkpoint.manager import CheckpointManager
     from elspeth.core.checkpoint.recovery import NonResumableRunError
+    from elspeth.core.dag import ExecutionGraph
     from elspeth.core.landscape.execution.sink_effect_identity import (
         compute_pipeline_effect_identity,
         resolve_sink_effect_members,
@@ -8018,8 +8720,9 @@ def test_divergent_sessions_and_landscape_clocks_never_cross_production_fence(
         sink_effects_table,
         token_work_items_table,
     )
+    from elspeth.core.payload_ledger.dependencies import PayloadDependencyPlan
     from tests.fixtures.landscape import make_factory, make_landscape_db, register_test_node
-    from tests.helpers.run_coordination import register_run_leader
+    from tests.fixtures.run_payload_admission import active_run_payload
 
     sessions_database_now = datetime(2040, 1, 1, tzinfo=UTC)
 
@@ -8072,31 +8775,21 @@ def test_divergent_sessions_and_landscape_clocks_never_cross_production_fence(
 
     db = make_landscape_db()
     try:
-        factory = make_factory(db)
         run_id = "run-divergent-clock-families"
         leader_worker_id = "worker-landscape-clock"
-        setup_now = database_now()
-        with db.engine.begin() as connection:
-            connection.execute(
-                insert(runs_table).values(
-                    run_id=run_id,
-                    started_at=setup_now,
-                    config_hash=fake_sha256("config"),
-                    settings_json="{}",
-                    canonical_version="v1",
-                    status="running",
-                    openrouter_catalog_sha256="0" * 64,
-                    openrouter_catalog_source="bundled",
-                )
-            )
-
-        token = call_with_legacy_now(
-            register_run_leader,
-            factory.run_coordination,
-            run_id=run_id,
-            worker_id=leader_worker_id,
-            window_seconds=80.0,
+        graph = ExecutionGraph()
+        graph.add_node("source-clock", node_type=NodeType.SOURCE, plugin_name="source")
+        graph.add_node("effect-sink-clock", node_type=NodeType.SINK, plugin_name="sink")
+        graph.add_edge("source-clock", "effect-sink-clock", label="continue")
+        store = active_run_payload(
+            db,
+            tmp_path / "payloads",
+            run_id,
+            leader_worker_id=leader_worker_id,
+            dependencies=PayloadDependencyPlan.from_graph(graph),
         )
+        factory = make_factory(db, payload_store=store)
+        token = leader_coordination_token(factory, run_id)
         source_node_id = register_test_node(
             factory.data_flow,
             run_id,
@@ -8300,9 +8993,10 @@ def test_divergent_sessions_and_landscape_clocks_never_cross_production_fence(
                 worker_id="takeover-candidate",
                 window_seconds=80.0,
                 entry_point="resume",
+                payload_binding=store.binding,
             )
-        except NonResumableRunError:
-            pass
+        except NonResumableRunError as exc:
+            assert exc.cause is ResumeRefusalCause.LEADER_LIVE
         else:
             divergences.append(f"takeover accepted Sessions clock and advanced Landscape seat to epoch {acquired.leader_epoch}")
     finally:

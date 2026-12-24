@@ -11,7 +11,7 @@ from unittest.mock import Mock
 from uuid import UUID, uuid4
 
 import pytest
-from sqlalchemy import select, text
+from sqlalchemy import null, select, text, update
 
 import tests.integration.pipeline.test_composer_runtime_agreement as agreement
 from elspeth.contracts.composer_interpretation import InterpretationChoice, InterpretationKind
@@ -47,7 +47,8 @@ from elspeth.web.sessions.prompt_file_approval import (
 )
 from elspeth.web.sessions.prompt_file_review import PromptFileReviewStale
 from elspeth.web.sessions.protocol import CompositionStateData
-from elspeth.web.sessions.state_envelope import unwrap_state_column
+from elspeth.web.sessions.state_envelope import envelope_state_column, unwrap_state_column
+from tests.helpers.earlier_release_reviews import assert_checkpoint_integrity_body
 from tests.helpers.prompt_review import reviewed_anchor_for
 from tests.helpers.session_fences import fenced_operation_context
 from tests.unit.web._sync_asgi_client import SyncASGITestClient
@@ -70,12 +71,14 @@ def _bound(
     marker: dict[str, str] = {"mode": "inline_content", "blob_ref": blob_id, "sha256": content_sha256}
     if encoding is not None:
         marker["encoding"] = encoding
-    nodes = [{"id": "first", "node_type": "transform", "plugin": "llm", "options": {"prompt_template": marker}}]
+    node = {"node_type": "transform", "plugin": "llm", "input": "rows", "on_success": "output", "on_error": "discard"}
+    nodes = [{**node, "id": "first", "options": {"prompt_template": marker}}]
     if shared:
-        nodes.append({"id": "second", "node_type": "transform", "plugin": "llm", "options": {"system_prompt": marker}})
+        nodes.append({**node, "id": "second", "options": {"system_prompt": marker}})
     data = CompositionStateData(
         nodes=nodes,
         sources={"source": {"options": {"blob_ref": blob_id}}} if mixed else None,
+        metadata_={"name": "Draft", "description": ""},
         is_valid=True,
     )
     asyncio.run(service.save_composition_state(UUID(session_id), data, provenance="session_seed"))
@@ -120,6 +123,33 @@ def test_owner_save_records_its_binding_inside_metadata_transaction(tmp_path) ->
         PromptApprovalTrigger.EDITOR_SAVE.value,
         content_hash(b"after\n"),
     )
+
+
+@pytest.mark.parametrize("damage", ["malformed_source", "null_metadata", "null_metadata_unchanged"])
+def test_prompt_save_refuses_to_publish_an_unreadable_checkpoint(tmp_path: Path, damage: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A byte-identical save copies no graph. Changing bytes requires a readable checkpoint."""
+    client, service, blob_service, session_id, blob, _second, _events = _live_prompt_setup(tmp_path, production_handlers=True)
+    before_bytes = client.get(f"/api/sessions/{session_id}/blobs/{blob['id']}/content").content
+    head = asyncio.run(service.get_current_state(UUID(session_id)))
+    assert head is not None
+    damaged = {"sources": envelope_state_column({"primary": {"plugin": "csv"}})} if damage == "malformed_source" else {"metadata_": null()}
+    with blob_service._engine.begin() as conn:
+        conn.execute(update(composition_states_table).where(composition_states_table.c.id == str(head.id)).values(**damaged))
+    before = _save_side_effects(service, blob_service, session_id, blob["id"])
+    copy_check = Mock(wraps=prompt_text_routes.require_copyable_state)
+    monkeypatch.setattr(prompt_text_routes, "require_copyable_state", copy_check)
+    if damage == "null_metadata_unchanged":
+        response = _save(client, session_id, blob["id"], before_bytes.decode("utf-8"), blob["content_hash"])
+        assert response.status_code == 200, response.text
+        assert response.json() == {"changed": False, "content_sha256": blob["content_hash"]}
+        copy_check.assert_not_called()
+    else:
+        response = _save(client, session_id, blob["id"], "after\n", blob["content_hash"])
+        assert response.status_code == 500, response.text
+        assert_checkpoint_integrity_body(response.json())
+        copy_check.assert_called_once()
+    assert _save_side_effects(service, blob_service, session_id, blob["id"]) == before
+    assert client.get(f"/api/sessions/{session_id}/blobs/{blob['id']}/content").content == before_bytes
 
 
 @pytest.mark.parametrize(
@@ -350,8 +380,15 @@ def _live_prompt_setup(
     field_path: str = "prompt_template",
     inline_slot: str | None = None,
     multiple_files: bool = False,
+    production_handlers: bool = False,
 ) -> tuple[Any, Any, Any, str, dict[str, Any], dict[str, Any] | None, dict[str, UUID]]:
     app, service, blob_service = _make_app(tmp_path)
+    if production_handlers:
+        from elspeth.web.middleware.request_id import RequestIdMiddleware
+        from tests.unit.web.sessions.test_routes import _install_stored_review_handlers
+
+        app.add_middleware(RequestIdMiddleware)
+        _install_stored_review_handlers(app, tmp_path)
     client = SyncASGITestClient(app)
     session_id = _create_session(client)
     first = _upload_blob(client, session_id, b"first before", "first.txt", "text/plain")

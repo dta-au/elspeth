@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import codecs
 import csv
-import hashlib
 import io
 import json
 from collections.abc import Iterator, Mapping, Sequence
@@ -14,18 +13,21 @@ from typing import Any, Final, Literal, TypedDict
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field
-from pydantic import ValidationError as PydanticValidationError
 from sqlalchemy import Engine, select
 
-from elspeth.contracts.composer_audit import ToolArgumentErrorCategory
 from elspeth.contracts.composer_interpretation import InterpretationKind
 from elspeth.contracts.enums import CreationModality, is_llm_authored_creation_modality
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.freeze import deep_thaw, freeze_fields
 from elspeth.contracts.hashing import stable_hash
+from elspeth.contracts.plugin_assistance import ComposerHint
 from elspeth.contracts.trust_boundary import observation_boundary
 from elspeth.plugins.sources.blob_rows import _ROW_FIELDS as _BLOB_ROWS_ROW_FIELDS
+from elspeth.plugins.sources.csv_source import CSVSourceConfig
 from elspeth.plugins.sources.field_normalization import declarable_field_name
+from elspeth.plugins.sources.json_source import JSONSourceConfig
+from elspeth.web.blobs.protocol import BlobContentMissingError
+from elspeth.web.blobs.service import open_blob_custody_content, read_verified_custody_content
 from elspeth.web.composer.authority_hashing import project_composer_authority_payload
 from elspeth.web.composer.inventory_response_contracts import PLUGIN_INVENTORY_RESPONSE_CONTRACT
 from elspeth.web.composer.protocol import ToolArgumentError
@@ -42,6 +44,7 @@ from elspeth.web.composer.source_inspection import (
     inspect_blob_content,
     inspect_csv_source_content,
 )
+from elspeth.web.composer.source_rebind_fit import FileSample, csv_rebind_fit, json_rebind_fit
 from elspeth.web.composer.state import (
     CompositionState,
     SourceSpec,
@@ -56,6 +59,7 @@ from elspeth.web.composer.tools._common import (
     _STEP_DESCRIPTION_DESCRIPTION,
     EmptyToolArgumentsModel,
     FailureRouteChoiceError,
+    OmittedFailureRoute,
     ToolContext,
     ToolResult,
     _apply_merge_patch,
@@ -78,12 +82,15 @@ from elspeth.web.composer.tools._common import (
     _saved_graph_credential_wiring_contract_failure,
     _saved_graph_plugin_policy_failure,
     _saved_graph_rejection_result,
+    _source_options_for_prevalidation,
     _source_review_requirement_id,
-    _validate_mutation_arguments,
     _validate_source_path,
     resolve_failure_route_choice,
     review_reconciliation_failure_message,
+    supplied_failure_route,
 )
+from elspeth.web.composer.tools.binding import bind_arguments
+from elspeth.web.composer.tools.blob_mutation_responses import SET_SOURCE_FROM_BLOB_RESPONSE, SET_SOURCE_FROM_BLOBS_RESPONSE
 from elspeth.web.composer.tools.blobs import (
     _BLOB_ID_UUID_ERROR,
     BlobToolRecord,
@@ -91,14 +98,15 @@ from elspeth.web.composer.tools.blobs import (
     _locked_read_ready_blob,
     _PreparedBlobCreate,
     _sync_get_blob,
-    _verify_blob_content_hash,
 )
 from elspeth.web.composer.tools.declarations import (
     ToolDeclaration,
     ToolKind,
 )
+from elspeth.web.composer.tools.graph_mutation_responses import CLEAR_SOURCE_RESPONSE, PATCH_SOURCE_OPTIONS_RESPONSE, SET_SOURCE_RESPONSE
 from elspeth.web.credential_guard import CREDENTIAL_REFUSAL_DETAIL, CredentialMaterialRefused, require_no_credential_material
 from elspeth.web.interpretation_state import (
+    INTERPRETATION_REQUIREMENTS_KEY,
     SOURCE_AUTHORING_KEY,
     SourceAuthoringMetadata,
     reconcile_authoritative_reviews,
@@ -111,7 +119,6 @@ from elspeth.web.resource_identity import canonical_resource_uuid
 from elspeth.web.sessions.models import blobs_table
 
 _INSPECT_SOURCE_MAX_BYTES = 8 * 1024
-_BLOB_HASH_CHUNK_BYTES = 1024 * 1024
 _INLINE_CSV_HEADER_READ_BYTES = 64 * 1024
 _CSV_FIELD_MAX_CHARS = 64 * 1024
 _CSV_MAX_COLUMNS = 4096
@@ -172,11 +179,10 @@ class ClearSourceArgumentsModel(BaseModel):
 
 
 def _handle_list_sources(
-    arguments: dict[str, Any],
+    _validated: EmptyToolArgumentsModel,
     state: CompositionState,
     context: ToolContext,
 ) -> ToolResult:
-    _validate_mutation_arguments(EmptyToolArgumentsModel, arguments, "list_sources arguments")
     return _discovery_result(
         state,
         {
@@ -189,17 +195,17 @@ def _handle_list_sources(
 _LIST_SOURCES_DECLARATION = ToolDeclaration(
     name="list_sources",
     response_contract=PLUGIN_INVENTORY_RESPONSE_CONTRACT,
-    handler=_handle_list_sources,
+    binding=bind_arguments(EmptyToolArgumentsModel, _handle_list_sources, label="list_sources arguments"),
     kind=ToolKind.DISCOVERY,
     description=(
         "List available source plugins. Each entry carries its full `config_fields` "
         "(name, type, required, description, default per option), usage guidance, "
-        "`composer_hints`, and `secret_requirements` — not just a name and blurb. "
+        "and `secret_requirements`. "
         "The result's `prohibited` array names any source categorically banned from "
         "the web authoring surface by security policy, with its closed reason and "
         "explanation — cite it when a user asks why a specific plugin is unavailable. "
         "The request's `authoring_aids.discovery_digest` is the plugin index: call this listing "
-        "only for a fact it lacks. get_plugin_schema gives a chosen plugin's option contract."
+        "only for a fact it lacks. Call get_plugin_schema for a chosen plugin's option contract and hints."
     ),
     json_schema={"type": "object", "properties": {}, "required": [], "additionalProperties": False},
     cacheable=True,
@@ -207,14 +213,14 @@ _LIST_SOURCES_DECLARATION = ToolDeclaration(
 
 
 def _handle_set_source(
-    arguments: dict[str, Any],
+    validated: SetSourceArgumentsModel,
     state: CompositionState,
     context: ToolContext,
 ) -> ToolResult:
-    result = _execute_set_source(arguments, state, context)
+    result = _execute_set_source(validated, state, context)
     if not result.success:
         return result
-    source_name = SetSourceArgumentsModel.model_validate(arguments).source_name
+    source_name = validated.source_name
     if source_name not in result.updated_state.sources:
         return result
     source = result.updated_state.sources[source_name]
@@ -230,7 +236,8 @@ def _handle_set_source(
 
 _SET_SOURCE_DECLARATION = ToolDeclaration(
     name="set_source",
-    handler=_handle_set_source,
+    response_contract=SET_SOURCE_RESPONSE,
+    binding=bind_arguments(SetSourceArgumentsModel, _handle_set_source, label="set_source arguments"),
     kind=ToolKind.MUTATION,
     description="Set or replace a named pipeline source.",
     json_schema={
@@ -790,6 +797,7 @@ def _validate_source_name_argument(source_name: str) -> None:
         validate_composer_source_name(source_name)
     except ValueError as exc:
         raise ToolArgumentError(
+            code="semantic_rule",
             argument="source_name",
             expected="a valid composer source name",
             actual_type="str",
@@ -994,35 +1002,11 @@ def _reject_manual_source_blob_ref(
 
 
 def _execute_set_source(
-    args: dict[str, Any],
+    validated: SetSourceArgumentsModel,
     state: CompositionState,
     context: ToolContext,
 ) -> ToolResult:
-    """Set or replace the pipeline source.
-
-    Tier-3 boundary: ``args`` is an LLM-supplied dict.  Validated via the
-    Pydantic redaction-bearing model :class:`SetSourceArgumentsModel` (the
-    single source of truth for the argument schema — supersedes the
-    deleted ``_TOOL_REQUIRED_PATHS["set_source"]`` entry in ``service.py``,
-    rev-3 N7 / rev-4 M1).
-
-    On :class:`pydantic.ValidationError` the handler re-raises as
-    :class:`ToolArgumentError` so the compose loop's ARG_ERROR routing at
-    ``service.py:2480`` receives the right exception class.  A bare
-    ``ValidationError`` would escape into the catch-all
-    (``ComposerPluginCrashError`` → HTTP 500) — wrong disposition for
-    Tier-3 input.  Pattern: ``tools.py:2668, 2761, 2767, 2773, 2787, 2801``.
-    """
-    try:
-        validated = SetSourceArgumentsModel.model_validate(args)
-    except PydanticValidationError as exc:
-        raise ToolArgumentError(
-            argument="set_source arguments",
-            expected="object conforming to SetSourceArgumentsModel",
-            actual_type=type(exc).__name__,
-            category=ToolArgumentErrorCategory.MODEL_VALIDATION,
-        ) from exc
-
+    """Set or replace the pipeline source."""
     plugin = validated.plugin
     options: Mapping[str, Any] = validated.options
     source_name = validated.source_name
@@ -1151,11 +1135,11 @@ def _execute_set_source(
 
     try:
         on_vf = resolve_failure_route_choice(
-            validated.on_validation_failure,
-            supplied="on_validation_failure" in validated.model_fields_set,
+            supplied_failure_route(validated.on_validation_failure)
+            if "on_validation_failure" in validated.model_fields_set
+            else OmittedFailureRoute(previous=state.sources[source_name].on_validation_failure if source_name in state.sources else None),
             field="on_validation_failure",
-            previous=state.sources[source_name].on_validation_failure if source_name in state.sources else None,
-        )
+        ).value
     except FailureRouteChoiceError as exc:
         return _saved_graph_rejection_result(
             state, str(exc), error_code="failure_route_required", rejected_component=_source_component_id(source_name)
@@ -1199,54 +1183,203 @@ def _execute_set_source(
     return _mutation_result(new_state, affected, data=data)
 
 
-def _kept_description_hints(source_name: str, source: SourceSpec) -> tuple[str, ...]:
-    """One fact line when a rebind kept the source's stored description; its text is never quoted."""
-    if source.description is None:
+# Options a file binding writes itself, or that record facts about the bound file's content.
+_FILE_BOUND_OPTION_KEYS: Final[frozenset[str]] = frozenset(
+    {"path", _SOURCE_BLOB_REF_OPTION_KEY, "mode", _SOURCE_BLOBS_OPTION_KEY, SOURCE_AUTHORING_KEY, INTERPRETATION_REQUIREMENTS_KEY}
+)
+
+
+def _source_kept_by_rebind(stored: SourceSpec | None, *, plugin: str) -> SourceSpec | None:
+    """The stored source, narrowed to the options a same-plugin rebind keeps when the call omits ``options``.
+
+    Supplied options replace the stored ones whole, so callers use this only
+    for an omitted slot. Another plugin's options never carry over. ``None``
+    when nothing is kept.
+    """
+    if stored is None or stored.plugin != plugin:
+        return None
+    kept = {key: deep_thaw(value) for key, value in stored.options.items() if key not in _FILE_BOUND_OPTION_KEYS}
+    return replace(stored, options=kept) if kept else None
+
+
+def _source_kept_by_single_blob_rebind(
+    stored: SourceSpec | None, *, blob_id: str, explicit_plugin: str | None, context: ToolContext
+) -> SourceSpec | None:
+    """``_source_kept_by_rebind`` for one file, without what the server derived from the earlier file.
+
+    Returns nothing when the file cannot be bound: the resolver refuses it.
+    """
+    selector = canonical_resource_uuid(blob_id)
+    if stored is None or selector is None or context.session_engine is None or context.session_id is None:
+        return None
+    blob = _sync_get_blob(context.session_engine, selector, context.session_id)
+    if blob is None:
+        return None
+    plugin = explicit_plugin
+    if not plugin:
+        if blob["mime_type"] not in _MIME_TO_SOURCE:
+            return None
+        plugin, _mime_options = _MIME_TO_SOURCE[blob["mime_type"]]
+    kept_source = _source_kept_by_rebind(stored, plugin=plugin)
+    if kept_source is None:
+        return None
+    kept = deep_thaw(kept_source.options)
+
+    earlier_id = stored.options[_SOURCE_BLOB_REF_OPTION_KEY] if _SOURCE_BLOB_REF_OPTION_KEY in stored.options else None
+    if earlier_id != selector:
+        earlier = _sync_get_blob(context.session_engine, earlier_id, context.session_id) if type(earlier_id) is str else None
+        if earlier is not None:
+            _earlier_plugin, derived = _MIME_TO_SOURCE[earlier["mime_type"]] if earlier["mime_type"] in _MIME_TO_SOURCE else (plugin, {})
+            for key, value in {**derived, **_delimiter_extra_for_csv_blob(plugin, earlier["filename"], {})}.items():
+                if key in kept and kept[key] == value:
+                    del kept[key]
+    # An observed-mode guarantee is a promise about one file's columns.
+    if (
+        earlier_id != selector
+        or SOURCE_AUTHORING_KEY in stored.options
+        or is_llm_authored_creation_modality(CreationModality(blob["creation_modality"]))
+    ):
+        for schema_key in _GUARANTEE_SCHEMA_OPTION_KEYS:
+            if _guarantee_stamp_is_card_owned(kept, stored_options=None, schema_key=schema_key):
+                kept[schema_key] = {key: value for key, value in kept[schema_key].items() if key != "guaranteed_fields"}
+    return replace(kept_source, options=kept) if kept else None
+
+
+def _rebind_reads_another_file(stored: SourceSpec, resolved: _ResolvedSourceBlob, *, context: ToolContext) -> bool:
+    """Whether the bound bytes differ from the ones the stored options were set for, as far as the records show."""
+    earlier_id = stored.options[_SOURCE_BLOB_REF_OPTION_KEY] if _SOURCE_BLOB_REF_OPTION_KEY in stored.options else None
+    if earlier_id == resolved.payload["blob_id"]:
+        # Only an authored source records which version of its file it was bound to.
+        earlier_authoring = stored.options[SOURCE_AUTHORING_KEY] if SOURCE_AUTHORING_KEY in stored.options else None
+        authoring = resolved.options[SOURCE_AUTHORING_KEY] if SOURCE_AUTHORING_KEY in resolved.options else None
+        return authoring is not None and (earlier_authoring is None or earlier_authoring["content_hash"] != authoring["content_hash"])
+    if type(earlier_id) is not str or context.session_engine is None or context.session_id is None:
+        return True
+    earlier = _sync_get_blob(context.session_engine, earlier_id, context.session_id)
+    return earlier is None or earlier["content_hash"] != resolved.payload["content_hash"]
+
+
+def _check_kept_options(
+    resolved: _ResolvedSourceBlob,
+    *,
+    on_validation_failure: str,
+    source_name: str,
+    state: CompositionState,
+    context: ToolContext,
+) -> tuple[ToolResult | None, bool]:
+    """Read the new file's header as the kept options would.
+
+    Returns the refusal, if any, and whether the file shows that the options fit.
+    """
+
+    def refuse(message: str, error_code: str) -> tuple[ToolResult, bool]:
+        rejected = _source_component_id(source_name)
+        return _saved_graph_rejection_result(state, message, error_code=error_code, rejected_component=rejected), False
+
+    if resolved.plugin not in ("csv", "json"):
+        return None, False
+    if context.session_engine is None or context.session_id is None:
+        raise AuditIntegrityError("A resolved source blob requires the session context it was resolved in")
+    blob_id = resolved.payload["blob_id"]
+    # Row and bytes as one version: an update may commit while this call runs.
+    blob, data = _locked_read_ready_blob(
+        context.session_engine,
+        context.session_id,
+        blob_id,
+        data_dir=context.data_dir,
+        session_operation_context=context.session_operation_context,
+        session_operation_authority=context.session_operation_authority,
+    )
+    if blob is None or data is None:
+        return refuse(f"Blob '{blob_id}' is no longer available.", "source_blob_unavailable")
+    if blob["content_hash"] != resolved.payload["content_hash"]:
+        return refuse(f"Blob '{blob_id}' content changed while binding the source; retry the tool call.", "source_blob_changed")
+    sample = FileSample(
+        content=data[:_INSPECT_SOURCE_MAX_BYTES], filename=blob["filename"], mime_type=blob["mime_type"], size_bytes=blob["size_bytes"]
+    )
+    config = {**deep_thaw(_source_options_for_prevalidation(resolved.options)), "on_validation_failure": on_validation_failure}
+    if resolved.plugin == "csv":
+        fit = csv_rebind_fit(CSVSourceConfig.from_dict(config), sample)
+    else:
+        fit = json_rebind_fit(JSONSourceConfig.from_dict(config), sample)
+    if fit.misfits:
+        return refuse(
+            f"Source '{source_name}' was not rebound: its kept settings ({', '.join(fit.misfits)}) do not fit the new file. "
+            "Nothing was changed. Look at the new file, then call again and send options for it.",
+            "source_options_file_mismatch",
+        )
+    return None, fit.checked
+
+
+def _dropped_guarantee(stored: SourceSpec | None, source: SourceSpec) -> bool:
+    """Whether the stored source promised columns and the rebound one does not."""
+    return stored is not None and any(
+        _supplied_guarantee_fields(stored.options, key)[1] and not _supplied_guarantee_fields(source.options, key)[0]
+        for key in _GUARANTEE_SCHEMA_OPTION_KEYS
+    )
+
+
+def _rebind_cautions(
+    source_name: str, source: SourceSpec, *, kept: SourceSpec | None, stored: SourceSpec | None, checked: bool
+) -> tuple[ComposerHint, ...]:
+    """What the caller, and whoever approves the call, must know before relying on the kept options."""
+    if kept is None:
         return ()
-    return (f"Source '{source_name}' kept its stored description; it may still describe the earlier file.",)
+    cautions: list[ComposerHint] = []
+    if not checked:
+        cautions.append(
+            ComposerHint(
+                f"The kept options of source '{source_name}' were not checked against the new file: its start does not show whether they fit.",
+                requires_tools=frozenset(),
+            )
+        )
+    if _dropped_guarantee(stored, source):
+        cautions.append(
+            ComposerHint(
+                f"The column promise of source '{source_name}' (guaranteed_fields) was dropped: it was given for the earlier file.",
+                requires_tools=frozenset(),
+            )
+        )
+    return tuple(cautions)
+
+
+def _rebind_hints(
+    source_name: str,
+    source: SourceSpec,
+    *,
+    kept: SourceSpec | None,
+    cautions: tuple[ComposerHint, ...] = (),
+) -> tuple[ComposerHint, ...]:
+    """Fact lines for what a rebind kept: option names only, and never the description's text."""
+    hints: list[ComposerHint] = []
+    if kept is not None:
+        hints.append(
+            ComposerHint(
+                f"Source '{source_name}' kept its stored options ({', '.join(sorted(kept.options))}); send options to replace them all.",
+                requires_tools=frozenset(),
+            )
+        )
+        hints.extend(cautions)
+    if source.description is not None:
+        hints.append(
+            ComposerHint(
+                f"Source '{source_name}' kept its stored description; it may still describe the earlier file.",
+                requires_tools=frozenset(),
+            )
+        )
+    return tuple(hints)
 
 
 def _execute_set_source_from_blob(
-    arguments: dict[str, Any],
+    validated: SetSourceFromBlobArgumentsModel,
     state: CompositionState,
     context: ToolContext,
 ) -> ToolResult:
     """Bind the pipeline source to an existing blob.
 
-    Tier-3 boundary: ``arguments`` is an LLM-supplied dict.  Validated
-    via :class:`SetSourceFromBlobArgumentsModel` (the single source of
-    truth for the argument schema — supersedes the deleted
-    ``_TOOL_REQUIRED_PATHS["set_source_from_blob"]`` entry in
-    ``service.py``, rev-3 N7 / rev-4 M1).  On
-    :class:`pydantic.ValidationError` we re-raise as
-    :class:`ToolArgumentError` so the compose loop's ARG_ERROR routing
-    at ``service.py:2480`` receives the right exception class.
-
-    The prior in-handler ``isinstance(caller_options, dict)`` guard at
-    this site is superseded by the Pydantic model's ``options: dict[str,
-    Any]`` validation: a non-dict (or missing-required-fields) input now
-    raises a structured ValidationError that the handler re-raises as
-    ToolArgumentError before any blob-lookup work is done.
-
-    Optional-field semantics (mirrors the JSON schema's `required`):
-      * ``options`` defaults to ``{}`` (matches the prior
-        ``arguments.get("options", {})``).
-      * ``plugin`` and ``on_validation_failure`` remain ``str | None``
-        so the handler can distinguish operator-omitted from
-        operator-specified using model_fields_set. Omission preserves
-        an existing named source's choice; a new source requires an
-        explicit non-empty choice. Null and empty never select discard.
+    An omitted failure route preserves the existing named source's choice.
+    A new source requires an explicit non-empty choice.
     """
-    try:
-        validated = SetSourceFromBlobArgumentsModel.model_validate(arguments)
-    except PydanticValidationError as exc:
-        raise ToolArgumentError(
-            argument="set_source_from_blob arguments",
-            expected="object conforming to SetSourceFromBlobArgumentsModel",
-            actual_type=type(exc).__name__,
-            category=ToolArgumentErrorCategory.MODEL_VALIDATION,
-        ) from exc
-
     source_name = validated.source_name
     _validate_source_name_argument(source_name)
 
@@ -1255,9 +1388,16 @@ def _execute_set_source_from_blob(
     # forgery attempt — reduce/drop it before the reserved-key gates. The
     # resolver re-stamps source_authoring from the authoritative blob record
     # regardless, so the drop loses nothing.
-    stored_source_options = state.sources[source_name].options if source_name in state.sources else None
+    stored_source = state.sources[source_name] if source_name in state.sources else None
+    stored_source_options = stored_source.options if stored_source is not None else None
+    # Omitted options keep the stored ones; supplied options replace them whole.
+    kept = (
+        None
+        if "options" in validated.model_fields_set
+        else _source_kept_by_single_blob_rebind(stored_source, blob_id=validated.blob_id, explicit_plugin=validated.plugin, context=context)
+    )
     caller_options, requirement_echo = _normalize_echoed_interpretation_requirements(
-        validated.options,
+        validated.options if kept is None else deep_thaw(kept.options),
         stored_options=stored_source_options,
     )
     caller_options, authoring_echo = _drop_echoed_source_authoring(
@@ -1296,11 +1436,11 @@ def _execute_set_source_from_blob(
 
     try:
         on_vf = resolve_failure_route_choice(
-            validated.on_validation_failure,
-            supplied="on_validation_failure" in validated.model_fields_set,
+            supplied_failure_route(validated.on_validation_failure)
+            if "on_validation_failure" in validated.model_fields_set
+            else OmittedFailureRoute(previous=state.sources[source_name].on_validation_failure if source_name in state.sources else None),
             field="on_validation_failure",
-            previous=state.sources[source_name].on_validation_failure if source_name in state.sources else None,
-        )
+        ).value
     except FailureRouteChoiceError as exc:
         return _saved_graph_rejection_result(
             state, str(exc), error_code="failure_route_required", rejected_component=_source_component_id(source_name)
@@ -1328,6 +1468,12 @@ def _execute_set_source_from_blob(
             state, endpoint_policy_error, error_code="aws_s3_endpoint_url_not_allowed", rejected_component=_source_component_id(source_name)
         )
 
+    checked = True
+    if kept is not None and _rebind_reads_another_file(state.sources[source_name], resolved, context=context):
+        refusal, checked = _check_kept_options(resolved, on_validation_failure=on_vf, source_name=source_name, state=state, context=context)
+        if refusal is not None:
+            return refusal
+
     # The tool takes no description, so a rebind keeps the stored one.
     source = SourceSpec(
         plugin=resolved.plugin,
@@ -1348,12 +1494,14 @@ def _execute_set_source_from_blob(
         )
     echo_note = _echoed_metadata_note(requirement_echo=requirement_echo, authoring_echo=authoring_echo)
     data = {"server_owned_metadata_note": echo_note} if echo_note is not None else {}
-    return _mutation_result(
+    cautions = _rebind_cautions(source_name, source, kept=kept, stored=stored_source, checked=checked)
+    bound = _mutation_result(
         new_state,
         (_source_component_id(source_name),),
         data={**data, "source_blob": resolved.payload},
-        post_call_hints=_kept_description_hints(source_name, source),
+        post_call_hints=_rebind_hints(source_name, source, kept=kept, cautions=cautions),
     )
+    return replace(bound, approval_notes=tuple(caution.text for caution in cautions))
 
 
 def _resolve_source_blobs(
@@ -1520,35 +1668,22 @@ def _resolve_source_blobs(
 
 
 def _execute_set_source_from_blobs(
-    arguments: dict[str, Any],
+    validated: SetSourceFromBlobsArgumentsModel,
     state: CompositionState,
     context: ToolContext,
 ) -> ToolResult:
-    """Bind one or more existing blobs to a blob_rows source, atomically.
-
-    Tier-3 boundary: ``arguments`` is an LLM-supplied dict, validated via
-    :class:`SetSourceFromBlobsArgumentsModel`; ValidationError re-raises as
-    ToolArgumentError for the compose loop's ARG_ERROR routing (same
-    discipline as the singular handler above).
-    """
-    try:
-        validated = SetSourceFromBlobsArgumentsModel.model_validate(arguments)
-    except PydanticValidationError as exc:
-        raise ToolArgumentError(
-            argument="set_source_from_blobs arguments",
-            expected="object conforming to SetSourceFromBlobsArgumentsModel",
-            actual_type=type(exc).__name__,
-            category=ToolArgumentErrorCategory.MODEL_VALIDATION,
-        ) from exc
-
+    """Bind one or more existing blobs to a blob_rows source, atomically."""
     source_name = validated.source_name
     _validate_source_name_argument(source_name)
 
     # Echo tolerance (elspeth-c67fbbbd83): reduce/drop server-owned metadata
     # that exactly matches the stored source before the reserved-key gates.
-    stored_source_options = state.sources[source_name].options if source_name in state.sources else None
+    stored_source = state.sources[source_name] if source_name in state.sources else None
+    stored_source_options = stored_source.options if stored_source is not None else None
+    # Omitted options keep the stored ones; supplied options replace them whole.
+    kept = None if "options" in validated.model_fields_set else _source_kept_by_rebind(stored_source, plugin="blob_rows")
     caller_options, requirement_echo = _normalize_echoed_interpretation_requirements(
-        validated.options,
+        validated.options if kept is None else deep_thaw(kept.options),
         stored_options=stored_source_options,
     )
     caller_options, authoring_echo = _drop_echoed_source_authoring(
@@ -1591,11 +1726,11 @@ def _execute_set_source_from_blobs(
         )
     try:
         on_vf = resolve_failure_route_choice(
-            validated.on_validation_failure,
-            supplied="on_validation_failure" in validated.model_fields_set,
+            supplied_failure_route(validated.on_validation_failure)
+            if "on_validation_failure" in validated.model_fields_set
+            else OmittedFailureRoute(previous=state.sources[source_name].on_validation_failure if source_name in state.sources else None),
             field="on_validation_failure",
-            previous=state.sources[source_name].on_validation_failure if source_name in state.sources else None,
-        )
+        ).value
     except FailureRouteChoiceError as exc:
         return _saved_graph_rejection_result(
             state, str(exc), error_code="failure_route_required", rejected_component=_source_component_id(source_name)
@@ -1638,13 +1773,24 @@ def _execute_set_source_from_blobs(
         new_state,
         (_source_component_id(source_name),),
         data={**data, "source_blobs": list(payloads)},
-        post_call_hints=_kept_description_hints(source_name, source),
+        post_call_hints=_rebind_hints(source_name, source, kept=kept),
     )
 
 
+_REBIND_OPTIONS_NOTE: Final[str] = (
+    "Rebinding a source: omit 'options' to keep its configured options when the source plugin stays the same; "
+    "options you send replace all of them. The file binding, its reviews and what was derived from the earlier file "
+    "always follow the new file."
+)
+# Only the single binding reads the file, so only it can check what it keeps.
+_REBIND_FIT_NOTE: Final[str] = (
+    "Look at the new file first and send options if its layout differs: kept settings that do not fit its header are refused by name."
+)
+
 _SET_SOURCE_FROM_BLOBS_DECLARATION = ToolDeclaration(
     name="set_source_from_blobs",
-    handler=_execute_set_source_from_blobs,
+    response_contract=SET_SOURCE_FROM_BLOBS_RESPONSE,
+    binding=bind_arguments(SetSourceFromBlobsArgumentsModel, _execute_set_source_from_blobs, label="set_source_from_blobs arguments"),
     kind=ToolKind.BLOB_MUTATION,
     description=(
         "Wire one or more READY session blobs as a blob_rows source: one blob becomes one row "
@@ -1652,7 +1798,9 @@ _SET_SOURCE_FROM_BLOBS_DECLARATION = ToolDeclaration(
         "is resolved from the session's authoritative records — never pass document content. "
         "Use this for pasted/uploaded binary documents (jpeg/png/pdf) feeding "
         "aws_textract_inline_analysis (directly, or via pdf_rasterize for multipage PDFs); "
-        "mixed formats need one homogeneous source per format."
+        "mixed formats need one homogeneous source per format. "
+        "Files you wrote are refused; bind one of those with set_source_from_blob. "
+        f"{_REBIND_OPTIONS_NOTE}"
     ),
     json_schema={
         "type": "object",
@@ -1695,12 +1843,14 @@ _SET_SOURCE_FROM_BLOBS_DECLARATION = ToolDeclaration(
 
 _SET_SOURCE_FROM_BLOB_DECLARATION = ToolDeclaration(
     name="set_source_from_blob",
-    handler=_execute_set_source_from_blob,
+    response_contract=SET_SOURCE_FROM_BLOB_RESPONSE,
+    binding=bind_arguments(SetSourceFromBlobArgumentsModel, _execute_set_source_from_blob, label="set_source_from_blob arguments"),
     kind=ToolKind.BLOB_MUTATION,
     description=(
         "Wire a blob as the pipeline source. Resolves the blob's storage path "
         "internally and infers the source plugin from its MIME type. "
-        "Use 'options' for plugin-specific config (e.g., 'column' and 'schema' for text sources)."
+        "Use 'options' for plugin-specific config (e.g., 'column' and 'schema' for text sources). "
+        f"{_REBIND_OPTIONS_NOTE} {_REBIND_FIT_NOTE}"
     ),
     json_schema={
         "type": "object",
@@ -1753,10 +1903,16 @@ def _first_nonempty_csv_row(content: str, *, delimiter: str = ",") -> tuple[str,
     return None
 
 
-def _first_nonempty_csv_row_from_path(path: Path) -> tuple[str, ...] | None:
+def _first_nonempty_csv_row_of_blob(storage: Path, *, session_id: str, blob_id: str) -> tuple[str, ...] | None:
+    """Return the CSV header of one stored blob from a bounded prefix of its own file."""
+    with open_blob_custody_content(storage, session_id=session_id, blob_id=blob_id) as handle:
+        return _first_nonempty_csv_row_in_window(handle.read(_INLINE_CSV_HEADER_READ_BYTES + 1))
+
+
+def _first_nonempty_csv_row_in_window(raw: bytes) -> tuple[str, ...] | None:
     """Return a candidate CSV header from a bounded file prefix.
 
-    Reads one byte past ``_INLINE_CSV_HEADER_READ_BYTES`` solely to tell apart
+    Takes one byte past ``_INLINE_CSV_HEADER_READ_BYTES`` solely to tell apart
     two situations that both start out looking like a parse failure:
 
     * The file genuinely ends within the window and the parser still can't
@@ -1781,8 +1937,6 @@ def _first_nonempty_csv_row_from_path(path: Path) -> tuple[str, ...] | None:
     UTF-8 regardless of what follows, and still raises on any incomplete
     sequence when the file's real EOF was reached (``final=True``).
     """
-    with path.open("rb") as handle:
-        raw = handle.read(_INLINE_CSV_HEADER_READ_BYTES + 1)
     truncated_by_window = len(raw) > _INLINE_CSV_HEADER_READ_BYTES
     content = raw[:_INLINE_CSV_HEADER_READ_BYTES]
     decoder = codecs.getincrementaldecoder("utf-8")()
@@ -1805,22 +1959,6 @@ def _is_header_only_csv(content: str) -> tuple[str, ...] | None:
             return None
         header = tuple(row)
     return header
-
-
-def _read_inspection_prefix_and_hash(path: Path) -> tuple[bytes, str]:
-    """Read the bounded inspection prefix while hashing the full file."""
-    digest = hashlib.sha256()
-    prefix = bytearray()
-    with path.open("rb") as handle:
-        while True:
-            chunk = handle.read(_BLOB_HASH_CHUNK_BYTES)
-            if not chunk:
-                break
-            digest.update(chunk)
-            remaining = _INSPECT_SOURCE_MAX_BYTES - len(prefix)
-            if remaining > 0:
-                prefix.extend(chunk[:remaining])
-    return bytes(prefix), digest.hexdigest()
 
 
 @dataclass(frozen=True, slots=True)
@@ -1874,12 +2012,16 @@ def _header_only_inline_csv_conflict(
     for row in rows:
         blob = _blob_row_to_tool_dict(row)
         try:
-            candidate_header = _first_nonempty_csv_row_from_path(Path(blob["storage_path"]))
+            candidate_header = _first_nonempty_csv_row_of_blob(Path(blob["storage_path"]), session_id=session_id, blob_id=blob["id"])
+            if candidate_header == header:
+                # The refusal below rests on this file, so all of it must be the stored version.
+                with open_blob_custody_content(Path(blob["storage_path"]), session_id=session_id, blob_id=blob["id"]) as handle:
+                    read_verified_custody_content(handle, blob_id=blob["id"], expected_hash=blob["content_hash"], prefix_bytes=1)
         except UnicodeDecodeError as exc:
             raise AuditIntegrityError(
                 f"Ready uploaded blob '{blob['id']}' storage_path could not be decoded during set_pipeline inline CSV custody check"
             ) from exc
-        except OSError as exc:
+        except (BlobContentMissingError, OSError) as exc:
             raise AuditIntegrityError(
                 f"Ready uploaded blob '{blob['id']}' storage_path could not be read during set_pipeline inline CSV custody check"
             ) from exc
@@ -1904,8 +2046,14 @@ def _header_only_inline_csv_conflict(
     )
 
 
+def _inspect_source_precondition(state: CompositionState, context: ToolContext) -> ToolResult | None:
+    if context.session_engine is None or context.session_id is None:
+        return _failure_result(state, "Blob tools require session context.")
+    return None
+
+
 def _execute_inspect_source(
-    arguments: dict[str, Any],
+    validated: InspectSourceArgumentsModel,
     state: CompositionState,
     context: ToolContext,
 ) -> ToolResult:
@@ -1920,23 +2068,20 @@ def _execute_inspect_source(
     Never returns raw row content — only summary facts (headers, inferred
     types, URL candidates, warnings, redacted identity).
     """
-    if context.session_engine is None or context.session_id is None:
-        return _failure_result(state, "Blob tools require session context.")
-
-    try:
-        validated = InspectSourceArgumentsModel.model_validate(arguments)
-    except PydanticValidationError as exc:
-        raise ToolArgumentError(
-            argument="inspect_source arguments",
-            expected="object conforming to InspectSourceArgumentsModel",
-            actual_type=type(exc).__name__,
-            category=ToolArgumentErrorCategory.MODEL_VALIDATION,
-        ) from exc
+    assert context.session_engine is not None and context.session_id is not None, "inspect_source requires admitted session context"
 
     blob_id = canonical_resource_uuid(validated.blob_id)
     if blob_id is None:
         return _failure_result(state, _BLOB_ID_UUID_ERROR)
-    blob = _sync_get_blob(context.session_engine, blob_id, context.session_id)
+    blob, data = _locked_read_ready_blob(
+        context.session_engine,
+        context.session_id,
+        blob_id,
+        data_dir=context.data_dir,
+        session_operation_context=context.session_operation_context,
+        session_operation_authority=context.session_operation_authority,
+        prefix_bytes=_INSPECT_SOURCE_MAX_BYTES,
+    )
     if blob is None:
         return _failure_result(state, f"Blob '{blob_id}' not found.")
 
@@ -1946,13 +2091,8 @@ def _execute_inspect_source(
             state,
             f"Blob '{blob_id}' is not readable — status is '{blob_status}', expected 'ready'.",
         )
-
-    storage_path = Path(blob["storage_path"])
-    if not storage_path.exists():
+    if data is None:
         return _failure_result(state, f"Blob storage file missing for '{blob_id}'.")
-
-    data, actual_hash = _read_inspection_prefix_and_hash(storage_path)
-    _verify_blob_content_hash(blob, actual_hash)
 
     facts = inspect_blob_content(
         content=data,
@@ -2006,7 +2146,9 @@ def _execute_inspect_source(
 _INSPECT_SOURCE_DECLARATION = ToolDeclaration(
     name="inspect_source",
     response_contract=SOURCE_INSPECTION_RESPONSE_CONTRACT,
-    handler=_execute_inspect_source,
+    binding=bind_arguments(
+        InspectSourceArgumentsModel, _execute_inspect_source, label="inspect_source arguments", precondition=_inspect_source_precondition
+    ),
     kind=ToolKind.BLOB_DISCOVERY,
     description=(
         "Return bounded structural facts about a blob-backed source: `source_kind`, "
@@ -2050,34 +2192,11 @@ _INSPECT_SOURCE_DECLARATION = ToolDeclaration(
 
 
 def _execute_patch_source_options(
-    args: dict[str, Any],
+    validated: PatchSourceOptionsArgumentsModel,
     state: CompositionState,
     context: ToolContext,
 ) -> ToolResult:
-    """Apply a merge-patch to the current source options.
-
-    Tier-3 boundary: ``args`` is an LLM-supplied dict.  Validated via the
-    Pydantic redaction-bearing model :class:`PatchSourceOptionsArgumentsModel`
-    (the single source of truth for the argument schema — supersedes the
-    deleted ``_TOOL_REQUIRED_PATHS["patch_source_options"]`` entry in
-    ``service.py``, rev-3 N7 / rev-4 M1).
-
-    On :class:`pydantic.ValidationError` the handler re-raises as
-    :class:`ToolArgumentError` so the compose loop's ARG_ERROR routing at
-    ``service.py:2480`` receives the right exception class.  A bare
-    ``ValidationError`` would escape into the catch-all
-    (``ComposerPluginCrashError`` → HTTP 500) — wrong disposition for
-    Tier-3 input.
-    """
-    try:
-        validated = PatchSourceOptionsArgumentsModel.model_validate(args)
-    except PydanticValidationError as exc:
-        raise ToolArgumentError(
-            argument="patch_source_options arguments",
-            expected="object conforming to PatchSourceOptionsArgumentsModel",
-            actual_type=type(exc).__name__,
-            category=ToolArgumentErrorCategory.MODEL_VALIDATION,
-        ) from exc
+    """Apply a merge-patch to the current source options."""
     source_name = validated.source_name
     if source_name not in state.sources:
         return _saved_graph_rejection_result(
@@ -2288,14 +2407,13 @@ def _execute_patch_source_options(
 
 
 def _handle_patch_source_options(
-    arguments: dict[str, Any],
+    validated: PatchSourceOptionsArgumentsModel,
     state: CompositionState,
     context: ToolContext,
 ) -> ToolResult:
-    result = _execute_patch_source_options(arguments, state, context)
+    result = _execute_patch_source_options(validated, state, context)
     if not result.success:
         return result
-    validated = PatchSourceOptionsArgumentsModel.model_validate(arguments)
     source_name = validated.source_name
     if source_name not in result.updated_state.sources:
         return result
@@ -2313,7 +2431,8 @@ def _handle_patch_source_options(
 
 _PATCH_SOURCE_OPTIONS_DECLARATION = ToolDeclaration(
     name="patch_source_options",
-    handler=_handle_patch_source_options,
+    response_contract=PATCH_SOURCE_OPTIONS_RESPONSE,
+    binding=bind_arguments(PatchSourceOptionsArgumentsModel, _handle_patch_source_options, label="patch_source_options arguments"),
     kind=ToolKind.MUTATION,
     description="Apply a shallow merge-patch to a named source's options. "
     "Keys in the patch overwrite existing keys. "
@@ -2338,13 +2457,12 @@ _PATCH_SOURCE_OPTIONS_DECLARATION = ToolDeclaration(
 
 
 def _execute_clear_source(
-    args: dict[str, Any],
+    validated: ClearSourceArgumentsModel,
     state: CompositionState,
     context: ToolContext,
 ) -> ToolResult:
     """Remove the pipeline source."""
     del context  # unused; signature uniformity with the other handlers.
-    validated = _validate_mutation_arguments(ClearSourceArgumentsModel, args, "clear_source arguments")
     source_name = validated.source_name
     new_state = state.without_named_source(source_name)
     if new_state is None:
@@ -2354,22 +2472,28 @@ def _execute_clear_source(
             error_code="source_not_found",
             rejected_component=_source_component_id(source_name),
         )
+    if source_name != "source":
+        references = [edge.id for edge in state.edges if edge.from_node == source_name or edge.to_node == source_name]
+        if references:
+            return _saved_graph_rejection_result(
+                state,
+                f"Edges reference this source: {', '.join(references)}. "
+                "Repoint each with upsert_edge using the same ID or remove it with remove_edge, then retry clear_source.",
+                error_code="source_still_referenced",
+                rejected_component=_source_component_id(source_name),
+            )
     return _mutation_result(new_state, (_source_component_id(source_name),))
-
-
-def _handle_clear_source(
-    arguments: dict[str, Any],
-    state: CompositionState,
-    context: ToolContext,
-) -> ToolResult:
-    return _execute_clear_source(arguments, state, context)
 
 
 _CLEAR_SOURCE_DECLARATION = ToolDeclaration(
     name="clear_source",
-    handler=_handle_clear_source,
+    response_contract=CLEAR_SOURCE_RESPONSE,
+    binding=bind_arguments(ClearSourceArgumentsModel, _execute_clear_source, label="clear_source arguments"),
     kind=ToolKind.MUTATION,
-    description="Remove a named source from the pipeline composition state.",
+    description=(
+        "Clear a source. Before clearing a named source, repoint its edges with upsert_edge or remove them with remove_edge. "
+        "Clearing the default 'source' leaves its edges in place for reconfiguration."
+    ),
     json_schema={
         "type": "object",
         "properties": {

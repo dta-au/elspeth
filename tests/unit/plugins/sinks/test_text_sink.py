@@ -81,20 +81,25 @@ def test_preflight_construction_never_mutates_or_resolves_output(tmp_path: Path)
     assert list(tmp_path.iterdir()) == [path]
 
 
-def test_configure_for_resume_switches_to_append_contract(tmp_path: Path) -> None:
-    sink = inject_write_failure(TextSink(_config(tmp_path / "out.txt")))
+@pytest.mark.parametrize(
+    ("mode", "collision_policy"),
+    [("write", None), ("write", "fail_if_exists"), ("write", "auto_increment"), ("append", "append_or_create")],
+)
+def test_configure_for_resume_keeps_mode_and_collision_policy(tmp_path: Path, mode: str, collision_policy: str | None) -> None:
+    """Resume changes neither the mode nor the collision policy."""
+    sink = inject_write_failure(TextSink(_config(tmp_path / "out.txt", mode=mode, collision_policy=collision_policy)))
 
     sink.configure_for_resume()
 
-    assert sink._mode == "append"
-    assert sink._collision_policy == "append_or_create"
+    assert sink._mode == mode
+    assert sink._collision_policy == collision_policy
 
 
 def test_text_sink_assistance_pins_strict_line_and_resume_contract() -> None:
     assistance = TextSink.get_agent_assistance(issue_code=None)
 
     assert assistance is not None
-    hints = " ".join(assistance.composer_hints)
+    hints = " ".join(hint.text for hint in assistance.composer_hints)
     assert "configured field" in hints
     assert "string" in hints
     assert "CR or LF" in hints
@@ -103,17 +108,17 @@ def test_text_sink_assistance_pins_strict_line_and_resume_contract() -> None:
 
 
 class TestTextSinkResumeModeResolution:
-    """elspeth-fc9906e398: resolved effect mode must claim what resume executes."""
+    """elspeth-fc9906e398: resolved effect mode must claim what resume executes: the configured mode."""
 
-    def test_resume_purpose_resolves_post_resume_append_mode(self) -> None:
-        """A write-configured text sink resumes in append mode; the resolver must say so."""
+    @pytest.mark.parametrize("mode", ["write", "append"])
+    def test_resume_purpose_resolves_the_configured_mode(self, mode: str) -> None:
         from elspeth.contracts.sink_effects import ResolvedSinkEffectMode, SinkEffectExecutionPurpose
 
-        config = {"path": "/tmp/out.txt", "field": "line_text", "schema": {"mode": "observed"}, "mode": "write"}
+        config = {"path": "/tmp/out.txt", "field": "line_text", "schema": {"mode": "observed"}, "mode": mode}
 
         resolved = TextSink._resolve_sink_effect_mode(config, purpose=SinkEffectExecutionPurpose.RESUME)
 
-        assert resolved == ResolvedSinkEffectMode("append")
+        assert resolved == ResolvedSinkEffectMode(mode)
 
     def test_fresh_purpose_keeps_configured_mode(self) -> None:
         from elspeth.contracts.sink_effects import ResolvedSinkEffectMode, SinkEffectExecutionPurpose

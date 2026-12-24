@@ -17,6 +17,7 @@ from sqlalchemy import Connection, insert, select, update
 from elspeth.contracts.blobs import BlobRecord
 from elspeth.contracts.blobs_inline import WidenedBlobRefShape, is_widened_blob_ref
 from elspeth.contracts.enums import CreationModality
+from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.hashing import stable_hash
 from elspeth.web.blobs.service import _inline_custody_directory_fds
@@ -30,6 +31,7 @@ from elspeth.web.sessions.models import (
 )
 from elspeth.web.sessions.prompt_file_review import (
     PromptFileBinding,
+    PromptFileReviewHttpCode,
     PromptFileReviewStale,
     PromptReviewSnapshot,
     _surface_slots,
@@ -37,7 +39,7 @@ from elspeth.web.sessions.prompt_file_review import (
     resolve_prompt_review_snapshot,
 )
 from elspeth.web.sessions.protocol import CompositionStateRecord
-from elspeth.web.sessions.state_envelope import unwrap_state_column
+from elspeth.web.sessions.state_envelope import require_empty_source_column, unwrap_state_column
 
 
 class PromptApprovalTrigger(StrEnum):
@@ -75,7 +77,7 @@ class PromptFileApprovalRecord:
 class PromptFileApprovalStale(PromptFileReviewStale):
     """A binding, byte version, event or snapshot changed before approval."""
 
-    error_code = "prompt_file_approval_stale"
+    error_code: PromptFileReviewHttpCode = "prompt_file_approval_stale"
 
 
 class PromptFileUnreadable(PromptFileApprovalStale):
@@ -121,37 +123,41 @@ def _blob_record(conn: Connection, session_id: UUID, blob_id: UUID) -> BlobRecor
     ).one_or_none()
     if row is None:
         raise PromptFileApprovalStale()
-    return BlobRecord(
-        id=blob_id,
-        session_id=session_id,
-        filename=row.filename,
-        mime_type=row.mime_type,
-        size_bytes=row.size_bytes,
-        content_hash=row.content_hash,
-        storage_path=row.storage_path,
-        created_at=row.created_at,
-        created_by=row.created_by,
-        source_description=row.source_description,
-        status=row.status,
-        creation_modality=CreationModality(row.creation_modality),
-        created_from_message_id=row.created_from_message_id,
-        creating_model_identifier=row.creating_model_identifier,
-        creating_model_version=row.creating_model_version,
-        creating_provider=row.creating_provider,
-        creating_composer_skill_hash=row.creating_composer_skill_hash,
-        creating_arguments_hash=row.creating_arguments_hash,
-    )
+    try:
+        return BlobRecord(
+            id=blob_id,
+            session_id=session_id,
+            filename=row.filename,
+            mime_type=row.mime_type,
+            size_bytes=row.size_bytes,
+            content_hash=row.content_hash,
+            storage_path=row.storage_path,
+            created_at=row.created_at,
+            created_by=row.created_by,
+            source_description=row.source_description,
+            status=row.status,
+            creation_modality=CreationModality(row.creation_modality),
+            created_from_message_id=row.created_from_message_id,
+            creating_model_identifier=row.creating_model_identifier,
+            creating_model_version=row.creating_model_version,
+            creating_provider=row.creating_provider,
+            creating_composer_skill_hash=row.creating_composer_skill_hash,
+            creating_arguments_hash=row.creating_arguments_hash,
+        )
+    except (KeyError, TypeError, ValueError) as exc:
+        raise AuditIntegrityError("stored prompt blob row failed hydration") from exc
 
 
 def _current_node_options(conn: Connection, request: PromptFileApprovalRequest) -> Mapping[str, Any]:
     row = conn.execute(
-        select(composition_states_table.c.nodes)
+        select(composition_states_table.c.source, composition_states_table.c.nodes)
         .where(composition_states_table.c.session_id == str(request.session_id))
         .order_by(composition_states_table.c.version.desc())
         .limit(1)
     ).one_or_none()
     if row is None:
         raise PromptFileApprovalStale()
+    require_empty_source_column(row.source)
     nodes = unwrap_state_column(row.nodes)
     for node in nodes:
         if node["id"] == request.node_id and node["node_type"] == "transform" and node["plugin"] == "llm":

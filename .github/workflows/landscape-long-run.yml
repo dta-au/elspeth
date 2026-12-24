@@ -10,7 +10,9 @@ permissions:
 
 # Reusable workflows do not inherit caller env. Do not copy caller concurrency.
 env:
-  UV_VERSION: "0.10.2"
+  UV_VERSION: "0.13.8"
+  UV_SHA256: "5acfd9177cfecf0bf87578f059728215ccc884388988f55f7a65041b57387d91"
+  CI_CHECKOUT_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
 
 jobs:
   proof:
@@ -68,7 +70,7 @@ jobs:
           set -euo pipefail
           cat <<EOF | tee -a "$GITHUB_STEP_SUMMARY"
           ## Mandatory Landscape long-run proof
-          Tested SHA: $GITHUB_SHA
+          Tested SHA: $CI_CHECKOUT_SHA
           Case: $PROOF_CASE; node: $PROOF_NODEID
           Python: $PROOF_PYTHON_VERSION; coverage: $PROOF_COVERAGE
           Provisional historical execution cap: ${PROOF_TIMEOUT_SECONDS}s.
@@ -84,13 +86,14 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           path: ${{ env.CI_CHECKOUT_PATH }}
-          ref: ${{ github.sha }}
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
           fetch-depth: 0
 
       - name: Install uv
         uses: astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7
         with:
           version: ${{ env.UV_VERSION }}
+          checksum: ${{ env.UV_SHA256 }}
           enable-cache: false
           prune-cache: true
 

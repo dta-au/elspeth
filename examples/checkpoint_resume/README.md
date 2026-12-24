@@ -1,6 +1,6 @@
 # Checkpoint/Resume Example
 
-Demonstrates crash recovery and graceful shutdown. The pipeline checkpoints its progress periodically, allowing interrupted runs to resume without reprocessing completed rows.
+Demonstrates crash recovery and graceful shutdown. Finished rows are recorded with the output write itself, so an interrupted run resumes without repeating them. Checkpoints keep the trigger times of open batches.
 
 ## What This Shows
 
@@ -26,8 +26,8 @@ elspeth run --settings examples/checkpoint_resume/settings.yaml --execute
 # Start the pipeline
 elspeth run --settings examples/checkpoint_resume/settings.yaml --execute
 
-# Press Ctrl-C while it's running to trigger graceful shutdown
-# The pipeline will: flush buffers, write checkpoint, mark run INTERRUPTED
+# Press Ctrl-C while it's running to pause the run
+# The pipeline will: write the finished rows, write a checkpoint, mark the run INTERRUPTED
 # Second Ctrl-C force-kills immediately (no checkpoint)
 ```
 
@@ -53,7 +53,7 @@ elspeth resume <run_id> \
   --execute
 ```
 
-The resume skips rows that were already persisted and appends new results to the output files.
+The resume skips rows that were already persisted. Each output file ends up as an uninterrupted run would have left it.
 
 If the source lifecycle is still `interrupted` and there are no persisted rows left
 to replay, ELSPETH refuses to mark the run complete:
@@ -75,7 +75,7 @@ resume path once implemented.
 ```yaml
 checkpoint:
   enabled: true
-  frequency: every_n          # Checkpoint every N rows
+  frequency: every_n          # At most one checkpoint per output write
   checkpoint_interval: 5      # N = 5 rows
 ```
 
@@ -83,21 +83,32 @@ checkpoint:
 
 | Frequency | Trade-off |
 |-----------|-----------|
-| `every_row` | Safest for persisted-row replay. Higher I/O overhead. |
-| `every_n` | Balanced — fewer checkpoint writes, but a mid-source interrupt may be refused if unread source rows could exist. |
-| `aggregation_only` | Fastest — only checkpoint at aggregation boundaries. |
+| `every_row` | One checkpoint for each output write. |
+| `every_n` | One checkpoint for each output write in which a multiple of N finished rows is reached. |
+| `aggregation_only` | The same as `every_row`: the two values act alike today. |
+
+Finished rows are recorded with the output write, not in the checkpoint, so
+the frequency does not decide how many rows a resume repeats. Whatever the
+frequency, a mid-source interrupt may be refused if unread source rows could
+exist.
 
 ## Graceful Shutdown
 
-When you press Ctrl-C during a run:
+Ctrl-C pauses a run. It does not cancel it, and it fails no row. A
+termination signal from the host (SIGTERM) does the same. When you press
+Ctrl-C during a run:
 
 1. Signal handler sets a shutdown flag
-2. Processing loop finishes the current row
-3. Aggregation buffers are flushed
-4. Pending sink writes complete
+2. The step that is running finishes, and no further step starts
+3. The row in work is kept undecided for the resume: it is not failed
+4. Sink writes of finished rows complete
 5. Checkpoint is created at current position
 6. Run is marked `INTERRUPTED` (resumable)
-7. CLI exits with code 3
+7. CLI exits with code 3 and prints the `elspeth resume` command when the run can be resumed
+
+Rows that an aggregation holds stay held: nothing is flushed early. The
+resume runs the kept row through its steps again, so a step that had already
+finished for that row is called once more.
 
 A second Ctrl-C force-kills immediately (no checkpoint, run marked `FAILED`).
 
@@ -105,5 +116,5 @@ A second Ctrl-C force-kills immediately (no checkpoint, run marked `FAILED`).
 
 - **Checkpoints are stored in the Landscape database** — no separate checkpoint files
 - **Topology validation on resume**: ELSPETH verifies the pipeline config hasn't changed
-- **Sinks switch to append mode** on resume — no duplicate output
+- **Sinks keep their configured mode** on resume — the run's earlier rows come back from the audit trail, so there is no duplicate output and no leftover content from an earlier run
 - **Idempotent**: Resume is safe to run multiple times

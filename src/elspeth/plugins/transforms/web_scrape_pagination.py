@@ -6,23 +6,67 @@ reapply its origin and SSRF policy before dispatching every returned URL.
 
 from __future__ import annotations
 
-import re
 from dataclasses import dataclass
 from typing import Literal
-from urllib.parse import parse_qsl, urljoin, urlsplit, urlunsplit
 
 import httpx
 import soupsieve
-from bs4 import BeautifulSoup
 from pydantic import BaseModel, Field, model_validator
 
+from elspeth.contracts.errors import FrameworkBugError
+from elspeth.contracts.http_policy import HTTPAuditPolicy
+from elspeth.contracts.malformed_response import MalformedResponseReason, ResponseRefusedReason
+from elspeth.contracts.uri import UriReference, UriReferenceLimit, parse_uri_reference, resolve_uri_reference
 from elspeth.core.security.web import contains_ascii_control_character
+from elspeth.plugins.infrastructure.clients import fingerprinting
 from elspeth.plugins.infrastructure.clients.fingerprinting import (
     MAX_AUDIT_QUERY_CHARS,
     MAX_AUDIT_QUERY_FIELDS,
+    LinkRetention,
+    NotRetained,
+    Retained,
     fingerprint_url,
     is_sensitive_query_param,
-    safe_link_header_for_audit,
+)
+from elspeth.plugins.infrastructure.clients.link_header import LinkGrammarError, LinkParseLimit
+from elspeth.plugins.transforms.web_scrape_html import parse_html
+from elspeth.plugins.transforms.web_scrape_links import parse_html_reference
+from elspeth.plugins.transforms.web_scrape_response import AdmittedResponseContent
+
+
+@dataclass(frozen=True, slots=True)
+class NoNext:
+    pass
+
+
+@dataclass(frozen=True, slots=True)
+class Follow:
+    target: UriReference
+    audit_policy: HTTPAuditPolicy
+    base: UriReference
+
+    @property
+    def url(self) -> str:
+        return self.target.raw
+
+    @property
+    def audit_url(self) -> str:
+        return fingerprint_url(self.url, honor_development_mode=self.audit_policy is HTTPAuditPolicy.GENERIC)
+
+
+@dataclass(frozen=True, slots=True)
+class Stop:
+    reason: ResponseRefusedReason
+    message: str
+    request_side: bool = False
+
+
+type Outcome = NoNext | Follow | Stop
+type Evidence = tuple[Retained | NotRetained | MalformedResponseReason, ...]
+type PageStop = (
+    Literal["followed", "not_followed", "no_next", "cycle", "max_pages", "unaccepted_status"]
+    | ResponseRefusedReason
+    | MalformedResponseReason
 )
 
 
@@ -47,7 +91,7 @@ class PaginationConfig(BaseModel):
             raise ValueError("next_link_selector is required only for next_link_css pagination")
         if self.next_link_selector is not None:
             try:
-                BeautifulSoup("<html></html>", "html.parser").select(self.next_link_selector)
+                soupsieve.compile(self.next_link_selector)
             # soupsieve.SelectorSyntaxError subclasses Exception, not
             # ValueError; it must become a ValueError so pydantic reports it.
             except (soupsieve.SelectorSyntaxError, ValueError, TypeError) as exc:
@@ -59,7 +103,15 @@ class PaginationConfig(BaseModel):
         return self
 
 
-@dataclass(frozen=True)
+def _audit_entry(entry: Retained | NotRetained | MalformedResponseReason) -> dict[str, str]:
+    if isinstance(entry, Retained):
+        return {"value": entry.value}
+    if isinstance(entry, NotRetained):
+        return {"reason": _LINK_LIMITS[entry.limit][0].value}
+    return {"reason": entry.value}
+
+
+@dataclass(frozen=True, slots=True)
 class PageProvenance:
     number: int
     request_url: str
@@ -68,9 +120,11 @@ class PageProvenance:
     response_ref: str
     body_bytes: int
     next_source: str | None
+    stop: PageStop
     selected_next_url: str | None = None
+    link_evidence: Evidence = ()
 
-    def to_audit(self) -> dict[str, str | int | None]:
+    def to_audit(self) -> dict[str, str | int | None | list[dict[str, str]]]:
         return {
             "number": self.number,
             "request_url": self.request_url,
@@ -80,12 +134,29 @@ class PageProvenance:
             "body_bytes": self.body_bytes,
             "next_source": self.next_source,
             "selected_next_url": self.selected_next_url,
+            "stop": str(self.stop),
+            "link_evidence": [_audit_entry(entry) for entry in self.link_evidence],
         }
 
 
-_NEXT_REL = re.compile(r"(?:^|\s)next(?:\s|$)", re.IGNORECASE)
-_LINK_ITEM = re.compile(r'<([^<>]+)>\s*;\s*rel\s*=\s*(?:"([a-z0-9_ -]+)"|([a-z0-9_-]+))\s*\Z', re.IGNORECASE)
 _OPAQUE_QUERY_NAMES = frozenset({"cursor", "continuation", "next_token", "page_token", "session", "state"})
+_EVIDENCE_ERROR = "pagination Link header cannot be retained as exact replay evidence"
+_LINK_LIMITS = {
+    LinkRetention.AUDIT_BOUND: (
+        ResponseRefusedReason.NOT_RETAINED_AUDIT_BOUND,
+        f"over our audit bound of {MAX_AUDIT_QUERY_CHARS} characters",
+    ),
+    LinkRetention.LINK_RELATION: (ResponseRefusedReason.NOT_RETAINED_LINK_RELATION, "relation type outside our audit filter"),
+    LinkRetention.LINK_PARAMETERS: (ResponseRefusedReason.NOT_RETAINED_LINK_PARAMETERS, "additional parameters outside our audit filter"),
+    LinkRetention.LINK_WHITESPACE: (ResponseRefusedReason.NOT_RETAINED_LINK_WHITESPACE, "our audit filter excludes horizontal tabs"),
+    LinkRetention.CAPABILITY_QUERY: (ResponseRefusedReason.NOT_RETAINED_CAPABILITY_QUERY, "credential or capability query field"),
+    LinkRetention.QUERY_FIELDS: (
+        ResponseRefusedReason.NOT_RETAINED_QUERY_FIELDS,
+        f"over our audit bound of {MAX_AUDIT_QUERY_FIELDS} query fields",
+    ),
+    LinkRetention.EMPTY_QUERY_KEY: (ResponseRefusedReason.NOT_RETAINED_EMPTY_QUERY_KEY, "our audit filter requires named query fields"),
+    LinkRetention.REPLAY_UNSAFE: (ResponseRefusedReason.NOT_RETAINED_REPLAY_UNSAFE, "URL cannot be replayed exactly"),
+}
 
 
 def is_disallowed_pagination_query_param(name: str) -> bool:
@@ -93,76 +164,111 @@ def is_disallowed_pagination_query_param(name: str) -> bool:
     return is_sensitive_query_param(name) or name.casefold() in _OPAQUE_QUERY_NAMES
 
 
-def _link_header_next(values: list[str]) -> str | None:
-    """Accept a narrow, unambiguous RFC 8288 next relation."""
-    candidates: list[str] = []
-    combined = ", ".join(values)
-    if combined and safe_link_header_for_audit(combined) != combined:
-        raise ValueError("pagination Link header cannot be retained as exact replay evidence")
-    for value in values:
-        if contains_ascii_control_character(value):
-            raise ValueError("pagination Link header contains control characters")
-        # A comma inside an angle-bracket URL or quoted parameter is legal in
-        # the grammar, but unsupported here: reject ambiguity instead of
-        # choosing a different URL during replay.
-        for part in value.split(","):
-            part = part.strip()
-            match = _LINK_ITEM.fullmatch(part)
-            if match is None:
-                raise ValueError("pagination Link header is malformed")
-            href = match[1]
-            try:
-                query = urlsplit(href).query
-            except ValueError as exc:
-                raise ValueError("pagination Link target is malformed") from exc
-            if len(query) > MAX_AUDIT_QUERY_CHARS:
-                raise ValueError("pagination Link target exceeds audit bounds")
-            try:
-                pairs = parse_qsl(query, keep_blank_values=True, max_num_fields=MAX_AUDIT_QUERY_FIELDS)
-            except ValueError as exc:
-                raise ValueError("pagination Link target has too many query fields") from exc
-            if any(is_disallowed_pagination_query_param(name) for name, _value in pairs):
-                raise ValueError("pagination Link target has a credential or opaque cursor field")
-            if fingerprint_url(href) != href:
-                raise ValueError("pagination Link target is not replay-safe")
-            relation = match[2] or match[3] or ""
-            if _NEXT_REL.search(relation):
-                candidates.append(href)
+def _limited(limit: LinkRetention) -> Stop:
+    reason, detail = _LINK_LIMITS[limit]
+    return Stop(reason, f"pagination Link header not retained: {detail}")
+
+
+def _resolve(final_url: str, reference: UriReference, audit_policy: HTTPAuditPolicy) -> Outcome:
+    try:
+        base = parse_uri_reference(final_url, allow_literal_query_percent=True)
+    except ValueError:
+        # A legacy row URL may be usable for the first fetch but unsuitable
+        # as a base. Do not attribute that input to the delivering service.
+        return Stop(ResponseRefusedReason.LINK_NOT_ALLOWED, "pagination base URL is not a URI", True)
+    resolved = resolve_uri_reference(base, reference)
+    if not resolved.raw or len(resolved.raw.encode("utf-8")) > 8192:
+        return Stop(ResponseRefusedReason.LINK_NOT_ALLOWED, "pagination next URL exceeds 8192 bytes", True)
+    if resolved.host_kind in ("future", "scoped"):
+        return Stop(ResponseRefusedReason.LINK_NOT_ALLOWED, "pagination host is not supported", True)
+    return Follow(resolved, audit_policy, base)
+
+
+def _link_next(assessment: fingerprinting.LinkAssessment, final_url: str, audit_policy: HTTPAuditPolicy) -> Outcome:
+    header = assessment.header
+    if isinstance(header, LinkParseLimit):
+        return _limited(LinkRetention.AUDIT_BOUND)
+    if isinstance(header, LinkGrammarError):
+        raise LinkGrammarError(_EVIDENCE_ERROR)
+    candidates = [
+        (value, evidence) for value, evidence in zip(header.values, assessment.evidence, strict=True) if fingerprinting.is_next_link(value)
+    ]
+    if not candidates:
+        return NoNext()
     if len(candidates) > 1:
-        raise ValueError("pagination Link header has multiple next targets")
-    return candidates[0] if candidates else None
+        return Stop(
+            ResponseRefusedReason.NOT_FOLLOWED_MULTIPLE_NEXT_TARGETS,
+            "pagination stopped: our paginator follows one next target; the page sent more than one",
+        )
+    value, verdict = candidates[0]
+    if isinstance(verdict, NotRetained) and verdict.limit not in fingerprinting.IGNORED_LINK_LIMITS:
+        if verdict.limit is LinkRetention.CAPABILITY_QUERY and any(
+            is_disallowed_pagination_query_param(key) for key, _ in value.target.fields
+        ):
+            return Stop(ResponseRefusedReason.LINK_NOT_ALLOWED, _EVIDENCE_ERROR, True)
+        if verdict.limit is LinkRetention.REPLAY_UNSAFE and verdict.request_side:
+            return Stop(ResponseRefusedReason.LINK_NOT_ALLOWED, _EVIDENCE_ERROR, True)
+        return _limited(verdict.limit)
+    return _resolve(final_url, value.target, audit_policy)
 
 
-def discover_next_url(response: httpx.Response, final_url: str, config: PaginationConfig) -> str | None:
-    """Return an absolute fragment-free candidate; network policy is caller-owned."""
-    if config.mode == "next_link_css":
-        content_type_header = response.headers["content-type"] if "content-type" in response.headers else ""
-        content_type = content_type_header.split(";", 1)[0].strip().lower()
-        if content_type not in {"text/html", "application/xhtml+xml"}:
-            raise ValueError("CSS pagination requires an HTML response")
-        soup = BeautifulSoup(response.text, "html.parser")
-        matches = soup.select(config.next_link_selector or "")
-        if len(matches) > 1:
-            raise ValueError("next_link_selector matched multiple elements")
-        if not matches:
-            return None
-        attrs = matches[0].attrs
-        href = attrs["href"] if "href" in attrs else None
-        if type(href) is not str or not href:
-            raise ValueError("next_link_selector target lacks one href")
-    else:
-        href = _link_header_next(response.headers.get_list("link"))
-        if href is None:
-            return None
-
+def discover_next_url(
+    response: httpx.Response,
+    final_url: str,
+    config: PaginationConfig,
+    *,
+    audit_policy: HTTPAuditPolicy,
+    admitted: AdmittedResponseContent | None = None,
+) -> Outcome:
+    """Both client policies exclude sensitive keys before URL canonicalization."""
+    if config.mode == "link_header":
+        return _link_next(response_links(response, audit_policy), final_url, audit_policy)
+    if admitted is None:
+        raise FrameworkBugError("CSS pagination requires the admitted response")
+    if admitted.content_type not in {"text/html", "application/xhtml+xml"}:
+        return Stop(ResponseRefusedReason.CONTENT_TYPE_NOT_ALLOWED, "CSS pagination requires an HTML response")
+    matches = parse_html(admitted.text).select(config.next_link_selector or "", limit=2)
+    if len(matches) > 1:
+        return Stop(ResponseRefusedReason.NOT_FOLLOWED_MULTIPLE_NEXT_TARGETS, "next_link_selector matched multiple elements")
+    if not matches:
+        return NoNext()
+    attrs = matches[0].attrs
+    href = attrs["href"] if "href" in attrs else None
+    if type(href) is not str or not href:
+        raise ValueError("next_link_selector target lacks one href")
     if contains_ascii_control_character(href):
         raise ValueError("pagination next URL contains control characters")
+    try:
+        reference = parse_html_reference(href)
+    except UriReferenceLimit as exc:
+        return Stop(ResponseRefusedReason.LINK_NOT_ALLOWED, str(exc), True)
+    except ValueError as exc:
+        raise ValueError("pagination next URL is malformed") from exc
+    outcome = _resolve(final_url, reference, audit_policy)
+    if isinstance(outcome, Follow):
+        uri = outcome.target
+        if len(uri.query or "") > MAX_AUDIT_QUERY_CHARS:
+            return Stop(ResponseRefusedReason.LINK_NOT_ALLOWED, "next URL query exceeds audit bounds", True)
+        if uri.field_count > MAX_AUDIT_QUERY_FIELDS:
+            return Stop(ResponseRefusedReason.LINK_NOT_ALLOWED, "next URL has too many query fields", True)
+        if any(is_disallowed_pagination_query_param(key) for key, _ in uri.fields):
+            return Stop(ResponseRefusedReason.LINK_NOT_ALLOWED, "next URL has a credential or opaque cursor query name", True)
+    return outcome
 
-    # URL joining may produce a non-HTTP scheme or another origin; the caller
-    # rejects those before DNS. Strip fragment because it is not sent on wire.
-    resolved = urljoin(final_url, href)
-    parsed = urlsplit(resolved)
-    resolved = urlunsplit(parsed._replace(fragment=""))
-    if not resolved or len(resolved.encode("utf-8")) > 8192:
-        raise ValueError("pagination next URL exceeds 8192 bytes")
-    return resolved
+
+def response_links(response: httpx.Response, audit_policy: HTTPAuditPolicy) -> fingerprinting.LinkAssessment:
+    return fingerprinting.assess_links(
+        response.headers["link"] if "link" in response.headers else "",
+        response=response,
+        honor_development_mode=audit_policy is HTTPAuditPolicy.GENERIC,
+    )
+
+
+def page_link_evidence(response: httpx.Response, audit_policy: HTTPAuditPolicy) -> Evidence:
+    """Record even an unusable incidental header without retaining its raw text."""
+    assessment = response_links(response, audit_policy)
+    if isinstance(assessment.header, LinkGrammarError):
+        return (MalformedResponseReason.CONTENT_INVALID,)
+    if isinstance(assessment.header, LinkParseLimit):
+        return (NotRetained(LinkRetention.AUDIT_BOUND),)
+    return assessment.evidence

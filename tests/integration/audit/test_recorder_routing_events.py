@@ -3,8 +3,8 @@
 
 from __future__ import annotations
 
+import json
 import re
-import tempfile
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
@@ -16,12 +16,15 @@ from sqlalchemy.exc import IntegrityError
 from elspeth.contracts import NodeType, RoutingMode, RoutingSpec, TerminalOutcome, TerminalPath
 from elspeth.contracts.audit import TokenRef
 from elspeth.contracts.errors import ConfigGateReason
+from elspeth.contracts.scheduler import TokenWorkItem
 from elspeth.contracts.schema import SchemaConfig
 from elspeth.core.config import GateSettings
+from elspeth.core.dag import ExecutionGraph
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.errors import LandscapeRecordError
 from elspeth.core.landscape.factory import RecorderFactory
 from elspeth.core.landscape.lineage import explain
+from elspeth.core.landscape.scheduler.payload_codec import serialize_row_payload
 from elspeth.core.landscape.schema import (
     edges_table,
     node_states_table,
@@ -29,14 +32,56 @@ from elspeth.core.landscape.schema import (
     routing_events_table,
     token_outcomes_table,
 )
+from elspeth.core.payload_ledger.inspection import DiagnosticPayloadStore
 from elspeth.engine.orchestrator import Orchestrator, PipelineConfig
+from elspeth.testing import make_row
 from tests.fixtures.base_classes import as_sink, as_source, as_transform
-from tests.fixtures.landscape import claim_test_work_item, leader_coordination_token
+from tests.fixtures.landscape import claim_test_work_item, leader_coordination_token, register_test_node
 from tests.fixtures.pipeline import build_production_graph
 from tests.fixtures.plugins import CollectSink, ConditionalErrorTransform, ListSource
+from tests.fixtures.retention import RetentionLandscape, RetentionRun, enrolled_landscape
 
 # Dynamic schema for tests that don't care about specific fields
 DYNAMIC_SCHEMA = SchemaConfig.from_dict({"mode": "observed"})
+
+
+def _claimed_gate(
+    deployment: RetentionLandscape, destinations: Mapping[str, str], mode: RoutingMode
+) -> tuple[RetentionRun, str, TokenWorkItem, list[RoutingSpec]]:
+    """Register the decision's real edges and claim the gate on a published source row."""
+    graph = ExecutionGraph()
+    graph.add_node("source", node_type=NodeType.SOURCE, plugin_name="loader")
+    graph.add_node("gate", node_type=NodeType.GATE, plugin_name="gate")
+    graph.add_edge("source", "gate", label="continue")
+    for label, sink in destinations.items():
+        graph.add_node(sink, node_type=NodeType.SINK, plugin_name=sink)
+        graph.add_edge("gate", sink, label=label, mode=mode)
+
+    run = deployment.start("routing", graph=graph)
+    factory = run.factory
+    flow = factory.data_flow
+    register_test_node(flow, run.leader.run_id, "gate", node_type=NodeType.GATE, plugin_name="gate")
+    flow.register_edge("source", "gate", "continue", RoutingMode.MOVE, coordination_token=run.leader)
+    routes = []
+    for label, sink in destinations.items():
+        register_test_node(flow, run.leader.run_id, sink, node_type=NodeType.SINK, plugin_name=sink)
+        edge = flow.register_edge("gate", sink, label, mode, coordination_token=run.leader)
+        routes.append(RoutingSpec(edge_id=edge.edge_id, mode=mode))
+
+    row, token = flow.create_row_with_token("source", 0, {}, source_row_index=0, ingest_sequence=0, coordination_token=run.leader)
+    item = factory.scheduler.enqueue_ready_claimed(
+        member_token=run.leader.membership,
+        token_id=token.token_id,
+        row_id=row.row_id,
+        node_id="gate",
+        step_index=0,
+        ingest_sequence=0,
+        row_payload_json=serialize_row_payload(make_row({})),
+        lease_owner=run.leader.worker_id,
+        lease_seconds=300,
+    )
+    state = factory.execution.begin_node_state(token.token_id, "gate", 0, {}, member_token=run.leader.membership)
+    return run, state.state_id, item, routes
 
 
 class TestRecorderFactoryRouting:
@@ -196,181 +241,41 @@ class TestRecorderFactoryRouting:
         assert events[0].ordinal == 0
         assert events[1].ordinal == 1
 
-    def test_routing_event_stores_reason_payload_single_route(self) -> None:
+    def test_routing_event_stores_reason_payload_single_route(self, tmp_path: Path) -> None:
         """Test that single routing event stores reason payload."""
-        import json
-
-        from elspeth.core.landscape.database import LandscapeDB
-        from elspeth.core.landscape.factory import RecorderFactory
-        from elspeth.core.payload_store import FilesystemPayloadStore
-
-        db = LandscapeDB.in_memory()
-        with tempfile.TemporaryDirectory() as tmp_dir:
-            payload_store = FilesystemPayloadStore(Path(tmp_dir))
-            factory = RecorderFactory(db, payload_store=payload_store)
-            run = factory.run_lifecycle.begin_run(config={}, canonical_version="v1")
-            authority = leader_coordination_token(factory, run.run_id)
-
-            source = factory.data_flow.register_node(
-                coordination_token=authority,
-                plugin_name="source",
-                node_type=NodeType.SOURCE,
-                plugin_version="1.0",
-                config={},
-                schema_config=DYNAMIC_SCHEMA,
-            )
-            gate = factory.data_flow.register_node(
-                coordination_token=authority,
-                plugin_name="gate",
-                node_type=NodeType.GATE,
-                plugin_version="1.0",
-                config={},
-                schema_config=DYNAMIC_SCHEMA,
-            )
-            sink = factory.data_flow.register_node(
-                coordination_token=authority,
-                plugin_name="sink",
-                node_type=NodeType.SINK,
-                plugin_version="1.0",
-                config={},
-                schema_config=DYNAMIC_SCHEMA,
-            )
-            edge = factory.data_flow.register_edge(
-                coordination_token=authority,
-                from_node_id=gate.node_id,
-                to_node_id=sink.node_id,
-                label="high_value",
-                mode=RoutingMode.MOVE,
-            )
-
-            _row, token = factory.data_flow.create_row_with_token(
-                coordination_token=authority,
-                source_node_id=source.node_id,
-                row_index=0,
-                data={},
-                source_row_index=0,
-                ingest_sequence=0,
-            )
-            state = factory.execution.begin_node_state(
-                token_id=token.token_id,
-                node_id=gate.node_id,
-                member_token=authority.membership,
-                step_index=0,
-                input_data={},
-            )
-
+        with enrolled_landscape(tmp_path) as deployment:
+            run, state_id, _, (route,) = _claimed_gate(deployment, {"high_value": "sink"}, RoutingMode.MOVE)
             reason: ConfigGateReason = {"condition": "value > 1000", "result": "true"}
-            event = factory.execution.record_routing_event(
-                member_token=authority.membership,
-                state_id=state.state_id,
-                edge_id=edge.edge_id,
-                mode=RoutingMode.MOVE,
+            event = run.factory.execution.record_routing_event(
+                member_token=run.leader.membership,
+                state_id=state_id,
+                edge_id=route.edge_id,
+                mode=route.mode,
                 reason=reason,
             )
+            assert event.reason_ref is not None
+            assert event.reason_hash == event.reason_ref
+            reader = DiagnosticPayloadStore(deployment.db, deployment.store.base_path, run_id=run.leader.run_id)
+            assert json.loads(reader.retrieve(event.reason_ref)) == reason
 
-            # Verify reason payload was stored
-            assert event.reason_ref is not None, "reason_ref should be set when reason is provided"
-            assert event.reason_hash is not None, "reason_hash should be computed from reason"
-
-            # Verify we can retrieve the payload
-            retrieved = payload_store.retrieve(event.reason_ref)
-            retrieved_reason = json.loads(retrieved.decode("utf-8"))
-            assert retrieved_reason == reason
-
-    def test_routing_events_stores_reason_payload_multi_route(self) -> None:
+    def test_routing_events_stores_reason_payload_multi_route(self, tmp_path: Path) -> None:
         """Test that multi-route events store shared reason payload."""
-        import json
-
-        from elspeth.core.landscape.database import LandscapeDB
-        from elspeth.core.landscape.factory import RecorderFactory
-        from elspeth.core.payload_store import FilesystemPayloadStore
-
-        db = LandscapeDB.in_memory()
-        with tempfile.TemporaryDirectory() as tmp_dir:
-            payload_store = FilesystemPayloadStore(Path(tmp_dir))
-            factory = RecorderFactory(db, payload_store=payload_store)
-            run = factory.run_lifecycle.begin_run(config={}, canonical_version="v1")
-            authority = leader_coordination_token(factory, run.run_id)
-
-            gate = factory.data_flow.register_node(
-                coordination_token=authority,
-                plugin_name="gate",
-                node_type=NodeType.GATE,
-                plugin_version="1.0",
-                config={},
-                schema_config=DYNAMIC_SCHEMA,
-            )
-            sink_a = factory.data_flow.register_node(
-                coordination_token=authority,
-                plugin_name="sink_a",
-                node_type=NodeType.SINK,
-                plugin_version="1.0",
-                config={},
-                schema_config=DYNAMIC_SCHEMA,
-            )
-            sink_b = factory.data_flow.register_node(
-                coordination_token=authority,
-                plugin_name="sink_b",
-                node_type=NodeType.SINK,
-                plugin_version="1.0",
-                config={},
-                schema_config=DYNAMIC_SCHEMA,
-            )
-            edge_a = factory.data_flow.register_edge(
-                coordination_token=authority,
-                from_node_id=gate.node_id,
-                to_node_id=sink_a.node_id,
-                label="path_a",
-                mode=RoutingMode.COPY,
-            )
-            edge_b = factory.data_flow.register_edge(
-                coordination_token=authority,
-                from_node_id=gate.node_id,
-                to_node_id=sink_b.node_id,
-                label="path_b",
-                mode=RoutingMode.COPY,
-            )
-
-            _row, token = factory.data_flow.create_row_with_token(
-                coordination_token=authority,
-                source_node_id=gate.node_id,
-                row_index=0,
-                data={},
-                source_row_index=0,
-                ingest_sequence=0,
-            )
-            state = factory.execution.begin_node_state(
-                token_id=token.token_id,
-                node_id=gate.node_id,
-                member_token=authority.membership,
-                step_index=0,
-                input_data={},
-            )
-
+        with enrolled_landscape(tmp_path) as deployment:
+            run, state_id, item, routes = _claimed_gate(deployment, {"path_a": "sink_a", "path_b": "sink_b"}, RoutingMode.COPY)
             reason: ConfigGateReason = {"condition": "fork_to_paths", "result": "path_a,path_b"}
-            work_item = claim_test_work_item(factory, member_token=authority.membership, token_id=token.token_id, node_id=gate.node_id)
-            events = factory.execution.record_routing_events(
-                member_token=authority.membership,
-                work_item=work_item,
-                state_id=state.state_id,
-                routes=[
-                    RoutingSpec(edge_id=edge_a.edge_id, mode=RoutingMode.COPY),
-                    RoutingSpec(edge_id=edge_b.edge_id, mode=RoutingMode.COPY),
-                ],
+            events = run.factory.execution.record_routing_events(
+                member_token=run.leader.membership,
+                work_item=item,
+                state_id=state_id,
+                routes=routes,
                 reason=reason,
             )
-
-            # Both events should reference the same payload
             assert len(events) == 2
-            assert events[0].reason_ref is not None, "reason_ref should be set when reason is provided"
-            assert events[1].reason_ref is not None, "reason_ref should be set when reason is provided"
-            assert events[0].reason_ref == events[1].reason_ref, "All events should share same reason payload"
-            assert events[0].reason_hash == events[1].reason_hash, "All events should share same reason hash"
-
-            # Verify we can retrieve the shared payload
-            retrieved = payload_store.retrieve(events[0].reason_ref)
-            retrieved_reason = json.loads(retrieved.decode("utf-8"))
-            assert retrieved_reason == reason
+            assert events[0].reason_ref is not None
+            assert events[0].reason_ref == events[1].reason_ref
+            assert events[0].reason_hash == events[1].reason_hash == events[0].reason_ref
+            reader = DiagnosticPayloadStore(deployment.db, deployment.store.base_path, run_id=run.leader.run_id)
+            assert json.loads(reader.retrieve(events[0].reason_ref)) == reason
 
 
 # ── elspeth-5069612f3c — producer-scoped MOVE-vs-DIVERT distinguishability ──

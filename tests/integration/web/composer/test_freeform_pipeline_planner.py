@@ -6,26 +6,39 @@ import asyncio
 import json
 import threading
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from contextlib import nullcontext
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock
+from uuid import UUID, uuid4
 
 import pytest
 import structlog
+from httpx import ASGITransport, AsyncClient
 from litellm.exceptions import APIError as LiteLLMAPIError
 from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.pool import StaticPool
 
 from elspeth.contracts.composer_llm_audit import ComposerLLMCallStatus
+from elspeth.contracts.composer_messages import AssistantMessage, UserMessage
+from elspeth.contracts.composer_planner_audit import ComposerPlannerCode
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.freeze import deep_thaw
+from elspeth.web.composer import pipeline_planner
+from elspeth.web.composer.audit import (
+    BufferingRecorder,
+    PrivateCandidateDisposition,
+    PrivateCandidateStatus,
+    PrivatePlannerCandidate,
+)
+from elspeth.web.composer.diagnostic_evidence import ComposerDiagnosticEvidence, is_diagnostic_evidence_envelope
 from elspeth.web.composer.pipeline_planner import PLANNER_TERMINAL_INSTRUCTION, PipelinePlannerError
 from elspeth.web.composer.pipeline_proposal import composition_content_hash
-from elspeth.web.composer.protocol import COMPOSER_HISTORY_USER_AUTHORED_KEY, ComposerResult
+from elspeth.web.composer.protocol import ComposerResult
 from elspeth.web.composer.service import ComposerAvailability, ComposerServiceImpl
-from elspeth.web.composer.state import CompositionState, PipelineMetadata, SourceSpec
+from elspeth.web.composer.state import CompositionState, EdgeSpec, NodeSpec, OutputSpec, PipelineMetadata, SourceSpec
 from elspeth.web.config import WebSettings
 from elspeth.web.dependencies import create_catalog_service
 from elspeth.web.required_work import RequiredWorkSource, RequiredWorkTicket
@@ -43,7 +56,18 @@ from elspeth.web.sessions.service import SessionServiceImpl
 from elspeth.web.sessions.telemetry import build_sessions_telemetry
 from tests.fixtures.identities import ensure_test_identity, grant_test_pipeline_user
 from tests.helpers.advisor_review import parse_advisor_publication_review
+from tests.helpers.composer_effect_receipts import admitted_provider_attempt, assert_effect_receipts, fault_chat_insert, read_tool_audit
+from tests.helpers.composer_operations import submit_and_settle
+from tests.helpers.session_fences import fenced_operation_context
+from tests.integration.web.composer.test_freeform_proposal_prevalidation import (
+    _compose_effect_receipt_case,
+    _effect_resources,
+    _harness,
+    _multi_file_pipeline_args,
+)
+from tests.unit.web.composer.conftest import _make_settings
 from tests.unit.web.sessions.session_test_authority import FencedSessionServiceHarness
+from tests.unit.web.sessions.test_freeform_route_custody import _file_app
 
 
 @dataclass
@@ -598,10 +622,10 @@ async def test_referential_empty_build_projects_authoritative_prior_user_request
     await composer.compose(
         message,
         [
-            {"role": "user", "content": original_request, COMPOSER_HISTORY_USER_AUTHORED_KEY: True},
-            {"role": "assistant", "content": "I can prepare that pipeline."},
-            {"role": "user", "content": refinement, COMPOSER_HISTORY_USER_AUTHORED_KEY: True},
-            {"role": "assistant", "content": "Understood."},
+            UserMessage(original_request, user_authored=True),
+            AssistantMessage("I can prepare that pipeline."),
+            UserMessage(refinement, user_authored=True),
+            AssistantMessage("Understood."),
         ],
         _empty_state(),
         session_id=str(session.id),
@@ -1154,6 +1178,398 @@ async def test_planner_audit_failure_publishes_no_proposal_authority_or_state(
         assert conn.execute(select(composition_states_table)).all() == []
 
 
+@pytest.mark.asyncio
+async def test_measure_long_planner_terminal_id_in_durable_rows(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    app, sessions, engine, _fake = _file_app(tmp_path)
+    settings = _make_settings(tmp_path, composer_model="test/planner", composer_boot_probe_enabled=False)
+    app.state.settings = settings
+    monkeypatch.setattr(
+        "elspeth.web.composer.service.compute_availability",
+        lambda **_kwargs: ComposerAvailability(available=True, provider="test", model=settings.composer_model),
+    )
+    app.state.composer_service = ComposerServiceImpl.for_trained_operator(
+        app.state.catalog_service, settings, sessions_service=sessions, session_engine=engine
+    )
+    call_id = "call_terminal" + "_terminal_segment" * 32
+    assert len(call_id) > 512
+    provider_calls: list[str] = []
+
+    async def completion(**_kwargs: Any) -> _Response:
+        assert provider_calls == []
+        provider_calls.append(call_id)
+        response = _terminal_response(tmp_path, session_id)
+        (terminal,) = response.choices[0].message.tool_calls
+        terminal.id = call_id
+        return response
+
+    monkeypatch.setattr("litellm.acompletion", completion)
+    ingress_operation_id = str(uuid4())
+    try:
+        session = await sessions.create_session("alice", "Planner terminal identity", settings.auth_provider)
+        await sessions.update_composer_preferences(session.id, trust_mode="explicit_approve", density_default="high", actor="test")
+        session_id = str(session.id)
+        source = tmp_path / "blobs" / session_id / "input.csv"
+        source.parent.mkdir(parents=True, exist_ok=True)
+        source.write_text("value\n1\n", encoding="utf-8")
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            turn = await submit_and_settle(
+                client,
+                app,
+                path=f"/api/sessions/{session_id}/messages",
+                body={"operation_id": ingress_operation_id, "state_id": None, "content": "Build a CSV to JSONL pipeline."},
+            )
+
+        proposals = composition_proposals_table.c
+        messages = chat_messages_table.c
+        with engine.connect() as connection:
+            proposal_call_ids = connection.execute(select(proposals.tool_call_id).where(proposals.session_id == session_id)).scalars().all()
+            tool_call_ids = (
+                connection.execute(select(messages.tool_call_id).where(messages.session_id == session_id, messages.role == "tool"))
+                .scalars()
+                .all()
+            )
+            audit_envelopes = (
+                connection.execute(select(messages.tool_calls).where(messages.session_id == session_id, messages.role == "audit"))
+                .scalars()
+                .all()
+            )
+        evidence = [
+            ComposerDiagnosticEvidence.from_envelope(envelope, expected_session_id=session_id)
+            for envelopes in audit_envelopes
+            for envelope in envelopes or ()
+            if is_diagnostic_evidence_envelope(envelope)
+        ]
+        candidates = [row for row in evidence if row.tool_name == "emit_pipeline_proposal"]
+        print(f"provider_id={call_id!r} length={len(call_id)}")
+        print(f"proposal_call_ids={proposal_call_ids!r} p4_tool_call_ids={tool_call_ids!r}")
+        print(f"private_candidate_ids={[(row.tool_call_id, row.evidence_id) for row in candidates]!r}")
+        assert turn.final.json()["status"] == "completed", turn.final.text
+        (candidate,) = [row for row in candidates if row.status == PrivateCandidateStatus.ACCEPTED.value]
+        assert provider_calls == [call_id]
+        assert len(proposal_call_ids) == 1
+        job = app.state.composer_async_operation_authority.get(session_id=session.id, operation_id=ingress_operation_id)
+        assert job is not None and job.status == "completed"
+        assert job.operation_id == ingress_operation_id
+        assert (candidate.session_id, candidate.operation_id, candidate.operation_epoch) == (
+            str(job.session_id),
+            job.session_operation_id,
+            job.session_operation_epoch,
+        )
+        assert candidate.operation_id != ingress_operation_id
+        assert candidate.status == PrivateCandidateStatus.ACCEPTED.value
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("state", "expect_hatch"),
+    [
+        pytest.param(_empty_state(), True, id="empty"),
+        pytest.param(
+            replace(
+                _empty_state(),
+                sources={"source": SourceSpec("csv", "rows", {"path": "input.csv", "schema": {"mode": "observed"}}, "discard")},
+            ),
+            False,
+            id="source-only",
+        ),
+        pytest.param(
+            replace(
+                _empty_state(),
+                nodes=(
+                    NodeSpec(
+                        id="clean",
+                        node_type="transform",
+                        plugin="passthrough",
+                        input="rows",
+                        on_success="cleaned",
+                        on_error="discard",
+                        options={},
+                        condition=None,
+                        routes=None,
+                        fork_to=None,
+                        branches=None,
+                        policy=None,
+                        merge=None,
+                    ),
+                ),
+            ),
+            False,
+            id="node-only",
+        ),
+        pytest.param(
+            replace(_empty_state(), edges=(EdgeSpec("pipeline_edge", "source", "rows", "on_success", None),)),
+            False,
+            id="edge-only",
+        ),
+        pytest.param(
+            replace(_empty_state(), outputs=(OutputSpec("rows", "json", {"path": "rows.jsonl"}, "discard"),)),
+            False,
+            id="output-only",
+        ),
+    ],
+)
+async def test_planner_hatch_requires_empty_topology(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, state: CompositionState, expect_hatch: bool
+) -> None:
+    harness = _harness(tmp_path, engine=create_session_engine(f"sqlite:///{tmp_path / 'sessions.db'}"))
+    ordinary_result = ComposerResult(message="Ordinary compose loop", state=state)
+    ordinary_loop = AsyncMock(spec=harness.service._compose_loop, return_value=ordinary_result)
+    monkeypatch.setattr(harness.service, "_compose_loop", ordinary_loop)
+    pipeline, files = _multi_file_pipeline_args(tmp_path)
+    model_calls: list[str] = []
+    settings = harness.service._settings
+
+    async def completion(*, model: str, **_kwargs: Any) -> _Response:
+        assert expect_hatch, "Planner provider ran with a populated topology component"
+        model_calls.append(model)
+        if model != settings.composer_advisor_model:
+            return _Response(choices=[_Choice(_Message(None, []))], usage={"prompt_tokens": 10, "completion_tokens": 0})
+        terminal = _ToolCall("call_empty_hatch", _Function("emit_pipeline_proposal", json.dumps({"pipeline": pipeline})))
+        return _Response(
+            choices=[_Choice(_Message(None, [terminal]))],
+            usage={"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15, "cost": 0.01},
+        )
+
+    monkeypatch.setattr("litellm.acompletion", completion)
+    session_id = UUID(harness.session_id)
+    with fenced_operation_context(
+        harness.engine, session_id, owner_instance_id=harness.sessions.session_operation_owner_instance_id
+    ) as context:
+        result = await harness.service.compose(
+            "Build a CSV pipeline with the supplied files.",
+            [],
+            state,
+            session_id=harness.session_id,
+            user_id="proposal-prevalidation-user",
+            user_message_id=harness.user_message_id,
+            session_operation_context=context,
+        )
+
+    if expect_hatch:
+        ordinary_loop.assert_not_awaited()
+        assert model_calls[:-1] and set(model_calls[:-1]) == {settings.composer_model}
+        assert model_calls[-1] == settings.composer_advisor_model
+        assert len(_effect_resources(harness, files)) == len(files)
+        (proposal,) = await harness.sessions.list_composition_proposals(session_id, status="pending")
+        assert proposal.tool_call_id == "call_empty_hatch"
+    else:
+        ordinary_loop.assert_awaited_once()
+        assert model_calls == []
+        assert result is ordinary_result
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("provider_arm", "publication", "long_call_id"),
+    [
+        pytest.param("primary", "audit_fault", False, id="primary-audit_fault"),
+        pytest.param("primary", "proposal", False, id="primary-proposal"),
+        pytest.param("escape_hatch", "audit_fault", False, id="escape_hatch-audit_fault"),
+        pytest.param("escape_hatch", "proposal", False, id="escape_hatch-proposal"),
+        pytest.param("escape_hatch", "pending_proposal", False, id="escape_hatch-pending_proposal"),
+        pytest.param("escape_hatch", "pending_proposal", True, id="hatch-pending-long-call"),
+    ],
+)
+async def test_planner_custody_is_bound_to_its_terminal_tool_call(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider_arm: str, publication: str, long_call_id: bool
+) -> None:
+    harness = _harness(tmp_path, engine=create_session_engine(f"sqlite:///{tmp_path / 'sessions.db'}"))
+    session_id = UUID(harness.session_id)
+    call_id = f"call_terminal_{provider_arm}"
+    if long_call_id:
+        call_id += "_terminal_segment" * 32
+    user_message_id = harness.user_message_id
+    earlier_call_ids: list[str] = []
+    if publication == "pending_proposal":
+
+        async def initial_completion(**_kwargs: Any) -> _Response:
+            response = _terminal_response(tmp_path, harness.session_id)
+            earlier_call_ids.extend(call.id for call in response.choices[0].message.tool_calls)
+            return response
+
+        with monkeypatch.context() as first:
+            first.setattr("litellm.acompletion", initial_completion)
+            with fenced_operation_context(
+                harness.engine, session_id, owner_instance_id=harness.sessions.session_operation_owner_instance_id
+            ) as first_context:
+                await harness.service.compose(
+                    "Build a CSV to JSONL pipeline.",
+                    [],
+                    _empty_state(),
+                    session_id=harness.session_id,
+                    user_id="proposal-prevalidation-user",
+                    user_message_id=user_message_id,
+                    session_operation_context=first_context,
+                )
+        (pending,) = await harness.sessions.list_composition_proposals(session_id, status="pending")
+        assert [pending.tool_call_id] == earlier_call_ids
+        with fenced_operation_context(
+            harness.engine, session_id, owner_instance_id=harness.sessions.session_operation_owner_instance_id
+        ) as ingress_context:
+            next_message = await harness.sessions.add_message(
+                session_id,
+                "user",
+                "Build with the new files.",
+                writer_principal="route_user_message",
+                session_operation_context=ingress_context,
+            )
+        user_message_id = str(next_message.id)
+
+    pipeline, files = _multi_file_pipeline_args(tmp_path)
+    tool_name = "emit_pipeline_proposal"
+    attempts: list[str] = []
+    models: list[str] = []
+    dispatched_candidates: list[PrivatePlannerCandidate] = []
+    settle = BufferingRecorder.settle_private_candidate
+
+    def observe_terminal_candidate(recorder: BufferingRecorder, evidence_id: str, *, disposition: PrivateCandidateDisposition) -> None:
+        settle(recorder, evidence_id, disposition=disposition)
+        if disposition.status is PrivateCandidateStatus.CANDIDATE_EVALUATION_STARTED:
+            (candidate,) = (candidate for candidate in recorder.private_candidates if candidate.evidence_id == evidence_id)
+            dispatched_candidates.append(candidate)
+
+    async def completion(*, model: str, **_kwargs: Any) -> _Response:
+        models.append(model)
+        if provider_arm == "escape_hatch" and model != harness.service._settings.composer_advisor_model:
+            return _Response(choices=[_Choice(_Message(content=None, tool_calls=[]))], usage={"prompt_tokens": 10, "completion_tokens": 0})
+
+        attempts.append(admitted_provider_attempt(harness.engine, context))
+        return _Response(
+            choices=[_Choice(_Message(None, [_ToolCall(call_id, _Function(tool_name, json.dumps({"pipeline": pipeline})))]))],
+            usage={"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15, "cost": 0.01},
+        )
+
+    def is_planner_cohort_insert(fields: dict[str, Any]) -> bool:
+        envelopes = fields["tool_calls"]
+        return fields["role"] == "audit" and bool(envelopes) and envelopes[0]["_kind"] == "planner_attempt_audit"
+
+    monkeypatch.setattr(BufferingRecorder, "settle_private_candidate", observe_terminal_candidate)
+    monkeypatch.setattr("litellm.acompletion", completion)
+    fail_audit = publication == "audit_fault"
+    faults = fault_chat_insert(monkeypatch, harness.sessions, is_planner_cohort_insert) if fail_audit else []
+    with fenced_operation_context(
+        harness.engine, session_id, owner_instance_id=harness.sessions.session_operation_owner_instance_id
+    ) as context:
+        with (
+            pytest.raises(AuditIntegrityError, match="audit persistence failed before proposal creation")
+            if fail_audit
+            else nullcontext() as raised
+        ):
+            result = await harness.service.compose(
+                "Build the requested CSV pipeline.",
+                [],
+                _empty_state(),
+                session_id=harness.session_id,
+                user_id="proposal-prevalidation-user",
+                user_message_id=user_message_id,
+                session_operation_context=context,
+            )
+        if fail_audit:
+            (fault,) = faults
+            assert raised is not None and raised.value.__cause__ is fault
+        elif publication == "pending_proposal":
+            assert "still awaiting your decision" in result.message
+            assert result.state == _empty_state()
+            assert result.pipeline_commit_intent is None
+
+    (attempt_id,) = attempts
+    (dispatched_candidate,) = dispatched_candidates
+    assert (harness.service._settings.composer_advisor_model in models) is (provider_arm == "escape_hatch")
+    responses, invocations, audit_kinds = read_tool_audit(
+        harness.engine, harness.session_id, dispatched_candidate.tool_call_id, expected_fence=context.fence
+    )
+    if fail_audit:
+        assert responses == []
+        assert invocations == []
+    assert "llm_call_audit" in audit_kinds
+    assert ("planner_attempt_audit" in audit_kinds) is (not fail_audit)
+    if not fail_audit:
+        (candidate,) = invocations
+        assert candidate.evidence_id == dispatched_candidate.evidence_id
+        assert candidate.status == PrivateCandidateStatus.ACCEPTED.value
+        assert candidate.tool_name == tool_name
+        if publication == "pending_proposal":
+            assert responses == []
+    with harness.engine.connect() as connection:
+        calls = connection.execute(select(composition_proposals_table.c.tool_call_id)).scalars().all()
+    assert calls == ([call_id] if publication == "proposal" else earlier_call_ids)
+    resources = _effect_resources(harness, files)
+    await assert_effect_receipts(
+        harness.sessions,
+        context=context,
+        user_message_id=user_message_id,
+        provider_attempt_id=attempt_id,
+        tool_call_id=dispatched_candidate.tool_call_id,
+        tool_name=tool_name,
+        effect_kind="custody",
+        resources=resources,
+        expected_outcome="missing_evidence" if fail_audit else "settled",
+        candidate_evidence_id=dispatched_candidate.evidence_id,
+    )
+
+
+@pytest.mark.asyncio
+async def test_planner_refuses_terminal_id_owned_only_by_effect_receipt(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    harness = _harness(tmp_path, engine=create_session_engine(f"sqlite:///{tmp_path / 'sessions.db'}"))
+    session_id = UUID(harness.session_id)
+    owner = harness.sessions.session_operation_owner_instance_id
+    call_id = "call_receipt_bound"
+    with (
+        monkeypatch.context() as first,
+        fenced_operation_context(harness.engine, session_id, owner_instance_id=owner) as first_context,
+    ):
+        first_attempt = await _compose_effect_receipt_case(
+            harness,
+            tmp_path,
+            first,
+            context=first_context,
+            call_id=call_id,
+            tool_name="create_blob",
+            arguments={"filename": "notes.txt", "mime_type": "text/plain", "content": "Session notes.\n"},
+            fail_audit=True,
+        )
+    files = {"notes.txt": b"Session notes.\n"}
+    initial_resources = _effect_resources(harness, files)
+    assert read_tool_audit(harness.engine, harness.session_id, call_id)[:2] == ([], [])
+    assert await harness.sessions.list_composition_proposals(session_id) == []
+    assert await harness.sessions.list_interpretation_events(session_id, status="all") == []
+    pipeline, _ = _multi_file_pipeline_args(tmp_path)
+    attempts = []
+
+    async def terminal(**_kwargs: Any) -> _Response:
+        attempts.append(admitted_provider_attempt(harness.engine, context))
+        return _Response(
+            choices=[
+                _Choice(_Message(None, [_ToolCall(call_id, _Function("emit_pipeline_proposal", json.dumps({"pipeline": pipeline})))]))
+            ],
+            usage={"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15, "cost": 0.01},
+        )
+
+    monkeypatch.setattr("litellm.acompletion", terminal)
+    finalize_custody = AsyncMock(wraps=pipeline_planner.finalize_pipeline_custody)
+    monkeypatch.setattr(pipeline_planner, "finalize_pipeline_custody", finalize_custody)
+    with (
+        fenced_operation_context(harness.engine, session_id, owner_instance_id=owner) as context,
+        pytest.raises(AuditIntegrityError),
+    ):
+        await harness.service.compose(
+            "Build a CSV pipeline from the supplied files.",
+            [],
+            _empty_state(),
+            session_id=harness.session_id,
+            user_id="proposal-prevalidation-user",
+            user_message_id=harness.user_message_id,
+            session_operation_context=context,
+        )
+    (attempt,) = attempts
+    assert attempt != first_attempt
+    finalize_custody.assert_not_awaited()
+    assert _effect_resources(harness, files) == initial_resources
+    assert await harness.sessions.list_composition_proposals(session_id) == []
+
+
 async def _recipe_composer_context(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -1467,11 +1883,11 @@ async def test_freeform_compose_routes_to_the_planner_without_pipeline_side_effe
 
     fallback = AsyncMock(
         spec=planning_application.plan_pipeline,
-        side_effect=PipelinePlannerError("fallback stopped", code="TEST_STOP"),
+        side_effect=PipelinePlannerError("planner provider unavailable", code=ComposerPlannerCode.PROVIDER_ERROR),
     )
     monkeypatch.setattr(planning_application, "plan_pipeline", fallback)
 
-    with pytest.raises(PipelinePlannerError, match="fallback stopped"):
+    with pytest.raises(PipelinePlannerError, match="planner provider unavailable") as failed:
         await composer.compose(
             message,
             [],
@@ -1481,5 +1897,6 @@ async def test_freeform_compose_routes_to_the_planner_without_pipeline_side_effe
             user_message_id=str(user_message.id),
         )
 
+    assert failed.value.code == ComposerPlannerCode.PROVIDER_ERROR.value
     fallback.assert_awaited_once()
     _assert_no_pipeline_side_effects(engine)

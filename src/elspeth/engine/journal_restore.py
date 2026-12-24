@@ -489,6 +489,7 @@ class CollectorJournalRestorer:
         *,
         settings: Mapping[str, CollectorSettings],
         node_ids: Mapping[str, NodeID],
+        collector_nodes_by_opener: Mapping[str, str],
         barrier_restore_reads: "BarrierRestoreReadModel",
         run_id: str,
         is_release_group: Callable[[str], bool],
@@ -497,6 +498,7 @@ class CollectorJournalRestorer:
 
         Args:
             settings: Registered collector configurations, keyed by name.
+            collector_nodes_by_opener: Declared expansion opener node IDs mapped to their collector node IDs.
             node_ids: Registered collector node ids, keyed by collector
                 name — used both to reconstruct completed groups from the
                 Landscape and to scope the M-4 open-hold cross-check.
@@ -509,6 +511,7 @@ class CollectorJournalRestorer:
         """
         self._settings = settings
         self._node_ids = node_ids
+        self._collector_nodes_by_opener = collector_nodes_by_opener
         self._barrier_restore_reads = barrier_restore_reads
         self._run_id = run_id
         self._is_release_group = is_release_group
@@ -579,43 +582,19 @@ class CollectorJournalRestorer:
                 )
             group_of[item.token_id] = (item.collector_name, innermost.group_id, innermost.member_key)
 
-        # META-22: cross-check the durable "which node(s) has this group
-        # completed at" derivation (resolve_group_collector_node) against
-        # each distinct group's config-mapped node (self._node_ids[
-        # collector_name], from the item's OWN declared collector_name)
-        # BEFORE doing anything else with group membership. A group_id
-        # claimed by the WRONG collector is a genuine corruption signal —
-        # letting it through silently could misclassify a post-closure
-        # residual (step 2 below matches on the ITEM's declared
-        # collector_name) or route a live arrival into the wrong
-        # collector's roster rebuild entirely.
-        #
-        # MEMBERSHIP over the COLLECTOR-SCOPED evidence, not equality and
-        # never the raw set (META-35): resolve_group_collector_node is
-        # ANY-node evidence — a member completing an ordinary transform
-        # between opener and collector puts that node in the set, so
-        # checking against the raw set refused to resume every crashed run
-        # with a transform inside the scope (the realistic shape).
-        # collector_scoped_completion_conflict — the ONE shared predicate,
-        # also called by RowProcessor._rederive_expand_binding — intersects
-        # with this restorer's configured collector node ids first;
-        # membership rather than equality because a NESTED outer group's
-        # frame is carried by every descendant token at any depth (I-6), so
-        # an outer group's scoped set legitimately contains an inner
-        # collector's node too. Vacuous when the scoped evidence is empty —
-        # no collector-node completion yet, the ordinary case for every
-        # live restore.
+        # Cross-check each declared collector before classifying residuals.
+        # As in RowProcessor._rederive_expand_binding, only this group's
+        # own completed member holds can contradict its configured owner.
         configured_collector_node_ids = [str(node_id) for node_id in self._node_ids.values()]
         durable_nodes_by_group: dict[str, frozenset[str]] = {}
         for collector_name, group_id, _member_key in group_of.values():
             if group_id not in durable_nodes_by_group:
-                durable_nodes_by_group[group_id] = self._barrier_restore_reads.resolve_group_collector_node(
-                    run_id=self._run_id, group_id=group_id
+                durable_nodes_by_group[group_id] = self._barrier_restore_reads.collector_member_completions(
+                    run_id=self._run_id, group_id=group_id, collector_nodes_by_opener=self._collector_nodes_by_opener
                 )
             config_node_id = str(self._node_ids[collector_name])
             conflicting = collector_scoped_completion_conflict(
                 durable_node_ids=durable_nodes_by_group[group_id],
-                configured_collector_node_ids=configured_collector_node_ids,
                 config_node_id=config_node_id,
             )
             if conflicting is not None:
@@ -655,6 +634,26 @@ class CollectorJournalRestorer:
             resume_checkpoint_id=resume_checkpoint_id,
         )
         recorded_keys = {failure.key for failure in recorded_failures}
+
+        # A completed hold alone cannot justify discarding a BLOCKED row.
+        # The coordinator normally publishes successful releases before
+        # hydration. A stale snapshot may still contain those members, but
+        # only the durable release record proves that the group closed.
+        residual_groups = frozenset(
+            group_id
+            for name, group_id, _ in group_of.values()
+            if (name, group_id) in completed_key_set and (name, group_id) not in recorded_keys
+        )
+        if residual_groups:
+            history = self._barrier_restore_reads.get_collector_adoption_history(
+                run_id=self._run_id, node_ids=frozenset(), collector_names=frozenset(), token_ids=(), group_ids=residual_groups
+            )
+            missing = residual_groups - history.released_group_ids
+            if missing:
+                raise AuditIntegrityError(
+                    f"Completed collector groups {sorted(missing)!r} in run {self._run_id!r} have BLOCKED members "
+                    "but no release record or recorded group failure."
+                )
 
         live_items: list[TokenWorkItem] = []
         for item in items:
@@ -841,9 +840,8 @@ class CollectorJournalRestorer:
         unambiguous claim ("group_id shows completed AT node_id"), and
         ``get_completed_group_ids_for_nodes``'s own ``node_ids`` scoping
         (every REGISTERED collector node) already excludes non-collector
-        matches. ``resolve_group_collector_node`` is for the ITEM-LEVEL
-        cross-check above instead, where membership (not equality or
-        deduplication) is exactly the right shape.
+        matches. The item-level owner cross-check above separately
+        restricts completions to the group's own carriers.
         """
         if not self._node_ids:
             return []

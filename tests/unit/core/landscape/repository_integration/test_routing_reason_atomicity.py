@@ -7,6 +7,7 @@ import multiprocessing
 import os
 import shutil
 import sqlite3
+from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -14,21 +15,29 @@ from typing import Any
 import pytest
 from sqlalchemy import event as sqlalchemy_event
 from sqlalchemy import select
+from sqlalchemy.exc import OperationalError
 from tests.fixtures.landscape import claim_test_work_item, leader_coordination_token, leader_token_for
+from tests.fixtures.run_payload_admission import active_run_payload
+from tests.fixtures.stores import MockPayloadStore
 
 from elspeth.contracts import NodeType, RoutingMode, RoutingSpec, RunStatus, TerminalOutcome, TerminalPath
 from elspeth.contracts.audit import TokenRef
 from elspeth.contracts.coordination import WorkerMembershipToken
 from elspeth.contracts.errors import AuditIntegrityError, ConfigGateReason
-from elspeth.contracts.payload_store import PayloadStore
+from elspeth.contracts.payload_identity import PayloadUnregisteredError
+from elspeth.contracts.payload_policy import RunPayloadPolicy
 from elspeth.contracts.schema import SchemaConfig
 from elspeth.core.canonical import stable_hash
+from elspeth.core.dag import ExecutionGraph
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.exporter import LandscapeExporter
 from elspeth.core.landscape.factory import RecorderFactory
 from elspeth.core.landscape.scheduler.work_items import item_from_mapping
-from elspeth.core.landscape.schema import routing_events_table, token_work_items_table
-from elspeth.core.payload_store import FilesystemPayloadStore
+from elspeth.core.landscape.schema import payload_publications_table, routing_events_table, token_work_items_table
+from elspeth.core.payload_ledger.dependencies import PayloadDependencyPlan
+from elspeth.core.payload_ledger.provisioning import require_ready_payload_root
+from elspeth.core.payload_ledger.runtime import RunPayloadStore
+from elspeth.testing import make_pipeline_row
 
 RUN_ID = "routing-atomic-run"
 SOURCE_ID = "source-0"
@@ -63,10 +72,37 @@ def _close_routed_token(factory: RecorderFactory, member: WorkerMembershipToken)
     factory.scheduler.mark_terminal(member_token=member, work_item_id=claim.work_item_id, expected_lease_owner=member.worker_id)
 
 
-def _seed_routing_state(db_url: str) -> None:
+def _plan() -> PayloadDependencyPlan:
+    graph = ExecutionGraph()
+    graph.add_node(SOURCE_ID, node_type=NodeType.SOURCE, plugin_name="source")
+    graph.add_node(GATE_ID, node_type=NodeType.GATE, plugin_name="gate")
+    graph.add_node(SINK_ID, node_type=NodeType.SINK, plugin_name="sink")
+    graph.add_edge(SOURCE_ID, GATE_ID, label="continue")
+    graph.add_edge(GATE_ID, SINK_ID, label="accepted")
+    graph.add_edge(GATE_ID, SINK_ID, label="rejected")
+    return PayloadDependencyPlan.from_graph(graph)
+
+
+def _resume(db: LandscapeDB, root: Path, *, policy: RunPayloadPolicy | None = None) -> RunPayloadStore:
+    return RunPayloadStore.resume(
+        db, binding=require_ready_payload_root(db, root), token=leader_token_for(db, RUN_ID), dependencies=_plan(), policy=policy
+    )
+
+
+def _seed_routing_state(db_url: str, root: Path | None = None) -> None:
     with LandscapeDB.from_url(db_url) as db:
-        factory = RecorderFactory(db)
-        factory.run_lifecycle.begin_run(config={}, canonical_version="v1", run_id=RUN_ID)
+        if root is None:
+            factory = RecorderFactory(db)
+            factory.run_lifecycle.begin_run(
+                config={},
+                canonical_version="v1",
+                run_id=RUN_ID,
+                openrouter_catalog_sha256="0" * 64,
+                openrouter_catalog_source="bundled",
+            )
+        else:
+            store = replace(active_run_payload(db, root, RUN_ID), dependencies=_plan())
+            factory = RecorderFactory(db, payload_store=store)
         factory.data_flow.register_node(
             coordination_token=leader_coordination_token(factory, RUN_ID),
             plugin_name="source",
@@ -128,8 +164,17 @@ def _seed_routing_state(db_url: str) -> None:
             state_id=STATE_ID,
             member_token=leader_coordination_token(factory, RUN_ID).membership,
         )
-        claim_test_work_item(
-            factory, member_token=leader_coordination_token(factory, RUN_ID).membership, token_id=TOKEN_ID, node_id=GATE_ID
+        member = leader_coordination_token(factory, RUN_ID).membership
+        factory.scheduler.enqueue_ready_claimed(
+            member_token=member,
+            token_id=TOKEN_ID,
+            row_id=ROW_ID,
+            node_id=GATE_ID,
+            step_index=0,
+            ingest_sequence=0,
+            row_payload_json=factory.scheduler.serialize_row_payload(make_pipeline_row({"route": "accepted"})),
+            lease_owner=member.worker_id,
+            lease_seconds=300,
         )
 
 
@@ -160,39 +205,25 @@ def _seed_additional_routing_state(db_url: str) -> None:
         )
 
 
-class _CrashAfterStore(PayloadStore):
-    """Persist through the real filesystem store, then lose the process."""
-
-    def __init__(self, payload_dir: str) -> None:
-        self._inner = FilesystemPayloadStore(Path(payload_dir))
-
-    def store(self, content: bytes) -> str:
-        self._inner.store(content)
-        os._exit(73)
-
-    def retrieve(self, content_hash: str) -> bytes:
-        return self._inner.retrieve(content_hash)
-
-    def exists(self, content_hash: str) -> bool:
-        return self._inner.exists(content_hash)
-
-    def delete(self, content_hash: str) -> bool:
-        return self._inner.delete(content_hash)
-
-
 def _crash_between_reason_store_and_event_insert(db_url: str, payload_dir: str) -> None:
     with LandscapeDB.from_url(db_url, create_tables=False) as db:
-        factory = RecorderFactory(db, payload_store=_CrashAfterStore(payload_dir))
+        factory = RecorderFactory(db, payload_store=_resume(db, Path(payload_dir)))
+
+        def crash_before_insert(_conn: Any, _cursor: Any, statement: str, *_args: Any) -> None:
+            if statement.lstrip().upper().startswith("INSERT INTO ROUTING_EVENTS"):
+                os._exit(73)
+
+        sqlalchemy_event.listen(db.engine, "before_cursor_execute", crash_before_insert)
         factory.execution.record_routing_event(
             STATE_ID, EDGE_ID, RoutingMode.MOVE, reason=REASON, member_token=leader_token_for(db, RUN_ID).membership
         )
     os._exit(74)
 
 
-def _record_concurrently(db_url: str, payload_dir: str, barrier: Any, results: Any) -> None:
+def _record_concurrently(db_url: str, payload_dir: str, barrier: Any, results: Any, policy: RunPayloadPolicy | None) -> None:
     try:
         with LandscapeDB.from_url(db_url, create_tables=False) as db:
-            store = FilesystemPayloadStore(Path(payload_dir))
+            store = _resume(db, Path(payload_dir), policy=policy)
             factory = RecorderFactory(db, payload_store=store)
             barrier.wait(timeout=30)
             event = factory.execution.record_routing_event(
@@ -214,7 +245,6 @@ def _record_concurrently(db_url: str, payload_dir: str, barrier: Any, results: A
 
 def _record_decision_with_sqlite_lock_pause(
     db_url: str,
-    payload_dir: str,
     decision_kind: str,
     pause_after_lock: bool,
     begin_attempted: Any,
@@ -229,8 +259,9 @@ def _record_decision_with_sqlite_lock_pause(
 ) -> None:
     """Record one single/group decision, optionally pausing with write authority."""
     with LandscapeDB.from_url(db_url, create_tables=False) as db:
-        store = FilesystemPayloadStore(Path(payload_dir))
-        factory = RecorderFactory(db, payload_store=store)
+        # This probe targets the decision's BEGIN IMMEDIATE. Keep independent
+        # payload acquisition transactions outside its lock observation.
+        factory = RecorderFactory(db, payload_store=MockPayloadStore())
         member = leader_coordination_token(factory, RUN_ID).membership
         state = factory.execution.get_node_state(state_id)
         assert state is not None
@@ -241,11 +272,11 @@ def _record_decision_with_sqlite_lock_pause(
                 conn.execute(select(token_work_items_table).where(token_work_items_table.c.token_id == state.token_id)).mappings().one()
             )
 
-        def observe_begin_attempt(_conn, _cursor, statement, _parameters, _context, _executemany) -> None:  # type: ignore[no-untyped-def]
+        def observe_begin_attempt(_conn: Any, _cursor: Any, statement: str, *_args: Any) -> None:
             if statement.strip().upper() == "BEGIN IMMEDIATE":
                 begin_attempted.set()
 
-        def observe_lock_acquired(_conn, _cursor, statement, _parameters, _context, _executemany) -> None:  # type: ignore[no-untyped-def]
+        def observe_lock_acquired(_conn: Any, _cursor: Any, statement: str, *_args: Any) -> None:
             if statement.strip().upper() == "BEGIN IMMEDIATE":
                 write_lock_acquired.set()
                 if pause_after_lock and not release_lock.wait(timeout=30):
@@ -319,7 +350,7 @@ def test_crash_after_reason_store_restarts_to_exact_event(tmp_path: Path) -> Non
     """A hard process loss after fsync leaves no event and retry converges."""
     db_url = f"sqlite:///{tmp_path / 'audit.db'}"
     payload_dir = tmp_path / "payloads"
-    _seed_routing_state(db_url)
+    _seed_routing_state(db_url, payload_dir)
 
     process = multiprocessing.get_context("spawn").Process(
         target=_crash_between_reason_store_and_event_insert,
@@ -331,11 +362,20 @@ def test_crash_after_reason_store_restarts_to_exact_event(tmp_path: Path) -> Non
     assert process.exitcode == 73
 
     expected_ref = stable_hash(REASON)
-    store = FilesystemPayloadStore(payload_dir)
-    assert store.exists(expected_ref)
     with LandscapeDB.from_url(db_url, create_tables=False) as db:
+        store = _resume(db, payload_dir)
+        # The bytes reached the disk, but the decision that would have recorded them never committed.
+        assert (store.binding.root / expected_ref[:2] / expected_ref).is_file()
+        with pytest.raises(PayloadUnregisteredError):
+            store.adopt(expected_ref)
         with db.read_only_connection() as conn:
             assert conn.execute(select(routing_events_table.c.event_id)).all() == []
+            assert (
+                conn.scalar(
+                    select(payload_publications_table.c.publication_id).where(payload_publications_table.c.owner_table == "routing_events")
+                )
+                is None
+            )
 
         restarted = RecorderFactory(db, payload_store=store)
         event = restarted.execution.record_routing_event(
@@ -343,6 +383,7 @@ def test_crash_after_reason_store_restarts_to_exact_event(tmp_path: Path) -> Non
         )
         assert event.reason_hash == expected_ref
         assert event.reason_ref == expected_ref
+        store.adopt(expected_ref)
         assert store.retrieve(expected_ref) == b'{"condition":"row[\'route\'] == \'accepted\'","result":"true"}'
 
         with db.read_only_connection() as conn:
@@ -352,18 +393,45 @@ def test_crash_after_reason_store_restarts_to_exact_event(tmp_path: Path) -> Non
         assert rows[0].reason_ref == expected_ref
 
 
-def test_spawned_identical_writers_converge_and_export_exact_reason(tmp_path: Path) -> None:
+def test_busy_payload_writer_refuses_before_publishing_then_retries(tmp_path: Path) -> None:
+    """A deliberately exhausted writer budget cannot publish an unverified decision."""
+    db_url = f"sqlite:///{tmp_path / 'audit.db'}"
+    root = tmp_path / "payloads"
+    _seed_routing_state(db_url, root)
+    policy = RunPayloadPolicy(limits=replace(RunPayloadPolicy().limits, lock_timeout_ms=10), operation_seconds=1)
+    with LandscapeDB.from_url(db_url, create_tables=False) as db, LandscapeDB.from_url(db_url, create_tables=False) as blocker:
+        writer = _resume(db, root, policy=policy)
+        member = leader_token_for(db, RUN_ID).membership
+        recorder = RecorderFactory(db, payload_store=writer).execution
+        # The payload is registered in the decision's own transaction, so a busy database refuses the two together.
+        with blocker.write_connection(), pytest.raises(OperationalError, match="database is locked"):
+            recorder.record_routing_event(STATE_ID, EDGE_ID, RoutingMode.MOVE, reason=REASON, member_token=member)
+        with db.read_only_connection() as conn:
+            assert conn.scalar(select(routing_events_table.c.event_id)) is None
+            assert (
+                conn.scalar(
+                    select(payload_publications_table.c.publication_id).where(payload_publications_table.c.owner_table == "routing_events")
+                )
+                is None
+            )
+        event = recorder.record_routing_event(STATE_ID, EDGE_ID, RoutingMode.MOVE, reason=REASON, member_token=member)
+        assert event.reason_ref == stable_hash(REASON)
+
+
+@pytest.mark.parametrize("lock_ms", [None, 1500], ids=["default", "bounded"])
+def test_spawned_identical_writers_converge_and_export_exact_reason(tmp_path: Path, lock_ms: int | None) -> None:
     """Independent engines and stores converge on one authoritative event."""
     db_url = f"sqlite:///{tmp_path / 'audit.db'}"
     payload_dir = tmp_path / "payloads"
-    _seed_routing_state(db_url)
+    _seed_routing_state(db_url, payload_dir)
 
     context = multiprocessing.get_context("spawn")
     writer_count = 4
     barrier = context.Barrier(writer_count)
     results = context.Queue()
+    policy = None if lock_ms is None else RunPayloadPolicy(limits=replace(RunPayloadPolicy().limits, lock_timeout_ms=lock_ms))
     processes = [
-        context.Process(target=_record_concurrently, args=(db_url, str(payload_dir), barrier, results)) for _ in range(writer_count)
+        context.Process(target=_record_concurrently, args=(db_url, str(payload_dir), barrier, results, policy)) for _ in range(writer_count)
     ]
     for process in processes:
         process.start()
@@ -377,16 +445,20 @@ def test_spawned_identical_writers_converge_and_export_exact_reason(tmp_path: Pa
     assert len(set(worker_results)) == 1
 
     expected_ref = stable_hash(REASON)
-    store = FilesystemPayloadStore(payload_dir)
     with LandscapeDB.from_url(db_url, create_tables=False) as db:
+        store = _resume(db, payload_dir)
+        store.adopt(expected_ref)
         with db.read_only_connection() as conn:
             rows = conn.execute(select(routing_events_table)).all()
+            assert conn.execute(
+                select(payload_publications_table.c.owner_key).where(payload_publications_table.c.owner_table == "routing_events")
+            ).scalars().all() == [rows[0].event_id]
         assert len(rows) == 1
         assert rows[0].reason_hash == expected_ref
         assert rows[0].reason_ref == expected_ref
         assert store.retrieve(rows[0].reason_ref) == b'{"condition":"row[\'route\'] == \'accepted\'","result":"true"}'
 
-        factory = RecorderFactory(db)
+        factory = RecorderFactory(db, payload_store=store)
         _close_routed_token(factory, leader_coordination_token(factory, RUN_ID).membership)
         factory.run_lifecycle.complete_run(RunStatus.COMPLETED, coordination_token=leader_coordination_token(RecorderFactory(db), RUN_ID))
         routing_exports = [
@@ -400,13 +472,37 @@ def test_spawned_identical_writers_converge_and_export_exact_reason(tmp_path: Pa
         assert routing_exports[0]["reason_ref"] == expected_ref
 
 
+def test_record_routing_events_persists_stable_reason_hash_for_each_route(tmp_path: Path) -> None:
+    db_url = f"sqlite:///{tmp_path / 'audit.db'}"
+    _seed_routing_state(db_url)
+    with LandscapeDB.from_url(db_url, create_tables=False) as db:
+        factory = RecorderFactory(db)
+        member = leader_token_for(db, RUN_ID).membership
+        factory.execution.record_routing_events(
+            STATE_ID,
+            [
+                RoutingSpec(edge_id=EDGE_ID, mode=RoutingMode.MOVE),
+                RoutingSpec(edge_id=EDGE_B_ID, mode=RoutingMode.MOVE),
+            ],
+            reason=REASON,
+            member_token=member,
+            work_item=claim_test_work_item(factory, member_token=member, token_id=TOKEN_ID, node_id=GATE_ID),
+        )
+        with db.read_only_connection() as conn:
+            statement = select(routing_events_table.c.reason_hash).where(routing_events_table.c.state_id == STATE_ID)
+            hashes = conn.execute(statement).scalars().all()
+
+    expected = stable_hash(REASON)
+    assert hashes == [expected, expected]
+
+
 def test_multi_then_single_is_refused_without_shrinking_decision(tmp_path: Path) -> None:
     """A complete two-route decision cannot be retried as one route."""
     db_url = f"sqlite:///{tmp_path / 'audit.db'}"
     payload_dir = tmp_path / "payloads"
-    _seed_routing_state(db_url)
+    _seed_routing_state(db_url, payload_dir)
     with LandscapeDB.from_url(db_url, create_tables=False) as db:
-        factory = RecorderFactory(db, payload_store=FilesystemPayloadStore(payload_dir))
+        factory = RecorderFactory(db, payload_store=_resume(db, payload_dir))
         routes = [
             RoutingSpec(edge_id=EDGE_ID, mode=RoutingMode.MOVE),
             RoutingSpec(edge_id=EDGE_B_ID, mode=RoutingMode.MOVE),
@@ -433,9 +529,9 @@ def test_single_then_multi_is_refused_without_extending_decision(tmp_path: Path)
     """A complete one-route decision cannot be extended by a fork retry."""
     db_url = f"sqlite:///{tmp_path / 'audit.db'}"
     payload_dir = tmp_path / "payloads"
-    _seed_routing_state(db_url)
+    _seed_routing_state(db_url, payload_dir)
     with LandscapeDB.from_url(db_url, create_tables=False) as db:
-        factory = RecorderFactory(db, payload_store=FilesystemPayloadStore(payload_dir))
+        factory = RecorderFactory(db, payload_store=_resume(db, payload_dir))
         original = factory.execution.record_routing_event(
             STATE_ID, EDGE_ID, RoutingMode.MOVE, reason=REASON, member_token=leader_token_for(db, RUN_ID).membership
         )
@@ -461,7 +557,6 @@ def test_single_then_multi_is_refused_without_extending_decision(tmp_path: Path)
 def test_spawned_single_group_race_has_one_complete_winner(tmp_path: Path, winner_kind: str) -> None:
     """SQLite write authority makes either preselected decision win wholly."""
     db_url = f"sqlite:///{tmp_path / 'audit.db'}"
-    payload_dir = tmp_path / "payloads"
     _seed_routing_state(db_url)
     loser_kind = "group" if winner_kind == "single" else "single"
     context = multiprocessing.get_context("spawn")
@@ -478,7 +573,6 @@ def test_spawned_single_group_race_has_one_complete_winner(tmp_path: Path, winne
         target=_record_decision_with_sqlite_lock_pause,
         args=(
             db_url,
-            str(payload_dir),
             winner_kind,
             True,
             winner_begin_attempted,
@@ -492,7 +586,6 @@ def test_spawned_single_group_race_has_one_complete_winner(tmp_path: Path, winne
         target=_record_decision_with_sqlite_lock_pause,
         args=(
             db_url,
-            str(payload_dir),
             loser_kind,
             False,
             loser_begin_attempted,
@@ -544,7 +637,6 @@ def test_spawned_single_group_race_has_one_complete_winner(tmp_path: Path, winne
 def test_spawned_cross_state_shared_group_has_one_durable_owner(tmp_path: Path) -> None:
     """SQLite write authority serializes ownership of an absent shared group."""
     db_url = f"sqlite:///{tmp_path / 'audit.db'}"
-    payload_dir = tmp_path / "payloads"
     _seed_routing_state(db_url)
     _seed_additional_routing_state(db_url)
     context = multiprocessing.get_context("spawn")
@@ -561,7 +653,6 @@ def test_spawned_cross_state_shared_group_has_one_durable_owner(tmp_path: Path) 
         target=_record_decision_with_sqlite_lock_pause,
         args=(
             db_url,
-            str(payload_dir),
             "state-first",
             True,
             winner_begin_attempted,
@@ -579,7 +670,6 @@ def test_spawned_cross_state_shared_group_has_one_durable_owner(tmp_path: Path) 
         target=_record_decision_with_sqlite_lock_pause,
         args=(
             db_url,
-            str(payload_dir),
             "state-second",
             False,
             loser_begin_attempted,
@@ -645,9 +735,8 @@ def test_spawned_cross_state_shared_group_has_one_durable_owner(tmp_path: Path) 
 def test_legacy_single_default_retry_returns_random_id_row(tmp_path: Path) -> None:
     """A pre-change single decision is retried without appending new IDs."""
     db_url = f"sqlite:///{tmp_path / 'audit.db'}"
-    payload_dir = tmp_path / "payloads"
     _seed_routing_state(db_url)
-    store = FilesystemPayloadStore(payload_dir)
+    store = MockPayloadStore()
     reason_ref = store.store(b'{"condition":"row[\'route\'] == \'accepted\'","result":"true"}')
     _insert_legacy_routing_group(
         db_url,
@@ -671,9 +760,8 @@ def test_legacy_single_default_retry_returns_random_id_row(tmp_path: Path) -> No
 def test_legacy_group_only_retry_returns_random_event_id_without_append(tmp_path: Path) -> None:
     """A caller-stable legacy group does not imply a deterministic event ID."""
     db_url = f"sqlite:///{tmp_path / 'audit.db'}"
-    payload_dir = tmp_path / "payloads"
     _seed_routing_state(db_url)
-    store = FilesystemPayloadStore(payload_dir)
+    store = MockPayloadStore()
     reason_ref = store.store(b'{"condition":"row[\'route\'] == \'accepted\'","result":"true"}')
     _insert_legacy_routing_group(
         db_url,
@@ -702,9 +790,8 @@ def test_legacy_group_only_retry_returns_random_event_id_without_append(tmp_path
 def test_default_retry_rejects_random_event_id_in_current_deterministic_group(tmp_path: Path) -> None:
     """A current deterministic group cannot silently bless a corrupt event ID."""
     db_url = f"sqlite:///{tmp_path / 'audit.db'}"
-    payload_dir = tmp_path / "payloads"
     _seed_routing_state(db_url)
-    store = FilesystemPayloadStore(payload_dir)
+    store = MockPayloadStore()
     reason_ref = store.store(b'{"condition":"row[\'route\'] == \'accepted\'","result":"true"}')
     deterministic_group_id = stable_hash({"kind": "routing_group", "state_id": STATE_ID})
     _insert_legacy_routing_group(
@@ -730,9 +817,8 @@ def test_default_retry_rejects_random_event_id_in_current_deterministic_group(tm
 def test_legacy_retry_with_explicit_event_id_remains_strict(tmp_path: Path) -> None:
     """An explicit event identity cannot alias a different durable legacy ID."""
     db_url = f"sqlite:///{tmp_path / 'audit.db'}"
-    payload_dir = tmp_path / "payloads"
     _seed_routing_state(db_url)
-    store = FilesystemPayloadStore(payload_dir)
+    store = MockPayloadStore()
     reason_ref = store.store(b'{"condition":"row[\'route\'] == \'accepted\'","result":"true"}')
     _insert_legacy_routing_group(
         db_url,
@@ -763,9 +849,8 @@ def test_legacy_retry_with_explicit_event_id_remains_strict(tmp_path: Path) -> N
 def test_legacy_multi_default_retry_returns_random_id_group(tmp_path: Path) -> None:
     """A pre-change fork is retried without appending deterministic IDs."""
     db_url = f"sqlite:///{tmp_path / 'audit.db'}"
-    payload_dir = tmp_path / "payloads"
     _seed_routing_state(db_url)
-    store = FilesystemPayloadStore(payload_dir)
+    store = MockPayloadStore()
     reason_ref = store.store(b'{"condition":"row[\'route\'] == \'accepted\'","result":"true"}')
     _insert_legacy_routing_group(
         db_url,
@@ -798,9 +883,8 @@ def test_legacy_multi_default_retry_returns_random_id_group(tmp_path: Path) -> N
 def test_multiple_legacy_groups_fail_closed_without_append(tmp_path: Path) -> None:
     """Ambiguous pre-change decision groups cannot be guessed or merged."""
     db_url = f"sqlite:///{tmp_path / 'audit.db'}"
-    payload_dir = tmp_path / "payloads"
     _seed_routing_state(db_url)
-    store = FilesystemPayloadStore(payload_dir)
+    store = MockPayloadStore()
     reason_ref = store.store(b'{"condition":"row[\'route\'] == \'accepted\'","result":"true"}')
     for index, edge_id in enumerate((EDGE_ID, EDGE_B_ID)):
         _insert_legacy_routing_group(
@@ -824,9 +908,8 @@ def test_multiple_legacy_groups_fail_closed_without_append(tmp_path: Path) -> No
 def test_mismatched_legacy_reason_ref_is_rejected_without_append(tmp_path: Path) -> None:
     """Store-first retry never bypasses a dangling legacy explanation ref."""
     db_url = f"sqlite:///{tmp_path / 'audit.db'}"
-    payload_dir = tmp_path / "payloads"
     _seed_routing_state(db_url)
-    store = FilesystemPayloadStore(payload_dir)
+    store = MockPayloadStore()
     _insert_legacy_routing_group(
         db_url,
         group_id="legacy-dangling-group",
@@ -853,7 +936,7 @@ def test_journal_captures_final_reason_ref_on_insert_without_update(tmp_path: Pa
     db_url = f"sqlite:///{tmp_path / 'audit.db'}"
     journal_path = tmp_path / "journal.jsonl"
     payload_dir = tmp_path / "payloads"
-    _seed_routing_state(db_url)
+    _seed_routing_state(db_url, payload_dir)
 
     with LandscapeDB.from_url(
         db_url,
@@ -861,7 +944,7 @@ def test_journal_captures_final_reason_ref_on_insert_without_update(tmp_path: Pa
         dump_to_jsonl=True,
         dump_to_jsonl_path=str(journal_path),
     ) as db:
-        factory = RecorderFactory(db, payload_store=FilesystemPayloadStore(payload_dir))
+        factory = RecorderFactory(db, payload_store=_resume(db, payload_dir))
         event = factory.execution.record_routing_event(
             STATE_ID, EDGE_ID, RoutingMode.MOVE, reason=REASON, member_token=leader_token_for(db, RUN_ID).membership
         )
@@ -880,18 +963,24 @@ def test_sqlite_backup_restore_preserves_exported_reason_and_retry_identity(tmp_
     source_db_path = tmp_path / "source.db"
     source_payload_dir = tmp_path / "source-payloads"
     db_url = f"sqlite:///{source_db_path}"
-    _seed_routing_state(db_url)
-    source_store = FilesystemPayloadStore(source_payload_dir)
+    _seed_routing_state(db_url, source_payload_dir)
+    backup_path = tmp_path / "audit.backup.db"
+    restored_payload_dir = tmp_path / "restored-payloads"
 
     with LandscapeDB.from_url(db_url, create_tables=False) as db:
-        event = RecorderFactory(db, payload_store=source_store).execution.record_routing_event(
+        factory = RecorderFactory(db, payload_store=_resume(db, source_payload_dir))
+        event = factory.execution.record_routing_event(
             STATE_ID,
             EDGE_ID,
             RoutingMode.MOVE,
             reason=REASON,
             member_token=leader_token_for(db, RUN_ID).membership,
         )
-        factory = RecorderFactory(db)
+        # A retry needs a live seat. Capture the matching DB and root before
+        # closing that seat, then compare exports after both runs finish.
+        with sqlite3.connect(source_db_path) as source, sqlite3.connect(backup_path) as backup:
+            source.backup(backup)
+        shutil.copytree(source_payload_dir, restored_payload_dir)
         _close_routed_token(factory, leader_coordination_token(factory, RUN_ID).membership)
         factory.run_lifecycle.complete_run(RunStatus.COMPLETED, coordination_token=leader_coordination_token(RecorderFactory(db), RUN_ID))
         source_export = [
@@ -900,27 +989,17 @@ def test_sqlite_backup_restore_preserves_exported_reason_and_retry_identity(tmp_
             if record["record_type"] == "routing_event"
         ]
 
-    backup_path = tmp_path / "audit.backup.db"
-    with sqlite3.connect(source_db_path) as source, sqlite3.connect(backup_path) as backup:
-        source.backup(backup)
-
     restored_db_path = tmp_path / "restored.db"
-    restored_payload_dir = tmp_path / "restored-payloads"
     shutil.copy2(backup_path, restored_db_path)
-    shutil.copytree(source_payload_dir, restored_payload_dir)
 
-    restored_store = FilesystemPayloadStore(restored_payload_dir)
     with LandscapeDB.from_url(f"sqlite:///{restored_db_path}", create_tables=False) as restored_db:
-        restored_export = [
-            record
-            for record in LandscapeExporter(restored_db, compartment_id="test-compartment").export_run(RUN_ID)
-            if record["record_type"] == "routing_event"
-        ]
-        assert restored_export == source_export
+        restored_store = _resume(restored_db, restored_payload_dir)
+        restored = RecorderFactory(restored_db, payload_store=restored_store)
         assert event.reason_ref is not None
+        restored_store.adopt(event.reason_ref)
         assert restored_store.retrieve(event.reason_ref) == b'{"condition":"row[\'route\'] == \'accepted\'","result":"true"}'
 
-        retried = RecorderFactory(restored_db, payload_store=restored_store).execution.record_routing_event(
+        retried = restored.execution.record_routing_event(
             STATE_ID,
             EDGE_ID,
             RoutingMode.MOVE,
@@ -931,6 +1010,15 @@ def test_sqlite_backup_restore_preserves_exported_reason_and_retry_identity(tmp_
         assert retried.reason_ref == event.reason_ref
         with restored_db.read_only_connection() as conn:
             assert len(conn.execute(select(routing_events_table)).all()) == 1
+        leader = leader_coordination_token(restored, RUN_ID)
+        _close_routed_token(restored, leader.membership)
+        restored.run_lifecycle.complete_run(RunStatus.COMPLETED, coordination_token=leader)
+        restored_export = [
+            record
+            for record in LandscapeExporter(restored_db, compartment_id="test-compartment").export_run(RUN_ID)
+            if record["record_type"] == "routing_event"
+        ]
+        assert restored_export == source_export
 
 
 def test_without_payload_store_records_hash_only(tmp_path: Path) -> None:

@@ -32,23 +32,28 @@ import copy
 import json
 from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Any, Final, Literal, cast
+from typing import Any, Final, Literal, TypedDict
 
-from pydantic import Field, field_validator, model_validator
+from pydantic import Field, JsonValue, field_validator, model_validator
 
 from elspeth.contracts import Determinism
+from elspeth.contracts.batch_runtime import TimeBoundedCall
 from elspeth.contracts.contexts import LifecycleContext, TransformContext
 from elspeth.contracts.contract_propagation import narrow_contract_to_output
 from elspeth.contracts.errors import FrameworkBugError, TransformErrorReason
+from elspeth.contracts.evidence_excerpt import evidence_count, evidence_field, evidence_fields, evidence_index, evidence_type, excerpt_text
+from elspeth.contracts.evidence_fields_complete import CompleteFields
 from elspeth.contracts.freeze import freeze_fields
 from elspeth.contracts.json_parser import check_json_depth
 from elspeth.contracts.payload_store import IntegrityError, PayloadNotFoundError
-from elspeth.contracts.plugin_assistance import PluginAssistance
+from elspeth.contracts.plugin_assistance import ComposerHint, PluginAssistance
 from elspeth.contracts.schema import FieldDefinition, SchemaConfig
 from elspeth.contracts.schema_contract import PipelineRow
 from elspeth.contracts.source_read_verification import MAX_JSON_DEPTH
+from elspeth.core.canonical import is_non_canonical_number
 from elspeth.plugins.infrastructure.base import BaseTransform
 from elspeth.plugins.infrastructure.config_base import NormalizedFieldMappingOption, TextEncoding, TransformDataConfig
+from elspeth.plugins.infrastructure.local_work import local_call_seconds
 from elspeth.plugins.infrastructure.results import TransformResult
 from elspeth.plugins.infrastructure.schema_factory import create_schema_from_config
 from elspeth.plugins.infrastructure.text_decoding import decoding_codec
@@ -294,13 +299,19 @@ class _ParsedJSON:
 
 
 class _BlobJSONParseError(Exception):
-    def __init__(self, reason: TransformErrorReason) -> None:
-        super().__init__(str(reason))
+    def __init__(
+        self, reason: TransformErrorReason, *, line_number: int | None = None, complete_fields: CompleteFields | None = None
+    ) -> None:
+        if line_number is not None:
+            reason["line_number"] = evidence_index(line_number)
+        super().__init__(reason["reason"])
         self.reason = reason
+        self.complete_fields = complete_fields
 
 
-def _json_error_reason(reason: str, **details: object) -> TransformErrorReason:
-    return cast(TransformErrorReason, {"reason": reason, **details})
+class _Origin(TypedDict, total=False):
+    field: str
+    blob_ref: str
 
 
 def _check_json_nesting(text: str, *, phase: str, line_number: int | None = None) -> None:
@@ -313,9 +324,9 @@ def _check_json_nesting(text: str, *, phase: str, line_number: int | None = None
     try:
         check_json_depth(text, max_depth=MAX_JSON_DEPTH)
     except ValueError as exc:
-        location = {} if line_number is None else {"line_number": line_number}
         raise _BlobJSONParseError(
-            _json_error_reason("invalid_json", error_type="nesting_too_deep", phase=phase, **location, error=str(exc))
+            TransformErrorReason(reason="invalid_json", error_type="nesting_too_deep", phase=phase, error=excerpt_text(str(exc))),
+            line_number=line_number,
         ) from exc
 
 
@@ -331,6 +342,71 @@ def _reject_non_finite_constant(constant: str) -> None:
     as bad input. The JSON sources reject them at parse time the same way.
     """
     raise _NonFiniteJSONConstantError(f"non-standard JSON constant {constant!r} is not allowed; use null, not NaN/Infinity")
+
+
+def _decode_json(text: str, *, line_number: int | None = None) -> JsonValue:
+    """Decode a document or one JSONL line, keeping its physical location."""
+    phase = "document" if line_number is None else "jsonl_line"
+    _check_json_nesting(text, phase=phase, line_number=line_number)
+    try:
+        decoded: JsonValue = json.loads(text, parse_constant=_reject_non_finite_constant)
+        return decoded
+    except _NonFiniteJSONConstantError as exc:
+        raise _BlobJSONParseError(
+            TransformErrorReason(reason="invalid_json", error_type="non_finite_constant", phase=phase, error=excerpt_text(str(exc))),
+            line_number=line_number,
+        ) from exc
+    except json.JSONDecodeError as exc:
+        raise _BlobJSONParseError(
+            TransformErrorReason(reason="invalid_json", phase=phase, error=excerpt_text(str(exc))),
+            line_number=exc.lineno if line_number is None else line_number,
+        ) from exc
+    except ValueError as exc:
+        # CPython's decimal integer conversion limit raises plain ValueError.
+        raise _BlobJSONParseError(
+            TransformErrorReason(
+                reason="invalid_json",
+                error_type="integer_digit_limit",
+                phase=phase,
+                error="JSON integer exceeds the decoder digit limit",
+            ),
+            line_number=line_number,
+        ) from exc
+
+
+def _check_projected_values(record: dict[str, JsonValue], *, record_number: int) -> None:
+    """Only emitted fields have to survive contract inference and audit hashing."""
+    pending: list[object] = list(record.values())
+    while pending:
+        value = pending.pop()
+        if type(value) is dict:
+            pending.extend(value.keys())
+            pending.extend(value.values())
+        elif type(value) is list:
+            pending.extend(value)
+        elif type(value) is str:
+            # JSON escapes can decode to unpaired surrogates even when the
+            # original blob was valid UTF-8. Nested keys are hashed too.
+            try:
+                value.encode("utf-8")
+            except UnicodeEncodeError as exc:
+                raise _BlobJSONParseError(
+                    TransformErrorReason(
+                        reason="invalid_json",
+                        error_type="unencodable_text",
+                        error="Projected JSON text cannot be encoded as UTF-8",
+                        row_number=evidence_index(record_number),
+                    )
+                ) from exc
+        elif type(value) in (int, float) and is_non_canonical_number(value):
+            raise _BlobJSONParseError(
+                TransformErrorReason(
+                    reason="invalid_json",
+                    error_type="number_out_of_range",
+                    error="Projected JSON number is outside the canonical range",
+                    row_number=evidence_index(record_number),
+                )
+            )
 
 
 def _is_payload_hash(value: str) -> bool:
@@ -382,7 +458,7 @@ def _build_blob_json_output_schema_config(schema_config: SchemaConfig, cfg: Blob
     )
 
 
-class BlobJSONExpand(BaseTransform):
+class BlobJSONExpand(BaseTransform, TimeBoundedCall):
     """Parse a JSON document and emit one output row per record."""
 
     # blob_ref_field / content_type_field / text_field are INPUT columns;
@@ -397,7 +473,7 @@ class BlobJSONExpand(BaseTransform):
     name = "blob_json_expand"
     determinism = Determinism.IO_READ
     plugin_version = "2.0.0"
-    source_file_hash: str | None = "sha256:7cf76c4cf5b55de5"
+    source_file_hash: str | None = "sha256:e87baf0e0191ae14"
     config_model = BlobJSONExpandConfig
     usage_when_to_use: str = (
         "Use when a row carries a JSON document — either a payload-store reference from blob_fetch or JSON text in a "
@@ -530,13 +606,28 @@ class BlobJSONExpand(BaseTransform):
                 issue_code=None,
                 summary="Expand a JSON document into one output row per record while preserving upstream fields and nested values.",
                 composer_hints=(
-                    "Use blob_json_expand after blob_fetch (source: blob) for a fetched JSON document, or source: field with "
-                    "text_field to parse JSON text already sitting in a row field.",
-                    "fields is required and lists the record keys to emit; each becomes a required output field typed 'any'.",
-                    "A nested array survives as a real list, so json_explode can be chained after this transform to fan out over it.",
-                    "With source: blob the format is inferred from the stored content type; set format explicitly for anything else, "
-                    "and format is always required with source: field.",
-                    "data_key selects a top-level object key holding the record array; omit it when the document's top level is the array.",
+                    ComposerHint(
+                        "Use blob_json_expand after blob_fetch (source: blob) for a fetched JSON document, or source: field with "
+                        "text_field to parse JSON text already sitting in a row field.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        "fields is required and lists the record keys to emit; each becomes a required output field typed 'any'.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        "A nested array survives as a real list, so json_explode can be chained after this transform to fan out over it.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        "With source: blob the format is inferred from the stored content type; set format explicitly for anything else, "
+                        "and format is always required with source: field.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        "data_key selects a top-level object key holding the record array; omit it when the document's top level is the array.",
+                        requires_tools=frozenset(),
+                    ),
                 ),
             )
         return None
@@ -598,6 +689,10 @@ class BlobJSONExpand(BaseTransform):
             raise FrameworkBugError("BlobJSONExpand requires payload_store — orchestrator must configure it before on_start().")
         self._payload_store = ctx.payload_store
 
+    @property
+    def longest_call_seconds(self) -> float:
+        return local_call_seconds(input_bytes=self._max_blob_bytes, output_rows=self._max_output_rows)
+
     def process(self, row: PipelineRow, ctx: TransformContext) -> TransformResult:
         del ctx
         base = row.to_dict()
@@ -607,12 +702,12 @@ class BlobJSONExpand(BaseTransform):
         # parse error's reason as well as into audit metadata; it stays empty
         # until the document is located, because a load failure already names
         # the field it failed on.
-        origin: dict[str, str] = {}
+        origin: _Origin = {}
         try:
             text, parse_format, origin = self._load_document(row)
             parsed = self._parse_json(text, parse_format=parse_format, base_fields=frozenset(base))
         except _BlobJSONParseError as exc:
-            return TransformResult.error(cast(TransformErrorReason, {**exc.reason, **origin}), retryable=False)
+            return TransformResult.error({**exc.reason, **origin}, retryable=False, complete_fields=exc.complete_fields)
 
         # Drop the consumed source document AFTER parsing, and after the
         # collision check has seen it: the emitted rows must not carry the whole
@@ -646,11 +741,11 @@ class BlobJSONExpand(BaseTransform):
             success_reason={
                 "action": "expanded_blob",
                 "fields_added": fields_added,
-                "metadata": {**origin, "source": self._source, "row_count": len(output_rows)},
+                "metadata": {**origin, "source": self._source, "row_count": evidence_count(len(output_rows))},
             },
         )
 
-    def _empty_document_result(self, *, origin: dict[str, str]) -> TransformResult:
+    def _empty_document_result(self, *, origin: _Origin) -> TransformResult:
         """Quarantine a document whose record array holds no records.
 
         Zero rows cannot be used for anything downstream, so an empty CONTAINER
@@ -660,38 +755,32 @@ class BlobJSONExpand(BaseTransform):
         emits one row like any other. Same call ``blob_csv_expand`` makes for an
         empty CSV (:351-360).
         """
-        return TransformResult.error(
-            cast(
-                TransformErrorReason,
-                {
-                    **origin,
-                    "reason": "invalid_input",
-                    "error_type": "empty_document",
-                    "error": "JSON document contained no records",
-                },
-            ),
-            retryable=False,
-        )
+        reason: TransformErrorReason = {
+            "reason": "invalid_input",
+            "error_type": "empty_document",
+            "error": "JSON document contained no records",
+        }
+        return TransformResult.error({**reason, **origin}, retryable=False)
 
-    def _load_document(self, row: PipelineRow) -> tuple[str, str, dict[str, str]]:
+    def _load_document(self, row: PipelineRow) -> tuple[str, str, _Origin]:
         """Locate this row's JSON text and the format to parse it with."""
         if self._source == "field":
             return self._load_field_text(row)
         return self._load_blob_text(row)
 
-    def _load_field_text(self, row: PipelineRow) -> tuple[str, str, dict[str, str]]:
+    def _load_field_text(self, row: PipelineRow) -> tuple[str, str, _Origin]:
         """Read JSON text straight from a row field. No payload store involved."""
         if not row.carries(self._text_field):
-            raise _BlobJSONParseError(_json_error_reason("missing_field", field=self._text_field))
+            raise _BlobJSONParseError(TransformErrorReason(reason="missing_field", field=evidence_field(self._text_field)))
         text = row.carried_value(self._text_field)
         if type(text) is not str:
             raise _BlobJSONParseError(
-                _json_error_reason(
-                    "type_mismatch",
-                    field=self._text_field,
-                    error=f"source='field' requires {self._text_field!r} to hold JSON text",
+                TransformErrorReason(
+                    reason="type_mismatch",
+                    field=evidence_field(self._text_field),
+                    error=f"source='field' requires {evidence_field(self._text_field)!r} to hold JSON text",
                     expected="str",
-                    actual=type(text).__name__,
+                    actual=evidence_type(text),
                 )
             )
         # `format` is mandatory on this arm (config validator), so it is set.
@@ -699,12 +788,12 @@ class BlobJSONExpand(BaseTransform):
             raise FrameworkBugError(
                 "BlobJSONExpand source='field' reached process() without a format — config validation should forbid it."
             )
-        return text, self._format, {"field": self._text_field}
+        return text, self._format, {"field": evidence_field(self._text_field)}
 
-    def _load_blob_text(self, row: PipelineRow) -> tuple[str, str, dict[str, str]]:
+    def _load_blob_text(self, row: PipelineRow) -> tuple[str, str, _Origin]:
         """Read bytes from the payload store and decode them."""
         if not row.carries(self._blob_ref_field):
-            raise _BlobJSONParseError(_json_error_reason("missing_field", field=self._blob_ref_field))
+            raise _BlobJSONParseError(TransformErrorReason(reason="missing_field", field=evidence_field(self._blob_ref_field)))
         blob_ref = row.carried_value(self._blob_ref_field)
         if type(blob_ref) is not str:
             # Routed, not raised: a wrong-typed ref is a fact about THIS row,
@@ -720,19 +809,18 @@ class BlobJSONExpand(BaseTransform):
             # TYPE only — the value itself is row content and must not reach
             # the audit trail.
             raise _BlobJSONParseError(
-                _json_error_reason(
-                    "invalid_input",
-                    field=self._blob_ref_field,
+                TransformErrorReason(
+                    reason="invalid_input",
+                    field=evidence_field(self._blob_ref_field),
                     error_type="non_string_ref",
-                    error=f"must be a string payload-store hash, got {type(blob_ref).__name__}",
+                    error=f"must be a string payload-store hash, got {evidence_type(blob_ref)}",
                 )
             )
-        origin: dict[str, str] = {"blob_ref": blob_ref, "field": self._blob_ref_field}
         if not _is_payload_hash(blob_ref):
             raise _BlobJSONParseError(
-                _json_error_reason(
-                    "invalid_input",
-                    field=self._blob_ref_field,
+                TransformErrorReason(
+                    reason="invalid_input",
+                    field=evidence_field(self._blob_ref_field),
                     error_type="invalid_blob_ref",
                     error="payload-store hash must be 64 lowercase hex characters",
                 )
@@ -757,16 +845,21 @@ class BlobJSONExpand(BaseTransform):
             raise
         except PayloadNotFoundError as exc:
             raise _BlobJSONParseError(
-                _json_error_reason("blob_not_found", field=self._blob_ref_field, blob_ref=blob_ref, error=str(exc))
+                TransformErrorReason(
+                    reason="blob_not_found",
+                    field=evidence_field(self._blob_ref_field),
+                    blob_ref=blob_ref,
+                    error=f"Payload not found: {blob_ref}",
+                )
             ) from exc
 
         if body is None:
             raise _BlobJSONParseError(
-                _json_error_reason(
-                    "blob_too_large",
-                    field=self._blob_ref_field,
+                TransformErrorReason(
+                    reason="blob_too_large",
+                    field=evidence_field(self._blob_ref_field),
                     blob_ref=blob_ref,
-                    max_blob_bytes=self._max_blob_bytes,
+                    max_blob_bytes=evidence_count(self._max_blob_bytes),
                 )
             )
 
@@ -774,10 +867,16 @@ class BlobJSONExpand(BaseTransform):
             text = body.decode(decoding_codec(self._encoding))
         except UnicodeDecodeError as exc:
             raise _BlobJSONParseError(
-                _json_error_reason("decode_failed", field=self._blob_ref_field, blob_ref=blob_ref, encoding=self._encoding, error=str(exc))
+                TransformErrorReason(
+                    reason="decode_failed",
+                    field=evidence_field(self._blob_ref_field),
+                    blob_ref=blob_ref,
+                    encoding=excerpt_text(self._encoding),
+                    error=excerpt_text(str(exc)),
+                )
             ) from exc
 
-        return text, resolved, origin
+        return text, resolved, {"blob_ref": blob_ref, "field": evidence_field(self._blob_ref_field)}
 
     def _resolve_blob_format(self, row: PipelineRow) -> str:
         """Infer the parse format from the stored content type, fail-closed."""
@@ -790,32 +889,32 @@ class BlobJSONExpand(BaseTransform):
         # than guessed at.
         if not row.carries(self._content_type_field):
             raise _BlobJSONParseError(
-                _json_error_reason(
-                    "unsupported_content_type",
-                    field=self._content_type_field,
+                TransformErrorReason(
+                    reason="unsupported_content_type",
+                    field=evidence_field(self._content_type_field),
                     error=f"no content type on the row to infer the parse format from — set the 'format' option on {self.name}",
                 )
             )
         content_type = row.carried_value(self._content_type_field)
         if type(content_type) is not str:
             raise _BlobJSONParseError(
-                _json_error_reason(
-                    "unsupported_content_type",
-                    field=self._content_type_field,
+                TransformErrorReason(
+                    reason="unsupported_content_type",
+                    field=evidence_field(self._content_type_field),
                     error=f"content type must be a string to infer the parse format — set the 'format' option on {self.name}",
                     expected="str",
-                    actual=type(content_type).__name__,
+                    actual=evidence_type(content_type),
                 )
             )
         normalized = content_type.split(";", 1)[0].strip().lower()
         if normalized not in _FORMAT_BY_CONTENT_TYPE:
             raise _BlobJSONParseError(
-                _json_error_reason(
-                    "unsupported_content_type",
-                    field=self._content_type_field,
-                    content_type=content_type,
+                TransformErrorReason(
+                    reason="unsupported_content_type",
+                    field=evidence_field(self._content_type_field),
+                    content_type=excerpt_text(content_type),
                     error=(
-                        f"content type {normalized!r} does not identify a JSON format "
+                        f"content type {excerpt_text(normalized)!r} does not identify a JSON format "
                         f"(recognised: {sorted(_FORMAT_BY_CONTENT_TYPE)}) — set the 'format' option on {self.name}"
                     ),
                 )
@@ -827,23 +926,22 @@ class BlobJSONExpand(BaseTransform):
 
         if len(elements) > self._max_output_rows:
             raise _BlobJSONParseError(
-                _json_error_reason(
-                    "too_many_rows",
-                    row_count=len(elements),
-                    max_output_rows=self._max_output_rows,
+                TransformErrorReason(
+                    reason="too_many_rows",
+                    row_count=evidence_count(len(elements)),
+                    max_output_rows=evidence_count(self._max_output_rows),
                 )
             )
 
-        collisions = sorted(base_fields & set(self._fields))
-        if self._include_record_index and self._record_index_field in base_fields:
-            collisions.append(self._record_index_field)
-        if collisions:
+        collisions = CompleteFields.collisions(declared=self.declared_output_fields, available=base_fields)
+        if collisions is not None:
             raise _BlobJSONParseError(
-                _json_error_reason(
-                    "field_collision",
-                    fields=sorted(set(collisions)),
+                TransformErrorReason(
+                    reason="field_collision",
+                    fields=list(collisions.names),
                     error="JSON output fields collide with existing input fields",
-                )
+                ),
+                complete_fields=collisions,
             )
 
         records = tuple(self._project_record(element, record_number=index + 1) for index, element in enumerate(elements))
@@ -854,8 +952,8 @@ class BlobJSONExpand(BaseTransform):
         if parse_format == "jsonl":
             if self._data_key is not None:
                 raise _BlobJSONParseError(
-                    _json_error_reason(
-                        "invalid_input",
+                    TransformErrorReason(
+                        reason="invalid_input",
                         error_type="data_key_with_jsonl",
                         error=(
                             "data_key selects a key from a JSON object root, and JSONL has none — the content type "
@@ -872,58 +970,38 @@ class BlobJSONExpand(BaseTransform):
                 line = raw_line.removesuffix("\r")
                 if not line.strip():
                     continue
-                _check_json_nesting(line, phase="jsonl_line", line_number=line_number)
-                try:
-                    elements.append(json.loads(line, parse_constant=_reject_non_finite_constant))
-                except _NonFiniteJSONConstantError as exc:
-                    raise _BlobJSONParseError(
-                        _json_error_reason(
-                            "invalid_json", error_type="non_finite_constant", phase="jsonl_line", line_number=line_number, error=str(exc)
-                        )
-                    ) from exc
-                except json.JSONDecodeError as exc:
-                    raise _BlobJSONParseError(
-                        _json_error_reason("invalid_json", phase="jsonl_line", line_number=line_number, error=str(exc))
-                    ) from exc
+                elements.append(_decode_json(line, line_number=line_number))
             return tuple(elements)
 
-        _check_json_nesting(text, phase="document")
-        try:
-            document = json.loads(text, parse_constant=_reject_non_finite_constant)
-        except _NonFiniteJSONConstantError as exc:
-            raise _BlobJSONParseError(
-                _json_error_reason("invalid_json", error_type="non_finite_constant", phase="document", error=str(exc))
-            ) from exc
-        except json.JSONDecodeError as exc:
-            raise _BlobJSONParseError(_json_error_reason("invalid_json", phase="document", line_number=exc.lineno, error=str(exc))) from exc
+        document = _decode_json(text)
 
         if self._data_key is not None:
             if type(document) is not dict:
                 raise _BlobJSONParseError(
-                    _json_error_reason(
-                        "invalid_input",
+                    TransformErrorReason(
+                        reason="invalid_input",
                         error_type="data_key_root_not_object",
-                        error=f"cannot extract data_key {self._data_key!r}: expected a JSON object at the top level",
+                        error=f"cannot extract data_key {excerpt_text(self._data_key)!r}: expected a JSON object at the top level",
                         expected="object",
-                        actual=type(document).__name__,
+                        actual=evidence_type(document),
                     )
                 )
             if self._data_key not in document:
                 raise _BlobJSONParseError(
-                    _json_error_reason(
-                        "invalid_input",
+                    TransformErrorReason(
+                        reason="invalid_input",
                         error_type="data_key_not_found",
                         # The object's own keys are row data (they are not
                         # emitted as field names): never listed in the reason.
-                        error=f"data_key {self._data_key!r} not found in the JSON object",
+                        error=f"data_key {excerpt_text(self._data_key)!r} not found in the JSON object",
                     )
                 )
             document = document[self._data_key]
 
         if type(document) is not list:
             raise _BlobJSONParseError(
-                _json_error_reason(
-                    "invalid_input",
+                TransformErrorReason(
+                    reason="invalid_input",
                     error_type="records_not_array",
                     error=(
                         "data_key did not select a JSON array"
@@ -931,7 +1009,7 @@ class BlobJSONExpand(BaseTransform):
                         else "the document's top level is not a JSON array"
                     ),
                     expected="array",
-                    actual=type(document).__name__,
+                    actual=evidence_type(document),
                 )
             )
         return tuple(document)
@@ -947,13 +1025,13 @@ class BlobJSONExpand(BaseTransform):
         """
         if type(element) is not dict:
             raise _BlobJSONParseError(
-                _json_error_reason(
-                    "invalid_input",
+                TransformErrorReason(
+                    reason="invalid_input",
                     error_type="record_not_object",
                     error="every element of the record array must be a JSON object",
-                    row_number=record_number,
+                    row_number=evidence_index(record_number),
                     expected="object",
-                    actual=type(element).__name__,
+                    actual=evidence_type(element),
                 )
             )
 
@@ -961,44 +1039,56 @@ class BlobJSONExpand(BaseTransform):
         for key, value in element.items():
             if type(key) is not str:
                 raise _BlobJSONParseError(
-                    _json_error_reason(
-                        "invalid_input",
+                    TransformErrorReason(
+                        reason="invalid_input",
                         error_type="record_key_not_string",
                         error="record keys must be strings",
-                        row_number=record_number,
-                        actual=type(key).__name__,
+                        row_number=evidence_index(record_number),
+                        actual=evidence_type(key),
                     )
                 )
             try:
                 candidate = normalize_field_name(key)
             except ExternalHeaderError as exc:
                 raise _BlobJSONParseError(
-                    _json_error_reason("invalid_input", error_type="record_key_unnormalizable", error=str(exc), row_number=record_number)
+                    TransformErrorReason(
+                        reason="invalid_input",
+                        error_type="record_key_unnormalizable",
+                        error="Record key cannot be normalized to a field name",
+                        row_number=evidence_index(record_number),
+                    )
                 ) from exc
             final_name = self._field_mapping[candidate] if self._field_mapping and candidate in self._field_mapping else candidate
             if final_name in normalized:
+                label = evidence_field(final_name)
                 raise _BlobJSONParseError(
-                    _json_error_reason(
-                        "field_collision",
-                        fields=[final_name],
-                        error=f"two record keys normalize to {final_name!r}",
-                        row_number=record_number,
+                    TransformErrorReason(
+                        reason="field_collision",
+                        fields=[final_name] if final_name in self._fields else [label],
+                        error=f"two record keys normalize to {label!r}",
+                        row_number=evidence_index(record_number),
                     )
                 )
             normalized[final_name] = value
 
-        missing = [name for name in self._fields if name not in normalized]
-        if missing:
+        missing = CompleteFields.missing(declared=self._fields, available=frozenset(normalized))
+        if missing is not None:
+            available = evidence_fields(sorted(normalized))
             raise _BlobJSONParseError(
-                _json_error_reason(
-                    "missing_field",
-                    fields=missing,
+                TransformErrorReason(
+                    reason="missing_field",
+                    fields=list(missing.names),
                     error="record does not carry every field declared in fields",
-                    row_number=record_number,
-                    available_fields=sorted(normalized),
-                )
+                    row_number=evidence_index(record_number),
+                    available_fields=available["fields"],
+                    available_fields_count=available["fields_count"],
+                    available_fields_omitted=available["fields_omitted"],
+                ),
+                complete_fields=missing,
             )
-        return {name: normalized[name] for name in self._fields}
+        projected = {name: normalized[name] for name in self._fields}
+        _check_projected_values(projected, record_number=record_number)
+        return projected
 
     def close(self) -> None:
         pass

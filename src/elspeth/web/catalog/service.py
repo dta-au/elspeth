@@ -6,9 +6,10 @@ from collections.abc import Mapping, Sequence
 from inspect import cleandoc
 from typing import Any, cast
 
-from pydantic import BaseModel
+from pydantic import BaseModel, JsonValue
 
 from elspeth.contracts.enums import AuditCharacteristic, DerivedAuditCharacteristics, Determinism
+from elspeth.contracts.plugin_assistance import ComposerHint
 from elspeth.contracts.plugin_protocols import SinkProtocol, SourceProtocol, TransformProtocol
 from elspeth.core.secrets import is_secret_field
 from elspeth.plugins.infrastructure.discovery import get_plugin_description
@@ -42,6 +43,7 @@ from elspeth.web.catalog.schemas import (
     PluginSecretRequirement,
     PluginSummary,
 )
+from elspeth.web.composer.hint_requirements import validate_hint_requirements
 
 # A plugin class the catalog can introspect. Narrower than bare ``type`` so
 # the attribute access on ``plugin_cls.name`` / ``plugin_cls.get_config_schema()``
@@ -266,7 +268,7 @@ class CatalogServiceImpl:
         plugin_name: str,
         tool_name: str,
         config_snapshot: Mapping[str, object],
-    ) -> tuple[str, ...]:
+    ) -> tuple[ComposerHint, ...]:
         """Dispatch postscript-hint resolution to the plugin's classmethod.
 
         ``_get_plugin_class`` raises ``ValueError`` for unknown plugins;
@@ -274,10 +276,11 @@ class CatalogServiceImpl:
         ``get_schema``.
         """
         plugin_cls = self._get_plugin_class(plugin_type, plugin_name)
-        return plugin_cls.get_post_call_hints(
+        hints = plugin_cls.get_post_call_hints(
             tool_name=tool_name,
             config_snapshot=config_snapshot,
         )
+        return validate_hint_requirements(hints)
 
     # -- Private helpers --
 
@@ -308,7 +311,7 @@ class CatalogServiceImpl:
             plugin_type=plugin_type,
             description=description,
             json_schema=json_schema,
-            knob_schema=cast(dict[str, Any], knob_schema),
+            knob_schema=cast(dict[str, JsonValue], knob_schema),
             usage_when_not_to_use=plugin_cls.usage_when_not_to_use,
             composer_hints=self._discovery_composer_hints(plugin_cls),
             secret_requirements=self._secret_requirements(plugin_cls, schema=json_schema),
@@ -328,7 +331,7 @@ class CatalogServiceImpl:
             return ("transform", "passthrough")
         return ("transform",)
 
-    def _discovery_composer_hints(self, plugin_cls: PluginClass) -> tuple[str, ...]:
+    def _discovery_composer_hints(self, plugin_cls: PluginClass) -> tuple[ComposerHint, ...]:
         """Pull discovery-time composer_hints from a plugin's assistance hook.
 
         Calls ``plugin_cls.get_agent_assistance(issue_code=None)`` and
@@ -343,7 +346,8 @@ class CatalogServiceImpl:
         assistance = plugin_cls.get_agent_assistance(issue_code=None)
         if assistance is None:
             return ()
-        return assistance.composer_hints
+
+        return validate_hint_requirements(assistance.composer_hints)
 
     def _knob_schema(self, plugin_cls: PluginClass, *, plugin_type: PluginKind, name: str) -> KnobSchema:
         try:

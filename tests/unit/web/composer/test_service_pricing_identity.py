@@ -8,12 +8,14 @@ from unittest.mock import MagicMock
 import pytest
 from litellm import ModelResponse, Usage
 
+from elspeth.contracts.composer_messages import UserMessage
 from elspeth.web.catalog.protocol import CatalogService
 from elspeth.web.composer import provider_gateway
 from elspeth.web.composer.audit import BufferingRecorder, llm_call_audit_envelope
 from elspeth.web.composer.service import ComposerServiceImpl
 from elspeth.web.config import WebSettings
 from elspeth.web.credential_guard import CredentialMaterialRefused
+from tests.unit.web.composer._advisor_request_builders import advisor_request
 
 
 @pytest.mark.asyncio
@@ -48,13 +50,11 @@ async def test_direct_service_call_uses_role_pricing_identity(tmp_path: Path, mo
     monkeypatch.setattr(provider_gateway, "_litellm_acompletion", complete)
     recorder = BufferingRecorder()
     if surface == "advisor":
-        await service._advisor_checkpoint._call_advisor_with_audit(
-            {"trigger": "reactive", "problem_summary": "stuck", "recent_errors": [], "attempted_actions": []}, recorder=recorder
-        )
+        await service._advisor_checkpoint._call_advisor_with_audit(advisor_request(problem_summary="stuck"), recorder=recorder)
     elif surface == "text":
-        await service._provider_gateway._call_text_llm_with_audit([{"role": "user", "content": "Explain."}], timeout=5.0, recorder=recorder)
+        await service._provider_gateway._call_text_llm_with_audit([UserMessage("Explain.")], timeout=5.0, recorder=recorder)
     else:
-        await service._provider_gateway._call_llm_with_audit([{"role": "user", "content": "Explain."}], [], timeout=5.0, recorder=recorder)
+        await service._provider_gateway._call_llm_with_audit([UserMessage("Explain.")], [], timeout=5.0, recorder=recorder)
     routing_model = "openai/advisor-datazone" if surface == "advisor" else "openai/primary-datazone"
     assert len(requests) == 1
     assert requests[0]["model"] == routing_model
@@ -108,18 +108,18 @@ async def test_malformed_completion_withholds_reasoning_before_audit(
     with pytest.raises(provider_gateway._MalformedLLMResponseError):
         if surface == "advisor":
             await service._advisor_checkpoint._call_advisor_with_audit(
-                {"trigger": "reactive", "problem_summary": "stuck", "recent_errors": [], "attempted_actions": []},
+                advisor_request(problem_summary="stuck"),
                 recorder=recorder,
             )
         elif surface == "text":
             await service._provider_gateway._call_text_llm_with_audit(
-                [{"role": "user", "content": "Explain."}],
+                [UserMessage("Explain.")],
                 timeout=5.0,
                 recorder=recorder,
             )
         else:
             await service._provider_gateway._call_llm_with_audit(
-                [{"role": "user", "content": "Explain."}],
+                [UserMessage("Explain.")],
                 [],
                 timeout=5.0,
                 recorder=recorder,
@@ -134,7 +134,7 @@ async def test_malformed_completion_withholds_reasoning_before_audit(
         {
             "surface": "composer_advisor_response" if surface == "advisor" else "composer_provider_response",
             "category": "token_shape",
-            "detector_version": "2",
+            "detector_version": "3",
             "field_class": "reasoning_content",
         }
     ]
@@ -190,7 +190,7 @@ async def test_diagnostics_malformed_response_credential_metadata_is_refused_bef
 
     with pytest.raises(CredentialMaterialRefused) as caught:
         await service._provider_gateway._call_text_llm_with_audit(
-            [{"role": "user", "content": "Explain."}],
+            [UserMessage("Explain.")],
             timeout=5.0,
             recorder=recorder,
         )
@@ -238,7 +238,7 @@ async def test_diagnostics_malformed_response_preserves_ordinary_metadata(
 
     with pytest.raises(provider_gateway._MalformedLLMResponseError):
         await service._provider_gateway._call_text_llm_with_audit(
-            [{"role": "user", "content": "Explain."}],
+            [UserMessage("Explain.")],
             timeout=5.0,
             recorder=recorder,
         )
@@ -280,7 +280,7 @@ async def test_advisor_missing_choices_metadata_keeps_terminal_audit_value_free(
 
     monkeypatch.setattr(provider_gateway, "_litellm_acompletion", complete)
     recorder = BufferingRecorder()
-    arguments = {"trigger": "reactive", "problem_summary": "stuck", "recent_errors": [], "attempted_actions": []}
+    arguments = advisor_request(problem_summary="stuck")
 
     if credential_request_id:
         with pytest.raises(CredentialMaterialRefused):

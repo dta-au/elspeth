@@ -11,6 +11,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { act, fireEvent, render, screen, within } from "@testing-library/react";
 
+import { SUGGESTION_TOO_LONG } from "@/lib/messageLength";
 import type { CompositionProposal, ValidationEntryDTO } from "@/types/index";
 
 import { DecisionPanel, DecisionPanelLiveRegion, blockedVerbsSentence, decisionAnnounceText } from "./DecisionPanel";
@@ -215,6 +216,16 @@ describe("DecisionPanel", () => {
     expect(screen.getByRole("status")).toHaveTextContent("Connecting to the composer…");
     fireEvent.click(apply);
     expect(handlers.onApplySuggestion).not.toHaveBeenCalled();
+  });
+
+  it.each([[9_000, false], [10_000, true]])("offers Apply only where its whole request can be sent (%s)", (length, closed) => {
+    const suggestion = { ...S1, message: "m".repeat(length) };
+    const { handlers } = renderPanel({ rows: [{ ...suggestionRow, suggestion }], count: 1 });
+    const apply = screen.getByRole("button", { name: /^Apply optional suggestion/ });
+    expect(apply).toHaveProperty("disabled", closed);
+    expect(screen.queryAllByText(SUGGESTION_TOO_LONG)).toHaveLength(closed ? 1 : 0);
+    fireEvent.click(apply);
+    expect(handlers.onApplySuggestion).toHaveBeenCalledTimes(closed ? 0 : 1);
   });
 
   it("relabels only the Apply that started the compose (L10)", () => {

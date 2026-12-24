@@ -3,12 +3,12 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from hashlib import sha256
-from typing import Any, Final
+from typing import TYPE_CHECKING, Any, Final
 
-from sqlalchemy import Row, select
+from sqlalchemy import Column, Row, select
 from sqlalchemy.dialects.postgresql import insert as postgresql_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.engine import Connection
@@ -18,6 +18,7 @@ from elspeth.contracts.audit import SinkEffect
 from elspeth.contracts.audit_export import C, H, final_manifest_identity_payload, hash_final_manifest_identity_payload
 from elspeth.contracts.coordination import DEFAULT_RUN_LIVENESS_WINDOW_SECONDS, CoordinationToken
 from elspeth.contracts.enums import NodeStateStatus, RunStatus
+from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.freeze import freeze_fields
 from elspeth.contracts.hashing import canonical_json
 from elspeth.contracts.sink_effects import (
@@ -32,6 +33,8 @@ from elspeth.contracts.sink_effects import (
 from elspeth.core.landscape.bind_budget import bind_budget_chunks
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.database_clock import read_landscape_transaction_time
+from elspeth.core.landscape.execution.result_payloads import SinkMemberPayload, SinkPayloads
+from elspeth.core.landscape.execution.sink_effect_identity import EMPTY_TARGET_JSON
 from elspeth.core.landscape.model_loaders import SinkEffectLoader
 from elspeth.core.landscape.run_coordination_repository import fenced_leader_transaction
 from elspeth.core.landscape.schema import (
@@ -47,13 +50,16 @@ from elspeth.core.landscape.schema import (
     tokens_table,
 )
 
+if TYPE_CHECKING:
+    from elspeth.contracts.payload_store import PayloadStore
+
+
 _LOWER_HEX_64: Final = re.compile(r"[0-9a-f]{64}\Z")
 
 # IN-clause chunk size for token-id reads — stays under SQLite's default
 # 999 bound-parameter ceiling with headroom for the fixed predicates
 # (same convention as node_states.py and data_flow/outcomes.py).
 _TOKEN_ID_CHUNK_SIZE = 500
-_EMPTY_TARGET_JSON: Final = "{}"
 
 
 @dataclass(frozen=True, slots=True)
@@ -93,6 +99,10 @@ class _PipelineWitness:
 
     def __post_init__(self) -> None:
         freeze_fields(self, "state_ids_by_token")
+
+
+def _member_payloads(bindings: Iterable[Row[Any]]) -> list[SinkMemberPayload]:
+    return [SinkMemberPayload(row.effect_id, row.ordinal, row.member_effect_id, row.payload_hash) for row in bindings]
 
 
 def _labeled_hash(tag: str, payload: object) -> str:
@@ -144,7 +154,6 @@ def _pipeline_identity(request: SinkEffectReservationRequest, members: Sequence[
         "sink-effect-stream-v1",
         {
             "requested_target_hash": request.requested_target_hash,
-            "role": request.role.value,
             "run_id": request.run_id,
             "sink_node_id": request.sink_node_id,
         },
@@ -198,7 +207,6 @@ def _export_identity(request: SinkEffectReservationRequest, snapshot: Row[Any]) 
         "sink-effect-stream-v1",
         {
             "requested_target_hash": request.requested_target_hash,
-            "role": request.role.value,
             "run_id": request.run_id,
             "sink_node_id": request.sink_node_id,
         },
@@ -248,7 +256,7 @@ def _effect_row_values(
         "group_payload_hash": identity.group_payload_hash,
         "artifact_id": identity.artifact_id,
         "artifact_idempotency_key": identity.artifact_idempotency_key,
-        "target_json": _EMPTY_TARGET_JSON,
+        "target_json": EMPTY_TARGET_JSON,
         "inspection_mode": None,
         "inspection_attempt_id": None,
         "plan_json": None,
@@ -283,9 +291,10 @@ def _unsupported_backend(conn: Connection) -> RuntimeError:
 class SinkEffectReservation:
     """Token-first transaction coordinator for sink-effect reservation."""
 
-    def __init__(self, db: LandscapeDB, *, effect_loader: SinkEffectLoader) -> None:
+    def __init__(self, db: LandscapeDB, *, effect_loader: SinkEffectLoader, payload_store: PayloadStore | None = None) -> None:
         self._db = db
         self._effect_loader = effect_loader
+        self._payload_store = payload_store
 
     def reserve(
         self,
@@ -308,6 +317,16 @@ class SinkEffectReservation:
             return self._reserve_export(request, coordination_token=coordination_token)
 
         witness = self._resolve_pipeline_witness(request)
+        with self._db.read_only_connection() as conn:
+            prior = self._member_bindings(conn, request, tuple(witness.state_ids_by_token))
+            self._validate_existing_members(request, prior)
+        payloads = SinkPayloads.acquire(
+            self._db,
+            self._payload_store,
+            coordination_token,
+            request,
+            existing=frozenset(row.payload_hash for row in prior.values()),
+        )
         with fenced_leader_transaction(
             self._db.engine,
             token=coordination_token,
@@ -315,7 +334,7 @@ class SinkEffectReservation:
             verb="reserve",
         ) as conn:
             self._lock_and_validate_pipeline_witness(conn, request, witness)
-            return self._reserve_pipeline_locked(conn, request, coordination_token=coordination_token)
+            return self._reserve_pipeline_locked(conn, request, coordination_token=coordination_token, payloads=payloads)
 
     def _resolve_pipeline_witness(self, request: SinkEffectReservationRequest) -> _PipelineWitness:
         token_ids = tuple(member.token_id for member in request.members)
@@ -350,23 +369,20 @@ class SinkEffectReservation:
 
         pid = self._backend_pid(conn)
         token_ids = tuple(sorted(member.token_id for member in request.members))
+        self._lock_in_order(conn, tokens_table.c.token_id, token_ids, what="member token")
         for locked_count, token_id in enumerate(token_ids, start=1):
-            row = conn.execute(select(tokens_table).where(tokens_table.c.token_id == token_id).with_for_update()).fetchone()
-            if row is None:
-                raise ValueError(f"sink effect member token {token_id!r} disappeared")
-            self._after_token_lock(pid, locked_count, row.token_id)
+            self._after_token_lock(pid, locked_count, token_id)
 
         token_rows = self._token_rows_with_ingest_sequence(conn, token_ids)
         self._validate_token_rows(request, token_rows)
 
         state_ids = tuple(sorted(set(witness.state_ids_by_token.values())))
-        locked_states: list[Row[Any]] = []
+        states = node_states_table.c
+        locked_states = self._lock_in_order(
+            conn, states.state_id, state_ids, states.token_id, states.run_id, states.node_id, states.input_hash, what="current state"
+        )
         for locked_count, state_id in enumerate(state_ids, start=1):
-            row = conn.execute(select(node_states_table).where(node_states_table.c.state_id == state_id).with_for_update()).fetchone()
-            if row is None:
-                raise ValueError(f"sink effect current state {state_id!r} disappeared")
-            locked_states.append(row)
-            self._after_state_lock(pid, locked_count, row.state_id)
+            self._after_state_lock(pid, locked_count, state_id)
 
         current = self._current_state_ids(conn, request, token_ids)
         if current != witness.state_ids_by_token:
@@ -379,6 +395,24 @@ class SinkEffectReservation:
             if row.run_id != request.run_id or row.node_id != request.sink_node_id or row.input_hash != member.payload_hash:
                 raise ValueError("sink effect current-state witness is divergent")
         self._after_witness_locks(pid, token_ids, state_ids)
+
+    @staticmethod
+    def _lock_in_order(conn: Connection, key: Column[str], ids: Sequence[str], *facts: Column[str], what: str) -> list[Row[Any]]:
+        """Lock the rows of these ascending ids in that order, a page at a time, and read the facts of each locked row.
+
+        PostgreSQL locks the rows of one statement in the order it returns
+        them, so the order is that of a statement for each row. The outcome
+        and finalization owners lock their token pages with the same ORDER BY.
+        """
+        locked: list[Row[Any]] = []
+        for offset in range(0, len(ids), _TOKEN_ID_CHUNK_SIZE):
+            page = tuple(ids[offset : offset + _TOKEN_ID_CHUNK_SIZE])
+            rows = conn.execute(select(key, *facts).where(key.in_(page)).order_by(key).with_for_update()).all()
+            missing = sorted(set(page) - {row[0] for row in rows})
+            if missing:
+                raise ValueError(f"sink effect {what} {missing[0]!r} disappeared")
+            locked.extend(rows)
+        return locked
 
     @staticmethod
     def _token_rows_with_ingest_sequence(conn: Connection, token_ids: Sequence[str]) -> list[Row[Any]]:
@@ -479,6 +513,7 @@ class SinkEffectReservation:
         request: SinkEffectReservationRequest,
         *,
         coordination_token: CoordinationToken,
+        payloads: SinkPayloads | None,
     ) -> SinkEffectReservationResult:
         token_ids = tuple(member.token_id for member in request.members)
         bindings = self._member_bindings(conn, request, token_ids)
@@ -501,6 +536,8 @@ class SinkEffectReservation:
         # durable member field. Membership is never rewritten to fit rebatching.
         bindings = self._member_bindings(conn, request, token_ids)
         self._validate_existing_members(request, bindings)
+        if payloads is not None:
+            payloads.publish_on(conn, _member_payloads(bindings.values()), prior=True)
         unbound = tuple(member for member in request.members if member.token_id not in bindings)
         finalized, opened = self._partition_effects(effects)
         if not unbound:
@@ -527,6 +564,12 @@ class SinkEffectReservation:
         if not inserted:
             # Token locks make this reachable only after an independently
             # committed exact winner. Treat it as existing open/final work.
+            if payloads is not None:
+                winners = self._member_bindings(conn, request, tuple(member.token_id for member in unbound))
+                self._validate_existing_members(request, winners)
+                if len(winners) != len(unbound) or any(row.effect_id != effect.effect_id for row in winners.values()):
+                    raise AuditIntegrityError("Missing sink payload membership for a committed winner")
+                payloads.publish_on(conn, _member_payloads(winners.values()), prior=True)
             category = (effect.effect_id,)
             if effect.state is SinkEffectState.FINALIZED:
                 return SinkEffectReservationResult(tuple(sorted(set(finalized) | set(category))), opened, None)
@@ -534,6 +577,15 @@ class SinkEffectReservation:
 
         self._insert_members(conn, request, identity)
         self._insert_or_compare_operation(conn, request, effect)
+        if payloads is not None:
+            payloads.publish_on(
+                conn,
+                [
+                    SinkMemberPayload(effect.effect_id, member.ordinal, member.member_effect_id, member.payload_hash)
+                    for member in identity.members
+                ],
+                prior=False,
+            )
         if stream is not None:
             assert sequence is not None
             result = conn.execute(
@@ -676,6 +728,14 @@ class SinkEffectReservation:
         *,
         create: bool,
     ) -> Row[Any] | None:
+        """Lock the one stream of this output in this run.
+
+        The stream orders every effect that replaces the output's target,
+        whatever role its rows have. An output that is both a normal target
+        and another output's fallback has one file, so each effect must
+        build on the last one of either role; the role is recorded on the
+        effect and on its members.
+        """
         if not request.replacing_target:
             return None
         if create:
@@ -688,7 +748,6 @@ class SinkEffectReservation:
                 "stream_id": stream_id,
                 "run_id": request.run_id,
                 "sink_node_id": request.sink_node_id,
-                "role": request.role.value,
                 "requested_target_hash": request.requested_target_hash,
                 "resolved_target": None,
                 "next_sequence": 0,
@@ -696,7 +755,7 @@ class SinkEffectReservation:
                 "head_effect_id": None,
                 "head_descriptor_hash": None,
             }
-            natural_key = ["run_id", "sink_node_id", "role", "requested_target_hash"]
+            natural_key = ["run_id", "sink_node_id", "requested_target_hash"]
             if conn.dialect.name == "sqlite":
                 conn.execute(sqlite_insert(sink_effect_streams_table).values(**values).on_conflict_do_nothing(index_elements=natural_key))
             elif conn.dialect.name == "postgresql":
@@ -710,7 +769,6 @@ class SinkEffectReservation:
             .where(
                 sink_effect_streams_table.c.run_id == request.run_id,
                 sink_effect_streams_table.c.sink_node_id == request.sink_node_id,
-                sink_effect_streams_table.c.role == request.role.value,
                 sink_effect_streams_table.c.requested_target_hash == request.requested_target_hash,
             )
             .with_for_update()
@@ -874,7 +932,7 @@ class SinkEffectReservation:
         )
         if any(observed != expected for observed, expected in immutable_fields):
             raise ValueError("sink effect identity winner is divergent")
-        if inserted and row.target_json != _EMPTY_TARGET_JSON:
+        if inserted and row.target_json != EMPTY_TARGET_JSON:
             raise ValueError("new sink effect did not preserve its empty target sentinel")
         return inserted, self._effect_loader.load(row)
 
@@ -914,9 +972,21 @@ class SinkEffectReservation:
             for member in identity.members
         ]
         try:
-            conn.execute(sink_effect_members_table.insert(), rows)
+            returned = conn.execute(sink_effect_members_table.insert().returning(sink_effect_members_table), rows).mappings().all()
         except IntegrityError as exc:
             raise ValueError("sink effect member winner already exists during new reservation") from exc
+        recorded = (
+            conn.execute(
+                select(sink_effect_members_table)
+                .where(sink_effect_members_table.c.effect_id == identity.effect_id)
+                .order_by(sink_effect_members_table.c.ordinal)
+                .limit(len(rows) + 1)
+            )
+            .mappings()
+            .all()
+        )
+        if sorted((dict(row) for row in returned), key=lambda row: row["ordinal"]) != rows or [dict(row) for row in recorded] != rows:
+            raise AuditIntegrityError("Stored sink member payload or identity differs from its intended role")
 
     @staticmethod
     def _insert_or_compare_export_association(conn: Connection, effect_id: str, snapshot_id: str) -> None:

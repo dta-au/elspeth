@@ -12,7 +12,6 @@ import csv
 import enum
 import hashlib
 import io
-import itertools
 import json
 import time
 from collections.abc import Iterator, Mapping
@@ -29,7 +28,7 @@ from elspeth.contracts.enums import RunMode
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.identifiers import validate_field_names
 from elspeth.contracts.json_parser import check_json_depth
-from elspeth.contracts.plugin_assistance import PluginAssistance
+from elspeth.contracts.plugin_assistance import ComposerHint, PluginAssistance
 from elspeth.contracts.safe_validation_errors import safe_validation_error_text
 from elspeth.contracts.schema_contract_factory import create_contract_from_config
 from elspeth.contracts.source_read_verification import MAX_JSON_DEPTH
@@ -45,6 +44,7 @@ from elspeth.plugins.infrastructure.config_base import (
     declared_source_schema_field_names,
 )
 from elspeth.plugins.infrastructure.config_content import reject_nonfinite_constant
+from elspeth.plugins.infrastructure.sample_connection_options import require_deployment_connection_value
 from elspeth.plugins.infrastructure.schema_factory import create_schema_from_config
 from elspeth.plugins.infrastructure.text_decoding import (
     BYTE_ESCAPE_ERRORS,
@@ -53,6 +53,7 @@ from elspeth.plugins.infrastructure.text_decoding import (
     escaped_line_to_bytes,
     line_byte_codec_from_head,
 )
+from elspeth.plugins.sources._csv_records import CSVRecordReader, CSVSizeError
 from elspeth.plugins.sources._schema_admission import admit_source_row
 from elspeth.plugins.sources.field_normalization import (
     ExternalHeaderError,
@@ -68,6 +69,9 @@ if TYPE_CHECKING:
     from azure.storage.blob import BlobClient, BlobServiceClient
 
 logger = structlog.get_logger(__name__)
+
+_EXAMPLE_ACCOUNT_URL = "https://records.blob.core.windows.net"
+SAMPLE_CONNECTION_VALUES = frozenset({_EXAMPLE_ACCOUNT_URL})
 
 _DOWNLOAD_CHUNK_BYTES = 64 * 1024
 
@@ -129,32 +133,8 @@ class AzureBlobSourceConfig(DataPluginConfig):
     _plugin_component_type overrides DataPluginConfig (None) because this
     config extends DataPluginConfig directly, bypassing SourceDataConfig.
 
-    Example configurations:
-
-        # Option 1: Connection string (simplest)
-        connection_string: "${AZURE_STORAGE_CONNECTION_STRING}"
-        container: "my-container"
-        blob_path: "data/input.csv"
-
-        # Option 2: SAS token
-        sas_token: "${AZURE_STORAGE_SAS_TOKEN}"
-        account_url: "https://mystorageaccount.blob.core.windows.net"
-        container: "my-container"
-        blob_path: "data/input.csv"
-
-        # Option 3: Managed Identity (for Azure-hosted workloads)
-        use_managed_identity: true
-        account_url: "https://mystorageaccount.blob.core.windows.net"
-        container: "my-container"
-        blob_path: "data/input.csv"
-
-        # Option 4: Service Principal
-        tenant_id: "${AZURE_TENANT_ID}"
-        client_id: "${AZURE_CLIENT_ID}"
-        client_secret: "${AZURE_CLIENT_SECRET}"
-        account_url: "https://mystorageaccount.blob.core.windows.net"
-        container: "my-container"
-        blob_path: "data/input.csv"
+    For methods that require account_url, use the URL the user supplied
+    for this deployment or ask for it.
     """
 
     _plugin_component_type: ClassVar[str | None] = "source"
@@ -185,9 +165,16 @@ class AzureBlobSourceConfig(DataPluginConfig):
     )
     account_url: str | None = Field(
         default=None,
-        description="Azure Storage account URL (e.g., https://mystorageaccount.blob.core.windows.net)",
+        description="Azure Storage account URL supplied by the user for this deployment.",
         repr=False,
     )
+
+    @field_validator("account_url")
+    @classmethod
+    def require_deployment_account_url(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        return require_deployment_connection_value(value, field_name="account_url", samples=SAMPLE_CONNECTION_VALUES)
 
     # Auth Option 4: Service Principal
     tenant_id: str | None = Field(
@@ -407,7 +394,7 @@ class AzureBlobSource(BaseSource):
     name = "azure_blob"
     determinism = Determinism.IO_READ
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:c5397464adb029ea"
+    source_file_hash: str | None = "sha256:5af1c90e0e143ec9"
     config_model = AzureBlobSourceConfig
 
     usage_when_to_use: str = (
@@ -417,13 +404,13 @@ class AzureBlobSource(BaseSource):
     usage_when_not_to_use: str = (
         "Do not use for Composer uploads, prefix or whole-container reads, event streams, or objects larger than max_object_bytes."
     )
-    example_use: str = """sources:
+    example_use: str = f"""sources:
   azure_input:
     plugin: azure_blob
     on_success: output
     options:
       use_managed_identity: true
-      account_url: https://records.blob.core.windows.net
+      account_url: {_EXAMPLE_ACCOUNT_URL}
       container: inbound
       blob_path: data/customers.jsonl
       format: jsonl
@@ -441,14 +428,46 @@ class AzureBlobSource(BaseSource):
                 issue_code=None,
                 summary="Loads CSV, JSON, or JSONL rows from Azure Blob Storage.",
                 composer_hints=(
-                    "Configure exactly one auth path: connection_string, sas_token+account_url, managed identity+account_url, or service principal+account_url.",
-                    "Choose format explicitly; csv uses csv_options, while json/jsonl use json_options and optional data_key.",
-                    "Set max_object_bytes to the largest approved input blob; downloads beyond that limit fail before parsing.",
-                    "For headerless CSV set csv_options.has_header=false and provide columns; columns is invalid for headered CSV or non-CSV blobs.",
-                    "If you have been asked to generate source rows yourself, do not pick `azure_blob` — this source reads pre-existing storage blobs, not LLM-authored content. Switch to a local-blob source (`csv`, `json`, or `text`) via `create_blob` plus `set_source_from_blob`.",
-                    "Never synthesise an Azure container name, blob path, account URL, or credential for content you authored — the audit trail must reference a real, addressable blob.",
-                    "Use field_mapping only to override normalized field names at the source boundary.",
-                    "Set on_validation_failure to a quarantine sink unless deliberate discard is acceptable.",
+                    ComposerHint(
+                        "Configure exactly one auth path: connection_string, sas_token+account_url, managed identity+account_url, or service principal+account_url.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "Choose format explicitly; csv uses csv_options, while json/jsonl use json_options and optional data_key.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "Set max_object_bytes to the largest approved input blob; downloads beyond that limit fail before parsing.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "For headerless CSV set csv_options.has_header=false and provide columns; columns is invalid for headered CSV or non-CSV blobs.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "If you have been asked to generate source rows yourself, do not pick `azure_blob` — this source reads pre-existing storage blobs, not LLM-authored content.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "Choose a local-blob source (`csv`, `json`, or `text`) instead.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "Bind a generated blob to it via `create_blob` plus `set_source_from_blob`.",
+                        frozenset({"create_blob", "set_source_from_blob"}),
+                    ),
+                    ComposerHint(
+                        "Never synthesise an Azure container name, blob path, account URL, or credential for content you authored — the audit trail must reference a real, addressable blob.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "Use field_mapping only to override normalized field names at the source boundary.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "Set on_validation_failure to a quarantine sink unless deliberate discard is acceptable.",
+                        frozenset(),
+                    ),
                 ),
             )
         return None
@@ -722,26 +741,11 @@ class AzureBlobSource(BaseSource):
         # Header-level quarantine previews must never carry lone surrogates.
         blob_preview = "".join("\ufffd" if contains_escaped_bytes(char) else char for char in text_data[:200])
 
-        # Physical lines consumed by the record csv.reader is assembling; the
-        # reader pulls lines on demand, so after each next() this holds
-        # exactly that record's text.
-        record_lines: list[str] = []
-
-        def _tracked_lines() -> Iterator[str]:
-            for line in io.StringIO(text_data):
-                record_lines.append(line)
-                yield line
-
-        # Parse CSV row-by-row using csv.reader for per-row error handling.
-        # This allows quarantining individual bad rows instead of the entire file.
-        # strict=True is required (matching CSVSource) so malformed quoting fails at
-        # the source boundary with a csv.Error — without it, data after a closing
-        # quote is silently merged into adjacent fields and a field-count-preserving
-        # corrupt row passes through with no quarantine and no audit record.
-        reader = csv.reader(_tracked_lines(), delimiter=delimiter, strict=True)
-
-        # Track a peeked first data row (used for headerless CSV with no schema)
-        first_data_row: list[str] | None = None
+        # Preserve StringIO's LF framing and raw text for undecodable-byte
+        # evidence without retaining an unbounded list of physical lines.
+        piece_size = 64 * 1024
+        pieces = (text_data[start : start + piece_size] for start in range(0, len(text_data), piece_size))
+        reader = CSVRecordReader(pieces, delimiter=delimiter, lf_only=True)
 
         # Determine headers
         if has_header:
@@ -793,7 +797,7 @@ class AzureBlobSource(BaseSource):
                     )
                 return
 
-            if contains_escaped_bytes("".join(record_lines)):
+            if contains_escaped_bytes(reader.raw_record):
                 yield from _quarantine_undecodable_file(
                     f"Failed to decode CSV blob header as {encoding}: undecodable bytes in the header record"
                 )
@@ -873,20 +877,15 @@ class AzureBlobSource(BaseSource):
             else:
                 self._contract_builder = ContractBuilder(initial_contract)
 
-        # Process data rows with per-row error handling.
-        # csv.Error can corrupt parser state, so we stop on csv.Error (matching CSVSource).
-        # Column count mismatches quarantine the individual row and continue.
-        # If first_data_row was peeked (headerless, no schema), process it first.
-        row_source: Iterator[list[str]] = itertools.chain([first_data_row], reader) if first_data_row is not None else reader
         row_count = 0
         while True:
-            record_lines.clear()
             try:
                 # next(..., sentinel) makes end-of-file ordinary control flow;
                 # the csv.Error boundary handler below still fires on bad CSV.
-                values = next(row_source, _ROW_EXHAUSTED)
+                values = next(reader, _ROW_EXHAUSTED)
             except csv.Error as e:
-                # csv.Error can leave parser in corrupted state — stop processing
+                # Only a size refusal certifies a complete logical record.
+                drained = isinstance(e, CSVSizeError)
                 row_count += 1
                 physical_line = reader.line_num
                 raw_row = {
@@ -894,11 +893,9 @@ class AzureBlobSource(BaseSource):
                     "__line_number__": str(physical_line),
                     "__row_number__": str(row_count),
                 }
-                error_msg = (
-                    f"CSV parse error at line {physical_line}: {e}. "
-                    f"Stopping blob processing — csv.Error can corrupt parser state, "
-                    f"making subsequent rows untrustworthy."
-                )
+                error_msg = f"CSV parse error at line {physical_line}: {e}."
+                if not drained:
+                    error_msg += " Stopping blob processing — csv.Error can corrupt parser state, making subsequent rows untrustworthy."
                 ctx.record_validation_error(
                     row=raw_row,
                     error=error_msg,
@@ -912,6 +909,8 @@ class AzureBlobSource(BaseSource):
                         destination=self._on_validation_failure,
                         source_row_index=row_count - 1,
                     )
+                if drained:
+                    continue
                 break
 
             if values is _ROW_EXHAUSTED:
@@ -926,10 +925,9 @@ class AzureBlobSource(BaseSource):
 
             # Undecodable bytes — quarantine this record only, with its exact
             # raw bytes (mirrors _load_jsonl), and keep reading.
-            raw_record = "".join(record_lines)
+            raw_record = reader.raw_record
             if contains_escaped_bytes(raw_record):
-                record_start_line = physical_line - len(record_lines) + 1
-                raw_bytes = escaped_line_to_bytes(raw_record.rstrip("\r\n"), line_codec, line_number=record_start_line)
+                raw_bytes = escaped_line_to_bytes(raw_record, line_codec, line_number=reader.start_line)
                 raw_row = {
                     "__raw_bytes_hex__": raw_bytes.hex(),
                     "__line_number__": str(physical_line),
@@ -974,7 +972,7 @@ class AzureBlobSource(BaseSource):
                     )
                 continue
 
-            # Build row dict — csv.reader returns strings, matching dtype=str behavior
+            # Build row dict from the decoded string cells.
             row = dict(zip(headers, values, strict=True))
             yield from self._validate_and_yield(row, ctx, source_row_index=row_count - 1)
 
@@ -1292,6 +1290,9 @@ class AzureBlobSource(BaseSource):
                 yield SourceRow.quarantined(
                     row=row_to_validate,
                     error=error_text,
+                    header_contract=prospective_resolution.quarantine_headers(row_to_validate)
+                    if prospective_resolution is not None
+                    else None,
                     destination=self._on_validation_failure,
                     source_row_index=source_row_index,
                 )
@@ -1322,6 +1323,9 @@ class AzureBlobSource(BaseSource):
             if self._on_validation_failure != "discard":
                 yield SourceRow.quarantined(
                     row=validated_row,
+                    header_contract=prospective_resolution.quarantine_headers(validated_row)
+                    if prospective_resolution is not None
+                    else None,
                     error=str(e),
                     destination=self._on_validation_failure,
                     source_row_index=source_row_index,
@@ -1338,6 +1342,9 @@ class AzureBlobSource(BaseSource):
                 yield SourceRow.quarantined(
                     row=row_to_validate,
                     error=str(e),
+                    header_contract=prospective_resolution.quarantine_headers(row_to_validate)
+                    if prospective_resolution is not None
+                    else None,
                     destination=self._on_validation_failure,
                     source_row_index=source_row_index,
                 )

@@ -7,15 +7,19 @@ execute; editor-only UI edges are intentionally left empty.
 
 from __future__ import annotations
 
+import json
 from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from math import isfinite
 from typing import Any, Literal, cast
 
 import yaml
+from pydantic import JsonValue
+from rfc8785 import CanonicalizationError, IntegerDomainError
 
 from elspeth.contracts.blobs_inline import is_headless_blob_ref_fragment
 from elspeth.contracts.enums import OutputMode
+from elspeth.contracts.hashing import canonical_json
 from elspeth.contracts.trust_boundary import trust_boundary
 from elspeth.web.composer.state import (
     CompositionState,
@@ -29,7 +33,12 @@ from elspeth.web.composer.tools import _options_with_default_llm_reviews
 
 # Share explicit failure-choice validation with Composer authoring tools;
 # importing YAML must not manufacture a policy the author did not choose.
-from elspeth.web.composer.tools._common import FailureRouteChoiceError, resolve_failure_route_choice
+from elspeth.web.composer.tools._common import (
+    FailureRouteChoiceError,
+    ResolvedFailureRoute,
+    SuppliedFailureRoute,
+    resolve_failure_route_choice,
+)
 from elspeth.web.composer.tools.blobs import _structured_prompt_template_refusal
 
 MAX_RUNTIME_YAML_IMPORT_CHARS = 524_288
@@ -86,6 +95,18 @@ _INTENTIONALLY_DROPPED_SECTIONS: dict[str, str] = {
     "landscape": "the audit URL comes from the deployment at execution time (yaml_generator.py:392, security fix S1)",
 }
 
+# ``payload_store`` is dropped only while it holds nothing but these keys, by the
+# same decision as ``landscape``: the deployment supplies both at execution time
+# (``WebSettings.get_payload_store_path``, read by ``ExecutionServiceImpl`` when a
+# run starts), so a file's folder must never reach the server. A payload folder
+# belongs to one audit database, so each of the 105 shipped example configs names
+# its own; refusing the section would make all of them unimportable, including
+# the 66 that import without it. The deployment's store is a filesystem one, so a
+# ``backend`` of another value states a wish that the drop would lose, as does any
+# other key, such as ``retention_days`` or ``shared``: the import is refused and
+# names it.
+_DEPLOYMENT_PAYLOAD_STORE_KEYS = frozenset({"backend", "base_path"})
+
 # Top-level sections the composer cannot import, including runtime-modelled
 # sections plus the explicitly invalid singular source and metadata surfaces.
 # ``CompositionState`` carries sources, nodes, edges and outputs and has no
@@ -113,7 +134,6 @@ _DECLINED_SECTION_REASONS: dict[str, str] = {
     "metadata": "runtime pipeline YAML cannot represent Composer metadata on export",
     "max_bound_region_depth": "run-execution settings are not part of a composition",
     "max_expand_group_width": "run-execution settings are not part of a composition",
-    "payload_store": "payload storage is deployment configuration",
     "rate_limit": "run-execution settings are not part of a composition",
     "replay_from": "replay selection is a run invocation concern",
     "retry": "run-execution settings are not part of a composition",
@@ -130,7 +150,8 @@ _DECLINED_SECTION_REASONS: dict[str, str] = {
     suppresses=("R1", "R5"),
     invariant=(
         "raises RuntimeYamlImportError naming every top-level key the composer neither imports nor "
-        "intentionally drops; a section is never dropped silently"
+        "intentionally drops, and every payload_store key the deployment does not supply; "
+        "a section is never dropped silently"
     ),
     test_ref="tests/unit/web/composer/test_yaml_importer.py::test_reject_unimportable_sections_refuses_a_declined_section_by_name",
     test_fingerprint="4da1ef30fbf924dacfe63db077385076afcef93cca41512cb1b555d88026ab0d",
@@ -148,7 +169,7 @@ def _reject_unimportable_sections(doc: Mapping[Any, object]) -> None:
     """
     from elspeth.core.config import ElspethSettings
 
-    keys = tuple(doc)
+    keys = tuple(key for key in doc if key != "payload_store")  # Classified by its own keys below.
     non_string = sorted(f"{key!r} ({type(key).__name__})" for key in keys if not isinstance(key, str))
     string_keys = tuple(key for key in keys if isinstance(key, str))
     modelled = frozenset(ElspethSettings.model_fields)
@@ -180,6 +201,23 @@ def _reject_unimportable_sections(doc: Mapping[Any, object]) -> None:
             f"{section} ({_DECLINED_SECTION_REASONS.get(section, 'not supported by the composer')})" for section in declined
         )
         parts.append(f"unsupported sections [{details}]")
+    if "payload_store" in doc:
+        payload_store = doc["payload_store"]
+        if not isinstance(payload_store, Mapping):
+            parts.append("payload_store is not a mapping")
+        else:
+            lost = ", ".join(
+                sorted(
+                    repr(key)
+                    for key, value in payload_store.items()
+                    if key not in _DEPLOYMENT_PAYLOAD_STORE_KEYS or (key == "backend" and value != "filesystem")
+                )
+            )
+            if lost:
+                parts.append(
+                    f"payload_store keys [{lost}] (only base_path and the filesystem backend, "
+                    "which the deployment supplies, can be left out)"
+                )
     parts.extend(conflicts)
     if not parts:
         return
@@ -340,6 +378,59 @@ def _reject_headless_blob_marker(value: object, path: str) -> None:
         )
 
 
+def _reject_values_without_canonical_form(state: CompositionState) -> None:
+    """Refuse a pipeline that canonical JSON cannot write, and name the value.
+
+    Every turn on a stored pipeline hashes it in canonical form, which has no
+    whole number beyond 2**53 - 1 and no text with a lone surrogate. The check
+    runs on the finished state, so it covers every stored value; the search
+    asks the same authority about each value alone.
+
+    It looks at the pipeline as the session store reads it back. YAML reads a
+    character that is written as two escapes, as JSON writes an emoji, as two
+    halves, and the store's JSON joins them again.
+    """
+    document = json.loads(json.dumps(state.to_dict()))
+    try:
+        canonical_json(document)
+    except (CanonicalizationError, UnicodeEncodeError) as exc:
+        # A mapping key with a lone surrogate fails while the keys are sorted, before the encoder looks at it.
+        parts = [
+            *((f"sources.{name}", source) for name, source in document["sources"].items()),
+            *((f"step {node['id']}", node) for node in document["nodes"]),
+            *((f"sinks.{output['name']}", output) for output in document["outputs"]),
+        ]
+        for path, part in parts:
+            _reject_first_value_without_canonical_form(part, path)
+        raise RuntimeYamlImportError("The pipeline contains a number or text that cannot be stored exactly") from exc
+
+
+def _reject_first_value_without_canonical_form(value: JsonValue, path: str) -> None:
+    if isinstance(value, dict):
+        for key, item in value.items():
+            _reject_first_value_without_canonical_form(key, f"{path}: the name {key}")
+            _reject_first_value_without_canonical_form(item, f"{path}.{key}")
+        return
+    if isinstance(value, list):
+        for index, item in enumerate(value):
+            _reject_first_value_without_canonical_form(item, f"{path}[{index}]")
+        return
+    try:
+        canonical_json(value)
+    except IntegerDomainError as exc:
+        raise RuntimeYamlImportError(
+            f"{_sendable(path)} is a whole number beyond \u00b19007199254740991, which cannot be stored exactly. "
+            "If the option takes text, put the number in quotes; otherwise use a smaller number"
+        ) from exc
+    except CanonicalizationError as exc:
+        raise RuntimeYamlImportError(f"{_sendable(path)} is not valid Unicode text (it contains half of a surrogate pair)") from exc
+
+
+def _sendable(path: str) -> str:
+    """A name in the path may itself hold the character that no answer can carry."""
+    return path.encode("utf-8", "backslashreplace").decode("utf-8")
+
+
 def _json_mapping(value: Any, path: str) -> Mapping[str, Any]:
     """Copy a mapping after proving every nested key and value is a JSON value."""
     mapping = dict(_optional_mapping(value, path))
@@ -431,7 +522,7 @@ def _require_str(entry: Mapping[str, Any], key: str, path: str) -> str:
     suppresses=("R1", "R5"),
     invariant="raises RuntimeYamlImportError on missing/null/non-string/blank failure choices and returns a trimmed explicit route without echoing values",
     test_ref="tests/unit/web/composer/test_explicit_failure_choices.py::test_ordinary_yaml_failure_choice_is_nonblank_private_safe",
-    test_fingerprint="787e09bff5cdaa3379adaa36f0c4fbddcd6733dd008492835a98cf3841648298",
+    test_fingerprint="11eba1c364fa902f9556504b3ef5974113acab6b852119df1b2a330513305f49",
 )
 def _require_ordinary_failure_choice(
     entry: Mapping[str, Any],
@@ -445,7 +536,7 @@ def _require_ordinary_failure_choice(
     if type(value) is not str:
         raise RuntimeYamlImportError(message)
     try:
-        return resolve_failure_route_choice(value, supplied=field in entry, field=field)
+        return resolve_failure_route_choice(SuppliedFailureRoute(value), field=field).value
     except FailureRouteChoiceError as exc:
         raise RuntimeYamlImportError(message) from exc
 
@@ -630,7 +721,7 @@ def _source_from_runtime_entry(source_name: str, entry: Any) -> SourceSpec:
     options = dict(_json_mapping(source.get("options"), f"{path}.options"))
     if "blob_ref" in options:
         raise RuntimeYamlImportError(f"{path}.options.blob_ref must be supplied via source_blob_ids")
-    routes: list[str] = []
+    routes: list[ResolvedFailureRoute] = []
     for spelling in (source, options):
         if "on_validation_failure" not in spelling:
             continue
@@ -638,14 +729,14 @@ def _source_from_runtime_entry(source_name: str, entry: Any) -> SourceSpec:
         if type(value) is not str:
             raise RuntimeYamlImportError("sources.item.on_validation_failure requires an explicit non-empty string")
         try:
-            routes.append(resolve_failure_route_choice(value, supplied=True, field="on_validation_failure"))
+            routes.append(resolve_failure_route_choice(SuppliedFailureRoute(value), field="on_validation_failure"))
         except FailureRouteChoiceError as exc:
             raise RuntimeYamlImportError(f"sources.item: {exc}") from exc
     if not routes:
         raise RuntimeYamlImportError("sources.item.on_validation_failure requires an explicit non-empty string")
     if len(routes) == 2 and routes[0] != routes[1]:
         raise RuntimeYamlImportError("sources.item contains conflicting on_validation_failure values at the entry and options levels")
-    on_validation_failure = routes[0]
+    on_validation_failure = routes[0].value
     options.pop("on_validation_failure", None)
     return SourceSpec(
         plugin=_require_str(source, "plugin", f"sources.{source_name}"),
@@ -1080,7 +1171,7 @@ def composition_state_from_runtime_yaml(pipeline_yaml: str, *, version: int = 1)
         for node in nodes
     ]
 
-    return CompositionState(
+    state = CompositionState(
         sources=sources,
         nodes=tuple(nodes),
         edges=(),
@@ -1088,3 +1179,5 @@ def composition_state_from_runtime_yaml(pipeline_yaml: str, *, version: int = 1)
         metadata=PipelineMetadata(),
         version=version,
     )
+    _reject_values_without_canonical_form(state)
+    return state

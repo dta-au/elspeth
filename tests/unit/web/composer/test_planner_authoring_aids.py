@@ -1,4 +1,4 @@
-"""Live-rendered planner authoring aids: exemplars must validate, byte-for-byte.
+"""Live-rendered planner authoring aids checked against the real catalog.
 
 The aids exist because the 2026-07-22 pack stress test showed cold planners
 fabricating ``blob_id`` values and missing the source options contract: the
@@ -7,7 +7,8 @@ gate (correctly) forbids plugin literals in the static prompts. These tests
 enforce the self-verifying-teaching contract: the exact flat canonical
 documents nested in the prompt's provider envelopes are run through
 ``build_set_pipeline_candidate`` against the real catalog, so a drifting
-exemplar fails CI instead of teaching planners an invalid shape.
+exemplar fails CI. Direct controls require user-supplied deployment values
+before validation can succeed.
 """
 
 from __future__ import annotations
@@ -30,9 +31,11 @@ from sqlalchemy import insert
 from sqlalchemy.pool import StaticPool
 
 from elspeth.contracts.composer_llm_audit import ToolContractDialect
+from elspeth.plugins.transforms.azure.prompt_shield import SAMPLE_CONNECTION_VALUES as SHIELD_SAMPLE_CONNECTION_VALUES
 from elspeth.web.catalog.policy_view import PolicyCatalogView
 from elspeth.web.catalog.schemas import PluginSummary
 from elspeth.web.composer import planner_authoring_aids
+from elspeth.web.composer.error_codes import REQUIRED_CONTROL_MODE_FACT
 from elspeth.web.composer.planner_authoring_aids import (
     PLACEHOLDER_BLOB_ID,
     build_planner_authoring_aids,
@@ -45,15 +48,17 @@ from elspeth.web.composer.planner_authoring_aids import (
 )
 from elspeth.web.composer.state import CompositionState, PipelineMetadata
 from elspeth.web.composer.tools import ToolContext, build_set_pipeline_candidate
-from elspeth.web.composer.tools import execute_tool as _dispatch_tool
 from elspeth.web.coordination.sqlite_authority import SQLiteLocalSessionOperationAuthority
 from elspeth.web.dependencies import create_catalog_service
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
 from elspeth.web.sessions.engine import create_session_engine
 from elspeth.web.sessions.models import chat_messages_table, sessions_table
 from elspeth.web.sessions.schema import initialize_session_schema
+from tests.fixtures.deployment_options import AZURE_SAFETY_OPTIONS
 from tests.fixtures.identities import ensure_test_identity
+from tests.helpers.composer_effect_origins import effect_binder
 from tests.helpers.session_fences import fenced_operation_context
+from tests.helpers.tool_calls import execute_tool as _dispatch_tool
 
 
 def _empty_state() -> CompositionState:
@@ -611,6 +616,7 @@ def _create_real_blob(tmp_path: Path, *, filename: str, mime_type: str, content:
             session_id=session_id,
             user_message_id=message_id,
             user_message_content=message_content,
+            effect_origin=effect_binder(engine, operation, "create_blob", message_id),
             session_operation_context=operation,
             session_operation_authority=SQLiteLocalSessionOperationAuthority(engine),
         )
@@ -920,7 +926,7 @@ class TestForkCoalesceExemplar:
         deployment's required-control-coverage validator rejects. The
         alias-less form authors the control directly: no ``profile`` option,
         the credential wired as the supported inline ``secret_ref`` marker,
-        and the remaining required service bindings as placeholders.
+        and the remaining required service bindings left for the deployment.
         """
         view, _snapshot = _direct_control_view(tmp_path)
         args = fork_coalesce_exemplar_args(view)
@@ -939,6 +945,7 @@ class TestForkCoalesceExemplar:
 
         for control in (shield, safety):
             assert "profile" not in control["options"]
+            assert "endpoint" not in control["options"]
             assert control["options"]["fields"]
             assert control["options"]["api_key"] == {"secret_ref": "AZURE_CONTENT_SAFETY_KEY"}
         # Effective blocking posture — all-6 thresholds are a coverage no-op.
@@ -1137,7 +1144,9 @@ class TestForkRowUnionExemplar:
         assert sink_contracts[0] != sink_contracts[1]
 
     def test_alias_less_control_exemplar_validates_through_the_real_candidate_builder(self, tmp_path: Path) -> None:
-        """The exact alias-less control exemplar bytes must build."""
+        """Required service bindings stay open until the deployment supplies them."""
+        from elspeth.web.composer.tools.generation import build_validation_guidance
+
         (tmp_path / "outputs").mkdir(exist_ok=True)
         view, snapshot = _direct_control_view(tmp_path)
         args = fork_coalesce_exemplar_args(view)
@@ -1146,9 +1155,32 @@ class TestForkRowUnionExemplar:
         context = _custody_context(tmp_path, content, view=view, snapshot=snapshot)
 
         candidate = build_set_pipeline_candidate(args, _empty_state(), context)
+        assert candidate.acceptable is False
+        option_errors = [error for error in candidate.result.validation.errors if error.error_code == "plugin_options_invalid"]
+        assert len(option_errors) == 2
+        assert all(error.component == "rejected_mutation" for error in option_errors)
+        assert all("endpoint: Field required" in error.message for error in option_errors)
+        assert all(name in " ".join(error.message for error in option_errors) for name in ("shield_ticket_text", "screen_assessments")), [
+            (error.component, error.error_code, error.message) for error in candidate.result.validation.errors
+        ]
 
-        rejection = None if candidate.acceptable else candidate.result.validation.errors[0].message
-        assert candidate.acceptable is True, f"alias-less control exemplar rejected: {rejection}"
+        for node in args["nodes"]:
+            if node.get("plugin") in {"azure_prompt_shield", "azure_content_safety"}:
+                node["options"]["endpoint"] = AZURE_SAFETY_OPTIONS["endpoint"]
+        completed = build_set_pipeline_candidate(args, _empty_state(), context)
+        assert completed.acceptable is True
+
+        shield = next(node for node in args["nodes"] if node.get("plugin") == "azure_prompt_shield")
+        shield["options"]["endpoint"] = min(SHIELD_SAMPLE_CONNECTION_VALUES)
+        sample_candidate = build_set_pipeline_candidate(args, _empty_state(), context)
+        assert sample_candidate.acceptable is False
+        guidance = build_validation_guidance(error.error_code for error in sample_candidate.result.validation.errors)
+        assert guidance is not None
+        assert "value the user supplied for this deployment or ask for it" in guidance["codes"]["plugin_options_invalid"]["suggested_fix"]
+        assert any(
+            error.error_code == "plugin_options_invalid" and "deployment value" in error.message
+            for error in sample_candidate.result.validation.errors
+        )
 
     def test_recommended_alias_less_controls_do_not_mutate_the_exemplar(self, tmp_path: Path) -> None:
         view, _snapshot = _direct_control_view(tmp_path, control_mode="recommend")
@@ -1621,20 +1653,32 @@ class TestDiscoveryDigest:
             discovery_digest(view, summaries=summaries)
 
     @pytest.mark.parametrize("name", ["web_scrape", "llm", "field_mapper"])
-    def test_selected_plugin_schema_remains_available_when_compact_attachment_budget_is_spent(self, name: str) -> None:
-        """Targeted discovery retains the admitted schema after aggregate compaction fills."""
-        from elspeth.web.composer.discovery_response import admit_discovery_result, serialize_admitted_discovery_result
-        from elspeth.web.composer.pipeline_planner import _ParsedToolCall, _serialize_provider_discovery_result
+    @pytest.mark.asyncio
+    async def test_selected_plugin_schema_remains_available_when_compact_attachment_budget_is_spent(
+        self, name: str, tmp_path: Path, tool_context: ToolContext, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The repair ledger can only hold an empty list; discovery still answers in compact form."""
+        from elspeth.web.composer import pipeline_planner
+        from tests.unit.web.composer.test_pipeline_planner import (
+            _plan,
+            _response,
+            _schema_read_results,
+            _ScriptedCompletion,
+            _text_response,
+        )
 
-        view, snapshot = _trained_view()
         arguments = {"plugin_type": "transform", "name": name}
-        result = _dispatch_tool("get_plugin_schema", arguments, _empty_state(), view, plugin_snapshot=snapshot)
-        assert result.success
-        admitted = admit_discovery_result("get_plugin_schema", result)
-        call = _ParsedToolCall("schema-call", "get_plugin_schema", json.dumps(arguments), arguments)
-        serialized = _serialize_provider_discovery_result(call=call, result=admitted, schema_contract_budget_remaining=0)
-        assert serialized == serialize_admitted_discovery_result(admitted)
-        assert json.loads(serialized)["success"] is True
+        monkeypatch.setattr(pipeline_planner, "_SELECTED_SCHEMA_CONTRACTS_BUDGET_BYTES", 2)
+        completion = _ScriptedCompletion(
+            _response(("get_plugin_schema", arguments)),
+            _text_response("Schema inspected."),
+        )
+        with pytest.raises(pipeline_planner.PlannerDeclined):
+            await _plan(tmp_path=tmp_path, tool_context=tool_context, completion=completion)
+        (result,) = _schema_read_results(completion.requests[1])
+        assert result["success"] is True
+        assert result["data"].get("plugin_id") == f"transform/{name}"
+        assert "schema_hash" in result["data"]
 
     def test_text_sink_digest_entry_states_the_multiline_prohibition(self) -> None:
         """The exact g11 regression anchor, held on the stable token only.
@@ -2290,86 +2334,141 @@ class TestPromptShieldRules:
         assert PROMPT_SHIELD_USER_TERM in rendered
 
 
-class TestRequiredModeAutoWireAids:
-    """R2-F10: REQUIRED mode is auto-wired server-side — the aids teach the
-    guarantee (and drop the shield-recommendation row) instead of demanding
-    manual wiring. RECOMMEND mode keeps the advisory regime, pinned by the
-    existing advisory tests."""
+class TestRequiredControlAuthoringAids:
+    def test_required_selected_controls_teach_first_candidate_wiring(self, tmp_path: Path) -> None:
+        from elspeth.contracts.plugin_capabilities import PluginCapability
+        from elspeth.web.composer.planner_authoring_aids import _selected_control_profile, required_control_authoring_instruction
+        from elspeth.web.interpretation_state import REGISTERED_PIPELINE_DECISION_USER_TERMS
 
-    def test_required_shield_rules_teach_auto_wiring_not_manual_wiring(self, tmp_path: Path) -> None:
-        from elspeth.web.interpretation_state import (
-            PROMPT_SHIELD_USER_TERM,
-            REQUIRED_CONTROL_AUTO_WIRED_USER_TERM,
-        )
-
-        view, _snapshot = _guardrail_profile_view(tmp_path)
-
-        rendered = "\n".join(build_planner_authoring_aids(view)["prompt_shield"]["rules"])
-        assert "automatically splices" in rendered
-        assert REQUIRED_CONTROL_AUTO_WIRED_USER_TERM in rendered
-        assert "aws_bedrock_prompt_shield" in rendered
-        # The manual mandate is retired; the drop-the-recommendation-row rule stays.
-        assert "WIRE a" not in rendered
-        assert f"Do NOT stage the {PROMPT_SHIELD_USER_TERM} review row" in rendered
-
-    def test_required_content_safety_rules_teach_auto_wiring_and_keep_on_error_discipline(self, tmp_path: Path) -> None:
-        from elspeth.web.interpretation_state import REQUIRED_CONTROL_AUTO_WIRED_USER_TERM
-
-        view, _snapshot = _guardrail_profile_view(tmp_path)
-
-        rendered = "\n".join(build_planner_authoring_aids(view)["content_safety"]["rules"])
-        assert "automatically splices" in rendered
-        assert REQUIRED_CONTROL_AUTO_WIRED_USER_TERM in rendered
-        assert "WIRE a" not in rendered
-        # Auto-wiring cannot repair an error route — the on_error discipline stays taught.
-        assert "on_error" in rendered
-        assert "'discard'" in rendered
-        assert planner_authoring_aids._LLM_ON_ERROR_CONTROLLED_RULE_TEMPLATE.format(control="aws_bedrock_content_safety") in rendered
-        assert planner_authoring_aids._LLM_ON_ERROR_CONTROLLED_TRADEOFF_TEMPLATE.format(control="aws_bedrock_content_safety") in rendered
-        assert "enclosing closer" in rendered
-        assert "relax the control mode" not in rendered and "CLI/batch runtime" not in rendered
-
-    def test_placeholder_dependent_direct_required_posture_keeps_the_manual_wiring_mandate(self, tmp_path: Path) -> None:
-        """Review finding 1 counterpart: an alias-less selection whose required
-        bindings only exist as placeholder exemplars is NOT auto-wired, so the
-        aids must keep the manual WIRE mandate and never claim the guarantee."""
-        view, _snapshot = _direct_control_view(tmp_path)
-
+        view, _ = _guardrail_profile_view(tmp_path)
         aids = build_planner_authoring_aids(view)
-        shield_rules = "\n".join(aids["prompt_shield"]["rules"])
-        safety_rules = "\n".join(aids["content_safety"]["rules"])
-        for rendered in (shield_rules, safety_rules):
-            assert "automatically splices" not in rendered
-            assert "WIRE a" in rendered
-            assert "required, not advisory" in rendered
+        assert _selected_control_profile(view, PluginCapability.PROMPT_SHIELD) == ("aws_bedrock_prompt_shield", "prompt-approved")
+        assert _selected_control_profile(view, PluginCapability.CONTENT_SAFETY) == ("aws_bedrock_content_safety", "content-approved")
+        # Each aid leads with the one instruction the refusal also renders.
+        assert aids["prompt_shield"]["rules"][0] == required_control_authoring_instruction(view, PluginCapability.PROMPT_SHIELD)
+        assert aids["content_safety"]["rules"][0] == required_control_authoring_instruction(view, PluginCapability.CONTENT_SAFETY)
+        assert aids["review_registry"]["registered_pipeline_decision_user_terms"] == sorted(REGISTERED_PIPELINE_DECISION_USER_TERMS)
+        assert "required_control_auto_wired" not in aids["review_registry"]["registered_pipeline_decision_user_terms"]
+        # An aliased control is configured through its profile alone.
+        for capability in (PluginCapability.PROMPT_SHIELD, PluginCapability.CONTENT_SAFETY):
+            assert set(aids[capability.value]) == {"rules"}
 
-    def test_review_registry_forbids_hand_authoring_the_auto_wire_disclosure(self) -> None:
-        """Minor 2: the disclosure row is server-staged only — a planner-authored
-        row would forge a policy_required audit entry."""
-        from elspeth.web.interpretation_state import REQUIRED_CONTROL_AUTO_WIRED_USER_TERM
+    def test_direct_selected_controls_teach_real_configuration(self, tmp_path: Path) -> None:
+        from elspeth.contracts.plugin_capabilities import PluginCapability
+        from elspeth.web.composer.planner_authoring_aids import _selected_control_profile, required_control_authoring_instruction
 
-        view, _snapshot = _trained_view()
+        view, _ = _direct_control_view(tmp_path)
+        aids = build_planner_authoring_aids(view)
+        assert "These shapes validate against the current deployment" not in aids["purpose"]
+        assert "deployment_fields" in aids["purpose"]
+        assert "ask" in aids["purpose"]
+        credential = {"api_key": {"secret_ref": "AZURE_CONTENT_SAFETY_KEY"}}
+        expected_options = {
+            PluginCapability.PROMPT_SHIELD: credential,
+            PluginCapability.CONTENT_SAFETY: {**credential, "thresholds": {"hate": 2, "violence": 2, "sexual": 2, "self_harm": 0}},
+        }
+        for capability in (PluginCapability.PROMPT_SHIELD, PluginCapability.CONTENT_SAFETY):
+            # No operator alias: the aid carries direct options instead of a profile.
+            assert _selected_control_profile(view, capability) == (f"azure_{capability.value}", None)
+            assert aids[capability.value]["rules"][0] == required_control_authoring_instruction(view, capability)
+            # The aid shows only the declared credential and documented posture;
+            # the service binding is named for the deployment to fill, with no value.
+            assert aids[capability.value]["direct_options"] == expected_options[capability]
+            assert aids[capability.value]["deployment_fields"] == ["endpoint"]
+            assert set(aids[capability.value]) == {"rules", "direct_options", "deployment_fields"}
 
-        rules = "\n".join(build_planner_authoring_aids(view)["review_registry"]["rules"])
-        assert "NEVER author a pipeline_decision row" in rules
-        assert REQUIRED_CONTROL_AUTO_WIRED_USER_TERM in rules
-        assert "forges" in rules
+    def test_direct_control_rules_do_not_depend_on_option_values(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Option values travel only in the typed keys: changing them leaves every rule as it was."""
+        from elspeth.contracts.plugin_capabilities import PluginCapability
 
-    def test_required_but_unselected_shield_keeps_the_warning_advisory(self, tmp_path: Path) -> None:
-        """REQUIRED with no selected implementation is the operator-problem
-        posture: nothing can be auto-wired, so the aids must not claim it."""
-        from elspeth.web.composer.planner_authoring_aids import _prompt_shield_rules
-        from elspeth.web.interpretation_state import PROMPT_SHIELD_WARNING_DRAFT
-
-        rendered = "\n".join(
-            _prompt_shield_rules(
-                shield_plugin=None,
-                shield_required=True,
-                untrusted_producers=("web_scrape",),
-            )
+        view, _ = _direct_control_view(tmp_path)
+        monkeypatch.setattr(planner_authoring_aids, "_AIDS_MEMO", {})
+        before = build_planner_authoring_aids(view)
+        other_thresholds = {"hate": 1, "violence": 1, "sexual": 1, "self_harm": 1}
+        monkeypatch.setattr(
+            planner_authoring_aids, "_DIRECT_CONTROL_POSTURE_DEFAULTS", {"azure_content_safety": {"thresholds": other_thresholds}}
         )
-        assert "automatically splices" not in rendered
-        assert PROMPT_SHIELD_WARNING_DRAFT in rendered
+        monkeypatch.setattr(planner_authoring_aids, "_AIDS_MEMO", {})
+        after = build_planner_authoring_aids(view)
+
+        for capability in (PluginCapability.PROMPT_SHIELD, PluginCapability.CONTENT_SAFETY):
+            assert after[capability.value]["rules"] == before[capability.value]["rules"]
+            assert after[capability.value]["deployment_fields"] == ["endpoint"]
+        assert after["content_safety"]["direct_options"]["thresholds"] == other_thresholds
+        # Control: the documented posture still reaches the worked example.
+        exemplar_nodes = after["fork_coalesce"]["set_pipeline_exemplar"]["pipeline"]["nodes"]
+        assert all("endpoint" not in node.get("options", {}) for node in exemplar_nodes)
+        assert (
+            next(node for node in exemplar_nodes if node.get("plugin") == "azure_content_safety")["options"]["thresholds"]
+            == other_thresholds
+        )
+
+    def test_direct_control_authoring_partitions_every_control_plugin(self) -> None:
+        """Every required option of every control plugin is shown, left to the deployment, or authored from the graph; never two."""
+        from elspeth.contracts.plugin_capabilities import PluginCapability
+        from elspeth.web.composer.planner_authoring_aids import _GRAPH_AUTHORED_CONTROL_FIELDS, direct_control_authoring
+
+        transforms = create_catalog_service().list_transforms()
+        controls = [
+            plugin
+            for plugin in transforms
+            if {declaration.capability for declaration in plugin.policy_capabilities}
+            & {PluginCapability.PROMPT_SHIELD, PluginCapability.CONTENT_SAFETY}
+        ]
+        assert {plugin.name for plugin in controls} >= {"azure_prompt_shield", "azure_content_safety"}
+        for plugin in controls:
+            authoring = direct_control_authoring({"transform": transforms}, plugin.name)
+            shown, deployment = set(authoring.options), set(authoring.deployment_fields)
+            credentials = {requirement.field for requirement in plugin.secret_requirements}
+            required = {field.name for field in plugin.config_fields if field.required} - _GRAPH_AUTHORED_CONTROL_FIELDS
+            assert not shown & deployment
+            assert not deployment & credentials
+            assert shown | deployment | (credentials & required) == required
+
+    def test_a_credential_without_an_inventory_name_is_never_a_deployment_field(self) -> None:
+        from elspeth.web.catalog.schemas import PluginSecretRequirement
+        from elspeth.web.composer.planner_authoring_aids import direct_control_authoring
+
+        transforms = create_catalog_service().list_transforms()
+        shield = next(plugin for plugin in transforms if plugin.name == "azure_prompt_shield")
+        assert {requirement.field for requirement in shield.secret_requirements} == {"api_key"}
+        unnamed = shield.model_copy(update={"secret_requirements": (PluginSecretRequirement(field="api_key"),)})
+
+        authoring = direct_control_authoring({"transform": [unnamed]}, "azure_prompt_shield")
+
+        assert authoring.deployment_fields == ("endpoint",)
+        assert "api_key" not in authoring.options
+
+    @pytest.mark.parametrize("named", [True, False], ids=["inventory-name", "no-inventory-name"])
+    def test_a_posture_default_never_overrides_a_credential(self, monkeypatch: pytest.MonkeyPatch, named: bool) -> None:
+        from elspeth.web.catalog.schemas import PluginSecretRequirement
+        from elspeth.web.composer.planner_authoring_aids import direct_control_authoring
+
+        monkeypatch.setattr(planner_authoring_aids, "_DIRECT_CONTROL_POSTURE_DEFAULTS", {"azure_prompt_shield": {"api_key": {"hate": 2}}})
+        transforms = create_catalog_service().list_transforms()
+        shield = next(plugin for plugin in transforms if plugin.name == "azure_prompt_shield")
+        candidates = ("AZURE_CONTENT_SAFETY_KEY",) if named else ()
+        plugin = shield.model_copy(update={"secret_requirements": (PluginSecretRequirement(field="api_key", candidates=candidates),)})
+
+        authoring = direct_control_authoring({"transform": [plugin]}, "azure_prompt_shield")
+
+        expected = {"api_key": {"secret_ref": "AZURE_CONTENT_SAFETY_KEY"}} if named else {}
+        assert authoring.options == expected
+        assert authoring.deployment_fields == ("endpoint",)
+
+    def test_a_returned_aid_is_independent_of_the_next_one(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        view, _ = _direct_control_view(tmp_path)
+        monkeypatch.setattr(planner_authoring_aids, "_AIDS_MEMO", {})
+        first = build_planner_authoring_aids(view)
+        first["content_safety"]["direct_options"]["thresholds"]["hate"] = 6
+        first["content_safety"]["deployment_fields"].append("api_key")
+        first["content_safety"]["rules"].append("extra")
+
+        second = build_planner_authoring_aids(view)
+
+        assert second["content_safety"]["direct_options"]["thresholds"]["hate"] == 2
+        assert second["content_safety"]["deployment_fields"] == ["endpoint"]
+        assert "extra" not in second["content_safety"]["rules"]
 
 
 class TestSessionRepairGuidance:
@@ -2587,7 +2686,7 @@ class TestReviewRegistry:
 
         These aids ride in the planner request — whose palette carries no
         ``request_interpretation_review``, so obeying an unconditional
-        instruction to call it lands on the DISCOVERY_ONLY terminal guard — and
+        instruction to call it earns a ``tool_not_offered`` refusal — and
         in the compose-loop catalog context, whose palette does carry it. The
         STAGING half is unconditional on both surfaces and stays verbatim; only
         the CALL half is scoped. The conditional clause is shared word-for-word
@@ -3031,16 +3130,19 @@ def test_llm_output_contract_rules_teach_row_prefixed_per_query_variables() -> N
     assert "bare {{ <variable> }} is rejected" in rules
 
 
-@pytest.mark.parametrize("auto_wired", [False, True])
-def test_content_safety_reuses_complete_controlled_error_contract(auto_wired: bool) -> None:
-    rules = planner_authoring_aids._content_safety_rules(safety_plugin="azure_content_safety", auto_wired=auto_wired)
+def test_content_safety_reuses_complete_controlled_error_contract(tmp_path: Path) -> None:
+    view, _ = _direct_control_view(tmp_path)
+    rules = build_planner_authoring_aids(view)["content_safety"]["rules"]
     common = planner_authoring_aids._llm_on_error_rules(output_control="azure_content_safety")
     assert all(rule in rules for rule in common)
     assert planner_authoring_aids._LLM_ON_ERROR_QUARANTINE_RULE not in rules
     rendered = "\n".join(rules)
     assert "enclosing closer" in rendered and "required-control coverage" in rendered
     assert "Never relax the control or switch execution surfaces" in rendered
+    assert REQUIRED_CONTROL_MODE_FACT in rendered
+    assert "on_error on a transform, on_validation_failure on a source" in rendered
     assert "relax the control mode" not in rendered and "CLI/batch runtime" not in rendered
+    assert "ask the operator" not in rendered
 
 
 def test_disclosure_teaches_effective_retention_policy_and_grounded_repair() -> None:

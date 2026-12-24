@@ -17,6 +17,7 @@ import pytest
 
 from elspeth.contracts import RunMode, TransformResult
 from elspeth.contracts.errors import PluginRetryableError
+from elspeth.plugins.infrastructure.clients.http import ResponseClassifier
 from elspeth.plugins.transforms.aws.guardrails_client import BedrockGuardrailsClient, GuardrailServiceError
 from elspeth.plugins.transforms.aws.textract_bucket_region import BucketRegionCoordinator, BucketRegionUnverifiedError
 from elspeth.plugins.transforms.aws.textract_document_analysis import AWSTextractDocumentAnalysis
@@ -332,16 +333,22 @@ def test_f50_transport_failure_audits_every_botocore_attempt(monkeypatch: pytest
 class _F61Client(_DIFakeClient):
     """Scripted DI client whose scripted entries may be exceptions to raise."""
 
-    def post(self, url: str, *, json: Any = None, audit_json: Any = None, timeout: float | None = None) -> Any:
-        response = super().post(url, json=json, audit_json=audit_json, timeout=timeout)
-        if isinstance(response, Exception):
-            raise response
-        return response
+    def post(
+        self, url: str, *, response_classifier: ResponseClassifier, json: Any = None, audit_json: Any = None, timeout: float | None = None
+    ) -> httpx.Response:
+        response = super().post(url, json=json, audit_json=audit_json, timeout=timeout, response_classifier=response_classifier)
+        return self._resolve(response, response_classifier)
 
-    def get(self, url: str, *, timeout: float | None = None) -> Any:
-        response = super().get(url, timeout=timeout)
+    def get(self, url: str, *, response_classifier: ResponseClassifier, timeout: float | None = None) -> httpx.Response:
+        response = super().get(url, timeout=timeout, response_classifier=response_classifier)
+        return self._resolve(response, response_classifier)
+
+    @staticmethod
+    def _resolve(response: httpx.Response | Exception, response_classifier: ResponseClassifier) -> httpx.Response:
         if isinstance(response, Exception):
             raise response
+        assert callable(response_classifier)
+        assert response_classifier(response) is None
         return response
 
 
@@ -377,6 +384,7 @@ def test_f61_submit_network_error_still_escalates_to_a_row_retry() -> None:
 
     with pytest.raises(PluginRetryableError):
         _di_run_with_fake(transform, client)
+    assert len(client.posts) == 1
     assert client.get_calls == 0
 
 
@@ -416,7 +424,7 @@ def _f98_concurrent_failure() -> tuple[BaseException, BaseException]:
 
     def run(name: str, live_verify: Any) -> None:
         try:
-            coordinator.verify("docs", live_verify)
+            coordinator.verify("docs", live_verify, flight_id="state-1")
         except BaseException as error:
             outcomes[name] = error
 
@@ -436,13 +444,16 @@ def test_f98_concurrent_follower_failure_is_marked_as_inherited() -> None:
     assert isinstance(leader_error, BucketRegionUnverifiedError)
     assert isinstance(follower_error, BucketRegionUnverifiedError)
     assert follower_error is not leader_error, "the follower re-raised the leader's exception object unmarked"
+    assert leader_error.flight_id == follower_error.flight_id == "state-1"
 
     transform = _f36_document_analysis()
     transform._run_id = "run-1"
     transform._node_id = "node-1"
     reasons = {}
     for name, error in (("leader", leader_error), ("follower", follower_error)):
-        transform._bucket_region_coordinator = SimpleNamespace(verify=lambda bucket, live_verify, error=error: (_ for _ in ()).throw(error))
+        transform._bucket_region_coordinator = SimpleNamespace(
+            verify=lambda bucket, live_verify, *, flight_id, error=error: (_ for _ in ()).throw(error)
+        )
         result = transform._process_single_with_state(
             make_pipeline_row({"document_bucket": "docs", "document_key": "invoice.pdf"}),
             f"state-{name}",
@@ -452,10 +463,11 @@ def test_f98_concurrent_follower_failure_is_marked_as_inherited() -> None:
         assert result.status == "error"
         reasons[name] = result.reason
 
-    assert reasons["leader"] == {"reason": "bucket_region_unverified", "error_type": "AccessDenied"}
+    assert reasons["leader"] == {"reason": "bucket_region_unverified", "error_type": "AccessDenied", "flight_id": "state-1"}
     assert reasons["follower"] == {
         "reason": "bucket_region_unverified",
         "error_type": "AccessDenied",
+        "flight_id": "state-1",
         "cache_status": "shared_failure",
     }
 

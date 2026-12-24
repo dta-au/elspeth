@@ -195,7 +195,7 @@ describe("parseResponse execution error envelopes", () => {
           {
             type: "string_too_long",
             loc: ["body", "content"],
-            msg: "String should have at most 65536 characters",
+            msg: "String should have at most 10000 characters",
           },
         ],
         request_id: "req-1",
@@ -211,11 +211,11 @@ describe("parseResponse execution error envelopes", () => {
     }
 
     expect(error.detail).toBe(
-      "body -> content: String should have at most 65536 characters",
+      "body -> content: String should have at most 10000 characters",
     );
     expect(error.detail).not.toBe("Unprocessable Entity");
     expect(error.errors).toEqual([
-      { message: "body -> content: String should have at most 65536 characters" },
+      { message: "body -> content: String should have at most 10000 characters" },
     ]);
     expect(error.request_id).toBe("req-1");
   });

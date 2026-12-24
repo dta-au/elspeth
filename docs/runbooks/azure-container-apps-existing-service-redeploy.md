@@ -15,7 +15,7 @@ Every platform literal below is measured in the
 > `elspeth-5ec3befc1a` closed on 2026-09-10 by operator ruling. No live cloud
 > acceptance is claimed. This is an executable operator procedure; steps marked
 > **LIVE** require measurements during execution. A future acceptance receipt at
-> `docs/operator/evidence/azure-container-apps/0.8.20.json` is no longer a tracker
+> `docs/operator/evidence/azure-container-apps/0.8.21.json` is no longer a tracker
 > closure or documentation-promotion condition.
 
 > **Temporary deployment hold:** the current candidate supports only fresh/new
@@ -35,9 +35,10 @@ reconnect, renewable Composer request leases with saved progress and current
 inflight accounting, and shared budgets for auth, writes and Composer/execution
 work. An interrupted provider request is not automatically resumed. Automatic
 run handoff covers durable admission, permit-bound PREPARED initialization and
-eligible checkpoint resume, using fresh web and Landscape authority. Unsafe
-effects, incomplete sources and identity/compatibility failures remain
-`recovery_required`; see the [handoff contract](../reference/deployment-platforms.md#durable-run-handoff).
+eligible checkpoint resume, using fresh web and Landscape authority. A run that
+the next server cannot continue ends with a message for its user; unsafe
+effects, unavailable inputs and identity failures remain `recovery_required`.
+See the [handoff contract](../reference/deployment-platforms.md#durable-run-handoff).
 Integrated verification is recorded in the
 [ACA plan](https://github.com/dta-au/elspeth/blob/58b25d524d9c5a2550b0f895ea8f70e1dea9ea51/docs/plans/2026-09-10-aca-pivot-and-replica-residuals.md#final-verification).
 Evidence remains limited to

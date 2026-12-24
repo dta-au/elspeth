@@ -2,15 +2,14 @@
 
 from __future__ import annotations
 
-import json
-
-from sqlalchemy import func, select
+from sqlalchemy import case, func, select
 
 from elspeth.contracts import NodeStateStatus, NodeType
-from elspeth.contracts.enums import FrameKind, GroupSettlementReason
+from elspeth.contracts.enums import FrameKind, GroupSettlementReason, TerminalOutcome
 from elspeth.contracts.errors import AuditIntegrityError
-from elspeth.contracts.hashing import canonical_json_loads
 from elspeth.core.landscape._database_ops import ReadOnlyDatabaseOps
+from elspeth.core.landscape.data_flow.serialization import decode_recorded_json
+from elspeth.core.landscape.rejected_rows import RefusedRejectedRows, refused_rejected_rows
 from elspeth.core.landscape.schema import (
     node_states_table,
     nodes_table,
@@ -38,6 +37,15 @@ class AuditRunStatusProjection:
         if row is None:
             raise AuditIntegrityError("count_failed_collector_groups returned no row for a COUNT aggregate")
         return int(row[0])
+
+    def count_refused_rejected_rows(self, run_id: str) -> RefusedRejectedRows:
+        """Count the source-rejected rows that their output refused, by where they went."""
+        refused = refused_rejected_rows((run_id,)).subquery()
+        discarded = case((refused.c.outcome == TerminalOutcome.FAILURE.value, 1))
+        row = self._ops.execute_fetchone(select(func.count(), func.count(discarded)).select_from(refused))
+        if row is None:
+            raise AuditIntegrityError("count_refused_rejected_rows returned no row for a COUNT aggregate")
+        return RefusedRejectedRows(on_fallback=int(row[0]) - int(row[1]), discarded=int(row[1]))
 
     def count_distinct_source_rows_with_terminal_outcome(self, run_id: str) -> int:
         """Count the distinct source rows that reached a terminal outcome.
@@ -225,29 +233,12 @@ class AuditRunStatusProjection:
                     f"states, so this is a Tier-1 audit-database integrity violation."
                 )
             try:
-                error_payload = canonical_json_loads(db_row.error_json)
-            except json.JSONDecodeError as exc:
+                error_payload = decode_recorded_json(db_row.error_json)
+            except AuditIntegrityError as exc:
                 raise AuditIntegrityError(
                     f"FAILED barrier node_state for node {db_row.node_id!r} / row {db_row.row_id!r} in run "
-                    f"{run_id!r} has unparseable error_json — Tier-1 audit-database integrity violation: {exc}"
+                    f"{run_id!r} has unparseable or non-object error_json"
                 ) from exc
-            # error_json for a FAILED barrier node_state is polymorphic across
-            # legitimate writers: the barrier executors record a
-            # CoalesceFailureReason or RowUnionFailureReason (a dict WITH a
-            # required failure_reason), and the merge-cleanup handler
-            # records an ExecutionError (a dict WITHOUT failure_reason, keys
-            # {exception,type,phase}) for merge-time exceptions. Both are valid
-            # FAILED barrier rows. A non-dict parsed payload is producible by
-            # NEITHER writer (both .to_dict() to objects), so it is Tier-1 audit
-            # corruption — crash with provenance, consistent with the null /
-            # unparseable guards above.
-            if not isinstance(error_payload, dict):
-                raise AuditIntegrityError(
-                    f"FAILED barrier node_state for node {db_row.node_id!r} / row {db_row.row_id!r} in run "
-                    f"{run_id!r} has a non-object error_json payload (got {type(error_payload).__name__}) — the "
-                    f"write side serializes a barrier failure reason or ExecutionError object, so this is a "
-                    f"Tier-1 audit-database integrity violation."
-                )
             # Exclude benign stragglers arriving after a successful coalesce
             # merge or row_union release. Every other FAILED payload — including
             # ExecutionError shapes with no failure_reason — is a real failed

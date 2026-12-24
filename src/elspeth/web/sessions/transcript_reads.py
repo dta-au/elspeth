@@ -26,7 +26,7 @@ def non_private_message_predicate(dialect_name: str) -> ColumnElement[bool]:
 
 
 def validate_transcript_private_custody(conn: Connection, session_id: str) -> None:
-    """Keep corrupt custody fatal using scalar metadata, without payloads."""
+    """Require dedicated Composer custody and a call locator for private evidence."""
     calls = chat_messages_table.c.tool_calls
     count: ColumnElement[int]
     if conn.dialect.name == "sqlite":
@@ -41,7 +41,12 @@ def validate_transcript_private_custody(conn: Connection, session_id: str) -> No
         .where(
             chat_messages_table.c.session_id == session_id,
             ~non_private_message_predicate(conn.dialect.name),
-            or_(chat_messages_table.c.role != "audit", chat_messages_table.c.writer_principal != "compose_loop", count != 1),
+            or_(
+                chat_messages_table.c.role != "audit",
+                chat_messages_table.c.writer_principal != "compose_loop",
+                count != 1,
+                chat_messages_table.c.private_call_operation_id.is_(None),
+            ),
         )
         .limit(1)
     ).first()

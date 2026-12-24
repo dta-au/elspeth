@@ -8,24 +8,38 @@ Extracted from ``TokenSchedulerRepository`` (archived issue elspeth-ef9c36d767).
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import ClassVar
+from typing import TYPE_CHECKING, ClassVar
 
 from sqlalchemy import and_, bindparam, case, select, update
 from sqlalchemy.engine import Connection, RowMapping
 
 from elspeth.contracts.coordination import DEFAULT_RUN_LIVENESS_WINDOW_SECONDS, CoordinationToken, WorkerMembershipToken
-from elspeth.contracts.errors import AuditIntegrityError
-from elspeth.contracts.scheduler import BarrierEmission, GroupLossSpec, SchedulerEventType, TokenWorkItem, TokenWorkStatus
+from elspeth.contracts.enums import TerminalOutcome
+from elspeth.contracts.errors import AuditIntegrityError, SchedulerLeaseLostError
+from elspeth.contracts.pending_decision import PendingDecisionRef, PendingParkContext, pending_decision_columns, pending_decision_context
+from elspeth.contracts.scheduler import (
+    BarrierEmission,
+    FollowerResultFact,
+    GroupLossSpec,
+    SchedulerEventType,
+    TokenWorkItem,
+    TokenWorkStatus,
+)
+from elspeth.core.canonical import canonical_json
 from elspeth.core.landscape.bind_budget import bind_budget_chunks
-from elspeth.core.landscape.database import Tier1Engine
+from elspeth.core.landscape.database import Tier1Engine, _maybe_serialize_shared_connection
 from elspeth.core.landscape.database_clock import read_landscape_transaction_time
 from elspeth.core.landscape.run_coordination_repository import fenced_leader_transaction, fenced_member_transaction
+from elspeth.core.landscape.scheduler import work_items
 from elspeth.core.landscape.scheduler.events import SchedulerEventRecord, SchedulerEventStore
 from elspeth.core.landscape.scheduler.fencing import fenced_write
 from elspeth.core.landscape.scheduler.group_losses import record_group_losses
 from elspeth.core.landscape.scheduler.payload_codec import scrubbed_row_payload_json
+from elspeth.core.landscape.scheduler.payloads import SchedulerPayloads
+from elspeth.core.landscape.scheduler.pending_decisions import validate_pending_decisions
 from elspeth.core.landscape.scheduler.work_items import (
     insert_work_items_idempotent,
     item_from_mapping,
@@ -33,11 +47,15 @@ from elspeth.core.landscape.scheduler.work_items import (
     validate_work_item_references,
 )
 from elspeth.core.landscape.schema import (
+    failed_work_finished_clause,
     pending_sink_bundle_clause,
+    run_workers_table,
     token_outcomes_table,
     token_work_items_table,
-    work_item_token_decided_clause,
 )
+
+if TYPE_CHECKING:
+    from elspeth.core.payload_ledger.runtime import RunPayloadPublication
 
 
 class _PendingSinkTerminalMiss(Exception):
@@ -68,6 +86,7 @@ class TerminalImage:
     """Column image of a TERMINAL disposition: the scrubbed payload; the lease is cleared."""
 
     row_payload_json: str
+    follower_result: FollowerResultFact | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -75,15 +94,16 @@ class FailedImage:
     """Column image of a FAILED disposition; the lease is cleared.
 
     The row payload is purged to ``purged_row_payload_json`` only when the
-    token already carries a completed outcome (a routed failure records it
-    before ``mark_failed``). A token with none is undecided: the claim died on
-    an exception mid-row, and resume re-drives the item from this payload
+    token's outcome finished it (a routed failure records one before
+    ``mark_failed``; see ``failed_work_finished_clause``). Otherwise the claim
+    died on an exception mid-row, and resume re-drives the item from this payload
     (``requeue_undecided_failed_work``), exactly as a hard-killed LEASED item
     keeps its payload for lease recovery. The choice is made in the UPDATE
     itself, from the Tier-1 record, not by the caller.
     """
 
     purged_row_payload_json: str
+    follower_result: FollowerResultFact | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -97,6 +117,7 @@ class PendingSinkImage:
     error_hash: str | None
     error_message: str | None
     lease_owner: str
+    pending_decision: PendingDecisionRef | None = None
 
 
 DispositionImage = BlockedImage | TerminalImage | FailedImage | PendingSinkImage
@@ -112,9 +133,10 @@ class SchedulerDispositionRepository:
         TokenWorkStatus.PENDING_SINK: SchedulerEventType.MARK_PENDING_SINK,
     }
 
-    def __init__(self, engine: Tier1Engine, *, events: SchedulerEventStore) -> None:
+    def __init__(self, engine: Tier1Engine, *, events: SchedulerEventStore, payloads: SchedulerPayloads) -> None:
         self._engine = engine
         self._events = events
+        self._payloads = payloads
 
     def mark_blocked(
         self,
@@ -153,6 +175,7 @@ class SchedulerDispositionRepository:
         work_item_id: str,
         expected_lease_owner: str,
         group_losses: tuple[GroupLossSpec, ...] = (),
+        follower_result: FollowerResultFact | None = None,
     ) -> TokenWorkItem:
         """Mark a leased work item terminal.
 
@@ -174,7 +197,7 @@ class SchedulerDispositionRepository:
             expected_lease_owner=expected_lease_owner,
             member_token=member_token,
             group_losses=group_losses,
-            image=TerminalImage(row_payload_json=scrubbed_row_payload_json(work_item_id)),
+            image=TerminalImage(row_payload_json=scrubbed_row_payload_json(work_item_id), follower_result=follower_result),
         )
 
     def mark_terminal_with_ready_children(
@@ -185,6 +208,7 @@ class SchedulerDispositionRepository:
         emitted_ready: Sequence[BarrierEmission],
         expected_lease_owner: str,
         group_losses: tuple[GroupLossSpec, ...] = (),
+        follower_result: FollowerResultFact | None = None,
     ) -> tuple[TokenWorkItem, tuple[TokenWorkItem, ...]]:
         """Atomically enqueue child continuations and terminalize their parent.
 
@@ -200,7 +224,7 @@ class SchedulerDispositionRepository:
             expected_lease_owner=expected_lease_owner,
             group_losses=group_losses,
             member_token=member_token,
-            image=TerminalImage(row_payload_json=scrubbed_row_payload_json(work_item_id)),
+            image=TerminalImage(row_payload_json=scrubbed_row_payload_json(work_item_id), follower_result=follower_result),
         )
 
     def mark_failed(
@@ -210,6 +234,7 @@ class SchedulerDispositionRepository:
         work_item_id: str,
         expected_lease_owner: str,
         group_losses: tuple[GroupLossSpec, ...] = (),
+        follower_result: FollowerResultFact | None = None,
     ) -> TokenWorkItem:
         """Mark a leased work item failed after retries are exhausted.
 
@@ -227,7 +252,7 @@ class SchedulerDispositionRepository:
             expected_lease_owner=expected_lease_owner,
             member_token=member_token,
             group_losses=group_losses,
-            image=FailedImage(purged_row_payload_json=scrubbed_row_payload_json(work_item_id)),
+            image=FailedImage(purged_row_payload_json=scrubbed_row_payload_json(work_item_id), follower_result=follower_result),
         )
 
     def mark_failed_with_ready_children(
@@ -238,6 +263,7 @@ class SchedulerDispositionRepository:
         emitted_ready: Sequence[BarrierEmission],
         expected_lease_owner: str,
         group_losses: tuple[GroupLossSpec, ...] = (),
+        follower_result: FollowerResultFact | None = None,
     ) -> tuple[TokenWorkItem, tuple[TokenWorkItem, ...]]:
         """Atomically enqueue child continuations and fail their parent."""
         return self._transition_with_ready_children(
@@ -247,7 +273,7 @@ class SchedulerDispositionRepository:
             expected_lease_owner=expected_lease_owner,
             group_losses=group_losses,
             member_token=member_token,
-            image=FailedImage(purged_row_payload_json=scrubbed_row_payload_json(work_item_id)),
+            image=FailedImage(purged_row_payload_json=scrubbed_row_payload_json(work_item_id), follower_result=follower_result),
         )
 
     def mark_pending_sink(
@@ -262,6 +288,7 @@ class SchedulerDispositionRepository:
         error_hash: str | None,
         error_message: str | None,
         expected_lease_owner: str,
+        pending_decision: PendingDecisionRef | None = None,
         group_losses: tuple[GroupLossSpec, ...] = (),
     ) -> TokenWorkItem:
         """Move a claimed item to a durable sink handoff state.
@@ -295,6 +322,7 @@ class SchedulerDispositionRepository:
                 path=path,
                 error_hash=error_hash,
                 error_message=error_message,
+                pending_decision=pending_decision,
                 lease_owner=expected_lease_owner,
             ),
         )
@@ -312,6 +340,7 @@ class SchedulerDispositionRepository:
         error_hash: str | None,
         error_message: str | None,
         expected_lease_owner: str,
+        pending_decision: PendingDecisionRef | None = None,
         group_losses: tuple[GroupLossSpec, ...] = (),
     ) -> tuple[TokenWorkItem, tuple[TokenWorkItem, ...]]:
         """Atomically enqueue children and durably park their parent for a sink."""
@@ -330,6 +359,7 @@ class SchedulerDispositionRepository:
                 path=path,
                 error_hash=error_hash,
                 error_message=error_message,
+                pending_decision=pending_decision,
                 lease_owner=expected_lease_owner,
             ),
         )
@@ -602,6 +632,8 @@ class SchedulerDispositionRepository:
         *,
         caller_owner: str,
         coordination_token: CoordinationToken,
+        sink_ids: Mapping[str, str] | None = None,
+        edge_ids: Mapping[tuple[str, str], str] | None = None,
     ) -> int:
         """Repair PENDING_SINK work whose terminal token outcome is already durable.
 
@@ -646,6 +678,7 @@ class SchedulerDispositionRepository:
             )
             terminalized = 0
             if rows:
+                validate_pending_decisions(conn, [item_from_mapping(row) for row in rows], sink_ids=sink_ids, edge_ids=edge_ids)
                 # A crash between sink durability and the handoff mark can leave
                 # a whole sink write's rows here, so the repair is one
                 # executemany of a fixed-size statement (core/landscape/bind_budget.py)
@@ -700,6 +733,55 @@ class SchedulerDispositionRepository:
                 terminalized = changed
         return terminalized
 
+    @contextmanager
+    def _verify_disposition_loss(self, member: WorkerMembershipToken, item_id: str) -> Iterator[None]:
+        """Only a journalled rotation can excuse a missing transform claim.
+
+        The leader can reap this item during payload preparation or before
+        publication. Check the same evidence in both cases, after rollback.
+        A later attempt may have moved again by the time we regain the CPU.
+        """
+        try:
+            yield
+        except SchedulerLeaseLostError as exc:
+            if (exc.run_id, exc.work_item_id, exc.lease_owner) != (member.run_id, item_id, member.worker_id):
+                raise AuditIntegrityError("Disposition reported a lost lease for another scheduler claim") from exc
+            with _maybe_serialize_shared_connection(self._engine), self._engine.connect() as conn:
+                event = self._events.recovery_event_for_previous_work_item(conn, run_id=member.run_id, previous_work_item_id=item_id)
+                if event is None:
+                    raise AuditIntegrityError("Missing claimed scheduler item without a recovery event") from exc
+                workers = run_workers_table.c
+                role = conn.scalar(select(workers.role).where(workers.run_id == member.run_id, workers.worker_id == event["caller_owner"]))
+            attempt = event["from_attempt"]
+            if (
+                role != "leader"
+                or event["caller_owner"] == member.worker_id
+                or event["from_status"] != TokenWorkStatus.LEASED
+                or event["to_status"] != TokenWorkStatus.READY
+                or event["from_lease_owner"] != member.worker_id
+                or event["to_lease_owner"] is not None
+                or event["to_lease_expires_at"] is not None
+                or type(attempt) is not int
+                or event["to_attempt"] != attempt + 1
+                or event["context_json"] != canonical_json({"previous_work_item_id": item_id})
+                or work_items.work_item_id(member.run_id, event["token_id"], event["node_id"], attempt) != item_id
+                or work_items.work_item_id(member.run_id, event["token_id"], event["node_id"], attempt + 1) != event["work_item_id"]
+            ):
+                raise AuditIntegrityError("Inconsistent scheduler recovery for missing transform claim") from exc
+            raise
+
+    def _prepare_claim(
+        self, member_token: WorkerMembershipToken, work_item_id: str, image: DispositionImage
+    ) -> tuple[SchedulerPayloads, RunPayloadPublication | None]:
+        return self._payloads.prepare_claim(
+            member_token=member_token,
+            item_id=work_item_id,
+            row_payload_json=image.row_payload_json if isinstance(image, BlockedImage | PendingSinkImage) else None,
+            sink_name=image.sink_name if isinstance(image, PendingSinkImage) else None,
+            queue_key=image.queue_key if isinstance(image, BlockedImage) else None,
+            barrier_key=image.barrier_key if isinstance(image, BlockedImage) else None,
+        )
+
     def _transition(
         self,
         *,
@@ -714,19 +796,29 @@ class SchedulerDispositionRepository:
     ) -> TokenWorkItem:
         if expected_lease_owner != member_token.worker_id:
             raise ValueError("disposition lease owner must match membership token")
-        with fenced_member_transaction(self._engine, member_token=member_token, verb="_transition") as conn:
-            after = self._transition_on(
-                conn,
-                work_item_id=work_item_id,
-                status=status,
-                image=image,
-                expected_statuses=expected_statuses,
-                expected_lease_owner=expected_lease_owner,
-                group_losses=group_losses,
-                member_token=member_token,
-                require_complete_pending_sink_bundle=require_complete_pending_sink_bundle,
-            )
-        return item_from_mapping(after)
+        with self._verify_disposition_loss(member_token, work_item_id):
+            prepared = None
+            if isinstance(image, BlockedImage | PendingSinkImage):
+                _, prepared = self._prepare_claim(member_token, work_item_id, image)
+            with fenced_member_transaction(self._engine, member_token=member_token, verb="_transition") as conn:
+                if prepared is not None:
+                    # Publish while the item authority still owns the lease. A
+                    # failed disposition CAS or readback rolls this back too.
+                    prepared.publish_on(conn)
+                after = self._transition_on(
+                    conn,
+                    work_item_id=work_item_id,
+                    status=status,
+                    image=image,
+                    expected_statuses=expected_statuses,
+                    expected_lease_owner=expected_lease_owner,
+                    group_losses=group_losses,
+                    member_token=member_token,
+                    require_complete_pending_sink_bundle=require_complete_pending_sink_bundle,
+                )
+                if isinstance(image, BlockedImage | PendingSinkImage):
+                    self._payloads.check_on(conn, prepared, work_item=after)
+            return item_from_mapping(after)
 
     def _transition_with_ready_children(
         self,
@@ -744,48 +836,57 @@ class SchedulerDispositionRepository:
             raise ValueError("atomic child disposition requires at least one READY emission")
         if expected_lease_owner != member_token.worker_id:
             raise ValueError("disposition lease owner must match membership token")
-        with fenced_member_transaction(self._engine, member_token=member_token, verb="_transition_with_ready_children") as conn:
-            children = [
-                self._prepare_ready_emission_on(
-                    conn,
-                    parent_work_item_id=work_item_id,
-                    run_id=member_token.run_id,
-                    emission=emission,
-                )
-                for emission in emitted_ready
-            ]
-            inserted_ids = insert_work_items_idempotent(
-                conn,
-                values=[values for values, _event in children],
-                operation=f"atomic child enqueue for parent work_item_id={work_item_id!r}",
-            )
-            events_by_id = {event.work_item_id: event for _values, event in children}
-            self._events.record_many(conn, records=[event for identity, event in events_by_id.items() if identity in inserted_ids])
-            persisted_children = [
-                row
-                for chunk in bind_budget_chunks(tuple(events_by_id))
-                for row in conn.execute(
-                    select(token_work_items_table).where(
-                        token_work_items_table.c.run_id == member_token.run_id,
-                        token_work_items_table.c.work_item_id.in_(chunk),
+        with self._verify_disposition_loss(member_token, work_item_id):
+            scoped, parent = self._prepare_claim(member_token, work_item_id, image)
+            prepared_children = tuple(scoped.prepare_emission(run_id=member_token.run_id, emission=child) for child in emitted_ready)
+            with fenced_member_transaction(self._engine, member_token=member_token, verb="_transition_with_ready_children") as conn:
+                children = [
+                    self._prepare_ready_emission_on(
+                        conn,
+                        parent_work_item_id=work_item_id,
+                        run_id=member_token.run_id,
+                        emission=emission,
                     )
+                    for emission in emitted_ready
+                ]
+                inserted_ids = insert_work_items_idempotent(
+                    conn,
+                    values=[values for values, _event in children],
+                    operation=f"atomic child enqueue for parent work_item_id={work_item_id!r}",
                 )
-                .mappings()
-                .all()
-            ]
-            rows_by_id = {row["work_item_id"]: row for row in persisted_children}
-            child_rows = tuple(rows_by_id[event.work_item_id] for _values, event in children)
-            parent_row = self._transition_on(
-                conn,
-                work_item_id=work_item_id,
-                status=status,
-                image=image,
-                expected_lease_owner=expected_lease_owner,
-                group_losses=group_losses,
-                member_token=member_token,
-                require_complete_pending_sink_bundle=require_complete_pending_sink_bundle,
-            )
-        return item_from_mapping(parent_row), tuple(item_from_mapping(row) for row in child_rows)
+                events_by_id = {event.work_item_id: event for _values, event in children}
+                self._events.record_many(conn, records=[event for identity, event in events_by_id.items() if identity in inserted_ids])
+                persisted_children = [
+                    row
+                    for chunk in bind_budget_chunks(tuple(events_by_id))
+                    for row in conn.execute(
+                        select(token_work_items_table).where(
+                            token_work_items_table.c.run_id == member_token.run_id,
+                            token_work_items_table.c.work_item_id.in_(chunk),
+                        )
+                    )
+                    .mappings()
+                    .all()
+                ]
+                rows_by_id = {row["work_item_id"]: row for row in persisted_children}
+                child_rows = tuple(rows_by_id[event.work_item_id] for _values, event in children)
+                for prepared, child in zip(prepared_children, child_rows, strict=True):
+                    scoped.publish_on(conn, prepared, work_item=child, replay=child["work_item_id"] not in inserted_ids)
+                if parent is not None:
+                    parent.publish_on(conn)
+                parent_row = self._transition_on(
+                    conn,
+                    work_item_id=work_item_id,
+                    status=status,
+                    image=image,
+                    expected_lease_owner=expected_lease_owner,
+                    group_losses=group_losses,
+                    member_token=member_token,
+                    require_complete_pending_sink_bundle=require_complete_pending_sink_bundle,
+                )
+                if isinstance(image, BlockedImage | PendingSinkImage):
+                    scoped.check_on(conn, parent, work_item=parent_row)
+            return item_from_mapping(parent_row), tuple(item_from_mapping(row) for row in child_rows)
 
     def _prepare_ready_emission_on(
         self,
@@ -882,11 +983,23 @@ class SchedulerDispositionRepository:
         ]
         if expected_lease_owner is not None:
             predicates.append(token_work_items_table.c.lease_owner == expected_lease_owner)
-        before = (
-            conn.execute(select(token_work_items_table).where(token_work_items_table.c.work_item_id == work_item_id))
-            .mappings()
-            .one_or_none()
-        )
+        fact = image.follower_result if isinstance(image, (TerminalImage, FailedImage)) else None
+        if fact is not None:
+            if not isinstance(fact, FollowerResultFact):
+                raise TypeError("Expected a FollowerResultFact for the disposition event")
+            expected_status = TokenWorkStatus.FAILED if fact.outcome is TerminalOutcome.FAILURE else TokenWorkStatus.TERMINAL
+            if status is not expected_status:
+                raise AuditIntegrityError(f"Follower result {fact.path.value} incompatible with disposition {status.value}")
+            # Membership fences run and worker identity. Only the follower
+            # role contributes results to the leader through this journal.
+            workers = run_workers_table.c
+            predicates.append(
+                select(workers.worker_id)
+                .where(workers.run_id == member_token.run_id, workers.worker_id == member_token.worker_id, workers.role == "follower")
+                .exists()
+            )
+        before = conn.execute(select(token_work_items_table).where(*predicates)).mappings().one_or_none()
+        context: PendingParkContext | dict[str, str] | None = fact.event_context() if fact is not None else None
         next_lease_owner: str | None
         if isinstance(image, BlockedImage):
             # F1: barrier holds are restored from the journal using this
@@ -929,7 +1042,7 @@ class SchedulerDispositionRepository:
                     status=status.value,
                     updated_at=database_now,
                     row_payload_json=case(
-                        (work_item_token_decided_clause(), image.purged_row_payload_json),
+                        (failed_work_finished_clause(), image.purged_row_payload_json),
                         else_=token_work_items_table.c.row_payload_json,
                     ),
                     lease_owner=None,
@@ -938,6 +1051,20 @@ class SchedulerDispositionRepository:
             )
             next_lease_owner = None
         elif isinstance(image, PendingSinkImage):
+            # Validate before the database shape constraint fires. If this
+            # caller no longer owns the row, the CAS below must diagnose the
+            # lost lease first, regardless of the attempted disposition.
+            if before is not None:
+                context = pending_decision_context(
+                    None,
+                    pending_decision=image.pending_decision,
+                    sink_name=image.sink_name,
+                    outcome=image.outcome,
+                    path=image.path,
+                    error_hash=image.error_hash,
+                    error_message=image.error_message,
+                )
+            decision = pending_decision_columns(image.pending_decision)
             result = conn.execute(
                 update(token_work_items_table)
                 .where(and_(*predicates))
@@ -950,6 +1077,9 @@ class SchedulerDispositionRepository:
                     pending_path=image.path,
                     pending_error_hash=image.error_hash,
                     pending_error_message=image.error_message,
+                    pending_decision_kind=decision["pending_decision_kind"],
+                    pending_decision_ref=decision["pending_decision_ref"],
+                    pending_decision_state_id=decision["pending_decision_state_id"],
                     lease_owner=image.lease_owner,
                     lease_expires_at=None,
                 )
@@ -971,6 +1101,8 @@ class SchedulerDispositionRepository:
                 .mappings()
                 .one_or_none()
             )
+            if actual is None and expected_lease_owner is not None:
+                raise SchedulerLeaseLostError(work_item_id=work_item_id, lease_owner=expected_lease_owner, run_id=member_token.run_id)
             if actual is None:
                 actual_message = "missing"
             else:
@@ -1025,6 +1157,7 @@ class SchedulerDispositionRepository:
             from_lease_expires_at=before["lease_expires_at"],
             to_lease_expires_at=None,
             caller_owner=expected_lease_owner,
+            context=context,
         )
         record_group_losses(conn, run_id=member_token.run_id, specs=group_losses, recorded_by=member_token.worker_id, now=database_now)
 

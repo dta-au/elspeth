@@ -55,3 +55,5 @@ sinks:
         mode: observed
 landscape:
   url: sqlite:///examples/openrouter_sentiment/runs/audit.db
+payload_store:
+  base_path: examples/openrouter_sentiment/runs/payloads/audit

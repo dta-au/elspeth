@@ -294,6 +294,7 @@ class TestActiveLangfuseTracer:
 
         call_kwargs = client.generation.update_calls[0]
         assert "usage_details" not in call_kwargs
+        assert "metadata" not in call_kwargs
 
     def test_record_success_with_latency_includes_metadata(self) -> None:
         tracer, client = self._make_tracer()
@@ -305,10 +306,11 @@ class TestActiveLangfuseTracer:
             response_content="positive",
             model="gpt-4",
             latency_ms=42.5,
+            limiter_wait_ms=0.0,
         )
 
         call_kwargs = client.generation.update_calls[0]
-        assert call_kwargs["metadata"] == {"latency_ms": 42.5}
+        assert call_kwargs["metadata"] == {"latency_ms": 42.5, "limiter_wait_ms": 0.0}
 
     def test_record_success_with_extra_metadata_merges(self) -> None:
         """Verify extra_metadata is merged into span metadata."""
@@ -375,6 +377,18 @@ class TestActiveLangfuseTracer:
 
         call_kwargs = client.generation.update_calls[0]
         assert call_kwargs["metadata"] == {"latency_ms": 5000.0}
+
+    def test_record_error_without_dispatch_reports_only_measured_wait(self) -> None:
+        tracer, client = self._make_tracer()
+        tracer.record_error(
+            parent=_ROW_PARENT,
+            query_name="classify",
+            prompt="Classify this",
+            error_message="wait cap exceeded",
+            model="gpt-4",
+            limiter_wait_ms=5000.0,
+        )
+        assert client.generation.update_calls[0]["metadata"] == {"limiter_wait_ms": 5000.0}
 
     def test_record_exception_logs_warning(self) -> None:
         """Tracing failures go to structlog only — No Silent Failures."""

@@ -184,3 +184,6 @@ sinks:
 
 landscape:
   url: sqlite:///examples/ab_llm_experiment/runs/audit_models.db
+
+payload_store:
+  base_path: examples/ab_llm_experiment/runs/payloads/audit_models

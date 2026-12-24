@@ -3,25 +3,31 @@
 from __future__ import annotations
 
 import ipaddress
-from dataclasses import dataclass
 from ipaddress import IPv4Network, IPv6Network
-from typing import Annotated, Any, Literal, cast
+from typing import Annotated, Any, Literal
 
 import httpx
 from pydantic import AfterValidator, BaseModel, Field, field_validator, model_validator
 
 from elspeth.contracts import CallType, Determinism
 from elspeth.contracts.audit import Call
+from elspeth.contracts.batch_runtime import TimeBoundedCall
 from elspeth.contracts.call_data import HTTPCallRequest
+from elspeth.contracts.call_mode import SourceRequestNotSentError
 from elspeth.contracts.contexts import LifecycleContext, TransformContext
 from elspeth.contracts.contract_propagation import narrow_contract_to_output
 from elspeth.contracts.enums import RunMode
-from elspeth.contracts.errors import FrameworkBugError
-from elspeth.contracts.plugin_assistance import PluginAssistance
+from elspeth.contracts.errors import FrameworkBugError, LimiterWaitExceeded
+from elspeth.contracts.http_header_values import require_http_header_value
+from elspeth.contracts.malformed_response import (
+    MalformedResponseError,
+    ResponseRefusedError,
+    ResponseRefusedReason,
+)
+from elspeth.contracts.plugin_assistance import ComposerHint, PluginAssistance
 from elspeth.contracts.plugin_capabilities import ContentTrust
 from elspeth.contracts.schema import FieldDefinition, SchemaConfig
 from elspeth.contracts.schema_contract import PipelineRow
-from elspeth.contracts.trust_boundary import trust_boundary
 from elspeth.contracts.wire_visible_identity import is_wire_visible_placeholder
 from elspeth.core.security.web import (
     HTTPOrigin,
@@ -29,6 +35,7 @@ from elspeth.core.security.web import (
     SSRFSafeRequest,
     configured_url_refusal_message,
     parse_http_origin,
+    parse_http_target,
     validate_allowed_http_origin,
     validate_archived_ssrf_request,
     validate_configured_url_for_ssrf,
@@ -36,15 +43,20 @@ from elspeth.core.security.web import (
 )
 from elspeth.core.security.web import NetworkError as SSRFNetworkError
 from elspeth.plugins.infrastructure.base import BaseTransform
-from elspeth.plugins.infrastructure.clients.fingerprinting import fingerprint_headers, fingerprint_url
-from elspeth.plugins.infrastructure.clients.http import AuditedHTTPClient, HTTPResponseBodyTooLargeError, HTTPResponseEncodingLimitError
+from elspeth.plugins.infrastructure.clients.fingerprinting import NOT_RETAINED_NON_ASCII_HEADER_VALUE, fingerprint_headers, fingerprint_url
+from elspeth.plugins.infrastructure.clients.http import (
+    AuditedHTTPClient,
+    HTTPResponseBodyRefused,
+    ResponseParse,
+)
+from elspeth.plugins.infrastructure.clients.response_text import has_no_content, response_media_type
 from elspeth.plugins.infrastructure.config_base import TransformDataConfig
+from elspeth.plugins.infrastructure.local_work import local_call_seconds
 from elspeth.plugins.infrastructure.results import TransformResult
 from elspeth.plugins.infrastructure.schema_factory import create_schema_from_config
 from elspeth.plugins.transforms.web_scrape_errors import (
     URL_FIELD_MISSING,
     URL_NOT_A_STRING,
-    BodyTooLargeError,
     ClientError,
     ForbiddenError,
     InvalidURLError,
@@ -54,9 +66,11 @@ from elspeth.plugins.transforms.web_scrape_errors import (
     ServerError,
     UnauthorizedError,
     WebScrapeError,
+    repeat_url_refusal,
     row_url_policy_refusal,
     row_url_value_refusal,
 )
+from elspeth.plugins.transforms.web_scrape_links import validate_row_url_syntax
 
 DEFAULT_ALLOWED_CONTENT_TYPES: tuple[str, ...] = (
     "text/csv",
@@ -94,7 +108,7 @@ class BlobFetchHTTPConfig(BaseModel):
     timeout: int = Field(
         default=30,
         gt=0,
-        description="Total wall-clock seconds from dispatch for each HTTP request, including DNS, connect, TLS, send, headers, body, and every redirect hop. Rate-limiter waits are bounded separately by the same number of seconds.",
+        description="Total seconds per HTTP request, including DNS, connect, TLS, send, headers, body, and every redirect hop. Local rate-limiter waits are excluded and have no limit unless a service cap is configured.",
     )
     max_body_bytes: int = Field(default=10 * 1024 * 1024, gt=0, description="Maximum response body size in bytes.")
     allowed_hosts: Literal["public_only", "allow_private"] | Annotated[list[CidrStr], Field(min_length=1)] = Field(
@@ -116,20 +130,14 @@ class BlobFetchHTTPConfig(BaseModel):
     @field_validator("abuse_contact", "fetch_reason")
     @classmethod
     def _validate_wire_visible_header(cls, value: str, info: Any) -> str:
-        if not value.strip():
+        name = "X-Abuse-Contact" if info.field_name == "abuse_contact" else "X-Fetch-Reason"
+        require_http_header_value(value, name, config_field=f"http.{info.field_name}")
+        if not value:
             raise ValueError(f"{info.field_name} must not be empty")
         if is_wire_visible_placeholder(value):
             raise ValueError(
                 f"{info.field_name} must be supplied by the operator or deployment identity; "
                 "placeholder values are not valid for wire-visible HTTP headers"
-            )
-        if not value.isascii():
-            bad_index = next(i for i, char in enumerate(value) if not char.isascii())
-            bad_char = value[bad_index]
-            raise ValueError(
-                f"{info.field_name} contains a non-ASCII character {bad_char!r} "
-                f"(U+{ord(bad_char):04X}) at position {bad_index}; this value is sent "
-                "verbatim as an HTTP request header and must be ASCII-encodable."
             )
         return value
 
@@ -256,36 +264,10 @@ def _final_response_ip(response: httpx.Response) -> str:
     return final_host
 
 
-@dataclass(frozen=True, slots=True)
-class _ContentType:
-    """The response's content-type header, parsed once at the HTTP boundary.
-
-    ``raw`` preserves absence as ``None`` so routed error metadata reports a
-    missing header as missing rather than as an externally supplied empty
-    string; ``normalized`` is the bare media type the allow-list decision uses.
-    """
-
-    raw: str | None
-    normalized: str
-
-
-@trust_boundary(
-    tier=3,
-    source="HTTP response headers returned by an external server via httpx",
-    source_param="response",
-    suppresses=("R1",),
-    invariant=(
-        "parses the content-type header into an owned _ContentType; an absent "
-        "header is preserved as raw=None and normalizes to the empty string, "
-        "which cannot match any configured allowed content type and so surfaces "
-        "as the row's unsupported_content_type error — never raises, never "
-        "fabricates a type"
-    ),
-    non_raising=True,
-)
-def _parse_content_type(response: httpx.Response) -> _ContentType:
-    raw = cast("str | None", response.headers.get("content-type"))
-    return _ContentType(raw=raw, normalized="" if raw is None else raw.split(";", 1)[0].strip().lower())
+class _DisallowedContentType(ResponseRefusedError):
+    def __init__(self, content_type: str | None) -> None:
+        super().__init__("Content type not allowed", reason=ResponseRefusedReason.CONTENT_TYPE_NOT_ALLOWED)
+        self.content_type = content_type if content_type is None or content_type.isascii() else NOT_RETAINED_NON_ASCII_HEADER_VALUE
 
 
 def _blob_fetch_added_output_fields(cfg: BlobFetchConfig) -> tuple[FieldDefinition, ...]:
@@ -320,7 +302,7 @@ def _build_blob_fetch_output_schema_config(schema_config: SchemaConfig, cfg: Blo
     )
 
 
-class BlobFetch(BaseTransform):
+class BlobFetch(BaseTransform, TimeBoundedCall):
     """Fetch an HTTP(S) URL into the run payload store and emit a blob reference."""
 
     # url_field is the INPUT column (the URL to fetch); every option below is
@@ -339,7 +321,7 @@ class BlobFetch(BaseTransform):
     name = "blob_fetch"
     determinism = Determinism.EXTERNAL_CALL
     plugin_version = "2.0.0"
-    source_file_hash: str | None = "sha256:9a34b36970aa9a49"
+    source_file_hash: str | None = "sha256:850223460c2f51ee"
     config_model = BlobFetchConfig
     passes_through_input = True
     fetches_http = True
@@ -430,10 +412,22 @@ class BlobFetch(BaseTransform):
                 issue_code=None,
                 summary="Fetch an HTTP(S) URL into the run payload store and emit a blob reference plus fetch metadata.",
                 composer_hints=(
-                    "Use blob_fetch when rows contain document URLs and downstream parser transforms should consume blob_ref, not raw bytes.",
-                    "blob_fetch does not parse content; chain a registered parser after it — blob_csv_expand for CSV, blob_json_expand for JSON or JSONL, blob_text_expand for plain text.",
-                    "allowed_content_types is a strict exact MIME allowlist; add operator-approved types explicitly.",
-                    "http.abuse_contact and http.fetch_reason are mandatory and sent as wire-visible headers.",
+                    ComposerHint(
+                        "Use blob_fetch when rows contain document URLs and downstream parser transforms should consume blob_ref, not raw bytes.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        "blob_fetch does not parse content; chain a registered parser after it — blob_csv_expand for CSV, blob_json_expand for JSON or JSONL, blob_text_expand for plain text.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        "allowed_content_types is a strict exact MIME allowlist; add operator-approved types explicitly.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        "http.abuse_contact and http.fetch_reason are mandatory and sent as wire-visible headers.",
+                        requires_tools=frozenset(),
+                    ),
                 ),
             )
         return None
@@ -484,6 +478,8 @@ class BlobFetch(BaseTransform):
         def _fake_fetch_url(
             safe_request: SSRFSafeRequest,
             probe_ctx: TransformContext,
+            *,
+            parse: ResponseParse[str],
         ) -> tuple[httpx.Response, str, _InvariantCall]:
             del probe_ctx
             return (
@@ -534,6 +530,11 @@ class BlobFetch(BaseTransform):
         self._limiter = ctx.rate_limit_registry
         self._telemetry_emit = ctx.telemetry_emit
 
+    @property
+    def longest_call_seconds(self) -> float:
+        """``timeout`` covers the request with its redirects and its body; storing the body follows."""
+        return self._timeout + local_call_seconds(input_bytes=self._max_body_bytes)
+
     def process(self, row: PipelineRow, ctx: TransformContext) -> TransformResult:
         try:
             if self._url is not None:
@@ -544,7 +545,10 @@ class BlobFetch(BaseTransform):
                 raise FrameworkBugError("blob_fetch has no configured URL source")
             if type(url) is not str:
                 raise TypeError("URL field must be a string")
+            if self._url is None:
+                validate_row_url_syntax(url)
             validate_allowed_http_origin(url, self._allowed_origins)
+            target = parse_http_target(url)
             session = ctx.call_mode_session
             if session is not None and session.mode is RunMode.REPLAY:
                 archived = session.replay_ssrf_request(
@@ -554,7 +558,7 @@ class BlobFetch(BaseTransform):
                     current_state_id=ctx.state_id,
                     current_operation_id=None,
                 )
-                safe_request = validate_archived_ssrf_request(url, archived, allowed_ranges=self._allowed_ranges)
+                safe_request = validate_archived_ssrf_request(target, archived, allowed_ranges=self._allowed_ranges)
             elif session is not None and session.mode is RunMode.VERIFY:
                 archived = session.replay_ssrf_request(
                     original_url=url,
@@ -563,7 +567,7 @@ class BlobFetch(BaseTransform):
                     current_state_id=ctx.state_id,
                     current_operation_id=None,
                 )
-                archived_safe = validate_archived_ssrf_request(url, archived, allowed_ranges=self._allowed_ranges)
+                archived_safe = validate_archived_ssrf_request(target, archived, allowed_ranges=self._allowed_ranges)
                 pre_dns_request = HTTPCallRequest(
                     method="GET",
                     url=fingerprint_url(url),
@@ -581,36 +585,37 @@ class BlobFetch(BaseTransform):
                     current_state_id=ctx.state_id,
                     current_operation_id=None,
                 )
-                safe_request = validate_url_for_ssrf(url, allowed_ranges=self._allowed_ranges)
+                safe_request = validate_url_for_ssrf(target, allowed_ranges=self._allowed_ranges)
             else:
-                safe_request = validate_url_for_ssrf(url, allowed_ranges=self._allowed_ranges)
+                safe_request = validate_url_for_ssrf(target, allowed_ranges=self._allowed_ranges)
         # Missing row fields, security violations, DNS failures, and invalid
         # URL value types are row-level validation failures, not retries.
-        except SSRFBlockedError as exc:
-            return TransformResult.error(row_url_policy_refusal(exc))
-        except SSRFNetworkError as exc:
-            return TransformResult.error(row_url_policy_refusal(exc))
+        except (SourceRequestNotSentError, SSRFBlockedError, SSRFNetworkError) as exc:
+            refused = (
+                repeat_url_refusal(exc, target, ctx, allowed_ranges=self._allowed_ranges) if type(exc) is SourceRequestNotSentError else exc
+            )
+            return TransformResult.error(row_url_policy_refusal(refused))
         except TypeError as exc:
             return TransformResult.error(row_url_value_refusal(URL_NOT_A_STRING, exc))
         except KeyError as exc:
             return TransformResult.error(row_url_value_refusal(URL_FIELD_MISSING, exc))
 
+        def admit(candidate: httpx.Response) -> str:
+            media = response_media_type(candidate)
+            if media is None:
+                raise _DisallowedContentType(None)
+            if media.essence not in self._allowed_content_types:
+                raise _DisallowedContentType(candidate.headers["content-type"])
+            return media.essence
+
+        parse = ResponseParse(admit)
         try:
-            response, final_hostname_url, call = self._fetch_url(safe_request, ctx)
+            response, final_hostname_url, call = self._fetch_url(safe_request, ctx, parse=parse)
             final_resolved_ip = _final_response_ip(response)
-        except BodyTooLargeError as exc:
-            return TransformResult.error(
-                {
-                    "reason": "body_too_large",
-                    "error": f"response body {exc.body_size} bytes exceeds max_body_bytes {exc.max_body_bytes}",
-                    "body_size": exc.body_size,
-                    "max_body_bytes": exc.max_body_bytes,
-                }
-            )
-        except HTTPResponseEncodingLimitError as exc:
-            return TransformResult.error(
-                {"reason": "body_too_large", "error": "response encoding limit exceeded", "error_type": exc.reason}
-            )
+        except LimiterWaitExceeded as exc:
+            return TransformResult.error(exc.to_transform_error_reason(), retryable=False)
+        except HTTPResponseBodyRefused as exc:
+            return TransformResult.error(exc.as_transform_reason())
         except WebScrapeError as exc:
             if exc.retryable:
                 raise
@@ -622,17 +627,20 @@ class BlobFetch(BaseTransform):
                 }
             )
 
-        content_type = _parse_content_type(response)
-        if content_type.normalized not in self._allowed_content_types:
+        try:
+            content_type = parse(response)
+        except _DisallowedContentType as refusal:
             return TransformResult.error(
                 {
                     "reason": "unsupported_content_type",
                     "error": (
-                        f"content-type {content_type.raw!r} is not allowed; allowed values are {sorted(self._allowed_content_types)!r}"
+                        f"content-type {refusal.content_type!r} is not allowed; allowed values are {sorted(self._allowed_content_types)!r}"
                     ),
-                    "content_type": content_type.raw,
+                    "content_type": refusal.content_type,
                 }
             )
+        except MalformedResponseError as exc:
+            return TransformResult.error({"reason": "unsupported_content_type", "error": str(exc)})
 
         body = response.content
         body_size = len(body)
@@ -655,7 +663,7 @@ class BlobFetch(BaseTransform):
 
         output = row.to_dict()
         output[self._blob_ref_field] = blob_ref
-        output[self._content_type_field] = content_type.normalized
+        output[self._content_type_field] = content_type
         output[self._size_bytes_field] = body_size
         output[self._sha256_field] = blob_ref
         output[self._fetch_status_field] = response.status_code
@@ -679,7 +687,9 @@ class BlobFetch(BaseTransform):
             },
         )
 
-    def _fetch_url(self, safe_request: SSRFSafeRequest, ctx: TransformContext) -> tuple[httpx.Response, str, Call]:
+    def _fetch_url(
+        self, safe_request: SSRFSafeRequest, ctx: TransformContext, *, parse: ResponseParse[str]
+    ) -> tuple[httpx.Response, str, Call]:
         if ctx.state_id is None:
             raise FrameworkBugError("ctx.state_id not set by executor — executor must set state_id before calling process().")
         # No message raised below names the URL (row data; see web_scrape).
@@ -705,6 +715,7 @@ class BlobFetch(BaseTransform):
         try:
             response, final_hostname_url, call = client.get_ssrf_safe(
                 safe_request,
+                response_classifier=parse.classify,
                 headers=headers,
                 follow_redirects=True,
                 allowed_ranges=self._allowed_ranges,
@@ -724,17 +735,13 @@ class BlobFetch(BaseTransform):
                 raise InvalidURLError(f"Unresolved redirect HTTP {response.status_code} (missing or empty Location header)")
             if 400 <= response.status_code < 500:
                 raise ClientError(f"HTTP {response.status_code}", retryable=response.status_code == 408)
+            if not response.is_success or has_no_content(response):
+                raise ClientError(f"HTTP {response.status_code} cannot supply a blob", retryable=False)
             return response, final_hostname_url, call
         except httpx.TimeoutException as exc:
             raise NetworkError("Timeout fetching the row's URL") from exc
         except httpx.ConnectError as exc:
             raise NetworkError("Connection error fetching the row's URL") from exc
-        except HTTPResponseBodyTooLargeError as exc:
-            raise BodyTooLargeError(
-                f"response body {exc.body_size} bytes exceeds max_body_bytes {exc.max_body_bytes}",
-                body_size=exc.body_size,
-                max_body_bytes=exc.max_body_bytes,
-            ) from exc
         except SSRFBlockedError as exc:
             from elspeth.plugins.transforms.web_scrape_errors import SSRFBlockedError as WSSRFBlockedError
 

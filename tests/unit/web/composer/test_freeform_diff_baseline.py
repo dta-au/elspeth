@@ -220,8 +220,8 @@ async def test_diff_uses_request_start_and_resets_for_next_request(
     assert "post_call_hints" not in payloads[0]
     if explicit_approval:
         assert len(payloads[1]["post_call_hints"]) == 1
-        assert "not applied" in payloads[1]["post_call_hints"][0]
-        assert "pending approval" in payloads[1]["post_call_hints"][0]
+        assert "not applied" in payloads[1]["post_call_hints"][0]["text"]
+        assert "pending approval" in payloads[1]["post_call_hints"][0]["text"]
     else:
         assert "post_call_hints" not in payloads[1]
 
@@ -493,7 +493,7 @@ async def test_accepted_baseline_is_not_rescanned_for_the_diff(
     poisoned_version = (await sessions.get_state(poisoned_id)).version
     clean, current_id = await save_working_state(clean)
     # Control: the accepted baseline really is credential-shaped.
-    assert find_credential_material(poisoned.to_dict(), purpose="admission") is not None
+    assert find_credential_material(poisoned.to_dict()) is not None
     events: list[ComposerProgressEvent] = []
 
     async def progress(event: ComposerProgressEvent) -> None:

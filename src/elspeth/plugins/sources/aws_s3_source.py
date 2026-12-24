@@ -33,7 +33,7 @@ from elspeth.contracts.contexts import SourceContext
 from elspeth.contracts.contract_builder import ContractBuilder, ContractFieldLimitExceeded, ContractRowRejected
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.identifiers import validate_field_names
-from elspeth.contracts.plugin_assistance import PluginAssistance
+from elspeth.contracts.plugin_assistance import ComposerHint, PluginAssistance
 from elspeth.contracts.plugin_capabilities import WebConfigAuthority
 from elspeth.contracts.safe_validation_errors import safe_validation_error_text
 from elspeth.contracts.schema_contract_factory import create_contract_from_config
@@ -49,6 +49,7 @@ from elspeth.plugins.infrastructure.config_base import (
     declared_source_schema_field_names,
 )
 from elspeth.plugins.infrastructure.config_content import reject_nonfinite_constant
+from elspeth.plugins.infrastructure.sample_connection_options import require_deployment_connection_value
 from elspeth.plugins.infrastructure.schema_factory import create_schema_from_config
 from elspeth.plugins.infrastructure.text_decoding import (
     BYTE_ESCAPE_ERRORS,
@@ -57,6 +58,7 @@ from elspeth.plugins.infrastructure.text_decoding import (
     escaped_line_to_bytes,
     line_byte_codec_from_head,
 )
+from elspeth.plugins.sources._csv_records import CSVRecordReader, CSVSizeError
 from elspeth.plugins.sources._schema_admission import admit_source_row
 from elspeth.plugins.sources.field_normalization import (
     ExternalHeaderError,
@@ -72,6 +74,8 @@ _DOWNLOAD_CHUNK_BYTES = 64 * 1024
 _SPOOL_MEMORY_BYTES = 8 * 1024 * 1024
 _MAX_ETAG_BYTES = 1024
 _MAX_BUCKET_CHARS = 2048
+_EXAMPLE_BUCKET = "audit-input"
+SAMPLE_CONNECTION_VALUES = frozenset({_EXAMPLE_BUCKET})
 _MAX_KEY_BYTES = 1024
 _MAX_ENDPOINT_CHARS = 2048
 _MAX_REGION_CHARS = 64
@@ -141,6 +145,11 @@ class AWSS3SourceConfig(DataPluginConfig):
         if not value.strip() or len(value) > _MAX_BUCKET_CHARS:
             raise ValueError("bucket must be nonblank and at most 2048 characters")
         return reject_operator_required_placeholder_value(value, field_name="bucket")
+
+    @field_validator("bucket")
+    @classmethod
+    def require_deployment_bucket(cls, value: str) -> str:
+        return require_deployment_connection_value(value, field_name="bucket", samples=SAMPLE_CONNECTION_VALUES)
 
     @field_validator("key")
     @classmethod
@@ -932,7 +941,7 @@ class AWSS3Source(BaseSource):
     name = "aws_s3"
     determinism = Determinism.IO_READ
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:3b04c18b685fb0b6"
+    source_file_hash: str | None = "sha256:f842003b3a0d9444"
     config_model = AWSS3SourceConfig
     web_config_authority = WebConfigAuthority.OPERATOR_PROFILED
 
@@ -944,18 +953,22 @@ class AWSS3Source(BaseSource):
         "Ordinary Web Composer cannot use this source. Do not use it for streams, prefixes or multi-object reads, "
         "or AWS credentials embedded in YAML."
     )
-    example_use: str = """sources:
+    example_use: str = (
+        """sources:
   s3_input:
     plugin: aws_s3
     on_success: output
     options:
-      bucket: audit-input
+      bucket: """
+        + _EXAMPLE_BUCKET
+        + """
       key: incoming/records.jsonl
       format: jsonl
       schema:
         mode: observed
       on_validation_failure: discard
 """
+    )
     capability_tags: tuple[str, ...] = ("aws", "s3", "object-storage", "batch")
 
     @classmethod
@@ -967,12 +980,27 @@ class AWSS3Source(BaseSource):
             issue_code=None,
             summary="Loads bounded CSV, JSON, or JSONL rows from a pre-existing AWS S3 object.",
             composer_hints=(
-                "Use the AWS default credential chain; never place access keys or session tokens in pipeline options.",
-                "Use endpoint_url only for trusted CLI or batch S3-compatible endpoints; web-authored endpoint overrides are rejected.",
-                "Choose format explicitly; csv uses csv_options, while json and jsonl use json_options.",
-                "Reference a real pre-existing S3 bucket and object key; this source does not create source data.",
-                "Use field_mapping only to override normalized field names at the source boundary.",
-                "Route validation failures to a quarantine sink unless deliberate discard is acceptable.",
+                ComposerHint(
+                    "Use the AWS default credential chain; never place access keys or session tokens in pipeline options.",
+                    requires_tools=frozenset(),
+                ),
+                ComposerHint(
+                    "Use endpoint_url only for trusted CLI or batch S3-compatible endpoints; web-authored endpoint overrides are rejected.",
+                    requires_tools=frozenset(),
+                ),
+                ComposerHint(
+                    "Choose format explicitly; csv uses csv_options, while json and jsonl use json_options.", requires_tools=frozenset()
+                ),
+                ComposerHint(
+                    "Reference a real pre-existing S3 bucket and object key; this source does not create source data.",
+                    requires_tools=frozenset(),
+                ),
+                ComposerHint(
+                    "Use field_mapping only to override normalized field names at the source boundary.", requires_tools=frozenset()
+                ),
+                ComposerHint(
+                    "Route validation failures to a quarantine sink unless deliberate discard is acceptable.", requires_tools=frozenset()
+                ),
             ),
         )
 
@@ -1194,11 +1222,11 @@ class AWSS3Source(BaseSource):
     def _load_csv(self, handle: BinaryIO, ctx: SourceContext) -> Generator[SourceRow, None, None]:
         stream = io.TextIOWrapper(handle, encoding=decoding_codec(self._csv_options.encoding), errors="strict", newline="")
         lines = _BoundedDecodedLineIterator(stream, self._max_record_chars)
-        reader = csv.reader(lines, delimiter=self._csv_options.delimiter, strict=True)
+        reader = CSVRecordReader(lines, delimiter=self._csv_options.delimiter)
         try:
             if self._csv_options.has_header:
                 try:
-                    # csv.reader yields [] for a blank physical line. Skip those
+                    # CSVRecordReader yields [] for a blank physical line. Skip those
                     # before header discovery (as the data loop below and
                     # csv_source do) so a leading blank line cannot become a
                     # zero-column header; a blank-only object reaches EOF and
@@ -1257,6 +1285,13 @@ class AWSS3Source(BaseSource):
                 try:
                     values = next(reader, _ROW_EXHAUSTED)
                     lines.finish_record()
+                except CSVSizeError as exc:
+                    # The reader reached a verified boundary within the S3
+                    # record budget. Only the decoded cell was too large.
+                    lines.finish_record()
+                    row_count += 1
+                    yield from self._quarantine_parse_row(ctx, {"__row_number__": str(row_count)}, str(exc), row_count - 1)
+                    continue
                 # A CSV record may span physical lines and a csv.Error or
                 # decode failure leaves the reader state untrustworthy, so the
                 # loader cannot resync: it stops and says so in the record.
@@ -1528,6 +1563,9 @@ class AWSS3Source(BaseSource):
                 yield SourceRow.quarantined(
                     row=row_to_validate,
                     error=message,
+                    header_contract=prospective_resolution.quarantine_headers(row_to_validate)
+                    if prospective_resolution is not None
+                    else None,
                     destination=self._on_validation_failure,
                     source_row_index=source_row_index,
                 )
@@ -1554,6 +1592,9 @@ class AWSS3Source(BaseSource):
             if self._on_validation_failure != "discard":
                 yield SourceRow.quarantined(
                     row=validated_row,
+                    header_contract=prospective_resolution.quarantine_headers(validated_row)
+                    if prospective_resolution is not None
+                    else None,
                     error=str(exc),
                     destination=self._on_validation_failure,
                     source_row_index=source_row_index,
@@ -1570,6 +1611,9 @@ class AWSS3Source(BaseSource):
                 yield SourceRow.quarantined(
                     row=row_to_validate,
                     error=str(exc),
+                    header_contract=prospective_resolution.quarantine_headers(row_to_validate)
+                    if prospective_resolution is not None
+                    else None,
                     destination=self._on_validation_failure,
                     source_row_index=source_row_index,
                 )

@@ -91,7 +91,7 @@
       Inspect the result.
      </h1>
      <p class="lead">
-      Use a local source checkout and the tracked threshold-gate example to learn the CLI. The example needs no model-provider account. Composer setup is a separate path below.
+      Route a sample CSV and inspect the result on your own machine. The CLI example runs without a model-provider account. For browser authoring or a desktop integration, skip to <a href="#composer">Web Composer setup</a> or the <a href="#desktop-api">desktop API</a>.
      </p>
     </div>
    </header>
@@ -109,23 +109,22 @@
         Create an isolated Python environment
        </h3>
        <p>
-        You need Python 3.14 or newer, Git and uv. These commands install from your checkout; they do not select an immutable release.
+        Install Python 3.14, Git and uv. In a Bash shell, clone the project and install the dependencies pinned in its lockfile.
        </p>
        <pre class="copyable">git clone https://github.com/dta-au/elspeth.git
 cd elspeth
-uv venv
-source .venv/bin/activate
-uv pip install -e ".[dev]"</pre>
+uv sync --frozen
+source .venv/bin/activate</pre>
       </article>
       <article>
        <span class="step-label">
         02 / Validate and run
        </span>
        <h3>
-        Use the tracked example
+        Route the sample transactions
        </h3>
        <p>
-        From the repository root, validate the settings, then explicitly execute the pipeline. Output files and audit records are written below the example directory.
+        From the repository root, check the settings and then run the pipeline. The gate sends amounts above 1,000 to the high-value file.
        </p>
        <pre class="copyable">elspeth validate --settings examples/threshold_gate/settings.yaml
 elspeth run --settings examples/threshold_gate/settings.yaml --execute</pre>
@@ -135,16 +134,14 @@ elspeth run --settings examples/threshold_gate/settings.yaml --execute</pre>
         03 / Inspect
        </span>
        <h3>
-        Follow the output back to its input
+        Check the files and audit trail
        </h3>
        <p>
-        Use run and row identifiers from your run. The
-        <a href="https://github.com/dta-au/elspeth/blob/main/docs/guides/your-first-pipeline.md">
-         first-pipeline guide
-        </a>
-        explains the configuration and lineage inspection.
+        Open <code>examples/threshold_gate/output/</code>. Alice’s amount of 500 belongs in <code>normal.csv</code>. Bob’s 1,500 belongs in <code>high_values.csv</code>.
        </p>
-       <pre>elspeth explain --run &lt;run_id&gt; --row &lt;row_id&gt; --database examples/threshold_gate/runs/audit.db --no-tui</pre>
+       <p>Open the latest run in the terminal inspector. Select a node to see its details, then press <kbd>q</kbd> to exit.</p>
+       <pre class="copyable">elspeth explain --run latest --database examples/threshold_gate/runs/audit.db</pre>
+       <a href="assurance.html">Trace Bob’s row in the audit trail →</a>
       </article>
      </div>
     </div>
@@ -156,27 +153,18 @@ elspeth run --settings examples/threshold_gate/settings.yaml --execute</pre>
      </h2>
      <div id="composer">
       <p class="section-intro">
-       Composer adds a web service, local authentication and a React frontend. For LLM authoring, configure the primary planner and independent advisor models with their required provider credentials. A local login alone does not enable the planner.
+       Start with a new checkout or the one from the CLI example. You’ll need Node.js 24, npm 11 and OpenSSL, plus access to the model providers and prompt guards used by the planner and its independent advisor.
       </p>
       <h3>
        Install and build
       </h3>
       <p>
-       In your activated checkout, use Node.js 24 and npm 11. Use the lockfile for the frontend dependency install;
-       <code>
-        npm install
-       </code>
-       is for intentional dependency updates.
+       From the repository root, install the Web Composer dependencies and build the browser interface.
       </p>
-      <pre class="copyable">uv pip install -e ".[webui,dev]"
+      <pre class="copyable">uv sync --frozen --extra webui
+source .venv/bin/activate
 npm --prefix src/elspeth/web/frontend ci
 npm --prefix src/elspeth/web/frontend run build</pre>
-      <p>
-       <code>
-        npm run build
-       </code>
-       type-checks and builds the frontend.
-      </p>
       <h3>
        Configure a local instance
       </h3>
@@ -192,11 +180,7 @@ export ELSPETH_WEB__COMPOSER_MAX_DISCOVERY_TURNS=10
 export ELSPETH_WEB__COMPOSER_TIMEOUT_SECONDS=180.0
 export ELSPETH_WEB__COMPOSER_RATE_LIMIT_PER_MINUTE=60</pre>
       <p>
-       Then configure both models using the
-       <a href="https://github.com/dta-au/elspeth/blob/main/docs/reference/environment-variables.md#web-llm-configuration">
-        provider configuration reference
-       </a>
-       . Review which data each provider will receive.
+       Configure both models and their credentials before starting the service. Under the default policy, each also needs its own prompt guard. To run a workflow that calls an LLM, configure a pipeline model profile as well. See the <a href="https://github.com/dta-au/elspeth/blob/main/docs/reference/environment-variables.md#web-llm-configuration">model and profile settings</a> and <a href="https://github.com/dta-au/elspeth/blob/main/docs/reference/composer-prompt-guard.md">prompt guard setup</a>.
       </p>
       <h3>
        Create an account and start the service
@@ -233,28 +217,19 @@ elspeth web --host 127.0.0.1 --port 8451</pre>
        <code>
         demo-admin
        </code>
-       and use
-       <strong>
-        People &amp; access
-       </strong>
-       to grant
-       <code>
-        demo
-       </code>
-       the deployment-wide
-       <code>
-        user
-       </code>
-       role. Sign back in as
-       <code>
-        demo
-       </code>
-       to author pipelines. The administrator role alone does not permit pipeline work.
+       and open <strong>People &amp; access</strong> from the account menu. Select the demo user, choose <strong>Add role</strong>, select <strong>User</strong> and confirm with <strong>Grant role</strong>. Sign back in as <code>demo</code> to build and run pipelines.
       </p>
       <p>
        The bootstrap command is for a new local instance without an existing administrator. This setup binds to loopback for local development.
       </p>
      </div>
+    </div>
+   </section>
+   <section id="desktop-api">
+    <div class="wrap">
+     <h2>Connect a desktop client</h2>
+     <p>The web service also accepts authenticated API requests. A desktop client can upload a PDF, show the user a Composer proposal for review, execute the approved revision and download the output.</p>
+     <p>Keep the Composer operation ID to follow the authoring turn. When execution starts, use the returned run ID to follow the pipeline and retrieve its results. Read the request and response schemas at <code>GET /openapi.json</code> on your deployment. Source checkouts that include <code>docs/reference/remote-desktop-api/</code> also provide a versioned walkthrough of the PDF example.</p>
     </div>
    </section>
    <section class="dotgrid">
@@ -263,13 +238,13 @@ elspeth web --host 127.0.0.1 --port 8451</pre>
       <span class="eyebrow">Important upgrade posture</span>
       <h2>Preserve existing stores; qualify a new compatible target.</h2>
       <p>There is no backwards compatibility before 1.0; 1.0 will carry full backwards compatibility. Existing-store conversion and cutover require separate review.</p>
-      <p data-release="0.8.20">From 0.8.0 to 0.8.20, this unreleased candidate requires Sessions epoch 79 and Landscape epoch 51. Upgrades from 0.8.15, 0.8.16, 0.8.17, 0.8.18 or 0.8.19 keep both database epochs unchanged, and existing 0.8.15, 0.8.16, 0.8.17, 0.8.18 and 0.8.19 stores need no action. Qualification uses explicitly new compatible stores when upgrading from an earlier release. Epoch 79 adds file-prompt review snapshots and approval evidence, so a file-backed LLM prompt is admitted only on the approved bytes, and Landscape epoch 51 records the hash of each approved prompt file a Web run read; the new tables are additive. Epoch 78 retained committed graph-review authority over immutable snapshots and strengthened quota custody and shared rate-limit policy binding; older readers ignore those completion blockers or cannot admit the new representation. Landscape epoch 50 records durable provider-attempt identity on run calls. Preserve epoch-75 stores, both distinct epoch-76 contracts, epoch-77 and epoch-78 Sessions stores and epoch-49 and epoch-50 Landscape stores with compatible prior application access, and configure an explicitly new epoch-79 target and an explicitly new epoch-51 Landscape target. Resuming a run across a release is not supported: finish or abandon interrupted runs before upgrading. Drain and isolate old/new deployments; do not share session stores or Landscape stores or rely on automatic replica eviction. Unsupported session, Landscape and local-auth stores must remain preserved and refused before incompatible writes. Do not recreate, delete, restamp or migrate them. Exact schema admission is required even when an epoch matches. Quota API quantities are exact signed-64-bit decimal strings; API consumers must adapt response parsing. Proxy deployments must explicitly configure their trusted forwarding peers. From 0.8.15 the web server does not start unless <code>ELSPETH_WEB__COMPOSER_CONTEXT_MAX_PROMPT_TOKENS</code> is set to the prompt-token limit of the model gateway in front of the Composer; the Composer sheds older context to fit that budget, and from 0.8.16 an advisor review whose estimate is over it is not sent. Authentication families, bound tickets and graph recovery remain available alongside ordinary freeform composition, Run, Audit, and Graduation. Release tagging, image publication and deployment require separate verification.</p>
+      <p data-release="0.8.21">From 0.8.0 to 0.8.21, this unreleased candidate requires Sessions epoch 85 and Landscape epoch 55. Sessions epoch 85 records the version of the credential check as 3 and stores advisor checkpoint records without <code>email_redactions</code>. Epoch 84 records the operation that every completed web Composer tool call was admitted as. Epoch 83 records the tools required by each post-call hint and omits hints from stored source and sink inventories. Epoch 82 records shared pipeline imports, their files and publication attempts. The current schema retains the Composer tool effect receipt table introduced in epoch 80 and the two indexed keys for replaying private Composer evidence introduced in epoch 81. ELSPETH refuses Sessions stores from earlier releases on open. It also refuses epoch-80, epoch-81, epoch-82, epoch-83 and epoch-84 stores from earlier 0.8.21 builds. Preserve the old store with the application that recorded it. There is no migration. Before upgrading to 0.8.21, use the earlier application to finish interrupted runs and export what you need, including pipeline YAML. Preserve epoch-51 Landscape stores and any epoch-52, epoch-53 or epoch-54 stores from earlier candidate builds with their original applications and payload stores. Epoch 53 introduced the payload ledger. Epoch 54 records the decision that routed a failed row to a sink. Epoch 55 lets a run that is being prepared hold stored payloads while it makes progress. Use a fresh, empty payload directory for the new database. Old share links stop working and library entries do not carry over. Finish any pending audit exports and keep the earlier verifier for those bundles. New exports use <code>audit-export-v4</code>. Qualification uses explicitly new compatible stores when upgrading from an earlier release. Epoch 79 adds file-prompt review snapshots and approval evidence, so a file-backed LLM prompt is admitted only on the approved bytes, and Landscape epoch 51 records the hash of each approved prompt file a Web run read; the new tables are additive. Epoch 78 retained committed graph-review authority over immutable snapshots and strengthened quota custody and shared rate-limit policy binding; older readers ignore those completion blockers or cannot admit the new representation. Landscape epoch 50 records durable provider-attempt identity on run calls. Preserve epoch-75 stores, both distinct epoch-76 contracts, epoch-77 and epoch-78 Sessions stores and epoch-49 and epoch-50 Landscape stores with compatible prior application access, and configure an explicitly new epoch-85 target and an explicitly new epoch-55 Landscape target. Resuming a run across a release is not supported; finish or abandon interrupted runs before upgrading. Drain and isolate old/new deployments; do not share session stores or Landscape stores or rely on automatic replica eviction. Unsupported session, Landscape and local-auth stores must remain preserved and refused before incompatible writes. Do not recreate, delete, restamp or migrate them. Exact schema admission is required even when an epoch matches. Quota API quantities are exact signed-64-bit decimal strings; API consumers must adapt response parsing. Proxy deployments must explicitly configure their trusted forwarding peers. From 0.8.15 the web server does not start unless <code>ELSPETH_WEB__COMPOSER_CONTEXT_MAX_PROMPT_TOKENS</code> is set to the prompt-token limit of the model gateway in front of the Composer; the Composer sheds older context to fit that budget, and from 0.8.16 an advisor review whose estimate is over it is not sent. Authentication families, bound tickets and graph recovery remain available alongside ordinary freeform composition, Run, Audit, and Graduation. Release tagging, image publication and deployment require separate verification.</p>
       <p data-release="0.8.6">From 0.8.0 to 0.8.6, this version requires Sessions epoch 76 and Landscape epoch 49. Qualification uses explicitly new compatible stores. Epoch 76 makes committed graph-review facts authoritative without rewriting immutable snapshots; older readers ignore those completion blockers. Preserve epoch-75 stores and compatible prior application access, and configure an explicitly new epoch-76 target. Drain and isolate old/new deployments; do not share session stores or rely on automatic replica eviction. Unsupported session, Landscape and local-auth stores must remain preserved and refused before incompatible writes. Do not recreate, delete, restamp or migrate them. Keep a Landscape database already at epoch 49 only when its complete schema matches current admission. Authentication families, bound tickets and graph recovery remain available alongside ordinary freeform composition, Run, Audit, and Graduation. Release tagging, image publication and deployment require separate verification.</p>
       <p data-release="0.8.2">From 0.8.0 to 0.8.2, the current formats are Sessions epoch 71 and Landscape epoch 49, reached by the 0.8.1 cutover. Upgrades from 0.8.1 keep both database epochs unchanged. 0.8.2 adds bounded validation and release-check hardening while retaining ordinary freeform composition, Run, Audit, and Graduation.</p>
       <p data-release="0.8.1">From 0.8.0 to 0.8.1, the Sessions and Landscape schemas change together: Sessions epoch 71 and Landscape epoch 49. This release adds durable Composer request receipts, stronger digest checks, advisor evidence, replay and verification records, and a first-run tutorial built through ordinary freeform composition while retaining Run, Audit, and Graduation. Follow the paired database-recreation runbook; do not relabel or open older stores with the new service.</p>
       <p data-release="0.8.0">The earlier upgrade from 0.7.1 to 0.8.0 also changed both database schemas and required coordinated recreation.</p>
       <p data-release="0.8.3">The preceding 0.8.3 source candidate used Sessions epoch 74 and Landscape epoch 49 for immutable graph parks and operation-bound checkpoints. Its historical schema facts do not authorize converting or resetting existing stores for the current candidate.</p>
-      <p>If upgrading from 0.8.0 or earlier, preserve the existing service and its evidence; qualify a separately provisioned new target before installing 0.8.20. Current store admission authorizes no existing-store conversion or reset. Preserve the separate <code>auth.db</code>. Follow the current <a href="https://github.com/dta-au/elspeth/blob/main/docs/runbooks/aws-ecs-deployment.md">deployment runbook</a> for admission and operator prerequisites. Historical recreation instructions do not authorize changing existing stores for this fix.</p>
+      <p>If upgrading from 0.8.0 or earlier, preserve the existing service and its evidence; qualify a separately provisioned new target before installing 0.8.21. Current store admission authorizes no existing-store conversion or reset. Preserve the separate <code>auth.db</code>. Follow the current <a href="https://github.com/dta-au/elspeth/blob/main/docs/runbooks/aws-ecs-deployment.md">deployment runbook</a> for admission and operator prerequisites. Historical recreation instructions do not authorize changing existing stores for this fix.</p>
     </div>
   </div>
 </section>
@@ -279,7 +254,7 @@ elspeth web --host 127.0.0.1 --port 8451</pre>
       Plan deployment separately.
      </h2>
      <p>
-      The AWS deployment profile uses one AWS ECS Fargate web task with Aurora PostgreSQL, EFS, task-role access to S3 and Bedrock, Cognito/OIDC, and CloudWatch/X-Ray. Deployments use planned downtime and zero overlap.
+      A hosted service needs persistent databases and storage for its payloads. Compare the Docker Compose, AWS ECS, Azure and native Linux profiles to choose the deployment and recovery procedure for your environment.
      </p>
      <p>
       Review the
@@ -324,7 +299,7 @@ elspeth web --host 127.0.0.1 --port 8451</pre>
       Source on GitHub
      </a>
      <a href="https://github.com/dta-au/elspeth/blob/main/CHANGELOG.md">
-      Changelog · v0.8.20
+      Changelog · v0.8.21
      </a>
      <a href="https://github.com/dta-au/elspeth/blob/main/CONTRIBUTING.md">
       Contribute
@@ -341,7 +316,7 @@ elspeth web --host 127.0.0.1 --port 8451</pre>
     </nav>
    </div>
    <div class="wrap foot-bottom">
-    ELSPETH 0.8.20 · Package version alone does not establish qualification or image publication.
+    ELSPETH 0.8.21 · Package version alone does not establish qualification or image publication.
    </div>
   </footer>
  </body>

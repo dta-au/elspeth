@@ -8,6 +8,7 @@ import os
 import sqlite3
 import time
 from concurrent.futures import Future
+from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -21,7 +22,7 @@ from sqlalchemy.exc import OperationalError
 from typer.testing import CliRunner
 
 from elspeth.config_loading import load_settings_from_yaml_string
-from elspeth.contracts.config.runtime import RuntimeCheckpointConfig
+from elspeth.contracts.config.runtime import RuntimeCheckpointConfig, RuntimeRateLimitConfig
 from elspeth.contracts.coordination import (
     DEFAULT_RUN_HEARTBEAT_SECONDS,
     DEFAULT_RUN_LIVENESS_WINDOW_SECONDS,
@@ -42,6 +43,7 @@ from elspeth.core.landscape.schema import (
     token_work_items_table,
 )
 from elspeth.core.payload_store import FilesystemPayloadStore
+from elspeth.core.rate_limit import RateLimitRegistry
 from elspeth.engine.executors.sink_effects import SinkEffectCoordinator, SinkEffectExecutionSeam
 from elspeth.engine.orchestrator import Orchestrator
 from elspeth.engine.orchestrator.heartbeat import RunHeartbeatThread
@@ -86,6 +88,9 @@ _PROFILE_RUN_LIVENESS_SECONDS = 5.0
 # window under load is refused ``no live leader``.
 _PROFILE_RUN_HEARTBEAT_SECONDS = _PROFILE_RUN_LIVENESS_SECONDS * (DEFAULT_RUN_HEARTBEAT_SECONDS / DEFAULT_RUN_LIVENESS_WINDOW_SECONDS)
 _PROFILE_SCHEDULER_LEASE_SECONDS = 2
+# As long as the seat: a resume waits for the dead leader's seat anyway, and a busy machine can keep the thread that
+# renews this lease waiting for more than a second.
+_PROFILE_SINK_LEASE_SECONDS = _PROFILE_RUN_LIVENESS_SECONDS
 
 if TYPE_CHECKING:
     from scripts.state_engine_profile_reporter import RuntimeProfileReporter
@@ -237,10 +242,11 @@ def _install_profile_run_liveness() -> None:
     patch.setattr(run_coordination_repository, "_renew_leader_deadline_on", profile_renew)
     real_finalize = run_coordination_repository.RunCoordinationRepository._finalize_leader_registration_on
 
-    def profile_finalize(conn: Connection, *, token: CoordinationToken, window_seconds: float) -> None:
+    def profile_finalize(conn: Connection, *, token: CoordinationToken, window_seconds: float) -> datetime:
         # Begin-run and takeover explicitly finalize both newly issued rows;
         # resume must not restore the product window at this separate seam.
-        real_finalize(conn, token=token, window_seconds=_PROFILE_RUN_LIVENESS_SECONDS)
+        # The caller confirms its commit against the returned deadline.
+        return real_finalize(conn, token=token, window_seconds=_PROFILE_RUN_LIVENESS_SECONDS)
 
     patch.setattr(run_coordination_repository.RunCoordinationRepository, "_finalize_leader_registration_on", staticmethod(profile_finalize))
 
@@ -278,7 +284,7 @@ def _run_same_host_leader_to_sink_seam(
     from elspeth.core.dag import ExecutionGraph
     from elspeth.engine.orchestrator.preflight import assemble_and_validate_pipeline_config
 
-    _install_short_sink_lease()
+    _install_short_sink_lease(_PROFILE_SINK_LEASE_SECONDS)
     _install_profile_run_liveness()
     _install_short_scheduler_lease()
     _install_profile_leader_hooks(db, pause, seam_value)
@@ -306,19 +312,21 @@ def _run_same_host_leader_to_sink_seam(
         sink_effect_admission=admission,
     )
     checkpoint_config = RuntimeCheckpointConfig.from_settings(settings.checkpoint)
-    Orchestrator(
-        db,
-        checkpoint_manager=CheckpointManager(db),
-        checkpoint_config=checkpoint_config,
-    ).run(
-        config,
-        graph=graph,
-        settings=settings,
-        payload_store=FilesystemPayloadStore(settings.payload_store.base_path),
-        run_id=run_id,
-        openrouter_catalog_sha256="0" * 64,
-        openrouter_catalog_source="bundled",
-    )
+    with closing(RateLimitRegistry(RuntimeRateLimitConfig.from_settings(settings.rate_limit))) as registry:
+        Orchestrator(
+            db,
+            checkpoint_manager=CheckpointManager(db),
+            checkpoint_config=checkpoint_config,
+            rate_limit_registry=registry,
+        ).run(
+            config,
+            graph=graph,
+            settings=settings,
+            payload_store=FilesystemPayloadStore(settings.payload_store.base_path),
+            run_id=run_id,
+            openrouter_catalog_sha256="0" * 64,
+            openrouter_catalog_source="bundled",
+        )
 
 
 def _web_composition_state(*, session_id: UUID, state_id: UUID) -> CompositionStateRecord:
@@ -428,7 +436,7 @@ async def _execute_web_leader(run_id: str, settings_path: str) -> None:
                 blob_service=None,
                 secret_service=None,
                 plugin_snapshot_factory=lambda _user_id: snapshot,
-                operator_profile_registry=MagicMock(spec=OperatorProfileRegistry),
+                operator_profile_registry=MagicMock(spec=OperatorProfileRegistry, configured_profiles=frozenset()),
                 web_plugin_policy=web_policy,
                 catalog=catalog,
                 execution_lease_release_registry=execution_fixture.registry(asyncio.get_running_loop()),
@@ -452,6 +460,7 @@ async def _execute_web_leader(run_id: str, settings_path: str) -> None:
 
         service._authoritative_state_preflight = accept_state_preflight  # type: ignore[method-assign]
         submitted: list[Future[Any]] = []
+        assert service._executor is not None
         real_submit = service._executor.submit
 
         def capture_submit(*args: Any, **kwargs: Any) -> Future[Any]:
@@ -509,7 +518,7 @@ def _run_web_leader_to_sink_seam(
     settings_path: str,
     seam_value: str,
 ) -> None:
-    _install_short_sink_lease()
+    _install_short_sink_lease(_PROFILE_SINK_LEASE_SECONDS)
     _install_profile_run_liveness()
     _install_short_scheduler_lease()
     _install_profile_leader_hooks(db, pause, seam_value)
@@ -525,7 +534,7 @@ def _resume_profile_via_cli(
     from elspeth.cli import app
     from elspeth.plugins.sources.json_source import JSONSource
 
-    _install_short_sink_lease()
+    _install_short_sink_lease(_PROFILE_SINK_LEASE_SECONDS)
     _install_profile_run_liveness()
     _install_short_scheduler_lease()
     arguments = [
@@ -556,6 +565,27 @@ def _resume_profile_via_cli(
         result = CliRunner().invoke(app, arguments)
     if result.exit_code != 0:
         raise AssertionError(f"CLI resume failed with exit {result.exit_code}: {result.output}") from result.exception
+
+
+def _end_web_run_via_cli(
+    db: LandscapeDB,
+    run_id: str,
+    settings_path: str,
+    database_path: str,
+) -> None:
+    """A running run of the web service is no resume's to take: refused without a write, until an operator ends it."""
+    from elspeth.cli import app
+
+    _install_short_sink_lease(_PROFILE_SINK_LEASE_SECONDS)
+    _install_profile_run_liveness()
+    _install_short_scheduler_lease()
+    options = ["--settings", settings_path, "--database", database_path, "--execute", "--format", "json"]
+    before = capture_state_engine_image(db, run_id=run_id)
+    refused = CliRunner().invoke(app, ["resume", run_id, *options])
+    assert refused.exit_code == 1 and '"reason": "run_owned_by_admitting_service"' in refused.output, refused.output
+    assert capture_state_engine_image(db, run_id=run_id) == before
+    ended = CliRunner().invoke(app, ["abandon", run_id, *options])
+    assert ended.exit_code == 0, ended.output
 
 
 def _wait_for_fork_ready(database_url: str, run_id: str, child: SpawnedProcessAtSeam) -> None:
@@ -771,6 +801,16 @@ def _exercise_worker_profile(
         assert len(killed_image.tables["artifacts"]) == expected_killed_artifacts
 
         _wait_until_run_is_resumable(database_url, run_id)
+        if web_attributed:
+            with spawn_database_process_at_seam(
+                database_url=database_url,
+                seam="profile-web-run-ended",
+                action=_end_web_run_via_cli,
+                action_args=(run_id, str(effective_settings_path), str(database_path)),
+            ) as child:
+                child.wait_until_ready(timeout=_PROCESS_TIMEOUT_SECONDS)
+                child.release()
+                assert child.wait_for_exit(timeout=_PROCESS_TIMEOUT_SECONDS).exitcode == 0
         with spawn_database_process_at_seam(
             database_url=database_url,
             seam="profile-resume-completed",

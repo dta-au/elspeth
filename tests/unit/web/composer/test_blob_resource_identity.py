@@ -9,6 +9,7 @@ from sqlalchemy import select
 
 from elspeth.web.blobs.service import content_hash
 from elspeth.web.composer.state import SourceSpec
+from elspeth.web.composer.tools.binding import ReceivedToolArguments
 from elspeth.web.composer.tools.blobs import admit_blob_mutation
 from elspeth.web.sessions.models import blobs_table, sessions_table
 from tests.fixtures.resource_identity import BLOB_UUID, UUID_SPELLINGS, uuid_spelling
@@ -140,7 +141,9 @@ def test_bound_selector_alias_refuses_admission_and_effect_without_resource_chan
         with engine.connect() as conn:
             before = conn.execute(select(blobs_table)).all()
         original_bytes = path.read_bytes()
-        admitted = admit_blob_mutation(tool, arguments, state, _trained_tool_context(_catalog_with_blob_rows(), **kwargs))
+        admitted = admit_blob_mutation(
+            tool, ReceivedToolArguments(arguments), state, _trained_tool_context(_catalog_with_blob_rows(), **kwargs)
+        )
         assert admitted is not None and not admitted.success
         assert "current composition" in admitted.validation.errors[0].message
         result = execute_tool(tool, arguments, state, _catalog_with_blob_rows(), **kwargs)
@@ -168,7 +171,12 @@ def test_unbound_selector_alias_admits_and_mutates_with_canonical_echo(resource,
             session_operation_context=operation,
             **_verbatim_blob_context(engine, session_id, "new"),
         )
-        assert admit_blob_mutation(tool, arguments, _empty_state(), _trained_tool_context(_catalog_with_blob_rows(), **kwargs)) is None
+        assert (
+            admit_blob_mutation(
+                tool, ReceivedToolArguments(arguments), _empty_state(), _trained_tool_context(_catalog_with_blob_rows(), **kwargs)
+            )
+            is None
+        )
         assert path.read_bytes() == b"name,amount\nalice,12\n"
         result = execute_tool(tool, arguments, _empty_state(), _catalog_with_blob_rows(), **kwargs)
     assert result.success, result.validation

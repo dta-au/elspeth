@@ -12,15 +12,21 @@ import inspect
 import json
 import types
 
+from tests.helpers.web_reserve_reviewed_outlines import reviewed_outline_failures
+
 APP = "src/elspeth/web/app.py"
 WORKER = "src/elspeth/web/sessions/composer_async_worker.py"
 TURN = "src/elspeth/web/sessions/composer_turn.py"
 # The complete app body now mounts the owner-scoped prompt-text router beside
 # the existing blob router and registers the worker-admission-timeout handler;
 # worker construction and admission stay in place. 0.8.18: the body-size
-# middleware takes max_upload_bytes from settings.
+# middleware takes max_upload_bytes from settings. 0.8.21: the body registers
+# the earlier-release review refusal handler (a 409 through the HTTPException
+# boundary). External session engine setup now reports the database URL
+# rejection category. The audit integrity handler names a damaged run record
+# in its answer. Worker construction, admission and return are unchanged.
 GRAMMARS = {
-    "_create_app": "8f92107492257403fa7388106be9004867c6ad7852180397aeb5f3a36b295fe8",
+    "_create_app": "1b7f731a55db38a32862a7702e65fa62d27ab719d524a297e05d1983b80bea9d",
     "ComposerAsyncWorker._run_started_under_lease": "daf38d630a65beb59e65af3a81a44ee074492814371c532a285113ad897c2b68",
     "run_composer_turn": "3076e583c646de8005d6b1e20cd0df431c22384cd0ada0e9a96bf79b0aaae07a",
 }
@@ -315,6 +321,8 @@ def worker_whole_scope_origin_local_contracts(units):
     if len(selected) != len(SELECTED):
         return failures, receipt
     app = selected["_create_app"]
+    if not failures:
+        failures.extend(reviewed_outline_failures("worker whole scope", {"_create_app": app}))
     under = selected["ComposerAsyncWorker._run_started_under_lease"]
     wrapper = selected["run_composer_turn"]
     class_node, _ = find(index[WORKER].tree, "ComposerAsyncWorker")

@@ -12,11 +12,15 @@ from __future__ import annotations
 import json
 from collections import Counter
 from collections.abc import Mapping
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, fields
 from pathlib import Path
 from typing import Any
 
 from elspeth.contracts.composer_audit import ComposerToolStatus
+from elspeth.contracts.errors import AuditIntegrityError
+from elspeth.contracts.hashing import is_lower_sha256_hex
+from elspeth.web.composer.stored_tool_invocation import EarlierReleaseStoredToolInvocationError, ListedToolInvocation
+from elspeth.web.composer.visible_tool_event import VISIBLE_TOOL_EVENT_KIND, VISIBLE_TOOL_EVENT_SCHEMA, VisibleToolEvent
 
 
 class CaptureError(RuntimeError):
@@ -117,16 +121,52 @@ class AssistantTurn:
     tool_calls: tuple[ToolCall, ...]
 
 
+_VISIBLE_REFERENCES = frozenset({"payload_hash", "display_arguments_hash", "display_result_hash"})
+_LISTED_VISIBLE_KEYS = frozenset(
+    {"_kind", "schema", *(f"stored_{f.name}" if f.name in _VISIBLE_REFERENCES else f.name for f in fields(VisibleToolEvent))}
+)
+
+
+@dataclass(frozen=True)
+class _ListedCompanion:
+    """Call identity in a detached listing whose rendered payload may differ from storage."""
+
+    tool_call_id: str
+    tool_name: str
+
+    @classmethod
+    def from_row(cls, row: Mapping[str, Any], event: Mapping[str, Any]) -> _ListedCompanion | None:
+        if set(event) != _LISTED_VISIBLE_KEYS or event["schema"] != VISIBLE_TOOL_EVENT_SCHEMA:
+            return None
+        if any(not is_lower_sha256_hex(event["stored_" + key]) for key in _VISIBLE_REFERENCES):
+            return None
+        if any(type(event[key]) is not str or not event[key] for key in ("session_id", "operation_id", "tool_name", "payload_json")):
+            return None
+        if type(event["operation_epoch"]) is not int or event["operation_epoch"] < 1:
+            return None
+        if event["producer_declared_request_id"] is not None and type(event["producer_declared_request_id"]) is not str:
+            return None
+        if any(event[key] != row.get(key) for key in ("tool_call_id", "parent_assistant_id", "session_id")):
+            return None
+        if type(event["parent_assistant_id"]) is not str or not event["parent_assistant_id"]:
+            return None
+        return cls(event["tool_call_id"], event["tool_name"])
+
+
 @dataclass(frozen=True)
 class ToolRow:
     sequence_no: int
     tool_call_id: str
     content: dict[str, Any] | None
     composition_state_id: str | None
-    envelope: dict[str, Any] | None
+    invocation: ListedToolInvocation | _ListedCompanion | None
     parent_assistant_id: str | None
-    # Primary persist_compose_turn links only a newly inserted per-call state and serializes tool_calls:null.
-    primary_state_evidence: bool
+    refused: bool
+
+    @property
+    def primary_state_evidence(self) -> bool:
+        primary = not self.refused and not isinstance(self.invocation, ListedToolInvocation)
+        return primary and isinstance(self.composition_state_id, str) and bool(self.composition_state_id)
 
 
 def _read_json(path: Path, *, required: bool) -> Any:
@@ -263,83 +303,84 @@ def tool_rows(capture: Capture) -> list[ToolRow]:
             content = parsed if isinstance(parsed, dict) else None
         except ValueError:
             content = None
-        env = None
+        invocation: ListedToolInvocation | _ListedCompanion | None = None
         envelopes = m.get("tool_calls")
-        if envelopes is not None:
-            env = (
-                envelopes[0]
-                if isinstance(envelopes, list) and len(envelopes) == 1 and isinstance(envelopes[0], dict)
-                else {"_kind": "invalid"}
-            )
+        if isinstance(envelopes, list) and len(envelopes) == 1:
+            envelope = envelopes[0]
+            if isinstance(envelope, dict) and envelope.get("_kind") == VISIBLE_TOOL_EVENT_KIND:
+                invocation = _ListedCompanion.from_row(m, envelope)
+            else:
+                try:
+                    invocation = ListedToolInvocation.from_envelope(envelope)
+                except (AuditIntegrityError, EarlierReleaseStoredToolInvocationError):
+                    # Preserve the row for duplicate detection and unknown outcomes.
+                    invocation = None
         rows.append(
             ToolRow(
                 _seq(m),
                 str(m["tool_call_id"]),
                 content,
                 m.get("composition_state_id"),
-                env,
+                invocation,
                 m.get("parent_assistant_id"),
-                "tool_calls" in m
-                and m["tool_calls"] is None
-                and isinstance(m.get("composition_state_id"), str)
-                and bool(m["composition_state_id"]),
+                refused=invocation is None and ("tool_calls" not in m or envelopes is not None),
             )
         )
     return rows
 
 
-_FAILED_STATUSES = frozenset({ComposerToolStatus.ARG_ERROR.value, ComposerToolStatus.PLUGIN_CRASH.value})
+_INCOMPLETE_FAILURE_STATUSES = frozenset({ComposerToolStatus.ARG_ERROR, ComposerToolStatus.PLUGIN_CRASH})
 _CANCELLED = ComposerToolStatus.CANCELLED.value
 
 
 def tool_outcomes(capture: Capture) -> dict[str, str]:
     """Durable-pair projection; duplicate call IDs are unknown, never last-writer wins."""
+    return outcomes_for_rows(tool_rows(capture))
+
+
+def outcomes_for_rows(rows: list[ToolRow]) -> dict[str, str]:
+    """Classify the same admitted records used for assistant-call correlation."""
     out: dict[str, str] = {}
-    rows = tool_rows(capture)
     counts = Counter(row.tool_call_id for row in rows)
     for row in rows:
-        if counts[row.tool_call_id] != 1:
+        if counts[row.tool_call_id] != 1 or row.refused:
             out[row.tool_call_id] = "unknown"
             continue
-        content = row.content
-        if isinstance(content, dict):
-            if content.get("error_class"):
-                out[row.tool_call_id] = "cancelled" if content.get("_redaction_status") == _CANCELLED else "failed"
-                continue
-            if content.get("success") is False:
-                out[row.tool_call_id] = "rejected"
-                continue
-        env = row.envelope
         if row.primary_state_evidence:
             out[row.tool_call_id] = "applied"
             continue
-        if env is not None:
-            if env.get("_kind") != "audit":
+        status: ComposerToolStatus | None = None
+        vb = va = None
+        invocation = row.invocation
+        if isinstance(invocation, ListedToolInvocation):
+            if invocation.tool_call_id != row.tool_call_id:
                 out[row.tool_call_id] = "unknown"
                 continue
-            # The per-call delta lives under "invocation": the writer stores
-            # {"_kind": "audit", "invocation": {...}} (see decode_tools.
-            # _first_audit_invocation, which already unwraps it the same way).
-            # Reading these keys off the top level matches nothing on a real
-            # capture, so an applied mutation scored as a lookup.
-            invocation = env.get("invocation")
-            delta = invocation if isinstance(invocation, dict) else {}
-            vb, va = delta.get("version_before"), delta.get("version_after")
-            # Exact ``int``, mirroring _tool_call_outcomes_by_call_id: the
-            # envelope round-trips through JSON, so a real version is an exact
-            # ``int`` and a JSON ``true`` must not be admitted as version 1.
-            # Keep the two classifiers in lockstep — they diverged on exactly
-            # this line within one merge range (lens-B F1, 2026-08-29).
-            status = delta.get("status")
-            if status == _CANCELLED:
+            vb, va = invocation.version_before, invocation.version_after
+            status = invocation.status
+            if status is ComposerToolStatus.CANCELLED:
                 out[row.tool_call_id] = "cancelled"
                 continue
-            if status in _FAILED_STATUSES:
+            if status in _INCOMPLETE_FAILURE_STATUSES:
                 out[row.tool_call_id] = "failed"
                 continue
-            if status == ComposerToolStatus.SUCCESS.value and type(vb) is int and type(va) is int and 0 <= vb < va:
-                out[row.tool_call_id] = "applied"
+            if status is ComposerToolStatus.FAILED:
+                out[row.tool_call_id] = "rejected"
                 continue
+        content = row.content
+        if isinstance(content, dict):
+            if status is ComposerToolStatus.SUCCESS and content.get("success") is False:
+                out[row.tool_call_id] = "unknown"
+                continue
+            if content.get("error_class"):
+                out[row.tool_call_id] = "cancelled" if content.get("_redaction_status") == _CANCELLED else "failed"
+                continue
+            if status is None and content.get("success") is False:
+                out[row.tool_call_id] = "rejected"
+                continue
+        if status is ComposerToolStatus.SUCCESS and vb is not None and va is not None and 0 <= vb < va:
+            out[row.tool_call_id] = "applied"
+            continue
         out[row.tool_call_id] = "completed"
     return out
 
@@ -357,6 +398,7 @@ __all__ = [
     "assistant_turns",
     "llm_calls",
     "load_capture",
+    "outcomes_for_rows",
     "parse_instrument",
     "planner_attempts",
     "tool_outcomes",

@@ -174,7 +174,7 @@ class TestLivenessAwareReap:
 
         # The crashed worker's heartbeat is far in the past (stale by many
         # grace windows) — owner_registry_dead arm (c).
-        reaped = crashed.repo.recover_expired_leases(
+        reaped = crashed.leader_factory(leader_token).scheduler.recover_expired_leases(
             coordination_token=leader_token,
             grace_seconds=_GRACE,
             stall_budget_seconds=_STALL_BUDGET,
@@ -234,7 +234,7 @@ class TestLivenessAwareReap:
             ).scalar_one()
         assert status == "evicted"
 
-        reaped = crashed.repo.recover_expired_leases(
+        reaped = crashed.leader_factory(leader_token).scheduler.recover_expired_leases(
             coordination_token=leader_token,
             grace_seconds=_GRACE,
             stall_budget_seconds=_STALL_BUDGET,
@@ -298,7 +298,7 @@ class TestLivenessAwareReap:
         assert items_before[crashed_token]["status"] == TokenWorkStatus.LEASED.value
 
         # The sweep must NOT reap the live-owner's expired item.
-        reaped = crashed.repo.recover_expired_leases(
+        reaped = crashed.leader_factory(leader_token).scheduler.recover_expired_leases(
             coordination_token=leader_token,
             grace_seconds=_GRACE,
             stall_budget_seconds=_STALL_BUDGET,  # budget not exceeded: only 30s past expiry
@@ -384,7 +384,7 @@ class TestLivenessAwareReap:
             entry_point="resume",
         )
 
-        reaped = crashed.repo.recover_expired_leases(
+        reaped = crashed.leader_factory(leader_token).scheduler.recover_expired_leases(
             coordination_token=leader_token,
             grace_seconds=_GRACE,
             stall_budget_seconds=short_stall_budget,

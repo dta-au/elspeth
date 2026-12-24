@@ -7,11 +7,13 @@ from datetime import datetime
 from typing import Annotated
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Query, Request
+from fastapi import APIRouter, Depends, Query, Request, Response
 
+from elspeth.contracts.composer_effect_receipts import SessionAuditExport
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.web.auth.middleware import require_pipeline_user
 from elspeth.web.composer.diagnostic_evidence import ComposerDiagnosticEvidence, is_diagnostic_evidence_envelope
+from elspeth.web.sessions.protocol import SessionServiceProtocol
 
 from ._helpers import UserIdentity, _verify_session_ownership
 
@@ -24,6 +26,24 @@ class DiagnosticEvidenceResponse:
 
 
 def register_diagnostic_routes(router: APIRouter) -> None:
+    @router.get("/{session_id}/audit-export", response_model=SessionAuditExport)
+    async def export_session_audit(
+        session_id: UUID, request: Request, response: Response, user: Annotated[UserIdentity, Depends(require_pipeline_user)]
+    ) -> SessionAuditExport:
+        """Export durable effect receipts and their current evidence outcomes."""
+        session = await _verify_session_ownership(session_id, user, request)
+        service: SessionServiceProtocol = request.app.state.session_service
+        await service.record_audit_grade_view_async(
+            session_id=str(session.id),
+            requesting_principal=user.user_id,
+            auth_provider_type=session.auth_provider_type,
+            request_path=request.url.path,
+            query_args={},
+            ip_address=request.client.host if request.client else None,
+        )
+        response.headers["Cache-Control"] = "no-store"
+        return await service.export_session_audit(session.id)
+
     @router.get("/{session_id}/diagnostic-evidence", response_model=list[DiagnosticEvidenceResponse])
     async def get_diagnostic_evidence(
         session_id: UUID,

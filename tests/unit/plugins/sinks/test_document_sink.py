@@ -163,7 +163,7 @@ def test_document_sink_rejects_append_collision_policy() -> None:
 
 
 def test_document_sink_is_not_resumable_and_refuses_resume_configuration(tmp_path: Path) -> None:
-    """supports_resume is False because configure_for_resume means "switch to append"."""
+    """The command line does not resume a document output (supports_resume is False)."""
     sink = _sink(tmp_path / "out.txt")
 
     assert sink.supports_resume is False
@@ -227,7 +227,7 @@ def test_document_sink_assistance_names_the_remedy_and_the_text_sibling() -> Non
     assistance = DocumentSink.get_agent_assistance(issue_code=None)
 
     assert assistance is not None
-    hints = " ".join(assistance.composer_hints)
+    hints = " ".join(hint.text for hint in assistance.composer_hints)
     assert "report_assemble" in hints
     assert "text sink" in hints
     assert "multiline" in hints

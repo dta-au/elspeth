@@ -14,7 +14,7 @@ the web app and its Jobs.
 > `elspeth-5ec3befc1a` closed on 2026-09-10 by operator ruling. No live cloud
 > acceptance is claimed. This is an executable operator procedure; steps marked
 > **LIVE** require measurements during execution. A future acceptance receipt at
-> `docs/operator/evidence/azure-container-apps/0.8.20.json` is no longer a tracker
+> `docs/operator/evidence/azure-container-apps/0.8.21.json` is no longer a tracker
 > closure or documentation-promotion condition.
 
 > **Temporary deployment policy:** only fresh/new stores are supported until
@@ -31,9 +31,10 @@ reconnect, renewable Composer request leases with saved progress and current
 inflight accounting, and shared budgets for auth, writes and Composer/execution
 work. An interrupted provider request is not automatically resumed. Automatic
 run handoff covers durable admission, permit-bound PREPARED initialization and
-eligible checkpoint resume, using fresh web and Landscape authority. Unsafe
-effects, incomplete sources and identity/compatibility failures remain
-`recovery_required`; see the [handoff contract](../reference/deployment-platforms.md#durable-run-handoff).
+eligible checkpoint resume, using fresh web and Landscape authority. A run that
+the next server cannot continue ends with a message for its user; unsafe
+effects, unavailable inputs and identity failures remain `recovery_required`.
+See the [handoff contract](../reference/deployment-platforms.md#durable-run-handoff).
 Integrated verification is recorded in the
 [ACA plan](https://github.com/dta-au/elspeth/blob/58b25d524d9c5a2550b0f895ea8f70e1dea9ea51/docs/plans/2026-09-10-aca-pivot-and-replica-residuals.md#final-verification).
 Evidence remains limited to
@@ -90,7 +91,7 @@ A successful install has:
   `/api/health` and `/api/ready`;
 - both databases (`elspeth_sessions`, `elspeth_landscape`) on one Flexible
   Server behind a private endpoint, one schema-owner role and one runtime role,
-  session epoch 79 and Landscape epoch 51 initialized;
+  session epoch 85 and Landscape epoch 55 initialized;
 - one NFS 4.1 Azure Files share mounted at `/mnt/elspeth` on the app and every
   Job with `data`, `data/blobs` and `payloads` owned `1654:1654`. SMB Azure
   Files is not supported for this target; **Azure Files carries no database**
@@ -337,13 +338,15 @@ both Azure roots (facts §4.4). Never print a secret value.
 ACA startup and doctor reject URLs without a single explicit `sslmode=verify-full`
 and `sslrootcert=system` or an absolute CA-file path. Existing ACA configurations
 that omitted these settings must be corrected before using this version.
-Repeated TLS parameters and the legacy `requiressl` option are rejected. If
-`gssencmode` is supplied, it must be a single `disable` value. The supported
-configuration uses TCP/TLS, without competing GSS transport. An explicit CA
-file must exist and contain the trusted server roots in the runtime image;
-static URL validation does not establish that the file is usable.
-Store URL-escaped role passwords in those URLs; never put raw passwords into
-the shell command line. Clear `PGPASSWORD`, `ELSPETH_SCHEMA_OWNER_PASSWORD`
+Blank query values are ignored. Supply each TLS setting once and omit
+`dsn`, `conninfo` and `requiressl`. If supplied, `gssencmode` must have a
+single nonblank value of `disable`. The supported configuration uses TCP/TLS
+without competing GSS transport. An explicit CA file must exist and contain
+the trusted server roots in the runtime image. Static URL validation does
+not establish that the file is usable.
+Percent-encode delimiters in usernames and passwords. Keep literal tabs
+and line breaks out of URLs. Never put raw passwords into the shell
+command line. Clear `PGPASSWORD`, `ELSPETH_SCHEMA_OWNER_PASSWORD`
 and `ELSPETH_RUNTIME_PASSWORD` after storing their Key Vault versions.
 
 One executable handoff is a mode-0700 operator-local `SECRET_VALUE_DIR` with

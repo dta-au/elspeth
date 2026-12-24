@@ -13,11 +13,12 @@ from elspeth.contracts import CallType, Determinism, PluginSchema
 from elspeth.contracts.contexts import SinkContext
 from elspeth.contracts.diversion import SinkWriteResult
 from elspeth.contracts.freeze import deep_thaw
-from elspeth.contracts.plugin_assistance import PluginAssistance
+from elspeth.contracts.plugin_assistance import ComposerHint, PluginAssistance
 from elspeth.contracts.plugin_semantics import InputSemanticRequirements
-from elspeth.contracts.sink import OutputValidationResult
+from elspeth.contracts.sink import OutputValidationResult, SinkWriteTarget
 from elspeth.contracts.sink_effects import (
     SINK_EFFECT_PROTOCOL_VERSION,
+    ReplanningSinkEffectCapability,
     ResolvedSinkEffectMode,
     RestrictedSinkEffectContext,
     SinkEffectCommitResult,
@@ -32,7 +33,11 @@ from elspeth.contracts.sink_effects import (
 )
 from elspeth.plugins.infrastructure.base import BaseSink
 from elspeth.plugins.infrastructure.config_base import LocalFileSinkConfig, OutputCollisionPolicy
-from elspeth.plugins.infrastructure.output_paths import resolve_output_collision_path, validate_output_collision_policy_mode
+from elspeth.plugins.infrastructure.output_paths import (
+    local_write_target,
+    resolve_output_collision_path,
+    validate_output_collision_policy_mode,
+)
 from elspeth.plugins.infrastructure.schema_factory import create_schema_from_config
 from elspeth.plugins.sinks._diversion_attribution import DiversionAttribution, build_diversion_attribution
 from elspeth.plugins.sinks._local_file_effects import (
@@ -40,6 +45,7 @@ from elspeth.plugins.sinks._local_file_effects import (
     continuation_emission,
     inspect_local_effect,
     iter_path_chunks,
+    local_effect_needs_new_plan,
     predecessor_local_path,
     prepare_local_effect,
     reconcile_local_effect,
@@ -76,13 +82,13 @@ class TextSinkConfig(LocalFileSinkConfig):
         return self
 
 
-class TextSink(BaseSink):
+class TextSink(BaseSink, ReplanningSinkEffectCapability):
     """Write one configured string field per canonical LF-delimited record."""
 
     name = "text"
     determinism = Determinism.IO_WRITE
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:e1f45b3dd430936a"
+    source_file_hash: str | None = "sha256:d94387c80c0aff59"
     config_model = TextSinkConfig
     supports_resume = True
     effect_protocol_version = SINK_EFFECT_PROTOCOL_VERSION
@@ -130,12 +136,11 @@ class TextSink(BaseSink):
         *,
         purpose: SinkEffectExecutionPurpose,
     ) -> ResolvedSinkEffectMode | None:
+        # Every purpose runs the configured mode. A resumed run does too: the
+        # effect chain in the Landscape carries the rows this run already
+        # delivered, so resume never needs "append".
+        del purpose
         cfg = TextSinkConfig.from_dict(dict(config), plugin_name=cls.name)
-        if purpose is SinkEffectExecutionPurpose.RESUME:
-            # configure_for_resume() switches the live sink to canonical
-            # append before admission is issued; the resolved mode must claim
-            # the mode resume actually executes (elspeth-fc9906e398).
-            return ResolvedSinkEffectMode("append")
         return ResolvedSinkEffectMode(cfg.mode)
 
     def __init__(self, config: dict[str, Any]) -> None:
@@ -157,9 +162,11 @@ class TextSink(BaseSink):
         self.declared_required_fields = self._schema_config.get_effective_required_fields() | {self._field}
 
     def configure_for_resume(self) -> None:
-        """Switch a configured write sink to canonical append mode."""
-        self._mode = "append"
-        self._collision_policy = "append_or_create"
+        """Configure text sink for resume: nothing to switch.
+
+        A resumed run keeps the configured mode and collision policy; the
+        rows this run already delivered come back from its effect chain.
+        """
 
     def validate_output_target(self) -> OutputValidationResult:
         """Validate that an existing target is canonical for safe append."""
@@ -180,6 +187,9 @@ class TextSink(BaseSink):
         if saw_content and final_character != "\n":
             return OutputValidationResult.failure(message="Existing text output does not end at an LF record boundary")
         return OutputValidationResult.success(target_fields=[self._field])
+
+    def write_target(self) -> SinkWriteTarget:
+        return local_write_target(self._requested_path, mode=self._mode, collision_policy=self._collision_policy, file_format="text")
 
     def inspect_effect(
         self,
@@ -274,7 +284,13 @@ class TextSink(BaseSink):
 
     def reconcile_effect(self, plan: SinkEffectPlan, ctx: RestrictedSinkEffectContext) -> SinkEffectReconcileResult:
         del ctx
-        return reconcile_local_effect(plan)
+        return reconcile_local_effect(plan, plugin_name=self.name, replaces_target=self._replaces_target())
+
+    def _replaces_target(self) -> bool:
+        return self._mode != "append" and self._collision_policy != "fail_if_exists"
+
+    def effect_needs_new_plan(self, plan: SinkEffectPlan, *, commit_started: bool) -> bool:
+        return self._replaces_target() and local_effect_needs_new_plan(plan, commit_started=commit_started)
 
     def write(self, rows: list[dict[str, Any]], ctx: SinkContext) -> SinkWriteResult:
         del rows, ctx
@@ -368,12 +384,30 @@ class TextSink(BaseSink):
                 issue_code=None,
                 summary="Write one configured string field per row as canonical LF-delimited text.",
                 composer_hints=(
-                    "Set field to the configured field whose value should become each output line; every accepted value must be a string.",
-                    "Text values containing CR or LF are rejected rather than escaped, so one input row always maps to exactly one output record.",
-                    "To write multiline values, put line_explode in front and set field to its output_field; values containing CR or LF divert, while single-line values can still publish.",
-                    "Choose only utf-8, ascii, latin-1, or cp1252; values not representable in the configured encoding are diverted without leaking their content.",
-                    "Use mode: append with collision_policy: append_or_create for append/resume; existing bytes must decode cleanly and end with canonical LF.",
-                    "Text is not a generic failure sink because it deliberately writes only one configured field and cannot preserve a rejected row losslessly.",
+                    ComposerHint(
+                        "Set field to the configured field whose value should become each output line; every accepted value must be a string.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        "Text values containing CR or LF are rejected rather than escaped, so one input row always maps to exactly one output record.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        "To write multiline values, put line_explode in front and set field to its output_field; values containing CR or LF divert, while single-line values can still publish.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        "Choose only utf-8, ascii, latin-1, or cp1252; values not representable in the configured encoding are diverted without leaking their content.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        "Use mode: append with collision_policy: append_or_create to add to an existing file; its bytes must decode cleanly and end with canonical LF. A resumed run keeps the configured mode, so resume does not need append.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        "Text is not a generic failure sink because it deliberately writes only one configured field and cannot preserve a rejected row losslessly.",
+                        requires_tools=frozenset(),
+                    ),
                 ),
             )
         return None

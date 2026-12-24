@@ -22,7 +22,7 @@ import os
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from copy import deepcopy
 from dataclasses import dataclass, replace
-from typing import TYPE_CHECKING, Any, Final, cast
+from typing import TYPE_CHECKING, Any, Final, TypedDict, TypeGuard, cast
 from uuid import UUID, uuid4
 
 if TYPE_CHECKING:
@@ -47,17 +47,18 @@ from elspeth.contracts.composer_llm_audit import (
     ComposerLLMCall,
     ComposerLLMRequestByteSplit,
 )
-from elspeth.contracts.composer_progress import ComposerProgressEvent, ComposerProgressSink, ProviderSizeReason
-from elspeth.contracts.errors import AuditIntegrityError, FailedTurnMetadata
-from elspeth.contracts.hashing import stable_hash
-from elspeth.contracts.prompt_guard import (
-    PROMPT_GUARD_CONTENT_PARTS_KEY,
-    PROMPT_GUARD_TRUST_KEY,
-    PromptGuardContentPart,
-    PromptGuardTrust,
-    detach_prompt_guard_evidence,
-    detach_prompt_guard_messages,
+from elspeth.contracts.composer_messages import (
+    AssistantMessage,
+    ComposerMessage,
+    SystemMessage,
+    ToolResultMessage,
+    UserMessage,
+    lower_for_provider,
 )
+from elspeth.contracts.composer_progress import ComposerProgressEvent, ComposerProgressSink, ProviderSizeReason
+from elspeth.contracts.errors import AuditIntegrityError, FailedTurnMetadata, carries_audit_integrity_failure
+from elspeth.contracts.hashing import stable_hash
+from elspeth.contracts.prompt_guard import PromptGuardContentPart, PromptGuardTrust
 from elspeth.contracts.secrets import WebSecretResolver
 from elspeth.contracts.session_operation import SessionOperationContext, SessionOperationKind
 from elspeth.web.async_workers import run_sync_in_worker
@@ -95,6 +96,7 @@ from elspeth.web.composer.composer_preflight import ComposerPreflight
 from elspeth.web.composer.composition_completion import (
     CompositionCompletion,
     _append_interpretation_review_handoff_message,
+    _attempt_checkpoint_repair,
     _with_advisor_gate_decision,
 )
 from elspeth.web.composer.context_budget import (
@@ -125,12 +127,14 @@ from elspeth.web.composer.discovery_cache import (
     RuntimePreflightCache as _RuntimePreflightCache,
 )
 from elspeth.web.composer.discovery_response import admit_discovery_result, preview_source_proof_stop
-from elspeth.web.composer.graph_recovery import GraphRecoveryContext
+from elspeth.web.composer.graph_recovery import GraphRecoveryContext, qualify_editable_checkpoint
+from elspeth.web.composer.hint_projection import project_request_messages
 from elspeth.web.composer.interpretation_surfacing import InterpretationSurfacing
 from elspeth.web.composer.invariants import InvariantError
 from elspeth.web.composer.llm_response_parsing import (
     attach_llm_calls,
 )
+from elspeth.web.composer.pipeline_planner import _RESPONSE_REREQUEST_BUDGET, is_durable_tool_call_id
 from elspeth.web.composer.planning_application import PlanningApplication
 from elspeth.web.composer.progress import (
     context_reduced_progress_event,
@@ -149,8 +153,6 @@ from elspeth.web.composer.prompts import (
     render_system_prompt,
 )
 from elspeth.web.composer.protocol import (
-    COMPOSER_HISTORY_USER_AUTHORED_KEY,
-    COMPOSER_HISTORY_USER_MESSAGE_ID_KEY,
     ComposerConvergenceError,
     ComposerHistoryMessage,
     ComposerPluginCrashError,
@@ -158,7 +160,6 @@ from elspeth.web.composer.protocol import (
     ComposerRuntimePreflightError,
     ComposerServiceError,
     ComposerSettings,
-    GraphRecoveryResponse,
     RetainedOperationContext,
     retained_operation_context_message,
 )
@@ -168,7 +169,13 @@ from elspeth.web.composer.provider_config import (
     infer_provider_from_model_name,
     infer_provider_from_unprefixed_model_name,
 )
-from elspeth.web.composer.provider_errors import classify_provider_failure, provider_size_reason, request_size_rejection
+from elspeth.web.composer.provider_errors import (
+    PROVIDER_REQUEST_FAILURES,
+    classify_provider_failure,
+    provider_size_reason,
+    public_provider_error_class,
+    request_size_rejection,
+)
 from elspeth.web.composer.provider_gateway import (
     ProviderGateway,
     _BadRequestLLMError,
@@ -180,7 +187,6 @@ from elspeth.web.composer.provider_quota import ProviderCallCustody, ProviderInv
 from elspeth.web.composer.provider_retry import retry_delay_seconds
 from elspeth.web.composer.reasoning import warn_if_not_reasoning_capable
 from elspeth.web.composer.recovery_controls import (
-    parse_recovery_tool_batch,
     recovery_context_message,
     recovery_tool_definitions,
 )
@@ -197,7 +203,6 @@ from elspeth.web.composer.strict_transport import (
 from elspeth.web.composer.tools import ToolResult, is_blob_store_only_mutation_tool
 from elspeth.web.composer.tools.generation import MalformedSourceProofClaim, ProofUnavailable
 from elspeth.web.coordination.contracts import SessionOperationFenceLost
-from elspeth.web.credential_guard import require_no_credential_material
 from elspeth.web.execution.completion_gates import (
     CompletionGateFacts,
 )
@@ -205,6 +210,7 @@ from elspeth.web.execution.runtime_preflight import RuntimePreflightCoordinator
 from elspeth.web.execution.schemas import (
     ValidationResult,
 )
+from elspeth.web.interpretation_state import EarlierReleaseStoredDataError
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
 from elspeth.web.plugin_policy.profiles import OperatorProfileRegistry
 from elspeth.web.required_work import RequiredWorkBinding
@@ -296,6 +302,24 @@ _state_is_structurally_empty = _no_tool_policy.state_is_structurally_empty
 _ADVISOR_ATTEMPTED_ACTIONS_MAX_ITEMS: Final[int] = 8
 
 
+def _checkpoint_failure_group(
+    primary: BaseException,
+    failures: tuple[BaseException, ...],
+    deferred_cancel: asyncio.CancelledError | None,
+    recorder: BufferingRecorder,
+) -> BaseExceptionGroup[BaseException]:
+    """Keep the original failures visible to settlement after tool publication."""
+    members = (primary, *failures)
+    if deferred_cancel is not None and all(deferred_cancel is not member for member in members):
+        members = (*members, deferred_cancel)
+    group = BaseExceptionGroup("Composer turn and checkpoint integrity failure", members)
+    # The crash carrier owns a dedicated drain. For all other committed
+    # outcomes the turn's generic failure drain reads the outer exception.
+    if not isinstance(primary, ComposerPluginCrashError):
+        attach_llm_calls(group, recorder)
+    return group
+
+
 def _diagnostic_value(diagnostic: StrictTransportDiagnostic | None) -> str | None:
     """A route diagnostic's closed string value for the resolution log, or ``None``."""
     return None if diagnostic is None else diagnostic.value
@@ -340,27 +364,41 @@ def _tool_batch_staged_terminal_interpretation_review_handoff(tool_outcomes: tup
 _REPLY_ONLY_HISTORY_PREFIX = "Historical tool protocol record (quoted data):\n"
 
 
-def _reply_only_messages(llm_messages: list[dict[str, Any]], *, turn_evidence: TurnEvidence | None = None) -> list[dict[str, Any]]:
+class _QuotedToolResultFields(TypedDict):
+    tool_call_id: str
+    content: str
+
+
+def _has_quoted_tool_result_fields(wire: dict[str, object]) -> TypeGuard[_QuotedToolResultFields]:
+    return (
+        type(wire) is dict
+        # Missing fields fail the same exact-string checks as malformed values.
+        and type(wire.get("tool_call_id")) is str
+        and type(wire.get("content")) is str
+    )
+
+
+def _reply_only_messages(llm_messages: list[ComposerMessage], *, turn_evidence: TurnEvidence | None = None) -> list[ComposerMessage]:
     """Retain attributed tool evidence as quoted data when no tools are advertised."""
     # Native thinking belongs to the original complete assistant/tool exchange.
     # The caller's explicit recovery-only palette still controls new actions.
-    native_evidence = detach_prompt_guard_evidence(llm_messages)
-    if any(entry is not None for entry in native_evidence.thinking_parts):
+    projection = lower_for_provider(llm_messages)
+    evidence = projection.evidence
+    if any(entry is not None for entry in evidence.thinking_parts):
         return list(llm_messages)
-    messages: list[dict[str, Any]] = []
-    for historical_message in llm_messages:
-        if historical_message["role"] != "tool" and "tool_calls" not in historical_message:
+    messages: list[ComposerMessage] = []
+    for index, historical_message in enumerate(llm_messages):
+        if not isinstance(historical_message, ToolResultMessage) and not (
+            isinstance(historical_message, AssistantMessage) and historical_message.tool_calls is not None
+        ):
             messages.append(historical_message)
             continue
-        evidence = detach_prompt_guard_evidence([historical_message])
-        wire = evidence.messages[0]
+        wire = projection.messages[index]
         string_parts: dict[JsonPath, tuple[PromptGuardContentPart, ...]] = {}
-        content_parts = evidence.content_parts[0]
+        content_parts = evidence.content_parts[index]
         if content_parts is not None:
             string_parts[("content",)] = content_parts
-        elif evidence.trusted_message_indexes and "content" in wire and type(wire["content"]) is str:
-            string_parts[("content",)] = (PromptGuardContentPart(wire["content"], historical_message[PROMPT_GUARD_TRUST_KEY]),)
-        arguments = evidence.tool_argument_parts[0]
+        arguments = evidence.tool_argument_parts[index]
         if arguments is not None:
             for entry in arguments:
                 string_parts[("tool_calls", entry.tool_call_index, "function", "arguments")] = entry.parts
@@ -371,21 +409,20 @@ def _reply_only_messages(llm_messages: list[dict[str, Any]], *, turn_evidence: T
             *json_content_parts(serialized, ensure_ascii=False, sort_keys=True, string_parts=string_parts),
             PromptGuardContentPart(suffix),
         )
-        quoted_role = "user" if historical_message["role"] == "tool" else historical_message["role"]
         quoted_content = _REPLY_ONLY_HISTORY_PREFIX + serialized + suffix
-        if (
-            turn_evidence is not None
-            and wire["role"] == "tool"
-            and type(wire.get("tool_call_id")) is str
-            and type(wire.get("content")) is str
-        ):
+        if turn_evidence is not None and isinstance(historical_message, ToolResultMessage):
+            if not _has_quoted_tool_result_fields(wire):
+                raise AuditIntegrityError("Quoted tool result requires an exact string call ID and content")
             turn_evidence.register_quoted_inspection(
                 tool_call_id=wire["tool_call_id"],
                 original_content=wire["content"],
-                quoted_role=quoted_role,
+                quoted_role="user",
                 quoted_content=quoted_content,
             )
-        messages.append({"role": quoted_role, "content": quoted_content, PROMPT_GUARD_CONTENT_PARTS_KEY: quoted_parts})
+        if isinstance(historical_message, ToolResultMessage):
+            messages.append(UserMessage(quoted_content, content_parts=quoted_parts))
+        else:
+            messages.append(AssistantMessage(quoted_content, content_parts=quoted_parts))
     return messages
 
 
@@ -401,7 +438,7 @@ _REPLY_STAGE_INSTRUCTION: Final[str] = (
 )
 
 
-def _reply_stage_messages(llm_messages: list[dict[str, Any]], *, turn_evidence: TurnEvidence | None = None) -> list[dict[str, Any]]:
+def _reply_stage_messages(llm_messages: list[ComposerMessage], *, turn_evidence: TurnEvidence | None = None) -> list[ComposerMessage]:
     """The reply stage's provider request for the loop's messages.
 
     A reply stage advertises no authoring tools, so its request carries each
@@ -410,7 +447,7 @@ def _reply_stage_messages(llm_messages: list[dict[str, Any]], *, turn_evidence: 
     """
     return [
         *_reply_only_messages(llm_messages, turn_evidence=turn_evidence),
-        {"role": "system", PROMPT_GUARD_TRUST_KEY: PromptGuardTrust.INSTRUCTION, "content": _REPLY_STAGE_INSTRUCTION},
+        SystemMessage(_REPLY_STAGE_INSTRUCTION, trust=PromptGuardTrust.INSTRUCTION),
     ]
 
 
@@ -598,18 +635,16 @@ def _chat_ingress_inputs_for_compose(
     """Carry exact, durable human input evidence through mid-turn state writes."""
     inputs: list[ChatIngressInput] = []
     for history_message in messages:
-        if type(history_message) is not dict:
-            raise InvariantError("composer chat history entries must be exact dictionaries")
-        if COMPOSER_HISTORY_USER_AUTHORED_KEY not in history_message:
+        if type(history_message) not in (UserMessage, AssistantMessage, SystemMessage):
+            raise InvariantError("composer chat history entries must be owned messages")
+        if type(history_message) is not UserMessage or not history_message.user_authored:
             continue
-        if history_message[COMPOSER_HISTORY_USER_AUTHORED_KEY] is not True or history_message["role"] != "user":
-            raise InvariantError("composer user-authorship marker is malformed")
-        if COMPOSER_HISTORY_USER_MESSAGE_ID_KEY not in history_message:
+        if history_message.user_message_id is None:
             raise AuditIntegrityError("persisted human chat history is missing its message id")
         inputs.append(
             chat_ingress_input(
-                history_message[COMPOSER_HISTORY_USER_MESSAGE_ID_KEY],
-                history_message["content"],
+                history_message.user_message_id,
+                history_message.content,
                 own_compartment_id=own_compartment_id,
             )
         )
@@ -709,6 +744,13 @@ def _context_budget_component_bytes(
 # so the mechanism can be reverted independently without touching the
 # threading that carries the injection index.
 _ELIDE_ADVISOR_EXCHANGE_AT_FINALIZE: Final[bool] = True
+
+
+def _unusable_response_notice(reason: str) -> str:
+    return (
+        f"Your previous response was discarded and none of its tool calls ran: {reason}. "
+        "Send the intended tool calls again. Give each call a new unique ID, a declared tool name and one JSON object of arguments."
+    )
 
 
 class ComposerServiceImpl:
@@ -1189,12 +1231,13 @@ class ComposerServiceImpl:
             except TimeoutError:
                 raise ComposerServiceError("Run diagnostics explanation timed out") from None
             except (
+                *PROVIDER_REQUEST_FAILURES,
                 LiteLLMAPIError,
                 BudgetExceededError,
                 BlockedPiiEntityError,
                 GuardrailRaisedException,
             ) as exc:
-                raise ComposerServiceError(f"LLM unavailable ({type(exc).__name__})") from exc
+                raise ComposerServiceError(f"LLM unavailable ({public_provider_error_class(exc)})") from exc
 
     @staticmethod
     def _require_required_work(required_work: RequiredWorkBinding | None, context: SessionOperationContext | None) -> RequiredWorkBinding:
@@ -1202,65 +1245,6 @@ class ComposerServiceImpl:
             raise AuditIntegrityError("Required composer work has no explicit registered owner")
         required_work.validate_context(context)
         return required_work
-
-    async def compose_recovery(
-        self,
-        *,
-        message: str,
-        recovery_context: GraphRecoveryContext,
-        session_operation_context: SessionOperationContext,
-        required_work: RequiredWorkBinding,
-        provider_owner: ProviderInvocationOwner,
-        budget_seconds: float | None = None,
-    ) -> GraphRecoveryResponse:
-        """Ask the normal provider for a terminal action without hydrating a corrupt head."""
-        if not self._availability.available:
-            raise ComposerServiceError(self._availability.reason or "Composer is unavailable.")
-        if type(provider_owner) is not ProviderInvocationOwner:
-            raise AuditIntegrityError("Recovery provider owner must be an owned invocation authority")
-        if provider_owner.service is not self._require_sessions_service() or provider_owner.required_work is not required_work:
-            raise AuditIntegrityError("Recovery provider owner replaced the actual turn binding")
-        if type(session_operation_context) is not SessionOperationContext:
-            raise AuditIntegrityError("Recovery requires an owned session authority")
-        required_work.validate_context(session_operation_context)
-        if session_operation_context.operation_kind is not SessionOperationKind.COMPOSE:
-            raise AuditIntegrityError("Recovery requires COMPOSE session authority")
-        require_no_credential_material(message, surface="composer_recovery_request")
-        await self._chargeable_admission.require(session_operation_context)
-        remaining = self._timeout_seconds if budget_seconds is None else budget_seconds
-        if remaining <= 0:
-            raise ComposerServiceError("Recovery provider deadline expired; no graph was restored.")
-        recorder = BufferingRecorder()
-        with composer_quota_scope(self._require_sessions_service(), session_operation_context), prompt_guard_user_scope(message):
-            completion = await self._provider_gateway._call_llm_with_audit(
-                [
-                    {
-                        "role": "system",
-                        PROMPT_GUARD_TRUST_KEY: PromptGuardTrust.INSTRUCTION,
-                        "content": (
-                            "The saved graph could not be decoded. Its payload is unavailable and must not be inferred. "
-                            "Choose exactly one terminal recovery control and communicate with the user. "
-                            "reset_to_safe_checkpoint restores an editable checkpoint, or an empty authoring state when none exists. "
-                            "Saving or capturing the broken graph is not required. Do not claim recovery succeeded before the "
-                            "server receipt. Restoration is not execution readiness and does not undo external effects."
-                        ),
-                    },
-                    {"role": "user", "content": recovery_context_message(recovery_context)},
-                    {"role": "user", "content": message},
-                ],
-                recovery_tool_definitions(self._planner_dialect),
-                timeout=remaining,
-                recorder=recorder,
-                provider_custody=self._new_primary_custody(provider_owner),
-            )
-        try:
-            intent = parse_recovery_tool_batch(completion.tool_batch)
-            if intent is None:
-                raise ComposerServiceError("The model did not select a recovery action; no graph was restored.")
-        except (ValueError, ComposerServiceError) as exc:
-            attach_llm_calls(exc, recorder)
-            raise
-        return GraphRecoveryResponse(intent=intent, llm_calls=recorder.llm_calls)
 
     def _terminal_recovery_result(
         self,
@@ -1270,11 +1254,7 @@ class ComposerServiceImpl:
         *,
         prior_tools_persisted: bool = False,
     ) -> ComposerResult | None:
-        try:
-            intent = parse_recovery_tool_batch(completion.tool_batch)
-        except (ValueError, ComposerServiceError) as exc:
-            attach_llm_calls(exc, recorder)
-            raise
+        intent = completion.recovery_intent
         if intent is None:
             return None
         return ComposerResult(
@@ -1473,7 +1453,10 @@ class ComposerServiceImpl:
                 )
                 # Has its own partial_state; route handler persists. Do not intercept.
                 raise
-            except ComposerPluginCrashError as crash:
+            except (ComposerPluginCrashError, BaseExceptionGroup) as crash_failure:
+                crash = ComposerPluginCrashError.for_recovery(crash_failure)
+                if crash is None:
+                    raise
                 # Plugin-bug crash path. The exception already carries
                 # partial_state (populated by _compose_loop at the execute_tool
                 # site when state.version > initial_version), so the route
@@ -1529,6 +1512,8 @@ class ComposerServiceImpl:
                             original_exc_class=crash.exc_class,
                             audit_exc_class=type(audit_failure).__name__,
                         )
+                if isinstance(crash_failure, BaseExceptionGroup):
+                    raise
                 await emit_progress(
                     progress,
                     ComposerProgressEvent(
@@ -1597,7 +1582,7 @@ class ComposerServiceImpl:
     async def _prepare_primary_delivery(
         self,
         *,
-        messages: list[dict[str, Any]],
+        messages: list[ComposerMessage],
         tools: list[dict[str, Any]],
         recorder: BufferingRecorder,
         turn_evidence: TurnEvidence | None,
@@ -1610,7 +1595,7 @@ class ComposerServiceImpl:
         progress: ComposerProgressSink | None,
         reply_stage: bool = False,
         shed_all_history: bool = False,
-    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], BlobDeliveryAttempt | None, ComposerContextBudgetRecord]:
+    ) -> tuple[list[ComposerMessage], list[dict[str, Any]], BlobDeliveryAttempt | None, ComposerContextBudgetRecord]:
         """Freeze the selected input, fit it to the context budget, and derive the gateway's exact marked hash.
 
         Shedding is applied to the copy before cache markers are added, so the
@@ -1641,6 +1626,10 @@ class ComposerServiceImpl:
             if reply_stage:
                 observed = [*messages, _reply_stage_messages(messages, turn_evidence=turn_evidence)[-1]]
             turn_evidence.transcript.observe_messages(observed)
+        selected_messages = project_request_messages(
+            selected_messages,
+            frozenset(tool["function"]["name"] for tool in selected_tools),
+        )
         refusal_scope = _ContextBudgetRefusalScope(
             state=state,
             initial_version=initial_version,
@@ -1695,7 +1684,7 @@ class ComposerServiceImpl:
         delivery = None
         if turn_evidence is not None:
             delivery = turn_evidence.prepare_delivery(
-                detach_prompt_guard_messages(marked_messages)[0],
+                lower_for_provider(marked_messages).messages,
                 previous_calls=recorder.llm_calls,
                 tools=marked_tools or None,
                 scope="primary",
@@ -1707,14 +1696,14 @@ class ComposerServiceImpl:
     def _shed_to_context_budget(
         self,
         *,
-        messages: list[dict[str, Any]],
+        messages: list[ComposerMessage],
         tools: list[dict[str, Any]],
         frame: _ContextBudgetFrame,
         recorder: BufferingRecorder,
         refusal_scope: _ContextBudgetRefusalScope,
         reply_stage: bool = False,
         shed_all_history: bool = False,
-    ) -> tuple[list[dict[str, Any]], ComposerContextBudgetRecord, float]:
+    ) -> tuple[list[ComposerMessage], ComposerContextBudgetRecord, float]:
         """Label the request's segments, decide, and apply the decision to ``messages`` (a private copy).
 
         Returns the fitted loop messages, the record of the decision, and the
@@ -1735,7 +1724,7 @@ class ComposerServiceImpl:
         from elspeth.web.composer.llm_response_parsing import apply_anthropic_cache_markers, supports_anthropic_prompt_cache_markers
 
         state_index = frame.state_index
-        if len(messages) < state_index + 2 or messages[state_index]["content"] != frame.state_message_content:
+        if len(messages) < state_index + 2 or messages[state_index].content != frame.state_message_content:
             raise InvariantError("compose-loop request does not have the layout its context budget frame describes")
         # Savings are wire bytes: a history message's whole canonical JSON (its
         # separator is not counted).
@@ -1866,7 +1855,7 @@ class ComposerServiceImpl:
             if f"history:{chat_index}" in shed
         }
         shed_kinds = [frame.history_entries[index - _CONTEXT_BUDGET_HISTORY_START][1] for index in shed_history_positions]
-        applied: list[dict[str, Any]] = []
+        applied: list[ComposerMessage] = []
         for index, message in enumerate(messages):
             if index in shed_history_positions:
                 continue
@@ -1951,10 +1940,28 @@ class ComposerServiceImpl:
             failed_turn=scope.failed_turn,
         )
 
+    async def _require_unused_tool_call_ids(
+        self, completion: _AdmittedLLMCompletion, session_id: str | None, recorder: BufferingRecorder
+    ) -> None:
+        """Refuse ordinary tool calls whose ID already owns a stored record of this session."""
+        if (
+            self._sessions_service is None
+            or session_id is None
+            or completion.recovery_intent is not None
+            or not completion.tool_batch.calls
+        ):
+            return
+        stored = await self._sessions_service.durable_composer_tool_call_ids(UUID(session_id))
+        if any(is_durable_tool_call_id(call_id, stored) for call_id in completion.tool_batch.call_ids):
+            reason = "Composer tool batch reuses a provider tool-call ID already persisted in this session"
+            reused = _MalformedLLMResponseError(reason, provider_metadata=completion.provider_metadata, rerequest_reason=reason)
+            attach_llm_calls(reused, recorder)
+            raise reused
+
     async def _call_model_turn(
         self,
         *,
-        llm_messages: list[dict[str, Any]],
+        llm_messages: list[ComposerMessage],
         tools: list[dict[str, Any]],
         state: CompositionState,
         initial_version: int,
@@ -1966,6 +1973,7 @@ class ComposerServiceImpl:
         discovery_turns_used: int,
         failed_turn: FailedTurnMetadata | None,
         budget_frame: _ContextBudgetFrame,
+        session_id: str | None,
         provider_owner: ProviderInvocationOwner | None = None,
         turn_evidence: TurnEvidence | None = None,
         last_chance: bool = False,
@@ -1996,13 +2004,21 @@ class ComposerServiceImpl:
         cap and confirms the delivery itself, so the carrier returns the
         delivery instead. No tool runs again on a resend; the round's changes
         are already saved.
+
+        A response the model can repair (an unusable tool-call ID, or a recovery
+        control that is malformed or not alone) is discarded before any of its
+        calls runs. The request is sent again with the reason after it, at most
+        ``_RESPONSE_REREQUEST_BUDGET`` times. The reason belongs to that request
+        only and never joins ``llm_messages``.
         """
         await emit_progress(progress, model_call_progress_event(message))
         # Set for the one retry after a provider's context-limit rejection.
         shed_all_history = False
+        request_messages = llm_messages
+        rerequests = 0
         while True:
             selected_messages, selected_tools, delivery, budget_record = await self._prepare_primary_delivery(
-                messages=llm_messages,
+                messages=request_messages,
                 tools=tools,
                 recorder=recorder,
                 turn_evidence=turn_evidence,
@@ -2029,6 +2045,13 @@ class ComposerServiceImpl:
                     provider_owner=provider_owner,
                     context_budget=budget_record,
                 )
+                await self._require_unused_tool_call_ids(completion, session_id, recorder)
+            except _MalformedLLMResponseError as unusable:
+                if unusable.rerequest_reason is None or rerequests >= _RESPONSE_REREQUEST_BUDGET:
+                    raise
+                rerequests += 1
+                request_messages = [*llm_messages, UserMessage(_unusable_response_notice(unusable.rerequest_reason))]
+                continue
             except _BadRequestLLMError as rejection:
                 size_reason = provider_size_reason(rejection.__cause__)
                 if size_reason is None:
@@ -2172,7 +2195,7 @@ class ComposerServiceImpl:
         state: CompositionState,
         last_validation: ValidationSummary | None,
         last_runtime_preflight: ValidationResult | None,
-        llm_messages: list[dict[str, Any]],
+        llm_messages: list[ComposerMessage],
         recorder: BufferingRecorder,
         anti_anchor: AntiAnchorTracker,
         discovery_cache: dict[str, _CachedDiscoveryPayload],
@@ -2282,7 +2305,7 @@ class ComposerServiceImpl:
         dispatch: _DispatchOutcome,
         turn_evidence: TurnEvidence,
         persist: _PersistOutcome,
-        llm_messages: list[dict[str, Any]],
+        llm_messages: list[ComposerMessage],
         tools: list[dict[str, Any]],
         recorder: BufferingRecorder,
         anti_anchor: AntiAnchorTracker,
@@ -2354,15 +2377,31 @@ class ComposerServiceImpl:
                 and isinstance(terminal.response, ToolResult)
             ):
                 source_stop = preview_source_proof_stop(admit_discovery_result("preview_pipeline", terminal.response), state)
-        terminal_without_preview = _tool_batch_staged_terminal_interpretation_review_handoff(dispatch.tool_outcomes) or (
-            turn_has_mutation and composition_turns_used + 1 >= self._max_composition_turns
-        )
-        if source_stop is None and terminal_without_preview:
+        staged_handoff = _tool_batch_staged_terminal_interpretation_review_handoff(dispatch.tool_outcomes)
+        composition_exhausted = turn_has_mutation and composition_turns_used + 1 >= self._max_composition_turns
+        if source_stop is None and (staged_handoff or composition_exhausted):
             assessment = self._completion._assess_source_proof(
                 state, session_id=session_id, session_operation_context=session_operation_context
             )
             if type(assessment) in (ProofUnavailable, MalformedSourceProofClaim):
                 source_stop = cast(ProofUnavailable | MalformedSourceProofClaim, assessment)
+        if (source_stop is not None or staged_handoff) and await _attempt_checkpoint_repair(
+            state=state,
+            initial_version=initial_version,
+            llm_messages=llm_messages,
+            repair_turns_used=repair_turns_used,
+            allow_repair=source_stop is None and not composition_exhausted,
+            turns_used=composition_turns_used + discovery_turns_used + int(turn_has_mutation or turn_has_discovery),
+            recorder=recorder,
+            persisted_tool_call_turn=persisted_tool_call_turn,
+            failed_turn=failed_turn,
+        ):
+            return _ClassifyOutcome(
+                action="continue",
+                composition_turns_delta=int(turn_has_mutation),
+                discovery_turns_delta=int(turn_has_discovery and not turn_has_mutation),
+                repair_turns_delta=1,
+            )
         if source_stop is not None:
             stopped = await self._completion._terminate_source_proof(
                 proof=source_stop,
@@ -2429,7 +2468,7 @@ class ComposerServiceImpl:
                     session_operation_context=session_operation_context,
                 )
             anti_anchor.consume_fire()
-            llm_messages.append({"role": "user", "content": hint_text})
+            llm_messages.append(UserMessage(hint_text))
             is_drift_hint = "with different arguments" in hint_text or "sending different arguments" in hint_text
             await emit_progress(
                 progress,
@@ -2453,7 +2492,7 @@ class ComposerServiceImpl:
         if all_cache_hits:
             return _ClassifyOutcome(action="continue")
 
-        if _tool_batch_staged_terminal_interpretation_review_handoff(dispatch.tool_outcomes):
+        if staged_handoff:
             # A pending interpretation review is a user-action boundary, not
             # another model-planning step. Complete the handoff after P4 has
             # persisted the tool-call turn so remaining structured review sites
@@ -2686,7 +2725,10 @@ class ComposerServiceImpl:
                             reply = reply_completion.message
                             if _reply_only_protocol_echo(
                                 reply.content or "",
-                                history_has_tool_protocol=any(row["role"] == "tool" or "tool_calls" in row for row in llm_messages),
+                                history_has_tool_protocol=any(
+                                    isinstance(row, ToolResultMessage) or (isinstance(row, AssistantMessage) and row.tool_calls is not None)
+                                    for row in llm_messages
+                                ),
                                 user_message=message,
                             ):
                                 reply = None
@@ -2866,6 +2908,7 @@ class ComposerServiceImpl:
                     discovery_turns_used=discovery_turns_used,
                     failed_turn=failed_turn,
                     budget_frame=budget_frame,
+                    session_id=session_id,
                     provider_owner=provider_owner,
                     turn_evidence=turn_evidence,
                     last_chance=True,
@@ -2888,9 +2931,11 @@ class ComposerServiceImpl:
                     persisted_tool_call_turn=persisted_tool_call_turn,
                 )
                 assistant_message = completion.message
-                if not completion.tool_batch.calls:
-                    if final_delivery is not None:
-                        turn_evidence.confirm_delivery(final_delivery, recorder.llm_calls)
+                if not completion.tool_batch.calls and final_delivery is not None:
+                    turn_evidence.confirm_delivery(final_delivery, recorder.llm_calls)
+                # A last-chance recovery control above can still abandon the draft.
+                # Prose alone cannot turn a dangling graph into a checkpoint.
+                if not completion.tool_batch.calls and (await run_sync_in_worker(qualify_editable_checkpoint, state)).eligible:
                     try:
                         advisor_gate = await self._completion._evaluate_terminal_no_tool_advisor_gate(
                             state=state,
@@ -3146,10 +3191,10 @@ class ComposerServiceImpl:
         turn_evidence.transcript.begin_messages(llm_messages)
         tools = composer_loop_tool_definitions(self._planner_dialect)
         if recovery_context is not None:
-            llm_messages.append({"role": "system", "content": recovery_context_message(recovery_context)})
+            llm_messages.append(SystemMessage(recovery_context_message(recovery_context)))
         if retained_operation_context is not None:
             retained_operation_context.validate_for(session_id=session_id, actor_user_id=user_id)
-        llm_messages.append({"role": "system", "content": retained_operation_context_message(retained_operation_context)})
+        llm_messages.append(SystemMessage(retained_operation_context_message(retained_operation_context)))
         # Per-call audit recorder. Surfaced on ComposerResult and on
         # the three partial-state-carrier exceptions so the route handler
         # always has the per-call decision trail — including failure paths.
@@ -3273,10 +3318,17 @@ class ComposerServiceImpl:
                     discovery_turns_used=discovery_turns_used,
                     failed_turn=failed_turn,
                     budget_frame=budget_frame,
+                    session_id=session_id,
                     provider_owner=provider_owner,
                     turn_evidence=turn_evidence,
                 )
-            except (ComposerConvergenceError, OpenAIError, _MalformedLLMResponseError, _BadRequestLLMError) as round_failure:
+            except (
+                ComposerConvergenceError,
+                OpenAIError,
+                *PROVIDER_REQUEST_FAILURES,
+                _MalformedLLMResponseError,
+                _BadRequestLLMError,
+            ) as round_failure:
                 # The composer call of an extra review round (a newly flagged
                 # graph after this turn changed it) timed out, failed or was
                 # refused with a 400: fall back to the reply the earlier pass
@@ -3347,7 +3399,7 @@ class ComposerServiceImpl:
                 superseded_reply_index: int | None = None
                 if superseded_reply.strip():
                     superseded_reply_index = len(llm_messages)
-                    llm_messages.append({"role": "assistant", "content": superseded_reply})
+                    llm_messages.append(AssistantMessage(superseded_reply))
                 terminate = await self._completion._try_terminate_no_tools(
                     assistant_message=call_model.completion.message,
                     turn_evidence=turn_evidence,
@@ -3497,7 +3549,19 @@ class ComposerServiceImpl:
                         llm_calls=preflight_failure.llm_calls,
                         failed_turn=preflight_failure.failed_turn,
                     ) from preflight_failure.original_exc
-                except (AssertionError, MemoryError, RecursionError, SystemError, AuditIntegrityError) as fatal_failure:
+                except (
+                    AssertionError,
+                    MemoryError,
+                    RecursionError,
+                    SystemError,
+                    AuditIntegrityError,
+                    EarlierReleaseStoredDataError,
+                    BaseExceptionGroup,
+                ) as fatal_failure:
+                    from elspeth.web.composer.tool_batch import requires_tool_integrity_drain
+
+                    if isinstance(fatal_failure, BaseExceptionGroup) and not requires_tool_integrity_drain(fatal_failure):
+                        raise
                     current_invocations = recorder.invocations[invocation_start:]
                     if not current_invocations:
                         raise
@@ -3670,21 +3734,8 @@ class ComposerServiceImpl:
                 # complete partial-state story.
                 crash = dispatch.plugin_crash
                 if persisted_tool_call_turn:
-                    persisted_plugin_crash = ComposerPluginCrashError.capture(
-                        crash.error.original_exc,
-                        state=state,
-                        initial_version=initial_version,
-                        tool_invocations=(),
-                        llm_calls=recorder.llm_calls,
-                        failed_turn=failed_turn,
-                    )
-                    if pending_checkpoint_failures:
-                        raise persisted_plugin_crash from BaseExceptionGroup(
-                            "Tool failure retained checkpoint failures",
-                            (crash.cause, *pending_checkpoint_failures),
-                        )
-                    raise persisted_plugin_crash from crash.cause
-                if persist.unwind_audit_failed:
+                    pending_invocations: tuple[ComposerToolInvocation, ...] = ()
+                elif persist.unwind_audit_failed:
                     # P4 rolled back. Preserve only this unpersisted turn's
                     # suffix: recorder.invocations is request-cumulative, so
                     # carrying the full buffer after an earlier successful P4
@@ -3693,24 +3744,28 @@ class ComposerServiceImpl:
                     current_invocation_count = len(dispatch.tool_outcomes)
                     if current_invocation_count == 0 or current_invocation_count > len(crash.error.tool_invocations):
                         raise InvariantError("plugin crash dispatch must carry one invocation per current-turn tool outcome")
-                    unpersisted_plugin_crash = ComposerPluginCrashError.capture(
-                        crash.error.original_exc,
-                        state=state,
-                        initial_version=initial_version,
-                        tool_invocations=crash.error.tool_invocations[-current_invocation_count:],
-                        llm_calls=recorder.llm_calls,
-                        failed_turn=failed_turn,
+                    pending_invocations = crash.error.tool_invocations[-current_invocation_count:]
+                else:
+                    raise InvariantError("plugin crash on a tool turn that was neither persisted nor rolled back") from crash.cause
+                plugin_crash = ComposerPluginCrashError.capture(
+                    crash.error.original_exc,
+                    state=state,
+                    initial_version=initial_version,
+                    tool_invocations=pending_invocations,
+                    llm_calls=recorder.llm_calls,
+                    failed_turn=failed_turn,
+                )
+                if any(carries_audit_integrity_failure(failure) for failure in pending_checkpoint_failures):
+                    # Keep the crash carrier first for the turn's required
+                    # recovery drain and expose audit faults to the reducer.
+                    plugin_crash.__cause__ = crash.cause
+                    raise _checkpoint_failure_group(plugin_crash, pending_checkpoint_failures, deferred_cancel, recorder)
+                if pending_checkpoint_failures:
+                    raise plugin_crash from BaseExceptionGroup(
+                        "Tool failure retained checkpoint failures",
+                        (crash.cause, *pending_checkpoint_failures),
                     )
-                    if pending_checkpoint_failures:
-                        raise unpersisted_plugin_crash from BaseExceptionGroup(
-                            "Tool failure retained checkpoint failures",
-                            (crash.cause, *pending_checkpoint_failures),
-                        )
-                    raise unpersisted_plugin_crash from crash.cause
-                # A tool turn is either persisted or its rollback is recorded:
-                # compose is refused before the loop when there is no session
-                # to persist to. Reaching this line means neither happened.
-                raise InvariantError("plugin crash on a tool turn that was neither persisted nor rolled back") from crash.cause
+                raise plugin_crash from crash.cause
             if dispatch.credential_refusal is not None:
                 # The dispatcher's credential scan refused a call. P3 recorded
                 # it as a value-free ARG_ERROR and stopped the batch; P4 has now
@@ -3727,6 +3782,8 @@ class ComposerServiceImpl:
                 if not persisted_tool_call_turn:
                     raise InvariantError("credential refusal on a tool turn that was neither persisted nor rolled back") from refusal
                 attach_llm_calls(refusal, recorder)
+                if any(carries_audit_integrity_failure(failure) for failure in pending_checkpoint_failures):
+                    raise _checkpoint_failure_group(refusal, pending_checkpoint_failures, deferred_cancel, recorder)
                 if pending_checkpoint_failures:
                     raise refusal from BaseExceptionGroup(
                         "Credential refusal retained checkpoint failures",
@@ -3761,12 +3818,8 @@ class ComposerServiceImpl:
                         ) from None
                     raise advisor_refusal from dispatch.advisor_failure
                 if persist.effect_verification_failure is not None:
-                    prior_cause = dispatch.advisor_failure.__cause__
-                    raise dispatch.advisor_failure from BaseExceptionGroup(
-                        "Advisor failure and committed effect verification failure",
-                        (persist.effect_verification_failure,)
-                        if prior_cause is None
-                        else (prior_cause, persist.effect_verification_failure),
+                    raise _checkpoint_failure_group(
+                        dispatch.advisor_failure, (persist.effect_verification_failure,), deferred_cancel, recorder
                     )
                 raise dispatch.advisor_failure
 
@@ -3805,12 +3858,8 @@ class ComposerServiceImpl:
                     raise early_refusal from early_checkpoint_failure
                 attach_llm_calls(early_checkpoint_failure, recorder)
                 if persist.effect_verification_failure is not None:
-                    prior_cause = early_checkpoint_failure.__cause__
-                    raise early_checkpoint_failure from BaseExceptionGroup(
-                        "EARLY checkpoint failure retained committed effect verification failure",
-                        (persist.effect_verification_failure,)
-                        if prior_cause is None
-                        else (prior_cause, persist.effect_verification_failure),
+                    raise _checkpoint_failure_group(
+                        early_checkpoint_failure, (persist.effect_verification_failure,), deferred_cancel, recorder
                     )
                 raise early_checkpoint_failure
 
@@ -3832,7 +3881,7 @@ class ComposerServiceImpl:
                     failed_turn=failed_turn,
                 )
                 if persist.effect_verification_failure is not None:
-                    raise advisor_timeout from persist.effect_verification_failure
+                    raise _checkpoint_failure_group(advisor_timeout, (persist.effect_verification_failure,), deferred_cancel, recorder)
                 raise advisor_timeout
 
             if early_checkpoint_deadline_expired:
@@ -3850,7 +3899,7 @@ class ComposerServiceImpl:
                     failed_turn=failed_turn,
                 )
                 if persist.effect_verification_failure is not None:
-                    raise early_timeout from persist.effect_verification_failure
+                    raise _checkpoint_failure_group(early_timeout, (persist.effect_verification_failure,), deferred_cancel, recorder)
                 raise early_timeout
 
             if persist.effect_verification_failure is not None:
@@ -3933,7 +3982,7 @@ class ComposerServiceImpl:
         user_id: str | None = None,
         plugin_snapshot: PluginAvailabilitySnapshot | None = None,
         policy_catalog: PolicyCatalogView | None = None,
-    ) -> list[dict[str, Any]]:
+    ) -> list[ComposerMessage]:
         """Build the message list. Returns a NEW list on every call.
 
         This is critical: the tool-use loop appends to this list during
@@ -3977,7 +4026,7 @@ class ComposerServiceImpl:
         self,
         *,
         chat_history: list[ComposerHistoryMessage],
-        llm_messages: list[dict[str, Any]],
+        llm_messages: list[ComposerMessage],
         state: CompositionState,
         session_id: str | None,
         plugin_snapshot: PluginAvailabilitySnapshot,
@@ -3995,18 +4044,19 @@ class ComposerServiceImpl:
         for chat_index in history_message_indices(chat_history):
             history_message = chat_history[chat_index]
             kind: SheddableKind | None = None
-            if COMPOSER_HISTORY_USER_AUTHORED_KEY in history_message:
-                if history_message[COMPOSER_HISTORY_USER_AUTHORED_KEY] is not True or history_message["role"] != "user":
-                    raise InvariantError("composer user-authorship marker is malformed")
+            if type(history_message) is UserMessage and history_message.user_authored:
                 kind = SheddableKind.USER_REQUEST
-            elif history_message["role"] == "assistant":
+            elif type(history_message) is AssistantMessage:
                 kind = SheddableKind.ASSISTANT_PROSE
             entries.append((chat_index, kind))
         state_index = _CONTEXT_BUDGET_HISTORY_START + len(entries)
+        state_message = llm_messages[state_index]
+        if not isinstance(state_message, UserMessage):
+            raise InvariantError("compose-loop state context requires a user message")
         return _ContextBudgetFrame(
             history=history,
             history_entries=tuple(entries),
-            state_message_content=llm_messages[state_index]["content"],
+            state_message_content=state_message.content,
             state=state,
             policy_catalog=policy_catalog,
             plugin_snapshot=plugin_snapshot,
@@ -4022,7 +4072,7 @@ class ComposerServiceImpl:
 
     async def _call_llm_before_deadline(
         self,
-        messages: list[dict[str, Any]],
+        messages: list[ComposerMessage],
         tools: list[dict[str, Any]],
         state: CompositionState,
         initial_version: int,
@@ -4141,7 +4191,7 @@ class ComposerServiceImpl:
                 # audit sidecar without inventing a new call for the refusal.
                 attach_llm_calls(exc, recorder)
                 raise
-            except OpenAIError as exc:
+            except (OpenAIError, *PROVIDER_REQUEST_FAILURES) as exc:
                 failure = classify_provider_failure(exc)
                 if failure is not None and failure.kind == "timeout":
                     raise ComposerConvergenceError.capture(

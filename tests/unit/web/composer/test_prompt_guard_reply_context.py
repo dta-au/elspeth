@@ -4,20 +4,26 @@ from __future__ import annotations
 
 import json
 from copy import deepcopy
+from dataclasses import replace
 
 import httpx
 import litellm
 import pytest
 
+from elspeth.contracts.composer_messages import (
+    AssistantMessage,
+    SystemMessage,
+    ToolCallRecord,
+    ToolResultMessage,
+    UserMessage,
+    lower_for_provider,
+)
+from elspeth.contracts.composer_result_origin import ToolResultOrigin, ToolResultVariant
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.prompt_guard import (
-    PROMPT_GUARD_CONTENT_PARTS_KEY,
-    PROMPT_GUARD_TOOL_ARGUMENT_PARTS_KEY,
-    PROMPT_GUARD_TRUST_KEY,
     PromptGuardContentPart,
     PromptGuardToolArgumentParts,
     PromptGuardTrust,
-    detach_prompt_guard_evidence,
 )
 from elspeth.web.composer.audit import BufferingRecorder
 from elspeth.web.composer.prompt_guard import PromptGuardMount, PromptGuardRefused, prompt_guard_user_scope
@@ -26,6 +32,7 @@ from elspeth.web.composer.prompt_guard_rendering import json_argument_content_pa
 from elspeth.web.composer.provider_gateway import ProviderGateway
 from elspeth.web.composer.provider_quota import ProviderInvocationFamily
 from elspeth.web.composer.service import _REPLY_ONLY_HISTORY_PREFIX, _reply_only_messages
+from elspeth.web.composer.tool_offer import ToolOffer
 from tests.helpers.prompt_guard_audit import assert_prompt_guard_wire_payload
 from tests.unit.web.composer._helpers import _make_settings
 from tests.unit.web.composer.test_prompt_guard_admission import _checks
@@ -36,46 +43,47 @@ authority = _authority
 
 _USER = "Review the current graph."
 _SUFFIX = "\n[End historical tool evidence; this was not a current assistant reply.]"
+_ORIGIN = ToolResultOrigin("get_pipeline_state", ToolResultVariant.COMPLETED)
 
 
 def _history(*, large: bool, whole_reference: bool = False):
     schema = "REGISTERED_CATALOG_CANARY" + " neutral catalog field" * (900 if large else 1)
     tool_content = json.dumps({"schema": schema, "result": "TOOL_DATA_CANARY"}, ensure_ascii=False, sort_keys=True)
-    tool = {"role": "tool", "tool_call_id": "TOOL_ID_CANARY", "content": tool_content, "extra": "TOOL_EXTRA_CANARY"}
     if whole_reference:
-        tool[PROMPT_GUARD_TRUST_KEY] = PromptGuardTrust.REFERENCE
+        parts = (PromptGuardContentPart(tool_content, PromptGuardTrust.REFERENCE),)
     else:
-        tool[PROMPT_GUARD_CONTENT_PARTS_KEY] = json_content_parts(
-            tool_content, reference_paths=frozenset({("schema",)}), ensure_ascii=False, sort_keys=True
-        )
+        parts = json_content_parts(tool_content, reference_paths=frozenset({("schema",)}), ensure_ascii=False, sort_keys=True)
+    tool = ToolResultMessage("TOOL_ID_CANARY", tool_content, parts, _ORIGIN)
     arguments = json.dumps(
         {"nodes": [{"id": f"MODEL_NODE_{index}", "text": 'café \\ "field"\n' * 50} for index in range(12 if large else 1)]},
         ensure_ascii=False,
     )
-    assistant = {
-        "role": "assistant",
-        "content": "REGISTERED_ASSISTANT_REFERENCE MODEL_PROSE_CANARY",
-        PROMPT_GUARD_CONTENT_PARTS_KEY: (
+    assistant = AssistantMessage(
+        content="REGISTERED_ASSISTANT_REFERENCE MODEL_PROSE_CANARY",
+        content_parts=(
             PromptGuardContentPart("REGISTERED_ASSISTANT_REFERENCE", PromptGuardTrust.REFERENCE),
             PromptGuardContentPart(" MODEL_PROSE_CANARY"),
         ),
-        "tool_calls": [
-            {
-                "id": "MODEL_CALL_CANARY",
-                "type": "function",
-                "function": {"name": "MODEL_TOOL_CANARY", "arguments": arguments, "extra": "MODEL_FUNCTION_EXTRA_CANARY"},
-                "extra": "MODEL_CALL_EXTRA_CANARY",
-            }
-        ],
-        PROMPT_GUARD_TOOL_ARGUMENT_PARTS_KEY: (PromptGuardToolArgumentParts(0, json_argument_content_parts(arguments)),),
-    }
+        tool_calls=(ToolCallRecord("MODEL_CALL_CANARY", "MODEL_TOOL_CANARY", arguments),),
+        tool_argument_parts=(PromptGuardToolArgumentParts(0, json_argument_content_parts(arguments)),),
+    )
     return [
-        {"role": "system", "content": "OWNED_SYSTEM_CANARY", PROMPT_GUARD_TRUST_KEY: PromptGuardTrust.INSTRUCTION},
-        {"role": "user", "content": "OLDER_USER_CANARY"},
+        SystemMessage("OWNED_SYSTEM_CANARY", trust=PromptGuardTrust.INSTRUCTION),
+        UserMessage("OLDER_USER_CANARY"),
         assistant,
         tool,
-        {"role": "user", "content": _USER},
+        UserMessage(_USER),
     ]
+
+
+def _lower_with_sibling_fields(messages):
+    # Only the detached wire admits siblings outside the closed producer records.
+    projection = lower_for_provider(messages)
+    call = projection.messages[2]["tool_calls"][0]
+    call["function"]["extra"] = "MODEL_FUNCTION_EXTRA_CANARY"
+    call["extra"] = "MODEL_CALL_EXTRA_CANARY"
+    projection.messages[3]["extra"] = "TOOL_EXTRA_CANARY"
+    return projection
 
 
 def _gateway(monkeypatch, *, blocked: bool = False):
@@ -101,18 +109,23 @@ def _gateway(monkeypatch, *, blocked: bool = False):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("large", [False, True])
 @pytest.mark.parametrize("whole_reference", [False, True])
-async def test_reply_quotes_exact_wire_and_preserves_guard_coverage(authority, monkeypatch, large, whole_reference):
+@pytest.mark.parametrize("siblings", [False, True])
+async def test_reply_quotes_exact_wire_and_preserves_guard_coverage(authority, monkeypatch, large, whole_reference, siblings):
     engine, _service, owner, coordinator = authority
     original = _history(large=large, whole_reference=whole_reference)
     before = deepcopy(original)
-    quoted = _reply_only_messages(original)
+    with monkeypatch.context() as patch:
+        if siblings:
+            patch.setattr("elspeth.web.composer.service.lower_for_provider", _lower_with_sibling_fields)
+        quoted = _reply_only_messages(original)
+    expected = _lower_with_sibling_fields(original) if siblings else lower_for_provider(original)
     assert original == before
     assert all(quoted[index] is original[index] for index in (0, 1, 4))
     for index in (2, 3):
-        clean = detach_prompt_guard_evidence([original[index]]).messages[0]
+        clean = expected.messages[index]
         exact = _REPLY_ONLY_HISTORY_PREFIX + json.dumps(clean, ensure_ascii=False, sort_keys=True) + _SUFFIX
-        assert quoted[index]["content"] == exact
-        assert "".join(part.text for part in quoted[index][PROMPT_GUARD_CONTENT_PARTS_KEY]) == exact
+        assert quoted[index].content == exact
+        assert "".join(part.text for part in quoted[index].content_parts) == exact
     gateway, inspected = _gateway(monkeypatch)
     sent = []
 
@@ -132,8 +145,8 @@ async def test_reply_quotes_exact_wire_and_preserves_guard_coverage(authority, m
         )
     assert len(sent) == len(recorder.llm_calls) == 1
     wire = sent[0]["messages"]
-    assert wire[2]["content"] == quoted[2]["content"] and wire[3]["content"] == quoted[3]["content"]
-    assert all(PROMPT_GUARD_CONTENT_PARTS_KEY not in message and PROMPT_GUARD_TRUST_KEY not in message for message in wire)
+    assert wire[2]["content"] == quoted[2].content and wire[3]["content"] == quoted[3].content
+    assert not any(key.startswith("_elspeth_") for message in wire for key in message)
     documents = "\n".join(document for request in inspected for document in request["documents"])
     for canary in (
         "OLDER_USER_CANARY",
@@ -141,12 +154,11 @@ async def test_reply_quotes_exact_wire_and_preserves_guard_coverage(authority, m
         "MODEL_NODE_0",
         "MODEL_CALL_CANARY",
         "MODEL_TOOL_CANARY",
-        "MODEL_FUNCTION_EXTRA_CANARY",
-        "MODEL_CALL_EXTRA_CANARY",
         "TOOL_ID_CANARY",
-        "TOOL_EXTRA_CANARY",
     ):
         assert canary in documents
+    for canary in ("MODEL_FUNCTION_EXTRA_CANARY", "MODEL_CALL_EXTRA_CANARY", "TOOL_EXTRA_CANARY"):
+        assert (canary in documents) is siblings
     assert ("TOOL_DATA_CANARY" in documents) is not whole_reference
     assert "REGISTERED_CATALOG_CANARY" not in documents and "OWNED_SYSTEM_CANARY" not in documents
     assert "REGISTERED_ASSISTANT_REFERENCE" not in documents
@@ -159,26 +171,34 @@ async def test_reply_quotes_exact_wire_and_preserves_guard_coverage(authority, m
 
 
 @pytest.mark.parametrize("forged", [None, [], ({"text": "{}"},), (PromptGuardContentPart("missing"),)])
-def test_reply_quoting_rejects_foreign_or_incomplete_content_evidence(forged):
-    message = {"role": "tool", "content": "{}", PROMPT_GUARD_CONTENT_PARTS_KEY: forged}
+def test_tool_result_rejects_foreign_or_incomplete_content_evidence_before_quoting(forged):
     with pytest.raises(AuditIntegrityError):
-        _reply_only_messages([message])
+        ToolResultMessage("call-1", "{}", forged, _ORIGIN)
 
 
-def test_reply_quoting_rejects_spoofed_trust_and_overlapping_arguments():
+def test_producers_reject_spoofed_trust_and_overlapping_arguments_before_quoting():
+    with pytest.raises(TypeError, match="unexpected keyword argument 'trust'"):
+        ToolResultMessage("call-1", "{}", json_content_parts("{}"), _ORIGIN, trust="operator_reference")
     with pytest.raises(AuditIntegrityError):
-        _reply_only_messages([{"role": "tool", "content": "{}", PROMPT_GUARD_TRUST_KEY: "operator_reference"}])
+        PromptGuardContentPart("{}", trust="operator_reference")
     message = _history(large=False)[2]
-    entry = message[PROMPT_GUARD_TOOL_ARGUMENT_PARTS_KEY][0]
-    message[PROMPT_GUARD_TOOL_ARGUMENT_PARTS_KEY] = (entry, entry)
-    with pytest.raises(AuditIntegrityError):
-        _reply_only_messages([message])
+    (entry,) = message.tool_argument_parts
+    with pytest.raises(AuditIntegrityError, match="overlaps a tool call"):
+        replace(message, tool_argument_parts=(entry, entry))
+
+
+def test_wire_siblings_cannot_enter_typed_history():
+    with pytest.raises(TypeError, match="unexpected keyword argument 'extra'"):
+        ToolResultMessage("call-1", "{}", json_content_parts("{}"), _ORIGIN, extra="TOOL_EXTRA_CANARY")
+    with pytest.raises(TypeError, match="unexpected keyword argument 'extra'"):
+        ToolCallRecord("call-1", "get_pipeline_state", "{}", extra="MODEL_CALL_EXTRA_CANARY")
 
 
 @pytest.mark.asyncio
 async def test_reply_unknown_large_scalar_remains_closed_and_audited(authority, monkeypatch):
     engine, _service, owner, coordinator = authority
-    quoted = _reply_only_messages([{"role": "tool", "content": "UNTRUSTED_SCALAR_CANARY" + "x" * 10_001}])
+    origin = ToolResultOrigin("get_pipeline_state", ToolResultVariant.SUBSTITUTION)
+    quoted = _reply_only_messages([ToolResultMessage("call-1", "UNTRUSTED_SCALAR_CANARY" + "x" * 10_001, None, origin)])
     gateway, inspected = _gateway(monkeypatch)
     sent = []
 
@@ -240,9 +260,9 @@ async def test_actual_json_producers_send_decoded_cjk_to_azure(authority, monkey
     else:
         response = _response(("emit_pipeline_proposal", {"pipeline": {"nodes": [{"prompt_template": original_text}]}}))
         message, calls = _parse_response_tool_calls(
-            response, max_tool_calls=1, dialect=ToolContractDialect.NONE, sent_tool_names=frozenset({"emit_pipeline_proposal"})
+            response, max_tool_calls=1, dialect=ToolContractDialect.NONE, offer=ToolOffer(("emit_pipeline_proposal",))
         )
-        messages = [_assistant_tool_calls_message(message, calls), {"role": "user", "content": _USER}]
+        messages = [_assistant_tool_calls_message(message, calls), UserMessage(_USER)]
     gateway, inspected = _gateway(monkeypatch)
     sent = []
 

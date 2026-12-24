@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from typing import Literal
+from collections.abc import Mapping, Sequence
+from typing import Any, Literal
 
 from elspeth.contracts.composer_interpretation import (
     InterpretationChoice,
@@ -156,6 +157,7 @@ def verify_opt_out_transformation(
     accepted = member.initial_resolution.accepted_value
     if accepted is None:
         raise AuditIntegrityError("opt-out replay has no initial accepted material")
+    nodes: Sequence[Mapping[str, Any]] | None
     if kind is InterpretationKind.VAGUE_TERM:
         sources, nodes, resolved_hash = _resolve_vague_term(
             previous,

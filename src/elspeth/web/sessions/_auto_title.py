@@ -40,18 +40,20 @@ from opentelemetry import metrics
 from elspeth.contracts import errors as contract_errors
 from elspeth.contracts.chargeable_admission import ChargeableAdmissionRefused
 from elspeth.contracts.composer_llm_audit import ComposerLLMCallStatus
+from elspeth.contracts.composer_messages import ComposerMessage, SystemMessage, UserMessage, lower_for_provider
 from elspeth.contracts.errors import AuditIntegrityError
-from elspeth.contracts.prompt_guard import PROMPT_GUARD_TRUST_KEY, PromptGuardMode, PromptGuardTrust, detach_prompt_guard_messages
+from elspeth.contracts.http_header_values import InvalidHTTPHeaderValue
+from elspeth.contracts.prompt_guard import PromptGuardMode, PromptGuardTrust
 from elspeth.contracts.session_operation import SessionOperationContext
 from elspeth.web.composer import provider_gateway
 from elspeth.web.composer.llm_response_parsing import build_llm_call_record, safe_response_model, token_usage_from_response
 from elspeth.web.composer.prompt_guard import PromptGuardMount
-from elspeth.web.composer.provider_errors import classify_provider_failure
+from elspeth.web.composer.provider_errors import PROVIDER_REQUEST_FAILURES, ProviderTransportEncodingFailure, classify_provider_failure
 from elspeth.web.composer.provider_gateway import _apply_endpoint_kwargs
 from elspeth.web.composer.provider_quota import ProviderCallCustody, provider_call_scope, required_provider_audit_scope
 from elspeth.web.coordination.quota_authority import TokenUsageEntry
 from elspeth.web.required_work import RequiredWorkRole, RequiredWorkSource
-from elspeth.web.validation import _redact_sensitive_content, _warn_pii_shaped_content, reject_credential_shaped_content
+from elspeth.web.validation import _redact_sensitive_content, reject_credential_material
 
 if TYPE_CHECKING:
     from elspeth.web.sessions.protocol import SessionServiceProtocol
@@ -148,6 +150,8 @@ def _auto_title_exception_class(exc: BaseException) -> str:
         return "TimeoutError"
     if isinstance(exc, asyncio.CancelledError):
         return "CancelledError"
+    if isinstance(exc, InvalidHTTPHeaderValue):
+        return InvalidHTTPHeaderValue.__name__
     if isinstance(exc, _AutoTitleProviderTransportError):
         return "TransportError"
     if classify_provider_failure(exc) is not None:
@@ -167,7 +171,7 @@ def _record_auto_title_failure(exc: BaseException) -> None:
 def _build_auto_title_user_content(user_message: str) -> str:
     """Fence the user's first message as untrusted DATA for the naming call.
 
-    Redacts credential/PII-shaped substrings before the content leaves the
+    Redacts known credential formats before the content leaves the
     process (the advisor prompt path applies the same
     ``_redact_sensitive_content`` pass), truncates to the excerpt limit,
     and wraps the result in a sentinel fence whose framing forbids
@@ -252,17 +256,12 @@ def _admit_title_candidate(raw: str) -> str | _RejectedTitle:
     if title[-1] != ")" and unicodedata.category(title[-1])[0] not in ("L", "N"):
         return _RejectedTitle(rejection_class="edge_punctuation")
     try:
-        reject_credential_shaped_content(title)
+        reject_credential_material(title)
     except ValueError:
         # A credential can be title-shaped (letters/digits/hyphens), so
         # this layer is not redundant with the allowlist. The title
         # reaches document.title — browser history, window managers,
         # screen shares — so it must never carry a pasted secret.
-        return _RejectedTitle(rejection_class="credential")
-    if any(_warn_pii_shaped_content(title)):
-        # Title metadata has a narrower UI privacy policy than the shared
-        # credential detector. Keep PII handling separate from the product's
-        # credential-material claim.
         return _RejectedTitle(rejection_class="credential")
     return title
 
@@ -403,10 +402,10 @@ async def maybe_auto_title_session(
         raise AuditIntegrityError("Auto-title session authority targets a different session")
     if provider_custody is None:
         raise AuditIntegrityError("Auto-title requires real fenced prompt-guard custody before model admission")
-    audit_messages: list[dict[str, str | PromptGuardTrust]] = [
-        {"role": "system", "content": _AUTO_TITLE_SYSTEM_PROMPT, PROMPT_GUARD_TRUST_KEY: PromptGuardTrust.INSTRUCTION},
-        {"role": "user", "content": _build_auto_title_user_content(user_message)},
-    ]
+    audit_messages: tuple[ComposerMessage, ...] = (
+        SystemMessage(_AUTO_TITLE_SYSTEM_PROMPT, trust=PromptGuardTrust.INSTRUCTION),
+        UserMessage(_build_auto_title_user_content(user_message)),
+    )
     kwargs: dict[str, Any] = {
         "model": model,
         "messages": audit_messages,
@@ -446,7 +445,7 @@ async def _maybe_auto_title_session_required(
     seed: int | None,
     session_operation_context: SessionOperationContext,
     kwargs: Mapping[str, Any],
-    audit_messages: Sequence[Mapping[str, str | PromptGuardTrust]],
+    audit_messages: Sequence[ComposerMessage],
     provider_custody: ProviderCallCustody,
     prompt_guard_mount: PromptGuardMount | None,
     prompt_guard_mode: PromptGuardMode,
@@ -461,14 +460,16 @@ async def _maybe_auto_title_session_required(
     provider_custody.required_work.validate_context(session_operation_context)
     if kwargs["messages"] is not audit_messages:
         raise AuditIntegrityError("Auto-title request and audit messages must share their owned identity")
-    wire_messages, trusted_indexes = detach_prompt_guard_messages(audit_messages)
-    wire_kwargs = {**kwargs, "messages": wire_messages}
+    projected_messages = lower_for_provider(audit_messages)
+    wire_messages, evidence = projected_messages.messages, projected_messages.evidence
+    wire_kwargs = {**kwargs, "messages": evidence.for_transport(wire_messages)}
     started_at = datetime.now(UTC)
     started_ns = time.monotonic_ns()
     response: Any = None
     status: ComposerLLMCallStatus | None = None
     error_class: str | None = None
     error_message: str | None = None
+    transport_failure: ProviderTransportEncodingFailure | None = None
     admitted: _AdmittedAutoTitleCompletion | None = None
     try:
         async with provider_call_scope(provider_custody):
@@ -480,7 +481,7 @@ async def _maybe_auto_title_session_required(
                         prompt_guard_mode=prompt_guard_mode,
                         prompt_guard_role="composer",
                         prompt_guard_user_prompt=user_message,
-                        prompt_guard_trusted_message_indexes=trusted_indexes,
+                        prompt_guard_evidence=evidence,
                         **wire_kwargs,
                     )
                 except httpx.TransportError as exc:
@@ -497,6 +498,17 @@ async def _maybe_auto_title_session_required(
             except TimeoutError as exc:
                 status = ComposerLLMCallStatus.TIMEOUT
                 error_class = error_message = type(exc).__name__
+                raise
+            except ProviderTransportEncodingFailure as exc:
+                transport_failure = exc
+                status = ComposerLLMCallStatus.API_ERROR
+                error_class = ProviderTransportEncodingFailure.__name__
+                error_message = ProviderTransportEncodingFailure.message
+                raise
+            except InvalidHTTPHeaderValue:
+                status = ComposerLLMCallStatus.API_ERROR
+                error_class = InvalidHTTPHeaderValue.__name__
+                error_message = InvalidHTTPHeaderValue.message
                 raise
             except _MalformedAutoTitleResponseError as exc:
                 status = ComposerLLMCallStatus.MALFORMED_RESPONSE
@@ -523,6 +535,7 @@ async def _maybe_auto_title_session_required(
                             response=response,
                             error_class=error_class,
                             error_message=error_message,
+                            failure=transport_failure,
                             provider_custody=provider_custody,
                         )
                         provider_custody.retain_audit(call)
@@ -531,7 +544,13 @@ async def _maybe_auto_title_session_required(
             raise AuditIntegrityError("Refused auto-title admission has no refusal reason") from exc
         _AUTO_TITLE_ADMISSION_REFUSED_COUNTER.add(1, {"reason": exc.decision.refusal_reason.value})
         return
-    except (OpenAIError, _AutoTitleProviderTransportError, TimeoutError, _MalformedAutoTitleResponseError) as exc:
+    except (
+        *PROVIDER_REQUEST_FAILURES,
+        OpenAIError,
+        _AutoTitleProviderTransportError,
+        TimeoutError,
+        _MalformedAutoTitleResponseError,
+    ) as exc:
         _record_auto_title_failure(exc)
         return
     if admitted is None or admitted.content is None:

@@ -340,6 +340,31 @@ class WebSecretService:
             return False
         return True
 
+    def has_ref_scoped(
+        self,
+        user_id: str,
+        name: str,
+        scope: SecretScope,
+        *,
+        auth_provider_type: AuthProviderType,
+    ) -> bool:
+        """Check whether *name* is resolvable in exactly the selected store.
+
+        Answers from store metadata (``has_secret`` of the selected store);
+        the value never leaves the store.  Scope semantics match
+        :meth:`resolve_scoped`: no shadowing and no fallback between stores,
+        the user scope has no backing store in server-only mode, and a scope
+        with no backing store (``org``) is absent by construction.  Returns
+        True exactly when :meth:`resolve_scoped` would return a value.
+        """
+        if scope == "user":
+            if not self._user_secrets_enabled:
+                return False
+            return self._user_store.has_secret(name, user_id=user_id, auth_provider_type=auth_provider_type)
+        if scope == "server":
+            return self._server_store.has_secret(name)
+        return False
+
     # -- REST API helpers (not part of WebSecretResolver) --------------------
 
     def set_user_secret(self, user_id: str, name: str, value: str, *, auth_provider_type: AuthProviderType) -> CreateSecretResult:
@@ -401,6 +426,9 @@ class ScopedSecretResolver(ScopedSecretResolverContract):
 
     def has_ref(self, user_id: str, name: str) -> bool:
         return self._service.has_ref(user_id, name, auth_provider_type=self._auth_provider_type)
+
+    def has_ref_scoped(self, user_id: str, name: str, scope: SecretScope) -> bool:
+        return self._service.has_ref_scoped(user_id, name, scope, auth_provider_type=self._auth_provider_type)
 
     def resolve(self, user_id: str, name: str) -> ResolvedSecret | None:
         return self._service.resolve(user_id, name, auth_provider_type=self._auth_provider_type)

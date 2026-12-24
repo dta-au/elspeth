@@ -1,6 +1,6 @@
 # Landscape System Architecture
 
-Maintained subsystem reference for the unreleased 0.8.9 candidate.
+Maintained subsystem reference for the unreleased 0.8.21 candidate.
 
 Landscape is ELSPETH's audit database and lineage read model. It records run
 configuration, source rows, DAG nodes and edges, token lineage, node execution
@@ -16,9 +16,20 @@ Landscape subsystem.
 
 [`schema.py`](../../src/elspeth/core/landscape/schema.py) owns the SQLAlchemy
 metadata, constraints, indexes, and `SQLITE_SCHEMA_EPOCH`. The current release
-requires Landscape epoch 51 and Sessions epoch 79. Startup accepts an empty
-store or the exact current schema; it does not migrate or relabel earlier
-evidence. Epoch 51 adds `run_prompt_inputs`, which records the approved prompt
+requires Landscape epoch 55 and Sessions epoch 85. Startup accepts an empty
+unstamped target or the exact current schema. Epoch 55 lets the
+end of a payload pin and of a run's reservation move later while its owner makes
+progress. It also adds `node_states.claim_first_attempt`: the attempt at which
+the claim that made this one began. Replay and verify repeat the attempts of the
+last claim at a node. Epoch 54 links each failed row
+awaiting sink delivery to the decision that routed it there. Recovery checks
+that decision against the original scheduler event before claiming the row.
+Epoch 53 introduced the payload ledger and bound a payload store to its
+Landscape database. Preserve each earlier database and payload store
+together with the application that wrote them.
+Epoch 52 added the run's effective policy in
+`runs.rate_limit_policy_json` and separated `calls.limiter_wait_ms` from
+`calls.latency_ms`. Epoch 51 added `run_prompt_inputs`, which records the approved prompt
 file identity and content hash a Web run admitted, written in the same
 transaction as the run's `runs` row (with a foreign key to it) and before any
 provider call; epoch 50 added durable provider-attempt identity on run calls.
@@ -142,15 +153,22 @@ Every supported sink publication follows one persisted lifecycle:
 RESERVED -> PREPARED -> IN_FLIGHT -> FINALIZED
 ```
 
-- `sink_effect_streams` orders effects for one target/role and prevents a
-  successor from overtaking an uncertain predecessor.
+- `sink_effect_streams` orders all effects of one output in a run and prevents
+  a successor from overtaking an uncertain predecessor. An output that is a
+  normal target and another output's fallback has one stream; each effect and
+  member records in which role its rows came.
 - `sink_effects` stores the immutable target binding and plan, current fenced
   lease generation, reconciliation result, and final descriptor.
 - `sink_effect_members` binds the ordered pipeline tokens and per-member
   outcome evidence. Failsink members retain the exact primary effect that
   produced them.
 - `sink_effect_attempts` records inspect, commit, and reconcile intent before
-  the adapter call, then records returned, response-lost, or error state.
+  the adapter call, then records returned, response-lost, or error state. The
+  evidence of a response-lost attempt can name a cause: `result_refused` (the
+  returned result was refused, with the type of the refusal), `error_answers`
+  (every request of the write got an HTTP error answer, with the ordered list
+  of statuses) or `not_sent` (the client reported that no part of the request
+  left). Without a cause, no answer is on record.
 - `audit_export_snapshots` and `sink_effect_export_snapshots` bind a sealed
   export snapshot to the effect that publishes it.
 
@@ -170,6 +188,9 @@ not a lineage path. `group_records` and `group_losses` retain group lifecycle
 and losses; `collector_group_failures` records a failed collector verdict even
 when no member arrived. The [token lifecycle](token-lifecycle.md) explains how
 these records relate to terminal outcomes and recovery.
+
+`ix_group_losses_unadopted`, partial on `(run_id, recorded_at, loss_id)` where
+`adopted_epoch IS NULL`, holds the losses that a leader still has to replay.
 
 ### Multi-source ingestion (ADR-025)
 
@@ -209,12 +230,13 @@ has no live-file fallback. Snapshot eligibility does not override checkpoint,
 graph, coordination, or external-effect admission. See the
 [resume runbook](../runbooks/resume-failed-run.md) for supported sources and limits.
 
-The [purge manager](../../src/elspeth/core/retention/purge.py) follows retained
-source-output dependencies, including the snapshot referenced by source-load
-metadata. Active/interrupted runs and retained outputs protect their required
-payloads. Corrupt dependency evidence refuses the affected purge; a failed
-child deletion keeps its discovery metadata available for retry. Reproducibility
-updates account for payloads already absent on an idempotent purge retry.
+[Managed purge](../runbooks/database-maintenance.md#payload-retention)
+retires eligible associations in the registered Landscape parent store.
+The ledger records the run mark before physical removal. Active and interrupted
+runs retain protection, so identical bytes can outlive a retired association.
+Once marked, a run cannot resume, supply payloads for replay or verification,
+or restart its audit export. Landscape retains hashes and lineage. Unfinished
+cleanup keeps its original cutoff across invocations.
 
 ### Replay, verification, and portable export
 
@@ -280,8 +302,14 @@ Constraints:
 
 Indexes:
 
-- `ix_token_work_items_ready` on `(run_id, status, available_at)` —
-  drives `claim_ready`.
+- `ix_token_work_items_ready` and `ix_token_work_items_pending_sink`, partial
+  on `(run_id, ingest_sequence, step_index, created_at, work_item_id)` where
+  `status='ready'` and `status='pending_sink'` — `claim_ready` and
+  `claim_pending_sink` read their first item from them without a sort.
+- `ix_token_work_items_intake` partial on `(run_id, barrier_key,
+  ingest_sequence, work_item_id)` where `status='blocked'`,
+  `barrier_key IS NOT NULL` and `barrier_adopted_epoch IS NULL` — the
+  barrier holds an intake pass still has to adopt.
 - `ix_token_work_items_lease` on `(run_id, status, lease_expires_at)` —
   legacy lease-recovery index.
 - `ix_token_work_items_recovery` on `(run_id, status, lease_owner,
@@ -336,7 +364,8 @@ for either source index or ingest sequence. See [Plugin Protocol — Source row 
 - `token_work_items` lease state mutations are CAS-gated on
   `expected_lease_owner` (ADR-026). The `LEASED` status carries a
   non-empty `lease_owner` by check constraint; `recover_expired_leases`
-  rotates `work_item_id` and `attempt` on lease expiry except for
+  rotates `work_item_id` and `attempt` when a lease expires or its holder
+  has left the run (`departed` or `evicted`), except for
   `PENDING_SINK` rows where both are preserved (sink work isn't replayed).
 - `token_parents` and `validation_errors` use run-scoped foreign keys; neither
   lineage nor quarantine evidence can cross a run boundary.

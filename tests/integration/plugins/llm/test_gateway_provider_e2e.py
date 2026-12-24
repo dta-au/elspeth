@@ -154,12 +154,22 @@ class FakeAuditRecorder:
         return self._next_index - 1
 
     def record_call(self, **call: Any) -> SimpleNamespace:
-        self.calls.append(call)
-        return SimpleNamespace(request_ref=f"request-{len(self.calls)}", response_ref=f"response-{len(self.calls)}")
+        return self._record(call, parent_id=call["state_id"])
 
     def record_operation_call(self, **call: Any) -> SimpleNamespace:
+        return self._record(call, parent_id=call["operation_id"])
+
+    def _record(self, call: dict[str, Any], *, parent_id: str) -> SimpleNamespace:
+        # A governed semantic attempt supplies its ID. Otherwise the recorder
+        # allocates a distinct receipt for each physical and semantic call.
+        if call["call_id"] is None:
+            call["call_id"] = f"call_{parent_id}_{call['call_index']}"
         self.calls.append(call)
-        return SimpleNamespace(request_ref=f"op-request-{len(self.calls)}", response_ref=f"op-response-{len(self.calls)}")
+        return SimpleNamespace(
+            call_id=call["call_id"],
+            request_ref=f"request-{len(self.calls)}",
+            response_ref=f"response-{len(self.calls)}" if call["response_data"] is not None else None,
+        )
 
 
 @dataclass
@@ -755,7 +765,7 @@ def test_success_records_two_audit_rows_end_to_end(main_stack: tuple[str, _Recor
         telemetry_emit=FakeTelemetryEmit(),
     )
     try:
-        provider.execute_query(
+        result = provider.execute_query(
             messages=[ChatMessage(role="user", content="audit me")],
             model=_MODEL_ALIAS,
             temperature=0.0,
@@ -775,3 +785,6 @@ def test_success_records_two_audit_rows_end_to_end(main_stack: tuple[str, _Recor
     assert CallType.LLM in call_types
     llm_call = next(call for call in recorder.calls if call["call_type"] == CallType.LLM)
     assert llm_call["status"] == CallStatus.SUCCESS
+    http_call = next(call for call in recorder.calls if call["call_type"] == CallType.HTTP)
+    assert http_call["status"] is CallStatus.SUCCESS
+    assert result.call_id == llm_call["call_id"] != http_call["call_id"]

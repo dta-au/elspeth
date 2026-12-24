@@ -6,6 +6,7 @@ import re
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 
+from elspeth.contracts.http_header_values import require_bearer_token, require_http_header_value
 from elspeth.contracts.trust_boundary import trust_boundary
 from elspeth.contracts.value_source import CatalogValueSource, DerivedFromSiblingValueSource, ValueSource
 from elspeth.core.llm_provider_validation import (
@@ -75,6 +76,12 @@ def validate_bedrock_credential_fields(
     named variable from the PROCESS environment, so a user-supplied secret
     of that shape would make the server dereference its own environment.
     """
+    if api_key is not None:
+        require_bearer_token(api_key, config_field="api_key")
+    if aws_access_key_id is not None:
+        require_http_header_value(aws_access_key_id, "Authorization", config_field="aws_access_key_id")
+    if aws_session_token is not None:
+        require_http_header_value(aws_session_token, "X-Amz-Security-Token", config_field="aws_session_token")
     for field_name, value in (
         ("api_key", api_key),
         ("aws_access_key_id", aws_access_key_id),

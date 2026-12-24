@@ -44,7 +44,7 @@ from elspeth.contracts.contract_propagation import narrow_contract_to_output
 from elspeth.contracts.emitted_option import EmittedToOutput
 from elspeth.contracts.errors import TransformErrorReason
 from elspeth.contracts.freeze import freeze_fields
-from elspeth.contracts.plugin_assistance import PluginAssistance
+from elspeth.contracts.plugin_assistance import ComposerHint, PluginAssistance
 from elspeth.contracts.schema import FieldDefinition, SchemaConfig, declare_missing_guaranteed_fields
 from elspeth.contracts.schema_contract import PipelineRow
 from elspeth.core.canonical import is_non_canonical_number
@@ -892,7 +892,7 @@ class ReferenceJoin(BaseTransform):
     name = "reference_join"
     determinism = Determinism.DETERMINISTIC
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:2a288aea64d9837e"
+    source_file_hash: str | None = "sha256:2ce978d316ec3edc"
     config_model = ReferenceJoinConfig
     passes_through_input = True
     usage_when_to_use: str = (
@@ -962,40 +962,98 @@ class ReferenceJoin(BaseTransform):
                 issue_code=None,
                 summary="Add fields to a row by matching one of its values against a key in a fixed reference table.",
                 composer_hints=(
-                    "The reference table is configuration, not a source: it is fixed when the run starts and is not fetched.",
-                    "On the CLI use reference_file: <name>.csv beside settings.yaml; the loader reads it into reference_content.",
-                    "In the composer, discover an uploaded ready table with list_blobs and get_blob_metadata. "
-                    "Wire it with wire_blob_inline_ref at 'node:<node_id>.options.reference_content'.",
-                    "Use create_blob only for table bytes you create. Set reference_format explicitly to csv or json; "
-                    "the blob filename does not infer it.",
-                    "CSV cells remain strings, including numeric-looking cells such as 24. JSON numbers retain numeric types. "
-                    "A field_mapper or sink schema does not convert these values.",
-                    "Keep downstream fields as str when acceptable, or insert type_coerce after the join before a numeric consumer. "
-                    "For example, conversions: [{field: amount, to: int}] converts a joined amount field; "
-                    "its schema declares the arriving str, not the converted int.",
-                    "Never replace a supplied CSV with JSON to repair types. Use a typed JSON table only when the user's data "
-                    "requirements permit that format; otherwise preserve the table and explicitly convert the joined fields.",
-                    "Pasting a table as a literal option value hits the inline byte cap.",
-                    "Output expressions see ONLY the matched entry as 'ref'. row[...] is not in scope here and is rejected "
-                    "at config load, and a bare column name is not an expression — write ref['description'].",
-                    "reference_key_name names a column of the reference table; key_field names the column on the arriving row.",
-                    "The table must be rectangular and non-empty: every row needs a cell per header column "
-                    "(empty counts, missing does not), and a header with no data rows is refused. These fire "
-                    "at config load, so a blob you cannot inspect fails the run.",
-                    "on_miss defaults to fail, because an unenriched row reaching a sink looks identical to an enriched one.",
-                    "For multiple lookups use tables: {name: {reference_content, reference_format}} and lookups: "
-                    "[{table, key_field, reference_key_name, output, on_miss, default_values}]. These are mutually exclusive "
-                    "with the top-level single-lookup options. Shared tables are parsed once.",
-                    "Wire each uploaded table with wire_blob_inline_ref at "
-                    "'node:<node_id>.options.tables.<table_name>.reference_content'; on the CLI put reference_file under each table.",
-                    "Lookups run in configuration order. A key_field can read the original row or an earlier lookup's output, "
-                    "so resolve a shared key and use it in multiple later tables. Self and forward references are rejected. "
-                    "Output names must be distinct and cannot overwrite arriving fields.",
-                    "A generated null is an invalid downstream key, even with on_miss: null or default. A default string is "
-                    "looked up normally; if absent, the later lookup applies its on_miss policy. Input schema admission "
-                    "precedes the ordered lookups, and the first lookup failure stops processing.",
-                    "Set a lookup's on_miss to default and supply default_values, or use fail with the node's on_error "
-                    "quarantine sink. A failure routes the whole original row; no partial enrichment goes downstream.",
+                    ComposerHint(
+                        "The reference table is configuration, not a source: it is fixed when the run starts and is not fetched.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "On the CLI use reference_file: <name>.csv beside settings.yaml; the loader reads it into reference_content.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "In the composer, discover an uploaded ready table with list_blobs and get_blob_metadata.",
+                        frozenset({"list_blobs", "get_blob_metadata"}),
+                    ),
+                    ComposerHint(
+                        "Wire it with wire_blob_inline_ref at 'node:<node_id>.options.reference_content'.",
+                        frozenset({"wire_blob_inline_ref"}),
+                    ),
+                    ComposerHint("Use create_blob only for table bytes you create.", frozenset({"create_blob"})),
+                    ComposerHint(
+                        "Set reference_format explicitly to csv or json; the blob filename does not infer it.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "CSV cells remain strings, including numeric-looking cells such as 24. JSON numbers retain numeric types. "
+                        "A field_mapper or sink schema does not convert these values.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "Keep downstream fields as str when acceptable, or insert type_coerce after the join before a numeric consumer. "
+                        "For example, conversions: [{field: amount, to: int}] converts a joined amount field; "
+                        "its schema declares the arriving str, not the converted int.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "Never replace a supplied CSV with JSON to repair types. Use a typed JSON table only when the user's data "
+                        "requirements permit that format; otherwise preserve the table and explicitly convert the joined fields.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "Pasting a table as a literal option value hits the inline byte cap.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "Output expressions see ONLY the matched entry as 'ref'. row[...] is not in scope here and is rejected "
+                        "at config load, and a bare column name is not an expression — write ref['description'].",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "reference_key_name names a column of the reference table; key_field names the column on the arriving row.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "The table must be rectangular and non-empty: every row needs a cell per header column "
+                        "(empty counts, missing does not), and a header with no data rows is refused. These fire "
+                        "at config load, so a blob you cannot inspect fails the run.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "on_miss defaults to fail, because an unenriched row reaching a sink looks identical to an enriched one.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "For multiple lookups use tables: {name: {reference_content, reference_format}} and lookups: "
+                        "[{table, key_field, reference_key_name, output, on_miss, default_values}]. These are mutually exclusive "
+                        "with the top-level single-lookup options. Shared tables are parsed once.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "Wire each uploaded table with wire_blob_inline_ref at "
+                        "'node:<node_id>.options.tables.<table_name>.reference_content'.",
+                        frozenset({"wire_blob_inline_ref"}),
+                    ),
+                    ComposerHint(
+                        "On the CLI put reference_file under each table.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "Lookups run in configuration order. A key_field can read the original row or an earlier lookup's output, "
+                        "so resolve a shared key and use it in multiple later tables. Self and forward references are rejected. "
+                        "Output names must be distinct and cannot overwrite arriving fields.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "A generated null is an invalid downstream key, even with on_miss: null or default. A default string is "
+                        "looked up normally; if absent, the later lookup applies its on_miss policy. Input schema admission "
+                        "precedes the ordered lookups, and the first lookup failure stops processing.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "Set a lookup's on_miss to default and supply default_values, or use fail with the node's on_error "
+                        "quarantine sink. A failure routes the whole original row; no partial enrichment goes downstream.",
+                        frozenset(),
+                    ),
                 ),
             )
         return None

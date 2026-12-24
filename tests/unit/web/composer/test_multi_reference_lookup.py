@@ -16,8 +16,8 @@ from elspeth.web.catalog.service import CatalogServiceImpl
 from elspeth.web.composer import yaml_generator
 from elspeth.web.composer.tools import _prevalidate_plugin_options
 from elspeth.web.composer.tools.sessions import build_set_pipeline_candidate
-from elspeth.web.composer.tools.transforms import _execute_patch_node_options, _execute_upsert_node
 from elspeth.web.execution.validation import validate_pipeline_for_trained_operator
+from tests.helpers.composer_tool_calls import call_declared_tool
 from tests.unit.plugins.transforms.test_reference_join_multi import chained_options
 from tests.unit.web.composer.test_authoring_reconciliation import _exact_arguments, _node, _state, _trained_context
 from tests.unit.web.execution.test_validate_blob_inline import BLOB_ID, _ready_blob_record, _state_with_reference_join
@@ -48,9 +48,11 @@ def test_uploaded_named_table_survives_authoring_and_full_state_roundtrip(mutati
     if mutation == "set_pipeline":
         result = build_set_pipeline_candidate(arguments, replace(previous, nodes=()), context).result
     elif mutation == "upsert_node":
-        result = _execute_upsert_node(arguments["nodes"][0], previous, context)
+        result = call_declared_tool("upsert_node", arguments["nodes"][0], previous, context)
     else:
-        result = _execute_patch_node_options({"node_id": "join", "patch": {"required_input_fields": ["product"]}}, previous, context)
+        result = call_declared_tool(
+            "patch_node_options", {"node_id": "join", "patch": {"required_input_fields": ["product"]}}, previous, context
+        )
 
     assert result.success, result.validation
     assert (

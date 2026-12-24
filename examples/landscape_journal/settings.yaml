@@ -2,6 +2,8 @@ landscape:
   url: sqlite:///examples/landscape_journal/runs/audit.db
   dump_to_jsonl: true
   dump_to_jsonl_path: audit.journal.jsonl
+payload_store:
+  base_path: examples/landscape_journal/runs/payloads
 sources:
   primary:
     plugin: json

@@ -70,3 +70,6 @@ sinks:
 
 landscape:
   url: sqlite:///examples/batch_rank_passthrough/runs/audit_transform.db
+
+payload_store:
+  base_path: examples/batch_rank_passthrough/runs/payloads/audit_transform

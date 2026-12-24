@@ -24,14 +24,18 @@ import pytest
 from sqlalchemy import event
 
 import elspeth.web.composer.pipeline_planner as planner
+from elspeth.contracts.composer_result_origin import ToolResultVariant
 from elspeth.contracts.freeze import deep_thaw
+from elspeth.contracts.plugin_assistance import ComposerHint
 from elspeth.web.composer import tool_batch
 from elspeth.web.composer.discovery_response import admit_discovery_result, serialize_admitted_discovery_result
+from elspeth.web.composer.hint_projection import project_wire_result
 from elspeth.web.composer.redaction import redact_tool_call_response
 from elspeth.web.composer.redaction_telemetry import NoopRedactionTelemetry
 from elspeth.web.composer.tools import _CACHEABLE_DISCOVERY_TOOL_NAMES, blobs
 from elspeth.web.composer.tools._common import ToolResult
 from elspeth.web.sessions.models import blobs_table, sessions_table
+from tests.unit.web.composer.test_admitted_arguments import _bind
 from tests.unit.web.composer.test_tools import (
     _STUB_SHA256,
     _empty_state,
@@ -118,7 +122,7 @@ def _freeform_visible(tool: str, result: ToolResult) -> dict[str, Any]:
     """The JSON the compose loop sends the model as this tool's result."""
     payload = json.loads(serialize_admitted_discovery_result(admit_discovery_result(tool, result)))
     assert type(payload) is dict
-    return payload
+    return project_wire_result(payload, frozenset(), tool, ToolResultVariant.COMPLETED)
 
 
 def _planner_visible(tool: str, result: ToolResult) -> dict[str, Any]:
@@ -127,7 +131,7 @@ def _planner_visible(tool: str, result: ToolResult) -> dict[str, Any]:
         planner._serialize_provider_discovery_result(call=_planner_call(tool), result=admit_discovery_result(tool, result))
     )
     assert type(payload) is dict
-    return payload
+    return project_wire_result(payload, frozenset(), tool, ToolResultVariant.COMPLETED)
 
 
 _VISIBLE = {"freeform": _freeform_visible, "planner": _planner_visible}
@@ -145,7 +149,9 @@ def _planner_call(tool: str) -> Any:
 
 def _closed_keys(tool: str, result: ToolResult) -> tuple[str, ...]:
     """The inventory keys the planner marks supplied for this listing result."""
-    return planner._resolved_discovery_information_keys(_planner_call(tool), admit_discovery_result(tool, result))
+    projection = _bind(tool, {}).admitted_arguments
+    assert projection is not None
+    return planner._resolved_discovery_information_keys(tool, projection, admit_discovery_result(tool, result))
 
 
 @pytest.mark.parametrize("path", sorted(_VISIBLE))
@@ -190,7 +196,7 @@ def test_hint_is_written_from_the_count_alone(tool: str) -> None:
 
     hints = _hints(_freeform_visible(tool, _call(tool, engine, session_id)))
 
-    assert hints == [blobs._blob_list_incomplete_hint(total=51, ready_only=tool == "list_composer_blobs")]
+    assert hints == [blobs._blob_list_incomplete_hint(total=51, ready_only=tool == "list_composer_blobs").text]
     assert "prompt-" not in hints[0]
     assert not [blob_id for blob_id in seeded if blob_id in hints[0]]
 
@@ -274,15 +280,20 @@ def test_files_created_in_the_same_instant_are_capped_in_one_fixed_order(tool: s
 
 
 @pytest.mark.parametrize("tool", _TOOLS)
-def test_both_tools_stay_zero_argument_and_teach_the_cap(tool: str) -> None:
+def test_both_tools_default_to_page_one_and_teach_the_cap(tool: str) -> None:
     from elspeth.web.composer.tools._dispatch import get_tool_definitions
 
     definition = next(item for item in get_tool_definitions() if item["name"] == tool)
 
-    assert definition["parameters"]["properties"] == {}
+    assert set(definition["parameters"]["properties"]) == {"offset"}
+    offset = definition["parameters"]["properties"]["offset"]
+    assert offset["type"] == "integer" and offset["minimum"] == 0 and offset["maximum"] == 2**53 - 1
+    assert not definition["parameters"]["required"]
+    assert definition["parameters"]["additionalProperties"] is False
     description = definition["description"]
-    assert "at most the 50 newest" in description
-    assert "a `post_call_hints` entry starting `Incomplete list:` says how many are not listed" in description
+    assert "At most 50 per page, newest first." in description
+    assert "`post_call_hints`" in description and "`Incomplete list:`" in description
+    assert "offset" in description and "End of list" in description
     assert "An unlisted file still works by its id; no tool finds a file by name." in description
 
 
@@ -323,13 +334,15 @@ def test_planner_keys_on_the_marker_and_not_on_the_sentence(tool: str) -> None:
     key = (_INFORMATION_KEY[tool],)
 
     assert _closed_keys(tool, capped) == ()
-    assert _closed_keys(tool, replace(capped, post_call_hints=(f"{blobs._BLOB_LIST_INCOMPLETE_PREFIX}reworded entirely.",))) == ()
-    assert _closed_keys(tool, replace(capped, post_call_hints=("Unrelated note.", f"{blobs._BLOB_LIST_INCOMPLETE_PREFIX}x"))) == ()
+    marker = ComposerHint(f"{blobs._BLOB_LIST_INCOMPLETE_PREFIX}reworded entirely.", requires_tools=frozenset())
+    unrelated = ComposerHint("Unrelated note.", requires_tools=frozenset())
+    assert _closed_keys(tool, replace(capped, post_call_hints=(marker,))) == ()
+    assert _closed_keys(tool, replace(capped, post_call_hints=(unrelated, marker))) == ()
     assert _closed_keys(tool, replace(capped, post_call_hints=())) == key
-    assert (
-        _closed_keys(tool, replace(capped, post_call_hints=("The pipeline is unchanged; no proposal was submitted for approval.",))) == key
-    )
-    assert _closed_keys(tool, replace(capped, post_call_hints=("This is an incomplete list: 1 older file is not listed.",))) == key
+    unchanged = ComposerHint("The pipeline is unchanged; no proposal was submitted for approval.", requires_tools=frozenset())
+    partial = ComposerHint("This is an incomplete list: 1 older file is not listed.", requires_tools=frozenset())
+    assert _closed_keys(tool, replace(capped, post_call_hints=(unchanged,))) == key
+    assert _closed_keys(tool, replace(capped, post_call_hints=(partial,))) == key
 
 
 @pytest.mark.parametrize("tool", _TOOLS)
@@ -337,7 +350,7 @@ def test_capped_listing_persists_the_same_redacted_audit_row_as_before(tool: str
     """The hint adds no new persisted surface: the redacted row is the one a hint-free result produces."""
     engine, session_id = _session_engine_with_session()
     _seed(engine, session_id, 51)
-    visible = _freeform_visible(tool, _call(tool, engine, session_id))
+    visible = admit_discovery_result(tool, _call(tool, engine, session_id)).to_dict()
     without_hint = {key: value for key, value in visible.items() if key != "post_call_hints"}
 
     redacted = redact_tool_call_response(tool, visible, telemetry=NoopRedactionTelemetry())
@@ -348,7 +361,7 @@ def test_capped_listing_persists_the_same_redacted_audit_row_as_before(tool: str
 
 
 def test_skill_wordings_that_identify_a_hint_match_what_the_producers_emit() -> None:
-    """The skill says two ``post_call_hints`` entries are recognised by their wording.
+    """Check the incomplete-list and no-change notices against their producers.
 
     Each wording is pinned here to the string its producer really emits, so an
     edit to either producer string turns the skill's claim red. Both producer
@@ -368,14 +381,14 @@ def test_skill_wordings_that_identify_a_hint_match_what_the_producers_emit() -> 
 
     assert skill.count("`Incomplete list:`") == 2
     assert blobs._BLOB_LIST_INCOMPLETE_PREFIX.rstrip() == "Incomplete list:"
-    assert incomplete.startswith(blobs._BLOB_LIST_INCOMPLETE_PREFIX)
-    assert "one that says the pipeline is unchanged means the call was a no-op" in skill
-    assert len(no_change.result.post_call_hints) == 1
-    assert "pipeline is unchanged" in no_change.result.post_call_hints[0].lower()
+    assert incomplete.text.startswith(blobs._BLOB_LIST_INCOMPLETE_PREFIX)
+    assert "If an entry says the pipeline is unchanged, the call was a no-op." in skill
+    (notice,) = no_change.result.post_call_hints
+    assert "pipeline is unchanged" in notice.text.lower()
 
 
 async def _run_planner_listing(
-    tool: str, files: int, tmp_path: Path, tool_context: Any, *, budget: int, recorder: Any = None
+    tool: str, files: int, tmp_path: Path, tool_context: Any, *, budget: int, recorder: Any = None, offset: int | None = None
 ) -> tuple[Any, str | None]:
     """Drive the real planner loop: it lists files on every turn, with the inventory key declared pending.
 
@@ -399,7 +412,8 @@ async def _run_planner_listing(
     try:
         _seed(engine, origin.session_id, files)
         with fenced_operation_context(engine, origin.session_id) as context:
-            completion = _ScriptedCompletion(*(_response((tool, {})) for _ in range(budget + 2)))
+            arguments = {} if offset is None else {"offset": offset}
+            completion = _ScriptedCompletion(*(_response((tool, arguments)) for _ in range(budget + 2)))
             custody = replace(
                 _custody(tmp_path),
                 session_engine=engine,
@@ -452,7 +466,7 @@ async def test_planner_loop_never_announces_gaps_closed_after_a_capped_listing(t
 
     completion, code = await _run_planner_listing(tool, 51, tmp_path, tool_context, budget=budget)
 
-    assert code == "DISCOVERY_EXHAUSTED"
+    assert code == "discovery_exhausted"
     assert len(completion.requests) == budget + 1
     results = _tool_results(completion.requests[-1])
     assert len(results) == budget
@@ -508,6 +522,25 @@ async def test_complete_listing_records_the_file_index_as_new_information(tool: 
     assert len(attempts) == 1
     assert len(attempts[0].requested_information) == 1
     assert attempts[0].new_information == attempts[0].requested_information
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tool", _TOOLS)
+@pytest.mark.parametrize("offset", [50, 51])
+async def test_final_page_alone_records_no_inventory_credit(tool: str, tmp_path: Path, tool_context: Any, offset: int) -> None:
+    from elspeth.contracts.composer_planner_audit import ComposerPlannerAttemptOutcome
+    from elspeth.web.composer.audit import BufferingRecorder
+
+    recorder = BufferingRecorder()
+    completion, _ = await _run_planner_listing(tool, 51, tmp_path, tool_context, budget=1, recorder=recorder, offset=offset)
+    (result,) = _tool_results(completion.requests[1])
+    rows = result["data"] if tool == "list_blobs" else result["data"]["blobs"]
+    assert result["success"] is True and len(rows) == 51 - offset
+    (hint,) = _hints(result)
+    assert hint.startswith("Incomplete list: ") and "End of list" in hint
+    assert _notices(completion.requests[1]) == 0
+    (attempt,) = [item for item in recorder.planner_attempts if item.outcome is ComposerPlannerAttemptOutcome.DISCOVERY_EXECUTED]
+    assert len(attempt.requested_information) == 1 and attempt.new_information == ()
 
 
 def test_planner_custody_rule_names_the_marker_the_producer_emits() -> None:

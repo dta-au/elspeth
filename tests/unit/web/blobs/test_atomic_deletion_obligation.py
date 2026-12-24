@@ -10,6 +10,7 @@ from sqlalchemy import Engine, select, update
 from sqlalchemy.pool import StaticPool
 
 from elspeth.contracts.blobs import BlobAtomicDeletionObligation, BlobRecord
+from elspeth.contracts.composer_effect_receipts import UserRequest
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.session_operation import SessionOperationContext, SessionOperationKind
 from elspeth.web.blobs.service import BlobServiceImpl
@@ -44,7 +45,12 @@ def compose_context(db_engine: Engine, session_id: UUID) -> SessionOperationCont
 
 async def _committed_atomic_deletion(blob_service: BlobServiceImpl, db_engine: Engine, context: SessionOperationContext) -> BlobRecord:
     record = await blob_service.create_blob(
-        UUID(context.fence.session_id), "delete.csv", b"original bytes\n", "text/csv", session_operation_context=context
+        UUID(context.fence.session_id),
+        "delete.csv",
+        b"original bytes\n",
+        "text/csv",
+        session_operation_context=context,
+        origin=UserRequest(),
     )
     # The current fork cleanup producer registers this unqualified evidence in
     # the same transaction that deletes the metadata. Leave its purge pending.
@@ -114,7 +120,9 @@ async def test_atomic_reader_rejects_mixed_operation_evidence(blob_service, db_e
 @pytest.mark.asyncio
 async def test_atomic_reader_rejects_a_live_blob_row(blob_service, db_engine, compose_context, session_id) -> None:
     record = await _committed_atomic_deletion(blob_service, db_engine, compose_context)
-    live = await blob_service.create_blob(session_id, "live.csv", b"still live\n", "text/csv", session_operation_context=compose_context)
+    live = await blob_service.create_blob(
+        session_id, "live.csv", b"still live\n", "text/csv", session_operation_context=compose_context, origin=UserRequest()
+    )
     with db_engine.begin() as connection:
         connection.execute(
             update(blob_deletion_cleanups_table)

@@ -6,11 +6,6 @@ import pytest
 from tests.fixtures.chaosllm import _build_config_from_marker
 
 
-@pytest.fixture(autouse=True)
-def register_chaosllm_marker(pytestconfig: pytest.Config) -> None:
-    pytestconfig.addinivalue_line("markers", "chaosllm: configure the ChaosLLM fixture")
-
-
 @pytest.mark.parametrize("with_valid_override", [False, True])
 def test_marker_rejects_unknown_arguments(tmp_path: Path, with_valid_override: bool) -> None:
     kwargs = {"rate_limit": 100.0}

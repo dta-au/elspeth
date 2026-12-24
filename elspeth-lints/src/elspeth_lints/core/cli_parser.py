@@ -168,7 +168,6 @@ def _build_parser() -> argparse.ArgumentParser:
             "list of rule ids, or 'nothing' for the empty skeleton run"
         ),
     )
-    check.add_argument("--rule-set", choices=("static", "full"), default="static")
     check.add_argument("--format", choices=("text", "json", "sarif", "github"), default="text")
     check.add_argument("--root", type=Path, default=Path.cwd())
     check.add_argument(

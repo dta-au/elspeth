@@ -31,11 +31,11 @@ from elspeth.contracts.binary_documents import (
 from elspeth.contracts.contexts import LifecycleContext, TransformContext
 from elspeth.contracts.contract_propagation import narrow_contract_to_output
 from elspeth.contracts.enums import AuditCharacteristic
-from elspeth.contracts.errors import FrameworkBugError, PluginRetryableError, TransformErrorCategory
+from elspeth.contracts.errors import FrameworkBugError, LimiterWaitExceeded, PluginRetryableError, TransformErrorCategory
 from elspeth.contracts.events import TelemetryEvent
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.payload_store import PayloadNotFoundError, PayloadStore
-from elspeth.contracts.plugin_assistance import PluginAssistance
+from elspeth.contracts.plugin_assistance import ComposerHint, PluginAssistance
 from elspeth.contracts.plugin_capabilities import ContentTrust
 from elspeth.contracts.schema import FieldDefinition
 from elspeth.contracts.schema_contract import PipelineRow
@@ -65,9 +65,7 @@ from elspeth.plugins.transforms.aws.textract_config_shared import (
 )
 from elspeth.plugins.transforms.aws.textract_regions import TEXTRACT_INVARIANT_PROBE_REGION, TEXTRACT_REGIONS
 from elspeth.plugins.transforms.aws.textract_result import (
-    MalformedTextractResponse,
     NormalizedTextractResult,
-    normalize_analyze_document_result,
 )
 
 _PAYLOAD_REF_PATTERN = re.compile(r"[0-9a-f]{64}\Z")
@@ -278,7 +276,7 @@ class AWSTextractInlineAnalysis(BaseTransform, BatchTransformMixin):
     name = "aws_textract_inline_analysis"
     determinism = Determinism.EXTERNAL_CALL
     plugin_version = "2.0.0"
-    source_file_hash: str | None = "sha256:e10303cba8d646d7"
+    source_file_hash: str | None = "sha256:36e5edd84d27d82d"
     config_model = AWSTextractInlineAnalysisConfig
     passes_through_input = True
     content_trust = ContentTrust.UNTRUSTED
@@ -435,6 +433,10 @@ class AWSTextractInlineAnalysis(BaseTransform, BatchTransformMixin):
                 read_timeout=self._request_timeout_seconds,
             )
 
+    @property
+    def longest_call_seconds(self) -> float:
+        return self._effective_batch_wait_timeout_seconds
+
     def connect_output(self, output: OutputPort, max_pending: int = 30) -> None:
         if self._batch_initialized:
             raise RuntimeError("connect_output() already called")
@@ -443,7 +445,7 @@ class AWSTextractInlineAnalysis(BaseTransform, BatchTransformMixin):
             output=output,
             name=self.name,
             max_workers=max_pending,
-            batch_wait_timeout=self._effective_batch_wait_timeout_seconds,
+            batch_wait_timeout=self.longest_call_seconds,
         )
         self._batch_initialized = True
 
@@ -486,7 +488,6 @@ class AWSTextractInlineAnalysis(BaseTransform, BatchTransformMixin):
                 region=self._region,
                 sdk_client=self._sdk_client,
                 max_response_bytes=self._max_result_bytes,
-                limiter_wait_seconds=self._request_timeout_seconds,
                 limiter=self._limiter,
                 token_id=token_id,
                 call_mode_session=ctx.call_mode_session,
@@ -599,7 +600,10 @@ class AWSTextractInlineAnalysis(BaseTransform, BatchTransformMixin):
                 document_format=self._document_format,
                 feature_types=self._feature_types,
                 queries=self._query_requests,
+                max_blocks=self._max_blocks,
             )
+        except LimiterWaitExceeded as error:
+            return TransformResult.error(error.to_transform_error_reason(), retryable=False)
         except TextractServiceError as error:
             if error.retryable:
                 # The audited client has already recorded the failed call. The
@@ -619,29 +623,11 @@ class AWSTextractInlineAnalysis(BaseTransform, BatchTransformMixin):
             response_reason: TransformErrorCategory = "result_too_large" if error.category == "response_too_large" else "malformed_response"
             return TransformResult.error({"reason": response_reason, "error_type": "analyze_response"}, retryable=False)
 
-        try:
-            normalized = normalize_analyze_document_result(
-                response=analysis.semantic_response,
-                feature_types=self._feature_types,
-                max_blocks=self._max_blocks,
-                max_result_bytes=self._max_result_bytes,
-            )
-        except MalformedTextractResponse as error:
-            # Dispatch on the structured category, never the message: the
-            # message can embed provider-controlled block text.
-            validation_reason: TransformErrorCategory = error.category
-            return TransformResult.error({"reason": validation_reason, "error_type": "result_validation"}, retryable=False)
-
-        if normalized.page_count != 1:
-            return TransformResult.error(
-                {
-                    "reason": "validation_failed",
-                    "error_type": "page_count",
-                    "expected": "1",
-                    "actual": str(normalized.page_count),
-                },
-                retryable=False,
-            )
+        if analysis.verdict.row_error is not None:
+            return TransformResult.error(analysis.verdict.row_error, retryable=False)
+        normalized = analysis.verdict.normalized
+        if normalized is None:
+            raise FrameworkBugError("Admitted inline analysis has no normalized result")
 
         return self._build_enriched_result(
             row,
@@ -807,15 +793,31 @@ class AWSTextractInlineAnalysis(BaseTransform, BatchTransformMixin):
                 "retrieved, signature-verified, and sent as inline bytes to one audited AnalyzeDocument call."
             ),
             composer_hints=(
-                "Rows come from the blob_rows source; the default blob_ref_field matches its blob_ref output.",
-                "document_format is required and never inferred — spell JPEG as jpeg; the runtime rejects a "
-                "byte-signature mismatch fail-closed.",
-                "PDF support is single-page only; a multipage PDF goes through pdf_rasterize first, and the "
-                "downstream node then sets blob_ref_field: page_blob_ref and document_format: png. Mixed formats "
-                "need homogeneous sources or branches with one transform instance per format.",
-                "Multipage, oversized, or already-S3 documents belong in aws_textract_document_analysis.",
-                "Synchronous AnalyzeDocument has no idempotency guarantee: botocore's SDK retries, and engine row retries of a "
-                "throttled or transient failure when the pipeline configures retry, can each repeat a billable provider call.",
-                "For explicit AWS credentials, use ELSPETH markers such as {secret_ref: AWS_ACCESS_KEY_ID}.",
+                ComposerHint(
+                    "Rows come from the blob_rows source; the default blob_ref_field matches its blob_ref output.",
+                    requires_tools=frozenset(),
+                ),
+                ComposerHint(
+                    "document_format is required and never inferred — spell JPEG as jpeg; the runtime rejects a "
+                    "byte-signature mismatch fail-closed.",
+                    requires_tools=frozenset(),
+                ),
+                ComposerHint(
+                    "PDF support is single-page only; a multipage PDF goes through pdf_rasterize first, and the "
+                    "downstream node then sets blob_ref_field: page_blob_ref and document_format: png. Mixed formats "
+                    "need homogeneous sources or branches with one transform instance per format.",
+                    requires_tools=frozenset(),
+                ),
+                ComposerHint(
+                    "Multipage, oversized, or already-S3 documents belong in aws_textract_document_analysis.", requires_tools=frozenset()
+                ),
+                ComposerHint(
+                    "Synchronous AnalyzeDocument has no idempotency guarantee: botocore's SDK retries, and engine row retries of a "
+                    "throttled or transient failure when the pipeline configures retry, can each repeat a billable provider call.",
+                    requires_tools=frozenset(),
+                ),
+                ComposerHint(
+                    "For explicit AWS credentials, use ELSPETH markers such as {secret_ref: AWS_ACCESS_KEY_ID}.", requires_tools=frozenset()
+                ),
             ),
         )

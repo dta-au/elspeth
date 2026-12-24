@@ -14,6 +14,7 @@ from elspeth.contracts import CallStatus, CallType, FrameworkBugError
 from elspeth.contracts.audit import Call, TokenRef
 from elspeth.contracts.call_data import RawCallPayload
 from elspeth.contracts.coordination import CoordinationToken, WorkerMembershipToken
+from elspeth.contracts.errors import RecordedReason
 from elspeth.contracts.events import ExternalCallCompleted
 from elspeth.contracts.plugin_context import PluginContext, TransformErrorToken, ValidationErrorToken
 from elspeth.contracts.scheduler import TokenWorkItem
@@ -39,6 +40,7 @@ class _FakePluginAuditWriter:
         response_data: RawCallPayload | None = None,
         error: RawCallPayload | None = None,
         latency_ms: float | None = None,
+        limiter_wait_ms: float | None = None,
         token_usage: TokenUsage = UNKNOWN_TOKEN_USAGE,
     ) -> Call:
         if self.failure is not None:
@@ -53,6 +55,7 @@ class _FakePluginAuditWriter:
                 "response_data": response_data,
                 "error": error,
                 "latency_ms": latency_ms,
+                "limiter_wait_ms": limiter_wait_ms,
                 "token_usage": token_usage,
             }
         )
@@ -66,6 +69,7 @@ class _FakePluginAuditWriter:
             created_at=datetime(2026, 1, 1, tzinfo=UTC),
             operation_id=operation_id,
             latency_ms=latency_ms,
+            limiter_wait_ms=limiter_wait_ms,
         )
 
     def record_transform_error(
@@ -78,6 +82,7 @@ class _FakePluginAuditWriter:
         row_data: Any,
         error_details: Any,
         destination: str,
+        recorded_reason: RecordedReason | None = None,
     ) -> str:
         error_id = f"terr-{len(self.transform_error_calls)}"
         self.transform_error_calls.append(
@@ -86,6 +91,7 @@ class _FakePluginAuditWriter:
                 "transform_id": transform_id,
                 "row_data": row_data,
                 "error_details": error_details,
+                "recorded_reason": recorded_reason,
                 "destination": destination,
                 "error_id": error_id,
             }
@@ -108,12 +114,14 @@ class _FailingTransformErrorWriter:
         row_data: Any,
         error_details: Any,
         destination: str,
+        recorded_reason: RecordedReason | None = None,
     ) -> str:
         self.record_transform_error_kwargs = {
             "ref": ref,
             "transform_id": transform_id,
             "row_data": row_data,
             "error_details": error_details,
+            "recorded_reason": recorded_reason,
             "destination": destination,
         }
         raise self.failure
@@ -306,6 +314,35 @@ class TestRecordCallGuards:
 
 
 class TestRecordCallHappyPath:
+    @pytest.mark.parametrize(("latency_ms", "limiter_wait_ms"), [(None, 321.0), (0.0, 0.0), (42.5, None), (None, None)])
+    def test_operation_timings_match_audit_and_export(self, latency_ms: float | None, limiter_wait_ms: float | None) -> None:
+        from elspeth.telemetry.serialization import serialize_event_attributes, serialize_otlp_event_attributes
+
+        writer = _FakePluginAuditWriter()
+        events: list[ExternalCallCompleted] = []
+        ctx = PluginContext(
+            run_id="run-1",
+            config={},
+            landscape=cast(Any, writer),
+            **mock_audit_authority("run-1"),
+            operation_id="operation-001",
+            telemetry_emit=events.append,
+        )
+        recorded = ctx.record_call(
+            CallType.HTTP, CallStatus.ERROR, {}, error={"type": "Failure"}, latency_ms=latency_ms, limiter_wait_ms=limiter_wait_ms
+        )
+        [event] = events
+        assert recorded is not None
+        assert event.latency_ms == recorded.latency_ms == latency_ms
+        assert event.limiter_wait_ms == recorded.limiter_wait_ms == limiter_wait_ms
+        for field, value in (("latency_ms", latency_ms), ("limiter_wait_ms", limiter_wait_ms)):
+            assert event.to_dict()[field] == value
+            for attributes in (serialize_event_attributes(event), serialize_otlp_event_attributes(event)):
+                if value is None:
+                    assert field not in attributes
+                else:
+                    assert attributes[field] == value
+
     @pytest.mark.parametrize(
         ("response", "expected_prompt", "expected_completion"),
         [
@@ -435,6 +472,7 @@ class TestRecordTransformErrorHappyPath:
                 "transform_id": "transform-1",
                 "row_data": {"data": "test"},
                 "error_details": {"reason": "api_error", "error": "API returned 500"},
+                "recorded_reason": None,
                 "destination": "error_sink",
                 "error_id": "terr-0",
             }
@@ -464,5 +502,6 @@ class TestRecordTransformErrorHappyPath:
             "transform_id": "transform-1",
             "row_data": {"data": "test"},
             "error_details": {"reason": "api_error", "error": "API returned 500"},
+            "recorded_reason": None,
             "destination": "discard",
         }

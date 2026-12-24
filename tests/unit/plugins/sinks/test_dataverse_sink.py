@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import hashlib
 import urllib.parse
+from collections.abc import Callable
+from dataclasses import replace
 from datetime import UTC, datetime
 from types import SimpleNamespace
 from typing import Any
@@ -12,8 +14,8 @@ from unittest.mock import MagicMock, create_autospec, patch
 import pytest
 
 from elspeth.contracts import PluginSchema
-from elspeth.contracts.contexts import LifecycleContext, SinkContext
-from elspeth.contracts.errors import SinkTransactionalInvariantError
+from elspeth.contracts.contexts import LifecycleContext, LimiterProtocol, SinkContext
+from elspeth.contracts.errors import FrameworkBugError, LimiterWaitExceeded, SinkTransactionalInvariantError
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.hashing import canonical_json as contract_canonical_json
 from elspeth.contracts.hashing import stable_hash
@@ -35,6 +37,9 @@ from elspeth.plugins.infrastructure.clients.dataverse import (
 from elspeth.plugins.infrastructure.config_base import PluginConfigError
 from elspeth.plugins.sinks.dataverse import DataverseSink, DataverseSinkConfig
 from tests.fixtures.base_classes import inject_write_failure
+from tests.fixtures.deployment_options import DATAVERSE_OPTIONS
+
+_ENV_URL = DATAVERSE_OPTIONS["environment_url"]
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -51,7 +56,7 @@ _BASE_AUTH = {
 
 # alternate_key must be a Dataverse column name (a *value* in field_mapping)
 _BASE_CONFIG: dict[str, Any] = {
-    "environment_url": "https://myorg.crm.dynamics.com",
+    "environment_url": _ENV_URL,
     "auth": _BASE_AUTH,
     "entity": "contacts",
     "alternate_key": "emailaddress1",
@@ -104,7 +109,7 @@ def _make_204_response() -> DataversePageResponse:
         latency_ms=12.0,
         headers={"content-length": "0"},
         request_headers={"Authorization": "Bearer fake-token"},
-        request_url="https://myorg.crm.dynamics.com/api/data/v9.2/contacts",
+        request_url=f"{_ENV_URL}/api/data/v9.2/contacts",
         next_link=None,
         paging_cookie=None,
         more_records=None,  # No body → no morerecords field
@@ -652,10 +657,10 @@ class TestFieldMappingAndLookups:
         assert "parentcustomerid@odata.bind" not in payload
         assert "ignored_column" not in payload
 
-    def test_missing_field_raises_key_error(self) -> None:
+    def test_missing_field_is_named(self) -> None:
         sink = self._make_sink()
         row = {"email": "a@b.com"}  # missing "name"
-        with pytest.raises(KeyError, match="name"):
+        with pytest.raises(ValueError, match="mapped field 'name' is missing from the row"):
             sink._map_row(row)
 
 
@@ -677,7 +682,7 @@ class TestBuildUpsertUrl:
     def test_normal_value(self) -> None:
         sink = self._make_sink()
         url = sink._build_upsert_url("alice@example.com")
-        assert url == ("https://myorg.crm.dynamics.com/api/data/v9.2/contacts(emailaddress1='alice%40example.com')")
+        assert url == f"{_ENV_URL}/api/data/v9.2/contacts(emailaddress1='alice%40example.com')"
 
     def test_special_characters(self) -> None:
         sink = self._make_sink()
@@ -865,6 +870,7 @@ def _restricted_effect_context() -> RestrictedSinkEffectContext:
         run_started_at=datetime(2026, 7, 16, tzinfo=UTC),
         operation_id="operation-1",
         sink_node_id="sink-1",
+        before_send=lambda: None,
     )
 
 
@@ -877,14 +883,16 @@ class _RecoverableDataverseClient:
     def _key(url: str) -> str:
         return urllib.parse.unquote(url.rsplit("='", 1)[1].split("')", 1)[0])
 
-    def upsert(self, url: str, body: dict[str, object]) -> DataversePageResponse:
+    def upsert(self, url: str, body: dict[str, object], *, before_send: Callable[[], None]) -> DataversePageResponse:
+        before_send()
         key = self._key(url)
         self.patch_count_by_key[key] = self.patch_count_by_key.get(key, 0) + 1
         self.records[key] = dict(body)
         return _make_204_response()
 
-    def get_page(self, url: str, *, annotations: tuple[str, ...] = ()) -> DataversePageResponse:
+    def get_page(self, url: str, *, annotations: tuple[str, ...] = (), before_send: Callable[[], None]) -> DataversePageResponse:
         del annotations
+        before_send()
         key = self._key(url)
         if key not in self.records:
             raise DataverseClientError(
@@ -907,6 +915,76 @@ class _RecoverableDataverseClient:
 
 
 class TestDataverseMemberEffects:
+    @pytest.mark.parametrize("phase", ["commit", "fresh", "reconcile"])
+    def test_missing_member_authority_stops_before_admission(self, phase: str, monkeypatch: pytest.MonkeyPatch) -> None:
+        sink = inject_write_failure(DataverseSink(_config()))
+        member = _effect_member(0, {"email": "a", "name": "Alice"})
+        effect_input = SinkEffectPipelineMembersInput((member,), (member,), 1)
+        ctx = replace(_restricted_effect_context(), before_send=None)
+        inspection = sink.inspect_effect(SinkEffectInspectionRequest(effect_id="a" * 64, target="{}", predecessor_descriptor=None), ctx)
+        plan = sink.prepare_effect(SinkEffectPrepareRequest(effect_id="a" * 64, effect_input=effect_input, inspection=inspection), ctx)
+        client = _make_dataverse_client_double()
+        monkeypatch.setattr(sink, "_client", client)
+        invoke = {
+            "commit": sink.commit_member_effect,
+            "fresh": sink.reconcile_fresh_member_effect,
+            "reconcile": sink.reconcile_member_effect,
+        }[phase]
+        with pytest.raises(FrameworkBugError, match="authority"):
+            invoke(plan, member, effect_input, ctx)
+        client.get_page.assert_not_called()
+        client.upsert.assert_not_called()
+
+    @pytest.mark.parametrize("phase", ["commit", "reconcile", "fresh", "unattributed"])
+    def test_limiter_refusal_diverts_only_the_unsent_patch(self, phase: str) -> None:
+        sink = inject_write_failure(DataverseSink(_config()))
+        member = _effect_member(0, {"email": "a", "name": "Alice"})
+        effect_input = SinkEffectPipelineMembersInput((member,), (member,), 1)
+        ctx = _restricted_effect_context()
+        inspection = sink.inspect_effect(
+            SinkEffectInspectionRequest(effect_id="a" * 64, target="{}", predecessor_descriptor=None),
+            ctx,
+        )
+        plan = sink.prepare_effect(SinkEffectPrepareRequest(effect_id="a" * 64, effect_input=effect_input, inspection=inspection), ctx)
+        lifecycle = _make_lifecycle_context_double()
+        limiter = create_autospec(LimiterProtocol, instance=True, spec_set=True)
+        limiter.acquire.side_effect = LimiterWaitExceeded("dataverse_sink", 1.25)
+        lifecycle.rate_limit_registry = SimpleNamespace(get_limiter=lambda service: limiter)
+        with patch("azure.identity.ClientSecretCredential") as credential:
+            sink.on_start(lifecycle)
+            try:
+                if phase == "commit":
+                    result = sink.commit_member_effect(plan, member, effect_input, ctx)
+                    assert result.diverted_ordinals == (0,) and result.accepted_ordinals == ()
+                    evidence = result.evidence
+                    assert evidence["classification"] == "diverted"
+                    refusal = LimiterWaitExceeded.from_audit_dict(evidence["limiter_refusal"])
+                    assert refusal.service == "dataverse_sink" and refusal.wait_budget_seconds == 1.25
+                    assert "latency_ms" not in evidence and "limiter_wait_ms" not in evidence
+                    assert "HTTP None" not in str(evidence["diversion_attribution"])
+                elif phase == "unattributed":
+                    # A category string without an owned no-send decision cannot justify diversion.
+                    with (
+                        patch.object(
+                            sink._client,
+                            "upsert",
+                            side_effect=DataverseClientError("uncertain", retryable=False, error_category="limiter_wait_exceeded"),
+                        ),
+                        pytest.raises(DataverseClientError),
+                    ):
+                        sink.commit_member_effect(plan, member, effect_input, ctx)
+                else:
+                    reconcile = sink.reconcile_member_effect if phase == "reconcile" else sink.reconcile_fresh_member_effect
+                    with pytest.raises(LimiterWaitExceeded):
+                        reconcile(plan, member, effect_input, ctx)
+            finally:
+                sink.close()
+            if phase == "unattributed":
+                limiter.acquire.assert_not_called()
+            else:
+                limiter.acquire.assert_called_once()
+            credential.return_value.get_token.assert_not_called()
+
     @patch("elspeth.plugins.sinks.dataverse.create_schema_from_config", return_value=FakeDataverseRowSchema)
     def test_partial_batch_recovery_reconciles_exact_and_commits_only_missing(self, _mock_schema: MagicMock) -> None:
         client = _RecoverableDataverseClient()
@@ -981,37 +1059,37 @@ class TestValueFreeEffectReasons:
         sink.prepare_effect(SinkEffectPrepareRequest(effect_id="a" * 64, effect_input=effect_input, inspection=inspection), ctx)
 
     @patch("elspeth.plugins.sinks.dataverse.create_schema_from_config", return_value=FakeDataverseRowSchema)
-    def test_duplicate_alternate_key_names_ordinals_not_the_key(self, _mock_schema: MagicMock) -> None:
+    def test_a_repeated_alternate_key_names_the_column_not_the_value(self, _mock_schema: MagicMock) -> None:
         sink = inject_write_failure(DataverseSink(_config()))
         key = f"{self._SENTINEL}@example.com"
 
-        with pytest.raises(ValueError, match="unique alternate-key values") as excinfo:
-            self._prepare(sink, ({"email": key, "name": "a"}, {"email": key, "name": "b"}))
+        self._prepare(sink, ({"email": key, "name": "a"}, {"email": key, "name": "b"}))
 
-        assert str(excinfo.value) == (
-            "Dataverse effect members require unique alternate-key values: members 0 and 1 carry the same 'email' value"
+        (refused,) = sink._get_diversions()
+        assert refused.row_index == 1
+        assert refused.reason == (
+            "Dataverse alternate key column 'emailaddress1' has the same value as an earlier row of this write; the row was not sent"
         )
-        assert self._SENTINEL not in str(excinfo.value)
 
     @patch("elspeth.plugins.sinks.dataverse.create_schema_from_config", return_value=FakeDataverseRowSchema)
     def test_non_string_alternate_key_names_the_type_not_the_value(self, _mock_schema: MagicMock) -> None:
         sink = inject_write_failure(DataverseSink(_config()))
 
-        with pytest.raises(ValueError, match="non-string value") as excinfo:
-            self._prepare(sink, ({"email": 918273645, "name": self._SENTINEL},))
+        self._prepare(sink, ({"email": 918273645, "name": self._SENTINEL},))
 
-        assert "(type int)" in str(excinfo.value)
-        assert "918273645" not in str(excinfo.value)
-        assert self._SENTINEL not in str(excinfo.value)
+        (refused,) = sink._get_diversions()
+        assert refused.reason == (
+            "alternate_key field 'email' has a non-string value (type int) — cannot construct PATCH URL for entity 'contacts'"
+        )
 
     @patch("elspeth.plugins.sinks.dataverse.create_schema_from_config", return_value=FakeDataverseRowSchema)
     def test_blank_alternate_key_is_stated_without_echoing_it(self, _mock_schema: MagicMock) -> None:
         sink = inject_write_failure(DataverseSink(_config()))
 
-        with pytest.raises(ValueError) as excinfo:
-            self._prepare(sink, ({"email": " \t ", "name": self._SENTINEL},))
+        self._prepare(sink, ({"email": " \t ", "name": self._SENTINEL},))
 
-        assert str(excinfo.value) == (
+        (refused,) = sink._get_diversions()
+        assert refused.reason == (
             "alternate_key field 'email' is empty or whitespace-only — cannot construct PATCH URL for entity 'contacts'"
         )
 
@@ -1026,8 +1104,25 @@ class TestValueFreeEffectReasons:
             )
         )
 
-        with pytest.raises(ValueError, match="not a valid record reference") as excinfo:
-            self._prepare(sink, ({"email": "a", "account_id": f"{self._SENTINEL}/../x"},))
+        self._prepare(sink, ({"email": "a", "account_id": f"{self._SENTINEL}/../x"},))
 
-        assert "lookup field 'account_id' (type str)" in str(excinfo.value)
-        assert self._SENTINEL not in str(excinfo.value)
+        (refused,) = sink._get_diversions()
+        assert "lookup field 'account_id' (type str) is not a valid record reference" in refused.reason
+        assert self._SENTINEL not in refused.reason
+
+    @pytest.mark.parametrize(
+        ("row", "reason"),
+        [
+            ({"name": "a"}, "alternate_key field 'email' is missing from the row"),
+            ({"email": "a@example.com"}, "mapped field 'name' is missing from the row"),
+        ],
+    )
+    @patch("elspeth.plugins.sinks.dataverse.create_schema_from_config", return_value=FakeDataverseRowSchema)
+    def test_a_row_without_a_mapped_field_is_refused_by_the_name_of_the_field(
+        self, _mock_schema: MagicMock, row: dict[str, object], reason: str
+    ) -> None:
+        sink = inject_write_failure(DataverseSink(_config()))
+
+        self._prepare(sink, (row, {"email": "b@example.com", "name": "b"}))
+
+        assert [(refused.row_index, refused.reason) for refused in sink._get_diversions()] == [(0, reason)]

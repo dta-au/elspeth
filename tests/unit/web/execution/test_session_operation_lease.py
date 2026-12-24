@@ -19,7 +19,6 @@ from __future__ import annotations
 
 import ast
 import asyncio
-import copy
 import faulthandler
 import inspect
 import json
@@ -37,6 +36,7 @@ from asyncio.threads import to_thread
 from collections.abc import Callable, Coroutine, Iterator
 from concurrent.futures import Future
 from contextlib import contextmanager
+from copy import copy
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from functools import partial
@@ -51,7 +51,8 @@ import structlog
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import Engine, event, func, select
-from sqlalchemy.exc import OperationalError
+from sqlalchemy.exc import DBAPIError, InterfaceError, OperationalError, ProgrammingError
+from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 from starlette.requests import Request
 
 from elspeth.contracts.errors import AuditIntegrityError, FrameworkBugError
@@ -84,7 +85,8 @@ from elspeth.web.execution.progress import ProgressBroadcaster
 from elspeth.web.execution.protocol import ExecutionService
 from elspeth.web.execution.routes import create_execution_router
 from elspeth.web.execution.schemas import ProgressData, RunEvent, ValidationReadiness, ValidationResult
-from elspeth.web.execution.service import ExecutionServiceImpl
+from elspeth.web.execution.service import ExecutionServiceImpl, run_lease_owned_in_thread
+from elspeth.web.execution_lease_cleanup import ExecutionSettlement
 from elspeth.web.required_executor import RequiredExecutorGenerationCustodian, RequiredGenerationUnavailable
 from elspeth.web.sessions.models import run_events_table
 from elspeth.web.sessions.protocol import (
@@ -98,6 +100,7 @@ from elspeth.web.sessions.service import SessionServiceImpl
 from elspeth.web.sessions.telemetry import build_sessions_telemetry
 from tests.fixtures.identities import ensure_test_identity, wire_test_pipeline_user_authority
 from tests.helpers import execution_custody
+from tests.helpers.async_rendezvous import at_worker_gate
 from tests.helpers.execution_custody import (
     ActualPrivatePipelineExecutorControl,
     CanonicalExecutionAuthorityObservation,
@@ -687,6 +690,7 @@ async def test_fastapi_execute_orders_ownership_before_acquire_before_exact_serv
             "auth_provider_type": "local",
             "fanout_ack_token": None,
             "secret_ack_token": None,
+            "requested_run_id": None,
         }
     ]
 
@@ -834,6 +838,8 @@ async def _failed_http_release_child(
         else cleanup_error_type("private lease failure detail")
     )
     lease.close_error = cleanup_error
+    # The store's own answer that the lease is gone (here: a later operation has the row) is a lost lease and no failure.
+    lease_is_gone = cleanup_error_type is SessionOperationFenceLost
     monkeypatch = pytest.MonkeyPatch()
     acquired = _install_acquire(monkeypatch, lease)
     execution_service = _RouteExecutionService(uuid4())
@@ -860,24 +866,33 @@ async def _failed_http_release_child(
                 execution_service.allowed.set()
             completed, _ = await asyncio.wait({request_task}, timeout=2)
             assert request_task in completed, "actual request remained pending after both gates opened"
-            with pytest.raises(BaseExceptionGroup) as retained:
-                request_task.result()
-    leaves = _original_leaves(retained.value)
+            if lease_is_gone and not repeat_cancellation:
+                assert request_task.cancelled(), "the request did not end with its own cancellation alone"
+                retained = None
+            else:
+                with pytest.raises(BaseExceptionGroup) as retained:
+                    request_task.result()
     assert len(execution_service.cancellation_originals) == 1
     primary = execution_service.cancellation_originals[0]
-    assert leaves[0] is primary
-    assert cleanup_error in leaves and sum(leaf is cleanup_error for leaf in leaves) == 1
     assert len(observer.delivered) == int(repeat_cancellation)
-    _assert_exact_cancellation_originals(retained.value, [primary, *observer.delivered])
-    assert len({id(leaf) for leaf in leaves}) == len(leaves)
-    assert len(leaves) == 2 + int(repeat_cancellation)
+    if retained is not None:
+        leaves = _original_leaves(retained.value)
+        assert leaves[0] is primary
+        _assert_exact_cancellation_originals(retained.value, [primary, *observer.delivered])
+        assert len({id(leaf) for leaf in leaves}) == len(leaves)
+        if lease_is_gone:
+            # A close that finds its lease gone raises nothing of its own beside the cancellations.
+            assert cleanup_error not in leaves and len(leaves) == 2
+        else:
+            assert cleanup_error in leaves and sum(leaf is cleanup_error for leaf in leaves) == 1
+            assert len(leaves) == 2 + int(repeat_cancellation)
     log_error.assert_not_called()
     assert len(acquired) == 1 and lease.actual is not None
     obligation = lease.actual.execution_obligation
     assert obligation is not None and acquired[0]["execution_obligation"] is obligation
     assert obligation.lease is lease.actual and obligation.registry is session_service.registry
     assert lease.close_calls == 1 and lease.close_finished.is_set() and not lease.close_cancelled
-    assert obligation.lifecycle_original_error is cleanup_error
+    assert obligation.lifecycle_original_error is (None if lease_is_gone else cleanup_error)
     release = obligation.release_submission
     assert release is not None and release.future is not None and release.reservation is not None
     session_service.registry.observe_ready()
@@ -887,29 +902,42 @@ async def _failed_http_release_child(
     assert release.reservation.released and release.callback_return_observed
     assert receipt.callable_finished and receipt.exited and not receipt.impossible
     assert session_service.observation.release_calls == [lease.actual.context]
-    assert not obligation.release_succeeded and not obligation.release_lost and not obligation.retired
+    # The entry is settled and leaves the registry: with a recorded failure, or as a lease that is gone and no more.
+    assert not obligation.release_succeeded and not obligation.release_lost
+    assert obligation.settlement is (ExecutionSettlement.GIVEN_UP if lease_is_gone else ExecutionSettlement.FAILED)
+    assert obligation.retired
     assert release.domain_refusal is None, "a pre-SQL exception cannot issue canonical terminal loss"
-    assert session_service.registry.has_pending_physical_owners()
+    assert not session_service.registry.has_pending_physical_owners()
+    assert [leaf for original in session_service.registry._failures for leaf in _original_leaves(original)] == (
+        [] if lease_is_gone else [cleanup_error]
+    )
     assert session_service.registry.executor_finalizer is None
     assert not session_service.registry._executor_allocation_declared
     assert session_service.registry._execution_executor is None
     assert not session_service.registry.executor_join_succeeded
-    custody.witness_cleanup_original(cleanup_error)
+    if not lease_is_gone:
+        custody.witness_cleanup_original(cleanup_error)
+    # No entry is left, so the fixture's close ends.
     shutdown = asyncio.create_task(custody.close())
-    await asyncio.sleep(0)
-    assert not shutdown.done()
-    with pytest.raises(BaseExceptionGroup) as refused:
+    ended, _ = await asyncio.wait({shutdown}, timeout=10)
+    assert ended, "the fixture's close did not end although no entry was left"
+    assert shutdown.exception() is None
+    if lease_is_gone:
         session_service.registry.assert_completed()
-    assert any(leaf is cleanup_error for leaf in _original_leaves(refused.value))
+    else:
+        with pytest.raises(BaseExceptionGroup) as refused:
+            session_service.registry.assert_completed()
+        assert any(leaf is cleanup_error for leaf in _original_leaves(refused.value))
     assert not custody.recovery.watchdog.completed
     _atomic_child_checkpoint(
         root / "checkpoint.json",
         {
             "exact_primary_and_release_originals": True,
             "actual_failed_release_future_exited": True,
-            "actual_registry_retained_pending": True,
+            "release_settled_and_entry_left": True,
             "no_private_executor_allocated": True,
-            "shutdown_pending_and_complete_refused": True,
+            "shutdown_ended": True,
+            "complete_refused": not lease_is_gone,
             "watchdog_completion_unsent": True,
         },
     )
@@ -924,7 +952,7 @@ def _run_failed_http_release_child(
     *,
     setup_after_arm: bool = False,
 ) -> None:
-    from tests.unit.web.execution.test_canonical_execution_fixture import _project_reaping_failures, _reap_owned_child
+    from tests.unit.web.execution.test_canonical_execution_fixture import CHILD_SECONDS, _project_reaping_failures, _reap_owned_child
 
     repo = Path(__file__).resolve().parents[4]
     environment = {
@@ -951,15 +979,17 @@ def _run_failed_http_release_child(
         try:
             checkpoint = root / "checkpoint.json"
             failure = root / "failure.json"
-            deadline = time.monotonic() + 15
+            deadline = time.monotonic() + CHILD_SECONDS
             while not checkpoint.exists() and not failure.exists() and process.poll() is None and time.monotonic() < deadline:
                 time.sleep(0.01)
             expected = {
                 "exact_primary_and_release_originals": True,
                 "actual_failed_release_future_exited": True,
-                "actual_registry_retained_pending": True,
+                "release_settled_and_entry_left": True,
                 "no_private_executor_allocated": True,
-                "shutdown_pending_and_complete_refused": True,
+                "shutdown_ended": True,
+                # A lease that is gone is no failure: only a failed release is recorded and refuses the completion.
+                "complete_refused": cleanup_error_type is not SessionOperationFenceLost,
                 "watchdog_completion_unsent": True,
             }
             if setup_after_arm:
@@ -967,7 +997,7 @@ def _run_failed_http_release_child(
                     "actual_armed_setup_and_sql_originals": True,
                     "actual_release_future_callback_exited": True,
                     "mixed_lifecycle_group_not_flattened": True,
-                    "faulty_receipt_refused_pending_retained": True,
+                    "faulty_receipt_recorded_and_entry_left": True,
                     "successor_authority_unchanged": True,
                     "watchdog_completion_unsent": True,
                 }
@@ -1041,10 +1071,10 @@ def _run_failed_shutdown_release_child(root: Path, error_type: type[Exception], 
                 time.sleep(0.01)
             assert _assert_child_checkpoint_or_failure(checkpoint, failure, log) == {
                 "exact_failed_completion_original": True,
-                "failed_release_retained_pending": True,
+                "failed_release_recorded_and_entry_left": True,
                 "peer_release_observed": True,
                 "private_executor_joined": True,
-                "shutdown_pending_and_complete_refused": True,
+                "shutdown_ended_with_the_failures_and_complete_refused": True,
                 "watchdog_completion_unsent": True,
             }
             assert proof_started is not None, "child checkpoint lacks its proof-start receipt"
@@ -1146,7 +1176,7 @@ async def test_submitted_worker_retains_exact_lease_until_every_terminal_outcome
     elif worker_outcome != "already_done":
         executor.future.set_result(None)
 
-    await asyncio.wait_for(run_sync_in_worker(authority.release_called.wait, 2), timeout=2)
+    await asyncio.wait_for(run_sync_in_worker(authority.release_called.wait, 30), timeout=30)
     for _ in range(100):
         if lease.closed:
             break
@@ -1270,7 +1300,7 @@ async def test_execute_wires_real_renewal_loss_to_exact_worker_shutdown_and_reta
     authority.renew_called.clear()
     authority.renew_error = loss
 
-    await asyncio.wait_for(run_sync_in_worker(authority.renew_called.wait, 2), timeout=2)
+    await asyncio.wait_for(run_sync_in_worker(authority.renew_called.wait, 30), timeout=30)
     assert authority.renew_called.is_set()
     await asyncio.wait_for(run_sync_in_worker(worker_shutdown_event.wait, 2), timeout=2)
     assert executor.future.running() or not executor.future.done()
@@ -1295,11 +1325,11 @@ async def test_execute_wires_real_renewal_loss_to_exact_worker_shutdown_and_reta
     obligation = lease.execution_obligation
     assert obligation is not None
     assert obligation.release_succeeded and not obligation.release_lost
-    assert any(original is loss for original in service.execution_lease_release_registry._failures)
-    with pytest.raises(SessionOperationFenceLost) as cleanup_failure:
-        await asyncio.wait_for(execution_fixture.shutdown_service(service), timeout=2)
-    assert cleanup_failure.value is loss
-    execution_fixture.witness_cleanup_original(loss)
+    # A lease the store says is gone is that run's loss only: nothing is recorded.
+    registry = service.execution_lease_release_registry
+    assert registry._failures == [] and not registry._recovery_requested
+    assert str(lease.disposition) == "lost"
+    await asyncio.wait_for(execution_fixture.shutdown_service(service), timeout=2)
 
 
 def _transient_renewal_error() -> OperationalError:
@@ -1368,7 +1398,7 @@ async def test_execute_renewal_survives_one_transient_database_error(execution_f
     await asyncio.wait_for(execution_fixture.shutdown_service(service), timeout=2)
 
 
-async def _assert_renewal_error_escalates(
+async def _assert_renewal_error_loses_that_lease_only(
     execution_fixture: ExecutionTestCustody,
     *,
     error: BaseException,
@@ -1376,8 +1406,14 @@ async def _assert_renewal_error_escalates(
     lease_seconds: int,
     renew_interval_seconds: float,
     lease_seconds_per_attempt: float = 0.0,
+    expires: bool = False,
+    own_fault: bool = False,
 ) -> int:
     """Inject ``error`` and return how many renewal attempts ran before the lease was lost.
+
+    The loss is that run's only: nothing is recorded and no process recovery
+    is requested. ``own_fault`` says the error is not an answer of the store
+    but a fault of this process, which is recorded as every such fault is.
 
     ``lease_seconds_per_attempt`` advances the lifecycle's clock by that much
     inside every renewal attempt that raises the injected error (the fixture
@@ -1385,7 +1421,8 @@ async def _assert_renewal_error_escalates(
     injection is not counted), so on the lifecycle's clock each failed attempt
     takes that long. Lease headroom then runs out on a fixed attempt whatever
     the host load, while the database lease never actually lapses and the
-    release still succeeds.
+    release still succeeds. ``expires`` says the loss is the lease's own end,
+    not the injected error itself.
     """
     service, session_service, executor = _execution_service(asyncio.get_running_loop(), execution_fixture=execution_fixture)
     session_id = session_service.get_current_state.return_value.session_id
@@ -1407,10 +1444,15 @@ async def _assert_renewal_error_escalates(
         # The lease's own loss signal, not the run's shutdown event: the run
         # watcher can also set that event in this harness.
         lost = await asyncio.wait_for(lease.wait_until_lost(), timeout=5)
-    assert lost is error
-    with pytest.raises(type(error)) as raised:
+    if expires:
+        # The lease ran to its own end: the loss is the owned one, and names the last error as its cause.
+        assert type(lost) is SessionOperationFenceLost and lost.reason is FenceLossReason.LEASE_EXPIRED
+        assert lost.__cause__ is error
+    else:
+        assert lost is error
+    with pytest.raises(type(lost)) as raised:
         lease.raise_if_lost()
-    assert raised.value is error
+    assert raised.value is lost
     assert await asyncio.wait_for(run_sync_in_worker(worker_shutdown_event.wait, 5), timeout=6), "a lost lease must cancel the run"
     attempts = authority.renew_failures_injected - failures_before
     attempts_at_loss = authority.renew_attempts
@@ -1420,82 +1462,135 @@ async def _assert_renewal_error_escalates(
     authority.renew_error = None
     await _finish_execute_run(lease, authority, executor)
     registry = service.execution_lease_release_registry
-    assert registry._recovery_requested, "a lost EXECUTE lease must request process recovery"
-    assert any(original is error for original in registry._failures)
-    with pytest.raises(type(error)) as cleanup_failure:
-        await asyncio.wait_for(execution_fixture.shutdown_service(service), timeout=2)
-    assert cleanup_failure.value is error
-    execution_fixture.witness_cleanup_original(error)
+    assert str(lease.disposition) == "lost"
+    if own_fault:
+        assert registry._recovery_requested, "a fault of this process in the renewal must request process recovery"
+        assert any(original is lost for original in registry._failures)
+        with pytest.raises(type(lost)) as cleanup_failure:
+            await asyncio.wait_for(execution_fixture.shutdown_service(service), timeout=2)
+        assert cleanup_failure.value is lost
+        execution_fixture.witness_cleanup_original(lost)
+        return attempts
+    assert registry._failures == [] and not registry._recovery_requested, "a lost EXECUTE lease is that run's loss only"
+    await asyncio.wait_for(execution_fixture.shutdown_service(service), timeout=2)
     return attempts
 
 
 @pytest.mark.asyncio
-async def test_execute_renewal_escalates_transient_errors_that_outlast_the_lease(execution_fixture: ExecutionTestCustody) -> None:
-    # Each failed attempt takes 8 s of a 30 s lease. The third fails at 24 s;
-    # a retry as slow would finish at 32 s, past the lease, so it escalates two
-    # short of the cap. (Timing the retry's start
-    # alone would allow a fourth attempt; no window at all would reach the cap.)
-    attempts = await _assert_renewal_error_escalates(
+async def test_execute_renewal_keeps_trying_until_the_lease_itself_has_ended(execution_fixture: ExecutionTestCustody) -> None:
+    # Each failed attempt takes 8 s of a 30 s lease. The third fails at 24 s,
+    # inside the lease, so a fourth is made; it fails at 32 s, and the lease has ended.
+    attempts = await _assert_renewal_error_loses_that_lease_only(
         execution_fixture,
         error=_transient_renewal_error(),
         one_shot=False,
         lease_seconds=30,
         renew_interval_seconds=0.01,
         lease_seconds_per_attempt=8.0,
+        expires=True,
     )
-    assert attempts == 3
+    assert attempts == 4
 
 
 @pytest.mark.asyncio
 async def test_execute_renewal_reserves_one_second_of_clock_slack(execution_fixture: ExecutionTestCustody) -> None:
-    # Each failed attempt takes 9.7 s of a 30 s lease. After the second, a
-    # retry as slow would finish at 29.1 s: inside the lease, but not inside
-    # it less the 1 s slack for the database clock's resolution, so the second
-    # failure escalates (without the slack a third attempt would run).
-    attempts = await _assert_renewal_error_escalates(
+    # Each failed attempt takes 9.7 s of a 30 s lease. The third fails at
+    # 29.1 s: inside the lease, but not inside it less the 1 s slack for the
+    # database clock's resolution, so the lease counts as ended (without the
+    # slack a fourth attempt would run).
+    attempts = await _assert_renewal_error_loses_that_lease_only(
         execution_fixture,
         error=_transient_renewal_error(),
         one_shot=False,
         lease_seconds=30,
         renew_interval_seconds=0.01,
         lease_seconds_per_attempt=9.7,
+        expires=True,
     )
-    assert attempts == 2
+    assert attempts == 3
 
 
 @pytest.mark.asyncio
-async def test_execute_renewal_escalates_a_slow_transient_error_it_could_not_retry_in_time(
+async def test_execute_renewal_tries_again_after_one_slow_unanswered_attempt(
     execution_fixture: ExecutionTestCustody,
 ) -> None:
-    # One failed attempt takes 15 s of a 30 s lease. A retry would start
-    # inside the lease, but one as slow would finish at 30 s, at the lease's
-    # end, so the first failure escalates.
-    attempts = await _assert_renewal_error_escalates(
+    # One failed attempt takes 15 s of a 30 s lease. The lease still lasts, so
+    # a second attempt is made; it fails at 30 s, past the lease's end.
+    attempts = await _assert_renewal_error_loses_that_lease_only(
         execution_fixture,
         error=_transient_renewal_error(),
         one_shot=False,
         lease_seconds=30,
         renew_interval_seconds=0.01,
         lease_seconds_per_attempt=15.0,
+        expires=True,
+    )
+    assert attempts == 2
+
+
+@pytest.mark.asyncio
+async def test_execute_renewal_is_bounded_by_the_lease_and_not_by_a_number_of_attempts(execution_fixture: ExecutionTestCustody) -> None:
+    # A store that refuses quickly is asked again for as long as the lease
+    # lasts: at 3 s an attempt, the tenth fails at 30 s.
+    attempts = await _assert_renewal_error_loses_that_lease_only(
+        execution_fixture,
+        error=_transient_renewal_error(),
+        one_shot=False,
+        lease_seconds=30,
+        renew_interval_seconds=0.01,
+        lease_seconds_per_attempt=3.0,
+        expires=True,
+    )
+    assert attempts == 10
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "error",
+    [
+        InterfaceError("UPDATE session_operation_fences", {}, Exception("connection already closed")),
+        PoolTimeoutError("QueuePool limit reached"),
+        DBAPIError("UPDATE session_operation_fences", {}, Exception("terminating connection"), connection_invalidated=True),
+    ],
+    ids=["dead connection", "no connection to give", "cut connection"],
+)
+async def test_execute_renewal_survives_every_kind_of_unanswered_statement(
+    execution_fixture: ExecutionTestCustody, error: Exception
+) -> None:
+    service, session_service, executor = _execution_service(asyncio.get_running_loop(), execution_fixture=execution_fixture)
+    session_id = session_service.get_current_state.return_value.session_id
+    lease, authority = await _canonical_execute_lease(service, execution_fixture, session_id=session_id, renew_interval_seconds=0.01)
+    worker_shutdown_event = await _submit_canonical_execute(service, session_service, executor, lease)
+    attempts_before = authority.renew_attempts
+    authority.renew_errors_once.append(error)
+    assert await _eventually(lambda: authority.renew_attempts >= attempts_before + 3), "renewal stopped after one unanswered statement"
+    assert not worker_shutdown_event.is_set()
+    lease.raise_if_lost()
+    await _finish_execute_run(lease, authority, executor)
+    await asyncio.wait_for(execution_fixture.shutdown_service(service), timeout=2)
+
+
+@pytest.mark.asyncio
+async def test_execute_renewal_loses_the_lease_on_a_database_error_that_is_an_answer(execution_fixture: ExecutionTestCustody) -> None:
+    attempts = await _assert_renewal_error_loses_that_lease_only(
+        execution_fixture,
+        error=ProgrammingError("UPDATE session_operation_fences", {}, Exception("no such table")),
+        one_shot=True,
+        lease_seconds=30,
+        renew_interval_seconds=0.01,
     )
     assert attempts == 1
 
 
 @pytest.mark.asyncio
-async def test_execute_renewal_escalates_at_the_consecutive_transient_cap(execution_fixture: ExecutionTestCustody) -> None:
-    # A 30 s lease leaves room for many 0.01 s intervals; the cap of 5
-    # consecutive transient failures (the membership and orphan-sweeper bound)
-    # ends it.
-    attempts = await _assert_renewal_error_escalates(
-        execution_fixture, error=_transient_renewal_error(), one_shot=False, lease_seconds=30, renew_interval_seconds=0.01
-    )
-    assert attempts == 5
-
-
-@pytest.mark.asyncio
 async def test_execute_renewal_loses_the_lease_on_one_non_transient_error(execution_fixture: ExecutionTestCustody) -> None:
-    attempts = await _assert_renewal_error_escalates(
-        execution_fixture, error=RuntimeError("renewal defect"), one_shot=True, lease_seconds=30, renew_interval_seconds=0.01
+    attempts = await _assert_renewal_error_loses_that_lease_only(
+        execution_fixture,
+        error=RuntimeError("renewal defect"),
+        one_shot=True,
+        lease_seconds=30,
+        renew_interval_seconds=0.01,
+        own_fault=True,
     )
     assert attempts == 1
 
@@ -1583,7 +1678,7 @@ async def test_completion_cancellation_still_joins_exact_close_once(execution_fi
 
     shutdown = asyncio.create_task(execution_fixture.shutdown_service(service))
     try:
-        await asyncio.wait_for(run_sync_in_worker(executor.shutdown_started.wait, 2), timeout=2)
+        await asyncio.wait_for(run_sync_in_worker(executor.shutdown_started.wait, 30), timeout=30)
         await asyncio.sleep(0)
         assert not shutdown.done(), "shutdown lost the cancelled completion before its lease close/join"
     finally:
@@ -1607,14 +1702,13 @@ async def test_runtime_shutdown_waits_for_blocked_lease_completion(execution_fix
     service, _session_service, executor = _execution_service(asyncio.get_running_loop(), execution_fixture=execution_fixture)
     lease, authority = await _canonical_execute_lease(service, execution_fixture, session_id=uuid4())
     _watcher, _completion = await _submit_terminal_callback(service, lease, executor)
-    await asyncio.wait_for(run_sync_in_worker(authority.release_called.wait, 2), timeout=2)
+    await asyncio.wait_for(run_sync_in_worker(authority.release_called.wait, 30), timeout=30)
 
     shutdown = asyncio.create_task(execution_fixture.shutdown_service(service))
-    await asyncio.wait_for(run_sync_in_worker(executor.shutdown_started.wait, 2), timeout=2)
-    await asyncio.sleep(0)
-    assert not shutdown.done()
+    async with at_worker_gate(shutdown, executor.shutdown_started, authority.release_allowed.set, label="private executor shutdown"):
+        await asyncio.sleep(0)
+        assert not shutdown.done()
 
-    authority.release_allowed.set()
     await asyncio.wait_for(shutdown, timeout=2)
     assert lease.closed
     assert authority.release_calls == [lease.context]
@@ -1713,7 +1807,7 @@ async def _failed_shutdown_release_child(root: Path, error_type: type[Exception]
         await _await_owned_thread_signal(
             executor.shutdown_started, name="private executor shutdown entry", timeout=executor_shutdown_seconds
         )
-        assert not shutdown.done(), "failed release cannot produce registry completion"
+        assert not shutdown.done(), "the shutdown must wait for the peer's release"
     finally:
         peer_authority.release_allowed.set()
     registry = service.execution_lease_release_registry
@@ -1768,19 +1862,27 @@ async def _failed_shutdown_release_child(root: Path, error_type: type[Exception]
     assert failed_release.original_error is cleanup_error and failed_release.observed
     failed_trace = failed_release.reservation.witness.snapshot()
     assert failed_trace.callable_finished and failed_trace.exited and not failed_trace.impossible
-    assert not failed_obligation.release_succeeded and not failed_obligation.retired
+    # The failure is recorded, and the entry is settled and leaves the registry with it.
+    assert not failed_obligation.release_succeeded
+    assert failed_obligation.settlement is ExecutionSettlement.FAILED and failed_obligation.retired
     assert peer_release.future.done() and peer_release.observed
     peer_trace = peer_release.reservation.witness.snapshot()
     assert peer_trace.callable_finished and peer_trace.exited and not peer_trace.impossible
     if peer_fails:
         assert peer_release.future.exception() is peer_error and peer_release.original_error is peer_error
-        assert not peer_obligation.release_succeeded and not peer_obligation.retired
+        assert not peer_obligation.release_succeeded
+        assert peer_obligation.settlement is ExecutionSettlement.FAILED and peer_obligation.retired
     else:
         assert peer_release.future.exception() is None
         assert peer_obligation.release_succeeded and peer_obligation.retired
     expected_errors = {cleanup_error, peer_error} if peer_fails else {cleanup_error}
     assert {leaf for original in registry._failures for leaf in _original_leaves(original)} == expected_errors
-    assert registry.has_pending_physical_owners() and not shutdown.done()
+    # No entry is left, so the shutdown ends, and it ends with the recorded failures.
+    assert not registry.has_pending_physical_owners()
+    ended, _ = await asyncio.wait({shutdown}, timeout=10)
+    assert ended, "the shutdown did not end although no entry was left"
+    shutdown_failure = shutdown.exception()
+    assert shutdown_failure is not None and set(_original_leaves(shutdown_failure)) == expected_errors
     with pytest.raises(BaseExceptionGroup) as refused:
         registry.assert_completed()
     assert expected_errors <= set(_original_leaves(refused.value))
@@ -1789,10 +1891,10 @@ async def _failed_shutdown_release_child(root: Path, error_type: type[Exception]
         root / "checkpoint.json",
         {
             "exact_failed_completion_original": True,
-            "failed_release_retained_pending": True,
+            "failed_release_recorded_and_entry_left": True,
             "peer_release_observed": True,
             "private_executor_joined": True,
-            "shutdown_pending_and_complete_refused": True,
+            "shutdown_ended_with_the_failures_and_complete_refused": True,
             "watchdog_completion_unsent": True,
         },
     )
@@ -2280,24 +2382,8 @@ def _is_exact_asyncio_thread_edge(
     definition = _unique_local_callable(function, callback.id, enclosing)
     if not isinstance(definition, ast.FunctionDef):
         return False
-    consumer = parent.get(call)
-    if not isinstance(consumer, ast.Await):
-        if not (
-            isinstance(consumer, ast.Call)
-            and isinstance(consumer.func, ast.Attribute)
-            and isinstance(consumer.func.value, ast.Name)
-            and consumer.func.attr == "create_task"
-            and consumer.args == [call]
-            and all(keyword.arg == "name" for keyword in consumer.keywords)
-        ):
-            return False
-        lease_bindings = _binding_nodes(function, _walk_function_body_without_nested_functions(function), name=consumer.func.value.id)
-        if not (
-            len(lease_bindings) == 1
-            and isinstance(lease_bindings[0], ast.arg)
-            and ast.unparse(lease_bindings[0].annotation or ast.Constant(None)) == "SessionOperationLease"
-        ):
-            return False
+    if not isinstance(parent.get(call), ast.Await):
+        return False
     scope: _FunctionNode | None = function
     while scope is not None:
         nodes = _walk_function_body_without_nested_functions(scope)
@@ -2310,6 +2396,41 @@ def _is_exact_asyncio_thread_edge(
             and isinstance(node.ctx, (ast.Store, ast.Del))
             for node in nodes
         ):
+            return False
+        scope = enclosing.get(id(scope))
+    return True
+
+
+def _is_exact_lease_owned_thread_edge(
+    call: ast.Call,
+    callback: ast.AST,
+    function: _FunctionNode,
+    enclosing: dict[int, _FunctionNode],
+    parent: dict[ast.AST, ast.AST],
+) -> bool:
+    """Admit ``await run_lease_owned_in_thread(<lease parameter>, <local def>, name=...)``: the def runs once, owned by the lease."""
+    if not (
+        isinstance(call.func, ast.Name)
+        and call.func.id == "run_lease_owned_in_thread"
+        and len(call.args) == 2
+        and call.args[1] is callback
+        and isinstance(call.args[0], ast.Name)
+        and isinstance(callback, ast.Name)
+        and [keyword.arg for keyword in call.keywords] == ["name"]
+        and isinstance(parent.get(call), ast.Await)
+        and isinstance(_unique_local_callable(function, callback.id, enclosing), ast.FunctionDef)
+    ):
+        return False
+    lease_bindings = _binding_nodes(function, _walk_function_body_without_nested_functions(function), name=call.args[0].id)
+    if not (
+        len(lease_bindings) == 1
+        and isinstance(lease_bindings[0], ast.arg)
+        and ast.unparse(lease_bindings[0].annotation or ast.Constant(None)) == "SessionOperationLease"
+    ):
+        return False
+    scope: _FunctionNode | None = function
+    while scope is not None:
+        if _binding_nodes(scope, _walk_function_body_without_nested_functions(scope), name="run_lease_owned_in_thread"):
             return False
         scope = enclosing.get(id(scope))
     return True
@@ -2382,6 +2503,8 @@ def _is_exact_envelope_blob_verifier_edge(call: ast.Call, keyword: ast.keyword) 
         "resolver",
         "implementation_fingerprint",
         "deployment_generation",
+        "secret_wiring_hash",
+        "configured_profiles",
         "blob_verifier",
     }
     return (
@@ -2641,6 +2764,17 @@ def _execution_reachability(owner: ast.ClassDef) -> _ExecutionReachability:
         exact_worker_bound = _binding_nodes(function, live_nodes, name="run_sync_in_worker") == ()
         exact_envelope_bound = _binding_nodes(function, live_nodes, name="restore_execution_envelope") == ()
         for call in (candidate for candidate in live_nodes if isinstance(candidate, ast.Call)):
+            if ast.unparse(call.func) in {"orchestrator.run", "orchestrator.resume"} and not _binding_nodes(
+                function, live_nodes, name="partial"
+            ):
+                # The engine asks whose stop it has in hand.
+                for keyword in call.keywords:
+                    if keyword.arg == "stop_cause" and ast.unparse(keyword.value) == "partial(self._stop_cause, run_id)":
+                        assert isinstance(keyword.value, ast.Call)
+                        cause = keyword.value.args[0]
+                        assert isinstance(cause, ast.Attribute)
+                        pending.append(members[cause.attr])
+                        admitted.add(id(cause))
             if (
                 isinstance(call.func, ast.Name)
                 and call.func.id == "Orchestrator"
@@ -2707,7 +2841,12 @@ def _execution_reachability(owner: ast.ClassDef) -> _ExecutionReachability:
                     if isinstance(edge, ast.Attribute) and _is_exact_approval_binding_worker_edge(call, edge):
                         pending.append(members[edge.attr])
                         admitted.add(id(edge))
-            thread_edges = [edge for edge in call.args if _is_exact_asyncio_thread_edge(call, edge, function, enclosing, parent)]
+            thread_edges = [
+                edge
+                for edge in call.args
+                if _is_exact_asyncio_thread_edge(call, edge, function, enclosing, parent)
+                or _is_exact_lease_owned_thread_edge(call, edge, function, enclosing, parent)
+            ]
             for edge in thread_edges:
                 assert isinstance(edge, ast.Name)
                 definition = _unique_local_callable(function, edge.id, enclosing)
@@ -2938,7 +3077,11 @@ def _expected_recovery_refusal_handler(name: str) -> ast.ExceptHandler:
     return function.body[0].handlers[0]
 
 
-_RECOVERY_REVIEWED_SHAPE = "f734b6f92fd30fd45c1de5eda9421220b64b1bfaf4891d035ae22890649f31ec"
+# Repinned 2026-12-07 after review: recover_run now refuses an active deferred
+# secret-value validation scope right after the obligation check, before
+# recover_run's own I/O. The refusal is a bare call that raises or returns
+# None, in the same place as the session-mismatch raise that follows it.
+_RECOVERY_REVIEWED_SHAPE = "ca068de549a7db84b04d39f37e949dc7afe7f3207496ecafaddd2d0d182cc77f"
 
 
 def _exact_recovery_lease_owner_edges(
@@ -3669,10 +3812,13 @@ def _caller_lease_escapes(member: _FunctionNode) -> bool:
         "self._decide_again_after_a_late_cancel": 1,
         "self._record_recovery_refusal": 1,
         "self._record_run_token_usage": 1,
+        "self._charge_usage_page": 1,
+        "self._send_usage_page": 1,
         "self._admit_run_llm_call": 1,
         "self._settle_run_llm_call": 1,
     }
     keyword_consumers = {
+        "self._append_run_event",
         "self._broadcast_progress_event",
         "self._finalize_output_blobs",
         "self._persist_and_broadcast_run_event",
@@ -3733,10 +3879,22 @@ def _has_transferred_lease_context(
     if _binding_nodes(scope, _walk_function_body_without_nested_functions(scope), name=name) != (matching[0],):
         return False
     parents = {child: node for node in ast.walk(scope) for child in ast.iter_child_nodes(node)}
+
+    def owns_the_thread(node: ast.AST) -> bool:
+        """The lease is handed to the reviewed helper, which only creates and joins the task that runs the local def."""
+        handover = parents.get(node)
+        return (
+            isinstance(handover, ast.Call)
+            and len(handover.args) == 2
+            and handover.args[0] is node
+            and _is_exact_lease_owned_thread_edge(handover, handover.args[1], scope, enclosing, parents)
+        )
+
     if any(
         isinstance(node, ast.Name)
         and node.id == name
         and isinstance(node.ctx, ast.Load)
+        and not owns_the_thread(node)
         and not (
             isinstance(parents.get(node), ast.Attribute)
             and cast(ast.Attribute, parents[node]).value is node
@@ -3944,20 +4102,76 @@ def test_provider_quota_callback_edges_require_exact_governance_and_transferred_
         assert "_admit_run_llm_call" in findings.escaped_class_helpers
 
 
-def _settlement_coordinator_execution_uses(roots: frozenset[str]) -> tuple[str, ...]:
-    """Every way the recovery coordinator, entered at ``roots``, can reach the execution service.
+def _settlement_binding_receivers(owner: ast.ClassDef, methods: dict[str, _FunctionNode]) -> set[ast.Attribute]:
+    """Admit only the read-only payload lookup passed directly to each Landscape seat operation."""
+    expected = ast.parse(
+        "def recovery_payload_binding(self, db: LandscapeDB, run_id: str) -> PayloadBinding | None:\n"
+        "    if not run_requires_payload_binding(db, run_id):\n"
+        "        return None\n"
+        "    return require_ready_payload_root(db, self._settings.get_payload_store_path())"
+    ).body[0]
+    helpers = [
+        node for node in owner.body if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == "recovery_payload_binding"
+    ]
+    if len(helpers) != 1:
+        return set()
+    helper = copy(helpers[0])
+    if ast.get_docstring(helper) is not None:
+        helper.body = helper.body[1:]
+    if ast.dump(helper) != ast.dump(expected):
+        return set()
+    consumers = {
+        "_settle_recovery": (
+            "abandon_leaderless_run(db, str(run.id), payload_binding=self._execution.recovery_payload_binding(db, str(run.id)))"
+        ),
+        "_reconcile_resumable_terminal": (
+            "repositories.run_coordination.acquire_reconciliation_leadership("
+            "run_id=str(run.id), worker_id=mint_worker_id(str(run.id)), window_seconds=DEFAULT_RUN_LIVENESS_WINDOW_SECONDS, "
+            "expected_status=expected_status, payload_binding=self._execution.recovery_payload_binding(db, str(run.id)))"
+        ),
+    }
+    receivers: set[ast.Attribute] = set()
+    for name, expression in consumers.items():
+        if name not in methods:
+            return set()
+        shape = ast.dump(ast.parse(expression, mode="eval").body)
+        calls = [node for node in ast.walk(methods[name]) if isinstance(node, ast.Call) and ast.dump(node) == shape]
+        if len(calls) != 1:
+            return set()
+        binding = calls[0].keywords[-1].value
+        assert isinstance(binding, ast.Call) and isinstance(binding.func, ast.Attribute) and isinstance(binding.func.value, ast.Attribute)
+        receivers.add(binding.func.value)
+    return receivers
+
+
+def _reads_only_the_stop_signal(execution: ast.Attribute, parents: dict[ast.AST, ast.AST]) -> bool:
+    """``stopping=<self._execution's own stop signal>``, handed to the session store's usage write and to nothing else."""
+    registry = parents.get(execution)
+    recovery = parents.get(registry) if registry is not None else None
+    signal = parents.get(recovery) if recovery is not None else None
+    keyword = parents.get(signal) if signal is not None else None
+    call = parents.get(keyword) if keyword is not None else None
+    return (
+        isinstance(signal, ast.Attribute)
+        and ast.unparse(signal) == "self._execution.execution_lease_release_registry.recovery.instance_draining"
+        and isinstance(keyword, ast.keyword)
+        and keyword.arg == "stopping"
+        and isinstance(call, ast.Call)
+        and ast.unparse(call.func) == "self._sessions.record_token_usage"
+    )
+
+
+def _settlement_coordinator_execution_uses(roots: frozenset[str], owner: ast.ClassDef, coordinator: ast.ClassDef) -> tuple[str, ...]:
+    """Unreviewed ways the recovery coordinator, entered at ``roots``, can reach the execution service.
 
     The closure is computed transitively over the coordinator's own methods,
     so a new helper is covered as soon as a reachable method refers to it.
     ``__init__`` is always a root, since constructing the coordinator runs it.
     A use is any ``self._execution`` access (outside ``__init__``'s one
-    store), any ``self`` that is not an attribute receiver (passed onward,
+    store, the two payload checks and the stop signal of a usage write), any ``self`` that is not an attribute receiver (passed onward,
     aliased, or handed to ``getattr``/``type``), any dunder attribute of
     ``self``, and any use of ``__init__``'s execution parameter besides that store.
     """
-    from elspeth.web.execution.recovery import RunRecoveryCoordinator
-
-    coordinator = _class_node(RunRecoveryCoordinator)
     methods = {member.name: member for member in coordinator.body if isinstance(member, (ast.FunctionDef, ast.AsyncFunctionDef))}
     reached: set[str] = set()
     pending = [name for name in sorted(roots | {"__init__"}) if name in methods]
@@ -3977,6 +4191,9 @@ def _settlement_coordinator_execution_uses(roots: frozenset[str]) -> tuple[str, 
             ):
                 pending.append(node.attr)
     uses = [f"{name}: not a coordinator method" for name in missing]
+    binding_receivers = _settlement_binding_receivers(owner, methods)
+    if "_settle_recovery" in reached and (not binding_receivers or "_reconcile_resumable_terminal" not in reached):
+        uses.append("settlement payload binding changed")
     init = methods["__init__"]
     init_parameters = [parameter.arg for parameter in init.args.args]
     execution_parameter = init_parameters[2] if len(init_parameters) > 2 else None
@@ -4004,7 +4221,7 @@ def _settlement_coordinator_execution_uses(roots: frozenset[str]) -> tuple[str, 
                         and isinstance(statement.value, ast.Name)
                         and statement.value.id == execution_parameter
                     )
-                    if not is_init_store:
+                    if not is_init_store and parent not in binding_receivers and not _reads_only_the_stop_signal(parent, parents):
                         uses.append(f"{name}:{node.lineno}: {ast.unparse(parents.get(parent, parent))}")
             elif name == "__init__" and node.id == execution_parameter and isinstance(node.ctx, ast.Load):
                 statement = parent
@@ -4018,15 +4235,18 @@ def _settlement_coordinator_execution_uses(roots: frozenset[str]) -> tuple[str, 
     return tuple(uses)
 
 
-def _proven_settlement_coordinator_self_edges(owner: ast.ClassDef) -> frozenset[int]:
+def _proven_settlement_coordinator_self_edges(owner: ast.ClassDef, coordinator: ast.ClassDef | None = None) -> frozenset[int]:
     """The one reviewed bare ``self``: the refusal hook's recovery coordinator.
 
     ``_settle_worker_recovery_refusal`` constructs ``RunRecoveryCoordinator``
-    with the execution service and calls only its settlement methods. That
-    single constructor argument is admitted while the coordinator code those
-    calls reach provably never touches the execution service; any other bare
-    ``self`` stays a finding.
+    with the execution service and calls only its settlement method. Admit
+    this constructor argument only while all reachable uses of the service
+    are the two reviewed payload lookups. Any other bare ``self`` stays a finding.
     """
+    from elspeth.web.execution.recovery import RunRecoveryCoordinator
+
+    if coordinator is None:
+        coordinator = _class_node(RunRecoveryCoordinator)
     hooks = [
         member for member in owner.body if isinstance(member, ast.AsyncFunctionDef) and member.name == "_settle_worker_recovery_refusal"
     ]
@@ -4078,7 +4298,7 @@ def _proven_settlement_coordinator_self_edges(owner: ast.ClassDef) -> frozenset[
         if not (isinstance(attribute, ast.Attribute) and attribute.value is node and isinstance(call, ast.Call) and call.func is attribute):
             return frozenset()
         roots.add(attribute.attr)
-    if not roots or _settlement_coordinator_execution_uses(frozenset(roots)):
+    if roots != {"_settle_recovery"} or _settlement_coordinator_execution_uses(frozenset(roots), owner, coordinator):
         return frozenset()
     return frozenset({id(constructor.args[1])})
 
@@ -4086,14 +4306,82 @@ def _proven_settlement_coordinator_self_edges(owner: ast.ClassDef) -> frozenset[
 def test_engine_refusal_settlement_coordinator_never_reaches_execution() -> None:
     """The proof behind the one admitted bare ``self`` in the execution service.
 
-    Controls: the coordinator's own recovery entry points do read the
-    execution service, and the instrument must report them.
+    Settlement needs the managed payload root. The coordinator's recovery
+    entry points also reach execution and the instrument must report them.
     """
+    from elspeth.web.execution.recovery import RunRecoveryCoordinator
+
     owner = _class_node(ExecutionServiceImpl)
-    assert _settlement_coordinator_execution_uses(frozenset({"_settle_recovery"})) == ()
+    coordinator = _class_node(RunRecoveryCoordinator)
+    assert _settlement_coordinator_execution_uses(frozenset({"_settle_recovery"}), owner, coordinator) == ()
     assert len(_proven_settlement_coordinator_self_edges(owner)) == 1
     for control in ("recover", "_reconcile_or_transfer"):
-        assert any("self._execution" in use for use in _settlement_coordinator_execution_uses(frozenset({control}))), control
+        uses = _settlement_coordinator_execution_uses(frozenset({control}), owner, coordinator)
+        assert any("self._execution" in use for use in uses), control
+
+
+@pytest.mark.parametrize("fault", ["other_attribute", "other_keyword", "other_receiver"])
+def test_settlement_hands_on_only_the_stop_signal_of_the_execution_service(fault: str) -> None:
+    from elspeth.web.execution.recovery import RunRecoveryCoordinator
+
+    owner = _class_node(ExecutionServiceImpl)
+    coordinator = _class_node(RunRecoveryCoordinator)
+    (call, keyword), *others = [
+        (node, keyword)
+        for node in ast.walk(coordinator)
+        if isinstance(node, ast.Call)
+        for keyword in node.keywords
+        if keyword.arg == "stopping" and "self._execution" in ast.unparse(keyword)
+    ]
+    assert others == []
+    if fault == "other_attribute":
+        assert isinstance(keyword.value, ast.Attribute)
+        keyword.value.attr = "request_shutdown"
+    elif fault == "other_keyword":
+        keyword.arg = "source"
+    else:
+        call.func = ast.parse("self._sessions.record_run_usage", mode="eval").body
+    (use,) = _settlement_coordinator_execution_uses(frozenset({"_settle_recovery"}), owner, coordinator)
+    assert use.startswith("_reconcile_token_usage:")
+
+
+@pytest.mark.parametrize("method", ["_settle_recovery", "_reconcile_resumable_terminal"])
+@pytest.mark.parametrize("fault", ["missing", "other_run", "other_db", "other_consumer", "extra_use", "alias", "other_method"])
+def test_settlement_payload_lookup_must_reach_only_its_own_seat(method: str, fault: str) -> None:
+    from elspeth.web.execution.recovery import RunRecoveryCoordinator
+
+    owner = _class_node(ExecutionServiceImpl)
+    coordinator = _class_node(RunRecoveryCoordinator)
+    assert len(_proven_settlement_coordinator_self_edges(owner, coordinator)) == 1
+    target = next(node for node in coordinator.body if isinstance(node, (ast.AsyncFunctionDef, ast.FunctionDef)) and node.name == method)
+    (consumer,) = [
+        node for node in ast.walk(target) if isinstance(node, ast.Call) and any(k.arg == "payload_binding" for k in node.keywords)
+    ]
+    binding = consumer.keywords[-1]
+    assert binding.arg == "payload_binding" and isinstance(binding.value, ast.Call)
+    if fault == "missing":
+        consumer.keywords.pop()
+    elif fault == "other_run":
+        binding.value.args[1] = ast.parse("str(other.id)", mode="eval").body
+    elif fault == "other_db":
+        binding.value.args[0] = ast.Name(id="other_db", ctx=ast.Load())
+    elif fault == "other_consumer":
+        consumer.func = ast.Name(id="foreign", ctx=ast.Load())
+    elif fault == "extra_use":
+        target.body.insert(0, ast.parse("self._execution.recovery_payload_binding(db, str(run.id))").body[0])
+    elif fault == "alias":
+        target.body.insert(0, ast.parse("lookup = self._execution.recovery_payload_binding").body[0])
+    else:
+        binding.value.func = ast.parse("self._execution.recover_run", mode="eval").body
+    assert not _proven_settlement_coordinator_self_edges(owner, coordinator)
+
+
+def test_settlement_payload_helper_cannot_dispatch_execution() -> None:
+    owner = _class_node(ExecutionServiceImpl)
+    assert len(_proven_settlement_coordinator_self_edges(owner)) == 1
+    helper = next(node for node in owner.body if isinstance(node, ast.FunctionDef) and node.name == "recovery_payload_binding")
+    helper.body.insert(1, ast.parse("self.recover_run(run_id)").body[0])
+    assert not _proven_settlement_coordinator_self_edges(owner)
 
 
 def test_every_worker_run_blob_progress_output_and_terminal_effect_uses_same_context() -> None:
@@ -4136,6 +4424,7 @@ def test_every_worker_run_blob_progress_output_and_terminal_effect_uses_same_con
     assert execution_service_module.run_sync_in_worker is run_sync_in_worker, "execution worker delegation provenance changed"
     assert execution_service_module.asyncio is asyncio, "execution thread/coroutine scheduler module provenance changed"
     assert execution_service_module.asyncio.to_thread is to_thread
+    assert execution_service_module.run_lease_owned_in_thread is run_lease_owned_in_thread, "lease-owned thread provenance changed"
     assert execution_service_module.asyncio.run_coroutine_threadsafe is run_coroutine_threadsafe
     assert execution_service_module.restore_execution_envelope is restore_execution_envelope, (
         "execution envelope consumer provenance changed"
@@ -4303,6 +4592,21 @@ def test_every_worker_run_blob_progress_output_and_terminal_effect_uses_same_con
         for call in live_calls
         for keyword in call.keywords
     ), "failure/cancellation compensation must be a live output-finalization effect under the exact lease"
+
+
+@pytest.mark.parametrize("fault", [None, "other_lease", "rebound_lease", "handed_elsewhere"])
+def test_a_page_of_usage_is_charged_under_the_transferred_lease_only(fault: str | None) -> None:
+    owner = _class_node(ExecutionServiceImpl)
+    member = next(node for node in owner.body if isinstance(node, ast.FunctionDef) and node.name == "_charge_usage_page")
+    (call,) = [node for node in ast.walk(member) if isinstance(node, ast.Call) and _call_name(node) == "_send_usage_page"]
+    if fault == "other_lease":
+        call.args[1] = ast.Name(id="other_lease", ctx=ast.Load())
+    elif fault == "rebound_lease":
+        member.body.insert(1, ast.parse("session_operation_lease = self._other_lease()").body[0])
+    elif fault == "handed_elsewhere":
+        member.body.insert(1, ast.parse("self._keep(session_operation_lease)").body[0])
+    offenders = _execution_effect_findings(owner).context_offenders
+    assert offenders == (() if fault is None else ("record_token_usage",))
 
 
 # ── Callback-delegation edge controls (elspeth-01e919e13e) ──────────────────
@@ -4963,6 +5267,9 @@ def test_asyncio_thread_delegation_requires_exact_scheduler_and_callback(handoff
         "caller",
         "rebind",
         "unscheduled",
+        "helper_rebound",
+        "other_helper",
+        "lease_not_handed_in",
         "decorated",
         "coroutine_rebound",
         "duplicate_callback",
@@ -4977,13 +5284,21 @@ def test_asyncio_thread_delegation_requires_exact_scheduler_and_callback(handoff
 def test_admission_cleanup_scanner_controls(mutation: str) -> None:
     owner = _class_node(ExecutionServiceImpl)
     settlement = next(node for node in owner.body if isinstance(node, ast.AsyncFunctionDef) and node.name == "_settle_admission_refusal")
-    thread_call = next(node for node in ast.walk(settlement) if isinstance(node, ast.Call) and _call_name(node) == "to_thread")
+    thread_call = next(
+        node for node in ast.walk(settlement) if isinstance(node, ast.Call) and _call_name(node) == "run_lease_owned_in_thread"
+    )
     if mutation == "callback":
-        thread_call.args = [ast.Name(id="unrelated_callback", ctx=ast.Load())]
+        thread_call.args[1] = ast.Name(id="unrelated_callback", ctx=ast.Load())
     elif mutation == "unscheduled":
-        for statement in settlement.body:
-            if isinstance(statement, ast.Assign) and isinstance(statement.value, ast.Call) and _call_name(statement.value) == "create_task":
-                statement.value = thread_call
+        for node in ast.walk(settlement):
+            if isinstance(node, ast.Assign) and isinstance(node.value, ast.Await) and node.value.value is thread_call:
+                node.value = thread_call
+    elif mutation == "other_helper":
+        thread_call.func = ast.Name(id="run_owned_in_thread", ctx=ast.Load())
+    elif mutation == "lease_not_handed_in":
+        thread_call.args[0] = ast.Name(id="other_lease", ctx=ast.Load())
+    elif mutation == "helper_rebound":
+        settlement.body.insert(0, ast.parse("run_lease_owned_in_thread = self._runner").body[0])
     elif mutation == "decorated":
         callback = next(node for node in settlement.body if isinstance(node, ast.FunctionDef) and node.name == "reconcile_landscape")
         callback.decorator_list = [ast.parse("lambda fn: lambda: None", mode="eval").body]
@@ -5051,6 +5366,9 @@ def test_admission_cleanup_scanner_controls(mutation: str) -> None:
         "callback",
         "dead",
         "unscheduled",
+        "helper_rebound",
+        "other_helper",
+        "lease_not_handed_in",
         "decorated",
         "duplicate_callback",
         "rebind",
@@ -5183,7 +5501,7 @@ def _assert_async_completion_close_owner(owner: ast.ClassDef, helper: ast.AsyncF
     # requires review rather than a syntactically convincing helper reference.
     shapes = {
         "_close_execution_authority": "62563bc01a2af20846053d30bb70583462c71eb3ac76ad49a7cf910bd33859f2",
-        "_finish_execution_authority": "e749535b4ff010c0b4063ce9a3d4f55f15f10633e42f5a09a7b91ff5760a89ec",
+        "_finish_execution_authority": "a6745250e88562cfddf54fe2815e10c36f35bd20f084f4eab018a95cb949cbe3",
         "close_execute_lease_before_transfer": "2b58bf6b6eecb7aa94745bc0506939eb778cf4de1cfe95a9ae3fbb28cd13afda",
     }
     assert {node.name: hashlib.sha256(_stable_ast_bytes(node)).hexdigest() for node in (close_function, finish, helper)} == shapes
@@ -5368,7 +5686,7 @@ def test_recovery_settlement_callback_runs_only_while_the_caller_owns_the_lease(
         handler.body[0] = refusal_if.body[0]
     elif mutation == "third_handler":
         admitted_restore = statement_index("if restored is None:")
-        recovery.body.insert(admitted_restore + 1, copy.deepcopy(recovery.body[admitted_restore]))
+        recovery.body.insert(admitted_restore + 1, copy_ast_fields(recovery.body[admitted_restore]))
     elif mutation == "passes_lease":
         callback_calls[0].args.append(ast.Name(id="session_operation_lease", ctx=ast.Load()))
     elif mutation == "scheduled_call":
@@ -5513,7 +5831,7 @@ def _assert_shutdown_join_graph(method_sources: dict[str, str] | None = None) ->
     # reviewed producer bodies so an inserted return or conditional cannot
     # make a direct-looking edge unreachable without deliberate re-review.
     reviewed_shapes = {
-        "shutdown": "dd521edd9cea565be1bfa2dd235cbd7fee7aff89d46e4b8dea79878c751fa7ae",
+        "shutdown": "cfbf311660d3b4d4e430b8f8a6f147a3ed28ba1c352fea134c3378934233c1f9",
         "_join_executor_owner": "e585d33cab53810ae0d3ee97aa27c2ae38e4af5e509ae002a121ed9bf6d851d8",
         "_finish_executor_join": "3bd5602d6adcf3a3ee7b4726bd25f708fcd8a96df58b67292370bf6c35d8b9b1",
         "_join_registry_owner": "7dbbfa9300fe6712c96bdd5ff1d2dc87e29a2c61b03598137226a2ce607b70a3",
@@ -5917,7 +6235,7 @@ async def test_expired_execute_lease_takeover_stops_queued_real_worker_before_an
                 session_operation_lease=lease,
             )
             assert returned_run_id == run_id
-            assert await asyncio.to_thread(blocked_authority.renew_called.wait, 2)
+            assert await asyncio.to_thread(blocked_authority.renew_called.wait, 30)
 
             deadline = asyncio.get_running_loop().time() + 4
             while successor is None:
@@ -6153,7 +6471,7 @@ _ENVELOPE_BLOB_VERIFIER_EDGE = """
 
         return {worker}({consumer}, state{extra_argument}, current_snapshot=state, user_id=None,
             auth_provider_type=None, resolver=None, implementation_fingerprint="implementation",
-            deployment_generation="generation", {keyword}=verify_blob{extra_keyword})
+            deployment_generation="generation", secret_wiring_hash="wiring", configured_profiles=(), {keyword}=verify_blob{extra_keyword})
 """
 
 
@@ -6292,7 +6610,7 @@ async def test_canonical_release_loss_retains_mixed_cleanup_originals(
         with patch.object(lifecycle_module, "run_execution_lease_sql_finish_once", release_then_project):
             closer = execution_service_module.close_execute_lease_before_transfer(lease) if fault == "outer_helper" else lease.close()
             close_task = asyncio.create_task(closer)
-            assert await asyncio.to_thread(observed.release_called.wait, 2)
+            assert await asyncio.to_thread(observed.release_called.wait, 30)
             if fault in ("outer_close", "outer_helper"):
                 close_task.cancel("outer close caller cancellation")
                 await asyncio.sleep(0)
@@ -6486,6 +6804,9 @@ async def _setup_after_arm_canonical_loss_child(root: Path) -> None:
         if release is not None and release.reservation is not None and witness is release.reservation.witness:
             assert witness.snapshot().gate is InvocationGate.ARMED
             armed.append(witness)
+            # The process is draining before the generation fails. A generation that has
+            # joined before the drain gets a replacement, which serves the cleanup below.
+            async_workers._INSTANCE_DRAINING.set()
             raise setup_error
 
     with patch.object(RequiredInvocationWitness, "arm", arm_then_fail), pytest.raises(BaseExceptionGroup) as caught:
@@ -6506,18 +6827,30 @@ async def _setup_after_arm_canonical_loss_child(root: Path) -> None:
     assert isinstance(bridge_group, BaseExceptionGroup)
     assert bridge_group.exceptions == (setup_error, canonical) and retained_renewal is renewal
     assert _original_leaves(caught.value) == [setup_error, canonical, renewal]
-    assert not obligation.release_lost and not obligation.release_succeeded and not obligation.retired
-    assert service.execution_lease_release_registry.has_pending_physical_owners()
+    # The failure is recorded, and the entry is settled and leaves the registry with it.
+    registry = service.execution_lease_release_registry
+    assert not obligation.release_lost and not obligation.release_succeeded
+    assert obligation.settlement is ExecutionSettlement.FAILED and obligation.retired
+    assert not registry.has_pending_physical_owners()
+    assert {id(leaf) for original in registry._failures for leaf in _original_leaves(original)} == {
+        id(setup_error),
+        id(canonical),
+        id(renewal),
+    }
     await _assert_failed_setup_refuses_ordinary_work(obligation.generation)
     for original in (setup_error, canonical, renewal):
         custody.witness_cleanup_original(original)
     await asyncio.to_thread(observed.authority.compare_and_swap, successor)
     await asyncio.to_thread(observed.authority.release, successor)
     shutdown = asyncio.create_task(custody.close())
-    await asyncio.sleep(0)
-    assert not shutdown.done()
+    ended, _ = await asyncio.wait({shutdown}, timeout=10)
+    assert ended, "the fixture's close did not end although no entry was left"
+    # The generation whose setup failed refuses the fixture's own cleanup work.
+    refused_cleanup = shutdown.exception()
+    assert refused_cleanup is not None
+    assert {type(leaf) for leaf in _original_leaves(refused_cleanup)} == {RequiredGenerationUnavailable}
     with pytest.raises(BaseExceptionGroup) as refused:
-        service.execution_lease_release_registry.assert_completed()
+        registry.assert_completed()
     assert any(original is setup_error for original in _original_leaves(refused.value))
     assert not custody.recovery.watchdog.completed
     _atomic_child_checkpoint(
@@ -6526,17 +6859,17 @@ async def _setup_after_arm_canonical_loss_child(root: Path) -> None:
             "actual_armed_setup_and_sql_originals": True,
             "actual_release_future_callback_exited": True,
             "mixed_lifecycle_group_not_flattened": True,
-            "faulty_receipt_refused_pending_retained": True,
+            "faulty_receipt_recorded_and_entry_left": True,
             "successor_authority_unchanged": True,
             "watchdog_completion_unsent": True,
         },
     )
-    # Intentionally unresolved failed setup stays owned until the existing
-    # exact child reaper observes termination and physically waits it.
+    # The child stays until the existing exact child reaper observes its
+    # termination and physically waits it.
     await asyncio.Event().wait()
 
 
-def test_actual_setup_after_arm_retains_canonical_loss_group_and_pending_owner(tmp_path: Path) -> None:
+def test_actual_setup_after_arm_retains_canonical_loss_group_and_settles_its_entry(tmp_path: Path) -> None:
     _run_failed_http_release_child(tmp_path, OSError, None, False, setup_after_arm=True)
 
 

@@ -71,3 +71,6 @@ sinks:
 
 landscape:
   url: sqlite:///examples/reference_join/runs/chained_audit.db
+
+payload_store:
+  base_path: examples/reference_join/runs/payloads/chained_audit

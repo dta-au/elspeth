@@ -21,6 +21,7 @@ from elspeth.plugins.infrastructure.run_mode_capabilities import (
     precheck_nonlive_plugin_names_from_raw,
 )
 from tests.fixtures.landscape import leader_coordination_token
+from tests.fixtures.run_payload_admission import reserve_run_payload
 
 
 def _settings_path(tmp_path: Path, *, mode: str, source_plugin: str = "csv", keyvault: bool = False) -> Path:
@@ -99,17 +100,23 @@ def test_validate_accepts_completed_source_without_writing_output(tmp_path: Path
     db = LandscapeDB.from_url(f"sqlite:///{tmp_path / 'landscape.db'}")
     try:
         factory = RecorderFactory(db)
-        factory.run_lifecycle.begin_run(config=raw, canonical_version="v1", run_id="run-does-not-exist")
+        factory.run_lifecycle.begin_run(
+            config=raw,
+            canonical_version="v1",
+            run_id="run-does-not-exist",
+            payload_admission=reserve_run_payload(db, tmp_path / "payloads", "run-does-not-exist"),
+        )
         factory.run_lifecycle.complete_run(RunStatus.COMPLETED, coordination_token=leader_coordination_token(factory, "run-does-not-exist"))
     finally:
         db.close()
 
+    before = {p.name: p.read_bytes() for p in (tmp_path / "payloads").iterdir()}
     result = CliRunner().invoke(app, ["--no-dotenv", "validate", "--settings", str(settings_path)])
 
     assert result.exit_code == 0, result.output
     assert "Pipeline configuration valid" in result.output
     assert not (tmp_path / "output.json").exists()
-    assert not (tmp_path / "payloads").exists()
+    assert {p.name: p.read_bytes() for p in (tmp_path / "payloads").iterdir()} == before
 
 
 @pytest.mark.parametrize("mode", ["replay", "verify"])
@@ -230,7 +237,12 @@ def test_cli_file_backed_settings_use_admitted_source_content(tmp_path: Path, mo
     db = LandscapeDB.from_url(f"sqlite:///{tmp_path / 'landscape.db'}")
     try:
         lifecycle = RecorderFactory(db).run_lifecycle
-        lifecycle.begin_run(config=source_settings, canonical_version="v1", run_id="source-run")
+        lifecycle.begin_run(
+            config=source_settings,
+            canonical_version="v1",
+            run_id="source-run",
+            payload_admission=reserve_run_payload(db, tmp_path / "payloads", "source-run"),
+        )
         lifecycle.complete_run(RunStatus.COMPLETED, coordination_token=leader_coordination_token(RecorderFactory(db), "source-run"))
     finally:
         db.close()
@@ -297,7 +309,12 @@ def test_supported_mode_reaches_constructor_only_after_cli_admission(tmp_path: P
     db = LandscapeDB.from_url(f"sqlite:///{tmp_path / 'landscape.db'}")
     try:
         factory = RecorderFactory(db)
-        factory.run_lifecycle.begin_run(config={}, canonical_version="v1", run_id="source-run")
+        factory.run_lifecycle.begin_run(
+            config={},
+            canonical_version="v1",
+            run_id="source-run",
+            payload_admission=reserve_run_payload(db, tmp_path / "payloads", "source-run"),
+        )
         factory.run_lifecycle.complete_run(
             RunStatus.COMPLETED,
             coordination_token=leader_coordination_token(factory, "source-run"),
@@ -336,7 +353,12 @@ def test_programmatic_bootstrap_uses_filtered_registry_with_valid_source(tmp_pat
     db = LandscapeDB.from_url(f"sqlite:///{tmp_path / 'landscape.db'}")
     try:
         factory = RecorderFactory(db)
-        factory.run_lifecycle.begin_run(config={}, canonical_version="v1", run_id="source-run")
+        factory.run_lifecycle.begin_run(
+            config={},
+            canonical_version="v1",
+            run_id="source-run",
+            payload_admission=reserve_run_payload(db, tmp_path / "payloads", "source-run"),
+        )
         factory.run_lifecycle.complete_run(
             RunStatus.COMPLETED,
             coordination_token=leader_coordination_token(factory, "source-run"),
@@ -359,7 +381,8 @@ def test_programmatic_bootstrap_uses_filtered_registry_with_valid_source(tmp_pat
     construct.assert_called_once()
 
 
-def test_resume_refuses_persisted_replay_run_before_secrets_or_plugins(tmp_path: Path) -> None:
+@pytest.mark.parametrize("flags", [[], ["--execute"]], ids=["dry-run", "execute"])
+def test_resume_refuses_persisted_replay_run_before_secrets_or_plugins(tmp_path: Path, flags: list[str]) -> None:
     settings_path = _settings_path(tmp_path, mode="live")
     db = LandscapeDB.from_url(f"sqlite:///{tmp_path / 'landscape.db'}")
     try:
@@ -379,7 +402,7 @@ def test_resume_refuses_persisted_replay_run_before_secrets_or_plugins(tmp_path:
         patch("elspeth.cli.load_settings", side_effect=AssertionError("plugin import")) as loader,
         patch("elspeth.cli._instantiate_plugins_for_runtime_preflight", side_effect=AssertionError("constructor")) as construct,
     ):
-        result = CliRunner().invoke(app, ["--no-dotenv", "resume", "replay-attempt", "--settings", str(settings_path), "--execute"])
+        result = CliRunner().invoke(app, ["--no-dotenv", "resume", "replay-attempt", "--settings", str(settings_path), *flags])
     assert result.exit_code == 1, result.output
     assert "Cannot resume replay run" in result.output
     secrets.assert_not_called()
@@ -388,7 +411,10 @@ def test_resume_refuses_persisted_replay_run_before_secrets_or_plugins(tmp_path:
 
 
 @pytest.mark.parametrize("authority", ["uppercase_yaml", "mixed_case_env"])
-def test_resume_refuses_case_variant_nonlive_mode_before_secrets(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, authority: str) -> None:
+@pytest.mark.parametrize("flags", [[], ["--execute"]], ids=["dry-run", "execute"])
+def test_resume_refuses_case_variant_nonlive_mode_before_secrets(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, authority: str, flags: list[str]
+) -> None:
     settings_path = _settings_path(tmp_path, mode="replay" if authority == "uppercase_yaml" else "live", keyvault=True)
     if authority == "uppercase_yaml":
         raw = yaml.safe_load(settings_path.read_text())
@@ -397,7 +423,7 @@ def test_resume_refuses_case_variant_nonlive_mode_before_secrets(tmp_path: Path,
     else:
         monkeypatch.setenv("ELSPETH_run_mode", "replay")
     with patch("elspeth.cli.load_secrets_from_config", side_effect=AssertionError("Key Vault contacted")) as secrets:
-        result = CliRunner().invoke(app, ["--no-dotenv", "resume", "run-id", "--settings", str(settings_path), "--execute"])
+        result = CliRunner().invoke(app, ["--no-dotenv", "resume", "run-id", "--settings", str(settings_path), *flags])
 
     assert result.exit_code == 1, result.output
     assert "run_mode" in result.output or "cannot be resumed" in result.output

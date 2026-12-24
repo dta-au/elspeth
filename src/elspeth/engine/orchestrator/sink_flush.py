@@ -14,7 +14,7 @@ Dependencies held by the coordinator:
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from typing import TYPE_CHECKING
 
 from elspeth.contracts.coordination import CoordinationToken
@@ -128,6 +128,39 @@ class SinkFlushCoordinator:
         self._checkpoints = checkpoints
         self._clock = clock
 
+    @staticmethod
+    def _open_writes_first(
+        factory: RecorderFactory,
+        run_id: str,
+        pending_tokens: PendingTokenMap,
+    ) -> Iterator[tuple[str, list[tuple[TokenInfo, PendingOutcome | None]]]]:
+        """Yield the rows of each write a cut left open, then every sink's remaining rows.
+
+        The writes to one output form a chain, and only this thread finishes
+        them. New rows reserved behind an open write would wait for work that
+        comes later in this same flush, so each open write goes first, with
+        exactly the rows it was reserved for. An open fallback write is
+        finished by writing the rows of the output that refused them.
+
+        The caller writes the yielded rows before it asks for the next item,
+        so they leave ``pending_tokens`` only once they are written.
+        """
+        if any(pending_tokens.values()):
+            open_effects = factory.execution.sink_effects.get_open_pipeline_effects(run_id)
+            if open_effects:
+                sink_name_by_token = {token.token_id: name for name, pairs in pending_tokens.items() for token, _pending in pairs}
+                for effect in open_effects:
+                    token_ids = {member.token_id for member in factory.execution.sink_effects.get_members(effect.effect_id)}
+                    if not token_ids <= sink_name_by_token.keys():
+                        # Not all of its rows are here, so it cannot be finished
+                        # now. The write that meets it below refuses by name.
+                        continue
+                    [sink_name] = {sink_name_by_token[token_id] for token_id in token_ids}
+                    pairs = pending_tokens[sink_name]
+                    yield sink_name, [pair for pair in pairs if pair[0].token_id in token_ids]
+                    pairs[:] = [pair for pair in pairs if pair[0].token_id not in token_ids]
+        yield from pending_tokens.items()
+
     def write_pending_to_sinks(
         self,
         factory: RecorderFactory,
@@ -214,13 +247,7 @@ class SinkFlushCoordinator:
         step = sink_step
         total_diversions = DiversionCounts()
 
-        def consume_group(
-            live_pairs: list[tuple[TokenInfo, PendingOutcome | None]], group_pairs: list[tuple[TokenInfo, PendingOutcome | None]]
-        ) -> None:
-            consumed_pair_ids = {id(pair) for pair in group_pairs}
-            live_pairs[:] = [pair for pair in live_pairs if id(pair) not in consumed_pair_ids]
-
-        for sink_name, token_outcome_pairs in pending_tokens.items():
+        for sink_name, token_outcome_pairs in self._open_writes_first(factory, run_id, pending_tokens):
             if not token_outcome_pairs:
                 continue
             if sink_name not in config.sinks:
@@ -258,83 +285,102 @@ class SinkFlushCoordinator:
                         f"created a DIVERT edge in from_plugin_instances()."
                     ) from exc
 
-            # Group tokens by pending_outcome for separate write() calls
-            # (sink_executor.write() takes a single PendingOutcome for all tokens in a batch)
-            # PendingOutcome carries error_hash for QUARANTINED tokens
-            def pending_sort_key(pair: tuple[TokenInfo, PendingOutcome | None]) -> tuple[bool, str, str, str]:
+            # Group tokens by (outcome, path) for separate write() calls: the
+            # counter reconciliation after a write is defined per pair, and the
+            # pairs are a small fixed set. The error reference is NOT part of
+            # the key. It differs per row whenever the message names a line or
+            # a position, and each group becomes one durable sink effect, so
+            # grouping by it made the number of effects grow with the number
+            # of distinct messages. It travels per token instead, like
+            # join_group_id. The sort is stable, so rows keep intake order
+            # within a group.
+            def pending_sort_key(pair: tuple[TokenInfo, PendingOutcome | None]) -> tuple[bool, str, str]:
                 pending = pair[1]
                 if pending is None:
-                    return (True, "", "", "")  # None sorts last
+                    return (True, "", "")  # None sorts last
                 outcome_value = pending.outcome.value if pending.outcome is not None else ""
-                return (False, outcome_value, pending.path.value, pending.error_hash or "")
+                return (False, outcome_value, pending.path.value)
 
             sorted_pairs = sorted(token_outcome_pairs, key=pending_sort_key)
 
-            for _group_key, group in groupby(sorted_pairs, key=pending_sort_key):
-                group_pairs = list(group)
-                pending_outcome = group_pairs[0][1]
-                group_tokens = [token for token, _pending in group_pairs]
-                join_group_id_by_token = {
-                    token.token_id: (pending.join_group_id if pending is not None else None) for token, pending in group_pairs
-                }
-                # Every queued token carries a durable PENDING_SINK handoff
-                # (``_route_to_sink`` refuses one without): drain outputs,
-                # barrier completions (aggregation flushes and coalesce
-                # merges, intake or out-of-claim) and fenced source-quarantine
-                # ingests all park before they reach here. So every written
-                # batch with a pending outcome terminalizes its scheduler rows.
-                terminalize_scheduler = pending_outcome is not None
-                # Compose the two independent post-sink lifecycles here
-                # (elspeth-107a29d02e): checkpoint progress (from the factory) and,
-                # only when this grouped batch carries a durable scheduler
-                # PENDING_SINK handoff, batched scheduler terminalization. Each keeps
-                # its own flush boundary; the composite preserves the pre-split order
-                # (checkpoint-progress before terminalization).
-                after_sink_callbacks: list[CheckpointAfterSinkCallback] = []
-                if on_token_written_factory is not None:
-                    after_sink_callbacks.append(on_token_written_factory(sink_node_id))
-                if terminalize_scheduler and scheduler_terminalizer is not None:
-                    after_sink_callbacks.append(_SchedulerTerminalizationCallback(scheduler_terminalizer))
-                on_token_written: CheckpointAfterSinkCallback | None = (
-                    _CompositeAfterSinkCallback(tuple(after_sink_callbacks)) if after_sink_callbacks else None
-                )
-                failsink_effect_mode = None
-                if failsink_config_name is not None:
-                    failsink_effect_mode = effect_modes[failsink_config_name]
-                with self._span_factory.sink_span(
-                    sink_name,
-                    node_id=sink_node_id,
-                    token_ids=tuple(token.token_id for token in group_tokens),
-                    run_id=run_id,
-                ):
-                    _, diversion_counts = sink_executor.write(
-                        sink=sink,
-                        tokens=group_tokens,
-                        ctx=ctx,
-                        step_in_pipeline=step,
+            consumed_count = 0
+            try:
+                for _group_key, group in groupby(sorted_pairs, key=pending_sort_key):
+                    group_pairs = list(group)
+                    pending_outcome = group_pairs[0][1]
+                    group_tokens = [token for token, _pending in group_pairs]
+                    join_group_id_by_token = {
+                        token.token_id: (pending.join_group_id if pending is not None else None) for token, pending in group_pairs
+                    }
+                    error_hash_by_token = {
+                        token.token_id: (pending.error_hash if pending is not None else None) for token, pending in group_pairs
+                    }
+                    # Every queued token carries a durable PENDING_SINK handoff
+                    # (``_route_to_sink`` refuses one without): drain outputs,
+                    # barrier completions (aggregation flushes and coalesce
+                    # merges, intake or out-of-claim) and fenced source-quarantine
+                    # ingests all park before they reach here. So every written
+                    # batch with a pending outcome terminalizes its scheduler rows.
+                    terminalize_scheduler = pending_outcome is not None
+                    # Compose the two independent post-sink lifecycles here
+                    # (elspeth-107a29d02e): checkpoint progress (from the factory) and,
+                    # only when this grouped batch carries a durable scheduler
+                    # PENDING_SINK handoff, batched scheduler terminalization. Each keeps
+                    # its own flush boundary; the composite preserves the pre-split order
+                    # (checkpoint-progress before terminalization).
+                    after_sink_callbacks: list[CheckpointAfterSinkCallback] = []
+                    if on_token_written_factory is not None:
+                        after_sink_callbacks.append(on_token_written_factory(sink_node_id))
+                    if terminalize_scheduler and scheduler_terminalizer is not None:
+                        after_sink_callbacks.append(_SchedulerTerminalizationCallback(scheduler_terminalizer))
+                    on_token_written: CheckpointAfterSinkCallback | None = (
+                        _CompositeAfterSinkCallback(tuple(after_sink_callbacks)) if after_sink_callbacks else None
+                    )
+                    failsink_effect_mode = None
+                    if failsink_config_name is not None:
+                        failsink_effect_mode = effect_modes[failsink_config_name]
+                    with self._span_factory.sink_span(
+                        sink_name,
+                        node_id=sink_node_id,
+                        token_ids=tuple(token.token_id for token in group_tokens),
+                        run_id=run_id,
+                    ):
+                        _, diversion_counts = sink_executor.write(
+                            sink=sink,
+                            tokens=group_tokens,
+                            ctx=ctx,
+                            step_in_pipeline=step,
+                            sink_name=sink_name,
+                            pending_outcome=pending_outcome,
+                            join_group_id_by_token=join_group_id_by_token,
+                            error_hash_by_token=error_hash_by_token,
+                            effect_mode=effect_modes[sink_name],
+                            failsink=failsink,
+                            failsink_name=failsink_config_name,
+                            failsink_effect_mode=failsink_effect_mode,
+                            failsink_edge_id=failsink_edge_id,
+                            on_token_written=on_token_written,
+                        )
+                    if on_token_written is not None:
+                        on_token_written.flush()
+                    consumed_count += len(group_pairs)
+                    reconcile_sink_write_diversions(
+                        counters=counters,
                         sink_name=sink_name,
                         pending_outcome=pending_outcome,
-                        join_group_id_by_token=join_group_id_by_token,
-                        effect_mode=effect_modes[sink_name],
-                        failsink=failsink,
-                        failsink_name=failsink_config_name,
-                        failsink_effect_mode=failsink_effect_mode,
-                        failsink_edge_id=failsink_edge_id,
-                        on_token_written=on_token_written,
+                        diversions=diversion_counts,
                     )
-                if on_token_written is not None:
-                    on_token_written.flush()
-                consume_group(token_outcome_pairs, group_pairs)
-                reconcile_sink_write_diversions(
-                    counters=counters,
-                    sink_name=sink_name,
-                    pending_outcome=pending_outcome,
-                    diversion_count=diversion_counts.total,
-                )
-                total_diversions = DiversionCounts(
-                    failsink_mode=total_diversions.failsink_mode + diversion_counts.failsink_mode,
-                    discard_mode=total_diversions.discard_mode + diversion_counts.discard_mode,
-                )
+                    total_diversions = DiversionCounts(
+                        failsink_mode=total_diversions.failsink_mode + diversion_counts.failsink_mode,
+                        discard_mode=total_diversions.discard_mode + diversion_counts.discard_mode,
+                    )
+            finally:
+                if consumed_count == len(sorted_pairs):
+                    del token_outcome_pairs[:consumed_count]
+                elif consumed_count:
+                    # Preserve intake order among the unwritten groups on failure.
+                    consumed_ids = {id(pair) for pair in sorted_pairs[:consumed_count]}
+                    token_outcome_pairs[:] = [pair for pair in token_outcome_pairs if id(pair) not in consumed_ids]
 
         return total_diversions
 

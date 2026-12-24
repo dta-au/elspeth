@@ -41,18 +41,25 @@ from sqlalchemy import update
 
 from elspeth.contracts import Checkpoint, RunStatus
 from elspeth.contracts.checkpoint import ResumeRefusalCause
+from elspeth.contracts.config.runtime import RuntimeRateLimitConfig
+from elspeth.contracts.enums import RunMode
 from elspeth.contracts.errors import OrchestrationInvariantError
 from elspeth.contracts.hashing import CANONICAL_VERSION
+from elspeth.contracts.rate_limit import NO_RATE_LIMIT_REGISTRY, RateLimitPolicy
 from elspeth.core.checkpoint.manager import CheckpointCorruptionError
 from elspeth.core.checkpoint.recovery import NonResumableRunError, RecoveryManager, check_run_status_resumable
+from elspeth.core.config import RateLimitSettings
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.schema import runs_table
+from elspeth.core.rate_limit import RateLimitRegistry
+from elspeth.engine.orchestrator import Orchestrator
 from elspeth.engine.orchestrator.resume import ResumeCoordinator
 from elspeth.engine.spans import SpanFactory
 from tests.fixtures.audit_hashing import fake_sha256
 from tests.fixtures.landscape import make_landscape_db
 from tests.fixtures.stores import MockPayloadStore
-from tests.helpers.run_coordination import register_run_leader
+from tests.helpers.checkpoint import current_run_manifest_json
+from tests.helpers.run_coordination import make_worker_settings, register_run_leader
 
 
 @pytest.fixture
@@ -60,7 +67,7 @@ def db() -> LandscapeDB:
     return make_landscape_db()
 
 
-def _insert_run(db: LandscapeDB, run_id: str, *, status: RunStatus | str) -> None:
+def _insert_run(db: LandscapeDB, run_id: str, *, status: RunStatus | str, policy: RateLimitPolicy = NO_RATE_LIMIT_REGISTRY) -> None:
     with db.write_connection() as conn:
         conn.execute(
             runs_table.insert().values(
@@ -68,7 +75,9 @@ def _insert_run(db: LandscapeDB, run_id: str, *, status: RunStatus | str) -> Non
                 started_at=datetime.now(UTC),
                 config_hash=fake_sha256("cfg"),
                 settings_json="{}",
+                rate_limit_policy_json=policy.to_json(),
                 canonical_version=CANONICAL_VERSION,
+                runtime_val_manifest_json=current_run_manifest_json(),
                 status=status,
                 openrouter_catalog_sha256="0" * 64,
                 openrouter_catalog_source="bundled",
@@ -269,6 +278,71 @@ class TestCheckRunStatusResumable:
 
 
 class TestResumeEntryGuard:
+    def test_injected_policy_guard_precedes_checkpoint_and_seat_changes(self, db: LandscapeDB) -> None:
+        run_id = "run-operator-cap"
+        original = RuntimeRateLimitConfig.from_settings(RateLimitSettings())
+        capped = RuntimeRateLimitConfig.from_settings(RateLimitSettings(default_limiter_wait_seconds=1.5))
+        _insert_run(db, run_id, status=RunStatus.FAILED, policy=RateLimitRegistry(original).policy())
+        config = cast(Any, SimpleNamespace(config={}))
+        point = _resume_point_for(run_id)
+        changed = Orchestrator(db, rate_limit_registry=RateLimitRegistry(capped))._resume_coordinator
+        with (
+            patch.object(changed, "_acquire_resume_leadership") as acquire,
+            pytest.raises(NonResumableRunError, match="rate limit policy") as refused,
+        ):
+            changed.resume(point, config, cast(Any, None), payload_store=MockPayloadStore(), check_coordination_latch=None, stop_cause=None)
+        assert refused.value.cause is ResumeRefusalCause.RATE_LIMIT_POLICY_CHANGED
+        acquire.assert_not_called()
+        assert _run_status_of(db, run_id) == RunStatus.FAILED
+
+        # The same pipeline under an independently rebuilt matching registry reaches the checkpoint check.
+        matching = Orchestrator(db, rate_limit_registry=RateLimitRegistry(original))._resume_coordinator
+        with pytest.raises(OrchestrationInvariantError, match="CheckpointManager is required"):
+            matching.resume(
+                point, config, cast(Any, None), payload_store=MockPayloadStore(), check_coordination_latch=None, stop_cause=None
+            )
+
+    @pytest.mark.parametrize("mode", [RunMode.REPLAY, RunMode.VERIFY])
+    @pytest.mark.parametrize("agree", [True, False], ids=["nonlive", "conflicting-settings"])
+    def test_requested_nonlive_mode_refused_on_live_run(self, db: LandscapeDB, mode: RunMode, agree: bool) -> None:
+        _insert_run(db, "attempt", status=RunStatus.FAILED)
+        coordinator, checkpoints = _coordinator(db)
+        config = SimpleNamespace(config={"run_mode": mode.value, "replay_from": "source"})
+        settings = make_worker_settings(mode if agree else RunMode.LIVE)
+        with pytest.raises(OrchestrationInvariantError, match="Resume requires live mode" if agree else "disagree"):
+            coordinator.resume(
+                _resume_point_for("attempt"),
+                cast(Any, config),
+                cast(Any, None),
+                payload_store=MockPayloadStore(),
+                settings=settings,
+                check_coordination_latch=None,
+                stop_cause=None,
+            )
+        assert checkpoints.rebase_calls == []
+
+    @pytest.mark.parametrize("mode", [RunMode.REPLAY, RunMode.VERIFY])
+    def test_stored_nonlive_run_refused_before_checkpoint_work(self, db: LandscapeDB, mode: RunMode) -> None:
+        _insert_run(db, "source", status=RunStatus.COMPLETED)
+        _insert_run(db, "attempt", status=RunStatus.FAILED)
+        with db.write_connection() as conn:
+            conn.execute(
+                update(runs_table).where(runs_table.c.run_id == "attempt").values(run_mode=mode.value, replay_from_run_id="source")
+            )
+        coordinator, checkpoints = _coordinator(db)
+
+        with pytest.raises(OrchestrationInvariantError, match=f"Cannot resume {mode.value} run"):
+            coordinator.resume(
+                _resume_point_for("attempt"),
+                cast(Any, None),
+                cast(Any, None),
+                payload_store=MockPayloadStore(),
+                check_coordination_latch=None,
+                stop_cause=None,
+            )
+
+        assert checkpoints.rebase_calls == []
+
     @pytest.mark.parametrize("stale_format", [False, True])
     def test_advisory_refuses_old_version_before_checkpoint_format(self, db: LandscapeDB, stale_format: bool) -> None:
         run_id = "run-advisory-canonical-version"
@@ -296,9 +370,11 @@ class TestResumeEntryGuard:
         with pytest.raises(NonResumableRunError, match="canonical version") as exc_info:
             coordinator.resume(
                 _resume_point_for(run_id),
-                cast(Any, None),
+                cast(Any, SimpleNamespace(config={})),
                 cast(Any, None),
                 payload_store=MockPayloadStore(),
+                check_coordination_latch=None,
+                stop_cause=None,
             )
 
         assert exc_info.value.cause.value == "canonical_version_changed"
@@ -329,9 +405,11 @@ class TestResumeEntryGuard:
         with pytest.raises(NonResumableRunError, match=r"in progress under live leader") as exc_info:
             coordinator.resume(
                 _resume_point_for("run-running"),
-                cast(Any, None),
+                cast(Any, SimpleNamespace(config={})),
                 cast(Any, None),
                 payload_store=MockPayloadStore(),
+                check_coordination_latch=None,
+                stop_cause=None,
             )
 
         assert exc_info.value.run_id == "run-running"
@@ -364,9 +442,11 @@ class TestResumeEntryGuard:
         with pytest.raises(NonResumableRunError, match=r"in progress under live leader") as exc_info:
             coordinator.resume(
                 _resume_point_for("run-live-leader"),
-                cast(Any, None),
+                cast(Any, SimpleNamespace(config={})),
                 cast(Any, None),
                 payload_store=MockPayloadStore(),
+                check_coordination_latch=None,
+                stop_cause=None,
             )
 
         assert leader_id in exc_info.value.reason
@@ -422,9 +502,11 @@ class TestResumeEntryGuard:
         with pytest.raises(OrchestrationInvariantError, match="CheckpointManager is required"):
             coordinator.resume(
                 _resume_point_for("run-dead-leader"),
-                cast(Any, None),
+                cast(Any, SimpleNamespace(config={})),
                 cast(Any, None),
                 payload_store=MockPayloadStore(),
+                check_coordination_latch=None,
+                stop_cause=None,
             )
 
         # Admission confirmed by exception TYPE (refusals raise
@@ -439,9 +521,11 @@ class TestResumeEntryGuard:
         with pytest.raises(NonResumableRunError, match=r"Run run-gone not found") as exc_info:
             coordinator.resume(
                 _resume_point_for("run-gone"),
-                cast(Any, None),
+                cast(Any, SimpleNamespace(config={})),
                 cast(Any, None),
                 payload_store=MockPayloadStore(),
+                check_coordination_latch=None,
+                stop_cause=None,
             )
 
         assert exc_info.value.run_id == "run-gone"
@@ -471,9 +555,11 @@ class TestResumeEntryGuard:
         with pytest.raises(NonResumableRunError, match=r"Run is terminal") as exc_info:
             coordinator.resume(
                 _resume_point_for(run_id),
-                cast(Any, None),
+                cast(Any, SimpleNamespace(config={})),
                 cast(Any, None),
                 payload_store=MockPayloadStore(),
+                check_coordination_latch=None,
+                stop_cause=None,
             )
 
         assert exc_info.value.run_id == run_id
@@ -492,9 +578,11 @@ class TestResumeEntryGuard:
         with pytest.raises(OrchestrationInvariantError, match="CheckpointManager is required"):
             coordinator.resume(
                 _resume_point_for(run_id),
-                cast(Any, None),
+                cast(Any, SimpleNamespace(config={})),
                 cast(Any, None),
                 payload_store=MockPayloadStore(),
+                check_coordination_latch=None,
+                stop_cause=None,
             )
 
         # Admission proven by exception TYPE (refusals raise
@@ -534,9 +622,11 @@ class TestResumeCheckpointCurrencyGuard:
         ):
             coordinator.resume(
                 _full_resume_point(run_id, topology_hash=topology_hash),
-                cast(Any, object()),
+                cast(Any, SimpleNamespace(config={})),
                 graph,
                 payload_store=MockPayloadStore(),
+                check_coordination_latch=None,
+                stop_cause=None,
             )
 
         assert exc_info.value.cause is ResumeRefusalCause.UNCERTAIN_REMOTE_EFFECT
@@ -550,9 +640,11 @@ class TestResumeCheckpointCurrencyGuard:
         with pytest.raises(NonResumableRunError, match=r"no checkpoint") as exc_info:
             coordinator.resume(
                 _full_resume_point("run-no-cp"),
-                cast(Any, None),
+                cast(Any, SimpleNamespace(config={})),
                 cast(Any, None),
                 payload_store=MockPayloadStore(),
+                check_coordination_latch=None,
+                stop_cause=None,
             )
 
         assert exc_info.value.run_id == "run-no-cp"
@@ -570,9 +662,11 @@ class TestResumeCheckpointCurrencyGuard:
         with pytest.raises(NonResumableRunError, match=r"not the run's latest resume point") as exc_info:
             coordinator.resume(
                 _full_resume_point("run-stale-id", checkpoint_id="cp-old", sequence_number=9),
-                cast(Any, None),
+                cast(Any, SimpleNamespace(config={})),
                 cast(Any, None),
                 payload_store=MockPayloadStore(),
+                check_coordination_latch=None,
+                stop_cause=None,
             )
 
         assert "cp-old" in exc_info.value.reason
@@ -596,9 +690,11 @@ class TestResumeCheckpointCurrencyGuard:
         with pytest.raises(NonResumableRunError, match=r"not the run's latest resume point") as exc_info:
             coordinator.resume(
                 _full_resume_point("run-stale-seq", checkpoint_id="cp-1", sequence_number=7),
-                cast(Any, None),
+                cast(Any, SimpleNamespace(config={})),
                 cast(Any, None),
                 payload_store=MockPayloadStore(),
+                check_coordination_latch=None,
+                stop_cause=None,
             )
         assert exc_info.value.cause is ResumeRefusalCause.CHECKPOINT_NOT_LATEST
 
@@ -630,6 +726,8 @@ class TestResumeCheckpointCurrencyGuard:
                 cast(Any, config),
                 cast(Any, graph),
                 payload_store=MockPayloadStore(),
+                check_coordination_latch=None,
+                stop_cause=None,
             )
 
         assert exc_info.value.run_id == "run-topo-drift"
@@ -664,6 +762,8 @@ class TestResumeCheckpointCurrencyGuard:
                 cast(Any, config),
                 cast(Any, graph),
                 payload_store=MockPayloadStore(),
+                check_coordination_latch=None,
+                stop_cause=None,
             )
 
         assert exc_info.value.run_id == "run-stored-topo-drift"
@@ -698,6 +798,8 @@ class TestResumeCheckpointCurrencyGuard:
                 cast(Any, config),
                 cast(Any, graph),
                 payload_store=MockPayloadStore(),
+                check_coordination_latch=None,
+                stop_cause=None,
             )
 
         assert exc_info.value.cause is ResumeRefusalCause.PLUGIN_IMPLEMENTATION_CHANGED

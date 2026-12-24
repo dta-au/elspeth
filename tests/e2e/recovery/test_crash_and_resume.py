@@ -38,6 +38,7 @@ from elspeth.contracts.contract_records import ContractAuditRecord
 from elspeth.contracts.diversion import SinkWriteResult
 from elspeth.contracts.errors import GracefulShutdownError, IncompleteSourceResumeError
 from elspeth.contracts.hashing import CANONICAL_VERSION
+from elspeth.contracts.rate_limit import NO_RATE_LIMIT_REGISTRY
 from elspeth.contracts.schema_contract import FieldContract, SchemaContract
 from elspeth.contracts.types import NodeID, SinkName
 from elspeth.core.checkpoint import CheckpointManager, RecoveryManager
@@ -54,6 +55,9 @@ from elspeth.core.landscape.schema import (
     tokens_table,
     transform_errors_table,
 )
+from elspeth.core.payload_ledger.dependencies import PayloadDependencyPlan
+from elspeth.core.payload_ledger.provisioning import require_ready_payload_root
+from elspeth.core.payload_ledger.runtime import RunPayloadStore
 from elspeth.core.payload_store import FilesystemPayloadStore
 from elspeth.engine.orchestrator import Orchestrator, PipelineConfig
 from elspeth.plugins.infrastructure.base import BaseTransform
@@ -70,7 +74,7 @@ from tests.fixtures.base_classes import (
 )
 from tests.fixtures.factories import wire_transforms
 from tests.fixtures.landscape import insert_crashed_leader_seat, leader_coordination_token, make_factory
-from tests.helpers.checkpoint import create_checkpoint
+from tests.helpers.checkpoint import create_checkpoint, current_run_manifest_json
 
 # ---------------------------------------------------------------------------
 # Shared helpers
@@ -483,27 +487,35 @@ def _start_interrupted_multi_source_run(tmp_path: Path) -> _MultiSourceResumeCon
 
 def _append_crashed_refund_row(ctx: _MultiSourceResumeContext) -> str:
     """Simulate hard kill after source row persistence but before token creation."""
-    factory = RecorderFactory(ctx.db, payload_store=ctx.payload_store)
-    seed_authority = factory.run_coordination.acquire_run_leadership(
+    binding = require_ready_payload_root(ctx.db, ctx.payload_store.base_path)
+    coordination = RecorderFactory(ctx.db).run_coordination
+    seed_authority = coordination.acquire_run_leadership(
         run_id=ctx.run_id,
         worker_id="legacy-source-row-seeder",
         window_seconds=300,
         entry_point="resume",
+        payload_binding=binding,
     )
-    row, token = factory.data_flow.create_row_with_token(
-        coordination_token=seed_authority,
-        source_node_id=ctx.refunds_source_node_id,
-        row_index=3,
-        data={"refund_id": "R-2", "amount": 45},
-        source_row_index=1,
-        ingest_sequence=3,
-    )
-    # Manufacture the legacy interrupted-ingest image; the live source verb
-    # now always creates its initial token atomically with the row.
-    with ctx.db.engine.begin() as conn:
-        removed = conn.execute(tokens_table.delete().where(tokens_table.c.token_id == token.token_id))
-        assert removed.rowcount == 1
-    factory.run_coordination.release_seat(token=seed_authority)
+    try:
+        store = RunPayloadStore.resume(
+            ctx.db, binding=binding, token=seed_authority, dependencies=PayloadDependencyPlan.from_graph(ctx.graph)
+        )
+        factory = RecorderFactory(ctx.db, payload_store=store)
+        row, token = factory.data_flow.create_row_with_token(
+            coordination_token=seed_authority,
+            source_node_id=ctx.refunds_source_node_id,
+            row_index=3,
+            data={"refund_id": "R-2", "amount": 45},
+            source_row_index=1,
+            ingest_sequence=3,
+        )
+        # Manufacture the legacy interrupted-ingest image; the live source verb
+        # now always creates its initial token atomically with the row.
+        with ctx.db.engine.begin() as conn:
+            removed = conn.execute(tokens_table.delete().where(tokens_table.c.token_id == token.token_id))
+            assert removed.rowcount == 1
+    finally:
+        coordination.release_seat(token=seed_authority)
     return row.row_id
 
 
@@ -830,7 +842,9 @@ class TestCheckpointRecovery:
                     started_at=now,
                     config_hash=fake_sha256("test"),
                     settings_json="{}",
+                    rate_limit_policy_json=NO_RATE_LIMIT_REGISTRY.to_json(),
                     canonical_version=CANONICAL_VERSION,
+                    runtime_val_manifest_json=current_run_manifest_json(),
                     status=RunStatus.FAILED,
                     source_schema_json=source_schema_json,
                     openrouter_catalog_sha256="0" * 64,

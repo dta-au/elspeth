@@ -13,10 +13,12 @@ import pytest
 from sqlalchemy import select
 
 from elspeth.contracts.composer_interpretation import InterpretationChoice, InterpretationKind
+from elspeth.contracts.composer_messages import SystemMessage, ToolResultMessage, UserMessage, lower_for_provider
+from elspeth.contracts.composer_result_origin import ToolResultOrigin, ToolResultVariant
 from elspeth.contracts.prompt_guard import (
-    PROMPT_GUARD_TRUST_KEY,
     PromptGuardCall,
     PromptGuardCallResult,
+    PromptGuardContentPart,
     PromptGuardDecision,
     PromptGuardRequest,
     PromptGuardTrust,
@@ -25,7 +27,6 @@ from elspeth.web.catalog.protocol import CatalogService
 from elspeth.web.composer import provider_gateway
 from elspeth.web.composer import service as service_module
 from elspeth.web.composer.audit import BufferingRecorder
-from elspeth.web.composer.graph_recovery import GraphRecoveryContext
 from elspeth.web.composer.prompt_guard import PromptGuardMount, PromptGuardRefused, enforce_prompt_guard, prompt_guard_user_scope
 from elspeth.web.composer.provider_quota import ProviderInvocationFamily
 from elspeth.web.composer.service import ComposerServiceImpl
@@ -97,6 +98,7 @@ async def test_denied_physical_invocation_never_admits_or_enters_sdk(invocation,
         return object()
 
     monkeypatch.setattr(litellm, "acompletion", completion)
+    projection = lower_for_provider([UserMessage("Compare the two neutral columns.", user_authored=True)])
     with pytest.raises(PromptGuardRefused):
         await provider_gateway._litellm_acompletion(
             provider_custody=custody,
@@ -105,7 +107,8 @@ async def test_denied_physical_invocation_never_admits_or_enters_sdk(invocation,
             prompt_guard_mode="required",
             prompt_guard_user_prompt="Compare the two neutral columns.",
             model="test/model",
-            messages=[{"role": "user", "content": "Compare the two neutral columns."}],
+            messages=projection.messages,
+            prompt_guard_evidence=projection.evidence,
         )
 
     assert sdk_calls == []
@@ -182,23 +185,55 @@ async def test_composer_planner_entry_preserves_guard_identity_after_prior_calls
 
 
 @pytest.mark.asyncio
-async def test_recovery_fixed_instruction_does_not_hide_variable_context_from_guard(invocation, monkeypatch):
-    _engine, _sessions, owner, coordinator = invocation
+async def test_ordinary_recovery_context_reaches_credential_and_prompt_guards(invocation, monkeypatch):
+    engine, sessions, owner, coordinator = invocation
     client = _Client(PromptGuardDecision("blocked", "policy_blocked"))
     service = _guarded_service(invocation, monkeypatch, composer_client=client)
     context = owner.required_work.coordinator.authority.context
+    sid = UUID(context.fence.session_id)
+    saved = await sessions.save_composition_state(
+        sid,
+        CompositionStateData(metadata_={"name": "Unfinished draft", "description": ""}),
+        provenance="session_seed",
+        session_operation_context=context,
+    )
+    admission = await sessions.load_graph_recovery_context(sid, turn_start_state_id=saved.id, session_operation_context=context)
+    scanned = []
+    scan = provider_gateway.require_no_credential_material
+
+    def observe_scan(value, **kwargs):
+        scan(value, **kwargs)
+        if kwargs["surface"] == "composer_provider_request":
+            scanned.append(value)
+
+    monkeypatch.setattr(provider_gateway, "require_no_credential_material", observe_scan)
     with pytest.raises(PromptGuardRefused):
-        await service.compose_recovery(
+        await service.compose(
             message="Please restore an editable draft.",
-            recovery_context=GraphRecoveryContext(None, 0, None, 0, True),
+            messages=[],
+            state=_state_from_record(saved),
+            session_id=str(sid),
+            current_state_id=str(saved.id),
+            recovery_context=admission.context,
             session_operation_context=context,
             required_work=owner.required_work,
             provider_owner=owner,
         )
+    (recovery,) = [item for item in scanned if item["role"] == "system" and "turn_start_state_id" in item["content"]]
+    assert json.loads(recovery["content"]) == {
+        "turn_start_state_id": str(saved.id),
+        "turn_start_version": saved.version,
+        "current_state_id": str(saved.id),
+        "current_version": saved.version,
+        "malformed_head": False,
+        "parked_graphs": [],
+    }
     assert len(_check_requests(client.requests)) == 1
     documents = _inspected_documents(client.requests)
-    assert "malformed_head" in documents
-    assert "Choose exactly one terminal recovery control" not in documents
+    assert "turn_start_state_id" in documents and str(saved.id) in documents
+    assert service._composer_skill_text[:100] not in documents
+    with engine.connect() as connection:
+        assert connection.execute(select(quota_provider_attempts_table)).all() == []
     coordinator.assert_completed()
 
 
@@ -347,7 +382,7 @@ async def test_real_title_uses_composer_guard_before_model_and_title_mutation(in
 
     async def completion(**kwargs):
         sdk_calls.append(kwargs)
-        assert all(PROMPT_GUARD_TRUST_KEY not in message for message in kwargs["messages"])
+        assert all(set(message) == {"role", "content"} for message in kwargs["messages"])
         return litellm.ModelResponse(
             model=kwargs["model"],
             choices=[{"message": {"role": "assistant", "content": "Neutral Column Comparison", "tool_calls": None}}],
@@ -479,7 +514,7 @@ async def test_manual_advisor_refusal_drains_earlier_mutation_and_model_audit_on
         and row.tool_calls[0].get("_kind") == "composer_diagnostic_evidence"
         and row.tool_calls[0]["tool_call_id"] == "advisor-2"
     ]
-    assert len(evidence) == 1 and evidence[0]["status"] == "success"
+    assert len(evidence) == 1 and evidence[0]["status"] == "failed"
     refusal = json.loads(evidence[0]["result"]["content"])
     assert refusal["error_type"] == "prompt_guard_blocked" and refusal["outbound_call_made"] is False
     assert len(attempts) == 1
@@ -516,7 +551,7 @@ async def test_guard_refusal_has_no_model_audit_or_provider_retry(invocation, mo
     recorder = BufferingRecorder()
     with prompt_guard_user_scope("Compare columns."), pytest.raises(PromptGuardRefused):
         await gateway._call_llm_with_audit(
-            [{"role": "user", "content": "Compare columns."}],
+            [UserMessage("Compare columns.", user_authored=True)],
             [],
             timeout=2,
             recorder=recorder,
@@ -552,7 +587,7 @@ async def test_adapter_timeout_ends_the_whole_check_without_another_request(invo
         )
     # One call carries the prompt with the document; the raised error ends the check with no retry.
     assert [(request.user_prompt, request.documents) for request in client.requests] == [
-        ("Compare columns.", ('{"content":"Graph evidence","role":"tool"}',))
+        ("Compare columns.", ('{"role":"tool"}\nMessage 0, content part 0:\nGraph evidence',))
     ]
     with engine.connect() as connection:
         rows = connection.execute(select(chat_messages_table)).all()
@@ -583,7 +618,7 @@ async def test_existing_provider_deadline_includes_guard_and_joins_cancelled_che
     recorder = BufferingRecorder()
     with prompt_guard_user_scope("Compare columns."), pytest.raises(TimeoutError):
         await gateway._call_llm_with_audit(
-            [{"role": "user", "content": "Compare columns."}],
+            [UserMessage("Compare columns.", user_authored=True)],
             [],
             timeout=0.02,
             recorder=recorder,
@@ -622,7 +657,7 @@ async def test_debug_mode_is_audited_before_sdk_and_never_changes_wire_kwargs(in
     )
     with prompt_guard_user_scope("Compare columns."):
         result = await gateway._call_llm_with_audit(
-            [{"role": "user", "content": "Compare columns."}], [], timeout=2, recorder=None, provider_custody=custody
+            [UserMessage("Compare columns.", user_authored=True)], [], timeout=2, recorder=None, provider_custody=custody
         )
     assert result.message.content == "A neutral reply."
     assert transmitted == [
@@ -659,7 +694,14 @@ async def test_mixed_mounts_preserve_configured_role_size_refusal(invocation, mo
     )
     mounts = {"composer": service.composer_prompt_guard_mount, "advisor": service._advisor_prompt_guard_mount}
     assert mounts[configured_role] is configured_mount
-    messages = [{"role": "tool", "content": "x" * 25_000}, {"role": "user", "content": "Keep this draft."}]
+    origin = ToolResultOrigin("get_pipeline_state", ToolResultVariant.COMPLETED)
+    content = "x" * 25_000
+    projection = lower_for_provider(
+        [
+            ToolResultMessage("call-1", content, (PromptGuardContentPart(content),), origin),
+            UserMessage("Keep this draft.", user_authored=True),
+        ]
+    )
     transmitted = []
 
     async def completion(**kwargs):
@@ -677,7 +719,8 @@ async def test_mixed_mounts_preserve_configured_role_size_refusal(invocation, mo
             prompt_guard_role=role,
             prompt_guard_user_prompt="Keep this draft.",
             model="test/model",
-            messages=messages,
+            messages=projection.messages,
+            prompt_guard_evidence=projection.evidence,
         )
         if role == configured_role:
             with pytest.raises(PromptGuardRefused) as refused:
@@ -687,7 +730,10 @@ async def test_mixed_mounts_preserve_configured_role_size_refusal(invocation, mo
             assert mounts[role] is None
             await operation
     assert client.requests == []
-    assert len(transmitted) == 1 and transmitted[0]["messages"] == messages
+    assert len(transmitted) == 1 and transmitted[0]["messages"] == [
+        {"role": "tool", "tool_call_id": "call-1", "content": content},
+        {"role": "user", "content": "Keep this draft."},
+    ]
     checks = {check["role"]: check for check in _checks(engine)}
     assert set(checks) == {"composer", "advisor"}
     assert (checks[configured_role]["disposition"], checks[configured_role]["reason"]) == ("unavailable", "unsupported_input")
@@ -711,6 +757,8 @@ async def test_unconfigured_debug_oversize_still_checks_complete_credentials_bef
         raise AssertionError("Credential-bearing input must not enter the SDK")
 
     monkeypatch.setattr(litellm, "acompletion", completion)
+    origin = ToolResultOrigin("get_pipeline_state", ToolResultVariant.COMPLETED)
+    projection = lower_for_provider([ToolResultMessage("call-1", content, (PromptGuardContentPart(content),), origin)])
     with pytest.raises(CredentialMaterialRefused):
         await provider_gateway._litellm_acompletion(
             provider_custody=custody,
@@ -719,7 +767,8 @@ async def test_unconfigured_debug_oversize_still_checks_complete_credentials_bef
             prompt_guard_role="composer",
             prompt_guard_user_prompt="Keep this draft.",
             model="test/model",
-            messages=[{"role": "tool", "content": content}],
+            messages=projection.messages,
+            prompt_guard_evidence=projection.evidence,
         )
     assert _checks(engine) == [] and custody.attempt is None
     coordinator.assert_completed()
@@ -729,6 +778,14 @@ async def test_unconfigured_debug_oversize_still_checks_complete_credentials_bef
 async def test_owned_trust_is_stripped_but_unmarked_system_text_remains_guard_evidence(invocation, monkeypatch):
     _engine, _service, owner, coordinator = invocation
     client = _Client(PromptGuardDecision("blocked", "policy_blocked"))
+    projection = lower_for_provider(
+        [
+            SystemMessage("OPERATOR_SKILL", trust=PromptGuardTrust.INSTRUCTION),
+            UserMessage("CATALOG_REFERENCE", trust=PromptGuardTrust.REFERENCE),
+            SystemMessage("UNTRUSTED_SYSTEM_EVIDENCE"),
+            UserMessage("Compare columns.", user_authored=True),
+        ]
+    )
     with pytest.raises(PromptGuardRefused):
         await provider_gateway._litellm_acompletion(
             provider_custody=owner.mint(ProviderInvocationFamily.PRIMARY),
@@ -737,24 +794,21 @@ async def test_owned_trust_is_stripped_but_unmarked_system_text_remains_guard_ev
             prompt_guard_role="composer",
             prompt_guard_user_prompt="Compare columns.",
             model="test/model",
-            messages=[
-                {"role": "system", "content": "OPERATOR_SKILL", PROMPT_GUARD_TRUST_KEY: PromptGuardTrust.INSTRUCTION},
-                {"role": "user", "content": "CATALOG_REFERENCE", PROMPT_GUARD_TRUST_KEY: PromptGuardTrust.REFERENCE},
-                {"role": "system", "content": "UNTRUSTED_SYSTEM_EVIDENCE"},
-                {"role": "user", "content": "Compare columns."},
-            ],
+            messages=projection.messages,
+            prompt_guard_evidence=projection.evidence,
         )
     documents = _inspected_documents(client.requests)
     assert "UNTRUSTED_SYSTEM_EVIDENCE" in documents
     assert "OPERATOR_SKILL" not in documents and "CATALOG_REFERENCE" not in documents
-    assert PROMPT_GUARD_TRUST_KEY not in documents
+    assert "_elspeth_" not in documents
     coordinator.assert_completed()
 
 
 @pytest.mark.asyncio
 async def test_allow_binds_detached_messages_and_tools_despite_caller_mutation(invocation, monkeypatch):
     _engine, _sessions, owner, coordinator = invocation
-    messages = [{"role": "user", "content": "Original neutral input."}]
+    projection = lower_for_provider([UserMessage("Original neutral input.", user_authored=True)])
+    messages = projection.messages
     tools = [{"type": "function", "function": {"name": "neutral_tool", "description": "Original description"}}]
 
     class MutatingClient(_Client):
@@ -780,6 +834,7 @@ async def test_allow_binds_detached_messages_and_tools_despite_caller_mutation(i
         prompt_guard_user_prompt="Original neutral input.",
         model="test/model",
         messages=messages,
+        prompt_guard_evidence=projection.evidence,
         tools=tools,
     )
     assert sent[0]["messages"] == [{"role": "user", "content": "Original neutral input."}]
@@ -881,7 +936,10 @@ async def test_captured_planner_catalog_reference_preserves_complete_untrusted_g
     assert "authoring_aids" not in _inspected_documents(client.requests)
     assert graph_plugin in _inspected_documents(client.requests)
     assert max(len(document) for request in client.requests for document in request.documents) < 10_000
-    assert all(PROMPT_GUARD_TRUST_KEY not in message for message in wire["messages"])
+    system, catalog_message, graph_message = wire["messages"]
+    assert set(system) == {"role", "content", "cache_control"}
+    assert system["cache_control"] == {"type": "ephemeral"}
+    assert set(catalog_message) == set(graph_message) == {"role", "content"}
     hashed = {
         "role": "composer",
         "policy_fingerprint": client.policy_fingerprint,

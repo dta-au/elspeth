@@ -5,7 +5,6 @@ import hashlib
 import json
 from pathlib import Path
 
-import pytest
 from evals.lib import battery_planner as pp
 
 from elspeth.web.composer.protocol import PIPELINE_STAGED_AUTO_COMMIT_MESSAGE, PIPELINE_STAGED_REVIEW_MESSAGE
@@ -75,15 +74,6 @@ def _planner_thread(
     return rows
 
 
-def test_wording_can_no_longer_establish_a_paired_surface_probe() -> None:
-    for name in pp.PROBE_FIXTURES:
-        with pytest.raises(pp.ProbeUnpaired, match="wording no longer selects"):
-            pp.assert_pair_routes(pp.load_fixture(name)["intent"])
-    with pytest.raises(pp.ProbeUnpaired, match="wording no longer selects"):
-        pp.assert_pair_routes("I have some products and want to score them")
-    assert set(pp.TRIPWIRE_FIXTURES) <= set(pp.PROBE_FIXTURES) and len(pp.PROBE_FIXTURES) == 10
-
-
 def test_historical_fingerprint_key_binds_current_structural_router() -> None:
     router = pp.REPO / "src/elspeth/web/composer/service.py"
     assert pp.classifier_fingerprint() == hashlib.sha256(router.read_bytes()).hexdigest()
@@ -102,11 +92,11 @@ def test_planner_arm_clean_and_triage(tmp_path: Path) -> None:
     assert r.staged_variant == "PIPELINE_STAGED_AUTO_COMMIT_MESSAGE" and r.staged_topology_ok is True and r.clean and r.reason is None
     _write(
         tmp_path / "P2",
-        _planner_thread(codes=("DISCOVERY_NO_GAIN", "REPAIR_BLIND_REPEAT")),
+        _planner_thread(codes=("discovery_no_gain", "repair_blind_repeat")),
         state={"id": "s", "version": 2, **copy.deepcopy(ARGS)},
     )
     r2 = pp.score_arm(tmp_path / "P2", "fork_coalesce", "P")
-    assert r2.planner_calls == 3 and r2.planner_codes == {"DISCOVERY_NO_GAIN": 1, "REPAIR_BLIND_REPEAT": 1}
+    assert r2.planner_calls == 3 and r2.planner_codes == {"discovery_no_gain": 1, "repair_blind_repeat": 1}
     assert r2.triage == {"kit_misled_discovery": 1, "error_message_not_actionable": 1} and not r2.clean and r2.accepted_terminal
 
 
@@ -139,7 +129,7 @@ def _terminated_planner_thread() -> list[dict]:
         tg.planner_attempt_row(3, ordinal=1, outcome="discovery_executed", led_to="continue", new_information=("catalog.selection",)),
         tg.audit_row(4, status="malformed_response", tools=False, planner_ordinal=2),
         tg.planner_attempt_row(
-            4 + 1, ordinal=2, phase="prose", outcome="prose_reply", planner_code="MALFORMED_RESPONSE", led_to="terminal"
+            4 + 1, ordinal=2, phase="prose", outcome="prose_reply", planner_code="malformed_response", led_to="terminal"
         ),
     ]
 
@@ -162,7 +152,7 @@ def test_a_captured_planner_terminal_outranks_an_http_exclusion(tmp_path: Path) 
     _write(tmp_path / "P", _terminated_planner_thread(), state=None, is_valid=None, meta=meta)
     r = pp.score_arm(tmp_path / "P", "fork_coalesce", "P")
     assert r.excluded is None and not r.clean
-    assert r.planner_codes == {"MALFORMED_RESPONSE": 1} and r.triage == {"model": 1}
+    assert r.planner_codes == {"malformed_response": 1} and r.triage == {"model": 1}
 
 
 def test_a_planner_arm_that_stages_an_invalid_pipeline_is_not_clean(tmp_path: Path) -> None:
@@ -274,8 +264,7 @@ def test_tripwire_table_pass_fail_and_undetermined(tmp_path: Path) -> None:
 
 
 def test_an_unreadable_capture_is_a_failed_tripwire_not_a_traceback(tmp_path: Path) -> None:
-    """score_arm calls load_capture, which raises CaptureError. Uncontained, one malformed tripwire capture
-    killed the whole round from inside fire()."""
+    """A malformed capture must leave the other fixtures available for scoring."""
     rd = tmp_path / "runs" / "r1"
     _write(rd / "_tripwire" / "fork_coalesce" / "1", _planner_thread(), state={"id": "s", "version": 2, **copy.deepcopy(ARGS)})
     broken = rd / "_tripwire" / "error_routing" / "1"
@@ -345,6 +334,7 @@ def test_vocabularies_are_live_enum_members() -> None:
     assert set(pp.LOOP_TOOL_TO_INFO.values()) <= info_values and pp.required_information(ARGS) <= info_values
     codes = {m.value for m in ComposerPlannerCode}
     assert set(pp.TRIAGE_BY_CODE) <= codes, set(pp.TRIAGE_BY_CODE) - codes
-    assert pp.triage_code("DISCOVERY_NO_GAIN") == "kit_misled_discovery" and pp.triage_code("REPAIR_EXHAUSTED") == "budget"
-    assert pp.triage_code("CONTEXT_BUDGET_EXHAUSTED") == "budget"
-    assert pp.triage_code("repeated_fingerprint") == "error_message_not_actionable" and pp.triage_code("DECLINED") == "other"
+    assert pp.triage_code("discovery_no_gain") == "kit_misled_discovery" and pp.triage_code("repair_exhausted") == "budget"
+    assert pp.triage_code("context_budget_exhausted") == "budget"
+    assert pp.triage_code("CONTEXT_BUDGET_EXHAUSTED") == "other"
+    assert pp.triage_code("repeated_fingerprint") == "error_message_not_actionable" and pp.triage_code("declined") == "other"

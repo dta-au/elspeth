@@ -11,24 +11,33 @@ from __future__ import annotations
 import urllib.parse
 from typing import TYPE_CHECKING, Any, Literal, Self
 
-from pydantic import Field, model_validator
+from pydantic import Field, field_validator, model_validator
 
 from elspeth.contracts import Determinism
+from elspeth.contracts.batch_runtime import TimeBoundedCall
 from elspeth.contracts.errors import FrameworkBugError, RuntimePreflightFailedError
-from elspeth.contracts.plugin_assistance import PluginAssistance
+from elspeth.contracts.plugin_assistance import ComposerHint, PluginAssistance
 from elspeth.contracts.plugin_capabilities import ContentTrust, WebConfigAuthority
-from elspeth.plugins.infrastructure.clients.retrieval.azure_search import AzureSearchProvider, AzureSearchProviderConfig
+from elspeth.plugins.infrastructure.clients.retrieval.azure_search import (
+    LONGEST_TOKEN_REQUEST_SECONDS,
+    AzureSearchProvider,
+    AzureSearchProviderConfig,
+)
 from elspeth.plugins.infrastructure.clients.retrieval.base import RetrievalError
+from elspeth.plugins.infrastructure.sample_connection_options import require_deployment_connection_value
 from elspeth.plugins.transforms.rag.core import RetrievalOutputConfig, RetrievalTransformBase
 
 if TYPE_CHECKING:
     from elspeth.contracts.contexts import LifecycleContext
 
+_EXAMPLE_ENDPOINT = "https://catalogue-reference.search.windows.net"
+SAMPLE_CONNECTION_VALUES = frozenset({_EXAMPLE_ENDPOINT})
+
 
 class AzureAISearchConfig(RetrievalOutputConfig):
     """Options for the azure_ai_search transform."""
 
-    endpoint: str = Field(description="Azure AI Search service URL, https://<service>.search.windows.net.", repr=False)
+    endpoint: str = Field(description="Azure AI Search service URL supplied by the user for this deployment.", repr=False)
     index: str = Field(description="Name of the existing index to query.")
     api_key: str | None = Field(default=None, description="Query key. Mutually exclusive with use_managed_identity.", repr=False)
     use_managed_identity: bool = Field(default=False, description="Authenticate with the host's managed identity.")
@@ -41,7 +50,11 @@ class AzureAISearchConfig(RetrievalOutputConfig):
     request_timeout: float = Field(
         default=30.0,
         gt=0,
-        description="Total wall-clock seconds from dispatch for each search request, including DNS, connect, TLS, send, headers, body, and every redirect hop. Rate-limiter waits are bounded separately by the same number of seconds.",
+        description=(
+            "Total seconds per search request, including DNS lookup, connection, TLS, sending the request "
+            "and reading the response. Local rate-limiter waits are excluded. "
+            "These waits have no time limit unless the operator sets a default or per-service cap."
+        ),
     )
     # Index fields are spelled ``field_*``: a ``*_field`` option is, by the base class's
     # convention, the name of a row column this transform reads.
@@ -53,6 +66,11 @@ class AzureAISearchConfig(RetrievalOutputConfig):
     field_url: str | None = Field(default=None, description="Optional index field emitted as source_link citation metadata.")
     select: tuple[str, ...] | None = Field(default=None, description="Fields to return; must include every mapped field.")
     filter: str | None = Field(default=None, description="Literal OData $filter sent with every query.")
+
+    @field_validator("endpoint")
+    @classmethod
+    def require_deployment_target(cls, value: str, info: Any) -> str:
+        return require_deployment_connection_value(value, field_name=info.field_name, samples=SAMPLE_CONNECTION_VALUES)
 
     def provider_config(self) -> AzureSearchProviderConfig:
         """The provider's own config model, which owns every Azure validation rule."""
@@ -81,12 +99,12 @@ class AzureAISearchConfig(RetrievalOutputConfig):
         return self
 
 
-class AzureAISearchTransform(RetrievalTransformBase):
+class AzureAISearchTransform(RetrievalTransformBase, TimeBoundedCall):
     """RAG retrieval against an existing Azure AI Search index."""
 
     name = "azure_ai_search"
     plugin_version = "2.0.0"
-    source_file_hash: str | None = "sha256:619153c20bac6efa"
+    source_file_hash: str | None = "sha256:91c9bad419b1e7b1"
     determinism: Determinism = Determinism.EXTERNAL_CALL
     config_model = AzureAISearchConfig
     passes_through_input = True
@@ -113,7 +131,7 @@ class AzureAISearchTransform(RetrievalTransformBase):
         "  options:\n"
         "    output_prefix: policy\n"
         "    query_field: question\n"
-        "    endpoint: https://catalogue-reference.search.windows.net\n"
+        f"    endpoint: {_EXAMPLE_ENDPOINT}\n"
         "    index: approved-documents\n"
         "    api_key: {secret_ref: AZURE_SEARCH_API_KEY}\n"
         "    search_mode: hybrid\n"
@@ -140,6 +158,12 @@ class AzureAISearchTransform(RetrievalTransformBase):
         # and a profile alias is deliberately absent from the options seen here.
         hostname = urllib.parse.urlparse(self._search_config.endpoint).hostname
         self.limiter_service_name = f"azure_ai_search:{hostname}"
+
+    @property
+    def longest_call_seconds(self) -> float:
+        """One request; the managed identity may first need a token, outside the request's timeout."""
+        token = LONGEST_TOKEN_REQUEST_SECONDS if self._search_config.use_managed_identity else 0.0
+        return self._search_config.request_timeout + token
 
     def _build_searcher(self, ctx: LifecycleContext) -> AzureSearchProvider:
         if ctx.landscape is None:
@@ -184,11 +208,26 @@ class AzureAISearchTransform(RetrievalTransformBase):
                     "returns ranked, cited chunks for downstream LLM grounding."
                 ),
                 composer_hints=(
-                    "This is the Azure RAG plugin: pair it with an llm transform that reads {output_prefix}__rag_context.",
-                    "field_content and field_id name INDEX fields and default to content / id; an index built by the portal import wizard needs chunk / chunk_id. Set field_title and field_url to emit source_name and source_link citation metadata.",
-                    "vector and hybrid modes send the query as text, so the index must define an integrated vectorizer on field_vector; semantic mode needs semantic_config and scores by the 0-4 reranker score.",
-                    "A query template sees its query_field and the row fields declared in required_input_fields; declare each other static row read by its carried name. [] intentionally exposes the whole row but cannot prove field-scoped shield coverage.",
-                    "top_k and min_score interact — high min_score plus low top_k may return zero chunks. Configure on_no_results to handle the empty-result case.",
+                    ComposerHint(
+                        "This is the Azure RAG plugin: pair it with an llm transform that reads {output_prefix}__rag_context.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        "field_content and field_id name INDEX fields and default to content / id; an index built by the portal import wizard needs chunk / chunk_id. Set field_title and field_url to emit source_name and source_link citation metadata.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        "vector and hybrid modes send the query as text, so the index must define an integrated vectorizer on field_vector; semantic mode needs semantic_config and scores by the 0-4 reranker score.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        "A query template sees its query_field and the row fields declared in required_input_fields; declare each other static row read by its carried name. [] intentionally exposes the whole row but cannot prove field-scoped shield coverage.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        "top_k and min_score interact — high min_score plus low top_k may return zero chunks. Configure on_no_results to handle the empty-result case.",
+                        requires_tools=frozenset(),
+                    ),
                 ),
             )
         return None

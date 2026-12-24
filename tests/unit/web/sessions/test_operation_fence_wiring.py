@@ -38,6 +38,7 @@ from elspeth.contracts.chargeable_admission import (
     ChargeableAdmissionPolicy,
     ChargeableOperation,
 )
+from elspeth.contracts.composer_effect_receipts import EffectArgumentsDigest, EffectOrigin
 from elspeth.contracts.composer_interpretation import (
     InterpretationChoice,
     InterpretationKind,
@@ -123,7 +124,7 @@ def _assert_composer_turn_authority(source: str) -> None:
     assert isinstance(head_guard, ast.If) and ast.unparse(head_guard.test) == "compose_base_state_id != request.state_id"
     assert len(head_guard.body) == 1 and isinstance(head_guard.body[0], ast.Raise) and not head_guard.orelse
     assert ast.unparse(function.body[start + 5]) == (
-        "state = None if recovery_context.malformed_head else _initial_composition_state() if state_record is None else _state_from_record(state_record)"
+        "state = _initial_composition_state() if state_record is None else _state_from_record(state_record)"
     )
     reads = [
         node
@@ -483,6 +484,20 @@ def test_rate_cap_no_surfaces_write_reuses_compose_context() -> None:
     assert "session_operation_context=session_operation_context" in dispatch_source
 
 
+def _primary_compose_assignment(invocation: ast.Try) -> ast.Assign:
+    assignments = [
+        node
+        for node in invocation.body
+        if isinstance(node, ast.Assign)
+        and [ast.unparse(target) for target in node.targets] == ["result"]
+        and isinstance(node.value, ast.Await)
+        and isinstance(node.value.value, ast.Call)
+        and ast.unparse(node.value.value.func) == "composer.compose"
+    ]
+    assert len(assignments) == 1
+    return assignments[0]
+
+
 def _assert_auto_title_ownership(public_source: str, helper_source: str) -> None:
     import hashlib
 
@@ -506,8 +521,7 @@ def _assert_auto_title_ownership(public_source: str, helper_source: str) -> None
     ]
     assert len(title_guards) == 1
     expected_title_guard = ast.parse(
-        "not recovery_context.malformed_head and isinstance(request, SendMessageRequest) "
-        "and len(records) == 1 and is_default_session_title(session.title)",
+        "isinstance(request, SendMessageRequest) and len(records) == 1 and is_default_session_title(session.title)",
         mode="eval",
     ).body
     assert _stable_ast_bytes(title_guards[0].value) == _stable_ast_bytes(expected_title_guard)
@@ -521,13 +535,10 @@ def _assert_auto_title_ownership(public_source: str, helper_source: str) -> None
     invocation_try = invocation_tries[0]
     assert main_try.body.index(title_guards[0]) < main_try.body.index(invocation_try)
     title_branches = [node for node in invocation_try.body if isinstance(node, ast.If) and ast.unparse(node.test) == "should_auto_title"]
-    primary_branches = [
-        node for node in invocation_try.body if isinstance(node, ast.If) and ast.unparse(node.test) == "recovery_context.malformed_head"
-    ]
-    assert len(title_branches) == len(primary_branches) == 1
+    assert len(title_branches) == 1
     title_branch = title_branches[0]
-    primary_branch = primary_branches[0]
-    assert invocation_try.body.index(title_branch) < invocation_try.body.index(primary_branch)
+    primary = _primary_compose_assignment(invocation_try)
+    assert invocation_try.body.index(title_branch) < invocation_try.body.index(primary)
     assert len(title_branch.body) == 7
     title_children = [node for node in title_branch.body if isinstance(node, ast.AsyncFunctionDef) and node.name == "run_owned_title"]
     assert len(title_children) == 1
@@ -582,19 +593,19 @@ def _assert_auto_title_ownership(public_source: str, helper_source: str) -> None
     # Semantic locators close earlier-return gaps without pinning list offsets.
     assert hashlib.sha256(_stable_ast_bytes(public)).hexdigest() == "fe4e8e57be8fd03171e86ac2516422ce4f5d2dc7e75e282ada139fb06980ce0c"
     assert hashlib.sha256(_stable_ast_bytes(ast.Module(body=helper.body[:-1], type_ignores=[]))).hexdigest() == (
-        "6a2ffff4fd20ec97d98e2d0bb0dc81c457af97405daf4734eea8e37ffc3cadc1"
+        "aea2a5d11da8d8c8fa91b607bc94905e7e33e23aa0b4225b87af34664c9c2dab"
     )
     assert (
         hashlib.sha256(
             _stable_ast_bytes(ast.Module(body=main_try.body[: main_try.body.index(invocation_try)], type_ignores=[]))
         ).hexdigest()
-        == "e00d6b374471ab72519e2d17e8af9b0f7df4384e2d4d6473c35d6e3cd53ffe1b"
+        == "6f51ed9369070b0c3e75e041dcbe01d796cd0447d7f4d379b0b21bc1d82d1cfb"
     )
     assert (
         hashlib.sha256(
-            _stable_ast_bytes(ast.Module(body=invocation_try.body[: invocation_try.body.index(primary_branch)], type_ignores=[]))
+            _stable_ast_bytes(ast.Module(body=invocation_try.body[: invocation_try.body.index(primary)], type_ignores=[]))
         ).hexdigest()
-        == "bfe52a9bd67375dc641dd59d0fb413b7c8c7db0602d953fe3c3d754ef1e8ab70"
+        == "ff79d49c70499e758e8788e4ac7ec217f1080c8a9925986cd4e12791ee9b71fa"
     )
 
 
@@ -610,7 +621,8 @@ def test_auto_title_is_owned_by_and_reuses_the_compose_lease() -> None:
         ("public", "lease=lease", "lease=other_lease"),
         ("helper", "session_operation_context=lease.context", "session_operation_context=other_context"),
         ("helper", "auto_title_task = lease.create_task(run_owned_title())", "auto_title_task = asyncio.create_task(run_owned_title())"),
-        ("helper", "not recovery_context.malformed_head", "True"),
+        ("helper", "len(records) == 1", "True"),
+        ("helper", "result = await composer.compose(", "result = composer.compose("),
         (
             "helper",
             "prompt_guard_mount=services.composer_service.composer_prompt_guard_mount",
@@ -684,9 +696,7 @@ def test_auto_title_ownership_rejects_unreached_or_unjoined_work(mutation: str) 
     elif mutation == "early_return":
         invocation_try.body.insert(invocation_try.body.index(branch), ast.Return(value=ast.Constant(None)))
     elif mutation == "title_after_primary":
-        primary = next(
-            node for node in invocation_try.body if isinstance(node, ast.If) and ast.unparse(node.test) == "recovery_context.malformed_head"
-        )
+        primary = _primary_compose_assignment(invocation_try)
         invocation_try.body.remove(branch)
         invocation_try.body.insert(invocation_try.body.index(primary) + 1, branch)
     else:
@@ -933,6 +943,10 @@ def test_fenced_unit_of_work_exposes_only_exact_composed_capabilities() -> None:
                     (("run_id", inspect.Parameter.KEYWORD_ONLY, UUID),),
                     sessions_protocol.RunStartPermitRecord,
                 ),
+                "verify_start_permit_for_recovery": (
+                    (("run_id", inspect.Parameter.KEYWORD_ONLY, UUID),),
+                    type(None),
+                ),
                 "complete_admission_refusal": (
                     (("run_id", inspect.Parameter.KEYWORD_ONLY, UUID),),
                     type(None),
@@ -1044,7 +1058,7 @@ def test_fenced_unit_of_work_exposes_only_exact_composed_capabilities() -> None:
                 "commit_blob_deletion": (
                     (
                         ("plan", inspect.Parameter.KEYWORD_ONLY, BlobDeletionPlan),
-                        ("accepting_proposal_id", inspect.Parameter.KEYWORD_ONLY, UUID | None),
+                        ("origin", inspect.Parameter.KEYWORD_ONLY, EffectOrigin),
                     ),
                     BlobDeletionPlan,
                 ),
@@ -1052,7 +1066,8 @@ def test_fenced_unit_of_work_exposes_only_exact_composed_capabilities() -> None:
                     (
                         ("plan", inspect.Parameter.KEYWORD_ONLY, BlobReplacementPlan),
                         ("max_storage_per_session", inspect.Parameter.KEYWORD_ONLY, int),
-                        ("accepting_proposal_id", inspect.Parameter.KEYWORD_ONLY, UUID | None),
+                        ("origin", inspect.Parameter.KEYWORD_ONLY, EffectOrigin),
+                        ("effect_arguments", inspect.Parameter.KEYWORD_ONLY, EffectArgumentsDigest),
                         ("on_metadata_commit", inspect.Parameter.KEYWORD_ONLY, Callable[[Connection], None] | None),
                     ),
                     BlobReplacementPlan,
@@ -1134,7 +1149,11 @@ def test_fenced_unit_of_work_exposes_only_exact_composed_capabilities() -> None:
                     BlobReplacementPlan,
                 ),
                 "mark_blob_ready": (
-                    (("blob_id", inspect.Parameter.KEYWORD_ONLY, UUID),),
+                    (
+                        ("blob_id", inspect.Parameter.KEYWORD_ONLY, UUID),
+                        ("origin", inspect.Parameter.KEYWORD_ONLY, EffectOrigin),
+                        ("effect_arguments", inspect.Parameter.KEYWORD_ONLY, EffectArgumentsDigest),
+                    ),
                     BlobRecord,
                 ),
                 "mark_run_output_blob_error": (
@@ -1162,7 +1181,7 @@ def test_fenced_unit_of_work_exposes_only_exact_composed_capabilities() -> None:
                         ("expected_file_present", inspect.Parameter.KEYWORD_ONLY, bool),
                         ("expected_file_size", inspect.Parameter.KEYWORD_ONLY, int | None),
                         ("expected_file_hash", inspect.Parameter.KEYWORD_ONLY, str | None),
-                        ("accepting_proposal_id", inspect.Parameter.KEYWORD_ONLY, UUID | None),
+                        ("origin", inspect.Parameter.KEYWORD_ONLY, EffectOrigin),
                     ),
                     BlobDeletionPlan,
                 ),
@@ -1200,7 +1219,7 @@ def test_fenced_unit_of_work_exposes_only_exact_composed_capabilities() -> None:
                         ("staging_path", inspect.Parameter.KEYWORD_ONLY, str),
                         ("backup_path", inspect.Parameter.KEYWORD_ONLY, str),
                         ("max_storage_per_session", inspect.Parameter.KEYWORD_ONLY, int),
-                        ("accepting_proposal_id", inspect.Parameter.KEYWORD_ONLY, UUID | None),
+                        ("origin", inspect.Parameter.KEYWORD_ONLY, EffectOrigin),
                     ),
                     BlobReplacementPlan,
                 ),
@@ -1225,6 +1244,7 @@ def test_fenced_unit_of_work_exposes_only_exact_composed_capabilities() -> None:
                         ("record", inspect.Parameter.KEYWORD_ONLY, BlobRecord),
                         ("max_storage_per_session", inspect.Parameter.KEYWORD_ONLY, int),
                         ("idempotent", inspect.Parameter.KEYWORD_ONLY, bool),
+                        ("origin", inspect.Parameter.KEYWORD_ONLY, EffectOrigin),
                     ),
                     bool,
                 ),
@@ -1314,6 +1334,7 @@ def test_fenced_unit_of_work_exposes_only_exact_composed_capabilities() -> None:
                         ("event_id", inspect.Parameter.KEYWORD_ONLY, UUID),
                         ("actor", inspect.Parameter.KEYWORD_ONLY, str),
                         ("kind", inspect.Parameter.KEYWORD_ONLY, sessions_protocol.InterpretationKind),
+                        ("tool_call_id", inspect.Parameter.KEYWORD_ONLY, str),
                         ("model_identifier", inspect.Parameter.KEYWORD_ONLY, str),
                         ("model_version", inspect.Parameter.KEYWORD_ONLY, str),
                         ("provider", inspect.Parameter.KEYWORD_ONLY, str),
@@ -1352,7 +1373,7 @@ def test_fenced_unit_of_work_exposes_only_exact_composed_capabilities() -> None:
                         ("payload_digest", inspect.Parameter.KEYWORD_ONLY, str),
                         ("expires_at", inspect.Parameter.KEYWORD_ONLY, datetime),
                     ),
-                    type(None),
+                    UUID,
                 ),
                 "record_yaml_export": (
                     (
@@ -1453,9 +1474,11 @@ def _assert_background_lease_transfer(execute_source: str, submit_source: str, o
 
     # Exact reviewed producer bodies close the remaining early-return and
     # branch-placement gap around the direct edges proved above. A changed
-    # owner path requires a deliberate source review and repin.
+    # owner path requires a deliberate source review and repin. The execution
+    # path refuses a deferred secret scope before transfer and preserves the
+    # original errors when recording a failed submission also fails.
     reviewed_shapes = {
-        "execute": (execute_method, "6f199e7b1043508795aea08104f17e71efc75b562fa29b88b39020adf41461e2"),
+        "execute": (execute_method, "0a01115e6214291015773c940aa33931b198400c64651fc2ec02c208cba580c7"),
         "_submit_owned_pipeline": (submit_method, "a358f1a5c6af74f99a0d46dc62bd51dc9bf93fb0757b0e658576da6347bdd493"),
         "_observe_pipeline_done": (observer_method, "754a630635377e47b41c2ef660ee899473b0ee8df7f9acd52a50068ba25b72c9"),
     }
@@ -1602,7 +1625,7 @@ def _assert_background_completion_close_custody(
     # accept an unreachable branch, detached Task, or discarded close result.
     expected = (
         "e7a8f83154514fc9914c7ec746ab5252923c3dd6fbb9e6b27e66143491b07fdb",
-        "e749535b4ff010c0b4063ce9a3d4f55f15f10633e42f5a09a7b91ff5760a89ec",
+        "a6745250e88562cfddf54fe2815e10c36f35bd20f084f4eab018a95cb949cbe3",
         "62563bc01a2af20846053d30bb70583462c71eb3ac76ad49a7cf910bd33859f2",
         "2b58bf6b6eecb7aa94745bc0506939eb778cf4de1cfe95a9ae3fbb28cd13afda",
     )

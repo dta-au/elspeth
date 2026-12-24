@@ -12,13 +12,15 @@ import os
 import re
 import sqlite3
 from collections.abc import Mapping, Sequence
+from itertools import groupby
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, ClassVar, Literal, cast
+from typing import TYPE_CHECKING, Any, ClassVar, Literal, NamedTuple, cast
 
 from pydantic import BaseModel, Field, field_validator, model_validator
-from sqlalchemy import Boolean, Column, Integer, MetaData, String, Table, Text, create_engine, insert, select, text
-from sqlalchemy.engine import Connection, make_url
-from sqlalchemy.exc import DataError, IntegrityError, SQLAlchemyError
+from sqlalchemy import Boolean, Column, Integer, MetaData, String, Table, Text, create_engine, insert, inspect, select, text
+from sqlalchemy.engine import URL, Connection
+from sqlalchemy.exc import DataError, DBAPIError, IntegrityError, MultipleResultsFound, NoSuchTableError
+from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 
 if TYPE_CHECKING:
     from elspeth.contracts.sink import OutputValidationResult
@@ -26,11 +28,13 @@ from sqlalchemy.engine import Engine
 
 from elspeth.contracts import ArtifactDescriptor, Determinism, PluginSchema
 from elspeth.contracts.contexts import SinkContext
+from elspeth.contracts.database_dialect import DATABASE_DRIVERS
+from elspeth.contracts.database_url import InvalidDatabaseURL, parse_database_url
 from elspeth.contracts.diversion import SinkWriteResult
 from elspeth.contracts.enums import CallType
 from elspeth.contracts.errors import SinkEffectCapabilityError
 from elspeth.contracts.freeze import deep_thaw
-from elspeth.contracts.plugin_assistance import PluginAssistance
+from elspeth.contracts.plugin_assistance import ComposerHint, PluginAssistance
 from elspeth.contracts.sink_effects import (
     SINK_EFFECT_PROTOCOL_VERSION,
     ResolvedSinkEffectMode,
@@ -47,15 +51,22 @@ from elspeth.contracts.sink_effects import (
     SinkEffectPlan,
     SinkEffectPrepareRequest,
     SinkEffectReconcileResult,
+    SinkEffectTargetUnavailableError,
 )
 from elspeth.contracts.trust_boundary import trust_boundary
-from elspeth.contracts.url import SanitizedDatabaseUrl
+from elspeth.contracts.url import SanitizedDatabaseUrl, SQLiteFilenameError, require_sqlite_filename
 from elspeth.contracts.wire_visible_identity import reject_operator_required_placeholder_value
 from elspeth.core.canonical import canonical_json
+from elspeth.core.secrets import is_deferred_secret_value
+from elspeth.core.sqlite import install_sqlite_full_sync
 from elspeth.plugins.infrastructure.base import BaseSink
-from elspeth.plugins.infrastructure.config_base import DataPluginConfig
+from elspeth.plugins.infrastructure.config_base import DataPluginConfig, PluginConfigError
+from elspeth.plugins.infrastructure.sample_connection_options import require_deployment_connection_value
 from elspeth.plugins.infrastructure.schema_factory import create_schema_from_config
 from elspeth.plugins.sinks._diversion_attribution import DiversionAttribution, build_diversion_attribution
+
+_EXAMPLE_TABLE = "REPLACE_WITH_DEPLOYMENT_TABLE"
+SAMPLE_CONNECTION_VALUES = frozenset({_EXAMPLE_TABLE})
 
 # The stable failure kind a row's diversion reason names, keyed by the
 # driver's value-free condition name: PostgreSQL's per-SQLSTATE error class
@@ -133,7 +144,7 @@ def _constraint_failure_reason(exc: IntegrityError | DataError) -> str:
 
 _DATABASE_EFFECT_LEDGER_SCHEMA_VERSION = 1
 _DATABASE_EFFECT_LEDGER_PERMISSIONS = frozenset({"insert", "select"})
-_DATABASE_EFFECT_SUPPORTED_DIALECTS = frozenset({"postgresql", "sqlite"})
+_DATABASE_EFFECT_SUPPORTED_DIALECTS = frozenset(DATABASE_DRIVERS.values())
 _DATABASE_EFFECT_TABLE_NAME = re.compile(r"_elspeth_[A-Za-z0-9_]+\Z")
 _DATABASE_EFFECT_LEDGER_COLUMNS = frozenset(
     {
@@ -159,6 +170,14 @@ class DatabaseEffectLedgerError(RuntimeError):
 
 class DatabaseEffectMarkerDivergence(DatabaseEffectLedgerError):
     """A durable target marker exists but does not exactly bind the requested plan."""
+
+
+class _EffectRow(NamedTuple):
+    """One member's SQL row, and why it is refused before any insert (None when it fits the table)."""
+
+    ordinal: int
+    row: dict[str, Any]
+    refusal: str | None
 
 
 class DatabaseEffectLedgerConfig(BaseModel):
@@ -237,6 +256,7 @@ class DatabaseSinkConfig(DataPluginConfig):
     def _reject_empty_table(cls, v: str) -> str:
         if not v.strip():
             raise ValueError("table name must not be empty")
+        require_deployment_connection_value(v, field_name="table", samples=SAMPLE_CONNECTION_VALUES)
         return reject_operator_required_placeholder_value(v, field_name="table")
 
 
@@ -268,15 +288,18 @@ class DatabaseSink(BaseSink, RestagingSinkEffectCapability):
     and will crash the pipeline (Tier 2 contract).
 
     The schema can be:
-        - Observed: {"mode": "observed"} - accept any fields (columns inferred from first row)
-        - Fixed: {"mode": "fixed", "fields": ["id: int", "name: str"]} - columns from schema
-        - Flexible: {"mode": "flexible", "fields": ["id: int"]} - columns from schema, extras allowed
+        - Observed: {"mode": "observed"} - any table
+        - Fixed: {"mode": "fixed", "fields": ["id: int", "name: str"]} - the table has exactly these fields
+        - Flexible: {"mode": "flexible", "fields": ["id: int"]} - the table has at least these fields
+
+    The columns come from the operator's table. A row with a field that the
+    table has no column for is refused on its own.
     """
 
     name = "database"
     determinism = Determinism.IO_WRITE
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:5d5567f4cf51a1b8"
+    source_file_hash: str | None = "sha256:cc458a5956200b22"
     config_model = DatabaseSinkConfig
     effect_protocol_version = SINK_EFFECT_PROTOCOL_VERSION
     effect_call_type = CallType.SQL
@@ -288,20 +311,20 @@ class DatabaseSink(BaseSink, RestagingSinkEffectCapability):
     supports_resume: bool = True
 
     usage_when_to_use: str = (
-        "Use for transactional append to an operator-provisioned SQLite or PostgreSQL table when the target also provides "
-        "the declared exactly-once effect ledger."
+        "Use for transactional append to an operator-provisioned PostgreSQL table (or SQLite, for command-line runs only) "
+        "when the target also provides the declared exactly-once effect ledger."
     )
     usage_when_not_to_use: str = (
         "Do not use when ELSPETH would need to perform DDL, replace or drop a table, use an unsupported dialect, embed "
         "credentials in YAML, or publish without the provisioned effect ledger."
     )
-    example_use: str = """sinks:
+    example_use: str = f"""sinks:
   results:
     plugin: database
     options:
       url:
         secret_ref: PROVISIONED_SQLITE_URL
-      table: processed_records
+      table: {_EXAMPLE_TABLE}
       if_exists: append
       effect_ledger:
         table: _elspeth_sink_effects
@@ -313,6 +336,15 @@ class DatabaseSink(BaseSink, RestagingSinkEffectCapability):
         mode: observed
 """
     capability_tags: tuple[str, ...] = ("database", "sql", "tabular", "exactly-once")
+
+    @classmethod
+    def _parse_target_url(cls, url: str) -> URL:
+        parsed = parse_database_url(url)
+        try:
+            require_sqlite_filename(parsed)
+        except SQLiteFilenameError as error:
+            raise PluginConfigError(str(error), cause=str(error), plugin_name=cls.name, component_type="sink", field="url") from error
+        return parsed
 
     @classmethod
     def _resolve_sink_effect_mode(
@@ -330,7 +362,9 @@ class DatabaseSink(BaseSink, RestagingSinkEffectCapability):
     def _validate_effect_config(cls, cfg: DatabaseSinkConfig) -> None:
         if cfg.effect_ledger is None:
             raise SinkEffectCapabilityError("Database sink recoverable publication requires an operator-declared target-side effect ledger")
-        dialect = make_url(cfg.url).get_backend_name()
+        if is_deferred_secret_value(cfg.url):
+            return
+        dialect = cls._parse_target_url(cfg.url).get_backend_name()
         if dialect not in _DATABASE_EFFECT_SUPPORTED_DIALECTS:
             raise SinkEffectCapabilityError(
                 f"Database sink effect dialect {dialect!r} is unsupported; use SQLite or PostgreSQL with transactional markers"
@@ -367,7 +401,16 @@ class DatabaseSink(BaseSink, RestagingSinkEffectCapability):
         fail_if_no_key = not allow_raw
 
         self._url = cfg.url  # Raw URL for database connection
-        self._sanitized_url = SanitizedDatabaseUrl.from_raw_url(cfg.url, fail_if_no_key=fail_if_no_key)  # For audit trail
+        if is_deferred_secret_value(cfg.url):
+            self._sanitized_url = SanitizedDatabaseUrl.from_raw_url(cfg.url, fail_if_no_key=fail_if_no_key)
+        else:
+            try:
+                parsed = self._parse_target_url(cfg.url)
+                self._sanitized_url, _ = SanitizedDatabaseUrl.from_parsed_url(parsed, fail_if_no_key=fail_if_no_key)
+            except InvalidDatabaseURL as error:
+                raise PluginConfigError(
+                    error.reason.marker, cause=error.reason.value, plugin_name=self.name, component_type="sink"
+                ) from error
         self._table_name = cfg.table
         self._if_exists = cfg.if_exists
         self._effect_ledger = cfg.effect_ledger
@@ -375,13 +418,6 @@ class DatabaseSink(BaseSink, RestagingSinkEffectCapability):
         # Store schema config for audit trail
         # DataPluginConfig ensures schema_config is not None
         self._schema_config = cfg.schema_config
-
-        # Database supports all schema modes via infer-and-lock:
-        # - mode='fixed': columns from config, extras rejected at insert time
-        # - mode='flexible': declared columns + extras from first row, then locked
-        # - mode='observed': columns from first row, then locked
-        #
-        # Table schema is created on first write; subsequent rows must match.
 
         # CRITICAL: allow_coercion=False - wrong types are bugs, not data to fix
         # Sinks receive PIPELINE DATA (already validated by source)
@@ -407,7 +443,7 @@ class DatabaseSink(BaseSink, RestagingSinkEffectCapability):
         # plan's payload hash. The bounded plan evidence carries only the
         # member count; rows are re-derived from durable members by
         # restage_effect before every executor commit (resume included).
-        self._staged_effect_rows: dict[str, tuple[str, list[tuple[int, dict[str, Any]]]]] = {}
+        self._staged_effect_rows: dict[str, tuple[str, list[_EffectRow]]] = {}
 
     def _target_reference(self) -> str:
         ledger = self._require_effect_ledger_config()
@@ -632,23 +668,21 @@ class DatabaseSink(BaseSink, RestagingSinkEffectCapability):
         self,
         effect_input: SinkEffectPipelineMembersInput,
         target_columns: set[str],
-    ) -> tuple[str, list[tuple[int, dict[str, Any]]]]:
+    ) -> tuple[str, list[_EffectRow]]:
         """Serialize members to SQL rows and hash them with their ordinals and payload hashes.
 
-        Deterministic over the canonical member payload, so recovery re-derives
-        the exact rows the plan bound from durable members.
+        Deterministic over the canonical member payload and the planned target
+        columns, so recovery re-derives the exact rows the plan bound from
+        durable members, and refuses the same ones.
         """
         source_rows = [deep_thaw(member.row) for member in effect_input.members]
         serialized_rows = self._serialize_any_typed_fields(source_rows)
-        members: list[tuple[int, dict[str, Any]]] = []
+        members: list[_EffectRow] = []
         hashed_members: list[dict[str, object]] = []
         for member, serialized_row in zip(effect_input.members, serialized_rows, strict=True):
             extra = sorted(set(serialized_row) - target_columns)
-            if extra:
-                raise DatabaseEffectLedgerError(
-                    f"Database sink effect member {member.ordinal} has fields absent from target table: {extra}"
-                )
-            members.append((member.ordinal, serialized_row))
+            reason = "Row contains fields the database table does not have: " + ", ".join(extra) if extra else None
+            members.append(_EffectRow(member.ordinal, serialized_row, reason))
             hashed_members.append({"ordinal": member.ordinal, "payload_hash": member.payload_hash, "row": serialized_row})
         return hashlib.sha256(canonical_json(hashed_members).encode("utf-8")).hexdigest(), members
 
@@ -710,7 +744,7 @@ class DatabaseSink(BaseSink, RestagingSinkEffectCapability):
         }:
             raise DatabaseEffectLedgerError("Database effect plan evidence has a divergent field set")
         ledger = self._require_effect_ledger_config()
-        dialect = make_url(self._url).get_backend_name()
+        dialect = parse_database_url(self._url).get_backend_name()
         if (
             evidence["schema"] != "database-effect-plan-v2"
             or evidence["serializer"] != "rfc8785-sql-payload-v1"
@@ -774,41 +808,55 @@ class DatabaseSink(BaseSink, RestagingSinkEffectCapability):
         self,
         conn: Connection,
         target: Table,
-        members: Sequence[tuple[int, dict[str, Any]]],
+        members: Sequence[_EffectRow],
     ) -> tuple[list[dict[str, Any]], tuple[int, ...], tuple[int, ...], tuple[DiversionAttribution, ...]]:
-        rows = [row for _ordinal, row in members]
+        """Insert the rows that fit the table and refuse the others with a recorded reason."""
+        fitting = [member.row for member in members if member.refusal is None]
+        # Inline: SQLAlchemy otherwise reads the generated key of a one-row
+        # insert back, and then the role also needs SELECT on the target.
+        insert_row = insert(target).inline()
         batch_savepoint = conn.begin_nested()
         try:
-            conn.execute(insert(target), rows)
+            # A bulk insert takes its columns from the first row it is given
+            # and drops every other field without an error. Rows of one write
+            # can carry different fields (observed schemas, rejected rows), so
+            # each run of rows with the same fields is inserted on its own.
+            # The runs keep the row order, and a field a row does not have is
+            # left out, so the column's own default applies.
+            for _fields, same_fields in groupby(fitting, key=frozenset):
+                conn.execute(insert_row, list(same_fields))
             batch_savepoint.commit()
+            batch_inserted = True
         except (IntegrityError, DataError):
             batch_savepoint.rollback()
-        else:
-            return rows, tuple(ordinal for ordinal, _row in members), (), ()
+            batch_inserted = False
 
         accepted_rows: list[dict[str, Any]] = []
         accepted_ordinals: list[int] = []
         diverted_ordinals: list[int] = []
         diversion_attribution: list[DiversionAttribution] = []
-        for ordinal, row in members:
-            row_savepoint = conn.begin_nested()
-            try:
-                conn.execute(insert(target), [row])
-                row_savepoint.commit()
-            except (IntegrityError, DataError) as exc:
-                row_savepoint.rollback()
-                reason = _constraint_failure_reason(exc)
-                # Populate the live diversion log BEFORE the marker commits, so
-                # the executor can route the diverted row with its real reason.
-                # If no on_write_failure policy is configured this raises inside
-                # the outer transaction, rolling everything back (fail closed) —
-                # exactly mirroring the streaming write path.
-                self._divert_row(row, row_index=ordinal, reason=reason)
-                diverted_ordinals.append(ordinal)
-                diversion_attribution.append(build_diversion_attribution(ordinal=ordinal, reason=reason))
-            else:
+        for ordinal, row, refusal in members:
+            reason = refusal
+            if reason is None and not batch_inserted:
+                row_savepoint = conn.begin_nested()
+                try:
+                    conn.execute(insert_row, [row])
+                    row_savepoint.commit()
+                except (IntegrityError, DataError) as exc:
+                    row_savepoint.rollback()
+                    reason = _constraint_failure_reason(exc)
+            if reason is None:
                 accepted_rows.append(row)
                 accepted_ordinals.append(ordinal)
+                continue
+            # Populate the live diversion log BEFORE the marker commits, so
+            # the executor can route the diverted row with its real reason.
+            # If no on_write_failure policy is configured this raises inside
+            # the outer transaction, rolling everything back (fail closed) —
+            # exactly mirroring the streaming write path.
+            self._divert_row(row, row_index=ordinal, reason=reason)
+            diverted_ordinals.append(ordinal)
+            diversion_attribution.append(build_diversion_attribution(ordinal=ordinal, reason=reason))
         return accepted_rows, tuple(accepted_ordinals), tuple(diverted_ordinals), tuple(diversion_attribution)
 
     def _result_from_marker(
@@ -1006,6 +1054,13 @@ class DatabaseSink(BaseSink, RestagingSinkEffectCapability):
         self._staged_effect_rows.pop(plan.effect_id, None)
         return result
 
+    def _target_table_exists(self) -> bool:
+        engine = self._engine
+        if engine is None:  # pragma: no cover - paired initializer invariant
+            raise RuntimeError("Database sink target check called before engine initialization")
+        with engine.connect() as conn:
+            return inspect(conn).has_table(self._table_name)
+
     def reconcile_effect(
         self,
         plan: SinkEffectPlan,
@@ -1014,8 +1069,19 @@ class DatabaseSink(BaseSink, RestagingSinkEffectCapability):
         del ctx
         member_count = self._parse_database_effect_plan(plan)
         try:
-            result = self._read_committed_effect_result(plan, member_count=member_count)
-        except (DatabaseEffectLedgerError, SQLAlchemyError):
+            try:
+                result = self._read_committed_effect_result(plan, member_count=member_count)
+            except NoSuchTableError:
+                # Without the target table this is another database, or an empty
+                # one. With it, the record of this write is gone.
+                if not self._target_table_exists():
+                    raise
+                return SinkEffectReconcileResult.unknown(
+                    evidence={"ledger_table": self._require_effect_ledger_config().table, "reason": "ledger_missing"}
+                )
+        except (NoSuchTableError, DBAPIError, PoolTimeoutError) as exc:
+            raise SinkEffectTargetUnavailableError(self.name, exc) from exc
+        except (DatabaseEffectLedgerError, MultipleResultsFound):
             return SinkEffectReconcileResult.unknown(
                 evidence={"ledger_table": self._require_effect_ledger_config().table, "reason": "marker_divergent_or_unreadable"}
             )
@@ -1091,7 +1157,9 @@ class DatabaseSink(BaseSink, RestagingSinkEffectCapability):
         This keeps validate_output_target() and the effect lifecycle paths consistent.
         """
         if self._engine is None:
-            self._engine = create_engine(self._url)
+            engine = create_engine(parse_database_url(self._url))
+            install_sqlite_full_sync(engine)
+            self._engine = engine
         if self._metadata is None:
             self._metadata = MetaData()
 
@@ -1180,14 +1248,31 @@ class DatabaseSink(BaseSink, RestagingSinkEffectCapability):
             return PluginAssistance(
                 plugin_name="database",
                 issue_code=None,
-                summary="Append rows to an operator-provisioned SQLite or PostgreSQL table via SQLAlchemy, exactly once through a required target-side effect_ledger.",
+                summary="Append rows to an operator-provisioned PostgreSQL table (SQLite also for command-line runs) via SQLAlchemy, exactly once through a required target-side effect_ledger.",
                 composer_hints=(
-                    "Only SQLite and PostgreSQL URLs are accepted; any other dialect fails validation.",
-                    "The target table must already exist with compatible columns: the sink performs no DDL and refuses a missing table. Ask the operator for a provisioned table name.",
-                    "effect_ledger is REQUIRED: declare the operator-provisioned ledger (table, schema_version, permissions insert/select) on the same database, or validation fails.",
-                    "if_exists accepts only 'append' (the default); there is no insert/upsert mode.",
-                    "url is sanitised and audit-recorded — never put credentials inline; use the secrets store.",
-                    "on_write_failure routes per-row constraint violations (UNIQUE / NOT NULL / CHECK / foreign-key) — the offending row is diverted and the rest of the batch commits. Batch-integrity failures (connection loss, lock timeout, bad SQL) are not row-attributable and crash the run.",
+                    ComposerHint(
+                        "Web runs accept only PostgreSQL URLs, and composer preview refuses any SQLite URL it can read; command-line runs accept SQLite or PostgreSQL. Any other dialect fails validation.",
+                        requires_tools=frozenset({"preview_pipeline"}),
+                    ),
+                    ComposerHint(
+                        "The target table must already exist with compatible columns: the sink performs no DDL and refuses a missing table. Ask the operator for a provisioned table name.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        "effect_ledger is REQUIRED: declare the operator-provisioned ledger (table, schema_version, permissions insert/select) on the same database, or validation fails.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        "if_exists accepts only 'append' (the default); there is no insert/upsert mode.", requires_tools=frozenset()
+                    ),
+                    ComposerHint(
+                        "url is sanitised and audit-recorded — never put credentials inline; use the secrets store.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        "on_write_failure diverts a row that breaks a constraint (UNIQUE, NOT NULL, CHECK, foreign key) or has a field the table lacks; the rest of the batch commits. A lost connection, a lock timeout or bad SQL belongs to no single row and ends the run.",
+                        requires_tools=frozenset(),
+                    ),
                 ),
             )
         return None

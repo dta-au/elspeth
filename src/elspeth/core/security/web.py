@@ -29,33 +29,13 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FutureTimeoutError
 from dataclasses import dataclass
 from ipaddress import IPv4Network, IPv6Network
-from typing import Literal
+from typing import get_args
 
 import httpx
 
 from elspeth.contracts.call_mode import ReplaySSRFRequest
-
-SSRFRefusalKind = Literal[
-    "origin_not_allowed",
-    "malformed_url",
-    "invalid_port",
-    "missing_scheme",
-    "credentials_in_url",
-    "forbidden_scheme",
-    "missing_hostname",
-    "port_zero",
-    "unparseable_ip",
-    "always_blocked_range",
-    "blocked_range",
-    "archived_request_mismatch",
-]
-
-DNSFailureKind = Literal[
-    "dns_failed",
-    "dns_capacity_exhausted",
-    "dns_timeout",
-    "dns_no_addresses",
-]
+from elspeth.contracts.http_policy import DNSFailureKind, SSRFRefusalKind
+from elspeth.contracts.uri import HttpTarget, UriReference
 
 
 class SSRFBlockedError(Exception):
@@ -110,6 +90,32 @@ class NetworkError(Exception):
     def __init__(self, message: str, *, kind: DNSFailureKind) -> None:
         super().__init__(message)
         self.kind: DNSFailureKind = kind
+
+
+# The refusals which depend on what the name resolved to. Every other kind
+# depends only on the URL and is decided again from the URL itself.
+_RESOLVED_ADDRESS_REFUSALS: tuple[SSRFRefusalKind, ...] = ("unparseable_ip", "always_blocked_range", "blocked_range")
+_URL_REFUSALS: tuple[SSRFRefusalKind, ...] = get_args(SSRFRefusalKind)
+_DNS_FAILURES: tuple[DNSFailureKind, ...] = get_args(DNSFailureKind)
+
+
+def recorded_resolution_refusal(kind: object, message: str) -> SSRFBlockedError | NetworkError | None:
+    """Rebuild a refusal by name resolution from its recorded kind; None for any other value."""
+    refusal = recorded_url_refusal(kind, message)
+    if type(refusal) is SSRFBlockedError and refusal.kind not in _RESOLVED_ADDRESS_REFUSALS:
+        return None
+    return refusal
+
+
+def recorded_url_refusal(kind: object, message: str) -> SSRFBlockedError | NetworkError | None:
+    """Rebuild any refusal of a URL from its recorded kind; None for a value outside the closed lists."""
+    for refusal in _URL_REFUSALS:
+        if kind == refusal:
+            return SSRFBlockedError(message, kind=refusal)
+    for failure in _DNS_FAILURES:
+        if kind == failure:
+            return NetworkError(message, kind=failure)
+    return None
 
 
 ALLOWED_SCHEMES = {"http", "https"}
@@ -199,7 +205,7 @@ def _safe_unparsed_url_diagnostic(url: str) -> str:
     return _safe_url_diagnostic_from_parts(url, scheme=_safe_unparsed_scheme_hint(url), host="invalid")
 
 
-def _safe_url_diagnostic(url: str, parsed: urllib.parse.ParseResult) -> str:
+def _safe_url_diagnostic(url: str, parsed: urllib.parse.SplitResult) -> str:
     """Return URL diagnostics without userinfo, path, query, fragment, or raw input."""
     scheme = parsed.scheme.lower() if parsed.scheme else "missing"
     try:
@@ -233,15 +239,20 @@ def _refuse_ascii_control_characters(url: str) -> None:
         raise SSRFBlockedError(f"URL contains an ASCII control character; {_safe_unparsed_url_diagnostic(url)}.", kind="malformed_url")
 
 
-def _parse_url_for_validation(url: str) -> urllib.parse.ParseResult:
+def _parse_url_for_validation(url: str) -> urllib.parse.SplitResult:
     try:
-        return urllib.parse.urlparse(url)
+        return urllib.parse.urlsplit(url)
     except ValueError:
         pass
     raise SSRFBlockedError(f"Malformed URL; {_safe_unparsed_url_diagnostic(url)}.", kind="malformed_url")
 
 
-def _validated_url_hostname(url: str, parsed: urllib.parse.ParseResult) -> str | None:
+def _has_query_delimiter(url: str) -> bool:
+    """urlsplit drops explicitly empty queries on ordinary row URLs."""
+    return "?" in url.partition("#")[0]
+
+
+def _validated_url_hostname(url: str, parsed: urllib.parse.SplitResult) -> str | None:
     try:
         hostname = parsed.hostname
         if hostname is not None and not hostname.isascii():
@@ -254,7 +265,7 @@ def _validated_url_hostname(url: str, parsed: urllib.parse.ParseResult) -> str |
         raise SSRFBlockedError(f"Malformed URL; {_safe_url_diagnostic(url, parsed)}.", kind="malformed_url") from None
 
 
-def _validated_url_port(url: str, parsed: urllib.parse.ParseResult) -> int | None:
+def _validated_url_port(url: str, parsed: urllib.parse.SplitResult) -> int | None:
     try:
         return parsed.port
     except ValueError:
@@ -272,11 +283,21 @@ def validate_url_scheme(url: str) -> None:
         TypeError: If url is not a string
         SSRFBlockedError: If scheme is not in allowlist
     """
+    _validated_scheme_parts(url)
+
+
+def _validated_scheme_parts(url: str, reference: UriReference | None = None) -> urllib.parse.SplitResult:
     if type(url) is not str:
         raise TypeError(f"url must be str, got {type(url).__name__}")
     _refuse_ascii_control_characters(url)
-
-    parsed = _parse_url_for_validation(url)
+    if reference is None:
+        parsed = _parse_url_for_validation(url)
+    else:
+        # The Link parser already validated each component. Reuse the same
+        # scheme, credential, hostname and port checks without parsing it again.
+        parsed = urllib.parse.SplitResult(
+            reference.scheme, reference.authority or "", reference.path, reference.query or "", reference.fragment or ""
+        )
     scheme = parsed.scheme.lower()
     if not scheme:
         raise SSRFBlockedError(
@@ -287,7 +308,7 @@ def validate_url_scheme(url: str) -> None:
     if scheme in ALLOWED_SCHEMES:
         if parsed.username is not None or parsed.password is not None:
             raise SSRFBlockedError(f"URL credentials are not allowed; {_safe_url_diagnostic(url, parsed)}.", kind="credentials_in_url")
-        return
+        return parsed
     raise SSRFBlockedError(
         f"Forbidden URL scheme {parsed.scheme!r} — only http and https are allowed; {_safe_url_diagnostic(url, parsed)}.",
         kind="forbidden_scheme",
@@ -463,7 +484,6 @@ def parse_http_origin(origin: str) -> HTTPOrigin:
         or "?" in origin
         or "#" in origin
         or parsed.path not in ("", "/")
-        or parsed.params
         or parsed.query
         or parsed.fragment
     ):
@@ -471,26 +491,76 @@ def parse_http_origin(origin: str) -> HTTPOrigin:
     return parsed.scheme.lower(), hostname.lower(), port or (443 if parsed.scheme.lower() == "https" else 80)
 
 
-def validate_allowed_http_origin(url: str, allowed_origins: Sequence[HTTPOrigin]) -> None:
+_LONGEST_IP = ":".join(["ffff"] * 8)
+
+
+def _require_representable(url: str, pinned_url: str) -> None:
+    """Refuse an address which HTTPX cannot represent, for example one that is too long.
+
+    HTTPX raises ``InvalidURL`` for it, which is no transport error. A request
+    is sent to the IP address, so its path has to fit behind the longest one.
+    The check must not depend on the resolved address: replay resolves no name.
+    """
+    try:
+        httpx.URL(url)
+        httpx.URL(pinned_url)
+    except (httpx.InvalidURL, UnicodeError):
+        raise SSRFBlockedError(f"Malformed URL; {_safe_unparsed_url_diagnostic(url)}.", kind="malformed_url") from None
+
+
+def parse_http_target(source: str | UriReference) -> HttpTarget:
+    """Perform all input-dependent checks before payload or environment access."""
+    if isinstance(source, UriReference):
+        url = source.raw
+        parsed = _validated_scheme_parts(url, source)
+        has_query = source.query is not None
+    else:
+        url = source
+        parsed = _validated_scheme_parts(url)
+        has_query = _has_query_delimiter(url)
+    hostname = _validated_url_hostname(url, parsed)
+    if not hostname:
+        raise SSRFBlockedError("URL has no hostname", kind="missing_hostname")
+    explicit = _validated_url_port(url, parsed)
+    if explicit == 0:
+        raise SSRFBlockedError("Port 0 is not allowed", kind="port_zero")
+    scheme = parsed.scheme.lower()
+    default = 443 if scheme == "https" else 80
+    port = explicit if explicit is not None else default
+    host = f"[{hostname}]" if ":" in hostname else hostname
+    path = parsed.path or "/"
+    if has_query:
+        path += "?" + parsed.query
+    if parsed.fragment:
+        path += "#" + parsed.fragment
+    _require_representable(url, f"{scheme}://[{_LONGEST_IP}]:{port}{path}")
+    return HttpTarget(url, scheme, hostname, port, path, host if port == default else f"{host}:{port}", "%" in parsed.netloc)
+
+
+def validate_allowed_http_origin(url: str | HttpTarget, allowed_origins: Sequence[HTTPOrigin]) -> None:
     """Refuse an unapproved destination before DNS or replay evidence is read.
 
     A URL containing an ASCII control character is refused even when no
     origins are configured: it cannot be dispatched, so no caller may admit it.
     """
-    if type(url) is not str:
-        raise TypeError(f"url must be str, got {type(url).__name__}")
-    _refuse_ascii_control_characters(url)
+    if isinstance(url, HttpTarget):
+        target: HttpTarget | None = url
+        raw_url = url.url
+    else:
+        if type(url) is not str:
+            raise TypeError(f"url must be str, got {type(url).__name__}")
+        _refuse_ascii_control_characters(url)
+        target = None
+        raw_url = url
     if not allowed_origins:
         return
-    if "\\" in url:
+    if "\\" in raw_url:
         raise SSRFBlockedError("URL contains an ambiguous HTTP origin", kind="origin_not_allowed")
-    validate_url_scheme(url)
-    parsed = _parse_url_for_validation(url)
-    hostname = _validated_url_hostname(url, parsed)
-    port = _validated_url_port(url, parsed)
-    if hostname is None or port == 0 or "%" in parsed.netloc:
+    if target is None:
+        target = parse_http_target(raw_url)
+    if target.encoded_authority:
         raise SSRFBlockedError("URL has no valid HTTP origin", kind="origin_not_allowed")
-    origin = parsed.scheme.lower(), hostname.lower(), port or (443 if parsed.scheme.lower() == "https" else 80)
+    origin = target.scheme, target.hostname.lower(), target.port
     if origin not in allowed_origins:
         raise SSRFBlockedError("HTTP origin is not allowed", kind="origin_not_allowed")
 
@@ -551,7 +621,7 @@ class SSRFSafeRequest:
 
 
 def validate_url_for_ssrf(
-    url: str,
+    url: str | HttpTarget,
     timeout: float = 5.0,
     *,
     allowed_ranges: Sequence[IPv4Network | IPv6Network] = (),
@@ -580,34 +650,8 @@ def validate_url_for_ssrf(
         SSRFBlockedError: If scheme is forbidden or IP is blocked
         NetworkError: If DNS resolution fails or times out
     """
-    # Step 1: Validate scheme
-    validate_url_scheme(url)
-
-    # Step 2: Parse URL components
-    parsed = _parse_url_for_validation(url)
-    hostname = _validated_url_hostname(url, parsed)
-    if not hostname:
-        raise SSRFBlockedError("URL has no hostname", kind="missing_hostname")
-
-    # Determine port (explicit or default)
-    # parsed.port can raise ValueError for out-of-range ports (e.g. 99999).
-    # Port 0 is falsy but must be explicitly rejected (not a valid HTTP port).
-    explicit_port = _validated_url_port(url, parsed)
-
-    if explicit_port is not None:
-        if explicit_port == 0:
-            raise SSRFBlockedError("Port 0 is not allowed", kind="port_zero")
-        port = explicit_port
-    else:
-        port = 443 if parsed.scheme.lower() == "https" else 80
-
-    # Build path (including query string and fragment)
-    path = parsed.path or "/"
-    if parsed.query:
-        path = f"{path}?{parsed.query}"
-    if parsed.fragment:
-        path = f"{path}#{parsed.fragment}"
-
+    target = url if isinstance(url, HttpTarget) else parse_http_target(url)
+    hostname = target.hostname
     # Step 3: Resolve DNS with timeout via bounded thread pool and a bounded
     # outstanding-task semaphore.
     # Using a shared ThreadPoolExecutor (max _DNS_POOL_SIZE workers) instead
@@ -641,30 +685,11 @@ def validate_url_for_ssrf(
     ipv4_addrs = [ip for ip in ip_list if ":" not in ip]
     selected_ip = ipv4_addrs[0] if ipv4_addrs else ip_list[0]
 
-    # Host header must include port for non-default ports (RFC 7230 §5.4).
-    # SNI hostname is always bare (no port) — TLS SNI is hostname-only.
-    scheme_lower = parsed.scheme.lower()
-    default_port = 443 if scheme_lower == "https" else 80
-    # IPv6 literals must be bracketed in the authority / Host header (RFC 3986
-    # §3.2.2, RFC 7230 §5.4); parsed.hostname strips the brackets, so re-add them
-    # for IPv6 (detected by ':') or a non-default port would yield an ambiguous
-    # Host like 2606:...:8080. (elspeth-7144494104)
-    host_for_header = f"[{hostname}]" if ":" in hostname else hostname
-    host_header = f"{host_for_header}:{port}" if port != default_port else host_for_header
-
-    return SSRFSafeRequest(
-        original_url=url,
-        resolved_ip=selected_ip,
-        host_header=host_header,
-        port=port,
-        path=path,
-        scheme=scheme_lower,
-        bare_hostname=hostname,
-    )
+    return SSRFSafeRequest(target.url, selected_ip, target.host_header, target.port, target.path, target.scheme, target.hostname)
 
 
 def validate_archived_ssrf_request(
-    url: str,
+    url: str | HttpTarget,
     archived: ReplaySSRFRequest,
     *,
     allowed_ranges: Sequence[IPv4Network | IPv6Network] = (),
@@ -676,25 +701,15 @@ def validate_archived_ssrf_request(
     archived address, so a forged or newly forbidden pin cannot bypass SSRF
     admission. No resolver or network client is invoked here.
     """
-    validate_url_scheme(url)
-    parsed = _parse_url_for_validation(url)
-    hostname = _validated_url_hostname(url, parsed)
-    if not hostname:
-        raise SSRFBlockedError("URL has no hostname", kind="missing_hostname")
-    explicit_port = _validated_url_port(url, parsed)
-    if explicit_port == 0:
-        raise SSRFBlockedError("Port 0 is not allowed", kind="port_zero")
-    port = explicit_port if explicit_port is not None else (443 if parsed.scheme.lower() == "https" else 80)
-    path = parsed.path or "/"
-    if parsed.query:
-        path = f"{path}?{parsed.query}"
-    if parsed.fragment:
-        path = f"{path}#{parsed.fragment}"
-    scheme = parsed.scheme.lower()
-    default_port = 443 if scheme == "https" else 80
-    host_for_header = f"[{hostname}]" if ":" in hostname else hostname
-    host_header = f"{host_for_header}:{port}" if port != default_port else host_for_header
-
+    target = url if isinstance(url, HttpTarget) else parse_http_target(url)
+    url, hostname, port, path, scheme, host_header = (
+        target.url,
+        target.hostname,
+        target.port,
+        target.path,
+        target.scheme,
+        target.host_header,
+    )
     if (
         archived.original_url != url
         or archived.host_header != host_header

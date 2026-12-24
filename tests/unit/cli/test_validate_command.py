@@ -111,7 +111,7 @@ class TestValidateCommand:
 
     @pytest.mark.parametrize(
         ("serialization_version", "expected_exit"),
-        [(None, 0), ("audit-export-v3", 0), ("audit-export-v2", 1), ("audit-export-v4", 1)],
+        [(None, 0), ("audit-export-v4", 0), ("audit-export-v2", 1), ("audit-export-v3", 1), ("audit-export-v5", 1)],
     )
     def test_validate_export_enabled_post_run_sink(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, serialization_version: str | None, expected_exit: int
@@ -193,7 +193,7 @@ class TestValidateCommand:
             assert "pipeline configuration valid" in result.stdout.lower()
         else:
             assert "serialization_version" in result.output
-            assert "audit-export-v3" in result.output
+            assert "audit-export-v4" in result.output
             assert "pipeline configuration valid" not in result.stdout.lower()
             assert not (tmp_path / "audit.db").exists()
             assert not (tmp_path / "output.json").exists()

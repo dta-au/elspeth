@@ -7,6 +7,7 @@ import pytest
 from sqlalchemy import Engine, select, update
 from sqlalchemy.pool import StaticPool
 
+from elspeth.contracts.composer_effect_receipts import UserRequest
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.session_operation import SessionOperationContext, SessionOperationKind
 from elspeth.web.blobs.service import BlobServiceImpl
@@ -64,7 +65,9 @@ async def test_create_preserves_predecessor_execute_output_reservation(blob_serv
         before = connection.execute(select(blobs_table).where(blobs_table.c.id == str(output.id))).one()
 
     successor = seed_live_operation_context(db_engine, session_id, operation_kind=SessionOperationKind.COMPOSE)
-    created = await blob_service.create_blob(session_id, "next.csv", b"a\n1\n", "text/csv", session_operation_context=successor)
+    created = await blob_service.create_blob(
+        session_id, "next.csv", b"a\n1\n", "text/csv", session_operation_context=successor, origin=UserRequest()
+    )
 
     assert created.status == "ready"
     assert Path(created.storage_path).read_bytes() == b"a\n1\n"
@@ -81,7 +84,7 @@ async def test_creation_recovery_still_refuses_corrupt_predecessor_storage(
     blob_service, db_engine, session_id, compose_context, tmp_path
 ) -> None:
     predecessor = await blob_service.create_blob(
-        session_id, "earlier.csv", b"a\n1\n", "text/csv", session_operation_context=compose_context
+        session_id, "earlier.csv", b"a\n1\n", "text/csv", session_operation_context=compose_context, origin=UserRequest()
     )
     original_path = Path(predecessor.storage_path)
     foreign_path = tmp_path / "not-owned-by-the-reservation.csv"
@@ -104,7 +107,9 @@ async def test_creation_recovery_still_refuses_corrupt_predecessor_storage(
     successor = seed_live_operation_context(db_engine, session_id, operation_kind=SessionOperationKind.COMPOSE)
 
     with pytest.raises(AuditIntegrityError, match="abandoned blob reservation storage escaped exact custody"):
-        await blob_service.create_blob(session_id, "next.csv", b"a\n2\n", "text/csv", session_operation_context=successor)
+        await blob_service.create_blob(
+            session_id, "next.csv", b"a\n2\n", "text/csv", session_operation_context=successor, origin=UserRequest()
+        )
 
     assert original_path.read_bytes() == b"a\n1\n"
     assert foreign_path.read_bytes() == foreign_bytes

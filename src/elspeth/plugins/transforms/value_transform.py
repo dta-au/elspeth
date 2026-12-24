@@ -28,7 +28,7 @@ from elspeth.contracts import Determinism
 from elspeth.contracts.contexts import TransformContext
 from elspeth.contracts.errors import FrameworkBugError
 from elspeth.contracts.field_spelling import header_spelling_canonical
-from elspeth.contracts.plugin_assistance import PluginAssistance
+from elspeth.contracts.plugin_assistance import ComposerHint, PluginAssistance
 from elspeth.contracts.schema import FieldDefinition, SchemaConfig, declare_missing_guaranteed_fields
 from elspeth.contracts.schema_contract import PipelineRow, SchemaContract, declared_type_name_admits
 from elspeth.contracts.type_normalization import classify_runtime_type
@@ -363,7 +363,7 @@ class ValueTransform(BaseTransform):
     name = "value_transform"
     determinism = Determinism.DETERMINISTIC
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:7d4ce6833cb24ca0"
+    source_file_hash: str | None = "sha256:d3ed8b5bf0175f5d"
     config_model = ValueTransformConfig
     passes_through_input = True
     usage_when_to_use: str = (
@@ -689,28 +689,73 @@ class ValueTransform(BaseTransform):
                     "expression or type failures follow on_error. It is not a conditional filtering or routing tool. Stateless and pure."
                 ),
                 composer_hints=(
-                    "Call get_expression_grammar to see the allowed operations — only stdlib-safe expressions are permitted.",
-                    "Achievable here: arithmetic (row['a'] + row['b'], abs(row['n'])), field copies and overwrites, string "
-                    "concatenation, membership tests and conditionals.",
-                    "For case folding/trimming use lower(row['x']), upper(row['x']), strip(row['x']) and casefold(row['x']).",
-                    "Use starts_with(text, prefix) for strict leading-prefix predicates and word_count(text) for whitespace-delimited counts.",
-                    "Use decimal_within(left, right, tolerance) for inclusive decimal-spelling tolerance. It accepts finite int/float "
-                    "values, excluding bool, and a nonnegative tolerance; it does not repair earlier binary-float arithmetic.",
-                    "For type changes use type_coerce.",
-                    "NOT achievable here: regex (pattern extraction, splitting), title-casing, and method-call syntax "
-                    "(row['x'].lower() is rejected; use lower(row['x'])).",
-                    "Only len, abs, lower, upper, strip, casefold, starts_with, word_count, decimal_within "
-                    "are callable. Route text rewriting beyond case folding through an llm transform.",
-                    "Declare arriving types for consumed fields and output types for new targets. A provably incompatible authored target is refused at build; a value-dependent mismatch routes to on_error.",
-                    "Treat any as its own type at typed consumers and union branches, never as a wildcard.",
-                    "A target the schema does not type uses the expression's provable output type over declared inputs; "
-                    "an unknown expression stays 'any'. Add a declaration or type_coerce before a typed consumer when needed.",
-                    "When reading or overwriting an existing field, use its carried name (normally normalized header or source mapping target), not another spelling. A genuinely new target may use any valid new name.",
-                    "A successful expression that evaluates to False stores False rather than filtering the row. "
-                    "Evaluation or type failures follow on_error. Conditional row filtering belongs to a gate node.",
-                    "A result may be nested (row['meta'], or a list, tuple or dict literal); its field is typed 'any'. A set "
-                    "cannot be stored (no canonical order): use a list; keep set literals to membership tests or len().",
-                    "Expressions are sandboxed — file I/O, imports, and external calls are rejected at parse time.",
+                    ComposerHint(
+                        "Call get_expression_grammar to see the allowed operations — only stdlib-safe expressions are permitted.",
+                        frozenset({"get_expression_grammar"}),
+                    ),
+                    ComposerHint(
+                        "Achievable here: arithmetic (row['a'] + row['b'], abs(row['n'])), field copies and overwrites, string "
+                        "concatenation, membership tests and conditionals.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "For case folding/trimming use lower(row['x']), upper(row['x']), strip(row['x']) and casefold(row['x']).",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "Use starts_with(text, prefix) for strict leading-prefix predicates and word_count(text) for whitespace-delimited counts.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "Use decimal_within(left, right, tolerance) for inclusive decimal-spelling tolerance. It accepts finite int/float "
+                        "values, excluding bool, and a nonnegative tolerance; it does not repair earlier binary-float arithmetic.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "For type changes use type_coerce.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "NOT achievable here: regex (pattern extraction, splitting), title-casing, and method-call syntax "
+                        "(row['x'].lower() is rejected; use lower(row['x'])).",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "Only len, abs, lower, upper, strip, casefold, starts_with, word_count, decimal_within "
+                        "are callable. Route text rewriting beyond case folding through an llm transform.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "Declare arriving types for consumed fields and output types for new targets. A provably incompatible authored target is refused at build; a value-dependent mismatch routes to on_error.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "Treat any as its own type at typed consumers and union branches, never as a wildcard.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "A target the schema does not type uses the expression's provable output type over declared inputs; "
+                        "an unknown expression stays 'any'. Add a declaration or type_coerce before a typed consumer when needed.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "When reading or overwriting an existing field, use its carried name (normally normalized header or source mapping target), not another spelling. A genuinely new target may use any valid new name.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "A successful expression that evaluates to False stores False rather than filtering the row. "
+                        "Evaluation or type failures follow on_error. Conditional row filtering belongs to a gate node.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "A result may be nested (row['meta'], or a list, tuple or dict literal); its field is typed 'any'. A set "
+                        "cannot be stored (no canonical order): use a list; keep set literals to membership tests or len().",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "Expressions are sandboxed — file I/O, imports, and external calls are rejected at parse time.",
+                        frozenset(),
+                    ),
                 ),
             )
         return None

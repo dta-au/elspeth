@@ -1,23 +1,25 @@
 from __future__ import annotations
 
 from collections.abc import Awaitable
-from dataclasses import replace
 from typing import Annotated
 from uuid import uuid4
 
 from elspeth.contracts import errors as contract_errors
+from elspeth.contracts.composer_admission import AdmittedOperation
+from elspeth.contracts.composer_effect_receipts import ProposalAcceptance
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.session_operation import SessionOperationKind
 from elspeth.contracts.trust_boundary import observation_boundary
 from elspeth.web.catalog.policy_view import PolicyCatalogView
 from elspeth.web.compartments import compartment_ingress_record
+from elspeth.web.composer.graph_recovery import qualify_editable_checkpoint
 from elspeth.web.composer.pipeline_proposal import composition_content_hash
 from elspeth.web.composer.protocol import ComposerRuntimePreflightError, ToolArgumentError
-from elspeth.web.composer.required_controls import (
-    merge_required_control_affected_components,
-    wire_required_controls_state,
-)
+from elspeth.web.composer.required_controls import RequiredControlRefusal, required_control_refusal
+from elspeth.web.composer.tool_admission import AdmissionCapture
 from elspeth.web.composer.tools import is_approval_required_blob_store_only_mutation_tool, is_blob_store_only_mutation_tool
+from elspeth.web.composer.tools._common import _candidate_rejection_result
+from elspeth.web.composer.tools.discovery import is_proposal_eligible_tool
 from elspeth.web.coordination.lifecycle import SessionOperationLease
 from elspeth.web.required_work import (
     RequiredAuthorityKind,
@@ -28,6 +30,7 @@ from elspeth.web.required_work import (
 )
 from elspeth.web.secrets.wiring_policy import runtime_secret_wiring_policy
 from elspeth.web.sessions.composer_app_services import composer_app_services
+from elspeth.web.sessions.http_group_reduction import http_route_template, preserve_http_exception_context, reduce_for_http
 from elspeth.web.sessions.pipeline_rejection import PipelineRejectionExpected
 from elspeth.web.sessions.pipeline_rejection_custody import (
     close_required_proposal_lease,
@@ -36,7 +39,14 @@ from elspeth.web.sessions.pipeline_rejection_custody import (
     read_composition_rejection_authority,
     reject_pipeline_with_required_custody,
 )
-from elspeth.web.sessions.protocol import ProposalStateConflictError, StaleComposeStateError
+from elspeth.web.sessions.prompt_file_review import PromptFileReviewStale
+from elspeth.web.sessions.protocol import (
+    InterpretationResolveError,
+    ProposalAcceptanceRefusal,
+    ProposalEffectRequiresAcceptanceError,
+    ProposalStateConflictError,
+    StaleComposeStateError,
+)
 
 from .._helpers import (
     UUID,
@@ -89,6 +99,7 @@ async def _reject_legacy_proposal_refusal(
     session_id: UUID,
     proposal_id: UUID,
     actor: str,
+    admission: AdmittedOperation | None,
     lease: SessionOperationLease,
     cancellations: _DeferredCancellationState,
 ) -> bool:
@@ -99,6 +110,7 @@ async def _reject_legacy_proposal_refusal(
                 session_id=session_id,
                 proposal_id=proposal_id,
                 actor=actor,
+                admission=admission,
                 session_operation_context=lease.context,
             ),
             state=cancellations,
@@ -324,6 +336,8 @@ async def accept_composition_proposal(
     user: Annotated[UserIdentity, Depends(require_pipeline_user)],
     body: AcceptProposalRequest | None = None,
 ) -> CompositionProposalResponse:
+    method = request.method
+    route = http_route_template(request)
     session = await _verify_session_ownership(session_id, user, request)
     compose_lock = await _get_session_compose_lock_registry(request).get_lock(str(session.id))
     async with compose_lock:
@@ -368,7 +382,9 @@ async def accept_composition_proposal(
                 )
                 cleanup = await close_required_proposal_lease(lease, coordinator=required_work)
                 if cleanup:
-                    raise original_outcome_group("Manual acceptance refusal and exact close originals", request_error, *cleanup)
+                    failure = original_outcome_group("Manual acceptance refusal and exact close originals", request_error, *cleanup)
+                    with preserve_http_exception_context(failure):
+                        raise reduce_for_http(failure, method=method, route=route)
                 raise request_error
             try:
                 route_settlement = await settle_pipeline_proposal_under_compose_lock(
@@ -384,11 +400,12 @@ async def accept_composition_proposal(
             except ComposerRuntimePreflightError as preflight_error:
                 preflight_failure = _accept_runtime_preflight_failure(proposal)
                 cleanup = await close_required_proposal_lease(lease, coordinator=required_work)
-                if cleanup:
-                    raise original_outcome_group(
-                        "Manual acceptance preflight and exact close originals", preflight_error, preflight_failure, *cleanup
-                    ) from preflight_error
-                raise preflight_failure from preflight_error
+                if not cleanup:
+                    raise preflight_failure from preflight_error
+                failure = original_outcome_group(
+                    "Manual acceptance preflight and exact close originals", preflight_error, preflight_failure, *cleanup
+                )
+                preflight_cause = preflight_error
             except BaseException as primary:
                 cleanup = await close_required_proposal_lease(lease, coordinator=required_work)
                 if cleanup:
@@ -396,16 +413,23 @@ async def accept_composition_proposal(
                         required_work,
                         original_outcome_group("Manual acceptance original and required lease close", primary, *cleanup),
                         lease=lease,
+                        method=method,
+                        route=route,
                     )
-                raise_required_proposal_failure(required_work, primary, lease=lease)
-            cleanup = await close_required_proposal_lease(lease, coordinator=required_work)
-            if cleanup:
-                raise_required_proposal_failure(
-                    required_work,
-                    original_outcome_group("Manual accepted publication and exact lease close originals", *cleanup),
-                    lease=lease,
-                )
-            return _composition_proposal_response(route_settlement.settlement.proposal)
+                raise_required_proposal_failure(required_work, primary, lease=lease, method=method, route=route)
+            else:
+                cleanup = await close_required_proposal_lease(lease, coordinator=required_work)
+                if cleanup:
+                    raise_required_proposal_failure(
+                        required_work,
+                        original_outcome_group("Manual accepted publication and exact lease close originals", *cleanup),
+                        lease=lease,
+                        method=method,
+                        route=route,
+                    )
+                return _composition_proposal_response(route_settlement.settlement.proposal)
+            with preserve_http_exception_context(failure, group_cause=preflight_cause):
+                raise reduce_for_http(failure, method=method, route=route)
 
         durable_transition = False
         cancellation_deferred = False
@@ -434,12 +458,48 @@ async def accept_composition_proposal(
                     detail="Only pending proposals can be accepted.",
                 )
 
+            if not is_proposal_eligible_tool(proposal.tool_name):
+                refusal_cancellations = _DeferredCancellationState()
+                try:
+                    await _await_with_deferred_cancellation(
+                        service.reject_composition_proposal(
+                            session_id=session.id,
+                            proposal_id=proposal.id,
+                            actor=f"system:proposal-ineligible:user:{user.user_id}",
+                            session_operation_context=lease.context,
+                            refusal=ProposalAcceptanceRefusal.TOOL_NOT_ELIGIBLE,
+                        ),
+                        state=refusal_cancellations,
+                    )
+                except ProposalStateConflictError as conflict:
+                    refusal_cancellations.raise_if_requested()
+                    raise HTTPException(status_code=409, detail="Only pending proposals can be accepted.") from conflict
+                durable_transition = True
+                refusal_cancellations.raise_if_requested()
+                raise HTTPException(
+                    status_code=422,
+                    detail={
+                        "detail": (
+                            "This tool cannot be accepted from a stored proposal, so nothing was applied. "
+                            "The proposal has been automatically rejected."
+                        ),
+                        "error_type": "proposal_tool_not_eligible",
+                        "tool_name": proposal.tool_name,
+                    },
+                )
+
             current_record = await service.get_current_state(session.id)
-            if (
-                proposal.base_state_id is not None
-                and (current_record is None or current_record.id != proposal.base_state_id)
-                and not (blob_effect_applied and current_record is not None)
-            ):
+            current_state_id = current_record.id if current_record is not None else None
+            # A graph change staged before the session had any state never saw
+            # the state that exists now; the service refuses it at commit, so
+            # refuse it here, before the stored call re-executes, where a later
+            # refusal would blame some other cause. Blob-store-only tools never
+            # touch the graph and keep their existing treatment.
+            graph_change_without_base = (
+                proposal.base_state_id is None and current_state_id is not None and not is_blob_store_only_mutation_tool(proposal.tool_name)
+            )
+            changed_base = proposal.base_state_id is not None and proposal.base_state_id != current_state_id
+            if (graph_change_without_base or changed_base) and not (blob_effect_applied and current_record is not None):
                 raise HTTPException(
                     status_code=409,
                     detail={
@@ -504,6 +564,8 @@ async def accept_composition_proposal(
                         expected_current_state_id=current_record.id if current_record is not None else None,
                         state=accepted_state,
                         actor=f"user:{user.user_id}",
+                        # An earlier attempt already made the file change; nothing runs now.
+                        admission=None,
                         session_operation_context=lease.context,
                     )
                 )
@@ -519,6 +581,13 @@ async def accept_composition_proposal(
                     raise asyncio.CancelledError
                 return response
             legacy_cancellations = _DeferredCancellationState()
+            acceptance = AdmissionCapture.for_call(
+                proposal.tool_name,
+                current_state,
+                session_scope=f"session:{session.id}",
+                plugin_snapshot=plugin_snapshot,
+                expected=proposal_authority.admission,
+            )
             try:
                 result, was_cancelled = await _await_with_deferred_cancellation(
                     run_sync_in_worker(
@@ -543,9 +612,11 @@ async def accept_composition_proposal(
                         composer_provider=proposal.composer_provider,
                         composer_skill_hash=proposal.composer_skill_hash,
                         tool_arguments_hash=proposal.tool_arguments_hash,
-                        executing_proposal_id=str(proposal.id),
+                        effect_origin=ProposalAcceptance(proposal.id),
+                        admission=acceptance,
                         validate_arguments=True,
                         require_data_dir_for_paths=True,
+                        require_explicit_file_sink_policy=True,
                     ),
                     state=legacy_cancellations,
                 )
@@ -555,6 +626,7 @@ async def accept_composition_proposal(
                     session_id=session.id,
                     proposal_id=proposal.id,
                     actor=f"system:argument-invalid:user:{user.user_id}",
+                    admission=acceptance.operation,
                     lease=lease,
                     cancellations=legacy_cancellations,
                 )
@@ -575,38 +647,50 @@ async def accept_composition_proposal(
                     },
                 ) from argument_error
             cancellation_deferred = cancellation_deferred or was_cancelled
-            if result.success and result.updated_state.version > current_state.version and result.validation.is_valid:
-                finalized_state, was_cancelled = await _await_with_deferred_cancellation(
-                    run_sync_in_worker(
-                        wire_required_controls_state,
-                        result.updated_state,
-                        plugin_snapshot,
-                        policy_catalog,
-                    ),
+            # What the user accepts is what commits, and the server never adds
+            # a required control itself. The deployment's required controls,
+            # or their availability to this user, may differ from when the
+            # proposal was made, so the edit the stored call produces now may
+            # leave an LLM step without a required control. Refuse it: reject
+            # the proposal whole, commit nothing, and name the controls.
+            control_refusal: RequiredControlRefusal | None = None
+            if result.success and result.updated_state.version > current_state.version:
+                control_refusal, was_cancelled = await _await_with_deferred_cancellation(
+                    run_sync_in_worker(required_control_refusal, current_state, result.updated_state, plugin_snapshot, policy_catalog),
                     state=legacy_cancellations,
                 )
                 cancellation_deferred = cancellation_deferred or was_cancelled
-                if finalized_state is not result.updated_state:
-                    finalized_validation, was_cancelled = await _await_with_deferred_cancellation(
-                        run_sync_in_worker(
-                            policy_catalog.validate_composition_state,
-                            finalized_state,
+            if control_refusal is not None:
+                durable_transition = await _reject_legacy_proposal_refusal(
+                    service,
+                    session_id=session.id,
+                    proposal_id=proposal.id,
+                    actor=f"system:required-controls-changed:user:{user.user_id}",
+                    admission=acceptance.operation,
+                    lease=lease,
+                    cancellations=legacy_cancellations,
+                )
+                legacy_cancellations.raise_if_requested()
+                if cancellation_deferred:
+                    raise asyncio.CancelledError
+                raise HTTPException(
+                    status_code=422,
+                    detail={
+                        "detail": (
+                            "This proposal cannot be accepted as it stands. "
+                            + control_refusal.message
+                            + " "
+                            + (
+                                "The proposal has been automatically rejected. Ask the composer to propose the change again."
+                                if durable_transition
+                                else "The proposal is already terminal. Reload the proposals to see its recorded outcome."
+                            )
                         ),
-                        state=legacy_cancellations,
-                    )
-                    cancellation_deferred = cancellation_deferred or was_cancelled
-                    if not finalized_validation.validation.is_valid:
-                        raise AuditIntegrityError("Required-control proposal finalization produced an invalid composition")
-                    result = replace(
-                        result,
-                        updated_state=finalized_validation.authored_state,
-                        validation=finalized_validation.validation,
-                        affected_nodes=merge_required_control_affected_components(
-                            result.affected_nodes,
-                            result.updated_state,
-                            finalized_validation.authored_state,
-                        ),
-                    )
+                        "error_type": "proposal_required_controls_changed",
+                        "tool_name": proposal.tool_name,
+                        "missing_controls": [control.to_dict() for control in control_refusal.missing_controls],
+                    },
+                )
 
             if (
                 result.success
@@ -618,6 +702,7 @@ async def accept_composition_proposal(
                     session_id=session.id,
                     proposal_id=proposal.id,
                     actor=f"system:no-change:user:{user.user_id}",
+                    admission=acceptance.operation,
                     lease=lease,
                     cancellations=legacy_cancellations,
                 )
@@ -640,6 +725,23 @@ async def accept_composition_proposal(
                     },
                 )
 
+            # Replay commits a standalone graph. A pending incremental edit
+            # cannot rely on a later tool batch to supply missing endpoints.
+            if result.success and result.updated_state.version > current_state.version:
+                qualification, was_cancelled = await _await_with_deferred_cancellation(
+                    run_sync_in_worker(qualify_editable_checkpoint, result.updated_state),
+                    state=legacy_cancellations,
+                )
+                cancellation_deferred = cancellation_deferred or was_cancelled
+                if not qualification.eligible:
+                    result = _candidate_rejection_result(
+                        current_state,
+                        f"The proposed graph cannot be edited ({', '.join(qualification.reason_codes)}). "
+                        "Check component names, IDs and edge endpoints.",
+                        error_code="checkpoint_ineligible",
+                        rejected_component=None,
+                    )
+
             accepted_state = None
             if result.updated_state.version == current_state.version:
                 # The tool ran but did not advance composition state. The route
@@ -660,7 +762,10 @@ async def accept_composition_proposal(
                     if result.validation.errors and result.validation.errors[0].component == "rejected_mutation":
                         error_summary = result.validation.errors[0].message or error_summary
                     validation_errors_payload = (
-                        [{"component": entry.component, "message": entry.message} for entry in result.validation.errors]
+                        [
+                            {"component": entry.component, "message": entry.message, "error_code": entry.error_code}
+                            for entry in result.validation.errors
+                        ]
                         if result.validation is not None
                         else []
                     )
@@ -701,6 +806,7 @@ async def accept_composition_proposal(
                                 session_id=session.id,
                                 proposal_id=proposal.id,
                                 actor=f"system:auto_reject_validation_failed:user:{user.user_id}",
+                                admission=acceptance.operation,
                                 session_operation_context=lease.context,
                             )
                         )
@@ -723,9 +829,13 @@ async def accept_composition_proposal(
                         },
                     )
                 if not is_approval_required_blob_store_only_mutation_tool(proposal.tool_name):
-                    raise HTTPException(
-                        status_code=409,
-                        detail="Accepted proposal did not change composition state.",
+                    # Every eligible blob-store-only tool is approval-required, and an
+                    # eligible graph tool whose replay left the content unchanged was
+                    # refused as no-change above. Reaching here means the tool changed
+                    # the composition without advancing its version; accepting would
+                    # record the proposal without the change it made.
+                    raise AuditIntegrityError(
+                        f"Accepted proposal tool {proposal.tool_name!r} changed the composition without advancing its version"
                     )
                 if current_record is None:
                     (accepted_state, _validation), was_cancelled = await _await_accept_state_data(
@@ -788,6 +898,7 @@ async def accept_composition_proposal(
                         expected_current_state_id=current_record.id if current_record is not None else None,
                         state=accepted_state,
                         actor=f"user:{user.user_id}",
+                        admission=acceptance.operation,
                         session_operation_context=lease.context,
                         prepared_interpretations=prepared_interpretations,
                     )
@@ -795,7 +906,11 @@ async def accept_composition_proposal(
                 cancellation_deferred = cancellation_deferred or was_cancelled
             except KeyError:
                 raise HTTPException(status_code=404, detail="Proposal not found") from None
-            except (StaleComposeStateError, ValueError) as error:
+            except (StaleComposeStateError, ProposalStateConflictError, InterpretationResolveError, PromptFileReviewStale) as error:
+                # Owned refusal types only: the state moved, or the card
+                # writer refused a review card (draft or shape mismatch) or
+                # its prompt file. Any other ValueError is a broken invariant
+                # or a corrupt stored row and must stay a 500, not a conflict.
                 raise HTTPException(status_code=409, detail=str(error)) from error
 
             durable_transition = True
@@ -834,6 +949,8 @@ async def reject_composition_proposal(
     request: Request,
     user: Annotated[UserIdentity, Depends(require_pipeline_user)],
 ) -> CompositionProposalResponse:
+    method = request.method
+    route = http_route_template(request)
     session = await _verify_session_ownership(session_id, user, request)
     compose_lock = await _get_session_compose_lock_registry(request).get_lock(str(session.id))
     async with compose_lock:
@@ -856,6 +973,7 @@ async def reject_composition_proposal(
         lease.bind_required_work(required_work)
         binding = RequiredWorkBinding(required_work, 0, 0, RequiredWorkRole.TURN)
         preparation_failure: BaseException | None = None
+        preparation_cause: BaseException | None = None
         try:
             authority, preparation_cancellations = await read_composition_rejection_authority(
                 service,
@@ -869,14 +987,17 @@ async def reject_composition_proposal(
                 preparation_failure = original_outcome_group(
                     "Manual rejection preparation and required close originals", preparation_error, *cleanup
                 )
-                if isinstance(preparation_failure, BaseExceptionGroup):
-                    raise preparation_failure from preparation_error
+                preparation_cause = preparation_error
             else:
                 if isinstance(preparation_error, KeyError):
                     raise HTTPException(status_code=404, detail="Proposal not found") from preparation_error
                 raise
+        if isinstance(preparation_failure, BaseExceptionGroup):
+            with preserve_http_exception_context(preparation_failure, group_cause=preparation_cause):
+                raise reduce_for_http(preparation_failure, method=method, route=route)
         if preparation_failure is not None:
-            raise preparation_failure
+            with preserve_http_exception_context(preparation_failure):
+                raise reduce_for_http(preparation_failure, method=method, route=route)
         if authority.pipeline is None:
             try:
                 proposal, was_cancelled = await _await_with_deferred_cancellation(
@@ -887,7 +1008,7 @@ async def reject_composition_proposal(
                         session_operation_context=lease.context,
                     )
                 )
-            except ValueError as legacy_error:
+            except (ProposalStateConflictError, ProposalEffectRequiresAcceptanceError) as legacy_error:
                 await _close_proposal_lease_before_commit(lease, primary=legacy_error)
                 raise HTTPException(status_code=409, detail=str(legacy_error)) from legacy_error
             except BaseException as legacy_error:
@@ -900,7 +1021,9 @@ async def reject_composition_proposal(
                 session_id=session.id,
             )
             if preparation_cancellations:
-                raise original_outcome_group("Manual nonpipeline preparation original cancellations", *preparation_cancellations)
+                failure = original_outcome_group("Manual nonpipeline preparation original cancellations", *preparation_cancellations)
+                with preserve_http_exception_context(failure):
+                    raise reduce_for_http(failure, method=method, route=route)
             if was_cancelled or cleanup_cancelled:
                 raise asyncio.CancelledError
             return response
@@ -955,13 +1078,19 @@ async def reject_composition_proposal(
                     required_work,
                     original_outcome_group("Manual rejection original and actual lease close", primary, *cleanup),
                     lease=lease,
+                    method=method,
+                    route=route,
                 )
             if isinstance(primary, ValueError):
                 raise HTTPException(status_code=409, detail=str(primary)) from primary
-            raise_required_proposal_failure(required_work, primary, lease=lease)
+            raise_required_proposal_failure(required_work, primary, lease=lease, method=method, route=route)
         if cleanup:
             raise_required_proposal_failure(
-                required_work, original_outcome_group("Manual rejection actual close originals", *cleanup), lease=lease
+                required_work,
+                original_outcome_group("Manual rejection actual close originals", *cleanup),
+                lease=lease,
+                method=method,
+                route=route,
             )
         if pipeline_proposal is None:
             raise AuditIntegrityError("Manual rejection lost its validated actual row")

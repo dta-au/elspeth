@@ -76,7 +76,7 @@ class ScheduledWorkFields:
     collector_name: str | None
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class SchedulerWorkCodec:
     """Bidirectional WorkItem <-> scheduler payload mapper."""
 

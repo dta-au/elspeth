@@ -22,6 +22,7 @@ from elspeth.contracts.errors import AuditIntegrityError, OrchestrationInvariant
 from elspeth.contracts.identity import LineageFrame
 from elspeth.contracts.results import RowResult, failed_barrier_group_results
 from elspeth.contracts.types import CoalesceName, NodeID
+from elspeth.engine.executors.sink import DiversionCounts
 from elspeth.engine.orchestrator.outcomes import (
     accumulate_row_outcomes,
     flush_coalesce_pending,
@@ -58,6 +59,7 @@ class _FakeRowResult:
 class _FakeCoalesceOutcome:
     merged_token: TokenInfo | None
     failure_reason: str | None
+    failed_group_id: str | None = None
     coalesce_name: str | None = None
     consumed_tokens: tuple[TokenInfo, ...] = ()
     # A real outcome carries the merge's identity whenever it carries a merged token.
@@ -297,6 +299,7 @@ def _make_failed_coalesce_outcome(
     return _FakeCoalesceOutcome(
         merged_token=None,
         failure_reason=failure_reason,
+        failed_group_id="fg-outcomes-test" if not consumed_tokens else None,
         coalesce_name=coalesce_name,
         consumed_tokens=consumed_tokens,
     )
@@ -663,16 +666,18 @@ class TestAccumulateSharedQuarantinePair:
         with pytest.raises(OrchestrationInvariantError, match="no durable PENDING_SINK scheduler handoff"):
             accumulate_row_outcomes([unparked], counters, pending)
         assert pending["output"] == []
+        assert counters == _make_counters()
 
     @pytest.mark.parametrize(
         ("sink_name", "scheduler_pending_sink", "authoritative_error_hash"),
         [
             ("bad", False, "0123456789abcdef"),
             ("bad", True, None),
+            ("bad", True, " "),
             (None, True, None),
             (None, False, "0123456789abcdef"),
         ],
-        ids=["sink_without_handoff", "sink_without_hash", "discard_with_handoff", "discard_with_hash"],
+        ids=["sink_without_handoff", "sink_without_hash", "sink_with_blank_hash", "discard_with_handoff", "discard_with_hash"],
     )
     def test_the_shared_pair_refuses_a_mixed_shape(
         self, sink_name: str | None, scheduler_pending_sink: bool, authoritative_error_hash: str | None
@@ -1119,7 +1124,7 @@ class TestReconcileSinkWriteDiversions:
             counters,
             sink_name="risk_sink",
             pending_outcome=PendingOutcome(outcome=TerminalOutcome.SUCCESS, path=TerminalPath.GATE_ROUTED),
-            diversion_count=1,
+            diversions=DiversionCounts(failsink_mode=1),
         )
 
         assert counters.rows_succeeded == 6
@@ -1140,7 +1145,7 @@ class TestReconcileSinkWriteDiversions:
             counters,
             sink_name="output",
             pending_outcome=PendingOutcome(outcome=TerminalOutcome.SUCCESS, path=TerminalPath.COALESCED, join_group_id="join-1"),
-            diversion_count=1,
+            diversions=DiversionCounts(failsink_mode=1),
         )
 
         assert counters.rows_coalesced == 0
@@ -1335,8 +1340,7 @@ class TestHandleCoalesceTimeouts:
         group's consumed tokens' terminals itself — this sweep must hand EVERY
         consumed token, exactly once, to the one failed-group seam, out of
         claim (a staged escalation loss commits with the sweep's release).
-        Completeness by set equality, not just no-duplicates (recent-code-hints
-        2026-08-21: the zero-write direction has no automatic detection)."""
+        Set equality also catches consumed tokens missing from the writes."""
         tokens = (
             _branch_token("token-a"),
             _branch_token("token-b"),
@@ -1472,7 +1476,10 @@ class TestHandleCoalesceTimeouts:
         assert counters.rows_failed == 0
         assert counters.rows_coalesced == 0
         assert processor.mark_blocked_barrier_terminal_calls == []
-        assert processor.settle_failed_coalesce_group_calls == []
+        [call] = processor.settle_failed_coalesce_group_calls
+        assert call["consumed_tokens"] == ()
+        assert call["group_id"] == "fg-outcomes-test"
+        assert call["failure_reason"] == "best_effort_timeout_no_arrivals"
         assert processor.process_token_calls == []
 
 

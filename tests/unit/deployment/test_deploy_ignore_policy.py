@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import subprocess
+from fnmatch import fnmatchcase
 from pathlib import Path
 
 import pytest
@@ -161,6 +162,32 @@ def test_docker_context_keeps_what_the_dockerfile_copies(path: str) -> None:
     assert _docker_ignored(path, _dockerignore_patterns()) is False
 
 
+def _docker_copy_members(source: str, tracked_paths: list[str]) -> list[str]:
+    """Match each COPY component separately and include descendants of matched directories."""
+    patterns = source.rstrip("/").split("/")
+    members = []
+    for path in tracked_paths:
+        prefix = path.split("/")[: len(patterns)]
+        if len(prefix) == len(patterns) and all(fnmatchcase(name, pattern) for name, pattern in zip(prefix, patterns, strict=True)):
+            members.append(path)
+    return members
+
+
+def test_docker_copy_wildcard_matches_one_component_before_ignore_filtering() -> None:
+    tracked = [
+        "gateway/compiled_notices/build.py",
+        "gateway/compiled_notices/other.py",
+        "gateway/compiled_notices/nested/build.py",
+        "gateway/compiled_notices/build.pyc",
+        "gateway/compiled_notices_extra/build.py",
+    ]
+    members = _docker_copy_members("gateway/compiled_notices/*.py", tracked)
+    assert members == ["gateway/compiled_notices/build.py", "gateway/compiled_notices/other.py"]
+    assert [path for path in members if _docker_ignored(path, ["**/other.py"])] == ["gateway/compiled_notices/other.py"]
+    assert _docker_copy_members("gateway/compiled_notices/*.txt", tracked) == []
+    assert _docker_copy_members("gateway/compiled_notices/nes?ed/", tracked) == ["gateway/compiled_notices/nested/build.py"]
+
+
 def test_every_dockerfile_copy_source_survives_the_context() -> None:
     """Derive the keep-list from the Dockerfile rather than restating it."""
     import re
@@ -174,8 +201,7 @@ def test_every_dockerfile_copy_source_survives_the_context() -> None:
         if match is None:
             continue
         for source in match.group(1).split():
-            prefix = source.rstrip("/")
-            members = [path for path in tracked_paths if path == prefix or path.startswith(prefix + "/")]
+            members = _docker_copy_members(source, tracked_paths)
             assert members, f"Dockerfile COPY source {source!r} matches no tracked file"
             lost = [path for path in members if _docker_ignored(path, patterns) and not path.endswith((".md", ".test.ts", ".test.tsx"))]
             if lost:

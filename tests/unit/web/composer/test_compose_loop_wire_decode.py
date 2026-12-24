@@ -29,7 +29,8 @@ from sqlalchemy import select
 
 from elspeth.contracts.composer_audit import ComposerToolStatus, ToolArgumentErrorCategory
 from elspeth.contracts.composer_llm_audit import ToolContractDialect
-from elspeth.contracts.prompt_guard import PromptGuardContentPart, PromptGuardToolArgumentParts
+from elspeth.contracts.composer_messages import AssistantMessage, ComposerMessage, ToolCallRecord
+from elspeth.contracts.prompt_guard import DetachedPromptGuardEvidence
 from elspeth.web.composer._compose_loop_carriers import _AdmittedLLMCompletion
 from elspeth.web.composer.advisor_checkpoint import AdvisorCheckpointOwner
 from elspeth.web.composer.protocol import ComposerPluginCrashError, ToolArgumentError
@@ -37,8 +38,9 @@ from elspeth.web.composer.provider_gateway import _admit_composer_llm_completion
 from elspeth.web.composer.service import ComposerAvailability, ComposerServiceImpl
 from elspeth.web.composer.state import ValidationSummary
 from elspeth.web.composer.tools import ToolResult
-from elspeth.web.composer.tools import execute_tool as _real_execute_tool
 from elspeth.web.sessions.models import chat_messages_table
+from tests.helpers.tool_calls import answering
+from tests.helpers.tool_calls import execute_tool as _real_execute_tool
 from tests.unit.web.composer._helpers import (
     FakeChoice,
     FakeFunction,
@@ -136,9 +138,7 @@ class _Turn:
             *,
             provider_custody: object | None = None,
             credential_state: object | None = None,
-            prompt_guard_trusted_message_indexes: frozenset[int] = frozenset(),
-            prompt_guard_content_parts: tuple[tuple[PromptGuardContentPart, ...] | None, ...] | None = None,
-            prompt_guard_tool_argument_parts: tuple[tuple[PromptGuardToolArgumentParts, ...] | None, ...] | None = None,
+            prompt_guard_evidence: DetachedPromptGuardEvidence,
         ) -> _AdmittedLLMCompletion:
             self.sent_tool_lists.append(tools)
             return responses.pop(0) if responses else _text_response()
@@ -262,7 +262,8 @@ class TestWireFactParity:
         assert (outcome.strict_sent, outcome.wire_conformant) == expected
         assert (invocation.strict_sent, invocation.wire_conformant) == expected
         assert (entry["strict_sent"], entry["wire_conformant"]) == expected
-        expected_status = ComposerToolStatus.SUCCESS if call_id in {"call_success", "call_unknown"} else ComposerToolStatus.ARG_ERROR
+        # A name the request did not offer is refused as an argument error too.
+        expected_status = ComposerToolStatus.SUCCESS if call_id == "call_success" else ComposerToolStatus.ARG_ERROR
         assert invocation.status is expected_status
 
     @pytest.mark.asyncio
@@ -287,17 +288,22 @@ class TestTranscriptBytes:
 
     @staticmethod
     def _rewrite(name: str, arguments: dict[str, Any], *, dialect: ToolContractDialect, semantic: bool) -> str:
-        from elspeth.web.composer.tool_batch import _replace_llm_tool_call_arguments
+        from elspeth.web.composer.tool_batch import _BatchAssistant, _replace_llm_tool_call_arguments
 
-        messages: list[dict[str, Any]] = [
-            {
-                "role": "assistant",
-                "content": None,
-                "tool_calls": [{"id": "call_1", "type": "function", "function": {"name": name, "arguments": "{}"}}],
-            }
-        ]
-        _replace_llm_tool_call_arguments(messages, tool_call_id="call_1", arguments=arguments, dialect=dialect, semantic=semantic)
-        encoded = messages[0]["tool_calls"][0]["function"]["arguments"]
+        assistant = AssistantMessage(content=None, tool_calls=(ToolCallRecord("call_1", name, "{}"),))
+        messages: list[ComposerMessage] = [assistant]
+        active = _replace_llm_tool_call_arguments(
+            messages,
+            active=_BatchAssistant(0, assistant, None),
+            call_index=0,
+            tool_name=name,
+            tool_call_id="call_1",
+            arguments=arguments,
+            dialect=dialect,
+            semantic=semantic,
+        )
+        assert messages[0] is active.message and active.message.tool_calls
+        encoded = active.message.tool_calls[0].arguments
         assert type(encoded) is str
         return encoded
 
@@ -348,11 +354,11 @@ class TestPersistedP4RowCarriesTheFacts:
             patch.object(service._provider_gateway, "_call_llm", new_callable=AsyncMock) as mock_llm,
             patch(
                 "elspeth.web.composer.tool_batch.execute_tool",
-                side_effect=[
+                side_effect=answering(
                     success_result,
-                    ToolArgumentError(argument="patch", expected="a string", actual_type="int"),
+                    ToolArgumentError(argument="patch", expected="a string", actual_type="int", code="semantic_rule"),
                     RuntimeError("synthetic plugin bug"),
-                ],
+                ),
             ),
         ):
             mock_llm.side_effect = turns

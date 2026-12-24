@@ -81,11 +81,9 @@ Fields the server writes, allowed by name and reported as `server_written`:
   its `options.approved_prompt_artifact_hash` go from a value to null on any
   component. The server clears it whenever it reconciles that node, and a
   run binds the hash from the admitted snapshot. A change to another value,
-  or on an inline-prompt step, still counts only on a named component;
-- a deployment-required control the server auto-wired into the turn's
-  graph (a new node whose requirement row carries `required_control_auto_wired`),
-  its edges and the routes around it. A `chain` expectation steps through such a
-  control.
+  or on an inline-prompt step, still counts only on a named component.
+  Required controls are planner-authored graph components. Name their node
+  and edges in the edit expectation when the requested edit should add them.
 
 The graph is compared by content, not by position where order carries no
 meaning: nodes by id, outputs by name, edges by their endpoints, type and
@@ -664,12 +662,11 @@ What it judges, beyond the usual verdict:
   (`precondition:expect[0]_anchor_count_N` otherwise). Without `exact`, a
   `replace` compares the decoded text, and `append`, `remove` and `bound`
   `content` ignore trailing whitespace; other plans keep that behaviour. The
-  Composer cannot rewrite a bound file (`update_blob` refuses it,
-  `blob_bound_update`) or edit inside one (`change_substring` refuses it,
-  `blob_substring_not_supported`), so it writes a new file and re-points the
+  Composer cannot rewrite a bound file (`update_blob` refuses it with
+  `blob_bound_update`). `change_substring` accepts only inline prompt targets.
+  To change a bound prompt file, the Composer writes a new file and re-points the
   slot: each wording edit needs `wire_blob_inline_ref` and one of
-  `create_blob` or `update_blob`. A refused `change_substring` attempt shows
-  as a `tool_call_rejected` warning.
+  `create_blob` or `update_blob`.
 - The slot and the rest of the step stay as they were: a change to another
   slot or option, or to another step, is an unrelated change.
 - The card. Every wording edit names an `agent_written` card for each step it

@@ -3,17 +3,14 @@
 Every dispatch through ``_dispatch_tool`` records one
 :class:`ComposerToolInvocation` line to
 ``{scratch_dir}/{session_id}.events.jsonl``. The sidecar is append-only;
-each line is one canonical-JSON record.
+each line contains a flat invocation with its public result attribution.
 
 Pre-resolution buffering
 ------------------------
-Standalone-MCP sessions resolve their ``session_id`` lazily — the closure-
-captured ``session_id_ref`` in ``server.create_server`` is ``None`` until
-the first ``new_session`` (or ``load_session``) call returns success.
-The recorder takes a callable that reads ``session_id_ref`` on every
-``record()`` and buffers in memory until that callable returns a concrete
-value. The server explicitly calls :meth:`resolve_session` after setting
-``session_id_ref[0]`` so the buffer is drained to the correct sidecar
+Standalone MCP sessions resolve their ID lazily on successful
+``new_session`` or ``load_session``. Until then, ``record()`` buffers
+lines in memory. The server calls :meth:`resolve_session` after binding
+the active audit session so its pending lines reach the correct sidecar
 even if the LLM emits no further tool calls.
 
 Locking discipline
@@ -26,23 +23,33 @@ serialize every tool dispatch behind any in-progress whole-session
 save. Cross-process safety is out of scope: the standalone MCP server
 is single-tenant per scratch dir.
 
-``record()`` writes are durable on return:
-``open("a") → write → flush → os.fsync → close``. ``CompactingWriteAheadLog``
-patterns are not used here — JSONL is the natural shape for this audit
-log because each line is a complete, self-describing record.
+Resolved writes are durable on return after write, flush, fsync and close.
+An append failure stops this recorder. A failed write may have reached
+disk, so inspect the sidecar before starting a new recorder.
 
-Layer: L3 (application). Imports L0 (contracts.composer_audit) and stdlib only.
+Layer: L3 (application). Imports L0 (contracts), Pydantic JSON types and stdlib.
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import threading
 from collections.abc import Callable
 from pathlib import Path
 
-from elspeth.contracts.composer_audit import ComposerToolInvocation, ComposerToolRecorder
+from pydantic import JsonValue
+
+from elspeth.contracts.composer_audit import (
+    ComposerToolInvocation,
+    ComposerToolRecorder,
+    ComposerToolStatus,
+    PublicResultVariants,
+    public_result_variants,
+)
+from elspeth.contracts.errors import AuditIntegrityError
+from elspeth.contracts.json_parser import parse_json_strict
 
 __all__ = ["JsonlEventRecorder", "events_sidecar_path", "verify_events_sidecar_integrity"]
 
@@ -77,6 +84,49 @@ def events_sidecar_path(scratch_dir: Path, session_id: str) -> Path:
     return scratch_dir / f"{session_id}.events.jsonl"
 
 
+def recovery_sidecar_path(scratch_dir: Path, session_id: str) -> Path:
+    """Return the file that takes a session's records once its events sidecar refuses one."""
+    return scratch_dir / f"{session_id}.events.recovered.jsonl"
+
+
+def _check_digest(label: str, canonical: str, digest: str) -> None:
+    try:
+        expected = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+    except UnicodeEncodeError:
+        raise AuditIntegrityError(f"{label} canonical bytes are invalid") from None
+    if digest != expected:
+        raise AuditIntegrityError(f"{label}_hash mismatch")
+
+
+def _sidecar_variants(
+    status: ComposerToolStatus,
+    arguments_canonical: JsonValue,
+    arguments_hash: JsonValue,
+    result_canonical: JsonValue,
+    result_hash: JsonValue,
+) -> PublicResultVariants:
+    """Check the dispatch bindings before attributing the retained public result."""
+    if type(arguments_canonical) is not str or type(arguments_hash) is not str:
+        raise AuditIntegrityError("arguments digest pair must contain strings")
+    _check_digest("arguments", arguments_canonical, arguments_hash)
+    if result_canonical is not None or result_hash is not None:
+        if type(result_canonical) is not str or type(result_hash) is not str:
+            raise AuditIntegrityError("result digest pair must contain two strings or two nulls")
+        _check_digest("result", result_canonical, result_hash)
+    return public_result_variants(status, result_canonical is not None)
+
+
+def _sidecar_line(invocation: ComposerToolInvocation) -> str:
+    variants = _sidecar_variants(
+        invocation.status, invocation.arguments_canonical, invocation.arguments_hash, invocation.result_canonical, invocation.result_hash
+    )
+    fields = invocation.to_dict()
+    fields["display_result_variant"] = variants.display.value
+    if variants.canonical is not None:
+        fields["result_variant"] = variants.canonical.value
+    return json.dumps(fields, sort_keys=True, separators=(",", ":")) + "\n"
+
+
 class JsonlEventRecorder(ComposerToolRecorder):
     """Append-only JSONL recorder for composer tool dispatches.
 
@@ -84,12 +134,11 @@ class JsonlEventRecorder(ComposerToolRecorder):
         scratch_dir: The MCP scratch dir (same as ``SessionManager``).
         session_id_provider: Callable returning the current session_id
             (``None`` until ``new_session``/``load_session`` resolves it).
-            The recorder reads this on every ``record()`` and on
-            :meth:`resolve_session`.
+            The recorder reads this on every ``record()`` under the
+            same lock used by :meth:`resolve_session`.
 
-    Threading: ``record()`` is safe to call from any thread; per-session
-    locks serialize concurrent appends to the same sidecar. The buffer
-    has its own lock to allow concurrent records-during-pre-resolution.
+    The recorder lock orders session lookup, buffering, and writes with
+    resolution. Per-session locks serialize appends across recorders.
     """
 
     def __init__(
@@ -99,13 +148,24 @@ class JsonlEventRecorder(ComposerToolRecorder):
     ) -> None:
         self._dir = scratch_dir
         self._provider = session_id_provider
-        self._buffer: list[ComposerToolInvocation] = []
+        self._buffer: list[str] = []
         self._buffer_lock = threading.Lock()
-        # Tracks the session_id we have most recently flushed records to.
-        # Once non-None, only changes if a load_session swaps to a different
-        # session_id. delete_session keeps session_id_ref set until its
-        # destructive success record is fsynced, then clears the active scope.
-        self._flushed_session_id: str | None = None
+        self._append_failed = False
+        self._unwritable_sessions: set[str] = set()
+
+    def events_unwritable(self, session_id: str) -> bool:
+        """Report whether this session's events sidecar refused a record."""
+        with self._buffer_lock:
+            return session_id in self._unwritable_sessions
+
+    def _require_writable(self) -> None:
+        if self._append_failed:
+            raise AuditIntegrityError("MCP audit append failed earlier. Inspect the sidecar before restarting the recorder.")
+
+    def require_dispatch_ready(self) -> None:
+        """Refuse new work once a previous append has an uncertain outcome."""
+        with self._buffer_lock:
+            self._require_writable()
 
     def record(self, invocation: ComposerToolInvocation) -> None:
         """Persist one invocation. Buffers if no session_id is resolved yet.
@@ -124,46 +184,50 @@ class JsonlEventRecorder(ComposerToolRecorder):
         atomic rename on resolve is the canonical fix — flagged but not
         implemented.
         """
-        sid = self._provider()
-        if sid is None:
-            with self._buffer_lock:
-                self._buffer.append(invocation)
-            return
-        # Drain any pre-resolution buffer to THIS session's sidecar before
-        # appending the new record. The buffer belongs to ``sid`` because
-        # ``session_id_ref`` only flips from None to a concrete value once
-        # — the buffer accumulated under that single provider transition.
-        self._drain_buffer_to(sid)
-        self._append([invocation], sid)
+        # Resolution must not drain the buffer between observing an
+        # unresolved session and adding its line. Bind the destination
+        # before serialization so a session change during encoding cannot
+        # redirect this call or the buffered calls it resolves.
+        with self._buffer_lock:
+            self._require_writable()
+            sid = self._provider()
+            line = _sidecar_line(invocation)
+            if sid is None:
+                self._buffer.append(line)
+                return
+            self._drain_buffer_to(sid)
+            self._append(line, sid)
+
+    def record_for_session(self, invocation: ComposerToolInvocation, session_id: str) -> None:
+        """Record a call bound to its session before an await.
+
+        The current buffer may belong to a later unsaved checkout. Only
+        resolution of that checkout may claim those lines.
+        """
+        with self._buffer_lock:
+            self._require_writable()
+            self._append(_sidecar_line(invocation), session_id)
 
     def resolve_session(self, session_id: str) -> None:
         """Drain the pre-resolution buffer to ``session_id``'s sidecar.
 
-        Called by the MCP server immediately after assigning
-        ``session_id_ref[0]`` so the buffer flushes even if no further
+        Called by the MCP server immediately after binding the active
+        audit session so the buffer flushes even if no further
         tool calls follow. Idempotent — repeated calls with the same
         ``session_id`` are no-ops once the buffer is drained.
         """
-        self._drain_buffer_to(session_id)
+        with self._buffer_lock:
+            self._require_writable()
+            self._drain_buffer_to(session_id)
 
     def _drain_buffer_to(self, session_id: str) -> None:
-        # Hold ``_buffer_lock`` across the entire drain INCLUDING the
-        # ``_append`` write — without this, a concurrent ``record()``
-        # that arrives between the buffer-clear and the disk write can
-        # acquire ``_event_lock`` first and append its record BEFORE
-        # the drained batch lands, breaking the order invariant for
-        # the audit log. ``_event_lock`` reentrance is not a concern
-        # because they are different lock instances.
-        with self._buffer_lock:
-            if not self._buffer:
-                self._flushed_session_id = session_id
-                return
-            to_flush = list(self._buffer)
-            self._buffer.clear()
-            self._append(to_flush, session_id)
-            self._flushed_session_id = session_id
+        """Drain while the caller holds the recorder lock across the write."""
+        if not self._buffer:
+            return
+        self._append("".join(self._buffer), session_id)
+        self._buffer.clear()
 
-    def _append(self, invocations: list[ComposerToolInvocation], session_id: str) -> None:
+    def _append(self, payload: str, session_id: str) -> None:
         """Append one or more JSONL lines to the session's sidecar.
 
         fsync after each batch — audit primacy: the dispatch must not
@@ -171,16 +235,30 @@ class JsonlEventRecorder(ComposerToolRecorder):
         disk. See the logging-telemetry-policy skill §The Primacy Test:
         audit always fires first, synchronously.
         """
-        path = events_sidecar_path(self._dir, session_id)
+        # All callers hold the recorder lock. Only a successful close can
+        # confirm the batch. When neither file of the session takes it, the
+        # directory is at fault: propagate the first failure unchanged and
+        # refuse every subsequent attempt, even if the provider changes.
+        self._append_failed = True
+        recovery_path = recovery_sidecar_path(self._dir, session_id)
+        if session_id in self._unwritable_sessions:
+            self._write(payload, recovery_path, session_id)
+        else:
+            try:
+                self._write(payload, events_sidecar_path(self._dir, session_id), session_id)
+            except OSError as exc:
+                # The next file in the same directory tells one bad file from
+                # a bad store, and keeps the batch with its own session. The
+                # sidecar may hold part of the batch or all of it.
+                try:
+                    self._write(payload, recovery_path, session_id)
+                except OSError:
+                    raise exc from None
+                self._unwritable_sessions.add(session_id)
+        self._append_failed = False
+
+    def _write(self, payload: str, path: Path, session_id: str) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
-        # ``json.dumps`` with ``sort_keys=True`` produces a stable
-        # serialization without depending on L1 ``canonical_json``. The
-        # canonical-hash invariant lives on the ``arguments_hash`` /
-        # ``result_hash`` fields inside the record, computed at the
-        # dispatch site; the wrapping JSONL line is just a delivery
-        # envelope and does not need RFC 8785 compliance.
-        lines = [json.dumps(invocation.to_dict(), sort_keys=True, separators=(",", ":")) + "\n" for invocation in invocations]
-        payload = "".join(lines)
         # Open / write / fsync / close pattern — one durability barrier
         # per batch. ``"a"`` mode positions the file pointer at EOF on
         # every open, so concurrent processes cannot interleave bytes
@@ -193,66 +271,44 @@ class JsonlEventRecorder(ComposerToolRecorder):
             os.fsync(f.fileno())
 
 
+def _verify_sidecar_line(line: bytes) -> None:
+    try:
+        text = line.decode("utf-8")
+    except UnicodeDecodeError:
+        raise AuditIntegrityError("invalid UTF-8 in sidecar") from None
+    record, error = parse_json_strict(text)
+    if error is not None or type(record) is not dict:
+        # Parser diagnostics can include user-supplied object keys.
+        raise AuditIntegrityError("invalid sidecar JSON object")
+    status = record["status"]
+    if type(status) is not str or status not in ComposerToolStatus:
+        raise AuditIntegrityError("invalid sidecar status")
+    variants = _sidecar_variants(
+        ComposerToolStatus(status),
+        record["arguments_canonical"],
+        record["arguments_hash"],
+        record["result_canonical"],
+        record["result_hash"],
+    )
+    variants.require_tags(record)
+
+
 def verify_events_sidecar_integrity(path: Path) -> None:
-    """Tier-1 read-back check for an events sidecar.
+    """Verify stored byte digests and public result attribution on every line.
 
-    **Semantics (deliberate, narrowed):** this verifier checks
-    *byte-integrity* — for every line, ``arguments_hash`` and (when
-    present) ``result_hash`` equal the SHA-256 of the stored
-    ``arguments_canonical`` / ``result_canonical`` strings exactly as
-    they appear on disk. It does NOT re-canonicalize: a tamper that
-    rewrites both the canonical AND its hash to a non-RFC-8785 but
-    consistent shape would pass this check.
+    Untagged older evidence is refused. The verifier checks the exact UTF-8
+    strings on disk without re-canonicalizing them. It cannot detect a
+    consistent rewrite of both a payload and its digest.
 
-    Why narrow: re-canonicalizing on read-back couples the verifier to
-    every future change in :func:`~elspeth.core.canonical.canonical_json`
-    (e.g., a domain-separation update would invalidate older sidecars).
-    Audit primacy demands "the bytes I see hash to the digest I see" —
-    that's preserved here. A separate check for canonical-form
-    conformance can be layered on top by callers who want it; doing so
-    inside the same verifier conflates two invariants.
-
-    Mismatch raises ``ValueError`` with the offending line number.
-    Silent coercion of the audit trail is evidence tampering.
-
-    Operator/test usage:
-    - ``mutate canonical without rehashing`` → crash on read-back (✓)
-    - ``mutate hash without rewriting canonical`` → crash on read-back (✓)
-    - ``mutate both consistently`` → not detected by this function (call
-      site responsibility — combine with a canonical-form check if needed)
+    Invalid records raise ValueError with the path and physical line number.
     """
-    # hashlib is stdlib; no L1 import needed because the verifier is
-    # checking "stored bytes hash to stored hash", not re-canonicalizing.
-    import hashlib
-
-    with path.open("r", encoding="utf-8") as f:
+    with path.open("rb") as f:
         for lineno, line in enumerate(f, start=1):
             if not line.strip():
                 continue
-            record = json.loads(line)
-            args_canonical = record["arguments_canonical"]
-            args_hash = record["arguments_hash"]
-            recomputed = hashlib.sha256(args_canonical.encode("utf-8")).hexdigest()
-            if recomputed != args_hash:
-                raise ValueError(
-                    f"Tier-1 audit anomaly at {path}:{lineno}: arguments_hash mismatch — "
-                    f"recorded {args_hash!r}, recomputed {recomputed!r} from arguments_canonical."
-                )
-            # Direct access — ``ComposerToolInvocation.to_dict()`` always
-            # emits both keys (with value None for ARG_ERROR/PLUGIN_CRASH
-            # paths), so a missing key signals corruption (Tier 1) and
-            # should crash with KeyError rather than be papered over.
-            result_canonical = record["result_canonical"]
-            result_hash = record["result_hash"]
-            if (result_canonical is None) != (result_hash is None):
-                raise ValueError(
-                    f"Tier-1 audit anomaly at {path}:{lineno}: result digest pair incomplete — "
-                    f"result_canonical and result_hash must both be null or both be present."
-                )
-            if result_canonical is not None and result_hash is not None:
-                recomputed_r = hashlib.sha256(result_canonical.encode("utf-8")).hexdigest()
-                if recomputed_r != result_hash:
-                    raise ValueError(
-                        f"Tier-1 audit anomaly at {path}:{lineno}: result_hash mismatch — "
-                        f"recorded {result_hash!r}, recomputed {recomputed_r!r} from result_canonical."
-                    )
+            try:
+                _verify_sidecar_line(line)
+            except KeyError:
+                raise ValueError(f"Tier-1 audit anomaly at {path}:{lineno}: missing sidecar field") from None
+            except AuditIntegrityError as exc:
+                raise ValueError(f"Tier-1 audit anomaly at {path}:{lineno}: {exc}") from None

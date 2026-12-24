@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import functools
-from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
+from collections.abc import AsyncIterator, Awaitable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, assert_never, cast
@@ -23,6 +23,7 @@ if TYPE_CHECKING:
 
 from elspeth.contracts.composer_audit import ComposerToolInvocation
 from elspeth.contracts.composer_llm_audit import ComposerLLMCall, ToolContractDialect
+from elspeth.contracts.composer_messages import AssistantMessage, SystemMessage, UserMessage
 from elspeth.contracts.composer_planner_audit import ComposerPlannerAttempt
 from elspeth.contracts.composer_progress import ComposerProgressSink
 from elspeth.contracts.errors import AuditIntegrityError
@@ -46,7 +47,7 @@ from elspeth.web.composer.audit import (
 from elspeth.web.composer.audit_storage import (
     private_diagnostic_drafts,
     private_tool_invocation_draft,
-    redacted_tool_invocation_content_and_envelope,
+    redacted_tool_invocation_content_and_record,
 )
 from elspeth.web.composer.availability import ComposerAvailability
 from elspeth.web.composer.chargeable_admission import ComposerChargeableAdmission
@@ -63,6 +64,7 @@ from elspeth.web.composer.no_tool_policy import (
     state_is_structurally_empty,
 )
 from elspeth.web.composer.pipeline_planner import (
+    PipelineCandidateFinalizer,
     PipelinePlanResult,
     PlannerBudgetPolicy,
     PlannerConversationContext,
@@ -85,7 +87,6 @@ from elspeth.web.composer.prompt_guard import PromptGuardMount, PromptGuardRefus
 from elspeth.web.composer.prompts import SYSTEM_PROMPT, project_server_owned_option_metadata
 from elspeth.web.composer.proposals import build_tool_proposal_summary
 from elspeth.web.composer.protocol import (
-    COMPOSER_HISTORY_USER_AUTHORED_KEY,
     PIPELINE_STAGED_AUTO_COMMIT_MESSAGE,
     PIPELINE_STAGED_REVIEW_FINDINGS_MESSAGE,
     PIPELINE_STAGED_REVIEW_MESSAGE,
@@ -102,7 +103,7 @@ from elspeth.web.composer.provider_config import LLM_API_MAX_ATTEMPTS, LLM_API_R
 from elspeth.web.composer.provider_quota import ProviderInvocationOwner
 from elspeth.web.composer.redaction import redact_tool_call_arguments
 from elspeth.web.composer.redaction_telemetry import NoopRedactionTelemetry
-from elspeth.web.composer.required_controls import wire_required_controls
+from elspeth.web.composer.required_controls import RequiredControlRefusal, required_control_refusal
 from elspeth.web.composer.schema_disclosure import SchemaDisclosureTracker
 from elspeth.web.composer.state import CompositionState
 from elspeth.web.composer.tools import RuntimePreflight, is_blob_store_only_mutation_tool
@@ -164,18 +165,11 @@ def _required_controls_candidate_finalizer(
     *,
     policy_catalog: PolicyCatalogView,
     plugin_snapshot: PluginAvailabilitySnapshot,
-) -> Callable[[Mapping[str, Any]], Mapping[str, Any]]:
-    """Planner candidate finalizer that auto-wires deployment-REQUIRED controls.
+) -> PipelineCandidateFinalizer:
+    """Admit coverage on the validated candidate without returning a graph."""
 
-    R2-F10 (elspeth-f99655f540): the planner runs the
-    ``wire_required_controls`` pass on its terminal candidate so uncovered
-    graphs are repaired server-side (with acknowledgeable disclosure) instead
-    of shipping into the execution-time required-control block. The pass is
-    idempotent, so re-finalizing a covered candidate is a no-op.
-    """
-
-    def finalize(candidate: Mapping[str, Any]) -> Mapping[str, Any]:
-        return wire_required_controls(candidate, plugin_snapshot, policy_catalog)
+    def finalize(before: CompositionState, candidate: CompositionState) -> RequiredControlRefusal | None:
+        return required_control_refusal(before, candidate, plugin_snapshot, policy_catalog)
 
     return finalize
 
@@ -213,25 +207,20 @@ def _freeform_planner_conversation_context(
     prior_requests: list[PlannerPriorUserRequest] = []
     prior_assistant_messages: list[PlannerPriorAssistantMessage] = []
     for history_index, history_message in enumerate(messages):
-        if type(history_message) is not dict:
-            raise InvariantError("composer chat history entries must be exact dictionaries")
-        # The marker is NotRequired[Literal[True]] (protocol.py): ABSENT is the
-        # legitimate assistant-entry state, but any PRESENT value that is not
-        # exactly True — including None — is a broken first-party contract and
-        # must crash, so membership and value are checked separately rather
-        # than letting a `.get()` default fold present-but-invalid into absent.
-        if COMPOSER_HISTORY_USER_AUTHORED_KEY not in history_message:
-            if history_message["role"] == "assistant":
-                content = history_message["content"]
-                if type(content) is not str:
-                    raise InvariantError("composer assistant chat history content must be an exact string")
-                if content.strip():
-                    prior_assistant_messages.append(PlannerPriorAssistantMessage(history_index=history_index, content=content))
+        if type(history_message) is AssistantMessage:
+            content = history_message.content
+            if type(content) is not str:
+                raise InvariantError("composer assistant chat history content must be an exact string")
+            if content.strip():
+                prior_assistant_messages.append(PlannerPriorAssistantMessage(history_index=history_index, content=content))
             continue
-        authorship = history_message[COMPOSER_HISTORY_USER_AUTHORED_KEY]
-        if authorship is not True or "role" not in history_message or history_message["role"] != "user":
-            raise InvariantError("composer user-authorship marker is malformed")
-        content = history_message["content"] if "content" in history_message else None
+        if type(history_message) is SystemMessage:
+            continue
+        if type(history_message) is not UserMessage:
+            raise InvariantError("composer chat history entries must be owned messages")
+        if not history_message.user_authored:
+            continue
+        content = history_message.content
         if type(content) is not str or not content.strip():
             raise InvariantError("composer user chat history content must be a non-empty exact string")
         prior_requests.append(PlannerPriorUserRequest(history_index=history_index, content=content))
@@ -404,19 +393,19 @@ class PlanningApplication:
             drafts.append(
                 private_tool_invocation_draft(invocation, session_id=str(session_id), session_operation_context=session_operation_context)
             )
-            content, envelope = redacted_tool_invocation_content_and_envelope(invocation)
+            content, stored = redacted_tool_invocation_content_and_record(invocation)
+            envelope = stored.to_envelope()
             companions = [event for recorded, event in visible_tool_events if recorded is invocation]
             if len(companions) > 1:
                 raise AuditIntegrityError("Planner tool event repeats its ordinary visible companion")
             if companions:
                 visible = companions[0]
-                display_invocation = cast(dict[str, Any], envelope["invocation"])
                 visible.validate(
                     context=session_operation_context,
                     session_id=str(session_id),
                     tool_call_id=invocation.tool_call_id,
                     tool_name=invocation.tool_name,
-                    display_arguments=display_invocation["arguments_canonical"],
+                    display_arguments=stored.arguments_canonical,
                     display_result=content,
                 )
             drafts.append(
@@ -449,6 +438,7 @@ class PlanningApplication:
                 evidence_id=candidate.evidence_id,
                 tool_name=candidate.tool_name,
                 status=candidate.status,
+                admission=candidate.admission,
                 arguments_canonical=candidate.arguments_canonical,
                 authority_arguments_canonical=candidate.authority_arguments_canonical,
                 result_canonical=candidate.result_canonical,
@@ -1164,11 +1154,15 @@ class PlanningApplication:
             session_engine=self._session_engine,
             session_operation_context=session_operation_context,
             session_operation_authority=self._sessions_service.session_operation_authority,
+            read_durable_tool_call_ids=functools.partial(self._sessions_service.durable_composer_tool_call_ids, session_uuid),
             max_storage_per_session=self._settings.max_blob_storage_per_session_bytes,
             secret_service=self._secret_service,
             secret_wiring_policy=self._secret_wiring_policy,
             runtime_preflight=preview_preflight_callbacks.runtime,
             structural_preflight=preview_preflight_callbacks.structural,
+            preview_settings_hash=self._preflight.key(
+                state, session_scope=f"session:{session_id}", plugin_snapshot=plugin_snapshot
+            ).settings_hash,
         )
         planner_llm_start = len(recorder.llm_calls)
         planner_attempt_start = len(recorder.planner_attempts)

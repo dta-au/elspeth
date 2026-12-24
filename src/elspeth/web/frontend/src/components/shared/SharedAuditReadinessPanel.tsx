@@ -21,6 +21,7 @@ import type { JSX } from "react";
  */
 
 import { ReadOnlyProvider } from "../../contexts/ReadOnlyContext";
+import type { IconName } from "@/components/ui";
 import {
   AuditReadinessRow,
   type RowPresentation,
@@ -34,22 +35,22 @@ import type {
 } from "../../types/api";
 
 /**
- * Default glyph + accessible label for each status. Mirrors
- * AuditReadinessPanel's `statusGlyph` — kept local because the shared
+ * Default icon and accessible label for each status. Mirrors
+ * AuditReadinessPanel's `statusIcon` — kept local because the shared
  * panel never applies the Phase 5b stylising and never imports the
  * formatLlmInterpretationsRow path (which exists only for the live
  * composer panel's interpretation-events-coupled rendering).
  */
-function statusGlyph(status: ReadinessStatus): { glyph: string; aria: string } {
+function statusIcon(status: ReadinessStatus): { icon: IconName | null; aria: string } {
   switch (status) {
     case "ok":
-      return { glyph: "✓", aria: "OK" };
+      return { icon: "status-ready", aria: "OK" };
     case "warning":
-      return { glyph: "⚠", aria: "Warning" };
+      return { icon: "status-warning", aria: "Warning" };
     case "error":
-      return { glyph: "✗", aria: "Error" };
+      return { icon: "status-error", aria: "Error" };
     case "not_applicable":
-      return { glyph: "—", aria: "Not applicable" };
+      return { icon: null, aria: "Not applicable" };
     default: {
       const _exhaustive: never = status;
       throw new Error(`unknown readiness status: ${String(_exhaustive)}`);
@@ -89,13 +90,13 @@ function presentationForSharedRow(
   row: ReadinessRow,
   validationExecutionReady: boolean,
 ): RowPresentation {
-  const { glyph, aria } = statusGlyph(row.status);
+  const { icon, aria } = statusIcon(row.status);
   return {
     id: row.id,
     status: row.status,
     heading: row.label || rowHeading(row.id),
     summaryText: row.summary,
-    glyph,
+    icon,
     ariaStatusLabel: aria,
     blocksRun: isRunGatingReadinessRow(row.id, validationExecutionReady),
     // Per-row test ids match the pre-FIX-C inline table to keep any

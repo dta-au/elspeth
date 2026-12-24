@@ -167,8 +167,9 @@ def test_source_checkout_install_docs_use_locked_toolchains() -> None:
     assert "npm --prefix src/elspeth/web/frontend ci" in web_local
     assert "Node.js 24, and npm 11" in contributing
     assert "npm --prefix src/elspeth/web/frontend ci" in contributing
-    assert "Python 3.14+" in first_pipeline
-    assert "Node.js 24, npm 11" in first_pipeline
+    first_pipeline_lines = first_pipeline.splitlines()
+    assert "| **Web UI** | Python 3.14, uv, Node.js 24, npm 11, `webui` extra, local auth user |" in first_pipeline_lines
+    assert "| **Local Python** | Python 3.14, uv package manager |" in first_pipeline_lines
     assert "npm --prefix src/elspeth/web/frontend ci" in first_pipeline
     assert "uv sync --frozen --all-extras" in user_manual
     assert "uv sync --frozen --extra mcp" in landscape_mcp

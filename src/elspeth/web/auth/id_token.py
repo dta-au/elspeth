@@ -29,6 +29,7 @@ import structlog
 from jwt.exceptions import PyJWTError
 
 from elspeth.contracts.trust_boundary import trust_boundary
+from elspeth.plugins.infrastructure.clients.deadline import deadline_bound_async_client
 from elspeth.web.auth.claims import (
     IdTokenClaims,
     claim_is_exactly_true,
@@ -416,7 +417,7 @@ class JWKSTokenValidator:
                 # follows one verifies every signature against whoever the
                 # redirect names. httpx does not follow by default, and the
                 # flag is passed so that enabling it is a visible edit.
-                async with httpx.AsyncClient(
+                async with deadline_bound_async_client(
                     timeout=httpx.Timeout(10.0, connect=5.0),
                     follow_redirects=False,
                     transport=self._transport,

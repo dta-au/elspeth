@@ -2,14 +2,17 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import Iterator
 from dataclasses import replace
 from datetime import timedelta
+from hashlib import sha256
 
 import pytest
 from sqlalchemy import delete, func, select, update
 
 from elspeth.contracts import CallType, NodeStateStatus, NodeType, TerminalOutcome, TerminalPath
+from elspeth.contracts.audit import NodeAttempt
 from elspeth.contracts.results import ArtifactDescriptor
 from elspeth.contracts.sink_effects import (
     SINK_EFFECT_PROTOCOL_VERSION,
@@ -32,6 +35,7 @@ from elspeth.core.landscape.execution.sink_effect_attempt_results import encode_
 from elspeth.core.landscape.execution.sink_effect_finalization import (
     SinkEffectFinalizationMember,
     SinkEffectFinalizeRequest,
+    _descriptor_payload,
 )
 from elspeth.core.landscape.execution.sink_effect_identity import compute_pipeline_effect_identity
 from elspeth.core.landscape.execution.sink_effect_lifecycle import SinkEffectAttemptRequest, SinkEffectAttemptResult
@@ -114,6 +118,34 @@ def _prepared(
     return effect, members, lease
 
 
+def _diverting_request(
+    factory: RecorderFactory, effect: object, members: tuple[object, ...], lease: object, *, attributed: bool = True
+) -> SinkEffectFinalizeRequest:
+    """A result that accepts member 0 and diverts member 1, recorded as the returned attempt and asked to be finalized."""
+    evidence: dict[str, object] = {
+        "accepted_ordinals": [0],
+        "descriptor": _descriptor_payload(_descriptor()),
+        "diverted_ordinals": [1],
+    }
+    if attributed:
+        evidence["diversion_attribution"] = [{"error_hash": "b" * 16, "ordinal": 1, "reason_hash": "a" * 64}]
+    return _request(factory, effect, members, lease, evidence=evidence, diverted=(1,))
+
+
+def _damage_stored_attempt(db: LandscapeDB, attempt_id: str, **change: object) -> str:
+    """Change the evidence of a returned attempt in the database, under a hash that matches the change."""
+    with db.engine.begin() as conn:
+        attempt = sink_effect_attempts_table.c.attempt_id == attempt_id
+        record = json.loads(conn.scalar(select(sink_effect_attempts_table.c.evidence_json).where(attempt)))
+        stored = canonical_json({**record, "evidence": {**record["evidence"], **change}})
+        conn.execute(
+            update(sink_effect_attempts_table)
+            .where(attempt)
+            .values(evidence_json=stored, evidence_hash=sha256(stored.encode("utf-8")).hexdigest())
+        )
+    return stored
+
+
 def _request(
     factory: RecorderFactory,
     effect: object,
@@ -122,8 +154,10 @@ def _request(
     *,
     evidence: dict[str, object] | None = None,
     attempt_evidence: dict[str, object] | None = None,
+    diverted: tuple[int, ...] = (),
 ) -> SinkEffectFinalizeRequest:
     exact_evidence = {"result": "exact"} if evidence is None else evidence
+    accepted = tuple(ordinal for ordinal in range(len(members)) if ordinal not in diverted)
     attempt = factory.execution.sink_effects.begin_attempt(
         SinkEffectAttemptRequest(
             effect_id=effect.effect_id,
@@ -140,8 +174,8 @@ def _request(
             SinkEffectCommitResult(
                 descriptor=_descriptor(),
                 evidence=exact_evidence,
-                accepted_ordinals=tuple(range(len(members))),
-                diverted_ordinals=(),
+                accepted_ordinals=accepted,
+                diverted_ordinals=diverted,
             )
         )
         if attempt_evidence is None
@@ -164,8 +198,8 @@ def _request(
         descriptor=_descriptor(),
         publication_performed=True,
         publication_evidence_kind="returned",
-        accepted_ordinals=tuple(range(len(members))),
-        diverted_ordinals=(),
+        accepted_ordinals=accepted,
+        diverted_ordinals=diverted,
         evidence=exact_evidence,
         members=tuple(
             SinkEffectFinalizationMember(
@@ -176,7 +210,7 @@ def _request(
                 path=TerminalPath.DEFAULT_FLOW,
                 sink_name="sink",
             )
-            for ordinal in range(len(members))
+            for ordinal in accepted
         ),
         attempt_id=attempt.attempt_id,
     )
@@ -221,7 +255,7 @@ def test_new_attempt_state_witness_is_resolved_not_part_of_identity(
         node_id=effect.sink_node_id,
         step_index=0,
         input_data={"ordinal": 0},
-        attempt=1,
+        attempt=NodeAttempt(number=1, claim_first=0),
         member_token=leader_coordination_token(factory, effect.run_id).membership,
     )
 
@@ -358,25 +392,7 @@ def test_result_derived_diversion_requires_exact_durable_attribution(
 ) -> None:
     _db, factory = db_factory
     effect, members, lease = _prepared(factory, count=2, descriptor_mode=SinkEffectDescriptorMode.RESULT_DERIVED)
-    descriptor = _descriptor()
-    evidence = {
-        "accepted_ordinals": [0],
-        "descriptor": {
-            "artifact_type": descriptor.artifact_type,
-            "content_hash": descriptor.content_hash,
-            "metadata": None,
-            "path_or_uri": descriptor.path_or_uri,
-            "size_bytes": descriptor.size_bytes,
-        },
-        "diverted_ordinals": [1],
-    }
-    base_request = _request(factory, effect, members, lease, evidence=evidence)
-    request = replace(
-        base_request,
-        accepted_ordinals=(0,),
-        diverted_ordinals=(1,),
-        members=(base_request.members[0],),
-    )
+    request = _diverting_request(factory, effect, members, lease, attributed=False)
 
     with pytest.raises(LandscapeRecordError, match="requires diversion attribution"):
         factory.execution.sink_effects.finalize(request, coordination_token=leader_coordination_token(factory, effect.run_id))

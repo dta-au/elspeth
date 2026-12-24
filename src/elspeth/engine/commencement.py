@@ -2,12 +2,9 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
-from typing import Any
-
 from elspeth.contracts.errors import CommencementGateFailedError
 from elspeth.contracts.freeze import deep_freeze
-from elspeth.contracts.preflight import CommencementGateResult
+from elspeth.contracts.preflight import CollectionGateFields, CommencementGateResult, DependencyGateFields, PreflightContext
 from elspeth.core.commencement_gate_expression import (
     COMMENCEMENT_GATE_ALLOWED_NAMES,
     redact_commencement_gate_condition,
@@ -20,9 +17,9 @@ from elspeth.engine.error_boundary import reraise_if_engine_crash_through
 
 def build_preflight_context(
     *,
-    dependency_results: dict[str, Any],
-    collection_probes: dict[str, Any],
-) -> dict[str, Any]:
+    dependency_results: dict[str, DependencyGateFields],
+    collection_probes: dict[str, CollectionGateFields],
+) -> PreflightContext:
     """Assemble the pre-flight context dict for gate expression evaluation.
 
     Returns a namespace dict with two keys accessible in gate expressions:
@@ -38,17 +35,6 @@ def build_preflight_context(
         "dependency_runs": dependency_results,
         "collections": collection_probes,
     }
-
-
-def _build_audit_snapshot(context: Mapping[str, Any]) -> Mapping[str, Any]:
-    """Build a frozen context snapshot for audit."""
-    frozen: Mapping[str, Any] = deep_freeze(
-        {
-            "dependency_runs": context["dependency_runs"],
-            "collections": context["collections"],
-        }
-    )
-    return frozen
 
 
 def validate_gate_expressions(gates: list[CommencementGateConfig]) -> None:
@@ -68,7 +54,7 @@ def validate_gate_expressions(gates: list[CommencementGateConfig]) -> None:
 
 def evaluate_commencement_gates(
     gates: list[CommencementGateConfig],
-    context: dict[str, Any],
+    context: PreflightContext,
 ) -> list[CommencementGateResult]:
     """Evaluate gates sequentially. Raises CommencementGateFailedError on failure.
 
@@ -78,8 +64,9 @@ def evaluate_commencement_gates(
     The entire context dict is deep-frozen before evaluation.
     """
     frozen_context = deep_freeze(context)
-    # Build audit snapshot from the frozen context (same object used for evaluation) to ensure the snapshot reflects exactly what the gate saw.
-    audit_snapshot = _build_audit_snapshot(frozen_context)
+    # Audit only the two declared namespaces, using the same frozen values
+    # the gate evaluates. The result or failure freezes its own snapshot.
+    audit_snapshot = {"dependency_runs": frozen_context["dependency_runs"], "collections": frozen_context["collections"]}
 
     results: list[CommencementGateResult] = []
     for gate in gates:

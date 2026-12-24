@@ -1,11 +1,8 @@
 """Compose-loop unknown-tool-name routing and Phase 3 call-order pins.
 
 Spec §4.2.6 / §5.7.5: an LLM-hallucinated tool name is Tier-3 input.
-The dispatcher's fall-through at tools.py:5731 returns a failure
-ToolResult; the compose loop records and continues. Per
-ComposerToolStatus.SUCCESS docstring (contracts/composer_audit.py:34-37),
-this is a successful dispatch with a semantic-failure payload — the audit
-record carries the full result so an auditor can read the outcome.
+The request did not offer the name, so the compose loop refuses the call
+before dispatch, records the refusal as an argument error and continues.
 
 Closes plan-review M7 / W3 (Tier-3 quarantine, not Tier-1 crash) and
 rev-3 M2 (Phase 3 call-order precondition).
@@ -27,7 +24,7 @@ from uuid import UUID
 
 import pytest
 
-from elspeth.contracts.composer_audit import ComposerToolInvocation, ComposerToolStatus
+from elspeth.contracts.composer_audit import ComposerToolInvocation, ComposerToolStatus, ToolArgumentErrorCategory
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.core.canonical import canonical_json
 from elspeth.web.catalog.protocol import CatalogService
@@ -45,6 +42,7 @@ from elspeth.web.composer.state import (
     CompositionState,
     PipelineMetadata,
 )
+from elspeth.web.composer.tool_error_payloads import unknown_tool_arguments_redaction
 from elspeth.web.config import WebSettings
 from tests.helpers.prompt_guard_audit import assert_prompt_guard_wire_payload
 from tests.unit.web.composer._helpers import _composer_service_with_session
@@ -220,12 +218,8 @@ class TestUnknownToolNameComposeLoopAuditShape:
     """Pin the exact audit shape produced when the LLM emits a hallucinated
     tool name through the full compose-loop production code path.
 
-    Operator decision (Task 17 option a): the unknown-tool-name path
-    produces ``ComposerToolStatus.SUCCESS`` with ``result.success=False``,
-    NOT ``ARG_ERROR``. The "dispatch succeeded; payload tells the story"
-    framing is canonical and is documented in the ``ComposerToolStatus.SUCCESS``
-    docstring (contracts/composer_audit.py:34-37). This test pins the four
-    specific values that constitute the accepted audit shape.
+    The refusal is an ARG_ERROR in the ``tool_not_offered`` category. Its
+    answer lists the tools of the request and never repeats the received name.
     """
 
     @pytest.mark.asyncio
@@ -233,26 +227,15 @@ class TestUnknownToolNameComposeLoopAuditShape:
         """Drive the compose loop with a hallucinated tool name; pin the audit shape.
 
         Asserts:
-        1. ``invocation.status == ComposerToolStatus.SUCCESS`` — the dispatch
-           itself completed (dispatcher returned without raising); the audit
-           status does NOT mis-classify this as an argument error.
-        2. ``invocation.error_class is None`` — ``error_class`` is only
-           populated on ``ARG_ERROR`` and ``PLUGIN_CRASH`` paths; a
-           SUCCESS-status invocation always has ``error_class=None``.
-        3. ``result_canonical`` parses to a dict where ``payload["success"]
-           is False`` — the semantic failure is encoded in the payload, not
-           in the status field.
-        4. ``payload["data"]["error"]`` contains the literal substring
-           ``"Unknown tool: this_tool_does_not_exist"`` — the error message
-           produced by ``_failure_result`` at ``tools.py:5731``.
+        1. The invocation records ARG_ERROR in the ``tool_not_offered`` category.
+        2. The dispatcher is never reached.
+        3. The retained result has ``success=False``.
+        4. The answer carries the closed code and the offered names, and
+           does not repeat the received name.
         5. The compose loop continues after the unknown-tool-call turn,
             then its concrete clarification question passes the real independent
             END review without inventing a composition-mutation retry.
 
-        Spec refs: §4.2.6 disposition table (added row: unknown tool name →
-        SUCCESS-with-semantic-failure); §5.7.5 (audit status clarified).
-        Pin: ``tests/unit/web/composer/test_compose_loop_unknown_tool_name.py``
-        (this file). Closes plan-review M7 / W3.
         """
         import httpx
         import litellm
@@ -373,7 +356,12 @@ class TestUnknownToolNameComposeLoopAuditShape:
             assert len(provider_messages) <= 2, "Only the unknown tool and its concrete clarification are supplied"
             return next(responses)
 
-        with patch("litellm.acompletion", side_effect=scripted_provider) as sdk:
+        from elspeth.web.composer import tool_batch
+
+        with (
+            patch("litellm.acompletion", side_effect=scripted_provider) as sdk,
+            patch.object(tool_batch, "execute_tool", wraps=tool_batch.execute_tool) as dispatched,
+        ):
             result = await service.compose("Build a pipeline", [], state, session_id=session_id)
 
         # Assert 5: the failed dispatch reaches the next provider call, whose
@@ -395,30 +383,19 @@ class TestUnknownToolNameComposeLoopAuditShape:
         )
         invocation = unknown_invocations[0]
 
-        # Assert 1: status is SUCCESS — dispatch completed without raising.
-        assert invocation.status is ComposerToolStatus.SUCCESS, (
-            f"Expected ComposerToolStatus.SUCCESS, got {invocation.status!r}. "
-            "The unknown-tool-name path should route through dispatch_with_audit's "
-            "SUCCESS branch because tools.py:5731 returns a failure ToolResult "
-            "without raising (no exception → no ARG_ERROR)."
-        )
+        assert invocation.status is ComposerToolStatus.ARG_ERROR
+        assert invocation.error_category is ToolArgumentErrorCategory.TOOL_NOT_OFFERED
+        assert invocation.version_after is None
+        assert dispatched.call_count == 0
 
-        # Assert 2: error_class is None — SUCCESS-status invocations never carry
-        # error_class (it is only populated on ARG_ERROR / PLUGIN_CRASH paths).
-        assert invocation.error_class is None, f"Expected error_class=None for a SUCCESS-status invocation, got {invocation.error_class!r}."
-
-        # Assert 3 + 4: parse result_canonical and check the semantic-failure payload.
-        assert invocation.result_canonical is not None, (
-            "SUCCESS-status invocations must have result_canonical; got None (indicates the audit write was skipped)."
-        )
+        # Assert 3 + 4: parse result_canonical and check the refusal answer.
+        assert invocation.result_canonical is not None
         payload = json.loads(invocation.result_canonical)
-        assert payload["success"] is False, (
-            f"Expected payload['success'] to be False (semantic failure recorded in the payload), got {payload['success']!r}."
-        )
-        assert "data" not in payload
-        rejection = payload["validation"]["errors"][0]
-        assert rejection["component"] == "rejected_mutation"
-        assert "Unknown tool: this_tool_does_not_exist" in rejection["message"]
+        assert set(payload) == {"success", "error_code", "error", "repair_instruction"}
+        assert payload["success"] is False and payload["error_code"] == "tool_not_offered"
+        assert "set_pipeline" in payload["repair_instruction"]
+        assert "this_tool_does_not_exist" not in invocation.result_canonical
+        assert json.loads(invocation.arguments_canonical) == {"_redaction_status": "tool_not_offered"}
         stored = await service._require_sessions_service().get_messages(UUID(session_id), limit=None)
         passes = [
             row.tool_calls[0]["pass"]
@@ -454,7 +431,7 @@ def test_unknown_tool_audit_projection_uses_value_free_sentinels() -> None:
         arguments_hash=hashlib.sha256(arguments_canonical.encode()).hexdigest(),
         result_canonical=result_canonical,
         result_hash=hashlib.sha256(result_canonical.encode()).hexdigest(),
-        status=ComposerToolStatus.SUCCESS,
+        status=ComposerToolStatus.FAILED,
         error_class=None,
         error_message=None,
         version_before=0,
@@ -471,12 +448,19 @@ def test_unknown_tool_audit_projection_uses_value_free_sentinels() -> None:
     assert canary not in persisted
     assert "password" not in persisted
     persisted_invocation = envelope["invocation"]
-    assert json.loads(persisted_invocation["arguments_canonical"]) == {"_redaction_status": "unknown_tool"}
-    assert json.loads(content) == {
-        "_redaction_status": "unknown_tool",
-        "success": False,
-        "data": {"error": "Unknown tool"},
-    }
+    assert isinstance(persisted_invocation, dict)
+    assert persisted_invocation["arguments_canonical"].encode("utf-8") == b'{"_redaction_status":"unknown_tool"}'
+    expected_response = b'{"_redaction_status":"unknown_tool","data":{"error":"Unknown tool"},"success":false}'
+    assert content.encode("utf-8") == expected_response
+    assert persisted_invocation["result_canonical"].encode("utf-8") == expected_response
+
+
+def test_unknown_tool_arguments_redaction_increments_telemetry() -> None:
+    telemetry = NoopRedactionTelemetry()
+    projected = unknown_tool_arguments_redaction(telemetry=telemetry)
+
+    assert canonical_json(projected).encode("utf-8") == b'{"_redaction_status":"unknown_tool"}'
+    assert telemetry.unknown_tool_redacted_count == 1
 
 
 def test_redact_tool_call_arguments_raises_for_unknown_tool() -> None:

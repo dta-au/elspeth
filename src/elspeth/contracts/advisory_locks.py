@@ -85,3 +85,8 @@ ELSPETH_AUDIT_EXPORT_LOCK_CLASSID: int = 0x41455850
 # int4 key is hashtext(session_id); collisions only over-serialize
 # unrelated sessions' blob writes.
 ELSPETH_BLOB_CUSTODY_LOCK_CLASSID: int = 0x424C4F42
+
+# 0x5052554E = ASCII "PRUN". Payload staging and audit-only admission
+# compete for the same run_id before a header or holder exists. The second
+# int4 is hashtext(run_id). A collision serializes unrelated reservations.
+ELSPETH_PAYLOAD_RUN_LOCK_CLASSID: int = 0x5052554E

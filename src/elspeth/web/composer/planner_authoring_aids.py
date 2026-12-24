@@ -4,11 +4,9 @@ The static skill pack deliberately carries no deployment plugin inventory (the
 ``no_deployment_plugin_facts`` gate enforces this), so worked ``set_pipeline``
 exemplars — which must name real plugins — are rendered here at prompt-build
 from the policy-visible catalog and ride in the planner's reviewed-context
-user message. The exact flat canonical documents nested in the provider
-envelopes rendered into the prompt are validated through
-``build_set_pipeline_candidate`` in
-``tests/unit/web/composer/test_planner_authoring_aids.py``; an exemplar the
-current validator rejects fails CI rather than teaching planners a dead shape.
+user message. Tests pass the nested canonical documents through
+``build_set_pipeline_candidate``. For direct controls they check both the
+missing-field response and acceptance after supplying deployment values.
 
 Evidence base: the 2026-07-22 pack stress test (0/6 cold planners converged;
 5/6 fabricated a ``blob_id``, 1/6 missed the source options contract). See
@@ -36,11 +34,13 @@ from threading import Lock
 from types import MappingProxyType
 from typing import Any, Final, NotRequired, Required, TypedDict, cast, get_args
 
+from pydantic import JsonValue
 from rfc8785 import CanonicalizationError
 
-from elspeth.contracts.freeze import deep_freeze, deep_thaw, freeze_fields
+from elspeth.contracts.freeze import deep_thaw, freeze_fields
 from elspeth.contracts.hashing import canonical_json, stable_hash
-from elspeth.contracts.plugin_capabilities import ControlMode, PluginCapability
+from elspeth.contracts.plugin_assistance import ComposerHint, admit_composer_hint
+from elspeth.contracts.plugin_capabilities import ControlMode, PluginCapability, WebConfigAuthority
 from elspeth.contracts.trust_boundary import trust_boundary
 from elspeth.contracts.value_source import get_catalog_values
 from elspeth.plugins.infrastructure.manager import untrusted_content_transform_names
@@ -66,8 +66,18 @@ from elspeth.web.composer._schema_response_grammar import (
     SchemaKeywordInvalid,
     validate_json_schema_scalar,
 )
+from elspeth.web.composer.discovery_response import CorruptDiscoveryResultError
+from elspeth.web.composer.error_codes import REQUIRED_CONTROL_MODE_FACT, required_control_repair
 from elspeth.web.composer.plugin_policy_disclosure import ProhibitedPluginDisclosure, prohibited_plugin_section
-from elspeth.web.composer.tools._generation_schema_response import PluginSchemaSnapshot
+from elspeth.web.composer.tools._generation_schema_response import (
+    PLUGIN_SCHEMA_PROMISED_FIELDS,
+    MalformedSchemaSecretRequirementsError,
+    PluginSchemaSnapshot,
+    SchemaSecretRequirement,
+    SchemaSecretRequirementWire,
+    read_schema_secret_requirements_wire,
+    valid_aggregation_output_modes,
+)
 from elspeth.web.composer.tools.generation import get_expression_grammar
 
 # The registered shield-review constants are the contract's single source of
@@ -80,6 +90,7 @@ from elspeth.web.interpretation_state import (
     RAW_HTML_CLEANUP_REVIEW_DRAFT,
     RAW_HTML_CLEANUP_USER_TERM,
     REGISTERED_PIPELINE_DECISION_USER_TERMS,
+    EarlierReleasePlannerContractError,
 )
 from elspeth.web.provider_config_policy import WEB_LLM_SEQUENTIAL_MULTI_QUERY_MAX_RETRY_SECONDS
 
@@ -153,6 +164,9 @@ class _SchemaContractEvidenceEntry(TypedDict):
     json_schema: dict[str, object]
     knob_schema: dict[str, object]
     aggregation_output_modes: list[str]
+    usage_when_not_to_use: str | None
+    web_config_authority: str
+    secret_requirements: list[SchemaSecretRequirementWire]
 
 
 class _SchemaContractEvidenceOmission(TypedDict):
@@ -273,6 +287,14 @@ class _RulesAid(TypedDict):
     rules: list[str]
 
 
+class _RequiredControlAid(TypedDict):
+    """A required control's rules; a direct-config control also carries its options and the fields left to the deployment."""
+
+    rules: list[str]
+    direct_options: NotRequired[dict[str, dict[str, str] | dict[str, int]]]
+    deployment_fields: NotRequired[list[str]]
+
+
 class _ReviewRegistryAid(TypedDict):
     registered_pipeline_decision_user_terms: list[str]
     rules: list[str]
@@ -343,8 +365,8 @@ class _PlannerAuthoringAids(TypedDict, total=False):
     llm_output_contract: _RulesAid
     llm_source_generation: _RulesAid
     review_registry: _ReviewRegistryAid
-    prompt_shield: _RulesAid
-    content_safety: _RulesAid
+    prompt_shield: _RulesAid | _RequiredControlAid
+    content_safety: _RequiredControlAid
     raw_html_cleanup: _RulesAid
     web_scrape_http_identity: _RulesAid
     discovery_digest: _DiscoveryDigestAid
@@ -368,8 +390,9 @@ _SOURCE_CUSTODY_RULES: Final[tuple[str, ...]] = (
     "A file the user NAMES but never uploaded, whose content is not in the "
     "conversation, has NO legal binding: source paths must resolve to real "
     "session-blob storage, so an invented path is always rejected. Discover "
-    "first (list_blobs / list_composer_blobs; after an `Incomplete list:` "
-    "hint, a file missing from the list may still exist); if nothing matches, ask one "
+    "first (list_blobs / list_composer_blobs, offset 0). An `Incomplete list:` "
+    "hint means a file missing from this page may still exist. To check older files, "
+    "call the same tool with the next offset until End of list. If nothing matches, ask one "
     "narrow upload/selection question — or, on a surface with no question "
     "channel, decline with a named gap. Never fabricate a path, blob id, or "
     "stand-in rows.",
@@ -377,8 +400,9 @@ _SOURCE_CUSTODY_RULES: Final[tuple[str, ...]] = (
     # said which slot it binds to; sims put it in blob_id (UUID-typed) and died.
     "A DISCOVERED operator file path (a blobs/<name> the session's discovery "
     "facts or blob metadata handed you) binds through source options.path, "
-    "copied verbatim. source.blob_id accepts ONLY the UUID a blob tool "
-    "returned this session — a path in blob_id is always rejected.",
+    "copied verbatim. A non-null source.blob_id must be a UUID returned "
+    "by a blob tool this session. A path in blob_id is always rejected.",
+    "For source.blob_id and source.inline_blob, null means absent. Two non-null bindings are ambiguous and rejected.",
     # Session 891b7b1e turn 2: the planner sent source: null intending
     # 'keep the existing source' and burned a repair turn on the rejection.
     "set_pipeline is a FULL replacement: source: null never means 'keep "
@@ -514,68 +538,9 @@ _FORK_ROW_UNION_RULES: Final[tuple[str, ...]] = (
 )
 
 
-def _prompt_shield_rules(
-    *,
-    shield_plugin: str | None,
-    shield_required: bool = False,
-    shield_auto_wired: bool = False,
-    untrusted_producers: tuple[str, ...],
-) -> list[str]:
-    """Shield-staging rules quoting the registered review constants verbatim.
-
-    Required mode is auto-wired server-side (R2-F10, elspeth-f99655f540):
-    ``required_controls.wire_required_controls`` splices the selected shield
-    onto any uncovered llm input at proposal time and stages a
-    ``required_control_auto_wired`` disclosure card, so the aids teach the
-    guarantee instead of demanding manual wiring — and drop the
-    shield-recommendation row, whose exposure the wired shield removes.
-    Recommend mode stages the advisory review row whether or not an
-    implementation is selected, using the deployment-available draft when it
-    is. The review is ADVISORY end-to-end (warnings only, excluded from the
-    blocking contract), so no rejection code ever teaches it on a repair
-    turn — these aids are the only lever. Tutorial finalizer battery (dim_c
-    under-flag): the replan planner non-deterministically omitted the row on
-    the scrape→summarize llm node. Constants are imported from
-    ``interpretation_state`` so the taught row can never drift from the
-    contract (the 52322ebe1 discipline); the draft is chosen by the LIVE
-    snapshot's shield selection, mirroring the warning→available upgrade the
-    server itself applies, and memoizes correctly because the aids cache is
-    keyed by snapshot hash.
-    """
+def _prompt_shield_rules(*, shield_plugin: str | None, untrusted_producers: tuple[str, ...]) -> list[str]:
+    """Teach the advisory shield review when the control is not required."""
     producers = " or ".join(sorted(untrusted_producers))
-    if shield_plugin is not None and shield_required and shield_auto_wired:
-        return [
-            f"This deployment REQUIRES a prompt-injection shield and has selected {shield_plugin}. "
-            "You do not need to wire it yourself: when a proposal's llm input is not already "
-            f"covered, ELSPETH automatically splices a {shield_plugin} transform onto that input "
-            "edge and stages a required_control_auto_wired disclosure card for the operator to "
-            f"acknowledge. You MAY wire a {shield_plugin} transform explicitly (between the "
-            f"{producers} producer and the llm node) when you want to control its placement; the "
-            "auto-wire pass leaves a covered graph untouched.",
-            "Auto-wiring can only scope the shield to PROVABLE prompt fields: keep every prompt "
-            "row access static ('{{ row.field }}', never '{{ row[key] }}') so the protected field "
-            "set can be derived.",
-            f"Do NOT stage the {PROMPT_SHIELD_USER_TERM} review row on those llm nodes — with the "
-            "shield wired (by you or by the auto-wire pass) the exposure it warns about no longer "
-            "exists.",
-        ]
-    if shield_plugin is not None and shield_required:
-        # REQUIRED and selected, but not auto-wirable: the selection is
-        # alias-less and its required service bindings only exist as
-        # placeholder exemplars, which must never become real node config. The
-        # manual-wiring mandate stays the teaching for this posture.
-        return [
-            f"An authorized prompt-injection shield is available in this deployment: {shield_plugin}. "
-            f"When an llm transform consumes untrusted or externally controlled upstream content (any path from a {producers} "
-            f"output reaches its input), WIRE a {shield_plugin} transform between that producer node and "
-            "the llm node — its input is the producer node's on_success connection, and its on_success "
-            "is the llm node's input. This is required, not advisory: untrusted text must not "
-            "reach the model unshielded.",
-            "Load the shield's schema and assistance through the capability catalog before authoring "
-            "it, and configure it from that schema alone.",
-            f"With the shield wired, do NOT also stage the {PROMPT_SHIELD_USER_TERM} review row — the "
-            "exposure it warns about no longer exists.",
-        ]
     draft = PROMPT_SHIELD_AVAILABLE_DRAFT if shield_plugin is not None else PROMPT_SHIELD_WARNING_DRAFT
     availability = (
         f"The selected deployment implementation is {shield_plugin}. "
@@ -595,55 +560,6 @@ def _prompt_shield_rules(
         "Never stage this untrusted-content draft on an llm fed only operator-supplied content; the "
         "validator's warning already carries the correct local-content wording there.",
         "Skip the row only when an authorized prompt-injection shield transform is already wired between that producer node and the llm node.",
-    ]
-
-
-def _content_safety_rules(*, safety_plugin: str, auto_wired: bool = True) -> list[str]:
-    """Wiring rules for the content-safety control this deployment selected.
-
-    Same regime as the shield's available branch, on the other side of the
-    model: the shield protects what goes IN, content safety screens what
-    comes OUT. Only the available branch exists today — there is no
-    registered ``pipeline_decision`` term for an absent content-safety
-    control, so a deployment without one gets no acknowledge card (unlike
-    the shield). That asymmetry is a known gap, not a decision.
-
-    Coverage is checked over EVERY output edge of the llm node, not just
-    ``on_success``, so the on_success-only framing this used to carry was a
-    half-truth that produced an unrepairable rejection: an author who wired the
-    control exactly as told and quarantined failures to a sink was rejected for
-    an edge these rules never mentioned.
-
-    Like the shield's required branch, the on_success edge is auto-wired
-    server-side (R2-F10) when the selection is actually deployable (an
-    operator profile alias, or direct options fully bound to real
-    deployment values): the aids then teach the guarantee and keep only the
-    on_error discipline, which the auto-wire pass cannot repair — no control
-    can sit on an error branch, so a quarantine sink stays an operator
-    decision. A selection whose required bindings only exist as placeholder
-    exemplars cannot be auto-wired, so that posture keeps the manual-wiring
-    mandate. The common controlled-error rules retain the eligible enclosing
-    closer exception and the operator tradeoff without suggesting policy evasion.
-    """
-    on_error_rule = _llm_on_error_rules(output_control=safety_plugin)
-    if auto_wired:
-        return [
-            f"This deployment REQUIRES the {safety_plugin} content-safety control on every path "
-            "carrying llm output. You do not need to wire it yourself: when a proposal's llm "
-            f"on_success path is not already covered, ELSPETH automatically splices a {safety_plugin} "
-            "transform onto that edge and stages a required_control_auto_wired disclosure card for "
-            f"the operator to acknowledge. You MAY wire a {safety_plugin} transform explicitly when "
-            "you want to control its placement; the auto-wire pass leaves a covered graph untouched.",
-            *on_error_rule,
-        ]
-    return [
-        f"An authorized content-safety control is available in this deployment: {safety_plugin}. "
-        f"WIRE a {safety_plugin} transform on the llm node's on_success output — its input is the "
-        "llm node's on_success connection, and its on_success carries the screened rows onward. "
-        "This is required, not advisory: model-generated content must be screened before it is "
-        "written out.",
-        *on_error_rule,
-        "Load its schema and assistance through the capability catalog before authoring it, and configure it from that schema alone.",
     ]
 
 
@@ -790,8 +706,7 @@ _LLM_ON_ERROR_CONTROLLED_TRADEOFF_TEMPLATE: Final[str] = (
     "reaches a sink to inspect later, while the audit trail still records the "
     "row's terminal outcome and content hash. If failed llm rows must be "
     "preserved and no supported topology satisfies the required {control} "
-    "coverage, disclose that limitation and ask the operator for a supported "
-    "workflow or an explicit policy decision. Never relax the control or switch "
+    "coverage, say so; " + REQUIRED_CONTROL_MODE_FACT + " Never relax the control or switch "
     "execution surfaces to evade it. Do not keep re-attempting rejected quarantine shapes."
 )
 
@@ -962,15 +877,11 @@ _REVIEW_REGISTRY_RULES: Final[tuple[str, ...]] = (
     "skeleton — an "
     "intermediate valid=True preview mid-turn is not a completion signal; "
     "finish mutating and let the backend surface that prompt-template review.",
-    "NEVER author a pipeline_decision row with user_term "
-    "required_control_auto_wired — that disclosure is staged exclusively by "
-    "the server's required-control auto-wire pass, and a hand-authored row "
-    "forges a policy_required entry in the audit disclosure.",
     # The staging half is unconditional; the CALL half is not. These aids ride
     # on two surfaces with different palettes — the planner request, whose
-    # palette carries no request_interpretation_review (obeying an
-    # unconditional instruction to call it lands on the DISCOVERY_ONLY terminal
-    # guard), and the compose-loop catalog context, whose palette does carry
+    # palette carries no request_interpretation_review (a call made on an
+    # unconditional instruction is refused, because the request did not offer
+    # the tool), and the compose-loop catalog context, whose palette does carry
     # it. The scoping clause borrows the capability core's phrasing — the two
     # texts ride in the same context, so where they overlap they must not
     # disagree. A test pins the overlapping phrases against the live core.
@@ -1060,79 +971,113 @@ def _selected_control_profile(catalog: PolicyCatalogView, capability: PluginCapa
     return plugin_id.name, alias
 
 
-# Deployment-owned service bindings a direct-config control still requires.
-# Placeholder values that pass option prevalidation, in the same spirit as
-# PLACEHOLDER_BLOB_ID — the planner substitutes the deployment's real binding
-# supplied by the user.
-_DIRECT_CONTROL_OPTION_EXEMPLARS: Final[dict[str, dict[str, object]]] = {
-    "azure_prompt_shield": {"endpoint": "https://your-resource.cognitiveservices.azure.com"},
-    "azure_content_safety": {
-        "endpoint": "https://your-resource.cognitiveservices.azure.com",
-        # The plugin's documented example thresholds — an effective blocking
-        # posture (all-6 thresholds are a no-op the coverage validator rejects).
-        "thresholds": {"hate": 2, "violence": 2, "sexual": 2, "self_harm": 0},
-    },
+# Documented posture defaults a direct-config control may start from.
+_DIRECT_CONTROL_POSTURE_DEFAULTS: Final[dict[str, dict[str, dict[str, int]]]] = {
+    # The plugin's documented example thresholds — an effective blocking
+    # posture (all-6 thresholds are a no-op the coverage validator rejects).
+    "azure_content_safety": {"thresholds": {"hate": 2, "violence": 2, "sexual": 2, "self_harm": 0}},
 }
+# Required control options the author sets from the graph itself, never from
+# the deployment.
+_GRAPH_AUTHORED_CONTROL_FIELDS: Final[frozenset[str]] = frozenset({"fields", "schema", "source"})
 
 
-def _direct_control_options(summaries: Mapping[str, list[PluginSummary]], plugin_name: str) -> dict[str, object]:
-    """Required direct-config options for an alias-less control node.
+@dataclass(frozen=True, slots=True)
+class DirectControlAuthoring:
+    """What an aid teaches about a direct-config control.
 
-    A required control selected without operator profile aliases is authored
-    directly, so the exemplar must carry the plugin's remaining required
-    options or ``set_pipeline`` prevalidation rejects it. Declared credential
-    fields are wired as ``{"secret_ref": NAME}`` markers using the plugin's
-    canonical inventory candidate — the supported inline new-node form; the
-    remaining required service bindings come from the placeholder table.
+    ``options`` holds only values this server can stand behind: the declared
+    credential as a ``secret_ref`` marker and documented posture defaults.
+    ``deployment_fields`` names every other required option the graph does
+    not supply; only the deployment knows their values, so none is shown.
+    A declared credential is never a deployment field: one without a
+    canonical inventory name is in neither.
     """
+
+    options: Mapping[str, Mapping[str, str] | Mapping[str, int]]
+    deployment_fields: tuple[str, ...]
+
+    def __post_init__(self) -> None:
+        freeze_fields(self, "options")
+
+
+def direct_control_authoring(summaries: Mapping[str, list[PluginSummary]], plugin_name: str) -> DirectControlAuthoring:
+    """Split a direct-config control's required options into what an aid shows and what the deployment fills."""
     plugin = next(entry for entry in summaries["transform"] if entry.name == plugin_name)
     declared_candidates = {requirement.field: requirement.candidates for requirement in plugin.secret_requirements}
-    # Membership in this map IS "a canonical secret_ref exists for this field".
-    # A requirement that declares no inventory candidate names no deployment
-    # binding, so it is dropped here rather than read back through a default.
     candidates_by_field = {name: candidates for name, candidates in declared_candidates.items() if candidates}
-    placeholders = _DIRECT_CONTROL_OPTION_EXEMPLARS[plugin_name] if plugin_name in _DIRECT_CONTROL_OPTION_EXEMPLARS else {}
-    options: dict[str, object] = {}
+    defaults = _DIRECT_CONTROL_POSTURE_DEFAULTS[plugin_name] if plugin_name in _DIRECT_CONTROL_POSTURE_DEFAULTS else {}
+    options: dict[str, Mapping[str, str] | Mapping[str, int]] = {}
+    deployment_fields: list[str] = []
     for field in plugin.config_fields:
-        if not field.required:
+        if not field.required or field.name in _GRAPH_AUTHORED_CONTROL_FIELDS:
             continue
         if field.name in candidates_by_field:
             options[field.name] = {"secret_ref": candidates_by_field[field.name][0]}
-        elif field.name in placeholders:
-            options[field.name] = placeholders[field.name]
-    return options
+        elif field.name in declared_candidates:
+            # A credential is wired as a secret reference, never supplied as a value.
+            continue
+        elif field.name in defaults:
+            options[field.name] = defaults[field.name]
+        else:
+            deployment_fields.append(field.name)
+    return DirectControlAuthoring(options=options, deployment_fields=tuple(deployment_fields))
 
 
-def _direct_control_options_are_deployable(summaries: Mapping[str, list[PluginSummary]], plugin_name: str) -> bool:
-    """Whether an alias-less control's required options are REAL deployment bindings.
+def required_control_authoring_instruction(catalog: PolicyCatalogView, capability: PluginCapability) -> str | None:
+    """Render the selected control, its placement and its configuration for the control's aid.
 
-    ``_direct_control_options`` fills required fields from two sources: the
-    plugin's canonical secret-ref inventory (real deployment bindings — the
-    ref must exist for the plugin to be available) and the
-    ``_DIRECT_CONTROL_OPTION_EXEMPLARS`` placeholder table, which exists ONLY
-    so worked exemplars prevalidate — the planner is expected to substitute
-    the deployment's real value. A placeholder must never become persisted
-    node config: Azure endpoint validation is suffix-only, so a wired
-    ``https://your-resource...`` endpoint clears every gate while pointing a
-    live secret_ref at a third-party-registrable resource. Returns False when
-    any required field (beyond the ones the caller authors itself: fields /
-    schema / source) would come from the placeholder table or be left
-    unfilled — the auto-wire pass then treats the selection as
-    REQUIRED-but-unselected and the aids keep teaching manual wiring.
+    A direct-config control's options are not in this text: its aid carries
+    them as ``direct_options`` and ``deployment_fields`` (see
+    ``required_control_aid``).
     """
-    plugin = next(entry for entry in summaries["transform"] if entry.name == plugin_name)
-    declared_candidates = {requirement.field: requirement.candidates for requirement in plugin.secret_requirements}
-    # Same membership contract as ``_direct_control_options``: a field is
-    # backed by a real deployment binding exactly when it survives this filter.
-    candidates_by_field = {name: candidates for name, candidates in declared_candidates.items() if candidates}
-    caller_authored = {"fields", "schema", "source"}
-    for field in plugin.config_fields:
-        if not field.required or field.name in caller_authored:
-            continue
-        if field.name in candidates_by_field:
-            continue
-        return False
-    return True
+    selection = _selected_control_profile(catalog, capability)
+    if selection is None:
+        return None
+    plugin, alias = selection
+    if alias is not None:
+        configuration = f"Set options.profile={alias!r}."
+    else:
+        configuration = (
+            "Start its options from this aid's direct_options, keeping each secret_ref marker unchanged. "
+            "Set each deployment_fields option to the value the user gave for this deployment, "
+            "never one from an exemplar, example, schema or your own knowledge; if the user has not given it, "
+            "ask before authoring the control."
+        )
+    match capability:
+        case PluginCapability.PROMPT_SHIELD:
+            placement = (
+                "input control before every LLM transform input. Cover every protected prompt field; "
+                "only fields: 'all' covers a step whose required_input_fields is empty or missing."
+            )
+        case PluginCapability.CONTENT_SAFETY:
+            placement = (
+                "output control after each LLM source or transform, before any sink on every path carrying its output. "
+                "Screen all protected output fields. Set an unscreened failure route to discard: "
+                "on_error on a transform, on_validation_failure on a source."
+            )
+        case _:
+            raise ValueError("No planner wiring guidance for this required control")
+    return f"Author {plugin} as the required {capability.value} {placement} {configuration} {required_control_repair(plugin)}"
+
+
+def required_control_aid(
+    catalog: PolicyCatalogView,
+    capability: PluginCapability,
+    summaries: Mapping[str, list[PluginSummary]],
+    further_rules: tuple[str, ...] = (),
+) -> _RequiredControlAid | None:
+    """The aid for a required control: its instruction, then for a direct-config control its options and deployment fields."""
+    instruction = required_control_authoring_instruction(catalog, capability)
+    if instruction is None:
+        return None
+    aid: _RequiredControlAid = {"rules": [instruction, *further_rules]}
+    selection = _selected_control_profile(catalog, capability)
+    if selection is not None and selection[1] is None:
+        authoring = direct_control_authoring(summaries, selection[0])
+        aid["direct_options"] = cast(dict[str, dict[str, str] | dict[str, int]], deep_thaw(authoring.options))
+        aid["deployment_fields"] = list(authoring.deployment_fields)
+    return aid
 
 
 def _plugin_declares_field(summaries: Mapping[str, list[PluginSummary]], plugin_name: str, field_name: str) -> bool:
@@ -1244,11 +1189,24 @@ class PlannerPluginContract:
     schema_hash: str
     json_schema: Mapping[str, object]
     knob_schema: Mapping[str, object]
-    composer_hints: tuple[str, ...]
+    composer_hints: tuple[ComposerHint, ...]
     aggregation_output_modes: tuple[str, ...] = ()
+    usage_when_not_to_use: str | None = None
+    web_config_authority: WebConfigAuthority = WebConfigAuthority.USER_CONFIGURABLE
+    secret_requirements: tuple[SchemaSecretRequirement, ...] = ()
 
     def __post_init__(self) -> None:
-        freeze_fields(self, "json_schema", "knob_schema", "composer_hints")
+        if any(type(hint) is not ComposerHint for hint in self.composer_hints):
+            raise TypeError("composer_hints must contain ComposerHint instances")
+        if type(self.aggregation_output_modes) is not tuple or any(type(mode) is not str for mode in self.aggregation_output_modes):
+            raise TypeError("aggregation_output_modes must be a tuple of strings")
+        if self.usage_when_not_to_use is not None and type(self.usage_when_not_to_use) is not str:
+            raise TypeError("usage_when_not_to_use must be a string or None")
+        if type(self.web_config_authority) is not WebConfigAuthority:
+            raise TypeError("web_config_authority must be a WebConfigAuthority")
+        if any(type(requirement) is not SchemaSecretRequirement for requirement in self.secret_requirements):
+            raise TypeError("secret_requirements must contain SchemaSecretRequirement instances")
+        freeze_fields(self, "json_schema", "knob_schema", "composer_hints", "secret_requirements")
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -1256,9 +1214,87 @@ class PlannerPluginContract:
             "schema_hash": self.schema_hash,
             "json_schema": deep_thaw(self.json_schema),
             "knob_schema": deep_thaw(self.knob_schema),
-            "composer_hints": list(self.composer_hints),
+            "composer_hints": [hint.to_wire() for hint in self.composer_hints],
             "aggregation_output_modes": list(self.aggregation_output_modes),
+            "usage_when_not_to_use": self.usage_when_not_to_use,
+            "web_config_authority": self.web_config_authority.value,
+            "secret_requirements": [item.to_wire() for item in self.secret_requirements],
         }
+
+
+_PREVIOUS_PLANNER_PLUGIN_CONTRACT_FIELDS: Final = frozenset(
+    {"plugin_id", "schema_hash", "json_schema", "knob_schema", "composer_hints", "aggregation_output_modes"}
+)
+_PLANNER_PLUGIN_CONTRACT_FIELDS: Final = frozenset(("plugin_id", "schema_hash", *PLUGIN_SCHEMA_PROMISED_FIELDS))
+
+
+def _read_shared_planner_contract_fields(
+    value: dict[str, JsonValue],
+) -> tuple[str, str, dict[str, JsonValue], dict[str, JsonValue], tuple[ComposerHint, ...], tuple[str, ...]]:
+    plugin_id = value["plugin_id"]
+    schema_hash = value["schema_hash"]
+    json_schema = value["json_schema"]
+    knob_schema = value["knob_schema"]
+    raw_hints = value["composer_hints"]
+    raw_modes = value["aggregation_output_modes"]
+    if (
+        type(plugin_id) is not str
+        or type(schema_hash) is not str
+        or type(json_schema) is not dict
+        or type(knob_schema) is not dict
+        or type(raw_hints) is not list
+        or type(raw_modes) is not list
+    ):
+        raise CorruptDiscoveryResultError("planner plugin contract has invalid fields")
+    mode_names: list[str] = []
+    for mode in raw_modes:
+        if type(mode) is not str:
+            raise CorruptDiscoveryResultError("planner plugin contract has invalid fields")
+        mode_names.append(mode)
+    modes = tuple(mode_names)
+    if not valid_aggregation_output_modes(plugin_id.partition("/")[0], modes):
+        raise CorruptDiscoveryResultError("planner plugin contract has invalid aggregation output modes")
+    try:
+        hints = tuple(admit_composer_hint(hint) for hint in raw_hints)
+    except (TypeError, ValueError) as exc:
+        raise CorruptDiscoveryResultError("planner plugin contract has invalid fields") from exc
+    return plugin_id, schema_hash, json_schema, knob_schema, hints, modes
+
+
+def read_planner_plugin_contract_wire(value: JsonValue) -> PlannerPluginContract:
+    """Read exactly the JSON form emitted by PlannerPluginContract."""
+    if type(value) is not dict:
+        raise CorruptDiscoveryResultError("planner plugin contract has an invalid wire shape")
+    keys = set(value)
+    if keys == _PREVIOUS_PLANNER_PLUGIN_CONTRACT_FIELDS:
+        _read_shared_planner_contract_fields(value)
+        raise EarlierReleasePlannerContractError("Stored planner plugin contract uses the earlier release's wire shape")
+    if keys != _PLANNER_PLUGIN_CONTRACT_FIELDS:
+        raise CorruptDiscoveryResultError("planner plugin contract has an invalid wire shape")
+    usage = value["usage_when_not_to_use"]
+    authority = value["web_config_authority"]
+    if (usage is not None and type(usage) is not str) or type(authority) is not str:
+        raise CorruptDiscoveryResultError("planner plugin contract has invalid fields")
+    plugin_id, schema_hash, json_schema, knob_schema, hints, modes = _read_shared_planner_contract_fields(value)
+    try:
+        web_config_authority = WebConfigAuthority(authority)
+    except ValueError as exc:
+        raise CorruptDiscoveryResultError("planner plugin contract has invalid fields") from exc
+    try:
+        secret_requirements = read_schema_secret_requirements_wire(value["secret_requirements"])
+    except MalformedSchemaSecretRequirementsError as exc:
+        raise CorruptDiscoveryResultError("planner plugin contract has invalid fields") from exc
+    return PlannerPluginContract(
+        plugin_id=plugin_id,
+        schema_hash=schema_hash,
+        json_schema=json_schema,
+        knob_schema=knob_schema,
+        composer_hints=hints,
+        aggregation_output_modes=modes,
+        usage_when_not_to_use=usage,
+        web_config_authority=web_config_authority,
+        secret_requirements=secret_requirements,
+    )
 
 
 def planner_plugin_contract(schema: PluginSchemaInfo) -> PlannerPluginContract:
@@ -1266,7 +1302,15 @@ def planner_plugin_contract(schema: PluginSchemaInfo) -> PlannerPluginContract:
     if type(schema) is not PluginSchemaInfo:
         raise TypeError("schema must be an admitted PluginSchemaInfo")
     return _planner_plugin_contract(
-        schema.plugin_type, schema.name, schema.json_schema, schema.knob_schema, schema.composer_hints, schema.aggregation_output_modes
+        schema.plugin_type,
+        schema.name,
+        schema.json_schema,
+        schema.knob_schema,
+        schema.composer_hints,
+        schema.aggregation_output_modes,
+        schema.usage_when_not_to_use,
+        schema.web_config_authority,
+        tuple(SchemaSecretRequirement(item.field, item.candidates) for item in schema.secret_requirements),
     )
 
 
@@ -1281,6 +1325,9 @@ def planner_plugin_contract_from_snapshot(schema: PluginSchemaSnapshot) -> Plann
         schema.knob_schema.to_wire(),
         schema.composer_hints,
         schema.aggregation_output_modes,
+        schema.usage_when_not_to_use,
+        schema.web_config_authority,
+        schema.secret_requirements,
     )
 
 
@@ -1289,39 +1336,47 @@ def _planner_plugin_contract(
     name: str,
     raw_json_schema: Mapping[str, object],
     raw_knob_schema: Mapping[str, object],
-    composer_hints: tuple[str, ...],
-    aggregation_output_modes: tuple[str, ...] = (),
+    composer_hints: tuple[ComposerHint, ...],
+    aggregation_output_modes: tuple[str, ...],
+    usage_when_not_to_use: str | None,
+    web_config_authority: WebConfigAuthority,
+    secret_requirements: tuple[SchemaSecretRequirement, ...],
 ) -> PlannerPluginContract:
     _assert_projection_input_bounds(raw_json_schema)
     _assert_projection_input_bounds(raw_knob_schema)
-    _assert_projection_input_bounds(composer_hints)
+    _assert_projection_input_bounds([hint.to_wire() for hint in composer_hints])
     _assert_projection_input_bounds(aggregation_output_modes)
     json_schema = _contract_json_schema(raw_json_schema)
     knob_schema = _contract_knob_schema(raw_knob_schema)
     if type(json_schema) is bool:
         raise _SchemaContractProjectionUnsupported
-    projected = {
-        "plugin_id": f"{plugin_type}/{name}",
-        "json_schema": json_schema,
-        "knob_schema": knob_schema,
-        "composer_hints": list(composer_hints),
-        "aggregation_output_modes": list(aggregation_output_modes),
-    }
+    contract_shape = {"json_schema": json_schema, "knob_schema": knob_schema, "aggregation_output_modes": list(aggregation_output_modes)}
+    try:
+        schema_hash = stable_hash(contract_shape)
+    except (CanonicalizationError, TypeError, ValueError) as exc:
+        raise _SchemaContractProjectionUnsupported from exc
+    # Construction checks owned types; a failure there is a code defect and
+    # must propagate, not read as an unsupported projection.
+    contract = PlannerPluginContract(
+        plugin_id=f"{plugin_type}/{name}",
+        schema_hash=schema_hash,
+        json_schema=json_schema,
+        knob_schema=knob_schema,
+        composer_hints=composer_hints,
+        aggregation_output_modes=aggregation_output_modes,
+        usage_when_not_to_use=usage_when_not_to_use,
+        web_config_authority=web_config_authority,
+        secret_requirements=secret_requirements,
+    )
+    projected = contract.to_dict()
+    del projected["schema_hash"]
     try:
         projected_size = len(canonical_json(projected).encode("utf-8"))
     except (CanonicalizationError, TypeError, ValueError) as exc:
         raise _SchemaContractProjectionUnsupported from exc
     if projected_size > _PLANNER_CONTRACT_MAX_CANONICAL_BYTES:
         raise _SchemaContractProjectionUnsupported
-    contract_shape = {"json_schema": json_schema, "knob_schema": knob_schema, "aggregation_output_modes": list(aggregation_output_modes)}
-    return PlannerPluginContract(
-        plugin_id=f"{plugin_type}/{name}",
-        schema_hash=stable_hash(contract_shape),
-        json_schema=deep_freeze(json_schema),
-        knob_schema=deep_freeze(knob_schema),
-        composer_hints=tuple(composer_hints),
-        aggregation_output_modes=tuple(aggregation_output_modes),
-    )
+    return contract
 
 
 @trust_boundary(
@@ -1706,6 +1761,9 @@ def build_schema_contract_evidence(
             "json_schema": json_schema,
             "knob_schema": knob_schema,
             "aggregation_output_modes": list(projected_contract.aggregation_output_modes),
+            "usage_when_not_to_use": projected_contract.usage_when_not_to_use,
+            "web_config_authority": projected_contract.web_config_authority.value,
+            "secret_requirements": [item.to_wire() for item in projected_contract.secret_requirements],
         }
         prospective = _schema_evidence_envelope(
             policy_hash=snapshot.policy_hash,
@@ -1771,7 +1829,7 @@ def _digest_entries(plugins: list[PluginSummary]) -> list[_PluginDigestEntry]:
     largest of the reference fields. ``usage_when_to_use`` is not carried
     either — ``purpose`` and ``capability_tags`` already say what a plugin is
     for. Both stay reachable through ``list_sources``/``list_sinks``, which
-    return the whole ``PluginSummary``; the ``list_transforms`` selection index
+    return both fields in each inventory row. The ``list_transforms`` selection index
     carries neither.
     """
     entries: list[_PluginDigestEntry] = []
@@ -1794,8 +1852,8 @@ def _digest_entries(plugins: list[PluginSummary]) -> list[_PluginDigestEntry]:
     return entries
 
 
-# Where each omitted prose fact is returned whole. list_sources/list_sinks echo
-# every PluginSummary. list_transforms is a selection index: it carries the
+# Where each omitted prose fact is returned whole. list_sources/list_sinks carry
+# both prose fields. list_transforms is a selection index: it carries the
 # purpose (``description``) verbatim but not the prohibition, which only the
 # chosen plugin's get_plugin_schema result carries. A get_plugin_schema
 # omission is per-text only (one oversized prohibition, one gap); the over-cap
@@ -1912,7 +1970,7 @@ def discovery_digest(
         # KnobSchema key and "required" a required KnobField key, so direct
         # access is the honest read — a malformed schema crashes rather than
         # publishing an incomplete required_options set.
-        public_required = [field["name"] for field in public_schema.knob_schema["fields"] if field["required"]]
+        public_required = [name for name, field in public_schema.named_knob_fields() if field["required"]]
         for entry in digest_by_kind[plugin_id.kind]:
             if entry["name"] == plugin_id.name:
                 entry["profile_aliases"] = sorted(aliases)
@@ -2487,7 +2545,7 @@ def fork_coalesce_exemplar_args(
                 # The operator-owned control binding stays behind the alias.
                 shield_options["profile"] = shield_alias
             else:
-                shield_options.update(_direct_control_options(summaries, shield_plugin))
+                shield_options.update(deep_thaw(direct_control_authoring(summaries, shield_plugin).options))
             control_nodes_before.append(
                 {
                     "id": "shield_ticket_text",
@@ -2512,7 +2570,7 @@ def fork_coalesce_exemplar_args(
                 # The operator-owned control binding stays behind the alias.
                 safety_options["profile"] = safety_alias
             else:
-                safety_options.update(_direct_control_options(summaries, safety_plugin))
+                safety_options.update(deep_thaw(direct_control_authoring(summaries, safety_plugin).options))
             if _plugin_declares_field(summaries, safety_plugin, "source"):
                 safety_options["source"] = "OUTPUT"
             control_nodes_after.append(
@@ -2835,11 +2893,39 @@ def build_planner_authoring_aids(catalog: PolicyCatalogView) -> _PlannerAuthorin
 def _build_planner_authoring_aids(catalog: PolicyCatalogView) -> _PlannerAuthoringAids:
     summaries = _plugin_summaries(catalog)
     visible = _visible_plugin_names(catalog, summaries)
+    # Resolved before the llm aids because the on_error rule they carry is
+    # control-mode conditional. ``_selected_control_profile`` returns None for
+    # recommend mode or no selection, so this is the same gate the
+    # content_safety aid uses. Memo safety: control_modes feeds
+    # PluginAvailabilitySnapshot's canonical payload and therefore
+    # snapshot_hash, which keys _AIDS_MEMO — one deployment's posture can never
+    # be served to another.
+    required_safety = _selected_control_profile(catalog, PluginCapability.CONTENT_SAFETY)
+    required_output_control = required_safety[0] if required_safety is not None else None
+    required_shield = required_control_aid(
+        catalog,
+        PluginCapability.PROMPT_SHIELD,
+        summaries,
+        (f"Do not stage the {PROMPT_SHIELD_USER_TERM} advisory review for shielded nodes.",),
+    )
+    required_safety_aid = required_control_aid(
+        catalog,
+        PluginCapability.CONTENT_SAFETY,
+        summaries,
+        tuple(_llm_on_error_rules(output_control=required_output_control)),
+    )
+    completion = (
+        "For each deployment_fields option, use the value the user supplied for this deployment or ask for it before authoring. "
+        if any(
+            aid is not None and "deployment_fields" in aid and aid["deployment_fields"] for aid in (required_shield, required_safety_aid)
+        )
+        else "These shapes validate against the current deployment. "
+    )
     aids: _PlannerAuthoringAids = {
         "user_disclosure": {"rules": list(_USER_DISCLOSURE_RULES)},
         "purpose": (
             "Server-rendered worked exemplars and catalog digest from the live "
-            "policy-visible catalog. These shapes validate against the current deployment. "
+            f"policy-visible catalog. {completion}"
             "Each set_pipeline_exemplar* value is a provider tool-argument envelope: "
             "its pipeline field contains the flat canonical set-pipeline document "
             "used directly by internal and MCP consumers."
@@ -2871,26 +2957,6 @@ def _build_planner_authoring_aids(catalog: PolicyCatalogView) -> _PlannerAuthori
             "rules": list(_GATE_ROUTING_RULES),
             "set_pipeline_exemplar": {"pipeline": gate_routing},
         }
-    # Resolved before the llm aids because the on_error rule they carry is
-    # control-mode conditional. ``_selected_control_profile`` returns None for
-    # recommend mode or no selection, so this is the same gate the
-    # content_safety aid uses. Memo safety: control_modes feeds
-    # PluginAvailabilitySnapshot's canonical payload and therefore
-    # snapshot_hash, which keys _AIDS_MEMO — one deployment's posture can never
-    # be served to another.
-    required_safety = _selected_control_profile(catalog, PluginCapability.CONTENT_SAFETY)
-    required_output_control = required_safety[0] if required_safety is not None else None
-    # Auto-wirability mirrors required_controls.wire_required_controls exactly:
-    # an alias-backed selection, or a direct-config selection whose required
-    # bindings are all real (never placeholder exemplars), is auto-wired; the
-    # aids must not claim the guarantee for any other posture.
-    required_shield = _selected_control_profile(catalog, PluginCapability.PROMPT_SHIELD)
-    shield_auto_wired = required_shield is not None and (
-        required_shield[1] is not None or _direct_control_options_are_deployable(summaries, required_shield[0])
-    )
-    safety_auto_wired = required_safety is not None and (
-        required_safety[1] is not None or _direct_control_options_are_deployable(summaries, required_safety[0])
-    )
     if "llm" in visible["transform"]:
         aids["model_custody"] = {
             "rules": _model_custody_rules(_usable_llm_profile_alias(catalog)),
@@ -2906,31 +2972,21 @@ def _build_planner_authoring_aids(catalog: PolicyCatalogView) -> _PlannerAuthori
     }
     visible_untrusted_producers = tuple(sorted(untrusted_content_transform_names() & visible["transform"]))
     visible_raw_html_producers = tuple(sorted(_RAW_HTML_CLEANUP_PRODUCER_PLUGINS & visible["transform"]))
-    control_modes = dict(catalog.snapshot.control_modes)
-    if visible_untrusted_producers and "llm" in visible["transform"]:
-        # Both ``selected`` and ``control_modes`` are partial mappings by
-        # contract (PluginAvailabilitySnapshot.create admits any subset), so
-        # absence is first-class — "no shield selected" / "not configured" —
-        # and each default is synthesized explicitly after membership.
-        selected_by_capability = dict(catalog.snapshot.selected)
-        selected_shield = (
-            selected_by_capability[PluginCapability.PROMPT_SHIELD] if PluginCapability.PROMPT_SHIELD in selected_by_capability else None
-        )
-        shield_mode = (
-            control_modes[PluginCapability.PROMPT_SHIELD] if PluginCapability.PROMPT_SHIELD in control_modes else ControlMode.RECOMMEND
-        )
-        aids["prompt_shield"] = {
-            "rules": _prompt_shield_rules(
-                # Whichever shield THIS deployment selected (aws_bedrock_prompt_shield,
-                # azure_prompt_shield, …) — never a hardcoded vendor.
-                shield_plugin=selected_shield.name if selected_shield else None,
-                shield_required=shield_mode is ControlMode.REQUIRED,
-                shield_auto_wired=shield_auto_wired,
-                untrusted_producers=visible_untrusted_producers,
-            ),
-        }
-    if "llm" in visible["transform"] and required_output_control is not None:
-        aids["content_safety"] = {"rules": _content_safety_rules(safety_plugin=required_output_control, auto_wired=safety_auto_wired)}
+    if required_shield is not None:
+        aids["prompt_shield"] = required_shield
+    elif visible_untrusted_producers and "llm" in visible["transform"]:
+        modes = dict(catalog.snapshot.control_modes)
+        if PluginCapability.PROMPT_SHIELD not in modes or modes[PluginCapability.PROMPT_SHIELD] is not ControlMode.REQUIRED:
+            selections = dict(catalog.snapshot.selected)
+            selected_shield = selections[PluginCapability.PROMPT_SHIELD] if PluginCapability.PROMPT_SHIELD in selections else None
+            aids["prompt_shield"] = {
+                "rules": _prompt_shield_rules(
+                    shield_plugin=selected_shield.name if selected_shield else None,
+                    untrusted_producers=visible_untrusted_producers,
+                ),
+            }
+    if required_safety_aid is not None:
+        aids["content_safety"] = required_safety_aid
     if visible_raw_html_producers and "field_mapper" in visible["transform"]:
         aids["raw_html_cleanup"] = {"rules": _raw_html_cleanup_rules(untrusted_producers=visible_raw_html_producers)}
     aids["discovery_digest"] = {

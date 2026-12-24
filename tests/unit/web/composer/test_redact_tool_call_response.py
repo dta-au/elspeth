@@ -90,7 +90,7 @@ def _tool_result_canary_response(*, success: bool) -> dict[str, Any]:
         "validation_delta": {
             "new_errors": [{"message": _EXTERNAL_SCALAR_CANARY}],
         },
-        "post_call_hints": [_EXTERNAL_SCALAR_CANARY],
+        "post_call_hints": [{"text": _EXTERNAL_SCALAR_CANARY, "requires_tools": ["inspect_source"]}],
         "plugin_schemas": {
             _EXTERNAL_SCALAR_CANARY: {
                 "description": _EXTERNAL_SCALAR_CANARY,
@@ -264,10 +264,10 @@ def test_an_old_shape_repair_suggestion_is_refused_by_the_closed_response_model(
 
     rejected = {".".join(str(part) for part in error["loc"]) for error in raised.value.errors()}
     assert rejected == {
+        "validation.graph_repair_suggestions.0.connection",
         "validation.graph_repair_suggestions.0.strategy",
         "validation.graph_repair_suggestions.0.tool_sequence",
-        "validation.graph_repair_suggestions.0.affected_consumers.0.current_input",
-        "validation.graph_repair_suggestions.0.affected_consumers.0.new_input",
+        "validation.graph_repair_suggestions.0.affected_consumers",
     }
 
 
@@ -278,6 +278,19 @@ def test_an_old_shape_repair_suggestion_under_a_declarative_policy_degrades_with
 
     assert result["validation"] == "<redacted-response-mapping>"
     assert key_canary not in json.dumps(result, sort_keys=True)
+
+
+@pytest.mark.parametrize(("key", "value"), [("affected_consumers", [{"id": "t1"}]), ("connection", "shared")])
+def test_an_obsolete_repair_field_alone_is_refused_by_the_closed_response_model(key: str, value: object) -> None:
+    response = _old_shape_repair_response("unused")
+    [entry] = response["validation"]["graph_repair_suggestions"]
+    del entry["strategy"], entry["tool_sequence"], entry["affected_consumers"], entry["connection"]
+    entry[key] = value
+
+    with pytest.raises(ValidationError) as raised:
+        redact_tool_call_response("set_source", response, telemetry=NoopRedactionTelemetry())
+
+    assert [error["loc"] for error in raised.value.errors()] == [("validation", "graph_repair_suggestions", 0, key)]
 
 
 # ``data`` is a declared known response key for upsert_node, so the projection
@@ -777,9 +790,9 @@ def test_get_blob_content_populated_validation_envelope_redacts_external_scalars
     element, so a key-name drift between the builder and the shadow model would
     pass them silently; this test fails loudly on such drift.
 
-    It also pins the stored form of the duplicate-consumer facts: every string,
-    the consumer ids included, is summarized like other externally derived
-    text. Closed booleans, severity, and counts remain useful.
+    It also pins the stored form of the duplicate-consumer hint: both strings
+    are summarized like other response text. Closed booleans, severity, and
+    counts remain useful.
     """
     response = {
         "success": True,
@@ -819,9 +832,8 @@ def test_get_blob_content_populated_validation_envelope_redacts_external_scalars
             "graph_repair_suggestions": [
                 {
                     "code": "duplicate_connection_consumer",
-                    "connection": "shared",
-                    "reason": "One connection can feed one processing node; every node listed reads this one. Change only the input bindings; preserve existing node options.",
-                    "affected_consumers": [{"id": "t1"}, {"id": "t2"}],
+                    "reason": "One connection feeds one processing node; each duplicate_connection_consumer error names its connection and readers. "
+                    "A routing_only rewire preserves a transform's options.",
                 },
             ],
         },
@@ -853,9 +865,7 @@ def test_get_blob_content_populated_validation_envelope_redacts_external_scalars
     assert result["validation"]["graph_repair_suggestions"] == [
         {
             "code": "<redacted-response-text>",
-            "connection": "<redacted-response-text>",
             "reason": "<redacted-response-text>",
-            "affected_consumers": [{"id": "<redacted-response-text>"}, {"id": "<redacted-response-text>"}],
         }
     ]
 
@@ -953,6 +963,18 @@ def test_declarative_tool_result_redacts_nested_repair_arguments() -> None:
     assert sentinel not in json.dumps(result, sort_keys=True)
 
 
+@pytest.mark.parametrize("tool", ["set_source", "upsert_node"])
+def test_redacted_post_call_hints_have_no_deliverable_text(tool: str) -> None:
+    from elspeth.contracts.composer_result_origin import ToolResultVariant
+    from elspeth.web.composer.hint_projection import project_wire_result
+
+    response = _tool_result_canary_response(success=True)
+    del response["plugin_schemas"]
+    result = redact_tool_call_response(tool, response, telemetry=NoopRedactionTelemetry())
+    assert result["post_call_hints"] == "<redacted-response-sequence>"
+    assert "post_call_hints" not in project_wire_result(result, frozenset(), tool, ToolResultVariant.COMPLETED)
+
+
 def test_declarative_tool_result_preserves_shared_optional_envelope_keys() -> None:
     """Declarative ToolResult policies share the full ``ToolResult.to_dict`` envelope."""
     response = {
@@ -968,7 +990,7 @@ def test_declarative_tool_result_preserves_shared_optional_envelope_keys() -> No
         "affected_nodes": [],
         "version": 7,
         "data": {"error": "invalid options"},
-        "post_call_hints": ["Call get_plugin_schema for source/csv before retrying."],
+        "post_call_hints": [{"text": "Call get_plugin_schema for source/csv before retrying.", "requires_tools": ["get_plugin_schema"]}],
         "plugin_schemas": {
             "source/csv": {
                 "type": "object",
@@ -980,7 +1002,7 @@ def test_declarative_tool_result_preserves_shared_optional_envelope_keys() -> No
 
     result = redact_tool_call_response("upsert_node", response, telemetry=NoopRedactionTelemetry())
 
-    assert result["post_call_hints"] == ["<redacted-response-text>"]
+    assert result["post_call_hints"] == "<redacted-response-sequence>"
     assert "source/csv" not in result["plugin_schemas"]
     assert result["plugin_schemas"]["_redacted_response_field_1"]["type"] == "<redacted-response-text>"
     assert REDACTED_UNKNOWN_RESPONSE_KEY not in json.dumps(result, sort_keys=True)
@@ -1379,9 +1401,11 @@ def test_validation_entry_shadow_model_carries_every_optional_detail_key() -> No
 
 def test_validation_entry_shadow_model_accepts_every_structured_detail() -> None:
     """The same guarantee end-to-end, on real serialized entries."""
+    from elspeth.contracts.plugin_capabilities import ControlRole, PluginCapability
     from elspeth.web.composer.redaction import _ValidationEntryShadowModel
     from elspeth.web.composer.state import (
         CoalesceUnionTypeDetail,
+        MissingRequiredControl,
         RowUnionBranchSchemaDetail,
         RowUnionFieldSchemaDetail,
         RowUnionSchemaDetail,
@@ -1419,6 +1443,13 @@ def test_validation_entry_shadow_model_accepts_every_structured_detail() -> None
             "high",
             "coalesce_union_type_incompatible",
             coalesce_union_type=CoalesceUnionTypeDetail(field="amount", branch_a="a", type_a="int", branch_b="b", type_b="str"),
+        ),
+        ValidationEntry(
+            "required_controls",
+            "required control missing",
+            "high",
+            "required_control_coverage",
+            missing_controls=(MissingRequiredControl(PluginCapability.PROMPT_SHIELD, ControlRole.INPUT, "aws_bedrock_prompt_shield", 2),),
         ),
     )
 

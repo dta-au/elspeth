@@ -154,7 +154,7 @@ class TestDisclosureNeverContradictsItsOwnHash:
     """
 
     def test_a_scrubbable_reason_falls_back_to_the_hash_form(self) -> None:
-        secret_bearing = "Constraint violation: password=hunter2 already exists"  # secret-scan: allow-this-line
+        secret_bearing = "Constraint violation: sk-" + "a" * 24 + " already exists"
         assert scrub_text_for_audit(secret_bearing) != secret_bearing
 
         reason_hash = stable_hash({"diversion_reason": secret_bearing})

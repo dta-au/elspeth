@@ -134,7 +134,7 @@ async def test_configured_output_limit_is_forwarded_without_resetting_the_deadli
         if timeout == 300:
             with pytest.raises(PipelinePlannerError) as caught:
                 await operation
-            assert caught.value.code == "TIMEOUT"
+            assert caught.value.code == "timeout"
             assert all(attempt.outcome is not ComposerPlannerAttemptOutcome.ACCEPTED for attempt in recorder.planner_attempts)
         else:
             result = await operation
@@ -206,15 +206,15 @@ async def test_length_stops_settle_each_owned_physical_provider_attempt(
                 ),
                 lifecycle=_lifecycle(),
                 recorder=recorder,
-                candidate_finalizer=lambda candidate: candidate,
+                candidate_finalizer=lambda _before, _candidate: None,
                 provider_service=service,
                 provider_owner=owner,
             )
-        assert caught.value.code == "REPAIR_EXHAUSTED"
+        assert caught.value.code == "repair_exhausted"
         assert len(physical) == 2
         assert len(recorder.llm_calls) == 2
         assert [call.planner_call_ordinal for call in recorder.llm_calls] == [1, 2]
-        assert all(call.error_message == "RESPONSE_TRUNCATED" for call in recorder.llm_calls)
+        assert all(call.error_message == "response_truncated" for call in recorder.llm_calls)
         if shape == "reasoning-only":
             assert all(call.reasoning_tokens == 800 for call in recorder.llm_calls)
         assert len(_ledger(engine)) == 2

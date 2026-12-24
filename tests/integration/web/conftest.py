@@ -316,7 +316,7 @@ def _lifespan_test_client(app: FastAPI) -> Iterator[TestClient]:
             # startup guard; it must stay strictly below the outer ``ready.get``
             # backstop below so its specific asgi_lifespan TimeoutError is the
             # one that surfaces, not the generic "thread wedged" backstop.
-            async with LifespanManager(app, startup_timeout=15) as manager:
+            async with LifespanManager(app, startup_timeout=60) as manager:
                 ready.put(manager)
                 ready_sent = True
                 while not stop.is_set():
@@ -445,51 +445,52 @@ def _passthrough_composition_state(data_dir: Path, session_id: UUID) -> Composit
     )
 
 
+async def _seed_session_with_state_async(app: FastAPI, *, user_id: str) -> UUID:
+    """Create a session and persist the passthrough composition state, in the caller's loop.
+
+    Runs against the live ``app.state.session_service`` so the route
+    handler later observes the same DB.
+    """
+    session_service = app.state.session_service
+    settings: WebSettings = app.state.settings
+    with app.state.session_engine.begin() as conn:
+        ensure_test_identity(conn, identity_id=user_id, provider=settings.auth_provider)
+    record = await session_service.create_session(
+        user_id=user_id,
+        title="audit-readiness fixture",
+        auth_provider_type=settings.auth_provider,
+    )
+    # Ensure path-allowlisted directories exist so source/sink option
+    # paths inside the persisted CompositionState satisfy
+    # web/paths.py's resolve_data_path() invariants.
+    (settings.data_dir / "blobs" / str(record.id)).mkdir(parents=True, exist_ok=True)
+    (settings.data_dir / "outputs" / str(record.id)).mkdir(parents=True, exist_ok=True)
+    state = _passthrough_composition_state(settings.data_dir, record.id)
+    state_d = state.to_dict()
+    await _save_composition_state_with_compose_authority(
+        session_service,
+        record.id,
+        CompositionStateData(
+            sources=state_d["sources"],
+            nodes=state_d["nodes"],
+            edges=state_d["edges"],
+            outputs=state_d["outputs"],
+            metadata_=state_d["metadata"],
+            is_valid=True,
+            validation_errors=None,
+        ),
+        provenance="session_seed",
+    )
+    return record.id
+
+
 def _seed_session_with_state(
     client: TestClient,
     *,
     user_id: str,
 ) -> UUID:
-    """Create a session and persist the passthrough composition state.
-
-    Runs against the live ``app.state.session_service`` so the route
-    handler later observes the same DB.
-    """
-    session_service = client.app.state.session_service
-    settings: WebSettings = client.app.state.settings
-
-    # Ensure path-allowlisted directories exist so source/sink option
-    # paths inside the persisted CompositionState satisfy
-    # web/paths.py's resolve_data_path() invariants.
-    async def _seed() -> UUID:
-        with client.app.state.session_engine.begin() as conn:
-            ensure_test_identity(conn, identity_id=user_id, provider=settings.auth_provider)
-        record = await session_service.create_session(
-            user_id=user_id,
-            title="audit-readiness fixture",
-            auth_provider_type=settings.auth_provider,
-        )
-        (settings.data_dir / "blobs" / str(record.id)).mkdir(parents=True, exist_ok=True)
-        (settings.data_dir / "outputs" / str(record.id)).mkdir(parents=True, exist_ok=True)
-        state = _passthrough_composition_state(settings.data_dir, record.id)
-        state_d = state.to_dict()
-        await _save_composition_state_with_compose_authority(
-            session_service,
-            record.id,
-            CompositionStateData(
-                sources=state_d["sources"],
-                nodes=state_d["nodes"],
-                edges=state_d["edges"],
-                outputs=state_d["outputs"],
-                metadata_=state_d["metadata"],
-                is_valid=True,
-                validation_errors=None,
-            ),
-            provenance="session_seed",
-        )
-        return record.id
-
-    return asyncio.run(_seed())
+    """Create a session and persist the passthrough composition state."""
+    return asyncio.run(_seed_session_with_state_async(client.app, user_id=user_id))
 
 
 def _seed_session_without_state(

@@ -21,6 +21,7 @@ from elspeth.contracts.binary_documents import (
     binary_document_signature_matches,
     detect_binary_document_signature,
 )
+from elspeth.contracts.composer_effect_receipts import UserRequest
 from elspeth.web.auth.middleware import require_pipeline_user
 from elspeth.web.auth.models import UserIdentity
 from elspeth.web.blobs.protocol import (
@@ -39,12 +40,14 @@ from elspeth.web.blobs.protocol import (
     StorageAccountingUnavailableError,
     StorageMimeType,
 )
-from elspeth.web.blobs.schemas import BlobMetadataResponse, CreateInlineBlobRequest
+from elspeth.web.blobs.schemas import BLOB_DOWNLOAD_RESPONSE, BLOB_PREVIEW_RESPONSE, BlobMetadataResponse, CreateInlineBlobRequest
 from elspeth.web.blobs.service import BlobServiceImpl, content_hash, sanitize_filename
 from elspeth.web.blobs.sniff import detect_mime_type
 from elspeth.web.coordination.contracts import SessionOperationContext, SessionOperationKind
 from elspeth.web.coordination.lifecycle import SessionOperationLease
 from elspeth.web.credential_guard import require_no_credential_material
+from elspeth.web.sessions.http_group_reduction import http_route_template, preserve_http_exception_context, reduce_for_http
+from elspeth.web.sessions.protocol import SessionNotFoundError, SessionServiceProtocol
 
 
 def _blob_response(record: BlobRecord) -> BlobMetadataResponse:
@@ -86,10 +89,10 @@ async def _verify_session_and_get_blob_service(
     Returns 404 (not 403) for ownership failures to preserve the
     anti-IDOR pattern from the session routes.
     """
-    session_service = request.app.state.session_service
+    session_service: SessionServiceProtocol = request.app.state.session_service
     try:
         session = await session_service.get_session(session_id)
-    except ValueError:
+    except SessionNotFoundError:
         raise HTTPException(status_code=404, detail="Session not found") from None
 
     settings = request.app.state.settings
@@ -254,6 +257,7 @@ def create_blobs_router() -> APIRouter:
                     created_by="user",
                     source_description="uploaded",
                     session_operation_context=lease.context,
+                    origin=UserRequest(),
                 )
             except IdentityStorageQuotaExceededError as exc:
                 raise HTTPException(
@@ -275,7 +279,14 @@ def create_blobs_router() -> APIRouter:
                 raise HTTPException(status_code=413, detail=str(exc)) from None
             return _blob_response(record)
         finally:
-            await lease.close()
+            close_error: BaseExceptionGroup[BaseException] | None = None
+            try:
+                await lease.close()
+            except BaseExceptionGroup as error:
+                close_error = error
+            if close_error is not None:
+                with preserve_http_exception_context(close_error):
+                    raise reduce_for_http(close_error, method=request.method, route=http_route_template(request))
 
     @router.post("/inline", status_code=201, response_model=BlobMetadataResponse)
     async def create_blob_inline(
@@ -334,6 +345,7 @@ def create_blobs_router() -> APIRouter:
                     created_by="user",
                     source_description="created inline",
                     session_operation_context=lease.context,
+                    origin=UserRequest(),
                 )
             except IdentityStorageQuotaExceededError as exc:
                 raise HTTPException(
@@ -355,7 +367,14 @@ def create_blobs_router() -> APIRouter:
                 raise HTTPException(status_code=413, detail=str(exc)) from None
             return _blob_response(record)
         finally:
-            await lease.close()
+            close_error: BaseExceptionGroup[BaseException] | None = None
+            try:
+                await lease.close()
+            except BaseExceptionGroup as error:
+                close_error = error
+            if close_error is not None:
+                with preserve_http_exception_context(close_error):
+                    raise reduce_for_http(close_error, method=request.method, route=http_route_template(request))
 
     @router.get("", response_model=list[BlobMetadataResponse])
     async def list_blobs(
@@ -396,9 +415,16 @@ def create_blobs_router() -> APIRouter:
             )
             return _blob_response(blob)
         finally:
-            await lease.close()
+            close_error: BaseExceptionGroup[BaseException] | None = None
+            try:
+                await lease.close()
+            except BaseExceptionGroup as error:
+                close_error = error
+            if close_error is not None:
+                with preserve_http_exception_context(close_error):
+                    raise reduce_for_http(close_error, method=request.method, route=http_route_template(request))
 
-    @router.get("/{blob_id}/content")
+    @router.get("/{blob_id}/content", response_class=Response, responses={200: BLOB_DOWNLOAD_RESPONSE})
     async def download_blob_content(
         session_id: UUID,
         blob_id: UUID,
@@ -456,9 +482,16 @@ def create_blobs_router() -> APIRouter:
                 },
             )
         finally:
-            await lease.close()
+            close_error: BaseExceptionGroup[BaseException] | None = None
+            try:
+                await lease.close()
+            except BaseExceptionGroup as error:
+                close_error = error
+            if close_error is not None:
+                with preserve_http_exception_context(close_error):
+                    raise reduce_for_http(close_error, method=request.method, route=http_route_template(request))
 
-    @router.get("/{blob_id}/preview")
+    @router.get("/{blob_id}/preview", response_class=Response, responses={200: BLOB_PREVIEW_RESPONSE})
     async def preview_blob_content(
         session_id: UUID,
         blob_id: UUID,
@@ -506,7 +539,14 @@ def create_blobs_router() -> APIRouter:
                 },
             )
         finally:
-            await lease.close()
+            close_error: BaseExceptionGroup[BaseException] | None = None
+            try:
+                await lease.close()
+            except BaseExceptionGroup as error:
+                close_error = error
+            if close_error is not None:
+                with preserve_http_exception_context(close_error):
+                    raise reduce_for_http(close_error, method=request.method, route=http_route_template(request))
 
     @router.delete("/{blob_id}", status_code=204)
     async def delete_blob(
@@ -537,12 +577,20 @@ def create_blobs_router() -> APIRouter:
             await blob_service.delete_blob(
                 blob_id,
                 session_operation_context=lease.context,
+                origin=UserRequest(),
             )
         except BlobNotFoundError:
             return
         except (BlobActiveRunError, BlobPendingProposalError, BlobInProgressForkError) as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from None
         finally:
-            await lease.close()
+            close_error: BaseExceptionGroup[BaseException] | None = None
+            try:
+                await lease.close()
+            except BaseExceptionGroup as error:
+                close_error = error
+            if close_error is not None:
+                with preserve_http_exception_context(close_error):
+                    raise reduce_for_http(close_error, method=request.method, route=http_route_template(request))
 
     return router

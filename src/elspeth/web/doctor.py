@@ -14,14 +14,18 @@ import stat
 import tempfile
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, NamedTuple, cast
 
+from pydantic import ValidationError
 from sqlalchemy import Connection, Engine, create_engine, text
-from sqlalchemy.engine import make_url
+from sqlalchemy.exc import SQLAlchemyError
 
+from elspeth.contracts.database_url import InvalidDatabaseURL, parse_database_url
 from elspeth.contracts.plugin_capabilities import ControlRole, PluginCapability
 from elspeth.contracts.trust_boundary import observation_boundary
-from elspeth.core.landscape.database import SchemaCompatibilityError
+from elspeth.core.landscape.database import SchemaCompatibilityError, additive_index_upgrade_guidance
+from elspeth.core.payload_ledger.durability import PayloadDurabilityError, postgres_commit_profile
+from elspeth.core.sqlite import install_sqlite_full_sync
 from elspeth.web import aws_rds_trust
 from elspeth.web.config import WebSettings
 from elspeth.web.deployment_contract import (
@@ -50,7 +54,15 @@ _PROBE_SENTINEL = b"elspeth-doctor-probe"
 
 
 def sanitize_error(context: str, exc: BaseException) -> str:
-    """Return static context plus exception class, never exception content."""
+    """Return static context, exception class and any database URL category."""
+    if isinstance(exc, InvalidDatabaseURL):
+        return f"{context} (InvalidDatabaseURL: {exc.reason.value})"
+    if isinstance(exc, ValidationError):
+        for issue in exc.errors(include_input=False, include_url=False):
+            if "ctx" in issue and "error" in issue["ctx"]:
+                error = issue["ctx"]["error"]
+                if isinstance(error, InvalidDatabaseURL):
+                    return f"{context} (ValidationError: {error.reason.value})"
     return f"{context} ({type(exc).__name__})"
 
 
@@ -307,12 +319,11 @@ def database_target_check(session_url: str | None, landscape_url: str | None) ->
     """Prove the two PostgreSQL URLs resolve to distinct logical targets."""
     try:
         require_distinct_postgres_targets(session_url, landscape_url)  # type: ignore[arg-type]
-    except DatabaseTargetConflictError:
-        return ContractCheck(
-            "separate_db_targets",
-            False,
-            "session and Landscape PostgreSQL targets must be provably distinct",
-        )
+    except DatabaseTargetConflictError as exc:
+        detail = "session and Landscape PostgreSQL targets must be provably distinct"
+        if exc.reason is not None:
+            detail += f" ({exc.reason.value})"
+        return ContractCheck("separate_db_targets", False, detail)
     return ContractCheck("separate_db_targets", True, "session and Landscape targets are provably distinct")
 
 
@@ -337,14 +348,16 @@ def _human_schema_label(label: str) -> str:
 
 
 def _build_engine(label: str, raw_url: str) -> Engine:
-    parsed = make_url(raw_url)
-    kwargs: dict[str, Any] = dict(postgres_engine_kwargs(raw_url))
+    parsed = parse_database_url(raw_url)
+    kwargs: dict[str, Any] = dict(postgres_engine_kwargs(parsed))
     if parsed.drivername.split("+", 1)[0] == "postgresql":
         kwargs["connect_args"] = {"connect_timeout": 10}
     if label == "session_schema":
         return create_session_engine(raw_url, **kwargs)
     if label == "landscape_schema":
-        return create_engine(raw_url, **kwargs)
+        engine = create_engine(parsed, **kwargs)
+        install_sqlite_full_sync(engine)
+        return engine
     raise ValueError("unknown doctor schema label")
 
 
@@ -372,21 +385,45 @@ def postgres_tls_check(label: str, connection: Connection) -> ContractCheck:
     )
 
 
+def landscape_commit_route_check(connection: Connection) -> ContractCheck:
+    """Report the commit settings a run start will meet, by the run's own rule."""
+    try:
+        return ContractCheck("landscape_commit_route", True, postgres_commit_profile(connection))
+    except PayloadDurabilityError as exc:
+        # The refusal prints only known setting words, never server text.
+        return ContractCheck("landscape_commit_route", False, str(exc))
+    except SQLAlchemyError as exc:
+        # The settings are unread, but the schema is not at fault. End the
+        # failed transaction so that the schema gets a result of its own.
+        connection.rollback()
+        return ContractCheck("landscape_commit_route", False, sanitize_error("commit settings could not be read", exc))
+
+
+class _Inspection(NamedTuple):
+    """One database's evidence. A check that was not reached is None."""
+
+    state: SchemaState | None
+    schema: ContractCheck
+    tls: ContractCheck | None = None
+    commit_route: ContractCheck | None = None
+
+
 def _inspect_via_engine(
     label: str,
     engine: Engine,
     probe_fn: Callable[[Engine | Connection], SchemaState],
     *,
     require_authenticated_tls: bool,
-) -> tuple[SchemaState | None, ContractCheck, ContractCheck | None]:
+) -> _Inspection:
     """Connect and probe one schema; every outcome is an explicit return."""
     tls_result: ContractCheck | None = None
+    route_result: ContractCheck | None = None
     try:
         with engine.connect() as connection:
             if require_authenticated_tls:
                 tls_result = postgres_tls_check(label, connection)
                 if not tls_result.ok:
-                    return (
+                    return _Inspection(
                         None,
                         ContractCheck(
                             label,
@@ -395,13 +432,18 @@ def _inspect_via_engine(
                         ),
                         tls_result,
                     )
-                state = probe_fn(connection)
-                return (state, schema_check(label, state), tls_result)
-            connection.execute(text("SELECT 1"))
+            else:
+                connection.execute(text("SELECT 1"))
+            if label == "landscape_schema" and engine.dialect.name == "postgresql":
+                route_result = landscape_commit_route_check(connection)
             state = probe_fn(connection)
-            return (state, schema_check(label, state), None)
+            if label == "landscape_schema" and state is SchemaState.PARTIAL:
+                guidance = additive_index_upgrade_guidance(connection)
+                if guidance is not None:
+                    return _Inspection(state, ContractCheck(label, False, guidance), tls_result, route_result)
+            return _Inspection(state, schema_check(label, state), tls_result, route_result)
     except (SessionSchemaError, SchemaCompatibilityError):
-        return (SchemaState.STALE, schema_check(label, SchemaState.STALE), tls_result)
+        return _Inspection(SchemaState.STALE, schema_check(label, SchemaState.STALE), tls_result, route_result)
     except Exception as exc:
         if require_authenticated_tls and tls_result is None:
             # The exception precedes TLS capture (a connection-establishment
@@ -412,10 +454,11 @@ def _inspect_via_engine(
                 False,
                 "authenticated PostgreSQL TLS is not active",
             )
-        return (
+        return _Inspection(
             None,
             ContractCheck(label, False, sanitize_error(f"{_human_schema_label(label)} inspection failed", exc)),
             tls_result,
+            route_result,
         )
 
 
@@ -425,7 +468,7 @@ def _inspect_database(
     probe_fn: Callable[[Engine | Connection], SchemaState],
     *,
     require_authenticated_tls: bool,
-) -> tuple[SchemaState | None, ContractCheck, ContractCheck | None]:
+) -> _Inspection:
     """Inspect connectivity, TLS transport, and schema state through one one-shot engine."""
     try:
         engine = _build_engine(label, raw_url)
@@ -441,12 +484,12 @@ def _inspect_database(
             if require_authenticated_tls
             else None
         )
-        return (
+        return _Inspection(
             None,
             ContractCheck(label, False, sanitize_error(f"{_human_schema_label(label)} inspection failed", exc)),
             tls_result,
         )
-    result: tuple[SchemaState | None, ContractCheck, ContractCheck | None] | None = None
+    result: _Inspection | None = None
     try:
         result = _inspect_via_engine(label, engine, probe_fn, require_authenticated_tls=require_authenticated_tls)
     finally:
@@ -454,15 +497,16 @@ def _inspect_database(
             engine.dispose()
         except Exception as exc:
             # Engine disposal failure downgrades the inspection result while
-            # preserving whatever TLS evidence was already collected.
-            result = (
+            # preserving whatever TLS and commit evidence was already collected.
+            result = _Inspection(
                 None,
                 ContractCheck(
                     label,
                     False,
                     sanitize_error(f"{_human_schema_label(label)} engine disposal failed", exc),
                 ),
-                result[2] if result is not None else None,
+                result.tls if result is not None else None,
+                result.commit_route if result is not None else None,
             )
     assert result is not None  # a BaseException would have propagated out of the finally
     return result
@@ -592,6 +636,11 @@ def _collect_deployment_checks(
             )
         checks.extend(
             [
+                ContractCheck(
+                    "landscape_commit_route",
+                    False,
+                    "commit settings were not checked because the deployment database prerequisites failed",
+                ),
                 ContractCheck("session_schema", False, blocked_detail),
                 ContractCheck("landscape_schema", False, blocked_detail),
             ]
@@ -600,20 +649,31 @@ def _collect_deployment_checks(
 
     session_url = cast(str, settings.session_db_url)
     landscape_url = cast(str, settings.landscape_url)
-    session_state, session_result, session_tls_result = _inspect_database(
+    session = _inspect_database(
         "session_schema",
         session_url,
         probe_session_schema,
         require_authenticated_tls=require_authenticated_tls,
     )
-    landscape_state, landscape_result, landscape_tls_result = _inspect_database(
+    landscape = _inspect_database(
         "landscape_schema",
         landscape_url,
         probe_landscape_schema,
         require_authenticated_tls=require_authenticated_tls,
     )
+    session_state, session_result = session.state, session.schema
+    landscape_state, landscape_result = landscape.state, landscape.schema
     if require_authenticated_tls:
-        checks.extend([cast(ContractCheck, session_tls_result), cast(ContractCheck, landscape_tls_result)])
+        checks.extend([cast(ContractCheck, session.tls), cast(ContractCheck, landscape.tls)])
+    checks.append(
+        landscape.commit_route
+        if landscape.commit_route is not None
+        else ContractCheck(
+            "landscape_commit_route",
+            False,
+            "commit settings were not checked because the Landscape database inspection failed first",
+        )
+    )
 
     if not init_schema:
         checks.extend([session_result, landscape_result])

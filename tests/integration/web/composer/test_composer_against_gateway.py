@@ -113,6 +113,7 @@ from elspeth.web.required_work import (
 )
 from tests.fixtures.identities import ensure_test_identity, grant_test_pipeline_user
 from tests.helpers.session_fences import seed_session_operation_fence
+from tests.unit.web.composer._advisor_request_builders import advisor_request
 from tests.unit.web.sessions.session_test_authority import FencedSessionServiceHarness
 
 # --- sys.path shim ------------------------------------------------------
@@ -1067,12 +1068,7 @@ async def test_advisor_role_does_not_use_primary_gateway_endpoint(
     monkeypatch.setattr(provider_gateway, "_litellm_acompletion", fake_acompletion)
 
     await service._advisor_checkpoint._call_advisor_with_audit(
-        {
-            "trigger": "reactive",
-            "problem_summary": "stuck",
-            "recent_errors": [],
-            "attempted_actions": [],
-        },
+        advisor_request(trigger="proactive_security_safety", problem_summary="stuck"),
         recorder=None,
     )
 

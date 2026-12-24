@@ -25,3 +25,5 @@ sinks:
       path: ./output/results.csv
 landscape:
   url: sqlite:///./runs/audit.db
+payload_store:
+  base_path: ./runs/payloads

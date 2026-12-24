@@ -15,9 +15,12 @@ from dataclasses import dataclass, field
 from types import SimpleNamespace
 from unittest.mock import create_autospec, patch
 
+import pytest
+
 from elspeth.contracts import RunStatus
 from elspeth.contracts.barrier_scalars import BarrierScalars
 from elspeth.contracts.config.runtime import RuntimeCheckpointConfig
+from elspeth.contracts.coordination import StopCause
 from elspeth.contracts.errors import GracefulShutdownError
 from elspeth.contracts.events import RunCompletionStatus
 from elspeth.core.checkpoint import CheckpointManager
@@ -143,7 +146,7 @@ class TestShutdownHandlerContext:
         original_sigint = signal.getsignal(signal.SIGINT)
         original_sigterm = signal.getsignal(signal.SIGTERM)
 
-        with shutdown_handler_context() as event:
+        with shutdown_handler_context() as (event, _cause):
             # Inside: handlers should be different from original
             current_sigint = signal.getsignal(signal.SIGINT)
             assert current_sigint != original_sigint
@@ -157,7 +160,7 @@ class TestShutdownHandlerContext:
         """Context manager yields a threading.Event that starts unset."""
         from elspeth.engine.orchestrator.shutdown import shutdown_handler_context
 
-        with shutdown_handler_context() as event:
+        with shutdown_handler_context() as (event, _cause):
             assert isinstance(event, threading.Event)
             assert not event.is_set()
 
@@ -165,7 +168,7 @@ class TestShutdownHandlerContext:
         """Signal handler sets the event when invoked."""
         from elspeth.engine.orchestrator.shutdown import shutdown_handler_context
 
-        with shutdown_handler_context() as event:
+        with shutdown_handler_context() as (event, _cause):
             assert not event.is_set()
             # Simulate signal by calling the handler directly
             handler = signal.getsignal(signal.SIGINT)
@@ -189,13 +192,68 @@ class TestShutdownHandlerContext:
         """After first SIGTERM, a second SIGTERM must not re-enter graceful handling."""
         from elspeth.engine.orchestrator.shutdown import shutdown_handler_context
 
-        with shutdown_handler_context() as event:
+        with shutdown_handler_context() as (event, _cause):
             handler = signal.getsignal(signal.SIGTERM)
             assert callable(handler)
             handler(signal.SIGTERM, None)
 
             assert event.is_set()
             assert signal.getsignal(signal.SIGTERM) == signal.SIG_DFL
+
+    @pytest.mark.parametrize("received", [signal.SIGTERM, signal.SIGINT])
+    def test_either_signal_names_the_host_as_the_cause_of_the_stop(self, received: signal.Signals) -> None:
+        """Both stop the process and not the run: a host that ends it, and the person at the terminal who pauses it."""
+        from elspeth.engine.orchestrator.shutdown import shutdown_handler_context
+
+        with shutdown_handler_context() as (event, named):
+            handler = signal.getsignal(received)
+            assert callable(handler)
+            handler(received, None)
+
+            assert event.is_set()
+            assert named() is StopCause.HOST
+
+
+class TestStopSignalContext:
+    """Who names the cause of a stop: the caller for its own signal, the process's signals for themselves."""
+
+    @staticmethod
+    def _names_the_user() -> StopCause:
+        return StopCause.USER
+
+    @pytest.mark.parametrize("names_a_cause", [True, False])
+    def test_a_callers_signal_comes_back_with_the_callers_cause_and_no_handler_is_installed(self, names_a_cause: bool) -> None:
+        from elspeth.engine.orchestrator.shutdown import stop_signal_context
+
+        callers = threading.Event()
+        cause = self._names_the_user if names_a_cause else None
+        handlers = (signal.getsignal(signal.SIGINT), signal.getsignal(signal.SIGTERM))
+
+        with stop_signal_context(callers, cause) as (event, named):
+            assert (event, named) == (callers, cause)
+            assert (signal.getsignal(signal.SIGINT), signal.getsignal(signal.SIGTERM)) == handlers
+
+    def test_without_a_callers_signal_the_processs_signals_stop_the_run_and_name_the_cause(self) -> None:
+        from elspeth.engine.orchestrator.shutdown import stop_signal_context
+
+        with stop_signal_context(None, None) as (event, named):
+            handler = signal.getsignal(signal.SIGTERM)
+            assert callable(handler)
+            handler(signal.SIGTERM, None)
+
+            assert event.is_set()
+            assert named is not None and named() is StopCause.HOST
+
+    def test_a_cause_without_the_callers_signal_is_refused(self) -> None:
+        from elspeth.contracts.errors import OrchestrationInvariantError
+        from elspeth.engine.orchestrator.shutdown import stop_signal_context
+
+        handlers = (signal.getsignal(signal.SIGINT), signal.getsignal(signal.SIGTERM))
+
+        with pytest.raises(OrchestrationInvariantError, match="pass shutdown_event with it"):
+            stop_signal_context(None, self._names_the_user)
+
+        assert (signal.getsignal(signal.SIGINT), signal.getsignal(signal.SIGTERM)) == handlers
 
 
 class TestCheckpointInterruptedProgress:
@@ -419,7 +477,11 @@ class TestCheckpointInterruptedProgress:
                 sink_executor_cls.return_value.write.side_effect = write_side_effect
 
                 orchestrator._sink_flush.write_pending_to_sinks(
-                    factory=SimpleNamespace(execution=object(), data_flow=object()),
+                    # No output write is open: the run was not cut.
+                    factory=SimpleNamespace(
+                        execution=SimpleNamespace(sink_effects=SimpleNamespace(get_open_pipeline_effects=lambda _run_id: ())),
+                        data_flow=object(),
+                    ),
                     run_id="run-x",
                     config=config,
                     ctx=SimpleNamespace(shutdown_event=None),

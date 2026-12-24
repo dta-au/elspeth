@@ -1406,15 +1406,14 @@ sites:
   disposition: not_authorable
   note: '`landscape` is deliberately omitted from generated YAML (yaml_generator.py:352-353), so landscape.enabled
     always takes its True default and config.py:1573 cannot fire.'
-- key: ad6f8c28d5e4a6bc
+- key: ec26bf52506bfa54
   path: src/elspeth/core/config.py
   qualname: LandscapeSettings.validate_backend_url_consistency
   exception: ValueError
-  message: backend={} requires URL scheme {}, got {} from url={}
+  message: backend={} requires URL scheme {}, got {}
   ordinal: 0
   disposition: not_authorable
-  note: landscape.backend/url are operator-owned and never emitted by the generator (yaml_generator.py:352-353);
-    the web runtime supplies the URL at execution time.
+  note: The YAML generator omits landscape. The operator supplies the backend and URL at execution time.
 - key: a970a9cb8a3b11c7
   path: src/elspeth/core/config.py
   qualname: PayloadStoreSettings
@@ -1424,6 +1423,14 @@ sites:
   disposition: not_authorable
   note: Operational settings section (landscape/export/retry/rate-limit/telemetry/db/checkpoint/payload-store)
     the composer never emits; Field constraint enumerated 2026-08-17.
+- key: 020b1a792055848d
+  path: src/elspeth/core/config.py
+  qualname: RateLimitSettings
+  exception: FieldConstraint
+  message: 'default_limiter_wait_seconds: gt'
+  ordinal: 0
+  disposition: not_authorable
+  note: The Web operator sets the default wait cap. Composer declines the rate_limit section.
 - key: 4831a8e6ac294be8
   path: src/elspeth/core/config.py
   qualname: RateLimitSettings
@@ -1738,6 +1745,14 @@ sites:
   disposition: not_authorable
   note: config.py:391 (HTTPS required) guards SecretsConfig.vault_url; the composer emits no `secrets:`
     section (yaml_generator.py:197-354).
+- key: 26f25fd804d63cc4
+  path: src/elspeth/core/config.py
+  qualname: ServiceRateLimit
+  exception: FieldConstraint
+  message: 'limiter_wait_seconds: gt'
+  ordinal: 0
+  disposition: not_authorable
+  note: The Web operator sets service wait caps. Composer declines the rate_limit section.
 - key: 19130bc267504464
   path: src/elspeth/core/config.py
   qualname: ServiceRateLimit
@@ -2065,37 +2080,6 @@ sites:
     collision even with ELSPETH_FINGERPRINT_KEY SET; unlike sibling 39ea951af8715cb6 this raise is not
     env-conditioned. Stage 1 does not inspect nested option payloads for secret-field shape. elspeth-2ed41f0a4a
     census 2026-08-17.'
-- key: 00f2bf94a9e053a4
-  path: src/elspeth/core/config.py
-  qualname: _sanitize_dsn
-  exception: SecretFingerprintError
-  message: Database URL contains a password but ELSPETH_FINGERPRINT_KEY is not set. Either set the environment
-    variable or use ELSPETH_ALLOW_RAW_SECRETS=true for developme
-  ordinal: 0
-  disposition: structural
-  note: 'The parsed-URL password branch is gated on `fail_if_no_key` — it fires only when ELSPETH_FINGERPRINT_KEY
-    is unset and ELSPETH_ALLOW_RAW_SECRETS is not "true" (config.py:2749 supplies the flag). Probed a
-    database sink with url="postgresql://u:pw@h/db" in a keyless env: Stage 1 does not return is_valid=false,
-    it RAISES SecretFingerprintError out of validate() — so there is no Stage-1-green/Stage-2-red shape
-    here, only a deployment invariant that no authoring-side check can observe. Contrast the sibling e1794d62d3353207,
-    which is NOT env-gated.'
-- key: e1794d62d3353207
-  path: src/elspeth/core/config.py
-  qualname: _sanitize_dsn
-  exception: SecretFingerprintError
-  message: Unparsable database URL appears to contain credentials (detected '://<user>:<password>@<host>'
-    pattern). Fix the URL so SQLAlchemy can parse it, or remove the e
-  ordinal: 0
-  disposition: unmirrored
-  note: 'elspeth-96e2dd023f (parity residue ticket, 2026-08-17). config.py:2577 — the "unparsable URL
-    that still looks credentialed" branch, reached when sqlalchemy make_url() raises ArgumentError (config.py:2568).
-    It is OUTSIDE the fail_if_no_key guard: probed _sanitize_dsn("://u:pw@h/db") with ELSPETH_FINGERPRINT_KEY
-    SET and it raises exactly this message. (A mistyped scheme like "postgreql://" is ACCEPTED by make_url,
-    and "…@[::bad/db" raises ValueError, which config.py:2568 does not catch — only a genuinely ArgumentError-unparsable
-    authority reaches the raise.) Probed a database sink with url="://u:pw@h/db": Stage 1 is_valid=True
-    — Stage 1 has no database-URL syntax rule. On a default deployment Stage 2 stops one gate earlier
-    (SinkEffectCapabilityError, database sinks need an operator-declared target-side-effect ledger); where
-    an operator has declared one, this raise is what fires. elspeth-2ed41f0a4a census 2026-08-17.'
 - key: 076e98a9b4386c16
   path: src/elspeth/core/config.py
   qualname: _validate_connection_name_chars
@@ -2283,6 +2267,18 @@ sites:
     The twin itself is untouched, per the plan''s "the row_union twin already exists and stays." Scope/collector
     regions: not yet composer-authorable at all (Task 12), so uncovered by construction, not a gap — this
     disposition covers coalesce and row_union only.'
+- key: 028f9e17546ba3a7
+  path: src/elspeth/core/dag/bound_regions.py
+  qualname: validate_openers_bound_in_region
+  exception: GraphValidationError
+  message: <dynamic:error>
+  ordinal: 0
+  disposition: abstains
+  counterpart:
+  - collector_nested_output_invalid
+  note: Stage 1 uses nested_collector_output_error for configured collectors on proved coalesce, row_union
+    and scope paths. Unresolved lineage or a deferred plugin probe leaves the decision to the runtime
+    graph build.
 - key: a3dfef620d2b1f55
   path: src/elspeth/core/dag/bound_regions.py
   qualname: validate_openers_bound_in_region
@@ -2459,6 +2455,18 @@ sites:
     Abstains where the runtime walk reaches further: the composer does not recurse through fan-in (coalesce/queue/row_union)
     producers or collectors, so a branch whose type is only provable through one is not refused at Stage
     1 (under-refusal; the build still refuses).'
+- key: e9c3a4f307edbada
+  path: src/elspeth/core/dag/builder.py
+  qualname: _refuse_shared_write_targets
+  exception: GraphValidationError
+  message: 'Outputs {} write to the same target: {}. With these settings one of them would replace the
+    rows of another or fail because of them. {}.'
+  ordinal: 0
+  disposition: unmirrored
+  note: 'The composer can author two outputs with one file or object, and Stage 1 accepts them, because
+    the comparison needs constructed outputs. The web validation and the preview refuse them with the
+    code outputs_share_write_target. Recorded for 0.8.22: composer Stage 1 mirror of shared output targets;
+    ratchet back to 12 when it lands.'
 - key: 562c0a28d56a6581
   path: src/elspeth/core/dag/builder.py
   qualname: _validate_output_schema_contract

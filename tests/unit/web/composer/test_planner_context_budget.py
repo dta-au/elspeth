@@ -17,7 +17,7 @@ from copy import deepcopy
 from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, TypedDict
 from unittest.mock import patch
 
 import pytest
@@ -28,10 +28,20 @@ from elspeth.contracts.composer_llm_audit import (
     ComposerLLMCallStatus,
     ComposerLLMRequestByteSplit,
 )
+from elspeth.contracts.composer_messages import (
+    AssistantMessage,
+    ComposerMessage,
+    SystemMessage,
+    ToolCallRecord,
+    ToolResultMessage,
+    UserMessage,
+    lower_for_provider,
+)
 from elspeth.contracts.composer_planner_audit import ComposerPlannerAttemptOutcome, ComposerPlannerAttemptPhase, ComposerPlannerCode
 from elspeth.contracts.composer_progress import ComposerProgressEvent, ComposerProgressSink
+from elspeth.contracts.composer_result_origin import ToolResultOrigin, ToolResultVariant
 from elspeth.contracts.errors import AuditIntegrityError, FrameworkBugError
-from elspeth.contracts.prompt_guard import PROMPT_GUARD_CONTENT_PARTS_KEY, detach_prompt_guard_evidence
+from elspeth.contracts.prompt_guard import PromptGuardContentPart
 from elspeth.core.canonical import canonical_json
 from elspeth.web.composer import context_budget_history, pipeline_planner
 from elspeth.web.composer.advisor_transcript import AdvisorVisibleTranscript
@@ -69,6 +79,7 @@ from tests.unit.web.composer.test_pipeline_planner import (
     _lifecycle,
     _pipeline,
     _plan,
+    _Response,
     _response_with_call_id,
     _ScriptedCompletion,
     _text_response,
@@ -230,7 +241,7 @@ def test_the_largest_omission_counts_fit_the_context_budget_allowance() -> None:
 
     def size(context: PlannerConversationContext) -> int:
         message = _planner_request_message({"intent": "Build it.", "conversation_context": context.to_dict()})
-        return _planner_request_size([{"role": message["role"], "content": message["content"]}], [])
+        return _request_size(message)
 
     assert size(after) - (size(before) - savings) <= _ALLOWANCE
 
@@ -422,7 +433,7 @@ def _hatch_completion() -> _ScriptedCompletion:
 async def _hatch_run(
     tmp_path: Path,
     tool_context: ToolContext,
-    context: PlannerConversationContext,
+    context: PlannerConversationContext | None,
     policy: ContextBudgetPolicy | None,
     *,
     progress: ComposerProgressSink | None = None,
@@ -744,10 +755,7 @@ def _repriced_estimate(budget: ComposerContextBudgetRecord, previous: ComposerLL
     return min(byte_arm, anchored_arm)
 
 
-@pytest.mark.asyncio
-async def test_six_producer_schema_results_fit_the_budget_and_labels_do_not_change_the_price(
-    tmp_path: Path, tool_context: ToolContext
-) -> None:
+def _six_schema_lookup() -> _Response:
     schemas = (
         ("transform", "llm"),
         ("source", "llm"),
@@ -757,18 +765,47 @@ async def test_six_producer_schema_results_fit_the_budget_and_labels_do_not_chan
         ("transform", "aws_textract_document_analysis"),
     )
     lookup = _response_with_call_id("first", "get_plugin_schema", {"plugin_type": "transform", "name": "llm"})
-    lookup.choices[0].message.tool_calls = [
-        _response_with_call_id(f"schema-{index}", "get_plugin_schema", {"plugin_type": kind, "name": name}).choices[0].message.tool_calls[0]
-        for index, (kind, name) in enumerate(schemas)
-    ]
+    calls = []
+    for index, (kind, name) in enumerate(schemas):
+        response = _response_with_call_id(f"schema-{index}", "get_plugin_schema", {"plugin_type": kind, "name": name})
+        tool_calls = response.choices[0].message.tool_calls
+        assert tool_calls is not None
+        (call,) = tool_calls
+        calls.append(call)
+    lookup.choices[0].message.tool_calls = calls
     lookup.usage = {"prompt_tokens": 63_201, "completion_tokens": 5, "total_tokens": 63_206, "cost": 0.01}
-    completion = _ScriptedCompletion(lookup, _text_response("Which output format do you want?"))
+    return lookup
+
+
+def _without_producer_labels(messages: list[ComposerMessage]) -> list[ComposerMessage]:
+    unlabelled = [
+        ToolResultMessage(
+            tool_call_id=message.tool_call_id,
+            content=message.content,
+            content_parts=(PromptGuardContentPart(message.content),),
+            origin=message.origin,
+            cache_control=message.cache_control,
+        )
+        if isinstance(message, ToolResultMessage)
+        else message
+        for message in messages
+    ]
+    assert unlabelled != messages
+    assert lower_for_provider(unlabelled).messages == lower_for_provider(messages).messages
+    return unlabelled
+
+
+@pytest.mark.asyncio
+async def test_six_producer_schema_results_fit_the_budget_and_labels_do_not_change_the_price(
+    tmp_path: Path, tool_context: ToolContext
+) -> None:
+    completion = _ScriptedCompletion(_six_schema_lookup(), _text_response("Which output format do you want?"))
     recorder = BufferingRecorder()
     policy = ContextBudgetPolicy(max_prompt_tokens=200_000, max_request_bytes=1_000_000, shed_above=0.85, shed_to=0.6)
     captured: list[dict[str, Any]] = []
     original_fit = pipeline_planner._fit_planner_context_budget
 
-    def capture_fit(**kwargs: Any) -> tuple[list[dict[str, Any]], ComposerContextBudgetRecord]:
+    def capture_fit(**kwargs: Any) -> tuple[list[ComposerMessage], ComposerContextBudgetRecord]:
         captured.append(deepcopy(kwargs))
         return original_fit(**kwargs)
 
@@ -794,6 +831,7 @@ async def test_six_producer_schema_results_fit_the_budget_and_labels_do_not_chan
     assert budget.pricing_mode == "authored_prefix"
     # Was: unlabelled bytes at one token each and labelled bytes at 3.0 (the authored formula).
     assert budget.estimated_tokens_after == _repriced_estimate(budget, recorder.llm_calls[0])
+    assert budget.anchor_prompt_tokens is not None
     assert budget.estimated_tokens_after <= budget.anchor_prompt_tokens + budget.decision_wire_bytes_after - budget.anchor_shared_bytes
     assert budget.estimated_tokens_after <= policy.max_prompt_tokens
     # The lookup's count is plausible for its size, so this call was priced from it, and says so.
@@ -803,9 +841,7 @@ async def test_six_producer_schema_results_fit_the_budget_and_labels_do_not_chan
     # Now the labels do not enter the price: the same estimate, and no refusal.
     assert len(captured) == 2
     foreign = deepcopy(captured[1])
-    for message in foreign["messages"]:
-        if message["role"] == "tool":
-            message.pop(PROMPT_GUARD_CONTENT_PARTS_KEY, None)
+    foreign["messages"] = _without_producer_labels(foreign["messages"])
     _messages, foreign_budget = original_fit(**foreign)
     assert foreign_budget.estimated_tokens_after == budget.estimated_tokens_after
 
@@ -819,27 +855,13 @@ async def test_six_schema_batch_costs_the_same_with_and_without_producer_labels(
     author might be denser than 3.0 bytes per token); the budget never made a trust decision.
     What replaces it: a provider count denser than 3.0 sets the rate for the next call.
     """
-    schemas = (
-        ("transform", "llm"),
-        ("source", "llm"),
-        ("transform", "web_scrape"),
-        ("transform", "azure_document_intelligence"),
-        ("transform", "azure_content_understanding"),
-        ("transform", "aws_textract_document_analysis"),
-    )
-    lookup = _response_with_call_id("first", "get_plugin_schema", {"plugin_type": "transform", "name": "llm"})
-    lookup.choices[0].message.tool_calls = [
-        _response_with_call_id(f"schema-{index}", "get_plugin_schema", {"plugin_type": kind, "name": name}).choices[0].message.tool_calls[0]
-        for index, (kind, name) in enumerate(schemas)
-    ]
-    lookup.usage = {"prompt_tokens": 63_201, "completion_tokens": 5, "total_tokens": 63_206, "cost": 0.01}
-    completion = _ScriptedCompletion(lookup, _text_response("Which output format do you want?"))
+    completion = _ScriptedCompletion(_six_schema_lookup(), _text_response("Which output format do you want?"))
     recorder = BufferingRecorder()
     policy = ContextBudgetPolicy(max_prompt_tokens=200_000, max_request_bytes=1_000_000, shed_above=0.85, shed_to=0.6)
     captured: list[dict[str, Any]] = []
     original_fit = pipeline_planner._fit_planner_context_budget
 
-    def capture_fit(**kwargs: Any) -> tuple[list[dict[str, Any]], ComposerContextBudgetRecord]:
+    def capture_fit(**kwargs: Any) -> tuple[list[ComposerMessage], ComposerContextBudgetRecord]:
         captured.append(deepcopy(kwargs))
         return original_fit(**kwargs)
 
@@ -860,9 +882,7 @@ async def test_six_schema_batch_costs_the_same_with_and_without_producer_labels(
     assert len(completion.requests) == 2
     assert len(captured) == 2
     foreign = deepcopy(captured[1])
-    for message in foreign["messages"]:
-        if message["role"] == "tool":
-            message.pop(PROMPT_GUARD_CONTENT_PARTS_KEY, None)
+    foreign["messages"] = _without_producer_labels(foreign["messages"])
     _labelled_messages, labelled_budget = original_fit(**deepcopy(captured[1]))
     _foreign_messages, foreign_budget = original_fit(**foreign)
     assert foreign_budget.estimated_tokens_after == labelled_budget.estimated_tokens_after
@@ -870,27 +890,10 @@ async def test_six_schema_batch_costs_the_same_with_and_without_producer_labels(
 
 
 @pytest.mark.asyncio
-# 40,000: the byte arm at 3.0 is below the anchored arm (57,407 measured 2026-11-20: the 40,000 anchor tokens
-# plus 17,407 unshared bytes, a difference that request growth leaves unchanged), so it is the estimate.
-# P3 (2026-11-20): +23 tokens = the +69 B list_transforms/get_plugin_assistance description change / 3.0;
-# +37 tokens = the +111 B get_plugin_schema description (usage_when_not_to_use) / 3.0.
-# Combined tree (2026-11-20): 54,107 measured with the P1 and P2/P3 changes together, not summed.
-# Re-measured on the combined tree with the inline prompt limit: 54,186 (+79 = +237 B set_pipeline description / 3.0).
-# get_pipeline_state description names the wrapped document: 54,195 measured (+9 = +29 B / 3.0, rounded down).
-# upsert_node routing_only (0.8.16): 54,396 measured on 9cdfacaa9 + the change (+201 tokens; the planner
-# scaffold grew +601 B).
-# get_pipeline_state says when the authoring document is refused (0.8.16): 54,455 measured (+59 = +178 B / 3.0,
-# rounded down).
-# get_pipeline_state says a page under large diagnostics carries a validation summary (0.8.16): 54,518 measured
-# (+63 = +190 B / 3.0, rounded down).
-# Bytes priced at 0.9 of the previous call's measured density instead of 3.0 (0.8.18): 49,730 measured. The
-# previous call measured a density above 3.0, so the same request costs fewer tokens; still above the count.
-# Credential-scan teaching and tool descriptions (0.8.18): 49,731 measured. Both requests are 38 B smaller
-# (163,516 decision bytes), and the first call's lower density lowers the rate to 3.2880375, so the estimate
-# rounds up one token higher.
-# Chroma removal (0.8.18): 49,765 measured. A tool description no longer names RAG retrieval or Chroma sinks,
-# so the request shrinks slightly and the repriced estimate rises 34 tokens; the parent commit measures 49,731.
-@pytest.mark.parametrize(("anchor_tokens", "minimum"), [(100_000, 100_000), (40_000, 49_765)])
+# The anchor request measures 145,630 bytes and the decision request 163,292 bytes.
+# The 40,000-token anchor yields an estimate of 49,835 tokens and the 100,000-token anchor yields 117,688.
+# At 40,000 tokens the byte arm is cheaper, so its estimate applies even though it exceeds the anchor.
+@pytest.mark.parametrize(("anchor_tokens", "minimum"), [(100_000, 100_000), (40_000, 49_835)])
 async def test_planner_estimate_is_never_below_the_providers_count_and_uses_the_cheaper_arm(
     tmp_path: Path, tool_context: ToolContext, anchor_tokens: int, minimum: int
 ) -> None:
@@ -995,6 +998,7 @@ async def test_planner_anchored_arm_records_one_byte_growth_rate(tmp_path: Path,
     assert budget is not None
     assert budget.pricing_mode == "anchored"
     assert budget.bytes_per_token == repr(1.0)
+    assert budget.anchor_prompt_tokens is not None
     assert budget.estimated_tokens_after == budget.anchor_prompt_tokens + budget.decision_wire_bytes_after - budget.anchor_shared_bytes
     assert budget.estimated_tokens_after == _repriced_estimate(budget, recorder.llm_calls[0])
 
@@ -1141,6 +1145,7 @@ async def test_a_request_within_the_re_render_margin_of_the_ceiling_sheds_one_mo
     (call,) = recorder.llm_calls
     _sent_matches_record(request, call)
     assert _sent_bytes(request) <= cap_bytes
+    assert call.request_byte_split is not None
     assert call.request_byte_split.total_bytes <= cap_bytes
     sent = _payload(request)["conversation_context"]
     assert "prior_assistant_messages" not in sent and sent["prior_assistant_messages_omitted"] == 2
@@ -1172,6 +1177,7 @@ async def test_a_dispatched_request_never_exceeds_either_ceiling(tmp_path: Path,
             (request,) = completion.requests
             (call,) = recorder.llm_calls
             assert _sent_bytes(request) <= policy.max_request_bytes, policy
+            assert call.request_byte_split is not None, policy
             assert call.request_byte_split.total_bytes <= policy.max_request_bytes, policy
             assert call.context_budget is not None
             # Was: estimated_tokens_after <= max_prompt_tokens for every sent request. Now a request over the
@@ -1184,7 +1190,7 @@ async def test_a_dispatched_request_never_exceeds_either_ceiling(tmp_path: Path,
                 assert call.context_budget.shed_history_indices == (0, 1, 2), policy
         else:
             # Only the byte maximum may refuse, and only before dispatch.
-            assert outcome.code == "CONTEXT_BUDGET_EXHAUSTED", (policy, outcome.code)
+            assert outcome.code == "context_budget_exhausted", (policy, outcome.code)
             assert outcome.detail_codes[0] == "context_ceiling_bytes", (policy, outcome.detail_codes)
             assert completion.requests == [] and recorder.llm_calls == ()
     assert sent_count >= len(policies) - 2  # the two tightest byte ceilings may refuse; the rest are sent
@@ -1217,7 +1223,7 @@ async def test_a_later_call_whose_protected_content_cannot_fit_is_refused(tmp_pa
             model_overrides={"model_identifier": _UNMARKED, "max_discovery_turns": 5},
         )
 
-    assert caught.value.code == "CONTEXT_BUDGET_EXHAUSTED"
+    assert caught.value.code == "context_budget_exhausted"
     assert caught.value.detail_codes == ("context_ceiling_bytes", "largest_component_reference")
     assert len(completion.requests) == len(recorder.llm_calls) == 2
 
@@ -1230,7 +1236,7 @@ def test_a_context_budget_refusal_settles_an_open_attempt_as_budget_exhaustion()
     trail.finalize_active_exception(
         PipelinePlannerError(
             "planner context budget exhausted",
-            code="CONTEXT_BUDGET_EXHAUSTED",
+            code=ComposerPlannerCode.CONTEXT_BUDGET_EXHAUSTED,
             detail_codes=("context_ceiling_tokens", "largest_component_request"),
         )
     )
@@ -1246,6 +1252,7 @@ def test_a_context_budget_refusal_settles_an_open_attempt_as_budget_exhaustion()
 def _normalised(content: str, recorder: BufferingRecorder) -> str:
     """A run's text with its physical call ids replaced, so two runs' transcripts compare by content."""
     for index, call in enumerate(recorder.llm_calls):
+        assert call.call_id is not None
         content = content.replace(call.call_id, f"physical-call-{index}")
     return content
 
@@ -1305,14 +1312,14 @@ async def test_the_escape_hatch_never_sheds_its_transcript_events_of_this_turn(t
         assert call.context_budget is not None and call.context_budget.shed_hatch_event_indices == ()
 
 
-def _hatch_message(events: list[Any], gaps: list[str]) -> tuple[AdvisorVisibleTranscript, dict[str, Any]]:
+def _hatch_message(events: list[Any], gaps: list[str]) -> tuple[AdvisorVisibleTranscript, UserMessage]:
     payload = {"events": events, "availability_gaps": gaps, "current_request_ref": "initial_planner_request.intent", "scope": "s"}
     transcript = AdvisorVisibleTranscript("", "binding", json.dumps(payload, ensure_ascii=False), "semantic")
     return transcript, _hatch_transcript_message(transcript)
 
 
-def _request_size(message: dict[str, Any]) -> int:
-    return _planner_request_size(detach_prompt_guard_evidence([message]).messages, [])
+def _request_size(message: UserMessage) -> int:
+    return _planner_request_size(lower_for_provider([message]).messages, [])
 
 
 _AWKWARD_EVENTS: list[Any] = [
@@ -1386,7 +1393,7 @@ def test_a_refusal_names_the_transcript_without_the_events_that_could_still_be_s
     transcript, message = _hatch_message(_AWKWARD_EVENTS, [])
     sizes = transcript.event_bytes()
     hatch_sheddable = sum(sizes[index] for index in transcript.sheddable_event_indices())
-    content_bytes = len(message["content"].encode("utf-8"))
+    content_bytes = len(message.content.encode("utf-8"))
     split = ComposerLLMRequestByteSplit(message_bytes=(10, 20, 30, content_bytes), tools_bytes=5, total_bytes=65 + content_bytes)
 
     named = _planner_context_budget_components(
@@ -1400,16 +1407,12 @@ def test_a_refusal_names_the_transcript_without_the_events_that_could_still_be_s
 
 def test_a_planner_refusal_names_the_tool_round_whose_arguments_dominate() -> None:
     """Components are sized on the wire, so tool-call arguments beside a few bytes of prose are not invisible."""
-    messages: list[dict[str, Any]] = [
-        {"role": "system", "content": "s" * 3_000},
-        {"role": "user", "content": "r" * 2_000},
+    messages: list[ComposerMessage] = [
+        SystemMessage("s" * 3_000),
+        UserMessage("r" * 2_000),
         _planner_request_message({"intent": "Convert the data."}),
-        {
-            "role": "assistant",
-            "content": "ok",
-            "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "t", "arguments": json.dumps({"pad": "a" * 20_000})}}],
-        },
-        {"role": "tool", "tool_call_id": "c1", "content": "done"},
+        AssistantMessage(content="ok", tool_calls=(ToolCallRecord("c1", "t", json.dumps({"pad": "a" * 20_000})),)),
+        ToolResultMessage("c1", "done", (PromptGuardContentPart("done"),), ToolResultOrigin("t", ToolResultVariant.COMPLETED)),
     ]
 
     def named(split: ComposerLLMRequestByteSplit) -> str:
@@ -1422,19 +1425,23 @@ def test_a_planner_refusal_names_the_tool_round_whose_arguments_dominate() -> No
     assert named(message_bytes(messages, [])) == "system"
 
 
+class _ResendOptions(TypedDict, total=False):
+    shed_all_history: bool
+
+
 def _fit_hatch_request(
     transcript: AdvisorVisibleTranscript,
     *,
     earlier_calls: tuple[ComposerLLMCall, ...],
     policy: ContextBudgetPolicy | None = None,
     shed_all_history: bool = False,
-) -> tuple[list[dict[str, Any]], ComposerContextBudgetRecord, ContextBudgetPolicy]:
-    messages: list[dict[str, Any]] = [
-        {"role": "system", "content": "skill"},
-        {"role": "user", "content": "reference"},
+) -> tuple[list[ComposerMessage], ComposerContextBudgetRecord, ContextBudgetPolicy]:
+    messages: list[ComposerMessage] = [
+        SystemMessage("skill"),
+        UserMessage("reference"),
         _planner_request_message({"intent": "Convert the data."}),
         _hatch_transcript_message(transcript),
-        {"role": "user", "content": "notice"},
+        UserMessage("notice"),
     ]
     if policy is None:
         # Between the marks: the request is not over the high mark, but above the low mark.
@@ -1443,7 +1450,7 @@ def _fit_hatch_request(
         assert policy.shed_to * policy.max_prompt_tokens < size / _FALLBACK_RATIO <= policy.shed_above * policy.max_prompt_tokens
     before = deepcopy(messages)
     # Passed only when set, so the tests that do not set it also run against a base tree.
-    resend: dict[str, bool] = {"shed_all_history": True} if shed_all_history else {}
+    resend: _ResendOptions = {"shed_all_history": True} if shed_all_history else {}
     applied, record = _fit_planner_context_budget(
         messages=messages,
         tools=[],
@@ -1462,8 +1469,8 @@ def _fit_hatch_request(
     return applied, record, policy
 
 
-def _request_size_of(messages: list[dict[str, Any]]) -> int:
-    return _planner_request_size(detach_prompt_guard_evidence(messages).messages, [])
+def _request_size_of(messages: list[ComposerMessage]) -> int:
+    return _planner_request_size(lower_for_provider(messages).messages, [])
 
 
 def _earlier_call(shed_keys: tuple[str, ...]) -> ComposerLLMCall:
@@ -1495,11 +1502,12 @@ def test_transcript_events_shed_on_an_earlier_call_of_the_request_stay_shed_betw
     sticky, sticky_record, _ = _fit_hatch_request(transcript, earlier_calls=(_earlier_call(("hatch:0", "hatch:1")),), policy=policy)
 
     assert fresh_record.shed_hatch_event_indices == ()
-    assert fresh[3]["content"] == _HATCH_TRANSCRIPT_HEADER + transcript.provider_json
+    assert fresh[3].content == _HATCH_TRANSCRIPT_HEADER + transcript.provider_json
     assert sticky_record.shed_hatch_event_indices == (0, 1)
-    assert sticky[3]["content"] == _HATCH_TRANSCRIPT_HEADER + transcript.without_events(frozenset({0, 1})).provider_json
+    assert sticky[3].content == _HATCH_TRANSCRIPT_HEADER + transcript.without_events(frozenset({0, 1})).provider_json
     # The rebuilt message's prompt-guard parts describe the content it now carries.
-    assert "".join(part.text for part in sticky[3][PROMPT_GUARD_CONTENT_PARTS_KEY]) == sticky[3]["content"]
+    assert sticky[3].content_parts is not None
+    assert "".join(part.text for part in sticky[3].content_parts) == sticky[3].content
 
 
 def test_provider_rejection_refit_leaves_out_every_earlier_hatch_event() -> None:
@@ -1510,7 +1518,7 @@ def test_provider_rejection_refit_leaves_out_every_earlier_hatch_event() -> None
     assert record.shed_hatch_event_indices == transcript.sheddable_event_indices()
     assert record.retry_after_provider_rejection is True
     assert (
-        applied[3]["content"]
+        applied[3].content
         == _HATCH_TRANSCRIPT_HEADER + transcript.without_events(frozenset(transcript.sheddable_event_indices())).provider_json
     )
 
@@ -1570,7 +1578,7 @@ def test_a_fitted_hatch_request_shedding_a_lone_event_never_exceeds_the_byte_cei
         try:
             applied, record, _ = _fit_hatch_request(transcript, earlier_calls=(), policy=policy)
         except PipelinePlannerError as refusal:
-            assert refusal.code == "CONTEXT_BUDGET_EXHAUSTED"
+            assert refusal.code == "context_budget_exhausted"
             continue
         sent += 1
         assert record.shed_hatch_event_indices == (0,)
@@ -1600,9 +1608,9 @@ def test_legacy_reference_events_are_shed_oldest_first_with_the_others() -> None
 def test_a_hatch_message_that_is_not_the_labelled_transcript_is_a_framework_bug() -> None:
     transcript, _ = _hatch_message(_AWKWARD_EVENTS, [])
     other, _ = _hatch_message(_AWKWARD_EVENTS[1:], [])
-    messages: list[dict[str, Any]] = [
-        {"role": "system", "content": "skill"},
-        {"role": "user", "content": "reference"},
+    messages: list[ComposerMessage] = [
+        SystemMessage("skill"),
+        UserMessage("reference"),
         _planner_request_message({"intent": "Convert the data."}),
         _hatch_transcript_message(other),
     ]
@@ -1696,7 +1704,7 @@ async def test_a_dispatched_hatch_request_never_exceeds_either_ceiling(tmp_path:
             assert _sent_bytes(completion.requests[2]) == whole
         else:
             # Only the budget may refuse, only before dispatch, and only on bytes.
-            assert outcome.code == "CONTEXT_BUDGET_EXHAUSTED", (policy, outcome.code)
+            assert outcome.code == "context_budget_exhausted", (policy, outcome.code)
             assert policy in byte_policies and policy.max_request_bytes < whole, policy
     # Every ceiling on tokens sends the hatch whole; every byte maximum at or above it does too.
     assert hatch_sent == len(token_policies) + sum(1 for policy in byte_policies if policy.max_request_bytes >= whole)
@@ -1722,7 +1730,7 @@ async def test_a_hatch_request_whose_protected_content_cannot_fit_is_refused(tmp
     completion, recorder, outcome = await _hatch_run_or_refusal(tmp_path, tool_context, _context_policy(max_request_bytes=cap_bytes))
 
     # The refusal surfaces as itself, not as the exhaustion that engaged the hatch.
-    assert outcome.code == "CONTEXT_BUDGET_EXHAUSTED"
+    assert outcome.code == "context_budget_exhausted"
     assert outcome.detail_codes == ("context_ceiling_bytes", "largest_component_reference")
     assert len(completion.requests) == len(recorder.llm_calls) == 2
 
@@ -1754,7 +1762,7 @@ async def test_another_hatch_turn_failure_still_surfaces_as_the_exhaustion_that_
             },
         )
 
-    assert caught.value.code == "DISCOVERY_EXHAUSTED"
+    assert caught.value.code == "discovery_exhausted"
     assert type(caught.value.__context__) is PipelinePlannerError
-    assert caught.value.__context__.code == "PROVIDER_CALLS_EXHAUSTED"
+    assert caught.value.__context__.code == "provider_calls_exhausted"
     assert len(completion.requests) == len(recorder.llm_calls) == 2

@@ -520,3 +520,18 @@ async def test_pending_proposal_messages_explain_next_action_in_each_trust_mode(
         for step in expected_steps:
             assert step in result.message.lower()
         assert "auto-commit" not in result.message.lower()
+
+
+@pytest.mark.parametrize("custody_result", ["not_required", "ready"])
+def test_plan_result_accepts_each_custody_result(custody_result) -> None:
+    assert replace(_plan(None), custody_result=custody_result).custody_result == custody_result
+
+
+class _CustodyString(str):
+    pass
+
+
+@pytest.mark.parametrize("custody_result", ["unknown", _CustodyString("ready")])
+def test_plan_result_rejects_unknown_or_non_exact_custody_result(custody_result) -> None:
+    with pytest.raises(ValueError, match="custody_result must be"):
+        replace(_plan(None), custody_result=custody_result)

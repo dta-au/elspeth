@@ -36,11 +36,9 @@ from elspeth.plugins.infrastructure.manager import get_shared_plugin_manager
 from elspeth.plugins.transforms.aws.guardrail_profiles import BedrockGuardrailProfileSettings
 from elspeth.web.composer import yaml_generator
 from elspeth.web.composer._validation_probe import prepare_validation_probe_options
-from elspeth.web.composer.required_controls import wire_required_controls
 from elspeth.web.composer.source_demand import backtraced_source_demand
 from elspeth.web.composer.state import CompositionState, NodeSpec, OutputSpec, PipelineMetadata, SourceSpec, ValidationSummary
 from elspeth.web.composer.tool_batch import _finalize_complete_set_pipeline_candidate, _finalize_completed_incremental_mutation
-from elspeth.web.composer.tools._dispatch import execute_tool
 from elspeth.web.composer.tools.sessions import build_set_pipeline_candidate
 from elspeth.web.plugin_policy.compiler import compile_web_plugin_policy
 from elspeth.web.plugin_policy.models import PluginId
@@ -51,6 +49,7 @@ from elspeth.web.plugin_policy.profiles import (
     OperatorProfileRegistry,
     RuntimeWebPluginConfig,
 )
+from tests.helpers.tool_calls import execute_tool, open_call
 from tests.unit.web.composer.test_planner_authoring_aids import (
     _catalog_with_llm_source,
     _compiler_manager_with_llm_source,
@@ -59,7 +58,7 @@ from tests.unit.web.composer.test_planner_authoring_aids import (
     _guardrail_profile_view,
     _trained_view,
 )
-from tests.unit.web.composer.test_required_control_autowire import _INLINE_CONTENT, _bare_llm_candidate
+from tests.unit.web.composer.test_required_control_autowire import _INLINE_CONTENT, _bare_llm_candidate, _with_authored_controls
 
 # Every token the inert bindings write. None may appear on any surface but the probe's own dict.
 _BINDING_TOKENS = ("validation-probe", "validationprobe", "VALIDATION_PROBE_UNSET")
@@ -601,31 +600,30 @@ def _content_safety_before_llm_candidate() -> dict[str, Any]:
     return candidate
 
 
-def test_a_required_control_wired_after_a_profile_only_node_finalizes_without_an_integrity_error(tmp_path: Path) -> None:
-    """set_pipeline finalization splices the prompt shield AFTER the user's profile-only
-    content-safety node; no AuditIntegrityError, and the authored state agrees."""
+def test_authored_control_after_a_profile_only_node_passes_without_rewriting(tmp_path: Path) -> None:
     (tmp_path / "outputs").mkdir(exist_ok=True)
     view, snapshot = _guardrail_profile_view(tmp_path)
     context = _custody_context(tmp_path, _INLINE_CONTENT, view=view, snapshot=snapshot)
-    arguments = _content_safety_before_llm_candidate()
-    wired_preview = wire_required_controls(arguments, snapshot, view)
-    wired_nodes = {node["id"]: node for node in wired_preview["nodes"]}
-    assert wired_nodes["prompt_shield_auto_1"]["input"] == "screened", "the control is spliced after the profile-only node"
+    arguments = _with_authored_controls(_content_safety_before_llm_candidate(), llm_id="assess_ticket")
 
-    finalized = asyncio.run(
-        _finalize_complete_set_pipeline_candidate(arguments, _empty_state(), context, plugin_snapshot=snapshot, policy_catalog=view)
+    admitted = asyncio.run(
+        _finalize_complete_set_pipeline_candidate(
+            arguments,
+            _empty_state(),
+            context,
+            plugin_snapshot=snapshot,
+            policy_catalog=view,
+            admission=open_call("set_pipeline", _empty_state(), context),
+        )
     )
 
-    assert finalized.candidate.acceptable, finalized.candidate.result.to_dict()["validation"]["errors"]
-    state = finalized.candidate.result.updated_state
-    assert {node.id for node in state.nodes} >= {"screen_input", "prompt_shield_auto_1", "assess_ticket", "content_safety_auto_1"}
-    authored = state.validate()
-    assert authored.is_valid, [entry.message for entry in authored.errors]
+    assert admitted.candidate.acceptable, admitted.candidate.result.to_dict()["validation"]["errors"]
+    nodes = {node.id: node for node in admitted.candidate.result.updated_state.nodes}
+    assert set(nodes) == {"screen_input", "screen_prompt", "assess_ticket", "screen_response"}
+    assert nodes["screen_prompt"].input == "screened"
 
 
-def test_an_incremental_write_over_a_profile_only_node_finalizes_without_an_integrity_error(tmp_path: Path) -> None:
-    """The incremental finalizer re-validates the wired state and raises AuditIntegrityError
-    if it is invalid. Over a user-authored profile-only node it must not raise."""
+def test_unrelated_incremental_write_over_a_profile_only_node_passes_without_rewriting(tmp_path: Path) -> None:
     (tmp_path / "outputs").mkdir(exist_ok=True)
     view, snapshot = _guardrail_profile_view(tmp_path)
     context = _custody_context(tmp_path, _INLINE_CONTENT, view=view, snapshot=snapshot)
@@ -637,12 +635,8 @@ def test_an_incremental_write_over_a_profile_only_node_finalizes_without_an_inte
     assert write.success, write.to_dict()
     finalized = asyncio.run(_finalize_completed_incremental_mutation(write, state, plugin_snapshot=snapshot, policy_catalog=view))
 
-    ids = [node.id for node in finalized.updated_state.nodes]
-    assert "prompt_shield_auto_1" in ids
-    [shield] = [node for node in finalized.updated_state.nodes if node.id == "prompt_shield_auto_1"]
-    assert shield.input == "screened"
-    authored = finalized.updated_state.validate()
-    assert authored.is_valid, [entry.message for entry in authored.errors]
+    assert finalized is write
+    assert finalized.updated_state.nodes == state.nodes
 
 
 def _azure_search_view(tmp_path: Path) -> tuple[Any, Any]:

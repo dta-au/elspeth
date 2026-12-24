@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gc
 import importlib.util
 import sys
 from pathlib import Path
@@ -61,4 +62,11 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    finally:
+        # The work is settled here. The interpreter still collects garbage on its way
+        # out, and with the application loaded that takes about a second of CPU time:
+        # on a slow or busy machine longer than the supervisor lets an exit last.
+        # Frozen objects are left out of it. Exit handlers and stream flushes still run.
+        gc.freeze()

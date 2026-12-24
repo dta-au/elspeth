@@ -31,11 +31,11 @@ import contextlib
 import hashlib
 import inspect
 import json
+from collections.abc import Iterator
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from types import MappingProxyType
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from uuid import UUID, uuid4
 
 import pytest
@@ -45,10 +45,14 @@ from sqlalchemy.pool import StaticPool
 
 from elspeth.contracts.blobs import BlobCreator, BlobNotFoundError, BlobRecord, BlobStatus, StorageMimeType
 from elspeth.contracts.enums import CreationModality
+from elspeth.contracts.payload_identity import ShareGrant
 from elspeth.contracts.payload_store import PayloadNotFoundError
 from elspeth.contracts.session_operation import SessionOperationContext, SessionOperationKind
 from elspeth.core.canonical import canonical_json
-from elspeth.core.payload_store import FilesystemPayloadStore
+from elspeth.core.landscape.database import LandscapeDB
+from elspeth.core.landscape.database_clock import read_landscape_decision_time
+from elspeth.core.landscape.schema import payload_grants_table, payload_pins_table
+from elspeth.core.payload_ledger.provisioning import provision_payload_root, provision_share_root
 from elspeth.web.audit_readiness.models import AuditReadinessSnapshot, ReadinessRow
 from elspeth.web.coordination import repository as coordination_repository
 from elspeth.web.coordination.contracts import SessionOperationFenceLost
@@ -66,17 +70,21 @@ from elspeth.web.sessions.models import (
     composer_completion_events_table,
     composition_states_table,
 )
+from elspeth.web.sessions.protocol import CompositionStateRecord
 from elspeth.web.sessions.schema import initialize_session_schema
+from elspeth.web.sessions.state_envelope import envelope_state_column
 from elspeth.web.sessions.telemetry import build_sessions_telemetry, observed_value
 from elspeth.web.shareable_reviews.file_manifest import SinkPathEntry
 from elspeth.web.shareable_reviews.models import CompositionStateResponse
 from elspeth.web.shareable_reviews.service import (
     CompositionNotRunnableError,
-    ParsedSnapshot,
     ShareableReviewService,
 )
 from elspeth.web.shareable_reviews.signer import InvalidToken, ShareTokenPayload, ShareTokenSigner
 from tests.fixtures.identities import ensure_test_identity
+
+if TYPE_CHECKING:
+    from elspeth.core.payload_ledger.grants import ShareGrants
 
 _VALID_SIGNING_KEY = b"k" * 32
 
@@ -89,6 +97,9 @@ _OWNER_USERNAME = "alice-the-analyst"
 def test_service_requires_explicit_session_operation_authority_dependency() -> None:
     parameters = inspect.signature(ShareableReviewService).parameters
     assert "session_operation_authority" in parameters
+    assert "grants" in parameters
+    assert "payload_store" not in parameters
+    assert "legacy_payload_store" not in parameters
 
 
 def _ready_readiness() -> ValidationReadiness:
@@ -129,31 +140,6 @@ def test_composition_snapshot_accepts_named_sources_payload() -> None:
     assert snapshot.sources["primary"].plugin == "csv"
 
 
-# ── Minimal record shims ─────────────────────────────────────────────────
-
-
-@dataclass(frozen=True, slots=True)
-class _StateRecord:
-    """Subset of CompositionStateRecord the service needs.
-
-    The real CompositionStateRecord has many more fields; this shim carries
-    only what ``state_from_record``-equivalent paths and the service's
-    blob-normalisation path touch.
-    """
-
-    id: UUID
-    session_id: UUID
-    version: int
-    metadata_: Any
-    nodes: Any
-    edges: Any
-    outputs: Any
-    source: Any
-    sources: Any
-    composer_meta: Any
-    created_at: datetime
-
-
 @dataclass(frozen=True, slots=True)
 class _SessionRecord:
     id: UUID
@@ -162,12 +148,12 @@ class _SessionRecord:
 
 @dataclass(slots=True)
 class _FakeSessionService:
-    current_state: _StateRecord | None
+    current_state: CompositionStateRecord | None
     session: _SessionRecord | None
     get_current_state_await_count: int = 0
     get_session_await_count: int = 0
 
-    async def get_current_state(self, session_id: UUID) -> _StateRecord | None:
+    async def get_current_state(self, session_id: UUID) -> CompositionStateRecord | None:
         self.get_current_state_await_count += 1
         return self.current_state
 
@@ -315,9 +301,30 @@ def engine():
     return eng
 
 
+@dataclass(frozen=True)
+class ReviewStore:
+    """Real dedicated grants plus independent test observations of stored bytes."""
+
+    db: LandscapeDB
+    grants: ShareGrants
+    root: Path
+
+    def path(self, digest: str) -> Path:
+        return self.root / digest[:2] / digest
+
+    def read(self, digest: str) -> bytes:
+        data = self.path(digest).read_bytes()
+        assert hashlib.sha256(data).hexdigest() == digest
+        return data
+
+
 @pytest.fixture
-def payload_store(tmp_path: Path) -> FilesystemPayloadStore:
-    return FilesystemPayloadStore(tmp_path / "blobs")
+def payload_store(tmp_path: Path) -> Iterator[ReviewStore]:
+    from elspeth.core.payload_ledger.grants import ShareGrants
+
+    with LandscapeDB.from_url(f"sqlite:///{tmp_path / 'share-ledger.db'}") as db:
+        binding = provision_share_root(db, provision_payload_root(db, tmp_path / "review-payloads"))
+        yield ReviewStore(db, ShareGrants(db, binding), binding.root)
 
 
 @pytest.fixture
@@ -341,19 +348,20 @@ def session_record(session_id: UUID) -> _SessionRecord:
 
 
 @pytest.fixture
-def state_record(session_id: UUID, state_id: UUID) -> _StateRecord:
-    return _StateRecord(
+def state_record(session_id: UUID, state_id: UUID) -> CompositionStateRecord:
+    return CompositionStateRecord(
         id=state_id,
         session_id=session_id,
         version=3,
-        metadata_=MappingProxyType({"name": "Demo Pipeline", "description": ""}),
+        metadata_={"name": "Demo Pipeline", "description": ""},
         nodes=(),
         edges=(),
         outputs=(),
-        source=None,
         sources=None,
-        composer_meta=None,
+        is_valid=True,
+        validation_errors=None,
         created_at=datetime(2026, 1, 1, tzinfo=UTC),
+        derived_from_state_id=None,
     )
 
 
@@ -361,7 +369,7 @@ def state_record(session_id: UUID, state_id: UUID) -> _StateRecord:
 def session_engine_with_row(
     engine,
     session_record: _SessionRecord,
-    state_record: _StateRecord,
+    state_record: CompositionStateRecord,
     monkeypatch: pytest.MonkeyPatch,
 ):
     """Insert parent sessions + composition_states rows so FK constraints on
@@ -388,10 +396,10 @@ def session_engine_with_row(
                 version=state_record.version,
                 source=None,
                 sources=None,
-                nodes=[],
-                edges=[],
-                outputs=[],
-                metadata_={"name": "Demo Pipeline", "description": ""},
+                nodes=envelope_state_column(state_record.nodes),
+                edges=envelope_state_column(state_record.edges),
+                outputs=envelope_state_column(state_record.outputs),
+                metadata_=envelope_state_column(state_record.metadata_),
                 is_valid=True,
                 validation_errors=None,
                 composer_meta=None,
@@ -576,10 +584,10 @@ def _readiness_snapshot(
 def _build_service(
     *,
     engine,
-    payload_store: FilesystemPayloadStore,
+    payload_store: ReviewStore,
     signer: ShareTokenSigner,
     session_record: _SessionRecord,
-    state_record: _StateRecord,
+    state_record: CompositionStateRecord,
     validation: ValidationResult,
     readiness: AuditReadinessSnapshot,
     blob_service: _FakeBlobService | None = None,
@@ -608,8 +616,7 @@ def _build_service(
         settings=settings,
         sessions_db_engine=engine,
         session_operation_authority=SQLiteLocalSessionOperationAuthority(engine),
-        payload_store=payload_store,
-        legacy_payload_store=None,
+        grants=payload_store.grants,
         telemetry=telemetry,
         blob_service=blob_service if blob_service is not None else _FakeBlobService(),
     )
@@ -648,7 +655,7 @@ async def test_mark_ready_for_review_happy_path(
     assert response.payload_digest.startswith("sha256:")
     # Blob is in the payload store (hex digest without prefix).
     digest_hex = response.payload_digest.removeprefix("sha256:")
-    assert payload_store.exists(digest_hex)
+    assert payload_store.path(digest_hex).is_file()
     # Audit row landed.
     with session_engine_with_row.connect() as conn:
         rows = conn.execute(
@@ -662,6 +669,10 @@ async def test_mark_ready_for_review_happy_path(
     payload = signer.verify(response.token)
     assert payload.session_id == session_record.id
     assert payload.payload_digest == response.payload_digest
+    assert payload.grant.holder.holder_id == rows[0].id
+    assert payload.grant.namespace == "shares"
+    assert payload.grant.scope == "inspect"
+    assert payload.grant.expires_at == response.expires_at
 
 
 @pytest.mark.asyncio
@@ -689,7 +700,7 @@ async def test_share_snapshot_marks_compartment_and_changes_digest(
         username=_OWNER_USERNAME,
         session_operation_context=session_operation_context,
     )
-    first_blob = json.loads(payload_store.retrieve(first.payload_digest.removeprefix("sha256:")))
+    first_blob = json.loads(payload_store.read(first.payload_digest.removeprefix("sha256:")))
     assert first_blob["compartment_id"] == "alpha"
 
     service._settings.compartment_id = "beta"
@@ -699,7 +710,7 @@ async def test_share_snapshot_marks_compartment_and_changes_digest(
         username=_OWNER_USERNAME,
         session_operation_context=session_operation_context,
     )
-    second_blob = json.loads(payload_store.retrieve(second.payload_digest.removeprefix("sha256:")))
+    second_blob = json.loads(payload_store.read(second.payload_digest.removeprefix("sha256:")))
     assert second_blob["compartment_id"] == "beta"
     assert first.payload_digest != second.payload_digest
 
@@ -788,16 +799,18 @@ async def test_mark_ready_for_review_yaml_strips_blob_bound_source_storage_path(
     blob_id = "98b1357d-5aab-4fb3-85b4-5ad643912e84"
     blob_state_record = replace(
         state_record,
-        source={
-            "plugin": "csv",
-            "on_success": "main",
-            "options": {
-                "path": storage_path,
-                "blob_ref": blob_id,
-                "mode": "bind_source",
-                "schema": {"mode": "observed"},
-            },
-            "on_validation_failure": "quarantine",
+        sources={
+            "source": {
+                "plugin": "csv",
+                "on_success": "main",
+                "options": {
+                    "path": storage_path,
+                    "blob_ref": blob_id,
+                    "mode": "bind_source",
+                    "schema": {"mode": "observed"},
+                },
+                "on_validation_failure": "quarantine",
+            }
         },
         outputs=[
             {
@@ -825,7 +838,7 @@ async def test_mark_ready_for_review_yaml_strips_blob_bound_source_storage_path(
         session_operation_context=session_operation_context,
     )
 
-    payload = json.loads(payload_store.retrieve(response.payload_digest.removeprefix("sha256:")).decode("utf-8"))
+    payload = json.loads(payload_store.read(response.payload_digest.removeprefix("sha256:")).decode("utf-8"))
     assert storage_path not in payload["yaml"]
     options = yaml.safe_load(payload["yaml"])["sources"]["source"]["options"]
     assert "path" not in options
@@ -867,7 +880,6 @@ async def test_share_snapshot_uses_one_recursive_public_projection(
     }
     canary_record = replace(
         state_record,
-        source=None,
         sources={
             "blob_backed": {
                 "plugin": "csv",
@@ -970,7 +982,7 @@ async def test_share_snapshot_uses_one_recursive_public_projection(
         username=_OWNER_USERNAME,
         session_operation_context=session_operation_context,
     )
-    stored = json.loads(payload_store.retrieve(marked.payload_digest.removeprefix("sha256:")))
+    stored = json.loads(payload_store.read(marked.payload_digest.removeprefix("sha256:")))
     resolved = await service.resolve_token(token=marked.token)
     representations = (
         stored,
@@ -1060,7 +1072,7 @@ async def test_share_content_is_invariant_to_unrelated_owner_secret_inventory(
     )
 
     assert after_mark.payload_digest == before_mark.payload_digest
-    assert payload_store.retrieve(after_mark.payload_digest.removeprefix("sha256:")) == payload_store.retrieve(
+    assert payload_store.read(after_mark.payload_digest.removeprefix("sha256:")) == payload_store.read(
         before_mark.payload_digest.removeprefix("sha256:")
     )
 
@@ -1136,6 +1148,47 @@ async def test_mark_ready_for_review_pending_review_gets_honest_reason(
 
 
 @pytest.mark.asyncio
+async def test_mark_ready_for_review_refuses_an_earlier_release_review_before_validation(
+    session_engine_with_row,
+    payload_store,
+    signer,
+    session_record,
+    state_record,
+    session_operation_context,
+):
+    # The head holds a decision review in the shape an earlier release wrote,
+    # whose term this release does not register. The mark would attest it, so
+    # it is refused as an earlier release's session: no validation, no write.
+    from elspeth.web.interpretation_state import UnregisteredStoredDecisionReviewError
+    from tests.helpers.earlier_release_reviews import EARLIER_RELEASE_NODE_ID, earlier_release_state_dict
+
+    data = earlier_release_state_dict()
+    earlier_head = replace(state_record, sources=data["sources"], nodes=data["nodes"], edges=data["edges"], outputs=data["outputs"])
+    service, _session_service, execution_service, _readiness_service = _build_service(
+        engine=session_engine_with_row,
+        payload_store=payload_store,
+        signer=signer,
+        session_record=session_record,
+        state_record=earlier_head,
+        validation=_pending_review_validation(),
+        readiness=_readiness_snapshot(session_record.id),
+    )
+    with pytest.raises(UnregisteredStoredDecisionReviewError) as exc_info:
+        await service.mark_ready_for_review(
+            session_id=session_record.id,
+            user_id=session_record.user_id,
+            username=_OWNER_USERNAME,
+            session_operation_context=session_operation_context,
+        )
+
+    assert exc_info.value.component_id == EARLIER_RELEASE_NODE_ID
+    assert execution_service.validate_state_await_count == 0
+    with session_engine_with_row.connect() as conn:
+        rows = conn.execute(select(composer_completion_events_table)).all()
+    assert rows == []
+
+
+@pytest.mark.asyncio
 async def test_mark_ready_for_review_genuine_failure_keeps_validation_failed(
     session_engine_with_row,
     payload_store,
@@ -1176,14 +1229,7 @@ async def test_mark_ready_for_review_rejects_completion_not_ready(
     session_operation_context: SessionOperationContext,
 ):
     """A valid composition cannot be shared while completion is withheld."""
-    store_calls: list[bytes] = []
-    original_store = payload_store.store
-
-    def tracking_store(data: bytes) -> str:
-        store_calls.append(data)
-        return original_store(data)
-
-    monkeypatch.setattr(payload_store, "store", tracking_store)
+    store_calls = _track_store(payload_store, monkeypatch)
     service, *_ = _build_service(
         engine=session_engine_with_row,
         payload_store=payload_store,
@@ -1294,15 +1340,7 @@ async def test_mark_ready_for_review_audit_first_ordering(
         readiness=snapshot,
     )
 
-    # Track payload_store.store invocations so we can prove it was not called.
-    original_store = payload_store.store
-    store_calls: list[bytes] = []
-
-    def tracking_store(content: bytes) -> str:
-        store_calls.append(content)
-        return original_store(content)
-
-    monkeypatch.setattr(payload_store, "store", tracking_store)
+    store_calls = _track_store(payload_store, monkeypatch)
 
     # Drop the sessions row to provoke an audit FK insert failure.
     with session_engine_with_row.begin() as conn:
@@ -1344,13 +1382,7 @@ async def test_get_shareable_link_requires_mark_ready_for_current_snapshot(
         readiness=snapshot,
     )
 
-    store_calls: list[bytes] = []
-
-    def tracking_store(content: bytes) -> str:
-        store_calls.append(content)
-        return "unused"
-
-    monkeypatch.setattr(payload_store, "store", tracking_store)
+    store_calls = _track_store(payload_store, monkeypatch)
 
     with pytest.raises(CompositionNotRunnableError) as exc_info:
         await service.get_shareable_link(session_id=session_record.id, user_id=session_record.user_id)
@@ -1422,7 +1454,7 @@ async def test_get_shareable_link_requires_existing_mark_ready_blob(
         username=_OWNER_USERNAME,
         session_operation_context=session_operation_context,
     )
-    payload_store.delete(response.payload_digest.removeprefix("sha256:"))
+    payload_store.path(response.payload_digest.removeprefix("sha256:")).unlink()
 
     with pytest.raises(CompositionNotRunnableError) as exc_info:
         await service.get_shareable_link(session_id=session_record.id, user_id=session_record.user_id)
@@ -1464,6 +1496,9 @@ async def test_get_shareable_link_remints_with_stable_digest(
     assert r1.payload_digest == marked.payload_digest
     assert r1.payload_digest == r2.payload_digest
     assert r1.token != r2.token
+    original, one, two = (signer.verify(link.token) for link in (marked, r1, r2))
+    assert original.grant == one.grant == two.grant
+    assert len({original.nonce_hex, one.nonce_hex, two.nonce_hex}) == 3
     assert r1.expires_at == marked.expires_at
     assert r2.expires_at == marked.expires_at
 
@@ -1557,12 +1592,7 @@ async def test_mark_ready_for_review_rejects_state_superseded_after_readiness_wi
         validation=_ok_validation(),
         readiness=_readiness_snapshot(session_record.id, version=state_record.version),
     )
-    original_store = payload_store.store
-    store_calls: list[bytes] = []
-
-    def tracking_store(content: bytes) -> str:
-        store_calls.append(content)
-        return original_store(content)
+    store_calls = _track_store(payload_store, monkeypatch)
 
     async def supersede_after_readiness(self, **_kwargs):  # type: ignore[no-untyped-def]
         with session_engine_with_row.begin() as conn:
@@ -1573,10 +1603,10 @@ async def test_mark_ready_for_review_rejects_state_superseded_after_readiness_wi
                     version=state_record.version + 1,
                     source=None,
                     sources=None,
-                    nodes=[],
-                    edges=[],
-                    outputs=[],
-                    metadata_={"name": "Superseding state", "description": ""},
+                    nodes=envelope_state_column([]),
+                    edges=envelope_state_column([]),
+                    outputs=envelope_state_column([]),
+                    metadata_=envelope_state_column({"name": "Superseding state", "description": ""}),
                     is_valid=True,
                     validation_errors=None,
                     composer_meta=None,
@@ -1587,7 +1617,6 @@ async def test_mark_ready_for_review_rejects_state_superseded_after_readiness_wi
             )
         return self.snapshot
 
-    monkeypatch.setattr(payload_store, "store", tracking_store)
     monkeypatch.setattr(_FakeReadinessService, "compute_snapshot", supersede_after_readiness)
 
     with pytest.raises(CompositionNotRunnableError) as exc_info:
@@ -1632,8 +1661,7 @@ async def test_mark_ready_for_review_stale_authority_has_no_audit_blob_token_or_
         owner_instance_id="shareable-review-test-successor",
         lease_seconds=30,
     )
-    store_calls: list[bytes] = []
-    monkeypatch.setattr(payload_store, "store", lambda content: store_calls.append(content))
+    store_calls = _track_store(payload_store, monkeypatch)
     try:
         with pytest.raises(SessionOperationFenceLost):
             await service.mark_ready_for_review(
@@ -1687,6 +1715,26 @@ async def test_resolve_token_returns_frozen_snapshot(
     assert resolved.audit_readiness.composition_version == 3
     # The readiness service was NOT called during resolve.
     assert readiness_service.compute_snapshot_await_count == 0
+
+
+def _signed_snapshot(store: ReviewStore, signer: ShareTokenSigner, blob: dict[str, Any], *, session_id: UUID, state_id: UUID) -> str:
+    now = datetime.now(UTC)
+    grant = store.grants.create(
+        grant_id=str(uuid4()), scope="inspect", expires_at=now + timedelta(days=1), snapshot=canonical_json(blob).encode(), files=()
+    )
+    return signer.sign(
+        ShareTokenPayload(
+            version=2,
+            grant=grant,
+            session_id=session_id,
+            state_id=state_id,
+            created_at=now,
+            expires_at=grant.expires_at,
+            nonce_hex="ab" * 16,
+            payload_digest=f"sha256:{grant.grant_hash}",
+            created_by_user_id=blob["created_by_user_id"],
+        )
+    )
 
 
 @pytest.mark.asyncio
@@ -1763,21 +1811,13 @@ async def test_resolve_token_projects_signed_blob_without_mutating_evidence(
         "created_by_user_id": "alice",
         "created_by_username": "Alice",
         "compartment_id": None,
+        "import_allowed": False,
+        "files": [],
+        "sink_paths": [],
     }
     signed_bytes = canonical_json(signed_blob).encode()
-    digest_hex = payload_store.store(signed_bytes)
-    token = signer.sign(
-        ShareTokenPayload(
-            version=1,
-            session_id=session_record.id,
-            state_id=state_record.id,
-            created_at=datetime.now(UTC),
-            expires_at=datetime.now(UTC) + timedelta(days=1),
-            nonce_hex="ab" * 16,
-            payload_digest=f"sha256:{digest_hex}",
-            created_by_user_id="alice",
-        )
-    )
+    digest_hex = hashlib.sha256(signed_bytes).hexdigest()
+    token = _signed_snapshot(payload_store, signer, signed_blob, session_id=session_record.id, state_id=state_record.id)
 
     resolved = await service.resolve_token(token=token)
 
@@ -1787,7 +1827,7 @@ async def test_resolve_token_projects_signed_blob_without_mutating_evidence(
     expected_lookup = {"path": "north", "file": "case.txt", "mode": "bind_source"}
     assert resolved.composition_snapshot.nodes[0].options["lookup"] == expected_lookup
     assert yaml.safe_load(resolved.yaml)["transforms"][0]["options"]["lookup"] == expected_lookup
-    assert payload_store.retrieve(digest_hex) == signed_bytes
+    assert payload_store.read(digest_hex) == signed_bytes
 
 
 @pytest.mark.asyncio
@@ -1821,7 +1861,7 @@ async def test_mark_ready_freezes_username_alongside_the_opaque_identity(
         session_operation_context=session_operation_context,
     )
 
-    blob = json.loads(payload_store.retrieve(response.payload_digest.removeprefix("sha256:")))
+    blob = json.loads(payload_store.read(response.payload_digest.removeprefix("sha256:")))
     assert blob["created_by_user_id"] == session_record.user_id
     assert blob["created_by_username"] == _OWNER_USERNAME
 
@@ -1857,22 +1897,9 @@ async def test_resolve_token_rejects_obsolete_signed_blob_shape(
         username=_OWNER_USERNAME,
         session_operation_context=session_operation_context,
     )
-    blob = json.loads(payload_store.retrieve(marked.payload_digest.removeprefix("sha256:")))
+    blob = json.loads(payload_store.read(marked.payload_digest.removeprefix("sha256:")))
     del blob[missing_key]
-    obsolete_hex = payload_store.store(canonical_json(blob).encode())
-    now = datetime.now(UTC)
-    obsolete_token = signer.sign(
-        ShareTokenPayload(
-            version=1,
-            session_id=session_record.id,
-            state_id=state_record.id,
-            created_at=now,
-            expires_at=now + timedelta(days=1),
-            nonce_hex="ab" * 16,
-            payload_digest=f"sha256:{obsolete_hex}",
-            created_by_user_id=session_record.user_id,
-        )
-    )
+    obsolete_token = _signed_snapshot(payload_store, signer, blob, session_id=session_record.id, state_id=state_record.id)
 
     with pytest.raises(InvalidToken, match="unsupported share snapshot shape"):
         await service.resolve_token(token=obsolete_token)
@@ -1916,7 +1943,7 @@ async def test_resolve_token_rejects_expired_token(
     state_record,
     session_operation_context: SessionOperationContext,
 ):
-    """Override the lifetime to negative so the minted token is born expired."""
+    """An expired envelope is refused even if its original grant remains live."""
     snapshot = _readiness_snapshot(session_record.id)
     service, *_ = _build_service(
         engine=session_engine_with_row,
@@ -1927,15 +1954,17 @@ async def test_resolve_token_rejects_expired_token(
         validation=_ok_validation(),
         readiness=snapshot,
     )
-    service._settings.shareable_link_lifetime_seconds = -1  # type: ignore[attr-defined]
     response = await service.mark_ready_for_review(
         session_id=session_record.id,
         user_id=session_record.user_id,
         username=_OWNER_USERNAME,
         session_operation_context=session_operation_context,
     )
+    original = signer.verify(response.token)
+    now = datetime.now(UTC)
+    expired = replace(original, created_at=now - timedelta(hours=1), expires_at=now - timedelta(seconds=1))
     with pytest.raises(InvalidToken, match="expired"):
-        await service.resolve_token(token=response.token)
+        await service.resolve_token(token=signer.sign(expired))
 
 
 @pytest.mark.asyncio
@@ -1966,7 +1995,7 @@ async def test_resolve_token_blob_expired_raises_not_found(
     )
     # Delete the blob.
     digest_hex = response.payload_digest.removeprefix("sha256:")
-    payload_store.delete(digest_hex)
+    payload_store.path(digest_hex).unlink()
     with pytest.raises(PayloadNotFoundError):
         await service.resolve_token(token=response.token)
 
@@ -1982,7 +2011,7 @@ async def test_resolve_token_does_not_call_readiness_service(
 ):
     """Frozen-at-mark-time discipline: resolve never calls compute_snapshot."""
     snapshot = _readiness_snapshot(session_record.id)
-    service, _ss, _es, readiness_service = _build_service(
+    service, sessions, _es, readiness_service = _build_service(
         engine=session_engine_with_row,
         payload_store=payload_store,
         signer=signer,
@@ -1998,7 +2027,13 @@ async def test_resolve_token_does_not_call_readiness_service(
         session_operation_context=session_operation_context,
     )
     readiness_service.reset_counts()
-    await service.resolve_token(token=response.token)
+    sessions.session = None
+    sessions.current_state = None
+    sessions.get_session_await_count = 0
+    sessions.get_current_state_await_count = 0
+    resolved = await service.resolve_token(token=response.token)
+    assert resolved.session_id == str(session_record.id)
+    assert sessions.get_session_await_count == sessions.get_current_state_await_count == 0
     assert readiness_service.compute_snapshot_await_count == 0
 
 
@@ -2011,19 +2046,21 @@ def _inline_marker(blob_id: UUID) -> dict[str, str]:
     return {"blob_ref": str(blob_id), "mode": "inline_content", "sha256": _INLINE_SHA}
 
 
-def _file_bound_state(state_record: _StateRecord, *, source_blob: UUID, node_value: object) -> _StateRecord:
+def _file_bound_state(state_record: CompositionStateRecord, *, source_blob: UUID, node_value: object) -> CompositionStateRecord:
     """A state whose source reads ``source_blob`` and whose node carries ``node_value``."""
     return replace(
         state_record,
-        source={
-            "plugin": "csv",
-            "on_success": "lookup_in",
-            "options": {
-                "path": f"/srv/elspeth/blobs/alice/{source_blob}.csv",
-                "blob_ref": str(source_blob),
-                "schema": {"mode": "observed"},
-            },
-            "on_validation_failure": "discard",
+        sources={
+            "source": {
+                "plugin": "csv",
+                "on_success": "lookup_in",
+                "options": {
+                    "path": f"/srv/elspeth/blobs/alice/{source_blob}.csv",
+                    "blob_ref": str(source_blob),
+                    "schema": {"mode": "observed"},
+                },
+                "on_validation_failure": "discard",
+            }
         },
         nodes=[
             {
@@ -2056,20 +2093,20 @@ def _completion_rows(engine, session_id: UUID) -> list[Any]:
         )
 
 
-def _stored_snapshot(payload_store: FilesystemPayloadStore, payload_digest: str) -> dict[str, Any]:
-    loaded: dict[str, Any] = json.loads(payload_store.retrieve(payload_digest.removeprefix("sha256:")))
+def _stored_snapshot(payload_store: ReviewStore, payload_digest: str) -> dict[str, Any]:
+    loaded: dict[str, Any] = json.loads(payload_store.read(payload_digest.removeprefix("sha256:")))
     return loaded
 
 
-def _track_store(payload_store: FilesystemPayloadStore, monkeypatch: pytest.MonkeyPatch) -> list[bytes]:
-    original_store = payload_store.store
-    calls: list[bytes] = []
+def _track_store(payload_store: ReviewStore, monkeypatch: pytest.MonkeyPatch) -> list[tuple[bytes, ...]]:
+    original_create = type(payload_store.grants).create
+    calls: list[tuple[bytes, ...]] = []
 
-    def tracking_store(content: bytes) -> str:
-        calls.append(content)
-        return original_store(content)
+    def tracking_create(grants: ShareGrants, **kwargs: Any) -> ShareGrant:
+        calls.append((kwargs["snapshot"], *kwargs["files"]))
+        return original_create(grants, **kwargs)
 
-    monkeypatch.setattr(payload_store, "store", tracking_store)
+    monkeypatch.setattr(type(payload_store.grants), "create", tracking_create)
     return calls
 
 
@@ -2122,7 +2159,7 @@ async def test_mark_ready_without_import_writes_ten_key_snapshot_with_empty_mani
     assert blob["sink_paths"] == []
     # A view-only share never touches the uploaded files.
     assert blob_service.contexts == []
-    assert not payload_store.exists(hashlib.sha256(b"id\n1\n").hexdigest())
+    assert not payload_store.path(hashlib.sha256(b"id\n1\n").hexdigest()).exists()
 
 
 @pytest.mark.asyncio
@@ -2161,15 +2198,16 @@ async def test_mark_ready_with_import_freezes_each_referenced_file_once(
 
     record = blob_service.records[blob_id]
     assert record.content_hash is not None
-    assert payload_store.exists(record.content_hash)
-    assert payload_store.retrieve(record.content_hash) == content
+    assert payload_store.path(record.content_hash).is_file()
+    assert payload_store.read(record.content_hash) == content
     # One read for one blob, even though it is bound twice, all under the
     # caller's COMPOSE context.
     assert blob_service.reads == [blob_id]
     assert set(blob_service.contexts) == {session_operation_context}
-    # Files land before the snapshot: the snapshot is the last thing stored.
-    assert store_calls[0] == content
-    assert hashlib.sha256(store_calls[-1]).hexdigest() == response.payload_digest.removeprefix("sha256:")
+    # One grant covers the snapshot and exactly one copy of the file.
+    [(snapshot_bytes, file_bytes)] = store_calls
+    assert file_bytes == content
+    assert hashlib.sha256(snapshot_bytes).hexdigest() == response.payload_digest.removeprefix("sha256:")
 
     blob = _stored_snapshot(payload_store, response.payload_digest)
     assert blob["import_allowed"] is True
@@ -2256,8 +2294,8 @@ async def test_mark_ready_with_import_records_session_relative_sink_paths(
     # The manifest never names the sharer's session or data directory.
     assert sid not in json.dumps(blob["sink_paths"])
     assert str(data_dir) not in json.dumps(blob["sink_paths"])
-    parsed = await service.load_snapshot(token=response.token)
-    assert [entry.output for entry in parsed[1].sink_paths] == ["absolute", "blob_out", "main"]
+    async with service.hold_snapshot(token=response.token) as (_, parsed, _held):
+        assert [entry.output for entry in parsed.sink_paths] == ["absolute", "blob_out", "main"]
 
 
 @pytest.mark.asyncio
@@ -2315,10 +2353,10 @@ async def _assert_refused_without_side_effects(
     service: ShareableReviewService,
     *,
     engine,
-    payload_store: FilesystemPayloadStore,
+    payload_store: ReviewStore,
     session_record: _SessionRecord,
     session_operation_context: SessionOperationContext,
-    store_calls: list[bytes],
+    store_calls: list[tuple[bytes, ...]],
     reason: str,
     detail_fragment: str,
     confirmed_file_manifest: str = _UNCHECKED_MANIFEST,
@@ -3074,18 +3112,19 @@ async def test_mark_ready_with_import_hashes_and_stores_files_off_the_event_loop
     )
     loop_thread = threading.get_ident()
     threads: dict[str, list[int]] = {"verify": [], "store": []}
-    original_store = payload_store.store
+    original_create = type(payload_store.grants).create
     original_verify = service_module._content_refusal
 
-    def recording_store(data: bytes) -> str:
+    def recording_store(grants: ShareGrants, **kwargs: Any) -> ShareGrant:
+        assert kwargs["files"] == (content,)
         threads["store"].append(threading.get_ident())
-        return original_store(data)
+        return original_create(grants, **kwargs)
 
     def recording_verify(record: BlobRecord, data: bytes) -> str | None:
         threads["verify"].append(threading.get_ident())
         return original_verify(record, data)
 
-    monkeypatch.setattr(payload_store, "store", recording_store)
+    monkeypatch.setattr(type(payload_store.grants), "create", recording_store)
     monkeypatch.setattr(service_module, "_content_refusal", recording_verify)
 
     await service.mark_ready_for_review(
@@ -3098,8 +3137,8 @@ async def test_mark_ready_with_import_hashes_and_stores_files_off_the_event_loop
     )
 
     assert len(threads["verify"]) == 1
-    # The frozen file and the snapshot are both stored.
-    assert len(threads["store"]) == 2
+    # The worker acquires the file and snapshot in a single grant.
+    assert len(threads["store"]) == 1
     assert loop_thread not in threads["verify"] + threads["store"]
 
 
@@ -3113,6 +3152,7 @@ def _v2_blob(**overrides: object) -> dict[str, Any]:
         "created_by_username": "Alice",
         "compartment_id": None,
         "import_allowed": True,
+        "sink_paths": [],
         "files": [
             {
                 "sha256": "a" * 64,
@@ -3127,21 +3167,17 @@ def _v2_blob(**overrides: object) -> dict[str, Any]:
     return blob
 
 
-def test_parse_blob_reads_legacy_seven_key_snapshot_as_view_only() -> None:
+def test_parse_blob_refuses_seven_key_snapshot() -> None:
     legacy = _v2_blob()
     del legacy["import_allowed"]
     del legacy["files"]
-
-    parsed = ShareableReviewService._parse_blob(canonical_json(legacy).encode())
-
-    assert isinstance(parsed, ParsedSnapshot)
-    assert parsed.import_allowed is False
-    assert parsed.files == ()
-    assert parsed.blob["created_by_username"] == "Alice"
+    del legacy["sink_paths"]
+    with pytest.raises(InvalidToken, match="unsupported share snapshot shape"):
+        ShareableReviewService.parse_snapshot(canonical_json(legacy).encode())
 
 
 def test_parse_blob_reads_v2_snapshot_files() -> None:
-    parsed = ShareableReviewService._parse_blob(canonical_json(_v2_blob()).encode())
+    parsed = ShareableReviewService.parse_snapshot(canonical_json(_v2_blob()).encode())
 
     assert parsed.import_allowed is True
     assert [entry["filename"] for entry in parsed.files] == ["customers.csv"]
@@ -3151,7 +3187,7 @@ def test_parse_blob_reads_v2_snapshot_files() -> None:
 def test_parse_blob_preserves_canonical_double_in_snapshot() -> None:
     blob = _v2_blob(composition_snapshot={"threshold": float(2**60)})
 
-    parsed = ShareableReviewService._parse_blob(canonical_json(blob).encode())
+    parsed = ShareableReviewService.parse_snapshot(canonical_json(blob).encode())
 
     assert parsed.blob["composition_snapshot"]["threshold"] == float(2**60)
     assert type(parsed.blob["composition_snapshot"]["threshold"]) is float
@@ -3191,7 +3227,7 @@ def _file_entry(**overrides: object) -> dict[str, Any]:
 )
 def test_parse_blob_rejects_non_bool_import_allowed_and_malformed_files(overrides: dict[str, object]) -> None:
     with pytest.raises(InvalidToken):
-        ShareableReviewService._parse_blob(canonical_json(_v2_blob(**overrides)).encode())
+        ShareableReviewService.parse_snapshot(canonical_json(_v2_blob(**overrides)).encode())
 
 
 @pytest.mark.parametrize("missing_key", ["import_allowed", "files"])
@@ -3199,7 +3235,7 @@ def test_parse_blob_rejects_half_upgraded_snapshot(missing_key: str) -> None:
     blob = _v2_blob()
     del blob[missing_key]
     with pytest.raises(InvalidToken, match="unsupported share snapshot shape"):
-        ShareableReviewService._parse_blob(canonical_json(blob).encode())
+        ShareableReviewService.parse_snapshot(canonical_json(blob).encode())
 
 
 _SINK_PATH = {"output": "main", "option": "path", "folder": "outputs", "relative_path": "report.csv"}
@@ -3211,15 +3247,15 @@ def _v3_blob(**overrides: object) -> dict[str, Any]:
     return blob
 
 
-def test_parse_blob_reads_nine_key_import_snapshot_with_no_sink_paths() -> None:
-    parsed = ShareableReviewService._parse_blob(canonical_json(_v2_blob()).encode())
-
-    assert parsed.import_allowed is True
-    assert parsed.sink_paths == ()
+def test_parse_blob_refuses_nine_key_import_snapshot() -> None:
+    previous = _v2_blob()
+    del previous["sink_paths"]
+    with pytest.raises(InvalidToken, match="unsupported share snapshot shape"):
+        ShareableReviewService.parse_snapshot(canonical_json(previous).encode())
 
 
 def test_parse_blob_reads_ten_key_snapshot_sink_paths() -> None:
-    parsed = ShareableReviewService._parse_blob(canonical_json(_v3_blob()).encode())
+    parsed = ShareableReviewService.parse_snapshot(canonical_json(_v3_blob()).encode())
 
     assert parsed.import_allowed is True
     assert parsed.sink_paths == (
@@ -3229,7 +3265,7 @@ def test_parse_blob_reads_ten_key_snapshot_sink_paths() -> None:
 
 
 def test_parse_blob_reads_ten_key_view_only_snapshot_with_empty_manifests() -> None:
-    parsed = ShareableReviewService._parse_blob(canonical_json(_v3_blob(import_allowed=False, files=[], sink_paths=[])).encode())
+    parsed = ShareableReviewService.parse_snapshot(canonical_json(_v3_blob(import_allowed=False, files=[], sink_paths=[])).encode())
 
     assert parsed.import_allowed is False
     assert parsed.files == ()
@@ -3247,7 +3283,7 @@ def test_parse_blob_reads_ten_key_view_only_snapshot_with_empty_manifests() -> N
 )
 def test_parse_blob_rejects_any_other_key_set(blob: dict[str, Any]) -> None:
     with pytest.raises(InvalidToken, match="unsupported share snapshot shape"):
-        ShareableReviewService._parse_blob(canonical_json(blob).encode())
+        ShareableReviewService.parse_snapshot(canonical_json(blob).encode())
 
 
 @pytest.mark.parametrize(
@@ -3269,16 +3305,16 @@ def test_parse_blob_rejects_any_other_key_set(blob: dict[str, Any]) -> None:
 )
 def test_parse_blob_rejects_malformed_sink_paths(sink_paths: object) -> None:
     with pytest.raises(InvalidToken, match="sink path"):
-        ShareableReviewService._parse_blob(canonical_json(_v3_blob(sink_paths=sink_paths)).encode())
+        ShareableReviewService.parse_snapshot(canonical_json(_v3_blob(sink_paths=sink_paths)).encode())
 
 
 def test_parse_blob_rejects_view_only_snapshot_with_sink_paths() -> None:
     with pytest.raises(InvalidToken, match="sink path"):
-        ShareableReviewService._parse_blob(canonical_json(_v3_blob(import_allowed=False, files=[])).encode())
+        ShareableReviewService.parse_snapshot(canonical_json(_v3_blob(import_allowed=False, files=[])).encode())
 
 
 @pytest.mark.asyncio
-async def test_load_snapshot_returns_verified_payload_and_frozen_manifest(
+async def test_hold_snapshot_returns_verified_payload_and_frozen_manifest(
     session_engine_with_row,
     payload_store,
     signer,
@@ -3307,17 +3343,19 @@ async def test_load_snapshot_returns_verified_payload_and_frozen_manifest(
         confirmed_file_manifest=await _previewed_manifest(service, session_record, session_operation_context),
     )
 
-    payload, parsed = await service.load_snapshot(token=marked.token)
-
-    assert payload.payload_digest == marked.payload_digest
-    assert parsed.import_allowed is True
-    assert [entry["sha256"] for entry in parsed.files] == [blob_service.records[blob_id].content_hash]
+    async with service.hold_snapshot(token=marked.token) as (payload, parsed, held):
+        assert payload.payload_digest == marked.payload_digest
+        assert held.grant == payload.grant
+        assert parsed.import_allowed is True
+        assert [entry["sha256"] for entry in parsed.files] == [blob_service.records[blob_id].content_hash]
+    altered = marked.token[:-2] + ("aa" if marked.token[-2:] != "aa" else "bb")
     with pytest.raises(InvalidToken):
-        await service.load_snapshot(token=marked.token[:-2] + ("aa" if marked.token[-2:] != "aa" else "bb"))
+        async with service.hold_snapshot(token=altered):
+            pytest.fail("unexpected pin for a changed token")
 
 
 @pytest.mark.asyncio
-async def test_mark_ready_with_import_stores_files_before_the_audit_row(
+async def test_interrupted_grant_keeps_audit_attempt_and_refuses_issuance_and_remint(
     session_engine_with_row,
     payload_store,
     signer,
@@ -3326,7 +3364,7 @@ async def test_mark_ready_with_import_stores_files_before_the_audit_row(
     session_operation_context: SessionOperationContext,
     monkeypatch: pytest.MonkeyPatch,
 ):
-    """A file that cannot be frozen leaves no audited share and no token."""
+    """The audit alone never grants access, even for an identical earlier snapshot."""
     content = b"id\n1\n"
     blob_service = _FakeBlobService()
     blob_id = blob_service.add(session_record.id, filename="customers.csv", content=content)
@@ -3343,14 +3381,25 @@ async def test_mark_ready_with_import_stores_files_before_the_audit_row(
 
     class _FileStoreBoom(Exception): ...
 
-    original_store = payload_store.store
+    manifest = await _previewed_manifest(service, session_record, session_operation_context)
+    earlier = await service.mark_ready_for_review(
+        session_id=session_record.id,
+        user_id=session_record.user_id,
+        username=_OWNER_USERNAME,
+        session_operation_context=session_operation_context,
+        allow_import=True,
+        confirmed_file_manifest=manifest,
+    )
 
-    def failing_file_store(data: bytes) -> str:
-        if data == content:
-            raise _FileStoreBoom("payload store refused the file")
-        return original_store(data)
+    def failing_file_store(grants: ShareGrants, **kwargs: Any) -> ShareGrant:
+        assert kwargs["files"] == (content,)
+        raise _FileStoreBoom("payload store refused the file")
 
-    monkeypatch.setattr(payload_store, "store", failing_file_store)
+    def refuse_signing(payload: ShareTokenPayload) -> str:
+        pytest.fail("An uncommitted share must not issue a token")
+
+    monkeypatch.setattr(type(payload_store.grants), "create", failing_file_store)
+    monkeypatch.setattr(signer, "sign", refuse_signing)
 
     with pytest.raises(_FileStoreBoom):
         await service.mark_ready_for_review(
@@ -3362,7 +3411,15 @@ async def test_mark_ready_with_import_stores_files_before_the_audit_row(
             confirmed_file_manifest=await _previewed_manifest(service, session_record, session_operation_context),
         )
 
-    assert _completion_rows(session_engine_with_row, session_record.id) == []
+    attempts = _completion_rows(session_engine_with_row, session_record.id)
+    assert len(attempts) == 2
+    assert {attempt.payload_digest for attempt in attempts} == {earlier.payload_digest}
+    with payload_store.db.read_only_connection() as conn:
+        assert conn.execute(select(payload_grants_table.c.holder_id)).scalar_one() == signer.verify(earlier.token).grant.holder.holder_id
+    with pytest.raises(CompositionNotRunnableError) as refused:
+        await service.get_shareable_link(session_id=session_record.id, user_id=session_record.user_id)
+    assert refused.value.reason == "not_marked_ready"
+    assert (await service.resolve_token(token=earlier.token)).import_allowed
 
 
 @pytest.mark.asyncio
@@ -3399,6 +3456,8 @@ async def test_get_shareable_link_clamps_to_a_lowered_maximum(
     assert reminted.expires_at == marked.expires_at - timedelta(days=23)
     payload = signer.verify(reminted.token)
     assert payload.expires_at == reminted.expires_at
+    assert payload.grant == signer.verify(marked.token).grant
+    assert payload.grant.expires_at == marked.expires_at
 
 
 @pytest.mark.asyncio
@@ -3492,7 +3551,7 @@ async def test_resolve_token_exposes_import_flag_and_file_names_only(
 
 
 @pytest.mark.asyncio
-async def test_resolve_token_legacy_snapshot_is_view_only_with_no_files(
+async def test_resolve_token_refuses_obsolete_snapshot_even_with_grant(
     session_engine_with_row,
     payload_store,
     signer,
@@ -3500,7 +3559,7 @@ async def test_resolve_token_legacy_snapshot_is_view_only_with_no_files(
     state_record,
     session_operation_context: SessionOperationContext,
 ):
-    """A pre-import 7-key snapshot stored and signed for real still resolves, view-only."""
+    """A dedicated grant cannot make a pre-import snapshot current."""
     service, *_ = _build_service(
         engine=session_engine_with_row,
         payload_store=payload_store,
@@ -3521,22 +3580,133 @@ async def test_resolve_token_legacy_snapshot_is_view_only_with_no_files(
     del blob["files"]
     del blob["sink_paths"]
     assert len(blob) == 7
-    legacy_hex = payload_store.store(canonical_json(blob).encode())
+    token = _signed_snapshot(payload_store, signer, blob, session_id=session_record.id, state_id=state_record.id)
+    with pytest.raises(InvalidToken, match="unsupported share snapshot shape"):
+        await service.resolve_token(token=token)
+
+
+@pytest.mark.asyncio
+async def test_exact_grant_is_active_before_signing_and_readers_require_it(
+    session_engine_with_row,
+    payload_store: ReviewStore,
+    signer: ShareTokenSigner,
+    session_record,
+    state_record,
+    session_operation_context: SessionOperationContext,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from elspeth.core.landscape.schema import payload_holders_table, payload_obligations_table
+
+    service, *_ = _build_service(
+        engine=session_engine_with_row,
+        payload_store=payload_store,
+        signer=signer,
+        session_record=session_record,
+        state_record=state_record,
+        validation=_ok_validation(),
+        readiness=_readiness_snapshot(session_record.id),
+    )
+    original = signer.sign
+    signed: list[ShareGrant] = []
+
+    def check_committed(payload: ShareTokenPayload) -> str:
+        grant = payload.grant
+        with payload_store.db.read_only_connection() as conn:
+            row = conn.execute(select(payload_grants_table)).one()
+            assert (row.namespace, row.holder_id, row.generation, row.scope, row.grant_hash) == (
+                grant.namespace,
+                grant.holder.holder_id,
+                grant.holder.generation,
+                grant.scope,
+                grant.grant_hash,
+            )
+            assert row.closed_at is None
+            assert row.expires_at.replace(tzinfo=UTC) == grant.expires_at
+            assert conn.execute(select(payload_holders_table.c.state)).scalar_one() == "ACTIVE"
+            assert conn.execute(select(payload_obligations_table.c.sha256)).scalar_one() == grant.grant_hash
+            assert payload_store.path(grant.grant_hash).is_file()
+        signed.append(grant)
+        return original(payload)
+
+    monkeypatch.setattr(signer, "sign", check_committed)
+    marked = await service.mark_ready_for_review(
+        session_id=session_record.id,
+        user_id=session_record.user_id,
+        username=_OWNER_USERNAME,
+        session_operation_context=session_operation_context,
+    )
+    payload = signer.verify(marked.token)
+    assert signed == [payload.grant]
+    grant = payload.grant
+    with payload_store.db.read_only_connection() as conn:
+        assert conn.scalar(select(payload_pins_table.c.pin_id)) is None
+    for wrong in (
+        replace(grant, holder=replace(grant.holder, generation=grant.holder.generation + 1)),
+        replace(grant, holder=replace(grant.holder, holder_id=str(uuid4()))),
+        replace(grant, scope="import"),
+        replace(grant, expires_at=grant.expires_at + timedelta(days=1)),
+    ):
+        with pytest.raises(InvalidToken):
+            await service.resolve_token(token=original(replace(payload, grant=wrong)))
+
+    async with service.hold_snapshot(token=marked.token) as (_, parsed, held):
+        assert held.grant == grant
+        assert parsed.canonical_bytes == payload_store.read(grant.grant_hash)
+        with payload_store.db.read_only_connection() as conn:
+            pin = conn.execute(select(payload_pins_table)).one()
+            assert pin.pin_id == held.pin_id and pin.released_at is None
+            # Each use starts the five minutes again, so they count from the present time and not from the issue.
+            assert pin.issued_at < pin.expires_at
+            assert pin.expires_at.replace(tzinfo=UTC) <= read_landscape_decision_time(conn) + timedelta(minutes=5)
+    with payload_store.db.read_only_connection() as conn:
+        assert conn.execute(select(payload_pins_table.c.released_at)).scalar_one() is not None
+    service.grants.close(grant)
+    with pytest.raises(InvalidToken):
+        await service.resolve_token(token=marked.token)
+    with pytest.raises(CompositionNotRunnableError) as rejected:
+        await service.get_shareable_link(session_id=session_record.id, user_id=session_record.user_id)
+    assert rejected.value.reason == "not_marked_ready"
+    assert signed == [grant]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("defect", ["missing", "surplus", "scope"])
+async def test_snapshot_and_exact_grant_dependencies_must_agree(
+    payload_store: ReviewStore, session_engine_with_row, session_record, state_record, signer, defect: str
+) -> None:
+    service, *_ = _build_service(
+        engine=session_engine_with_row,
+        payload_store=payload_store,
+        signer=signer,
+        session_record=session_record,
+        state_record=state_record,
+        validation=_ok_validation(),
+        readiness=_readiness_snapshot(session_record.id),
+    )
+    blob = _v2_blob(files=[_file_entry()] if defect == "missing" else [])
     now = datetime.now(UTC)
-    legacy_token = signer.sign(
+    grant = payload_store.grants.create(
+        grant_id=str(uuid4()),
+        scope="inspect" if defect == "scope" else "import",
+        expires_at=now + timedelta(days=1),
+        snapshot=canonical_json(blob).encode(),
+        files=(b"extra",) if defect == "surplus" else (),
+    )
+    token = signer.sign(
         ShareTokenPayload(
-            version=1,
+            version=2,
+            grant=grant,
             session_id=session_record.id,
             state_id=state_record.id,
             created_at=now,
-            expires_at=now + timedelta(days=1),
-            nonce_hex="cd" * 16,
-            payload_digest=f"sha256:{legacy_hex}",
-            created_by_user_id=session_record.user_id,
+            expires_at=grant.expires_at,
+            nonce_hex="ab" * 16,
+            payload_digest=f"sha256:{grant.grant_hash}",
+            created_by_user_id=blob["created_by_user_id"],
         )
     )
-
-    resolved = await service.resolve_token(token=legacy_token)
-
-    assert resolved.import_allowed is False
-    assert resolved.files == []
+    with pytest.raises(InvalidToken, match="snapshot does not match grant"):
+        async with service.hold_snapshot(token=token):
+            pytest.fail("unexpected snapshot for inconsistent grant roles")
+    with payload_store.db.read_only_connection() as conn:
+        assert conn.execute(select(payload_pins_table.c.released_at)).scalar_one() is not None

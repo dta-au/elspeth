@@ -30,8 +30,8 @@ Choose your environment:
 
 | Environment | Requirements |
 |-------------|--------------|
-| **Local Python** | Python 3.14+, uv package manager |
-| **Web UI** | Python 3.14+, uv, Node.js 24, npm 11, `webui` extra, local auth user |
+| **Local Python** | Python 3.14, uv package manager |
+| **Web UI** | Python 3.14, uv, Node.js 24, npm 11, `webui` extra, local auth user |
 | **Docker** | Docker installed and running |
 
 ---
@@ -148,6 +148,8 @@ sinks:
 # Audit trail
 landscape:
   url: sqlite:///examples/threshold_gate/runs/audit.db
+payload_store:
+  base_path: examples/threshold_gate/runs/payloads
 ```
 
 **Key concepts:**
@@ -158,6 +160,9 @@ landscape:
 | `gates` | **DECIDE** - Route based on condition |
 | `sinks` | **ACT** - Write to output files |
 | `landscape` | **AUDIT** - Record everything |
+| `payload_store` | **AUDIT** - Keep the recorded payloads |
+
+**One payload folder per database:** A payload folder belongs to one audit database. When you write a second pipeline with its own `landscape.url`, give it its own `payload_store.base_path` too. If you delete a database, delete its payload folder with it.
 
 **DAG wiring:** Notice `on_success: gate_in` on the source and `input: gate_in` on the gate — these connect pipeline stages by name. Each node declares where it sends rows (`on_success`) and where it receives them (`input`). Sinks require `on_write_failure` to declare what happens if a write fails (`discard` drops the row).
 
@@ -457,6 +462,10 @@ sinks:
 # Audit trail
 landscape:
   url: sqlite:////app/data/audit.db  # Note: 4 slashes for absolute path
+
+# Payloads of that database, on the same volume
+payload_store:
+  base_path: /app/data/payloads
 EOF
 ```
 

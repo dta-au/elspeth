@@ -122,7 +122,11 @@ async def _boot(app: FastAPI, monkeypatch: pytest.MonkeyPatch, *, rejected_surfa
     monkeypatch.setattr("elspeth.web.composer.boot_probe.probe_composer_config", _probe)
     monkeypatch.setattr("elspeth.web.app._COMPOSER_BOOT_CONFIG_COUNTER", _RecordingCounter())
     monkeypatch.setattr("elspeth.web.app._COMPOSER_BOOT_CONFIG_PROBE_LATENCY", _RecordingHistogram())
-    with capture_logs() as logs, patch("httpx.AsyncClient", return_value=_StaticAsyncClient([])):
+    with (
+        capture_logs() as logs,
+        patch("httpx.AsyncClient", return_value=_StaticAsyncClient([])),
+        patch("elspeth.plugins.infrastructure.clients.deadline.GuardedAsyncClient", return_value=_StaticAsyncClient([])),
+    ):
         async with lifespan(app):
             pass
     assert sent == ["loop_tools", "planner_tools", "hatch_terminal", "advisor"]

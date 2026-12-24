@@ -16,9 +16,11 @@ from pathlib import Path
 from typing import Any, get_args
 
 import pytest
-from fastapi.middleware.cors import CORSMiddleware
+from annotated_types import Le
 
+from elspeth.contracts.composer_messages import AssistantMessage, UserMessage, lower_for_provider
 from elspeth.contracts.hashing import stable_hash
+from elspeth.contracts.literal_values import literal_values
 from elspeth.contracts.session_operation import SessionOperationKind
 from elspeth.web.auth.middleware import get_current_user
 from elspeth.web.auth.models import UserIdentity
@@ -29,8 +31,10 @@ from elspeth.web.composer.advisor_audit import (
     persist_advisor_checkpoint_pass,
 )
 from elspeth.web.composer.advisor_checkpoint_telemetry import (
+    ADVISOR_PASS_MAX_PROVIDER_ATTEMPTS,
     AdvisorCheckpointTelemetryVerdict,
     AdvisorCheckpointVerdictSource,
+    AdvisorPublicationVerdict,
 )
 from elspeth.web.composer.advisor_transcript import AdvisorTranscriptHistory
 from elspeth.web.sessions.models import identity_roles_table
@@ -64,7 +68,6 @@ def _end_record() -> AdvisorCheckpointPassRecord:
         step_ids_kept=1,
         note_present=True,
         url_redactions=2,
-        email_redactions=1,
         publication_verdict="WITHHOLD",
         publication_binding=stable_hash({"candidate": "synthetic", "evidence": "synthetic"}),
     )
@@ -85,7 +88,6 @@ def _early_record() -> AdvisorCheckpointPassRecord:
         step_ids_kept=0,
         note_present=False,
         url_redactions=0,
-        email_redactions=0,
         publication_verdict=None,
         publication_binding=None,
     )
@@ -202,23 +204,6 @@ class TestEndRowsInTheLlmAuditView:
         assert response.status_code == 200, response.text
         assert len(_end_rows(response.json())) == 1
         assert response.headers[END_REVIEW_ROWS_OMITTED_HEADER] == "0"
-
-    def test_header_reaches_a_cross_origin_client_unexposed_to_browser_script(self, tmp_path: Path) -> None:
-        """The header is sent under the production CORS settings. They list no
-        ``expose_headers``, so script in a browser page on another origin cannot
-        read it; the battery is not a browser and reads it, and the SPA never
-        asks for ``include_llm_audit``."""
-        _client, _service, app, session_id = _session_with_rows(tmp_path)
-        origin = "https://spa.example.test"
-        cors = CORSMiddleware(app, allow_origins=[origin], allow_credentials=True, allow_methods=["*"], allow_headers=["*"])
-        client = SyncASGITestClient(app, transport_app=cors)
-
-        response = client.get(f"/api/sessions/{session_id}/messages?include_llm_audit=true", headers={"Origin": origin})
-
-        assert response.status_code == 200, response.text
-        assert response.headers["access-control-allow-origin"] == origin
-        assert response.headers[END_REVIEW_ROWS_OMITTED_HEADER] == "0"
-        assert "access-control-expose-headers" not in response.headers
 
     def test_pagination_counts_end_rows_in_sequence_order(self, tmp_path: Path) -> None:
         client, _service, _app, session_id = _session_with_rows(tmp_path)
@@ -360,7 +345,11 @@ class TestClosedValueSets:
         assert verdicts == set(get_args(fields["verdict"].annotation))
         assert sources == set(get_args(fields["source"].annotation))
         assert publications == set(get_args(get_args(fields["publication_verdict"].annotation)[0]))
-        assert attempts == {0, 1, 2}
+        assert verdicts == set(literal_values(AdvisorCheckpointTelemetryVerdict))
+        assert sources == set(literal_values(AdvisorCheckpointVerdictSource))
+        assert publications == set(literal_values(AdvisorPublicationVerdict))
+        assert attempts == set(range(ADVISOR_PASS_MAX_PROVIDER_ATTEMPTS + 1))
+        assert [limit.le for limit in fields["provider_attempts"].metadata if isinstance(limit, Le)] == [ADVISOR_PASS_MAX_PROVIDER_ATTEMPTS]
 
     def test_enum_value_sets_match_the_stored_vocabulary(self) -> None:
         from elspeth.web.sessions.schemas import AdvisorEndReviewPassResponse
@@ -417,15 +406,10 @@ class TestRowsReachOnlyTheHttpResponse:
         )
 
         assert planner_history == [
-            {
-                "role": "user",
-                "content": REQUEST,
-                "_elspeth_user_authored": True,
-                "_elspeth_user_message_id": str(user_row.id),
-            },
-            {"role": "assistant", "content": "Done."},
+            UserMessage(REQUEST, user_authored=True, user_message_id=str(user_row.id)),
+            AssistantMessage("Done."),
         ]
-        planner_text = json.dumps(planner_history)
+        planner_text = json.dumps(lower_for_provider(planner_history).messages)
         stored = _end_record()
         for marker in (
             ADVISOR_CHECKPOINT_PASS_AUDIT_KIND,

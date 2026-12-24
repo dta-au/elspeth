@@ -17,7 +17,7 @@ from elspeth.contracts import (
     TokenInfo,
     TransformResult,
 )
-from elspeth.contracts.audit import TokenRef
+from elspeth.contracts.audit import NodeAttempt, TokenRef
 from elspeth.contracts.barrier_scalars import AggregationNodeScalars
 from elspeth.contracts.coordination import CoordinationToken
 from elspeth.contracts.enums import (
@@ -34,11 +34,9 @@ from elspeth.contracts.errors import (
     RunLeadershipLostError,
     RunMembershipLostError,
 )
-from elspeth.contracts.freeze import freeze_fields
 from elspeth.contracts.node_state_context import AggregationBatchContext, AggregationFlushContext
-from elspeth.contracts.plugin_context import PluginContext
+from elspeth.contracts.plugin_context import PluginContext, plugin_context_scope
 from elspeth.contracts.scheduler import TokenWorkItem
-from elspeth.contracts.secret_scrub import scrub_transform_error_reason
 from elspeth.contracts.types import NodeID, StepResolver
 from elspeth.core.canonical import stable_hash
 from elspeth.core.config import AggregationSettings
@@ -51,8 +49,10 @@ from elspeth.engine.executors.batch_contract_validation import (
     validate_batch_inputs,
     validate_success_outputs,
 )
+from elspeth.engine.executors.evidence_limit import bounded_success_reason_json
 from elspeth.engine.executors.non_canonical_output import non_canonical_output_violation
-from elspeth.engine.executors.state_guard import NodeStateGuard
+from elspeth.engine.executors.payload_scope import payload_row_scope
+from elspeth.engine.executors.state_guard import NodeStateGuard, render_exception_message
 from elspeth.engine.journal_restore import AggregationJournalRestorer
 from elspeth.engine.spans import SpanFactory
 from elspeth.engine.triggers import TriggerEvaluator
@@ -113,15 +113,8 @@ class _FlushInputSnapshot:
     """Immutable view of the rows consumed by one aggregation flush."""
 
     buffered_tokens: tuple[TokenInfo, ...]
-    buffered_rows: tuple[Mapping[str, Any], ...]
     pipeline_rows: tuple[PipelineRow, ...]
     representative_token: TokenInfo
-
-    def __post_init__(self) -> None:
-        # The row dicts arrive as fresh to_dict() copies; the PipelineRows in
-        # pipeline_rows were built from the originals before this snapshot is
-        # constructed, so deep-freezing here detaches without aliasing them.
-        freeze_fields(self, "buffered_rows")
 
 
 @dataclass(frozen=True, slots=True)
@@ -342,25 +335,6 @@ class AggregationExecutor:
         """
         return list(self._get_node(node_id, "get_buffered_tokens").tokens)
 
-    def _get_buffered_data(self, node_id: NodeID) -> tuple[list[dict[str, Any]], list[TokenInfo]]:
-        """Internal: Get buffered rows and tokens without clearing.
-
-        IMPORTANT: This method does NOT record audit trail. Production code
-        should use execute_flush() instead. This method is exposed for:
-        - Testing buffer contents without triggering flush
-
-        Args:
-            node_id: Aggregation node ID
-
-        Returns:
-            Tuple of (buffered_rows, buffered_tokens)
-
-        Raises:
-            OrchestrationInvariantError: If node_id is not a configured aggregation.
-        """
-        node = self._get_node(node_id, "_get_buffered_data")
-        return node.snapshot_rows(), list(node.tokens)
-
     def _validate_batch_inputs(self, node_id: NodeID, transform: BatchTransformProtocol, rows: Sequence[PipelineRow]) -> None:
         """Validate reconstructed batch input rows before plugin execution.
 
@@ -386,21 +360,18 @@ class AggregationExecutor:
         buffered_tokens = tuple(node.tokens)
         if not buffered_tokens:
             raise OrchestrationInvariantError(f"Cannot flush empty buffer for node {node_id}")
-        buffered_rows = tuple(token.row_data.to_dict() for token in buffered_tokens)
-
         pipeline_rows: list[PipelineRow] = []
-        for row_dict, token in zip(buffered_rows, buffered_tokens, strict=True):
+        for token in buffered_tokens:
             contract = token.row_data.contract
             if contract is None:
                 raise OrchestrationInvariantError(
                     f"Token {token.token_id} has no contract - cannot reconstruct PipelineRow. "
                     f"This indicates a bug in accept_adopted_row() or checkpoint restore."
                 )
-            pipeline_rows.append(PipelineRow(row_dict, contract))
+            pipeline_rows.append(PipelineRow(token.row_data.to_dict(), contract))
 
         return _FlushInputSnapshot(
             buffered_tokens=buffered_tokens,
-            buffered_rows=buffered_rows,
             pipeline_rows=tuple(pipeline_rows),
             representative_token=buffered_tokens[0],
         )
@@ -423,21 +394,6 @@ class AggregationExecutor:
             flush_index=node.completed_flush_count + 1,
             is_end_of_source=trigger_type is TriggerType.END_OF_SOURCE,
         )
-
-    @staticmethod
-    def _prepare_plugin_context(
-        *,
-        ctx: PluginContext,
-        guard: NodeStateGuard,
-        node_id: NodeID,
-        batch_token_ids: tuple[str, ...],
-        batch_context: AggregationBatchContext,
-    ) -> None:
-        """Expose audit and aggregation context to the batch transform."""
-        ctx.state_id = guard.state_id
-        ctx.node_id = node_id
-        ctx.batch_token_ids = batch_token_ids
-        ctx.aggregation_batch = batch_context
 
     def _invoke_batch_transform(
         self,
@@ -471,7 +427,7 @@ class AggregationExecutor:
                 NodeStateStatus.FAILED,
                 duration_ms=duration_ms,
                 error=ExecutionError(
-                    exception=str(exc),
+                    exception=render_exception_message(exc),
                     exception_type=type(exc).__name__,
                 ),
             )
@@ -515,7 +471,7 @@ class AggregationExecutor:
         ctx: PluginContext,
         guard: NodeStateGuard,
         input_hash: str,
-    ) -> tuple[TransformResult, float]:
+    ) -> tuple[TransformResult, str | None, float]:
         """Produce the flush's result: the plugin's own, or its contract violation as a failed batch.
 
         A Tier-2 ``PluginContractViolation`` raised here — the buffered-input
@@ -548,6 +504,9 @@ class AggregationExecutor:
                 input_hash=input_hash,
                 duration_ms=duration_ms,
             )
+            success_reason_json = bounded_success_reason_json(
+                result, producer=f"Aggregation transform '{transform.name}'", input_rows=pipeline_rows
+            )
             if result.status == "success":
                 self._check_successful_result(node=node, transform=transform, result=result)
         except contract_errors.TIER_1_ERRORS:
@@ -561,8 +520,8 @@ class AggregationExecutor:
                 input_hash=input_hash,
                 duration_ms=failed_duration_ms,
             )
-            return failed_batch, failed_duration_ms
-        return result, duration_ms
+            return failed_batch, None, failed_duration_ms
+        return result, success_reason_json, duration_ms
 
     def _check_successful_result(
         self,
@@ -597,8 +556,8 @@ class AggregationExecutor:
         *,
         node_id: NodeID,
         node: _AggregationNodeState,
-        transform: BatchTransformProtocol,
         result: TransformResult,
+        success_reason_json: str | None,
         guard: NodeStateGuard,
         duration_ms: float,
         batch_id: str,
@@ -649,7 +608,7 @@ class AggregationExecutor:
             ),
             expansion_parent_token_id=expansion_parent_token_id,
             duration_ms=duration_ms,
-            success_reason=result.success_reason,
+            success_reason_json=success_reason_json,
             context_after=window.flush_context(batch_id=batch_id, trigger_type=trigger_type),
         )
         node.completed_flush_count += 1
@@ -672,8 +631,8 @@ class AggregationExecutor:
 
         The whole batch failed (the transform's verdict), so every buffered
         member shares the one batch reason. The reason is required, scrubbed
-        and WRITTEN BACK onto ``result.reason`` — the processor renders each
-        member's disposition from it — and the DIVERT edge of a named
+        and written back onto ``result.reason``. The processor uses the committed
+        rendering in ``result.recorded_reason``. The DIVERT edge of a named
         ``on_error`` sink is resolved before anything is written, so a missing
         edge refuses without a partial verdict.
 
@@ -691,9 +650,6 @@ class AggregationExecutor:
                 f"Aggregation transform '{transform.name}' returned error but reason is None. "
                 'Use TransformResult.error({"reason": "...", ...}) to create error results.'
             )
-        scrubbed_reason = scrub_transform_error_reason(result.reason)
-        result.reason = scrubbed_reason
-
         on_error = node.settings.on_error
         divert_edge_id: str | None = None
         if on_error != "discard":
@@ -706,17 +662,18 @@ class AggregationExecutor:
                     "in from_plugin_instances()."
                 ) from exc
 
-        guard.complete_aggregation_failure(
+        result.recorded_reason = guard.complete_aggregation_failure(
             batch_id=batch_id,
             coordination_token=ctx.require_coordination_token(),
             aggregation_node_id=str(node_id),
             trigger_type=trigger_type,
             members=tuple((TokenRef(token_id=token.token_id, run_id=self._run_id), token.row_data) for token in buffered_tokens),
-            reason=scrubbed_reason,
+            reason=result.reason,
             destination=on_error,
             divert_edge_id=divert_edge_id,
             duration_ms=duration_ms,
         )
+        result.reason = result.recorded_reason.reason
 
     def _fail_unfinalized_batch(
         self,
@@ -757,13 +714,11 @@ class AggregationExecutor:
                 f"Cleanup error: {cleanup_err}"
             ) from cleanup_err
 
-    def _clear_flush_state(self, *, node_id: NodeID, node: _AggregationNodeState, ctx: PluginContext) -> None:
-        """Clear in-memory and plugin-context flush state."""
+    def _clear_flush_state(self, *, node_id: NodeID, node: _AggregationNodeState) -> None:
+        """Clear the executor's in-memory flush state."""
         self._reset_batch_state(node_id)
         node.tokens.clear()
         node.trigger.reset()
-        ctx.batch_token_ids = None
-        ctx.aggregation_batch = None
 
     def execute_flush(
         self,
@@ -836,8 +791,7 @@ class AggregationExecutor:
             trigger_type=trigger_type,
         )
 
-        batch_input: dict[str, Any] = {"batch_rows": list(snapshot.buffered_rows)}
-        input_hash = stable_hash(batch_input)
+        batch_input = {"batch_rows": [row.to_dict() for row in snapshot.pipeline_rows]}
         step = self._step_resolver(node_id)
 
         # NodeStateGuard guarantees the node state reaches terminal status.
@@ -849,6 +803,7 @@ class AggregationExecutor:
         # re-run (the original flush crashed and wrote a FAILED node_state at
         # the prior attempt) must not collide with audited history (F1).
         batch_token_ids = tuple(token.token_id for token in snapshot.buffered_tokens)
+        window = self._build_flush_window(node=node, batch_size=len(snapshot.pipeline_rows), trigger_type=trigger_type)
         with (
             self._spans.aggregation_span(
                 transform.name,
@@ -864,30 +819,28 @@ class AggregationExecutor:
                 member_token=ctx.require_member_token(),
                 step_index=step,
                 input_data=batch_input,
-                attempt=snapshot.representative_token.resume_attempt_offset,
+                attempt=NodeAttempt.begins_claim(snapshot.representative_token.resume_attempt_offset),
                 resume_checkpoint_id=snapshot.representative_token.resume_checkpoint_id,
                 auto_fail_phase="aggregation_flush",
             ) as guard,
-        ):
-            window = self._build_flush_window(
-                node=node,
-                batch_size=len(snapshot.buffered_rows),
-                trigger_type=trigger_type,
-            )
-            self._prepare_plugin_context(
-                ctx=ctx,
-                guard=guard,
+            plugin_context_scope(
+                ctx,
+                state_id=guard.state_id,
+                operation_id=None,
                 node_id=node_id,
+                token=None,
+                contract=None,
                 batch_token_ids=batch_token_ids,
-                batch_context=window.batch_context(batch_id=batch_id, trigger_type=trigger_type),
-            )
-
+                aggregation_batch=window.batch_context(batch_id=batch_id, trigger_type=trigger_type),
+            ),
+            payload_row_scope(ctx, snapshot.buffered_tokens),
+        ):
             # Track whether the batch was finalized (COMPLETED or FAILED).
             # Used by the outer except to decide whether to fail the batch.
             batch_finalized = False
 
             try:
-                result, duration_ms = self._run_flush_transform(
+                result, success_reason_json, duration_ms = self._run_flush_transform(
                     permit=permit,
                     node_id=node_id,
                     node=node,
@@ -895,7 +848,7 @@ class AggregationExecutor:
                     pipeline_rows=snapshot.pipeline_rows,
                     ctx=ctx,
                     guard=guard,
-                    input_hash=input_hash,
+                    input_hash=guard.state.input_hash,
                 )
 
                 # Complete node state and batch
@@ -906,8 +859,8 @@ class AggregationExecutor:
                         coordination_token=ctx.require_coordination_token(),
                         node_id=node_id,
                         node=node,
-                        transform=transform,
                         result=result,
+                        success_reason_json=success_reason_json,
                         guard=guard,
                         duration_ms=duration_ms,
                         batch_id=batch_id,
@@ -955,13 +908,13 @@ class AggregationExecutor:
                         trigger_type=trigger_type,
                         state_id=guard.state_id,
                     )
-                self._clear_flush_state(node_id=node_id, node=node, ctx=ctx)
+                self._clear_flush_state(node_id=node_id, node=node)
                 raise
 
             # Success cleanup: save batch_id before reset (needed by caller for CONSUMED_IN_BATCH)
             flushed_batch_id = batch_id
 
-            self._clear_flush_state(node_id=node_id, node=node, ctx=ctx)
+            self._clear_flush_state(node_id=node_id, node=node)
 
         return result, list(snapshot.buffered_tokens), flushed_batch_id
 

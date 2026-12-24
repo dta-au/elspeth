@@ -32,10 +32,19 @@ not from this module — that keeps the leaf clean.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from enum import StrEnum
-from typing import Any, Protocol, TypedDict
+from types import MappingProxyType
+from typing import Any, Final, Literal, NotRequired, Protocol, TypedDict, final
+from uuid import UUID
+
+from pydantic import JsonValue
+
+from elspeth.contracts.composer_admission import AdmittedOperation
+from elspeth.contracts.composer_result_origin import ToolResultVariant
+from elspeth.contracts.errors import AuditIntegrityError
 
 
 class PipelineDispatchAuditPayload(TypedDict):
@@ -46,15 +55,95 @@ class PipelineDispatchAuditPayload(TypedDict):
     status: str
     arguments_hash: str
     result_hash: str
+    admission_reference: str
+
+
+CanonicalValidationCode = Literal[
+    "invalid",
+    "invalid_choice",
+    "invalid_type",
+    "invalid_value",
+    "missing",
+    "out_of_bounds",
+    "unexpected",
+    "truncated",
+]
+
+
+class CanonicalValidationDiagnostic(TypedDict):
+    """Value-free diagnostic projected from a rejected Composer argument."""
+
+    loc: list[str]
+    msg: str
+    type: CanonicalValidationCode
+
+
+class ComposerArgErrorPayload(TypedDict):
+    """Model feedback and audit payload for a rejected Composer argument."""
+
+    success: Literal[False]
+    error_code: str
+    error: str
+    validation_errors: NotRequired[list[CanonicalValidationDiagnostic]]
+    repair_instruction: NotRequired[str]
+
+
+MAX_TOOL_ARGUMENT_DIAGNOSTIC_CHARS: Final[int] = 4096
+
+
+class SchemaViolationCode(StrEnum):
+    """Closed code for one S-gate violation (S1 T9).
+
+    Schema and model rules share the fixed-message table in ``audit.py``.
+    The renderer owns ``truncated``, which describes a count of violations.
+    """
+
+    MISSING = "missing"
+    UNEXPECTED = "unexpected"
+    INVALID_CHOICE = "invalid_choice"
+    INVALID_TYPE = "invalid_type"
+    INVALID_VALUE = "invalid_value"
+    OUT_OF_BOUNDS = "out_of_bounds"
+    INVALID = "invalid"
+
+
+SCHEMA_VIOLATION_MAX_LOC_DEPTH: Final[int] = 4
+
+
+@final
+@dataclass(frozen=True, slots=True)
+class SchemaViolation:
+    """One closed S-gate violation: where (``loc``) and what kind (``code``).
+
+    ``loc`` holds only schema-declared property names or the generic
+    ``field``/``item``/``index`` tokens; the S gate never places a
+    model-authored key in it (plan C10). At most four segments.
+    """
+
+    loc: tuple[str, ...]
+    code: SchemaViolationCode
+    remove_root_extras: bool = False
+
+    def __post_init__(self) -> None:
+        if type(self.loc) is not tuple or len(self.loc) > SCHEMA_VIOLATION_MAX_LOC_DEPTH:
+            raise ValueError("SchemaViolation.loc must be a tuple of at most 4 segments")
+        for segment in self.loc:
+            if type(segment) is not str or not segment or len(segment) > MAX_TOOL_ARGUMENT_DIAGNOSTIC_CHARS:
+                raise ValueError("SchemaViolation.loc segments must be non-empty strings")
+        if type(self.code) is not SchemaViolationCode:
+            raise ValueError("SchemaViolation.code must be a SchemaViolationCode")
+        if type(self.remove_root_extras) is not bool or (
+            self.remove_root_extras and (self.loc or self.code is not SchemaViolationCode.UNEXPECTED)
+        ):
+            raise ValueError("Root property repair requires an unexpected root property")
 
 
 class ComposerToolStatus(StrEnum):
     """Outcome of a single composer tool dispatch.
 
-    SUCCESS    — handler completed (the underlying tool may have returned
-                 ``success=False`` semantically; that is still a successful
-                 dispatch — the audit record carries the full result payload
-                 so an auditor can read the semantic outcome).
+    SUCCESS    — the operation completed successfully.
+    FAILED     — the operation completed with a refusal. The result and
+                 its hash are retained, and the revision did not advance.
     ARG_ERROR  — Tier-3 boundary failure. Either ``ToolArgumentError`` was
                  raised by a handler, or pre-dispatch validation rejected
                  the LLM-supplied arguments (JSON decode failure, non-dict
@@ -70,9 +159,66 @@ class ComposerToolStatus(StrEnum):
     """
 
     SUCCESS = "success"
+    FAILED = "failed"
     ARG_ERROR = "arg_error"
     CANCELLED = "cancelled"
     PLUGIN_CRASH = "plugin_crash"
+
+
+_DISPLAY_VARIANTS: Final = MappingProxyType(
+    {
+        (ComposerToolStatus.SUCCESS, True): ToolResultVariant.COMPLETED,
+        (ComposerToolStatus.SUCCESS, False): ToolResultVariant.SUBSTITUTION,
+        (ComposerToolStatus.FAILED, True): ToolResultVariant.COMPLETED,
+        (ComposerToolStatus.ARG_ERROR, True): ToolResultVariant.ARGUMENT_ERROR,
+        (ComposerToolStatus.ARG_ERROR, False): ToolResultVariant.ARGUMENT_ERROR,
+        (ComposerToolStatus.CANCELLED, False): ToolResultVariant.SUBSTITUTION,
+        (ComposerToolStatus.PLUGIN_CRASH, False): ToolResultVariant.SUBSTITUTION,
+    }
+)
+
+
+@dataclass(frozen=True, slots=True)
+class PublicResultVariants:
+    """Attribution shared by public Web invocations and standalone MCP records."""
+
+    canonical: ToolResultVariant | None
+    display: ToolResultVariant
+
+    def require_tags(self, fields: Mapping[str, JsonValue]) -> None:
+        """Require explicit attribution and omit the canonical tag only for a missing result."""
+        for name, expected in (("display_result_variant", self.display), ("result_variant", self.canonical)):
+            if (name in fields) != (expected is not None):
+                raise AuditIntegrityError("Historical tool audit has an invalid stored result variant")
+            if expected is not None:
+                tag = fields[name]
+                if type(tag) is not str or tag != expected.value:
+                    raise AuditIntegrityError("Historical tool audit has an invalid stored result variant")
+
+
+def display_variant_for(status: ComposerToolStatus, has_canonical: bool) -> ToolResultVariant:
+    """Return the display form for a current public invocation."""
+    try:
+        return _DISPLAY_VARIANTS[status, has_canonical]
+    except KeyError as exc:
+        raise AuditIntegrityError("Historical tool audit has an invalid stored result variant combination") from exc
+
+
+def public_result_variants(status: ComposerToolStatus, has_canonical: bool) -> PublicResultVariants:
+    display = display_variant_for(status, has_canonical)
+    return PublicResultVariants(display if has_canonical else None, display)
+
+
+def require_staged_proposal(staged_proposal_id: str | None, status: ComposerToolStatus) -> None:
+    """Only a successful call can have staged a proposal, named by its canonical UUID."""
+    if staged_proposal_id is None:
+        return
+    try:
+        canonical = type(staged_proposal_id) is str and str(UUID(staged_proposal_id)) == staged_proposal_id
+    except ValueError:
+        canonical = False
+    if not canonical or status is not ComposerToolStatus.SUCCESS:
+        raise AuditIntegrityError("Tool invocation has an invalid staged proposal")
 
 
 class ToolArgumentErrorCategory(StrEnum):
@@ -102,6 +248,11 @@ class ToolArgumentErrorCategory(StrEnum):
                             grammar expresses (length, ``not``, ...).
     MODEL_VALIDATION      — the pydantic arguments model rejected them.
 
+    Call stage — the call itself was refused before its arguments were read:
+
+    TOOL_NOT_OFFERED   — the tool was not in the list sent with the request
+                         that this call answers.
+
     Value stage — the arguments were well-formed but not acceptable:
 
     PROMPT_BUDGET                      — advisor prompt-size cap.
@@ -130,6 +281,7 @@ class ToolArgumentErrorCategory(StrEnum):
     RATE_CAP_PER_TERM = "rate_cap_per_term"
     SEMANTIC_RULE = "semantic_rule"
     CREDENTIAL_MATERIAL = "credential_material"
+    TOOL_NOT_OFFERED = "tool_not_offered"
 
 
 @dataclass(frozen=True, slots=True)
@@ -266,6 +418,13 @@ class ComposerToolInvocation:
         facts: a decoded call on the ``none`` dialect has
         ``strict_sent=None`` and a boolean ``wire_conformant``.
 
+    ``staged_proposal_id``
+        The proposal a successful call recorded for approval instead of
+        applying its change; ``None`` on every other call. The later commit
+        of a pipeline proposal reuses the call ID, so this field is what
+        separates the staged call from the executed one. Omitted from
+        :meth:`to_dict` when absent.
+
     Immutability and the cross-field check
     --------------------------------------
     Public fields are scalars, ``StrEnum``, or ``datetime``; the optional
@@ -275,8 +434,9 @@ class ComposerToolInvocation:
     reference; these records have no container to reach through, so
     no freeze guard is defined. ``__post_init__`` exists for the
     status/category cross-field check (an argument rejection must say which
-    closed category rejected it, and no other status may carry one) and for
-    the exact-``bool``-or-``None`` type check on the two wire facts.
+    closed category rejected it, and no other status may carry one), the
+    result binding and unchanged revision required of a completed refusal,
+    and the exact-``bool``-or-``None`` type check on the two wire facts.
     """
 
     tool_call_id: str
@@ -302,8 +462,20 @@ class ComposerToolInvocation:
     wire_conformant: bool | None = None
     private_authoring: PrivateToolAuthoring | None = field(default=None, repr=False)
     private_failure: PrivateFailureFacts | None = field(default=None, repr=False)
+    admission: AdmittedOperation | None = None
+    staged_proposal_id: str | None = None
 
     def __post_init__(self) -> None:
+        require_staged_proposal(self.staged_proposal_id, self.status)
+        if self.admission is not None:
+            if type(self.admission) is not AdmittedOperation:
+                raise TypeError("invocation admission must be an owned operation")
+            if (
+                self.admission.tool_name != self.tool_name
+                or type(self.version_before) is not int
+                or self.admission.scope.version != self.version_before
+            ):
+                raise ValueError("invocation admission names another tool or revision")
         if self.private_failure is not None and type(self.private_failure) is not PrivateFailureFacts:
             raise TypeError("invocation private failure facts must be owned")
         if self.private_authoring is not None:
@@ -319,24 +491,29 @@ class ComposerToolInvocation:
             raise TypeError(f"ComposerToolInvocation.wire_conformant must be bool or None, got {type(self.wire_conformant).__name__}")
         if self.status is ComposerToolStatus.ARG_ERROR and self.error_category is None:
             raise ValueError("ComposerToolInvocation with status ARG_ERROR requires an error_category")
+        if self.status is ComposerToolStatus.FAILED:
+            if self.result_canonical is None or self.result_hash is None:
+                raise ValueError("Failed composer tool invocation requires a result binding")
+            if self.version_after != self.version_before:
+                raise ValueError("Failed composer tool invocation must preserve the revision")
         if self.status is not ComposerToolStatus.ARG_ERROR and self.error_category is not None:
             raise ValueError(f"ComposerToolInvocation with status {self.status.value} must not carry an error_category")
 
     def to_dict(self) -> dict[str, Any]:
-        """JSON-friendly dict for sidecar serialization.
+        """JSON-friendly public fields before storage-specific attribution.
 
         ``started_at``/``finished_at`` are emitted as ISO-8601 strings so
         the dict is directly ``json.dumps``-able. ``status`` becomes its
-        string value. The output shape is the canonical sidecar payload
-        used by standalone-MCP JSONL lines and as input to web-composer
-        invocation-envelope projections. Web storage applies its redaction
-        policy before persisting those envelopes under ``_kind=audit``.
+        string value. The standalone MCP recorder adds result variants
+        before buffering or writing a line. Web storage builds its own
+        redacted, attributed envelope under ``_kind=audit``.
         Compose-loop P4 response rows use a separate projection and do not
         serialize this complete record.
         """
         raw = asdict(self)
         del raw["private_authoring"]
         del raw["private_failure"]
+        del raw["admission"]
         raw["status"] = self.status.value
         raw["error_category"] = self.error_category.value if self.error_category is not None else None
         raw["started_at"] = self.started_at.isoformat()
@@ -344,6 +521,8 @@ class ComposerToolInvocation:
         if self.authority_arguments_canonical is None and self.authority_arguments_hash is None:
             del raw["authority_arguments_canonical"]
             del raw["authority_arguments_hash"]
+        if self.staged_proposal_id is None:
+            del raw["staged_proposal_id"]
         return raw
 
 

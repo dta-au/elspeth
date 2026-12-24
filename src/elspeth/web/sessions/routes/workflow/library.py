@@ -23,6 +23,7 @@ from elspeth.web.coordination.library_authority import (
     LibraryAuthorityRefusal,
     LibraryCompartmentNotConfigured,
     LibraryCurated,
+    LibraryCurationAction,
     LibraryCuratorIsPublisher,
     LibraryEntryAlreadyCurated,
     LibraryEntryNeedsProfileBoundSource,
@@ -39,18 +40,26 @@ from elspeth.web.coordination.library_authority import (
     RepositoryLibraryAuthority,
 )
 from elspeth.web.coordination.lifecycle import SessionOperationLease
-from elspeth.web.coordination.repository import SessionOperationConflictError
+from elspeth.web.coordination.repository import SessionOperationConflictError, SessionOperationRecordDamagedError
 from elspeth.web.credential_guard import require_no_credential_material_in_state
-from elspeth.web.sessions.converters import state_from_record
+from elspeth.web.interpretation_state import refuse_unregistered_stored_decision_reviews
+from elspeth.web.sessions.converters import state_from_committed_record
 from elspeth.web.sessions.creation import create_session_with_cancellation_cleanup
+from elspeth.web.sessions.http_group_reduction import (
+    http_route_template,
+    preserve_http_exception_context,
+    reduce_for_http,
+    route_session_operation,
+)
 from elspeth.web.sessions.protocol import SessionRecord, SessionServiceProtocol
 from elspeth.web.sessions.routes._helpers import _verify_session_ownership
 from elspeth.web.sessions.routes.composer.state import ComposerSeedMetaUpdates, ImportStateYamlRequest
 from elspeth.web.sessions.schemas import CompositionStateResponse
+from elspeth.web.sessions.telemetry import record_import_archive_failed
+from elspeth.web.shareable_reviews.importer import ImportArchiveFailed
 from elspeth.web.validation import reject_credential_material
 
 LibraryView = Literal["accepted", "queue", "mine"]
-LibraryAction = Literal["accepted", "rejected", "deprecated", "recalled"]
 
 
 class LibraryErrorDetail(TypedDict):
@@ -259,7 +268,7 @@ async def _curate(
     entry_id: str,
     curator: UserIdentity,
     note: str | None,
-    action: LibraryAction,
+    action: LibraryCurationAction,
 ) -> LibraryEntryView:
     recorder = _recorder(request)
     authority = _authority(request)
@@ -334,18 +343,29 @@ def create_library_router() -> APIRouter:
                 owner_instance_id=service.session_operation_owner_instance_id,
                 lease_seconds=service.session_operation_lease_seconds,
             )
+        except SessionOperationRecordDamagedError:
+            # Nobody is changing the session: its record is damaged, and the answer says so.
+            raise
         except SessionOperationConflictError as exc:
             raise HTTPException(
                 status_code=409,
                 detail={"error_type": "session_operation_conflict", "detail": "The session is being changed"},
             ) from exc
-        async with lease:
+        async with route_session_operation(
+            lease,
+            method=request.method,
+            route=http_route_template(request),
+        ):
             # The exclusive COMPOSE fence keeps the state current until the
             # exact public projection is stored and its audit callback runs.
             state_record = await service.get_current_state(session.id)
             if state_record is None:
                 raise HTTPException(status_code=404, detail="No composition state exists")
-            state = state_from_record(state_record)
+            state = state_from_committed_record(state_record)
+            # The public payload drops review rows. A head holding a decision
+            # review this release does not register is an earlier release's
+            # session; refuse it before the payload is built or stored.
+            refuse_unregistered_stored_decision_reviews(state)
             try:
                 entry = await run_sync_in_worker(
                     _authority(request).publish,
@@ -494,13 +514,29 @@ def create_library_router() -> APIRouter:
             )
         except BaseException as seed_exc:
             # A failed import must not leave a live, empty session behind.
-            # Preserve the original failure even if cleanup also fails.
+            # Preserve the original failure even if cleanup also fails. A
+            # cancellation or exit raised while archiving propagates unchanged.
             try:
-                await service.archive_session(session.id)
-            except BaseException as archive_exc:
-                raise seed_exc from archive_exc
-            raise
-        _uncacheable(response)
-        return LibraryForkResponse(session_id=session.id, state_id=seeded.id)
+                try:
+                    await service.archive_session(session.id)
+                except Exception as archive_exc:
+                    archive_failure = ImportArchiveFailed(archive_exc)
+                    record_import_archive_failed(
+                        request.app.state.sessions_telemetry,
+                        route=http_route_template(request),
+                        archive_error=archive_failure.archive_error,
+                    )
+                    raise seed_exc from archive_failure
+                raise
+            except BaseExceptionGroup as group:
+                # Only the seeder's group belongs to this presentation step.
+                if group is not seed_exc:
+                    raise
+                seed_group = group
+        else:
+            _uncacheable(response)
+            return LibraryForkResponse(session_id=session.id, state_id=seeded.id)
+        with preserve_http_exception_context(seed_group):
+            raise reduce_for_http(seed_group, method=request.method, route=http_route_template(request))
 
     return router

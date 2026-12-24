@@ -15,12 +15,11 @@ from pydantic import ValidationError as PydanticValidationError
 
 from elspeth.contracts.composer_paths import McpConfiguredRootAuthority
 from elspeth.contracts.plugin_semantics import SemanticEdgeContract, SemanticOutcome, UnknownSemanticPolicy
-from elspeth.contracts.secrets import SecretRefPlacementViolation, SecretScope, WebSecretResolver
+from elspeth.contracts.secrets import AdmittedSecretSites, SecretScope, WebSecretResolver
 from elspeth.contracts.trust_boundary import observation_boundary
 from elspeth.core.secrets import (
     collect_credential_field_violations,
-    collect_disallowed_secret_ref_markers,
-    collect_secret_ref_marker_sites,
+    deferred_secret_names,
     parse_secret_ref_marker,
     secret_env_ref_name,
 )
@@ -70,6 +69,7 @@ from elspeth.web.execution.schemas import (
     ValidationCheckName,
     ValidationError,
 )
+from elspeth.web.execution.secret_sites import SecretSiteRefusal, admit_secret_sites
 from elspeth.web.interpretation_state import (
     INTERPRETATION_REVIEW_PENDING_CODE,
     InterpretationReviewPending,
@@ -81,9 +81,11 @@ from elspeth.web.paths import is_local_path_value, require_mcp_root_context
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
 from elspeth.web.plugin_policy.profiles import OperatorProfileRegistry
 from elspeth.web.plugin_policy.validation import PolicyValidationStage, validate_plugin_policy
-from elspeth.web.secrets.ref_policy import allowed_secret_ref_fields, allowed_secret_ref_fields_text
+from elspeth.web.secrets.ref_policy import (
+    allowed_secret_ref_fields_text,
+)
 from elspeth.web.secrets.service import ScopedSecretResolver
-from elspeth.web.secrets.wiring_policy import SecretWiringPolicy, secret_wiring_authorization_error
+from elspeth.web.secrets.wiring_policy import SecretWiringPolicy
 
 _PLUGIN_POLICY_CHECKS: tuple[tuple[PolicyValidationStage, ValidationCheckName], ...] = (
     ("plugin_enablement", CHECK_PLUGIN_ENABLEMENT),
@@ -235,6 +237,7 @@ def lower_plugin_policy(
         artifact=PolicyLoweredState(
             authored_state=state,
             state=policy_result.executable_state,
+            operator_profile_secret_references=policy_result.operator_profile_secret_references,
             profiled_s3_audit_identities=policy_result.profiled_s3_audit_identities,
             profiled_textract_audit_identities=policy_result.profiled_textract_audit_identities,
             operator_resolved_model_node_ids=operator_resolved_model_node_ids,
@@ -739,8 +742,74 @@ def _secret_ref_exists(
     # Adjudication candidate: nominal admission of an owned dependency; the
     # runtime-checkable Protocol is intentionally not an authority check.
     if not isinstance(secret_service, ScopedSecretResolver):
-        raise TypeError("Scoped secret validation requires the owned ScopedSecretResolver.resolve_scoped dependency")
-    return secret_service.resolve_scoped(user_id, name, scope) is not None
+        raise TypeError("Scoped secret validation requires the owned ScopedSecretResolver.has_ref_scoped dependency")
+    return secret_service.has_ref_scoped(user_id, name, scope)
+
+
+SECRET_REF_OUTSIDE_CREDENTIAL_OPTION = "secret_ref_outside_credential_option"
+SECRET_REF_UNACCOUNTED = "secret_ref_unaccounted"
+SECRET_REF_UNADDRESSABLE = "secret_ref_unaddressable"
+
+
+def _secret_site_refusal_error(refusal: SecretSiteRefusal) -> ValidationError:
+    """One admission refusal as a ledger error: names and positions, never values."""
+    if refusal.kind == "outside_options":
+        return ValidationError(
+            component_id=refusal.component_id,
+            component_type=refusal.component_type,
+            message=(
+                f"{refusal.component_type} '{refusal.component_id}' field '{refusal.field_path}' holds a reference to "
+                f"secret '{refusal.secret_name}'. A secret can be wired only into a plugin's credential option; "
+                "a reference anywhere else is plain text and is never resolved."
+            ),
+            suggestion=(
+                "Remove the secret reference from this field. To give the plugin the secret, use wire_secret_ref on "
+                "one of its credential fields."
+            ),
+            error_code=SECRET_REF_OUTSIDE_CREDENTIAL_OPTION,
+        )
+    if refusal.kind == "unaddressable":
+        return ValidationError(
+            component_id=refusal.component_id,
+            component_type=refusal.component_type,
+            message=(
+                f"{refusal.component_type} '{refusal.component_id}' option '{refusal.field_path}' holds a reference to "
+                f"secret '{refusal.secret_name}' at a position no wiring rule can name: the whole options value, or "
+                "under a key that is not text, contains a dot, or is spelled like a list position such as [0]. The "
+                "secret cannot be wired there."
+            ),
+            suggestion=(
+                "Move the reference to a credential option whose path uses only text keys with no dot and no "
+                "list-position spelling: use wire_secret_ref for a top-level option, or write the "
+                f'{{"secret_ref": "{refusal.secret_name}"}} marker inline in the options for a nested one.'
+            ),
+            error_code=SECRET_REF_UNADDRESSABLE,
+        )
+    return ValidationError(
+        component_id=refusal.component_id,
+        component_type=refusal.component_type,
+        message=(
+            f"{refusal.component_type} '{refusal.component_id}' option '{refusal.field_path}' holds a reference to secret "
+            f"'{refusal.secret_name}' that the pipeline's author did not write there and the operator profile did not bind."
+        ),
+        suggestion="Re-select the operator profile, or remove the secret reference and wire the secret again.",
+        error_code=SECRET_REF_UNACCOUNTED,
+    )
+
+
+def _secret_evidence_without_service(policy: PolicyLoweredState, sites: AdmittedSecretSites | None) -> PhaseReport[SecretValidatedState]:
+    return PhaseReport(
+        artifact=SecretValidatedState(policy=policy, all_secret_refs=(), admitted_secret_sites=sites),
+        checks=(
+            ValidationCheck(
+                name=CHECK_SECRET_REFS,
+                passed=True,
+                detail="No secret service — check skipped",
+                affected_nodes=(),
+                outcome_code=CHECK_OUTCOME_SECRET_REFS_SKIPPED_NO_SERVICE,
+            ),
+        ),
+    )
 
 
 def validate_secret_evidence(
@@ -765,189 +834,177 @@ def validate_secret_evidence(
     """
     state = policy.state
     all_refs: list[tuple[str, SecretScope | None]] = []
-    env_ref_names: set[str] = set()
     fabricated_components: list[tuple[str | None, str | None, list[str]]] = []
-    disallowed_components: list[tuple[str | None, str, str, list[SecretRefPlacementViolation]]] = []
-    unauthorized_components: list[tuple[str | None, str, str, list[tuple[str, str, str]]]] = []
-
-    def _collect_unauthorized(
-        component_id: str | None,
-        component_type: str,
-        plugin_name: str,
-        options: Mapping[str, object],
-    ) -> None:
-        unauthorized_sites = [
-            (site.secret_name, site.field_path, error)
-            for site in collect_secret_ref_marker_sites(options, env_ref_names)
-            if (
-                error := secret_wiring_authorization_error(
-                    secret_wiring_policy,
-                    secret_name=site.secret_name,
-                    component_type=component_type,
-                    plugin=plugin_name,
-                    option_key=site.field_path,
-                )
-            )
-            is not None
-        ]
-        if unauthorized_sites:
-            unauthorized_components.append((component_id, component_type, plugin_name, unauthorized_sites))
 
     if secret_service is not None and user_id is not None:
-        env_ref_names = {item.name for item in secret_service.list_refs(user_id)}
-        for source_name, source in state.sources.items():
-            source_component = _source_policy_component_id(source_name)
-            all_refs.extend(_collect_secret_refs(source.options, env_ref_names))
-            fabricated = collect_credential_field_violations(source.options, env_ref_names)
-            if fabricated:
-                fabricated_components.append((source_component, "source", fabricated))
-            disallowed = collect_disallowed_secret_ref_markers(
-                source.options,
-                env_ref_names,
-                additional_allowed_fields=allowed_secret_ref_fields("source", source.plugin),
-            )
-            if disallowed:
-                disallowed_components.append((source_component, "source", source.plugin, disallowed))
-        for node in state.nodes:
-            all_refs.extend(_collect_secret_refs(node.options, env_ref_names))
-            from elspeth.web.credential_guard import field_mapper_credential_options_projection
+        env_ref_names = frozenset(item.name for item in secret_service.list_refs(user_id))
+    else:
+        env_ref_names = deferred_secret_names()
+        if not env_ref_names:
+            return _secret_evidence_without_service(policy, None)
 
-            fabricated = collect_credential_field_violations(
-                field_mapper_credential_options_projection(node.options)
-                if node.node_type == "transform" and node.plugin == "field_mapper"
-                else node.options,
-                env_ref_names,
-            )
-            if fabricated:
-                fabricated_components.append((node.id, "transform", fabricated))
-            node_plugin = node.plugin or "<unset>"
-            disallowed = collect_disallowed_secret_ref_markers(
-                node.options,
-                env_ref_names,
-                additional_allowed_fields=allowed_secret_ref_fields("transform", node_plugin),
-            )
-            if disallowed:
-                disallowed_components.append((node.id, "transform", node_plugin, disallowed))
-        for output in state.outputs:
-            all_refs.extend(_collect_secret_refs(output.options, env_ref_names))
-            fabricated = collect_credential_field_violations(output.options, env_ref_names)
-            if fabricated:
-                fabricated_components.append((output.name, "sink", fabricated))
-            disallowed = collect_disallowed_secret_ref_markers(
-                output.options,
-                env_ref_names,
-                additional_allowed_fields=allowed_secret_ref_fields("sink", output.plugin),
-            )
-            if disallowed:
-                disallowed_components.append((output.name, "sink", output.plugin, disallowed))
+    # Placement is judged on the lowered state; authorization on the
+    # AUTHORED state only — see the docstring: profile-lowered credential
+    # markers are server-authored and exempt, reported by the lowering
+    # seam rather than inferred. Both, and the admitted sites, come from
+    # the one admission function the frozen-settings sites also call.
+    admission = admit_secret_sites(
+        authored=policy.authored_state,
+        lowered=state,
+        operator_profile_references=policy.operator_profile_secret_references,
+        inventory_names=env_ref_names,
+        secret_wiring_policy=secret_wiring_policy,
+    )
+    if secret_service is None or user_id is None:
+        # Deferred validation judges no wiring here, but an exact ``${NAME}``
+        # is a secret only at a position admission accepts. Where admission
+        # refuses, the text is judged as the literal it is.
+        return _secret_evidence_without_service(policy, None if admission.refused else admission.sites)
 
-        # Authorization walks the AUTHORED state only — see the docstring:
-        # profile-lowered credential markers are server-authored and exempt.
-        authored = policy.authored_state
-        for source_name, source in authored.sources.items():
-            source_component = _source_policy_component_id(source_name)
-            _collect_unauthorized(source_component, "source", source.plugin, source.options)
-        for node in authored.nodes:
-            _collect_unauthorized(node.id, "transform", node.plugin or "<unset>", node.options)
-        for output in authored.outputs:
-            _collect_unauthorized(output.name, "sink", output.plugin, output.options)
+    for source_name, source in state.sources.items():
+        source_component = _source_policy_component_id(source_name)
+        all_refs.extend(_collect_secret_refs(source.options, env_ref_names))
+        fabricated = collect_credential_field_violations(source.options, env_ref_names)
+        if fabricated:
+            fabricated_components.append((source_component, "source", fabricated))
+    for node in state.nodes:
+        all_refs.extend(_collect_secret_refs(node.options, env_ref_names))
+        from elspeth.web.credential_guard import field_mapper_credential_options_projection
 
-        missing_refs = [ref[0] for ref in all_refs if not _secret_ref_exists(secret_service, user_id, ref)]
-        if missing_refs or fabricated_components or disallowed_components or unauthorized_components:
-            detail_parts: list[str] = []
-            errors: list[ValidationError] = []
-            if missing_refs:
-                names = ", ".join(missing_refs)
-                detail_parts.append(f"Missing secret references: {names}")
+        fabricated = collect_credential_field_violations(
+            field_mapper_credential_options_projection(node.options)
+            if node.node_type == "transform" and node.plugin == "field_mapper"
+            else node.options,
+            env_ref_names,
+        )
+        if fabricated:
+            fabricated_components.append((node.id, "transform", fabricated))
+    for output in state.outputs:
+        all_refs.extend(_collect_secret_refs(output.options, env_ref_names))
+        fabricated = collect_credential_field_violations(output.options, env_ref_names)
+        if fabricated:
+            fabricated_components.append((output.name, "sink", fabricated))
+
+    disallowed_components = [(item.component_id, item.component_type, item.plugin, list(item.violations)) for item in admission.disallowed]
+    unauthorized_components: list[tuple[str | None, str, str, list[tuple[str, str, str]]]] = []
+    for item in admission.unauthorized:
+        if unauthorized_components and unauthorized_components[-1][:3] == (item.component_id, item.component_type, item.plugin):
+            unauthorized_components[-1][3].append((item.secret_name, item.field_path, item.denial))
+        else:
+            unauthorized_components.append(
+                (item.component_id, item.component_type, item.plugin, [(item.secret_name, item.field_path, item.denial)])
+            )
+
+    missing_refs = [ref[0] for ref in all_refs if not _secret_ref_exists(secret_service, user_id, ref)]
+    if missing_refs or fabricated_components or admission.refused:
+        detail_parts: list[str] = []
+        errors: list[ValidationError] = []
+        if missing_refs:
+            names = ", ".join(missing_refs)
+            detail_parts.append(f"Missing secret references: {names}")
+            errors.append(
+                ValidationError(
+                    component_id=None,
+                    component_type=None,
+                    message=f"Cannot resolve secret references: {names}",
+                    suggestion="Add the missing secrets via the Secrets panel before executing.",
+                    error_code="missing_secret_ref",
+                )
+            )
+        if fabricated_components:
+            fabricated_summary = ", ".join(f"{component_id}:{','.join(fields)}" for component_id, _type, fields in fabricated_components)
+            detail_parts.append("Literal value in credential field(s): " + fabricated_summary)
+            for component_id, component_type, fields in fabricated_components:
+                fields_text = ", ".join(fields)
                 errors.append(
                     ValidationError(
-                        component_id=None,
-                        component_type=None,
-                        message=f"Cannot resolve secret references: {names}",
-                        suggestion="Add the missing secrets via the Secrets panel before executing.",
-                        error_code="missing_secret_ref",
-                    )
-                )
-            if fabricated_components:
-                fabricated_summary = ", ".join(
-                    f"{component_id}:{','.join(fields)}" for component_id, _type, fields in fabricated_components
-                )
-                detail_parts.append("Literal value in credential field(s): " + fabricated_summary)
-                for component_id, component_type, fields in fabricated_components:
-                    fields_text = ", ".join(fields)
-                    errors.append(
-                        ValidationError(
-                            component_id=component_id,
-                            component_type=component_type,
-                            message=f"Credential field(s) {fields_text} contain a literal value; expected a wired secret reference.",
-                            suggestion=(
-                                "Wire each credential field through the Secrets panel "
-                                "(produces a {secret_ref: NAME} marker) instead of typing "
-                                "the value directly."
-                            ),
-                            error_code="fabricated_secret",
-                        )
-                    )
-            for component_id, component_type, plugin_name, violations in disallowed_components:
-                violation_text = ", ".join(f"{violation.field_path} -> {violation.secret_name}" for violation in violations)
-                allowed_text = allowed_secret_ref_fields_text(component_type, plugin_name)
-                detail_parts.append(f"Disallowed secret_ref for {plugin_name} {component_id}: {violation_text}")
-                errors.extend(
-                    ValidationError(
                         component_id=component_id,
                         component_type=component_type,
-                        message=(
-                            f"Plugin '{plugin_name}' field '{violation.field_path}' contains secret_ref "
-                            f"'{violation.secret_name}', but only credential-bearing fields may carry secret_ref "
-                            f"markers. Allowed credential-bearing fields for this plugin: {allowed_text}."
-                        ),
+                        message=f"Credential field(s) {fields_text} contain a literal value; expected a wired secret reference.",
                         suggestion=(
-                            "Move the secret_ref marker to an actual credential field, or use a literal "
-                            "non-secret value for wire-visible identity/configuration fields."
+                            "Wire each credential field through the Secrets panel "
+                            "(produces a {secret_ref: NAME} marker) instead of typing "
+                            "the value directly."
                         ),
-                        error_code="disallowed_secret_ref",
+                        error_code="fabricated_secret",
                     )
-                    for violation in violations
                 )
-            for component_id, component_type, plugin_name, unauthorized_sites in unauthorized_components:
-                site_text = ", ".join(f"{field_path} -> {secret_name}" for secret_name, field_path, _error in unauthorized_sites)
-                detail_parts.append(f"Unauthorized secret wiring for {plugin_name} {component_id}: {site_text}")
-                errors.extend(
-                    ValidationError(
-                        component_id=component_id,
-                        component_type=component_type,
-                        message=denial,
-                        suggestion=(
-                            "Secret wiring is deny-by-default. Ask the deployment operator to add "
-                            "this exact secret/plugin/option destination to the server-authored "
-                            "secret_wiring_allowlist, or remove the wired secret reference."
-                        ),
-                        error_code="unauthorized_secret_ref",
-                    )
-                    for _secret_name, _field_path, denial in unauthorized_sites
+        for component_id, component_type, plugin_name, violations in disallowed_components:
+            violation_text = ", ".join(f"{violation.field_path} -> {violation.secret_name}" for violation in violations)
+            allowed_text = allowed_secret_ref_fields_text(component_type, plugin_name)
+            detail_parts.append(f"Disallowed secret_ref for {plugin_name} {component_id}: {violation_text}")
+            errors.extend(
+                ValidationError(
+                    component_id=component_id,
+                    component_type=component_type,
+                    message=(
+                        f"Plugin '{plugin_name}' field '{violation.field_path}' contains secret_ref "
+                        f"'{violation.secret_name}', but only credential-bearing fields may carry secret_ref "
+                        f"markers. Allowed credential-bearing fields for this plugin: {allowed_text}."
+                    ),
+                    suggestion=(
+                        "Move the secret_ref marker to an actual credential field, or use a literal "
+                        "non-secret value for wire-visible identity/configuration fields."
+                    ),
+                    error_code="disallowed_secret_ref",
                 )
-            return PhaseFailure(
-                passed_checks=(),
-                failed_check=ValidationCheck(
-                    name=CHECK_SECRET_REFS,
-                    passed=False,
-                    detail="; ".join(detail_parts),
-                    affected_nodes=(),
-                    outcome_code=CHECK_OUTCOME_SECRET_REFS_UNRESOLVED,
-                ),
-                errors=tuple(errors),
-                readiness=_blocked_readiness(code="secret_refs", detail="Secret reference validation failed."),
+                if violation.emitted_reason is None
+                else ValidationError(
+                    component_id=component_id,
+                    component_type=component_type,
+                    message=(
+                        f"Plugin '{plugin_name}' field '{violation.field_path}' contains secret_ref "
+                        f"'{violation.secret_name}' inside an option whose value is written to output "
+                        f"({violation.emitted_reason}). A secret reference cannot be placed in such an "
+                        "option, whatever its own field name."
+                    ),
+                    suggestion=(
+                        "Remove the secret_ref marker from this option and use a literal non-secret value; "
+                        "wire secrets only to the plugin's own credential fields."
+                    ),
+                    error_code="disallowed_secret_ref",
+                )
+                for violation in violations
             )
-        outcome_code = CHECK_OUTCOME_SECRET_REFS_RESOLVED if all_refs else CHECK_OUTCOME_SECRET_REFS_NO_REFS
-        detail = f"All {len(all_refs)} secret reference(s) resolved" if all_refs else "No secret references found"
-    else:
-        outcome_code = CHECK_OUTCOME_SECRET_REFS_SKIPPED_NO_SERVICE
-        detail = "No secret service — check skipped"
+        for component_id, component_type, plugin_name, unauthorized_sites in unauthorized_components:
+            site_text = ", ".join(f"{field_path} -> {secret_name}" for secret_name, field_path, _error in unauthorized_sites)
+            detail_parts.append(f"Unauthorized secret wiring for {plugin_name} {component_id}: {site_text}")
+            errors.extend(
+                ValidationError(
+                    component_id=component_id,
+                    component_type=component_type,
+                    message=denial,
+                    suggestion=(
+                        "Secret wiring is deny-by-default. Ask the deployment operator to add "
+                        "this exact secret/plugin/option destination to the server-authored "
+                        "secret_wiring_allowlist, or remove the wired secret reference."
+                    ),
+                    error_code="unauthorized_secret_ref",
+                )
+                for _secret_name, _field_path, denial in unauthorized_sites
+            )
+        for refusal in admission.refusals:
+            detail_parts.append(f"Secret reference refused for {refusal.component_type} {refusal.component_id}: {refusal.field_path}")
+            errors.append(_secret_site_refusal_error(refusal))
+        return PhaseFailure(
+            passed_checks=(),
+            failed_check=ValidationCheck(
+                name=CHECK_SECRET_REFS,
+                passed=False,
+                detail="; ".join(detail_parts),
+                affected_nodes=(),
+                outcome_code=CHECK_OUTCOME_SECRET_REFS_UNRESOLVED,
+            ),
+            errors=tuple(errors),
+            readiness=_blocked_readiness(code="secret_refs", detail="Secret reference validation failed."),
+        )
+    outcome_code = CHECK_OUTCOME_SECRET_REFS_RESOLVED if all_refs else CHECK_OUTCOME_SECRET_REFS_NO_REFS
+    detail = f"All {len(all_refs)} secret reference(s) resolved" if all_refs else "No secret references found"
     return PhaseReport(
         artifact=SecretValidatedState(
             policy=policy,
             all_secret_refs=tuple(all_refs),
-            env_ref_names=frozenset(env_ref_names),
+            admitted_secret_sites=admission.sites,
         ),
         checks=(ValidationCheck(name=CHECK_SECRET_REFS, passed=True, detail=detail, affected_nodes=(), outcome_code=outcome_code),),
     )

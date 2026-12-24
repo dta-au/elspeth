@@ -26,6 +26,7 @@ from sqlalchemy import insert
 from sqlalchemy.pool import StaticPool
 
 from elspeth.contracts.composer_llm_audit import ComposerLLMCallStatus, ComposerLLMRequestByteSplit
+from elspeth.contracts.composer_messages import ToolResultMessage
 from elspeth.contracts.composer_progress import ComposerProgressEvent
 from elspeth.web.composer import no_tool_policy
 from elspeth.web.composer.advisor_checkpoint import AdvisorCheckpointOwner
@@ -303,14 +304,17 @@ async def test_a_real_reply_stage_refusal_names_the_largest_component_of_the_req
             return decide(**kwargs)
         messages = kwargs["messages"]
         latest_start = latest_round_trip_start(messages)
-        assert latest_start is not None and messages[-1]["role"] == "tool"
+        assert latest_start is not None and messages[-1].role == "tool"
         loop_sizes = message_wire_split(messages, kwargs["tools"]).message_bytes
         largest_other = max(loop_sizes[:latest_start])
         # One row is seven wire bytes in a tool message and eleven once the record is quoted as text:
         # each of its quotes is escaped once there and twice here.
         row_count = (largest_other * 4 // 5) // 7
         # A plain tool result with new content: the original's prompt-guard provenance described other content.
-        messages[-1] = {**stubbed_tool_message(messages[-1]), "content": json.dumps({"rows": ["x"] * row_count})}
+        stub = stubbed_tool_message(messages[-1])
+        messages[-1] = ToolResultMessage(
+            stub.tool_call_id, json.dumps({"rows": ["x"] * row_count}), None, stub.origin, cache_control=stub.cache_control
+        )
         loop_round = sum(message_wire_split(messages, kwargs["tools"]).message_bytes[latest_start:])
         quoted_sizes = message_wire_split(_reply_stage_messages(messages), kwargs["tools"]).message_bytes
         measured.append((loop_round, largest_other, sum(quoted_sizes[latest_start : len(messages)])))
@@ -396,7 +400,7 @@ async def test_reply_stage_resends_size_rejection_without_earlier_turns(
 
     assert turn.reply_stage_calls() == 2
     reply_requests = [messages for messages, tools in zip(scripted.messages, scripted.tools, strict=True) if _is_reply_stage(tools)]
-    assert [_history_in({"messages": request}) for request in reply_requests] == [[row["content"] for row in turn.history], []]
+    assert [_history_in({"messages": request}) for request in reply_requests] == [[row.content for row in turn.history], []]
     assert _REPLY_PROSE in result.assistant_message
     assert turn.refusal_records() == []
 

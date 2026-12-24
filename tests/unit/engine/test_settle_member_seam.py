@@ -93,6 +93,9 @@ class _RecordingCoalesceExecutor:
         self.notified.append((str(coalesce_name), str(fork_group_id), str(lost_branch), str(reason)))
         return None
 
+    def closed_by_failure(self, _coalesce_name: str, _fork_group_id: str) -> bool:
+        return False
+
 
 @pytest.fixture
 def recording_coalesce_executor() -> _RecordingCoalesceExecutor:
@@ -496,6 +499,8 @@ def test_group_bindings_registry_identity_survives_processor_factory_wiring() ->
         clock=None,
         max_workers=None,
         telemetry=None,
+        check_coordination_latch=None,
+        stop_cause=None,
     )
 
     registry = graph.get_group_bindings()
@@ -556,6 +561,7 @@ def test_settle_failed_coalesce_group_out_of_claim_records_drains_releases_then_
         "failure_reason": "select_branch_not_arrived",
         "child_items": child_items,
         "group_failed": True,
+        "already_terminal": frozenset(),
     }
     mark_call = manager.mock_calls[2]
     assert mark_call.args == ("merge", ("tok-a", "tok-b"))

@@ -15,7 +15,6 @@ a real node_state, and record counts match direct DB queries.
 from __future__ import annotations
 
 from collections import defaultdict
-from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -33,20 +32,26 @@ from elspeth.contracts import (
     TerminalPath,
     TriggerType,
 )
-from elspeth.contracts.audit import TokenRef
+from elspeth.contracts.audit import Token, TokenRef
 from elspeth.contracts.call_data import RawCallPayload
-from elspeth.contracts.scheduler import BatchMembershipSpec, BufferedOutcomeSpec
-from elspeth.core.config import GateSettings
+from elspeth.contracts.coordination import CoordinationToken
+from elspeth.contracts.enums import OutputMode
+from elspeth.contracts.scheduler import BatchMembershipSpec, BufferedOutcomeSpec, TokenWorkItem
+from elspeth.contracts.types import AggregationName, SinkName
+from elspeth.core.config import AggregationSettings, GateSettings, SourceSettings, TriggerConfig
+from elspeth.core.dag import ExecutionGraph
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.exporter import LandscapeExporter
 from elspeth.core.landscape.factory import RecorderFactory
 from elspeth.core.landscape.run_coordination_repository import fenced_leader_transaction
+from elspeth.core.landscape.scheduler.payload_codec import serialize_row_payload
 from elspeth.core.payload_store import FilesystemPayloadStore
 from elspeth.engine.orchestrator import Orchestrator, PipelineConfig
+from elspeth.testing import make_row
 from tests.fixtures.base_classes import as_sink, as_source, as_transform
-from tests.fixtures.landscape import claim_test_work_item, leader_coordination_token, make_factory, register_test_node
+from tests.fixtures.passthrough_batch_plugins import PassthroughIdentityBatch
 from tests.fixtures.pipeline import build_fork_pipeline, build_linear_pipeline
-from tests.fixtures.plugins import CollectSink, PassTransform
+from tests.fixtures.plugins import CollectSink, ListSource, PassTransform
 
 # ── Helpers ───────────────────────────────────────────────────────────
 
@@ -99,8 +104,6 @@ def _run_fork_on_db(
     db: LandscapeDB,
     payload_root: Path,
     source_data: list[dict[str, Any]],
-    *,
-    before_complete: Callable[[str], None] | None = None,
 ) -> str:
     """Run a fork pipeline against an existing LandscapeDB and return run_id."""
     payload_store = FilesystemPayloadStore(payload_root)
@@ -130,24 +133,7 @@ def _run_fork_on_db(
         sink_effect_modes=dict.fromkeys(all_sinks, "write"),
     )
 
-    orchestrator = Orchestrator(db)
-    with pytest.MonkeyPatch.context() as patch:
-        if before_complete is not None:
-            initialize = orchestrator._initialize_database_phase
-
-            def initialize_with_seed(*args, **kwargs):
-                factory, run, authority = initialize(*args, **kwargs)
-                complete = factory.run_lifecycle.complete_run
-
-                def complete_with_seed(*complete_args, **complete_kwargs):
-                    before_complete(run.run_id)
-                    return complete(*complete_args, **complete_kwargs)
-
-                patch.setattr(factory.run_lifecycle, "complete_run", complete_with_seed)
-                return factory, run, authority
-
-            patch.setattr(orchestrator, "_initialize_database_phase", initialize_with_seed)
-        result = orchestrator.run(config, graph=graph, payload_store=payload_store)
+    result = Orchestrator(db).run(config, graph=graph, payload_store=payload_store)
     # elspeth-5069612f3c: gate route_to_sink is intentional MOVE
     # (rows_routed_success). Gate-routed-only run -> COMPLETED.
     assert result.status == RunStatus.COMPLETED
@@ -177,40 +163,57 @@ def _one_node_id(factory: RecorderFactory, run_id: str, node_type: NodeType) -> 
     return matches[0]
 
 
-def _seed_exporter_isolation_records(db: LandscapeDB, run_id: str, label: str) -> _SeededAuditIds:
-    """Add exporter record families while the run's registered leader is active."""
-    factory = make_factory(db)
-    authority = leader_coordination_token(factory, run_id)
+def _seed_exporter_isolation_records(
+    db: LandscapeDB,
+    factory: RecorderFactory,
+    authority: CoordinationToken,
+    label: str,
+    sink_node_id: str,
+    aggregation_node_id: str,
+) -> _SeededAuditIds:
+    """Use the active run's payload-bound recorder and leader before finalization."""
+    run_id = authority.run_id
     member = authority.membership
 
     source_node_id = _one_node_id(factory, run_id, NodeType.SOURCE)
-    sink_node_id = _one_node_id(factory, run_id, NodeType.SINK)
-    aggregation_node_id = f"audit-extra-aggregation-{label}"
-    register_test_node(
-        factory.data_flow,
-        run_id,
-        aggregation_node_id,
-        node_type=NodeType.AGGREGATION,
-        plugin_name="audit_extra_aggregation",
-    )
+    gate_node_id = _one_node_id(factory, run_id, NodeType.GATE)
+    seed_row = make_row({"id": label, "value": 80, "seed": label})
 
     row, parent_token = factory.data_flow.create_row_with_token(
         source_node_id,
         coordination_token=authority,
         row_index=10_000,
-        data={"seed": label},
+        data=seed_row.to_dict(),
         source_row_index=10_000,
         ingest_sequence=10_000,
         row_id=f"audit-extra-row-{label}",
         token_id=f"audit-extra-token-{label}",
     )
-    parent_item = claim_test_work_item(factory, member_token=member, token_id=parent_token.token_id, node_id=source_node_id, step_index=90)
+
+    def claim(token: Token, node_id: str, step_index: int) -> TokenWorkItem:
+        assert token.run_id == run_id and token.row_id == row.row_id
+        return factory.scheduler.enqueue_ready_claimed(
+            member_token=member,
+            token_id=token.token_id,
+            row_id=row.row_id,
+            node_id=node_id,
+            step_index=step_index,
+            ingest_sequence=row.ingest_sequence,
+            row_payload_json=serialize_row_payload(seed_row),
+            lease_owner=member.worker_id,
+            lease_seconds=300,
+            lineage_path=token.lineage_path,
+        )
+
+    parent_item = claim(parent_token, gate_node_id, 90)
     child_tokens, _fork_group_id = factory.data_flow.fork_token(
         TokenRef(token_id=parent_token.token_id, run_id=run_id),
         row.row_id,
-        [f"{label}-left", f"{label}-right"],
+        ["true", "false"],
         member_token=member,
         work_item=parent_item,
+        node_id=gate_node_id,
+        row_data=seed_row,
         step_in_pipeline=90,
     )
     factory.scheduler.mark_terminal(member_token=member, work_item_id=parent_item.work_item_id, expected_lease_owner=member.worker_id)
@@ -238,7 +241,7 @@ def _seed_exporter_isolation_records(db: LandscapeDB, run_id: str, label: str) -
         {"seed": label, "stage": "sink"},
         member_token=member,
     )
-    sink_item = claim_test_work_item(factory, member_token=member, token_id=child_token_id, node_id=sink_node_id, step_index=92)
+    sink_item = claim(child_tokens[0], sink_node_id, 92)
     state_call = factory.execution.record_call(
         sink_state.state_id,
         factory.execution.allocate_call_index(sink_state.state_id, member_token=member, work_item=sink_item),
@@ -282,7 +285,7 @@ def _seed_exporter_isolation_records(db: LandscapeDB, run_id: str, label: str) -
     )
 
     batch = factory.execution.create_batch(aggregation_node_id, coordination_token=authority, batch_id=f"audit-extra-batch-{label}")
-    barrier_key = f"aggregation:{aggregation_node_id}"
+    barrier_key = aggregation_node_id
     factory.scheduler.mark_blocked(
         member_token=member,
         work_item_id=sink_item.work_item_id,
@@ -309,12 +312,12 @@ def _seed_exporter_isolation_records(db: LandscapeDB, run_id: str, label: str) -
     )
 
     factory.scheduler.mark_blocked_barrier_terminal(coordination_token=authority, barrier_key=barrier_key, token_ids=[child_token_id])
-    for child in child_tokens:
+    for child, sink_name in zip(child_tokens, ("high_sink", "low_sink"), strict=True):
         factory.data_flow.record_token_outcome_leader(
             ref=TokenRef(token_id=child.token_id, run_id=run_id),
             outcome=TerminalOutcome.SUCCESS,
             path=TerminalPath.DEFAULT_FLOW,
-            sink_name="high_sink",
+            sink_name=sink_name,
             coordination_token=authority,
         )
     with fenced_leader_transaction(db.engine, token=authority, window_seconds=80.0, verb="register_artifact") as conn:
@@ -346,15 +349,71 @@ def _seed_exporter_isolation_records(db: LandscapeDB, run_id: str, label: str) -
 def _run_seeded_fork_on_db(
     db: LandscapeDB, payload_root: Path, source_data: list[dict[str, Any]], *, label: str
 ) -> tuple[str, _SeededAuditIds]:
+    # The scheduler resolves a blocked item against the compiled graph. Give each
+    # run a distinct, real aggregation so its exported node is an isolation probe.
+    source = ListSource(source_data, on_success="primary_out")
+    gate = GateSettings(
+        name="router",
+        input="primary_out",
+        condition="row['value'] > 50",
+        routes={"true": "batch_in", "false": "low_sink"},
+    )
+    batch = PassthroughIdentityBatch({"schema": {"mode": "observed"}})
+    batch.on_success = "high_sink"
+    batch.on_error = "discard"
+    settings = AggregationSettings(
+        name=f"audit_extra_{label}",
+        plugin=batch.name,
+        input="batch_in",
+        on_success=batch.on_success,
+        on_error=batch.on_error,
+        trigger=TriggerConfig(count=1),
+        output_mode=OutputMode.PASSTHROUGH,
+    )
+    sources = {"primary": as_source(source)}
+    sinks = {name: as_sink(CollectSink(name)) for name in ("high_sink", "low_sink")}
+    graph = ExecutionGraph.from_plugin_instances(
+        sources=sources,
+        source_settings_map={"primary": SourceSettings(plugin=source.name, on_success="primary_out")},
+        sinks=sinks,
+        aggregations={settings.name: (as_transform(batch), settings)},
+        gates=[gate],
+    )
+    aggregation_id = graph.get_aggregation_id_map()[AggregationName(settings.name)]
+    batch.node_id = aggregation_id
+    config = PipelineConfig(
+        sources=sources,
+        transforms=[as_transform(batch)],
+        sinks=sinks,
+        gates=[gate],
+        aggregation_settings={aggregation_id: settings},
+        sink_effect_modes=dict.fromkeys(sinks, "write"),
+    )
     seeds: list[_SeededAuditIds] = []
+    orchestrator = Orchestrator(db)
+    with pytest.MonkeyPatch.context() as patch:
+        initialize = orchestrator._initialize_database_phase
 
-    def seed(run_id: str) -> None:
-        assert not seeds, "expected exactly one real finalization"
-        seeds.append(_seed_exporter_isolation_records(db, run_id, label))
+        def initialize_with_seed(*args, **kwargs):
+            factory, run, authority = initialize(*args, **kwargs)
+            complete = factory.run_lifecycle.complete_run
 
-    run_id = _run_fork_on_db(db, payload_root, source_data, before_complete=seed)
+            def complete_with_seed(status: RunStatus, **complete_kwargs):
+                # A failed seed triggers FAILED cleanup, which must never seed again.
+                if status is RunStatus.COMPLETED:
+                    assert not seeds, "expected exactly one real finalization"
+                    sink_id = graph.get_sink_id_map()[SinkName("high_sink")]
+                    seeds.append(_seed_exporter_isolation_records(db, factory, authority, label, sink_id, aggregation_id))
+                return complete(status, **complete_kwargs)
+
+            patch.setattr(factory.run_lifecycle, "complete_run", complete_with_seed)
+            return factory, run, authority
+
+        patch.setattr(orchestrator, "_initialize_database_phase", initialize_with_seed)
+        result = orchestrator.run(config, graph=graph, payload_store=FilesystemPayloadStore(payload_root))
+    assert result.status == RunStatus.COMPLETED
     assert len(seeds) == 1
-    return run_id, seeds[0]
+    return result.run_id, seeds[0]
 
 
 def _exported_ids(grouped: dict[str, list[dict[str, Any]]], record_type: str, id_field: str) -> set[str]:
@@ -587,9 +646,11 @@ class TestExporterBatchQueryIntegrity:
         """A multi-run export must contain only records owned by the requested run."""
         db = LandscapeDB(f"sqlite:///{tmp_path}/audit.db")
         try:
+            # Both runs share the Landscape's registered payload root.
+            payload_root = tmp_path / "payloads"
             target_run_id, target_seed = _run_seeded_fork_on_db(
                 db,
-                tmp_path / "payloads-target",
+                payload_root,
                 [
                     {"id": "target-high", "value": 80},
                     {"id": "target-low", "value": 20},
@@ -598,7 +659,7 @@ class TestExporterBatchQueryIntegrity:
             )
             sibling_run_id, sibling_seed = _run_seeded_fork_on_db(
                 db,
-                tmp_path / "payloads-sibling",
+                payload_root,
                 [
                     {"id": "sibling-high", "value": 90},
                     {"id": "sibling-low", "value": 10},

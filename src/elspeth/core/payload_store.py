@@ -14,11 +14,15 @@ import os
 import re
 import secrets
 import stat
+from io import BytesIO
 from pathlib import Path
-from typing import overload
+from typing import TYPE_CHECKING, Self, overload
 
 import elspeth.contracts.payload_store as payload_contracts
 from elspeth.contracts.payload_store import PayloadNotFoundError
+
+if TYPE_CHECKING:
+    from elspeth.contracts.payload_identity import PayloadBinding
 
 __all__ = ["FilesystemPayloadStore"]
 
@@ -65,6 +69,32 @@ class FilesystemPayloadStore:
         if not existed:
             os.chmod(self.base_path, 0o700)
         self._validate_store_directory(self.base_path)
+
+    @classmethod
+    def open_existing(cls, binding: "PayloadBinding") -> Self:
+        """Open the existing root as a locator for a bound run.
+
+        Only the provisioner may create this root. Verify its identity on
+        the opened directory itself. Run admission still has to recheck
+        the Landscape registration before acquiring any payloads.
+        """
+        from elspeth.contracts.payload_identity import PayloadBinding
+        from elspeth.core.payload_ledger.binding import PayloadBindingError
+        from elspeth.core.payload_ledger.liveness import _verify_identity
+
+        if not isinstance(binding, PayloadBinding) or not isinstance(binding.root, Path) or not binding.root.is_absolute():
+            raise PayloadBindingError("Expected an existing payload root binding")
+        store = cls.__new__(cls)
+        store.base_path = binding.root
+        try:
+            fd = store._open_validated_directory(binding.root)
+        except (OSError, ValueError) as exc:
+            raise PayloadBindingError("Cannot open the registered payload directory. Check the configured root and permissions.") from exc
+        try:
+            _verify_identity(fd, binding)
+        finally:
+            os.close(fd)
+        return store
 
     def _validate_store_directory(self, directory: Path) -> Path:
         """Validate a payload-store directory before using it for filesystem IO."""
@@ -138,11 +168,18 @@ class FilesystemPayloadStore:
         except OSError as exc:
             raise ValueError(f"Invalid payload store file: cannot open {filename}") from exc
 
-        with os.fdopen(file_fd, "rb", closefd=True) as fd:
-            content = fd.read(max_bytes + 1) if max_bytes is not None else fd.read()
-        if max_bytes is not None and len(content) > max_bytes:
-            return None
-        return content
+        # Avoid reading past a bounded request into a file object's buffer.
+        with os.fdopen(file_fd, "rb", buffering=0 if max_bytes is not None else -1, closefd=True) as fd:
+            if max_bytes is None:
+                return fd.read()
+            # A storage limit may dwarf the actual file. Request only small
+            # chunks and stop at the first byte beyond the accepted length.
+            buffer = BytesIO()
+            while chunk := fd.read(min(64 * 1024, max_bytes + 1 - buffer.tell())):
+                if buffer.tell() + len(chunk) > max_bytes:
+                    return None
+                buffer.write(chunk)
+            return buffer.getvalue()
 
     def _payload_file_exists(self, dir_fd: int, filename: str) -> bool:
         """Check for a payload file without following a symlink."""

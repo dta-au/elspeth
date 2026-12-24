@@ -22,17 +22,38 @@ catalogue ``_VALIDATION_GUIDANCE_BY_CODE`` is a subset.
 
 from __future__ import annotations
 
-from typing import Final, get_args
+from types import MappingProxyType
+from typing import Final
 
-from elspeth.contracts.blobs_inline import BlobInlineValidationCategory
 from elspeth.contracts.composer_audit import ToolArgumentErrorCategory
+from elspeth.contracts.composer_planner_audit import ComposerPlannerCode
 from elspeth.web.plugin_policy.models import PluginUnavailableReason
+
+REQUIRED_CONTROL_COVERAGE_CODE: Final[str] = "required_control_coverage"
+
+
+def required_control_repair(plugin: str | None = None) -> str:
+    """The one repair sentence shared by the authoring aids and the explain fact."""
+    name = repr(plugin) if plugin is not None else "<the selected control plugin>"
+    return (
+        "Add the control yourself, before or in the same edit as the LLM step it protects "
+        "(one set_pipeline can carry both). "
+        f"For its configuration and field scope, call get_plugin_schema(plugin_type='transform', name={name})."
+    )
+
+
+REQUIRED_CONTROL_REPAIR: Final[str] = required_control_repair()
+
+# Every planner-facing text that mentions the control mode states this one
+# fact and nothing more: the mode comes from operator configuration and no
+# composer action can change it.
+REQUIRED_CONTROL_MODE_FACT: Final[str] = "the control mode is an operator setting and the composer cannot change it."
 
 _EMITTED_VALIDATION_ERROR_CODES: Final[frozenset[str]] = frozenset(
     {
-        "BLOB_QUOTA_EXCEEDED",
-        "DISCOVERY_NO_GAIN",
-        "TERMINAL_CALL_NOT_ALONE",
+        "blob_quota_exceeded",
+        ComposerPlannerCode.DISCOVERY_NO_GAIN.value,
+        "terminal_call_not_alone",
         "advisor_signoff_blocked",
         "aggregation_expected_output_count_mode_invalid",
         "aggregation_missing_on_error",
@@ -49,8 +70,8 @@ _EMITTED_VALIDATION_ERROR_CODES: Final[frozenset[str]] = frozenset(
         "batch_dependency_refused",
         "batch_value_field_not_numeric",
         "blob_content_size_limit",
-        "blob_substring_not_supported",
         "bound_region_aggregation_invalid",
+        "checkpoint_ineligible",
         "bound_region_sink_inside",
         "canonical_schema",
         "coalesce_best_effort_requires_timeout",
@@ -73,12 +94,15 @@ _EMITTED_VALIDATION_ERROR_CODES: Final[frozenset[str]] = frozenset(
         "collector_has_trigger_invalid",
         "collector_missing_plugin",
         "collector_missing_scope",
+        "collector_nested_output_invalid",
         "collector_on_success_dangling",
         "collector_plugin_not_batch_aware",
         "collector_scope_policy_invalid",
+        "connection_label_invalid",
         "connection_sink_name_overlap",
         "contract_config_invalid",
         "contract_probe_deferred",
+        "contract_probe_failed",
         "credential_material_rejected",
         "credential_literal_forbidden",
         "deferred_intent_claim",
@@ -121,6 +145,7 @@ _EMITTED_VALIDATION_ERROR_CODES: Final[frozenset[str]] = frozenset(
         "gate_routes_empty",
         "interpretation_requirements_invalid",
         "interpretation_slot",
+        "interpretation_review_blocked",
         "interpretation_review_contract_unsatisfied",
         "interpretation_review_draft_malformed",
         "interpretation_review_orphaned",
@@ -234,11 +259,14 @@ _EMITTED_VALIDATION_ERROR_CODES: Final[frozenset[str]] = frozenset(
         "source_blob_review_required",
         "source_blob_unavailable",
         "proposal_resource_unavailable",
+        "proposal_tool_not_eligible",
         "proposal_blob_reference_malformed",
         "source_name_invalid",
         "source_not_found",
+        "source_still_referenced",
         "source_data_contract_required",
         "source_on_success_dangling",
+        "source_options_file_mismatch",
         "source_path_policy_invalid",
         "splice_validation_failed",
         "splice_derivation_conflict",
@@ -293,6 +321,16 @@ _EMITTED_POLICY_AND_EXECUTION_ERROR_CODES: Final[frozenset[str]] = frozenset(
         # Materialization's bound on the resolved configuration's text
         # (web/execution/_rendered_pipeline_yaml.py).
         "resolved_pipeline_config_oversized",
+        # Graph build refusals (core/dag/models.py GraphErrorCode).
+        "outputs_share_write_target",
+        # Plugin construction refusals (web/execution/_validation_runtime.py).
+        "runtime_plugin_instantiation_failed",
+        "runtime_plugin_placement_invalid",
+        # Secret-site admission refusals (web/execution/_validation_authoring.py);
+        # secret_ref_unaddressable also from wire_secret_ref (web/composer/tools/secrets.py).
+        "secret_ref_outside_credential_option",
+        "secret_ref_unaccounted",
+        "secret_ref_unaddressable",
         "source_data_contract_analysis_limit_exceeded",
         "state_shape_materialization",
         "unauthorized_secret_ref",
@@ -326,23 +364,197 @@ _EMITTED_POLICY_AND_EXECUTION_ERROR_CODES: Final[frozenset[str]] = frozenset(
     }
 )
 
+# Argument codes describe an actionable refusal. The audit category records
+# the stage that refused it. Only the schema gate splits a code by keyword.
+ARGUMENT_CATEGORY_BY_CODE: Final = MappingProxyType(
+    {
+        "invalid_metadata_name": ToolArgumentErrorCategory.MODEL_VALIDATION,
+        "invalid_wire_envelope": ToolArgumentErrorCategory.WIRE_ENVELOPE,
+        "wire_not_object": ToolArgumentErrorCategory.WIRE_NOT_OBJECT,
+        "argument_canonicalization_failed": ToolArgumentErrorCategory.CANONICALIZATION,
+        "model_validation": ToolArgumentErrorCategory.MODEL_VALIDATION,
+        "prompt_budget": ToolArgumentErrorCategory.PROMPT_BUDGET,
+        "semantic_rule": ToolArgumentErrorCategory.SEMANTIC_RULE,
+        "discovery_only": ToolArgumentErrorCategory.DISCOVERY_ONLY,
+        "duplicate_resolved_interpretation": ToolArgumentErrorCategory.DUPLICATE_RESOLVED_INTERPRETATION,
+        "rate_cap_per_session_day": ToolArgumentErrorCategory.RATE_CAP_PER_SESSION_DAY,
+        "rate_cap_per_term": ToolArgumentErrorCategory.RATE_CAP_PER_TERM,
+        "tool_not_offered": ToolArgumentErrorCategory.TOOL_NOT_OFFERED,
+    }
+)
+TOOL_ARGUMENT_ERROR_CODES: Final = frozenset({"schema_validation", *ARGUMENT_CATEGORY_BY_CODE})
+
 REGISTERED_ERROR_CODES: Final[frozenset[str]] = frozenset(
     {
         *_EMITTED_VALIDATION_ERROR_CODES,
         *_EMITTED_POLICY_AND_EXECUTION_ERROR_CODES,
-        # Inline-blob validation builds its code from the closed category.
-        *(f"{category}_inline_blob_content" for category in get_args(BlobInlineValidationCategory) if category != "not_text"),
-        # The closed ``ToolArgumentError.code`` values, forwarded as
-        # ``error_code`` by planner and discovery argument feedback.
-        "DISCOVERY_ONLY",
-        "DUPLICATE_RESOLVED_INTERPRETATION",
-        "RATE_CAP_PER_SESSION_DAY",
-        "RATE_CAP_PER_TERM",
-        "SCHEMA_VALIDATION",
+        # Explicit admission for the codes derived by inline-blob validation.
+        "missing_inline_blob_content",
+        "oversized_inline_blob_content",
+        "not_ready_inline_blob_content",
+        "hash_mismatch_inline_blob_content",
+        "malformed_inline_blob_content",
+        *TOOL_ARGUMENT_ERROR_CODES,
+        "unfilled_placeholder_option",
         # Plugin-policy rejections carry the unavailability reason as their code.
         *(reason.value for reason in PluginUnavailableReason),
-        # Argument-rejection categories are the pipeline planner's rejection
-        # codes and the planner-facing argument-error code.
+        # The planner and audit readers also recognize the category vocabulary.
         *(category.value for category in ToolArgumentErrorCategory),
+    }
+)
+
+# Retained names without a live emitting arm. Keep them registered for audit
+# readers without promising a current diagnosis for them.
+NON_EMITTING_REGISTERED_ERROR_CODES: Final[frozenset[str]] = frozenset(
+    {
+        ComposerPlannerCode.DISCOVERY_NO_GAIN.value,  # Planner enum and reader only.
+        "deferred_intent_claim",  # Planner information classifier only.
+        "node_options_invalid",  # Exact-edit fallback cannot win over the patch handler's coded refusals.
+        "surface_projection_unavailable",  # Registry only.
+        "unfilled_placeholder_option",  # Plugin config validation reports this typed reason.
+    }
+)
+
+# Opt-in factual diagnoses for exact requests. The response already has its
+# own instance-specific detail and these diagnoses supply no inline recipe.
+EXACT_VALIDATION_EXPLANATION_FACTS: Final = MappingProxyType(
+    {
+        # Planner, tool batch and advisor feedback.
+        "terminal_call_not_alone": "A terminal pipeline proposal was batched with other tool calls. No call in that turn ran.",
+        "advisor_signoff_blocked": "Required advisor sign-off has not been established for this pipeline.",
+        "approval_batch_not_atomic": "An explicit-approval batch contains multiple calls for staging composition proposals.",
+        "approval_proposal_pending": "A composition proposal is already awaiting explicit approval.",
+        "argument_error": "The tool call's arguments did not meet a requirement for the requested operation.",
+        "canonical_schema": "The proposed pipeline did not match the canonical authoring schema.",
+        "inspect_after_uncheckpointed_mutation": "Prompt target inspection was requested after a mutation in the same tool batch, before the next checkpoint.",
+        "interpretation_review_blocked": "An interpretation review was requested while runtime preflight still had errors. No review card was created.",
+        "interpretation_review_orphaned": "A pending interpretation site has no matching review event the user can resolve.",
+        "interpretation_review_pending": "An interpretation review still needs a user decision before execution.",
+        "proof_repair_exhausted": "Source or graph proof still had blocking findings when the proof-repair budget was exhausted.",
+        "proposal_blob_reference_malformed": "The proposal contains a malformed blob reference.",
+        "proposal_resource_unavailable": "A resource required by the proposal could not be admitted.",
+        "proposal_tool_not_eligible": "The stored proposal's tool is never staged for approval, so accepting it was refused and the proposal was rejected. Nothing ran.",
+        "validation_error": "Validation rejected the proposed configuration. This umbrella code does not identify the failed rule.",
+        # CompositionState graph and plugin contract validation.
+        "coalesce_timeout_invalid": "When set, a coalesce timeout must be a finite positive number.",
+        "contract_probe_deferred": "Checking this field contract requires file content. The check is deferred to runtime preflight.",
+        "edge_route_mismatch": "The explicit sink edge disagrees with the runtime route declared by its source or node.",
+        "failsink_chain": "An output named as a write-failure destination must itself use discard for write failures.",
+        "failsink_ineligible_plugin": "The output named as a write-failure destination does not use an eligible failsink plugin.",
+        "failsink_self_reference": "An output names itself as its write-failure destination.",
+        "failsink_unknown_output": "The write-failure destination is not a configured output.",
+        "fork_branch_declared_by_multiple_gates": "More than one gate declares the same fork branch name. The names must be globally unique.",
+        "gate_fork_route_without_fork_to": "A gate route targets fork but the gate has no declared fork branches.",
+        "gate_fork_to_empty": "The gate explicitly declares an empty fork_to list, which is not a valid fork declaration.",
+        "gate_fork_to_without_fork_route": "A gate declares fork branches but none of its routes targets fork.",
+        "gate_route_target_unknown": "A gate route points to neither a configured sink nor a known connection.",
+        "gate_routes_empty": "The gate's routes mapping has no entries.",
+        "source_still_referenced": "Repoint or remove every edge from the named source before clearing it.",
+        "node_timeout_unsupported": "This node type does not accept timeout_seconds.",
+        "pipeline_collection_cap_exceeded": "A pipeline collection or a gate route or branch list exceeds its runtime size limit.",
+        "transform_missing_plugin": "The transform does not name a plugin. A transform requires its intended plugin in the plugin field.",
+        "transform_string_input_field_type_incompatible": "A transform needs a string input field, but the upstream contract declares it as neither str nor any.",
+        "transform_unexpected_condition": "A transform declares condition, which is not a transform field.",
+        "transform_unexpected_routes": "A transform declares routes, which is not a transform field.",
+        "value_transform_result_type_incompatible": "The value_transform expression result type conflicts with the declared type of its output field.",
+        "web_scrape_auth_unavailable": "The node configures authenticated web_scrape, which is unavailable.",
+        # Mutation, inspection, editing and blob tools.
+        "blob_bound_delete": "The blob cannot be deleted because the current composition references it.",
+        "blob_bound_update": "The blob cannot be updated in place because the current composition references it.",
+        "blob_content_size_limit": "The requested blob content exceeds the read size limit.",
+        "credential_material_rejected": "The operation refused content identified as disallowed credential material.",
+        "duplicate_component_identity": "Changes-only inspection requires unique component identities, but the compared composition states do not meet that requirement.",
+        "edit_too_large": "The combined old and replacement fragments exceed the exact-edit byte limit.",
+        "edited_text_too_large": "Applying the exact edits would exceed the result text byte limit.",
+        "empty_old": "An old substring in the exact-edit request is empty.",
+        "inline_blob_field_path_invalid": "The inline blob binding did not meet the requirements for the selected option path or prompt field.",
+        "inline_blob_id_invalid": "The inline blob selector did not meet the UUID format requirement.",
+        "inline_blob_missing": "The inline blob was not found in the current session.",
+        "inline_blob_not_ready": "The inline blob is not ready to bind.",
+        "inline_blob_not_text": "The inline content binding requires a supported text file or text MIME type.",
+        "inline_blob_session_required": "The inline blob operation requires session context.",
+        "inspection_response_too_large": "The inspection response, including diagnostics, cannot fit within the response byte budget.",
+        "interpretation_slot": "The selected prompt part is an interpretation slot, not editable prompt text.",
+        "invalid_arguments": "The arguments were rejected by the exact-edit or prompt-target inspection contract.",
+        "invalid_target_text": "The selected prompt text cannot be encoded as UTF-8 or exceeds the exact-edit target text byte limit.",
+        "invalid_utf8": "An edit fragment cannot be represented as valid UTF-8.",
+        "part_invalid": "The selected prompt part is not a valid prompt-part object.",
+        "part_not_found": "The prompt has no structured parts or none at the selected index.",
+        "prompt_template_parts_required": "The operation did not meet the structured-part requirements of the affected prompt.",
+        "round_trip_unavailable": "The composition cannot be represented losslessly as set_pipeline arguments.",
+        "substring_not_found": "An old substring matched no text at its edit step.",
+        "substring_not_unique": "A single replacement matched the old substring at more than one location.",
+        "target_changed": "The current composition revision is unavailable or does not match the submitted revision, or the target text hash does not match.",
+        "unsupported_target": "The selected target is not an editable text field of an LLM prompt.",
+        # Runtime preflight, session validation and deployment plugin policy.
+        "aws_s3_source_profile_required": "This surface requires an operator-configured S3 source profile for the requested source.",
+        "empty_pipeline": "Runtime validation received an empty pipeline.",
+        "fabricated_secret": "A credential-bearing option contains text that was refused as a literal credential.",
+        "hash_mismatch_inline_blob_content": "The inline blob content does not match the pinned hash.",
+        "import_prompt_file_unverified": "The import could not verify a file-backed prompt binding.",
+        "interpretation_review_drift": "Interpretation review integrity could not be established. A reviewed value or its evidence is missing, invalid, or inconsistent.",
+        "llm_base_url_not_allowed": "An explicit LLM base_url is not permitted for this pipeline under the provider endpoint policy.",
+        "llm_tracing_not_allowed": "The author-supplied LLM tracing configuration is not permitted. Tracing is operator-controlled.",
+        "malformed_inline_blob_content": "The inline content reference is malformed, or its file content cannot be decoded with the binding's encoding.",
+        "missing_inline_blob_content": "The inline blob or its stored content was not found.",
+        "missing_sink": "Runtime settings require a sink and none is configured.",
+        "missing_source": "Runtime settings require a source and none is configured.",
+        "not_ready_inline_blob_content": "The inline blob content was not ready or could not be read and verified for validation.",
+        "oversized_inline_blob_content": "Inline blob content exceeds a per-binding or aggregate size limit.",
+        "power_automate_origin_not_allowed": "Power Automate has no authorized destination origin configured.",
+        "profile_alias_used_as_bucket": "A Textract document location uses an operator profile alias as its bucket name or bucket field.",
+        "prompt_file_too_large": "The prompt file or requested save exceeds an applicable template, file or session storage limit.",
+        "required_control_coverage": (
+            "Validation could not establish that a required control covers the necessary paths and fields. " + REQUIRED_CONTROL_REPAIR
+        ),
+        "required_control_unavailable": "The deployment has no available implementation for a required control.",
+        "resolved_pipeline_config_oversized": "The resolved pipeline configuration exceeds the rendered text size limit.",
+        "runtime_preflight_failed": "Runtime preflight failed to complete and returned no validation result.",
+        "runtime_plugin_instantiation_failed": "A configured step could not be constructed during runtime validation. The run is blocked until that step's configuration, a stored secret value it uses, or a deployment setting is corrected.",
+        "runtime_plugin_placement_invalid": "A step's plugin cannot run in that step's node kind, or with its trigger or output mode. The message names the step and the plugin and states what the placement requires.",
+        "runtime_preflight_not_run": "Runtime-equivalent preflight did not run, so this result does not establish execution readiness.",
+        "secret_ref_outside_credential_option": "A secret reference sits outside every plugin's options, for example in a condition, a route, an edge or pipeline metadata, where it is never resolved.",
+        "secret_ref_unaccounted": "A secret reference sits at an option position that neither the pipeline's author wrote nor the selected operator profile binds.",
+        "secret_ref_unaddressable": "A secret reference is placed, or asked to be wired, where no wiring rule can name it: the whole options value, or under a key that is not text, contains a dot, or is spelled like a list position.",
+        "source_data_contract_analysis_limit_exceeded": "Source data contract analysis exceeded its bounded proof budget.",
+        "state_shape_materialization": "The composition could not be lowered to runtime YAML because of a missing or invalid node setting or an unknown node type.",
+        "web_fetch_private_network_not_allowed": "An HTTP-fetch transform requests private-network access that web execution does not permit.",
+        "web_fetch_resource_config_invalid": "An HTTP-fetch transform's resource options have an invalid shape or value type.",
+        "web_fetch_resource_limit_exceeded": "An HTTP-fetch transform sets a resource limit above the fixed web-execution maximum.",
+        "web_scrape_private_network_not_allowed": "The deployment does not allow authoring private-network access for web_scrape.",
+        # Preview's bounded source proof.
+        "aggregation_numeric_value_field_type_mismatch_against_source_schema": "A plugin's numeric value_field receives strings unchanged from an observed-mode CSV source.",
+        "csv_duplicate_headers": "The CSV header row or declared columns repeat an identical value before normalization.",
+        "csv_fixed_schema_omits_observed_columns": "A fixed source schema omits observed fields and the configured validation failure route discards those rows.",
+        "csv_source_blob_header_mismatch": "The bound CSV header has no matching column for a required field, and the source discards rows that fail validation.",
+        "csv_source_field_resolution_error": "CSV inspection, header normalization, or field mapping failed, or the source schema declaration could not be parsed.",
+        "declared_input_type_mismatch_against_source_schema": "A transform or output declares a concrete non-string type for a field that flows unchanged from an observed-mode CSV source.",
+        "gate_expression_preview_memory_exhaustion": "Evaluating the gate expression during source preview exhausted its memory budget.",
+        "gate_expression_type_mismatch_against_source_schema": "The gate condition raised an evaluation error on a sampled row from an observed-mode CSV source.",
+        "gate_expression_unbounded_string_amplification": "The gate expression can amplify a source string without a provable bound.",
+        "source_inspection_failed": "Preview could not complete the required source inspection or source-backed proof.",
+        "text_source_url_without_web_scrape": "A text source supplies URL text, but no compatible downstream fetch step reads the URLs' contents.",
+        # Closed argument codes and their distinct audit category values.
+        "schema_validation": "The tool arguments did not pass the tool's declared schema.",
+        "invalid_metadata_name": "The metadata patch must supply a nonblank name when the name is present.",
+        "invalid_wire_envelope": "The tool arguments do not use the required wrapper or empty-argument marker.",
+        "argument_canonicalization_failed": "The supplied arguments could not be represented as canonical JSON.",
+        ToolArgumentErrorCategory.CANONICALIZATION.value: "The tool arguments could not be represented as canonical JSON.",
+        ToolArgumentErrorCategory.CREDENTIAL_MATERIAL.value: "The credential material check refused the tool arguments before the handler ran.",
+        ToolArgumentErrorCategory.DISCOVERY_ONLY.value: "A discovery-only path was asked to run a tool it does not declare as read-only discovery.",
+        ToolArgumentErrorCategory.DUPLICATE_RESOLVED_INTERPRETATION.value: "The requested interpretation already has a resolved review.",
+        ToolArgumentErrorCategory.MISSING_REQUIRED_PATH.value: "The tool arguments omit a field or nested path required by the schema.",
+        ToolArgumentErrorCategory.MODEL_VALIDATION.value: "The tool's typed argument model rejected the arguments, or cannot_complete was batched with other calls.",
+        ToolArgumentErrorCategory.PROMPT_BUDGET.value: "The advisor request exceeded its prompt size budget.",
+        ToolArgumentErrorCategory.RATE_CAP_PER_SESSION_DAY.value: "The session reached its daily interpretation request limit.",
+        ToolArgumentErrorCategory.RATE_CAP_PER_TERM.value: "The term reached its interpretation request limit.",
+        ToolArgumentErrorCategory.SCHEMA_BOUND.value: "The tool arguments failed a schema constraint outside the wire schema's supported keyword set.",
+        ToolArgumentErrorCategory.SCHEMA_SHAPE.value: "The tool arguments failed a schema constraint that the wire schema can express.",
+        ToolArgumentErrorCategory.SEMANTIC_RULE.value: "The tool arguments were not acceptable under a semantic rule for this operation.",
+        ToolArgumentErrorCategory.TOOL_NOT_OFFERED.value: "The call names a tool that was not in the list sent with its request.",
+        ToolArgumentErrorCategory.WIRE_ENVELOPE.value: "The tool-call argument envelope is malformed.",
+        ToolArgumentErrorCategory.WIRE_JSON_BOUNDS.value: "The tool-call JSON exceeds a bounded decoder limit.",
+        ToolArgumentErrorCategory.WIRE_JSON_INVALID.value: "The supplied tool-call argument text is not valid JSON.",
+        ToolArgumentErrorCategory.WIRE_NOT_OBJECT.value: "The arguments decoded as JSON but not as an object.",
     }
 )

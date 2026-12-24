@@ -19,15 +19,14 @@ import structlog
 
 import elspeth.contracts.errors as contract_errors
 from elspeth.contracts import BatchTransformProtocol, PipelineRow, TokenInfo
-from elspeth.contracts.audit import TokenRef
+from elspeth.contracts.audit import NodeAttempt, TokenRef
 from elspeth.contracts.coordination import CoordinationToken
+from elspeth.contracts.engine import CollectorArrival
 from elspeth.contracts.enums import (
     CollectorGroupFailureReason,
     FrameKind,
     GroupSettlementReason,
     NodeStateStatus,
-    TerminalOutcome,
-    TerminalPath,
 )
 from elspeth.contracts.errors import (
     AuditIntegrityError,
@@ -38,15 +37,14 @@ from elspeth.contracts.errors import (
 )
 from elspeth.contracts.identity import innermost_own_frame
 from elspeth.contracts.node_state_context import SerializedCompletionMetadata
-from elspeth.contracts.plugin_context import PluginContext
+from elspeth.contracts.plugin_context import PluginContext, plugin_context_scope
 from elspeth.contracts.scheduler import TokenWorkItem
-from elspeth.contracts.secret_scrub import scrub_text_for_audit, scrub_transform_error_reason
 from elspeth.contracts.types import NodeID, StepResolver
 from elspeth.core.canonical import stable_hash
 from elspeth.core.config import CollectorSettings, ScopeSettings
 from elspeth.core.landscape.collector_group_failure_holds import collector_group_failure_hold_error
+from elspeth.core.landscape.data_flow.serialization import record_transform_reason
 from elspeth.core.landscape.data_flow_repository import DataFlowRepository
-from elspeth.core.landscape.execution.node_states import serialize_completion_metadata
 from elspeth.core.landscape.execution_repository import ExecutionRepository
 from elspeth.engine._error_hash import compute_error_hash
 from elspeth.engine.admission import AdmissionPermit, admit_work, shutdown_requested
@@ -58,8 +56,10 @@ from elspeth.engine.executors.batch_contract_validation import (
     validate_success_outputs,
 )
 from elspeth.engine.executors.batch_violation_outcomes import record_batch_violation_failures
+from elspeth.engine.executors.evidence_limit import require_bounded_evidence
 from elspeth.engine.executors.non_canonical_output import non_canonical_output_violation
-from elspeth.engine.executors.state_guard import NodeStateGuard
+from elspeth.engine.executors.payload_scope import payload_row_scope
+from elspeth.engine.executors.state_guard import NodeStateGuard, render_exception_message
 from elspeth.engine.journal_restore import CollectorJournalRestorer
 from elspeth.engine.spans import SpanFactory
 
@@ -177,6 +177,7 @@ class CollectorExecutor:
         max_completed_keys: int = 10000,
         barrier_restore_reads: BarrierRestoreReadModel | None = None,
         declared_input_proof: Mapping[NodeID, frozenset[str]] = MappingProxyType({}),
+        nested_closer_ids: frozenset[NodeID] = frozenset(),
     ) -> None:
         if max_completed_keys <= 0:
             raise OrchestrationInvariantError(f"max_completed_keys must be > 0, got {max_completed_keys}")
@@ -187,8 +188,8 @@ class CollectorExecutor:
         # The build's declared-input proof (ADR-013 Amendment 2026-09-27): the
         # flush's input check classifies a required-field miss by this node's entry.
         self._declared_input_proof = declared_input_proof
+        self._nested_closer_ids = nested_closer_ids
         self._data_flow = data_flow
-        self._spans = span_factory
         self._token_manager = token_manager
         self._run_id = run_id
         self._step_resolver = step_resolver
@@ -197,28 +198,16 @@ class CollectorExecutor:
         self._scopes: dict[str, ScopeSettings] = {}
         self._node_ids: dict[str, NodeID] = {}
         self._transforms: dict[str, BatchTransformProtocol] = {}
+        self._closers_by_opener: dict[str, str] = {}
+        # Adoption and notification can both check the same immutable binding,
+        # even after the first notification closes an all-lost group.
+        self._last_verified_owner: tuple[str, str] | None = None
         # (collector_name, group_id) -> _PendingGroup
         self._pending: dict[tuple[str, str], _PendingGroup] = {}
-        # (collector_name, group_id) -> the settled member token_ids at
-        # closure time (I-3, fix round 2): lets accept() distinguish a
-        # same-token post-closure redelivery (CAS-fenced idempotent skip,
-        # spec §5) from a genuinely distinct post-closure arrival (engine
-        # bug). The settled set reads as empty in TWO cases (fix round 3,
-        # META-20b — documented rather than fixed in-memory): (1) closures
-        # this process only DISCOVERED durably (_check_landscape_for_completion)
-        # rather than performed itself, and (2) a closure THIS process DID
-        # perform, whose key was later evicted by the max_completed_keys
-        # FIFO below — the settled set lives INSIDE this same
-        # OrderedDict, so eviction discards it along with the key, and a
-        # legitimate same-token redelivery arriving after eviction falls
-        # through to the AuditIntegrityError exactly like the durable-
-        # discovery case. Both are the same class of gap and the honest
-        # fix is a durable one: a takeover has case (1) regardless, and
-        # Task 7's restore mechanism must already reconstruct this memory
-        # from durable state — a second in-memory structure with its own
-        # bound would close the eviction half while leaving the takeover
-        # half open, closing half the gap while appearing to close all of
-        # it. Deliberately not attempted here; carried into Task 7's scope.
+        # Live closure and journal restore record settled member token IDs so
+        # accept() can recognize a redelivery. After eviction or on first
+        # discovery by _check_landscape_for_completion, the completion lookup
+        # establishes only that the group closed and stores an empty set.
         self._completed_keys: OrderedDict[tuple[str, str], frozenset[str]] = OrderedDict()
         self._max_completed_keys = max_completed_keys
         # Groups restore_from_journal installed with an ALREADY-complete
@@ -237,13 +226,32 @@ class CollectorExecutor:
         scope: ScopeSettings,
         node_id: NodeID,
         transform: BatchTransformProtocol,
+        *,
+        opener_node_id: NodeID,
     ) -> None:
         if scope.closer != settings.name:
             raise OrchestrationInvariantError(f"Scope {scope.name!r} closer {scope.closer!r} does not name collector {settings.name!r}")
+        self._closers_by_opener[str(opener_node_id)] = settings.name
+        self._last_verified_owner = None
         self._settings[settings.name] = settings
         self._scopes[settings.name] = scope
         self._node_ids[settings.name] = node_id
         self._transforms[settings.name] = transform
+
+    def require_group_owner(self, collector_name: str, group_id: str) -> None:
+        """Verify the durable expansion against the graph before adoption or opening."""
+        key = (collector_name, group_id)
+        if key in self._pending or key == self._last_verified_owner:
+            return
+        opener = self._barrier_restore_reads.expand_group_opener_node(
+            run_id=self._run_id, group_id=group_id, opener_node_ids=tuple(self._closers_by_opener)
+        )
+        owner = self._closers_by_opener[opener] if opener is not None else None
+        if owner != collector_name:
+            raise AuditIntegrityError(
+                f"Collector {collector_name!r} cannot close group {group_id!r}: its durable opener {opener!r} binds to {owner!r}."
+            )
+        self._last_verified_owner = key
 
     def get_registered_names(self) -> list[str]:
         return list(self._settings.keys())
@@ -255,6 +263,9 @@ class CollectorExecutor:
     def has_pending_group_closes(self) -> bool:
         """Whether complete groups or undelivered outcomes still need a sweep."""
         return bool(self._restored_complete_keys or self._undelivered_sweep_outcomes)
+
+    def is_nested_closer(self, node_id: NodeID) -> bool:
+        return node_id in self._nested_closer_ids
 
     def is_release_group(self, group_id: str) -> bool:
         """META-38: the written release fact for ``group_id``, through this
@@ -295,19 +306,13 @@ class CollectorExecutor:
         # post-closure arrival, not just after eviction — silently
         # re-breaking the I-3 skip everywhere. Any future change to this
         # condition must preserve the short-circuit shape exactly.
-        if key in self._completed_keys or self._check_landscape_for_completion(collector_name, group_id):
-            # I-3 (fix round 2): the old message claimed "the pending-entry
-            # check below" skips same-token redelivery, but closure DELETES
-            # the pending entry — that check is unreachable from here, so
-            # every post-closure arrival used to crash, contradicting spec
-            # §5's "duplicate arrival of the SAME token for a settled member
-            # is a CAS-fenced idempotent skip". settled_token_ids (recorded
-            # by every in-process close path) now makes that distinction
-            # directly: this exact token already settled here -> skip;
-            # anything else -> still a genuine engine bug. Empty when this
-            # process only DISCOVERED completion durably rather than
-            # performed it — that cross-process redelivery history belongs
-            # to Task 7's restore mechanism, not this executor.
+        # A group in _pending is open: only _close_group removes it, and
+        # restore never installs a closed one. The lookup would visit every
+        # member of an open group for each arrival, so it is asked only for a
+        # group this process does not hold.
+        if key in self._completed_keys or (key not in self._pending and self._check_landscape_for_completion(collector_name, group_id)):
+            # A live or restored settled set proves same-token redelivery.
+            # A completion discovered by the lookup alone has no token IDs.
             settled_token_ids = self._completed_keys[key] if key in self._completed_keys else frozenset()
             if token.token_id in settled_token_ids:
                 slog.info(
@@ -369,12 +374,6 @@ class CollectorExecutor:
                 f"collector '{collector_name}': {existing.token.token_id!r} then "
                 f"{token.token_id!r}. Build-time impossible (§7 rule 5) — engine bug."
             )
-        if member_key in pending.lost:
-            raise OrchestrationInvariantError(
-                f"Member {member_key!r} of group {group_id!r} both arrived and was reported "
-                f"lost at collector '{collector_name}' — a token cannot both arrive and be error-routed."
-            )
-
         # I-5 residual (fix round 3, META-20a): the ordinal lookup must be
         # resolved and validated BEFORE begin_node_state, not just before
         # the self._pending install above. The old order (begin_node_state
@@ -406,7 +405,7 @@ class CollectorExecutor:
             member_token=ctx.require_member_token(),
             step_index=step,
             input_data=token.row_data.to_dict(),
-            attempt=token.resume_attempt_offset,
+            attempt=NodeAttempt.begins_claim(token.resume_attempt_offset),
             resume_checkpoint_id=token.resume_checkpoint_id,
         )
         # I-5 (fix round 2) + residual (fix round 3): the install moves all
@@ -426,6 +425,10 @@ class CollectorExecutor:
 
     @staticmethod
     def _roster_settled(pending: _PendingGroup) -> bool:
+        # Too few members can never fill the roster. Counting first keeps an
+        # arrival's cost independent of the size of its group.
+        if len(pending.arrived) + len(pending.lost) < len(pending.roster):
+            return False
         return frozenset(pending.arrived) | frozenset(pending.lost) == pending.roster
 
     def _open_group(
@@ -451,6 +454,7 @@ class CollectorExecutor:
                 f"collector only closes EXPAND groups (spec §4.3); the scope/binding registry "
                 f"has misassigned this collector to a {record.kind!r} group."
             )
+        self.require_group_owner(collector_name, group_id)
         roster = self._barrier_restore_reads.get_group_member_keys(run_id=self._run_id, group_id=group_id)
         if len(roster) != record.member_count:
             raise AuditIntegrityError(
@@ -563,7 +567,7 @@ class CollectorExecutor:
         # clobber a populated one in self._completed_keys if the
         # short-circuit were lost, corrupting state accept() later depends
         # on for the SAME key.
-        if key in self._completed_keys or self._check_landscape_for_completion(collector_name, group_id):
+        if key in self._completed_keys or (key not in self._pending and self._check_landscape_for_completion(collector_name, group_id)):
             return None
         pending = self._pending[key] if key in self._pending else None
         opened_here = pending is None
@@ -609,6 +613,7 @@ class CollectorExecutor:
                 f"notify_empty_group for {group_id!r} at '{collector_name}': group_records says "
                 f"{'absent' if record is None else record.member_count} — not an empty group."
             )
+        self.require_group_owner(collector_name, group_id)
         key = (collector_name, group_id)
         # M-1 (fix round 2): pop defensively alongside _mark_completed, same
         # as the other three close paths (_close_group, _fail_group,
@@ -672,8 +677,7 @@ class CollectorExecutor:
         redelivery needs, META-20b — and M-4's open-hold cross-check) all
         live in :class:`CollectorJournalRestorer`. This method applies the
         result: completed groups seed ``self._completed_keys`` with their
-        REAL settled sets (not the empty default this class's other five
-        ``_mark_completed`` call sites use); pending groups rebuild through
+        settled token IDs. Pending groups rebuild through
         ``_open_group`` (I-6 — roster/ordinals re-derived from the durable
         authorities, never trusted from the journal) with a per-member
         roster/ordinal cross-check identical to ``accept()``'s own
@@ -735,6 +739,7 @@ class CollectorExecutor:
         restored = CollectorJournalRestorer(
             settings=self._settings,
             node_ids=self._node_ids,
+            collector_nodes_by_opener={opener: str(self._node_ids[name]) for opener, name in self._closers_by_opener.items()},
             barrier_restore_reads=self._barrier_restore_reads,
             run_id=self._run_id,
             is_release_group=self.is_release_group,
@@ -1014,7 +1019,7 @@ class CollectorExecutor:
         records the failed group despite there being no hold. The plugin arms
         go through :meth:`_fail_group_after_flush`.
         """
-        member_holds, hold_error = self._group_failure_verdict(collector_name, key, pending, failure_reason=failure_reason)
+        member_holds, hold_error = self._group_failure_verdict(key[1], pending, failure_reason=failure_reason)
         self._execution.complete_collector_failure(
             coordination_token=coordination_token,
             group_id=key[1],
@@ -1062,7 +1067,7 @@ class CollectorExecutor:
         flush state only. The contract-violation arm has no plugin context and
         passes None.
         """
-        member_holds, hold_error = self._group_failure_verdict(collector_name, key, pending, failure_reason=failure_reason)
+        member_holds, hold_error = self._group_failure_verdict(key[1], pending, failure_reason=failure_reason)
         guard.complete_collector_failure(
             coordination_token=coordination_token,
             group_id=key[1],
@@ -1077,7 +1082,7 @@ class CollectorExecutor:
         return self._close_failed_group(collector_name, key, pending, failure_reason=failure_reason)
 
     def _group_failure_verdict(
-        self, collector_name: str, key: tuple[str, str], pending: _PendingGroup, *, failure_reason: CollectorGroupFailureReason
+        self, group_id: str, pending: _PendingGroup, *, failure_reason: CollectorGroupFailureReason
     ) -> tuple[tuple[tuple[TokenRef, str, float], ...], ExecutionError]:
         """The member holds a group failure closes, and the one error every one of them records."""
         now = self._clock.monotonic()
@@ -1092,7 +1097,7 @@ class CollectorExecutor:
         # settle seam writes the same disposition on the survivor's terminal.
         # The counting readers and resume parse it back with the one parser
         # beside this builder (collector_group_failure_holds).
-        hold_error = collector_group_failure_hold_error(group_id=key[1], failure_reason=failure_reason, lost_members=pending.lost)
+        hold_error = collector_group_failure_hold_error(group_id=group_id, failure_reason=failure_reason, lost_members=pending.lost)
         # Every member's own accept()-time hold (canon item 11) closes FAILED
         # in the verdict — an audit-trail bookkeeping concern, not a
         # terminal-disposition write; the terminals are the settle seam's.
@@ -1160,16 +1165,16 @@ class CollectorExecutor:
         step = self._step_resolver(node_id)
         entries = sorted(pending.arrived.values(), key=lambda e: e.ordinal)
         members = tuple(entry.token for entry in entries)
+        batch_rows = [member.row_data.to_dict() for member in members]
         pipeline_rows: list[PipelineRow] = []
-        for entry in entries:
-            contract = entry.token.row_data.contract
-            if contract is None:
+        for member, row in zip(members, batch_rows, strict=True):
+            if member.row_data.contract is None:
                 raise OrchestrationInvariantError(
-                    f"Token {entry.token.token_id} has no contract — cannot flush collector '{collector_name}' group {group_id!r}."
+                    f"Token {member.token_id} has no contract — cannot flush collector '{collector_name}' group {group_id!r}."
                 )
-            pipeline_rows.append(PipelineRow(entry.token.row_data.to_dict(), contract))
+            pipeline_rows.append(PipelineRow(row, member.row_data.contract))
 
-        batch_input = {"batch_rows": [row.to_dict() for row in pipeline_rows]}
+        batch_input = {"batch_rows": batch_rows}
         now = self._clock.monotonic()
 
         # The guard's own audit identity is anchored on the OPENER token, not
@@ -1186,9 +1191,8 @@ class CollectorExecutor:
         # parent_completions / the except-arm's explicit loop); the collector
         # keeps ONE extra guarded state for the batch-level transform
         # invocation itself, distinct from any member's own hold, so it needs
-        # an identity that cannot already be open. Per-member completion
-        # below (the entries loop) is the actual "member-hold completion in
-        # the style of coalesce's _execute_merge" the plan calls for.
+        # an identity that cannot already be open. The release transaction
+        # completes both this attempt and every member's arrival hold.
         #
         # Fix round 3 (I-1): this invocation CONSUMES its attempt before the
         # guard opens. On success or a failure RESULT the group leaves
@@ -1215,7 +1219,7 @@ class CollectorExecutor:
             # (UniqueConstraint(token_id, node_id, attempt)). Both fields
             # now come from _PendingGroup, derived once by _open_group from
             # the opener's own durable node_state history at this node.
-            attempt=flush_attempt,
+            attempt=NodeAttempt.begins_claim(flush_attempt),
             resume_checkpoint_id=pending.flush_resume_checkpoint_id,
             auto_fail_phase="collector_flush",
         ) as guard:
@@ -1244,8 +1248,21 @@ class CollectorExecutor:
                         self._declared_input_proof, node_id=node_id, transform=transform, node_kind="Collector"
                     ),
                 )
-                permit.consume()
-                result = transform.process(pipeline_rows, ctx)
+                with (
+                    plugin_context_scope(
+                        ctx,
+                        state_id=guard.state_id,
+                        operation_id=None,
+                        node_id=node_id,
+                        token=None,
+                        contract=None,
+                        batch_token_ids=tuple(member.token_id for member in members),
+                        aggregation_batch=None,
+                    ),
+                    payload_row_scope(ctx, members),
+                ):
+                    permit.consume()
+                    result = transform.process(pipeline_rows, ctx)
                 if result.status == "success":
                     if result.row is None and result.rows is None:
                         raise PluginContractViolation(
@@ -1256,6 +1273,13 @@ class CollectorExecutor:
                     # Postflight, before the rows are released downstream — the
                     # other half of the aggregation parity restored here.
                     validate_success_outputs(transform, result, node_kind="Collector")
+                    if self.is_nested_closer(node_id):
+                        count = 1 if result.row is not None else len(result.rows or ())
+                        if count != 1:
+                            raise PluginContractViolation(
+                                f"Nested collector '{collector_name}' emitted {count} rows. "
+                                "Each enclosing member requires exactly one output row. Move replication after the merge."
+                            )
                     # The released rows must canonicalize, as the aggregation
                     # flush and the per-row seam require of theirs: an emitted
                     # value outside canonical JSON (an int beyond 2**53, a
@@ -1271,6 +1295,18 @@ class CollectorExecutor:
                             result=result,
                             exc=exc,
                         ) from exc
+                # The plugin's success reason and context go through the
+                # persistence layer's own validator and serialiser HERE, before
+                # the verdict writes, the release and the member-hold
+                # completions below: a value the audit write refuses then
+                # raises with no side effect (the guard auto-fails this
+                # attempt and the group stays installed, as after a plugin
+                # exception), and the flush state persists exactly these
+                # serialised bytes rather than serialising a second time. Too
+                # much evidence is a contract violation and fails the group.
+                flush_metadata = require_bounded_evidence(
+                    result, producer=f"Collector transform '{transform.name}'", input_rows=pipeline_rows
+                )
             except BatchDeclaredInputFieldsViolation as input_violation:
                 # Tier 1 (a required field the build proved present is missing,
                 # or a contract lost a field its payload carries): the run ends,
@@ -1285,7 +1321,7 @@ class CollectorExecutor:
                 # member recorded FAILED must not keep an open hold here.
                 hold_duration_ms = (self._clock.monotonic() - now) * 1000
                 hold_error = ExecutionError(
-                    exception=scrub_text_for_audit(str(input_violation)),
+                    exception=render_exception_message(input_violation),
                     exception_type=type(input_violation).__name__,
                     phase="collector_flush",
                     context=input_violation.to_audit_dict(),
@@ -1320,7 +1356,7 @@ class CollectorExecutor:
                     coordination_token=ctx.require_coordination_token(),
                     guard=guard,
                     flush_error=ExecutionError(
-                        exception=scrub_text_for_audit(str(violation)),
+                        exception=render_exception_message(violation),
                         exception_type=type(violation).__name__,
                         phase="collector_flush",
                         context=violation.to_audit_dict(),
@@ -1334,14 +1370,6 @@ class CollectorExecutor:
                         f"Collector transform '{transform.name}' returned error but reason is None. "
                         'Use TransformResult.error({"reason": "...", ...}) to create error results.'
                     )
-                # The returned error's post-execution context goes through the
-                # same serialiser as the success path, BEFORE the verdict
-                # writes: a context the audit write refuses raises before any
-                # verdict write (a plugin bug, as on the success path); the
-                # guard auto-fails this attempt and the group stays installed
-                # with every hold OPEN. A FAILED state never carries a success
-                # reason.
-                error_metadata = serialize_completion_metadata(success_reason=None, context_after=result.context_after)
                 return self._fail_group_after_flush(
                     collector_name,
                     key,
@@ -1349,27 +1377,17 @@ class CollectorExecutor:
                     failure_reason=CollectorGroupFailureReason.COLLECTOR_TRANSFORM_ERROR,
                     coordination_token=ctx.require_coordination_token(),
                     guard=guard,
-                    # The returned reason passes the same scrub as the per-row
-                    # and aggregation seams (scrub_transform_error_reason) and is
-                    # stored structurally, never flattened into the message.
-                    flush_error=ExecutionError(
+                    # Only the opener's flush carries plugin evidence. The
+                    # member holds retain the group verdict used by resume.
+                    flush_error=ExecutionError.from_recorded(
+                        record_transform_reason(result.reason),
                         exception=f"Collector transform {transform.name!r} returned an error",
-                        exception_type="TransformError",
                         phase="collector_flush",
-                        context=scrub_transform_error_reason(result.reason),
                     ),
                     flush_duration_ms=(self._clock.monotonic() - now) * 1000,
-                    flush_metadata=error_metadata,
+                    flush_metadata=flush_metadata,
                 )
 
-            # The plugin's success reason and context go through the
-            # persistence layer's own validator and serialiser HERE, before the
-            # release and the member-hold completions below: a value the audit
-            # write refuses then raises with no side effect (the guard
-            # auto-fails this attempt and the group stays installed, as after a
-            # plugin exception), and the flush state persists exactly these
-            # serialised bytes rather than serialising a second time.
-            flush_metadata = serialize_completion_metadata(success_reason=result.success_reason, context_after=result.context_after)
             output_rows: tuple[PipelineRow, ...] = (result.row,) if result.row is not None else tuple(result.rows or ())
             quarantined = validated_quarantined_indices(result, buffered_token_count=len(members), aggregation_name=collector_name)
             surviving = tuple(entry for index, entry in enumerate(entries) if index not in quarantined)
@@ -1389,63 +1407,24 @@ class CollectorExecutor:
                     f"close the release with."
                 )
 
-            released = self._token_manager.collect_tokens(
+            # Quarantine positions index the compact plugin input, even when
+            # losses left gaps in the original expansion ordinals.
+            released = guard.complete_collector_success(
+                token_manager=self._token_manager,
                 members=tuple(entry.token for entry in surviving),
                 output_rows=output_rows,
-                node_id=node_id,
                 coordination_token=ctx.require_coordination_token(),
                 group_id=group_id,
-            )
-
-            duration_ms = (self._clock.monotonic() - now) * 1000
-            for index, entry in enumerate(entries):
-                if index in quarantined:
-                    # DIRECT terminal write for a quarantined ARRIVED member — an
-                    # executor-owned disposition kept permanently by the same
-                    # precedent as CoalesceExecutor's `_execute_merge` crash-cleanup
-                    # write (Ruling 36, `coalesce_executor.py:~1264`): the collector
-                    # has no aggregation_results/batch member-action table to route
-                    # a quarantine disposition through, and a quarantined-but-present
-                    # member is not a `GroupLossSpec` case (it never went missing —
-                    # the plugin excluded it from output on the group's SUCCESS
-                    # path), so there is nothing for the WS3 settlement seam to
-                    # stage here. This write does NOT get "retired into the seam" —
-                    # it is the executor's own permanent responsibility, same class
-                    # as Ruling 36's kept exceptions.
-                    self._execution.complete_node_state(
-                        member_token=ctx.require_member_token(),
-                        state_id=entry.state_id,
-                        status=NodeStateStatus.FAILED,
-                        error=ExecutionError(
-                            exception=f"quarantined_in_group:{group_id}:{index}",
-                            exception_type="CollectorMemberQuarantine",
-                            phase="collector_flush",
-                        ),
-                        duration_ms=duration_ms,
-                    )
-                    self._data_flow.record_token_outcome_leader(
-                        coordination_token=ctx.require_coordination_token(),
+                arrivals=tuple(
+                    CollectorArrival(
                         ref=TokenRef(token_id=entry.token.token_id, run_id=self._run_id),
-                        outcome=TerminalOutcome.FAILURE,
-                        path=TerminalPath.QUARANTINED_AT_SOURCE,
-                        error_hash=compute_error_hash(f"quarantined_in_group:{group_id}:{index}"),
-                    )
-                else:
-                    self._execution.complete_node_state(
-                        member_token=ctx.require_member_token(),
                         state_id=entry.state_id,
-                        status=NodeStateStatus.COMPLETED,
-                        output_data={},
-                        duration_ms=duration_ms,
+                        lineage_path=entry.token.lineage_path,
+                        quarantine_hash=compute_error_hash(f"quarantined_in_group:{group_id}:{index}") if index in quarantined else None,
                     )
-            # COMPLETED requires non-None output_data (output_hash would
-            # otherwise be NULL — audit integrity violation); the flush
-            # summary, not the released rows themselves (those are audited
-            # via each child token's own token_data_ref through collect_tokens).
-            guard.complete(
-                NodeStateStatus.COMPLETED,
-                output_data={"released_count": len(released), "member_count": len(members)},
-                duration_ms=duration_ms,
+                    for index, entry in enumerate(entries)
+                ),
+                duration_ms=(self._clock.monotonic() - now) * 1000,
                 serialized_metadata=flush_metadata,
             )
 
@@ -1468,13 +1447,6 @@ class CollectorExecutor:
     #    AggregationExecutor.execute_flush receives it — this executor NEVER
     #    constructs its own context. notify_empty_group takes none (it can
     #    never reach the plugin).
-    # 2. Surviving members' TERMINAL outcomes are NOT written here — under the
-    #    unified system the member terminals ride the WS3 settlement seam
-    #    consuming CollectorOutcome.consumed_tokens. Quarantined-member
-    #    FAILURE outcomes ARE written here — see the comment beside that write
-    #    above (Ruling 36 kept-exception precedent, not a seam retirement).
-    #    META-17: there is no `outcomes_recorded` flag to consult for this —
-    #    it was deleted (I-7) because a single boolean cannot describe a
-    #    mixed path (quarantined members terminalized here, survivors not).
-    #    The seam must record whatever it finds unterminalized among
-    #    `consumed_tokens`, unconditionally, on every `CollectorOutcome`.
+    # 2. The release transaction records the quarantine FAILURE outcomes.
+    #    Settlement still owns the surviving members' terminal outcomes.
+    #    Keep both partitions explicit for callers that resume after commit.

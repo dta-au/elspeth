@@ -14,11 +14,11 @@ from elspeth.contracts.call_data import RawCallPayload
 from elspeth.contracts.enums import FrameKind, RunMode, RunStatus
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.payload_store import IntegrityError as PayloadIntegrityError
+from elspeth.contracts.row_data import CallDataState
 from elspeth.core.landscape.errors import LandscapePostCommitError
 from elspeth.core.landscape.export_read_model import open_export_read_transaction
 from elspeth.core.landscape.exporter import LandscapeExporter, RecorderFactoryExportReadModel
 from elspeth.core.landscape.factory import RecorderFactory
-from elspeth.core.landscape.row_data import CallDataState
 from elspeth.core.landscape.schema import (
     call_verifications_table,
     calls_table,

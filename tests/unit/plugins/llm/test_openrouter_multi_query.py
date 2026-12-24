@@ -156,6 +156,7 @@ def make_query_result(
         content_str = content
     return LLMQueryResult(
         content=content_str,
+        call_id="reply",
         usage=usage or TokenUsage.known(10, 5),
         model=model,
         finish_reason=finish_reason,
@@ -723,7 +724,7 @@ class TestRowProcessingWithPipelining:
 
         def side_effect(*args: Any, **kwargs: Any) -> LLMQueryResult:
             call_count[0] += 1
-            if call_count[0] == 4:
+            if call_count[0] >= 4:
                 # 4th query returns non-JSON content that will fail JSON parsing
                 return make_query_result("not valid json")
             return make_query_result({"score": 85, "rationale": "ok"})

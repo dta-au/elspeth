@@ -29,7 +29,8 @@ from elspeth.contracts.contexts import SinkContext
 from elspeth.contracts.diversion import SinkWriteResult
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.header_modes import HeaderMode, parse_header_mode
-from elspeth.contracts.plugin_assistance import PluginAssistance
+from elspeth.contracts.plugin_assistance import ComposerHint, PluginAssistance
+from elspeth.contracts.sink import SinkWriteTarget
 from elspeth.contracts.sink_effects import (
     SINK_EFFECT_PROTOCOL_VERSION,
     ResolvedSinkEffectMode,
@@ -61,6 +62,7 @@ from elspeth.plugins.infrastructure.display_headers import (
     init_display_headers,
     set_resume_field_resolution,
 )
+from elspeth.plugins.infrastructure.sample_connection_options import require_deployment_connection_value
 from elspeth.plugins.infrastructure.schema_factory import create_schema_from_config
 from elspeth.plugins.infrastructure.templates import TemplateError, create_sandboxed_environment
 from elspeth.plugins.sinks._diversion_attribution import DiversionAttribution, build_diversion_attribution
@@ -75,6 +77,7 @@ from elspeth.plugins.sinks._remote_object_effects import (
     remote_stage_missing,
     require_commit_authority,
     restage_remote_object,
+    target_template_identity,
     validate_remote_plan,
 )
 
@@ -105,6 +108,8 @@ class AzureBlobRecordSerializationError(ValueError):
 
 # Characters of JSON-array text batched into one streamed body chunk.
 _JSON_CHUNK_CHARS = 64 * 1024
+_EXAMPLE_ACCOUNT_URL = "https://records.blob.core.windows.net"
+SAMPLE_CONNECTION_VALUES = frozenset({_EXAMPLE_ACCOUNT_URL})
 
 
 def _azure_provider_exception_types() -> tuple[type[Exception], ...]:
@@ -153,32 +158,8 @@ class AzureBlobSinkConfig(DataPluginConfig):
     3. use_managed_identity + account_url - Azure Managed Identity
     4. tenant_id + client_id + client_secret + account_url - Service Principal
 
-    Example configurations:
-
-        # Option 1: Connection string (simplest)
-        connection_string: "${AZURE_STORAGE_CONNECTION_STRING}"
-        container: "my-container"
-        blob_path: "results/{{ run_id }}/output.csv"
-
-        # Option 2: SAS token
-        sas_token: "${AZURE_STORAGE_SAS_TOKEN}"
-        account_url: "https://mystorageaccount.blob.core.windows.net"
-        container: "my-container"
-        blob_path: "results/{{ run_id }}/output.csv"
-
-        # Option 3: Managed Identity (for Azure-hosted workloads)
-        use_managed_identity: true
-        account_url: "https://mystorageaccount.blob.core.windows.net"
-        container: "my-container"
-        blob_path: "results/{{ run_id }}/output.csv"
-
-        # Option 4: Service Principal
-        tenant_id: "${AZURE_TENANT_ID}"
-        client_id: "${AZURE_CLIENT_ID}"
-        client_secret: "${AZURE_CLIENT_SECRET}"
-        account_url: "https://mystorageaccount.blob.core.windows.net"
-        container: "my-container"
-        blob_path: "results/{{ run_id }}/output.csv"
+    For methods that require account_url, use the URL the user supplied
+    for this deployment or ask for it.
     """
 
     _plugin_component_type: ClassVar[str | None] = "sink"
@@ -209,9 +190,16 @@ class AzureBlobSinkConfig(DataPluginConfig):
     )
     account_url: str | None = Field(
         default=None,
-        description="Azure Storage account URL (e.g., https://mystorageaccount.blob.core.windows.net)",
+        description="Azure Storage account URL supplied by the user for this deployment.",
         repr=False,
     )
+
+    @field_validator("account_url")
+    @classmethod
+    def require_deployment_account_url(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        return require_deployment_connection_value(value, field_name="account_url", samples=SAMPLE_CONNECTION_VALUES)
 
     # Auth Option 4: Service Principal
     tenant_id: str | None = Field(
@@ -389,7 +377,7 @@ class AzureBlobSink(BaseSink, RestagingSinkEffectCapability):
     name = "azure_blob"
     determinism = Determinism.IO_WRITE
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:999e63c5bd95a2b5"
+    source_file_hash: str | None = "sha256:4023ef44c05bf3dc"
     config_model = AzureBlobSinkConfig
     effect_protocol_version = SINK_EFFECT_PROTOCOL_VERSION
     effect_call_type = CallType.HTTP
@@ -408,14 +396,14 @@ class AzureBlobSink(BaseSink, RestagingSinkEffectCapability):
         "Do not use for append/resume, per-row blobs, mixed authentication methods, or an upload whose serialized "
         "content cannot be kept within the configured bound."
     )
-    example_use: str = """sinks:
+    example_use: str = f"""sinks:
   results:
     plugin: azure_blob
     options:
       use_managed_identity: true
-      account_url: https://records.blob.core.windows.net
+      account_url: {_EXAMPLE_ACCOUNT_URL}
       container: outbound
-      blob_path: "runs/{{ run_id }}/results.jsonl"
+      blob_path: "runs/{{{{ run_id }}}}/results.jsonl"
       format: jsonl
       overwrite: false
       schema:
@@ -441,11 +429,25 @@ class AzureBlobSink(BaseSink, RestagingSinkEffectCapability):
                 issue_code=None,
                 summary="Writes pipeline rows to Azure Blob Storage as CSV, JSON, or JSONL.",
                 composer_hints=(
-                    "Configure exactly one auth path: connection_string, sas_token+account_url, managed identity+account_url, or service principal+account_url.",
-                    "blob_path is a Jinja2 template; use stable run metadata such as run_id or timestamp instead of row values.",
-                    "For CSV output, csv_options.include_header controls whether a header row is written.",
-                    "Set headers to normalized, original, or an explicit mapping when downstream consumers need display names.",
-                    "Azure Blob sink cannot resume append writes; choose unique blob paths for reruns or resumable workflows.",
+                    ComposerHint(
+                        "Configure exactly one auth path: connection_string, sas_token+account_url, managed identity+account_url, or service principal+account_url.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        "blob_path is a Jinja2 template; use stable run metadata such as run_id or timestamp instead of row values.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        "For CSV output, csv_options.include_header controls whether a header row is written.", requires_tools=frozenset()
+                    ),
+                    ComposerHint(
+                        "Set headers to normalized, original, or an explicit mapping when downstream consumers need display names.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        "Azure Blob sink cannot resume append writes; choose unique blob paths for reruns or resumable workflows.",
+                        requires_tools=frozenset(),
+                    ),
                 ),
             )
         return None
@@ -507,6 +509,8 @@ class AzureBlobSink(BaseSink, RestagingSinkEffectCapability):
 
         # Set input_schema for protocol compliance
         self.input_schema = self._schema_class
+        if self._format == "csv":
+            self.declared_header_fields = frozenset(self.input_schema.model_fields)
 
         # Required-field enforcement (centralized in SinkExecutor)
         self.declared_required_fields = self._schema_config.get_effective_required_fields()
@@ -566,7 +570,8 @@ class AzureBlobSink(BaseSink, RestagingSinkEffectCapability):
             raw_content_md5: object = properties.content_settings.content_md5
         except AttributeError:
             raise RemoteObjectPreconditionError("Azure blob properties do not carry the declared SDK shape") from None
-        if type(size) is not int or size < 0:
+        # The exact size becomes an integer in canonical inspection evidence.
+        if type(size) is not int or not 0 <= size < 2**53:
             raise RemoteObjectPreconditionError("Azure blob properties contain an invalid size")
         if type(etag) is not str or not etag:
             raise RemoteObjectPreconditionError("Azure blob properties contain an invalid etag")
@@ -625,6 +630,16 @@ class AzureBlobSink(BaseSink, RestagingSinkEffectCapability):
         except _azure_provider_exception_types():
             raise RemoteObjectPreconditionError("Azure blob inspection failed before effect dispatch") from None
         return self._observation_from_properties(properties)
+
+    def write_target(self) -> SinkWriteTarget | None:
+        endpoint = self._auth_config.storage_endpoint()
+        if endpoint is None:
+            return None
+        return SinkWriteTarget(
+            location=f"azure:{endpoint}/{self._container}/{target_template_identity(self._blob_path_template)}",
+            display=f"{self._container}/{self._blob_path_template}",
+            on_existing="exclusive",
+        )
 
     def inspect_effect(
         self,

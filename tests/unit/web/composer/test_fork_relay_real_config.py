@@ -18,12 +18,15 @@ from __future__ import annotations
 from typing import Any
 
 import pytest
+import yaml
 
 from elspeth.plugins.infrastructure.config_base import PluginConfigError
 from elspeth.plugins.transforms.field_mapper import FieldMapperConfig
 from elspeth.web.composer.state import CompositionState, NodeSpec, OutputSpec, PipelineMetadata, SourceSpec
+from elspeth.web.composer.tools._common import ToolResult
+from elspeth.web.composer.yaml_generator import generate_yaml
 from elspeth.web.dependencies import create_catalog_service
-from tests.unit.web.composer.test_tools import execute_tool
+from tests.unit.web.composer.test_tools import _empty_state, _valid_pipeline_args, execute_tool
 
 RELAY_OPTIONS: dict[str, Any] = {"schema": {"mode": "observed"}, "mapping": {}}
 
@@ -311,7 +314,10 @@ def test_the_barrier_graphs_are_valid_before_the_duplicate_reader() -> None:
         # that error belongs to the fixture's shape and stands through every repair below.
         assert _codes(duplicated) == ["bound_region_sink_inside", "duplicate_connection_consumer"], barrier
         [entry] = duplicated.to_dict()["validation"]["graph_repair_suggestions"]
-        assert entry["affected_consumers"] == [{"id": "audit"}, {"id": "merge"}]
+        assert set(entry) == {"code", "reason"}
+        [error] = [item for item in duplicated.validation.errors if item.error_code == entry["code"]]
+        assert error.component == "connection:control_done"
+        assert f"node 'audit' (audit) and {barrier} 'merge' mapped branch (merge)" in error.message
 
 
 _COALESCE_ORDERS: dict[str, list[str]] = {
@@ -377,3 +383,168 @@ def test_a_row_union_reader_takes_no_fork_in_front_of_it(relay: bool) -> None:
 
     assert all(success for _id, success, _codes in seen), seen
     assert sorted({entry.error_code for entry in repaired.validate().errors}) == _ROW_UNION_AFTER[relay]
+
+
+def _row_union_with_nested_fork() -> CompositionState:
+    state = _with_audit_reader(_barrier_graph("row_union"))
+    calls = _barrier_calls(state, relay=True, reset_input=True)
+    built, seen = _run(state, [calls[name] for name in ("gate", "audit", "relay", "reader")])
+    assert all(success for _id, success, _codes in seen), seen
+    return built
+
+
+def test_moving_inner_fanout_before_the_row_union_fork_clears_its_region_errors() -> None:
+    broken = _row_union_with_nested_fork()
+    original_nodes = _model_view(_barrier_graph("row_union"))
+    arguments = _valid_pipeline_args()
+    arguments["source"]["on_success"] = "rows"
+    arguments["nodes"] = [
+        _gate("split_done", "rows", ["done_for_audit", "done_for_merge"]),
+        _relay_call("audit", "done_for_audit", "audit_out"),
+        original_nodes["fork_rows"] | {"input": "done_for_merge"},
+        *(node for name, node in original_nodes.items() if name != "fork_rows"),
+    ]
+    arguments["edges"] = []
+    main = arguments["outputs"][0]
+    arguments["outputs"] = [
+        main | {"sink_name": name, "options": {**main["options"], "path": f"outputs/{name}.csv"}} for name in ("merged", "audit_out")
+    ]
+
+    repaired = execute_tool("set_pipeline", arguments, broken, _CATALOG)
+
+    assert repaired.success
+    assert repaired.validation.is_valid, repaired.validation.errors
+
+
+def _two_barriers_args() -> dict[str, Any]:
+    args = _valid_pipeline_args()
+    args["edges"] = []
+    args["nodes"] = [
+        _gate("split_rows", "source_out", ["left_a", "left_b", "right_a", "right_b"]),
+        {
+            "id": "merge_left",
+            "node_type": "coalesce",
+            "input": "left_a",
+            "branches": ["left_a", "left_b"],
+            "policy": "require_all",
+            "merge": "union",
+            "on_success": "main",
+        },
+        {
+            "id": "merge_right",
+            "node_type": "coalesce",
+            "input": "right_a",
+            "branches": ["right_a", "right_b", "left_a"],
+            "policy": "require_all",
+            "merge": "union",
+            "on_success": "secondary",
+        },
+    ]
+    main = args["outputs"][0]
+    args["outputs"].append(main | {"sink_name": "secondary", "options": {**main["options"], "path": "/data/secondary.csv"}})
+    return args
+
+
+def _separate_fork_gates(right_branches: list[str]) -> list[dict[str, Any]]:
+    return [
+        _gate("split_rows", "source_out", ["left_arm", "right_arm"]),
+        _gate("fork_left", "left_arm", ["left_a", "left_b"]),
+        _gate("fork_right", "right_arm", right_branches),
+    ]
+
+
+def test_each_barrier_needs_its_own_fork_gate_and_complete_roster() -> None:
+    args = _two_barriers_args()
+    original = execute_tool("set_pipeline", args, _empty_state(), _CATALOG)
+    assert any(entry.error_code == "fork_branch_multiple_barriers" for entry in original.validation.errors)
+    gate, left, shared_right = args["nodes"]
+    right = shared_right | {"branches": ["right_a", "right_b"]}
+
+    one_fork = execute_tool("set_pipeline", args | {"nodes": [gate, left, right]}, original.updated_state, _CATALOG)
+    assert "fork_multiple_closers_invalid" in _codes(one_fork)
+    assert "fork_branch_multiple_barriers" not in _codes(one_fork)
+
+    shared = [*_separate_fork_gates(shared_right["branches"]), left, shared_right]
+    reused = execute_tool("set_pipeline", args | {"nodes": shared}, original.updated_state, _CATALOG)
+    assert "fork_branch_declared_by_multiple_gates" in _codes(reused)
+
+    separate = [*_separate_fork_gates(right["branches"]), left, right]
+    repaired = execute_tool("set_pipeline", args | {"nodes": separate}, original.updated_state, _CATALOG)
+    assert repaired.success
+    assert repaired.validation.is_valid, repaired.validation.errors
+
+
+def test_removing_only_the_stray_claim_restores_two_independent_forks() -> None:
+    args = _two_barriers_args()
+    _, left, right = args["nodes"]
+    gates = _separate_fork_gates(["right_a", "right_b"])
+    original = execute_tool("set_pipeline", args | {"nodes": [*gates, left, right]}, _empty_state(), _CATALOG)
+    assert original.success
+    assert "fork_branch_multiple_barriers" in _codes(original)
+
+    repaired = execute_tool("upsert_node", right | {"branches": ["right_a", "right_b"]}, original.updated_state, _CATALOG)
+    assert repaired.success
+    assert repaired.validation.is_valid, repaired.validation.errors
+
+
+def test_first_stray_claim_needs_the_whole_union_roster_and_matching_input() -> None:
+    args = _two_barriers_args()
+    _, left, _ = args["nodes"]
+    gates = _separate_fork_gates(["right_a", "right_b"])
+
+    def submit(branches: list[str], first: str) -> Any:
+        union = {"id": "merge_right", "node_type": "row_union", "input": first, "branches": branches, "on_success": "merged"}
+        nodes = [*gates, left, union, _relay_call("after_union", "merged", "secondary")]
+        return execute_tool("set_pipeline", args | {"nodes": nodes}, _empty_state(), _CATALOG)
+
+    assert "fork_branch_multiple_barriers" in _codes(submit(["left_a", "right_a", "right_b"], "left_a"))
+    assert "row_union_input_mismatch" in _codes(submit(["right_a", "right_b"], "left_a"))
+    assert "row_union_branches_invalid" in _codes(submit(["right_a"], "right_a"))
+    repaired = submit(["right_a", "right_b"], "right_a")
+    assert repaired.success
+    assert repaired.validation.is_valid, repaired.validation.errors
+
+
+def test_identity_branch_rename_changes_both_sides_and_preserves_the_sink() -> None:
+    args = _valid_pipeline_args()
+
+    def submit(alias: str, connection: str) -> Any:
+        union = {
+            "id": "merge",
+            "node_type": "row_union",
+            "input": connection,
+            "branches": {alias: connection, "side": "side"},
+            "on_success": "merged",
+        }
+        nodes = [_gate("split_rows", "source_out", [alias, "side"]), union, _relay_call("after_union", "merged", "main")]
+        return execute_tool("set_pipeline", args | {"edges": [], "nodes": nodes}, _empty_state(), _CATALOG)
+
+    assert "connection_sink_name_overlap" in _codes(submit("main", "main"))
+    assert "row_union_branch_not_downstream" in _codes(submit("other", "main"))
+    repaired = submit("other", "other")
+    assert repaired.success
+    assert repaired.validation.is_valid, repaired.validation.errors
+
+
+def test_removing_coalesce_options_preserves_its_sink_route_only_if_resubmitted() -> None:
+    state = _barrier_graph("coalesce")
+    args = execute_tool("get_pipeline_state", {"component": "set_pipeline_arguments"}, state, _CATALOG).to_dict()["data"]
+    merge = _model_view(state)["merge"]
+    repaired_node = {key: value for key, value in merge.items() if key != "options"}
+    old_keep_list = {key: value for key, value in repaired_node.items() if key != "on_success"}
+
+    def propose(node: dict[str, Any]) -> ToolResult:
+        nodes = [node if existing["id"] == node["id"] else existing for existing in args["nodes"]]
+        return execute_tool("set_pipeline", args | {"nodes": nodes}, state, _CATALOG)
+
+    dropped_sink = propose(old_keep_list)
+    assert dropped_sink.success
+    [dropped] = yaml.safe_load(generate_yaml(dropped_sink.updated_state))["coalesce"]
+    assert "on_success" not in dropped
+
+    kept_sink = propose(repaired_node)
+    assert kept_sink.success
+    assert kept_sink.validation.is_valid, kept_sink.validation.errors
+    [kept] = yaml.safe_load(generate_yaml(kept_sink.updated_state))["coalesce"]
+    assert kept["on_success"] == "merged"
+    assert "options" not in kept

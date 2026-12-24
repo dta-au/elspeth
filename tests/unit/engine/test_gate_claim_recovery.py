@@ -11,6 +11,7 @@ from elspeth.contracts.types import NodeID
 from elspeth.core.canonical import stable_hash
 from elspeth.core.config import GateSettings
 from elspeth.core.dag.graph import RouteDestination
+from elspeth.core.dag.group_bindings import GroupBindingRegistry
 from elspeth.core.landscape.schema import node_states_table, scheduler_events_table, token_work_items_table
 from elspeth.engine.processor import DAGTraversalContext, RowProcessor
 from elspeth.engine.spans import SpanFactory
@@ -58,6 +59,7 @@ def test_reclaimed_gate_claim_persists_second_attempt() -> None:
         source_node_id=NodeID(setup.source_node_id),
         source_on_success="default",
         route_resolution_map={(gate_id, "true"): RouteDestination.discard()},
+        group_bindings=GroupBindingRegistry(bindings=()),
         traversal=DAGTraversalContext(
             node_step_map={NodeID(setup.source_node_id): 0, gate_id: 1},
             node_to_plugin={gate_id: gate},
@@ -67,6 +69,8 @@ def test_reclaimed_gate_claim_persists_second_attempt() -> None:
         scheduler=scheduler,
         scheduler_lease_owner=leader.membership.worker_id,
         coordination_token=leader,
+        check_coordination_latch=None,
+        stop_cause=None,
     )
     # The first owner finished the gate write, then left before disposing its
     # scheduler claim. Only that gate node_state survives from the attempt.

@@ -11,6 +11,7 @@ web.catalog, composer_mcp.session).
 from __future__ import annotations
 
 import argparse
+import asyncio
 import json
 import logging
 import time
@@ -18,17 +19,19 @@ import uuid
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from itertools import count
 from pathlib import Path
-from typing import Any, TypedDict, cast
+from typing import Any, TypedDict
 
 from jsonschema import Draft202012Validator
 from mcp.server import Server
 from mcp.server.stdio import stdio_server
 from mcp.types import CallToolResult, TextContent, Tool
-from pydantic import BaseModel
+from pydantic import BaseModel, JsonValue
 
 from elspeth.composer_mcp.audit import JsonlEventRecorder
 from elspeth.composer_mcp.session import (
+    DamagedSessionError,
     InvalidSessionIdError,
     SessionCheckout,
     SessionCheckoutMismatchError,
@@ -36,35 +39,50 @@ from elspeth.composer_mcp.session import (
     SessionNotFoundError,
     _validate_session_id,
 )
+from elspeth.composer_mcp.session_tools import SESSION_TOOL_DEFS as _SESSION_TOOL_DEFS
+from elspeth.composer_mcp.session_tools import SESSION_TOOL_NAMES as _SESSION_TOOL_NAMES
+from elspeth.composer_mcp.session_tools import NewSessionArguments, SessionSelectorArguments
 from elspeth.contracts.composer_audit import (
+    ComposerArgErrorPayload,
     ComposerToolInvocation,
     ComposerToolRecorder,
     ComposerToolStatus,
     ToolArgumentErrorCategory,
 )
 from elspeth.contracts.composer_paths import McpConfiguredRootAuthority
+from elspeth.contracts.composer_result_origin import ToolResultVariant
+from elspeth.contracts.errors import AuditIntegrityError, carries_audit_integrity_failure, is_confined_to_session_state
 from elspeth.contracts.freeze import deep_thaw
+from elspeth.contracts.secrets import DeferredSecretValueValidation
 from elspeth.core.canonical import canonical_json, stable_hash
 from elspeth.web.async_workers import run_sync_in_worker
 from elspeth.web.catalog.policy_view import PolicyCatalogView
 from elspeth.web.catalog.protocol import CatalogService
 from elspeth.web.composer import yaml_generator
 from elspeth.web.composer.audit import CREDENTIAL_REFUSAL_ERROR_MESSAGE
+from elspeth.web.composer.discovery_response import PLUGIN_DISCOVERY_RESPONSE_CONTRACTS, admit_discovery_result
+from elspeth.web.composer.intercepted_tools import require_owned_tools
 from elspeth.web.composer.pipeline_proposal import composition_content_hash
 from elspeth.web.composer.protocol import ToolArgumentError
-from elspeth.web.composer.redaction import redact_source_storage_path
+from elspeth.web.composer.redaction import redact_source_storage_path, safe_arg_error_class
 from elspeth.web.composer.state import CompositionState, EdgeContractDict, PipelineMetadata, ValidationEntryDict
-from elspeth.web.composer.tool_error_payloads import arg_error_arguments_projection
+from elspeth.web.composer.tool_admission import AdmissionCapture
+from elspeth.web.composer.tool_error_payloads import (
+    arg_error_arguments_projection,
+    arg_error_payload,
+    argument_refusal_body,
+)
 from elspeth.web.composer.tools import (
     _DISCOVERY_TOOLS,
     _MUTATION_TOOLS,
     RuntimePreflight,
-    _apply_merge_patch,
     execute_tool,
     get_tool_definitions,
     validate_composer_file_sink_collision_policy,
 )
+from elspeth.web.composer.tools._common import _validate_mutation_arguments
 from elspeth.web.composer.tools._dispatch import _validate_tool_arguments, require_arguments_conform_to_schema
+from elspeth.web.composer.tools._registry import response_contract_for
 from elspeth.web.composer.yaml_generator import (
     generate_public_composition_dict,
     generate_public_yaml,
@@ -119,82 +137,6 @@ class _ValidationPayload(TypedDict):
 # Composer tools exposed via MCP (excludes blob and secret tools).
 _COMPOSER_TOOL_NAMES: frozenset[str] = frozenset(_DISCOVERY_TOOLS) | frozenset(_MUTATION_TOOLS)
 
-# Session tool definitions (added on top of filtered composer tools).
-_SESSION_TOOL_DEFS: list[dict[str, Any]] = [
-    {
-        "name": "new_session",
-        "description": "Create a new empty composition session. Returns session_id.",
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "name": {
-                    "type": "string",
-                    "description": "Pipeline name (default: 'Untitled Pipeline').",
-                },
-            },
-            "required": [],
-            "additionalProperties": False,
-        },
-    },
-    {
-        "name": "save_session",
-        "description": "Save the current composition state to a session file.",
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "session_id": {
-                    "type": "string",
-                    "description": "Session ID to save to.",
-                },
-            },
-            "required": ["session_id"],
-            "additionalProperties": False,
-        },
-    },
-    {
-        "name": "load_session",
-        "description": "Load a previously saved composition session.",
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "session_id": {
-                    "type": "string",
-                    "description": "Session ID to load.",
-                },
-            },
-            "required": ["session_id"],
-            "additionalProperties": False,
-        },
-    },
-    {
-        "name": "list_sessions",
-        "description": "List all saved composition sessions.",
-        "parameters": {"type": "object", "properties": {}, "required": [], "additionalProperties": False},
-    },
-    {
-        "name": "delete_session",
-        "description": "Delete a saved composition session.",
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "session_id": {
-                    "type": "string",
-                    "description": "Session ID to delete.",
-                },
-            },
-            "required": ["session_id"],
-            "additionalProperties": False,
-        },
-    },
-    {
-        "name": "generate_yaml",
-        "description": "Generate ELSPETH pipeline YAML from the current composition state.",
-        "parameters": {"type": "object", "properties": {}, "required": [], "additionalProperties": False},
-    },
-]
-
-_SESSION_TOOL_NAMES: frozenset[str] = frozenset(d["name"] for d in _SESSION_TOOL_DEFS)
-
 
 # The closed-root schema each session tool advertises is also the one that
 # admits its calls (``_dispatch_tool``), as the registry schema does for the
@@ -222,7 +164,9 @@ def _build_tool_defs() -> list[dict[str, Any]]:
         and ``parameters`` keys.
     """
     composer_defs = [d for d in get_tool_definitions() if d["name"] in _COMPOSER_TOOL_NAMES]
-    return composer_defs + list(_SESSION_TOOL_DEFS)
+    tool_defs = composer_defs + [dict(definition) for definition in _SESSION_TOOL_DEFS]
+    require_owned_tools("mcp", (definition["name"] for definition in tool_defs))
+    return tool_defs
 
 
 def _ensure_serializable(obj: Any) -> Any:
@@ -249,87 +193,20 @@ def _state_file_sink_collision_control_error(state: CompositionState) -> str | N
     return None
 
 
-def _tool_file_sink_collision_control_error(
-    tool_name: str,
-    arguments: Mapping[str, Any],
-    state: CompositionState,
-) -> str | None:
-    """Validate MCP mutation args that can create or update file sink options."""
-    if tool_name == "set_output":
-        if "sink_name" not in arguments or "plugin" not in arguments or "options" not in arguments:
-            return None
-        sink_name = arguments["sink_name"]
-        plugin = arguments["plugin"]
-        if not isinstance(sink_name, str) or not isinstance(plugin, str):
-            return None
-        set_output_options = arguments["options"]
-        if not isinstance(set_output_options, Mapping):
-            return None
-        return validate_composer_file_sink_collision_policy(
-            plugin,
-            set_output_options,
-            require_explicit=True,
-        )
-
-    if tool_name == "set_pipeline":
-        if "outputs" not in arguments:
-            return None
-        outputs = arguments["outputs"]
-        if not isinstance(outputs, list):
-            return None
-        for out_args in outputs:
-            if not isinstance(out_args, Mapping):
-                return None
-            if "plugin" not in out_args:
-                return None
-            if "sink_name" not in out_args:
-                return None
-            output_name = out_args["sink_name"]
-            plugin = out_args["plugin"]
-            if not isinstance(output_name, str) or not isinstance(plugin, str):
-                return None
-            # ``options`` is optional in the set_pipeline output schema; absence
-            # legitimately means "no options" → empty mapping, which the policy
-            # validator rejects with the explicit-collision-policy control error.
-            out_options = out_args["options"] if "options" in out_args else {}
-            if not isinstance(out_options, Mapping):
-                return None
-            error = validate_composer_file_sink_collision_policy(
-                plugin,
-                out_options,
-                require_explicit=True,
-            )
-            if error is not None:
-                return f"Output '{output_name}': {error}"
-        return None
-
-    if tool_name == "patch_output_options":
-        if "sink_name" not in arguments or "patch" not in arguments:
-            return None
-        sink_name = arguments["sink_name"]
-        patch = arguments["patch"]
-        if not isinstance(sink_name, str) or not isinstance(patch, dict):
-            return None
-        patch_dict = cast(dict[str, Any], patch)
-        current = next((o for o in state.outputs if o.name == sink_name), None)
-        if current is None:
-            return None
-        new_options = _apply_merge_patch(current.options, patch_dict)
-        return validate_composer_file_sink_collision_policy(
-            current.plugin,
-            new_options,
-            require_explicit=True,
-        )
-
-    return None
-
-
 McpRuntimePreflight = Callable[[CompositionState], Awaitable[ValidationResult]]
 SessionScopeProvider = Callable[[], str]
 
 
 class _McpClientSafeToolError(Exception):
     """Exception text intentionally safe for MCP transport error framing."""
+
+
+_INTEGRITY_STOP = "Audit integrity failure. Inspect the session and audit records before restarting the Composer server."
+
+
+# These tools act on a session named by the call, or on none. They stay
+# available while the working session is refused as damaged.
+_TOOLS_WITHOUT_WORKING_SESSION: frozenset[str] = frozenset({"new_session", "load_session", "list_sessions", "delete_session"})
 
 
 def _mcp_client_safe_tool_error(exc: Exception) -> _McpClientSafeToolError:
@@ -374,6 +251,9 @@ def _dispatch_tool(
     session_manager: SessionManager | None = None,
     session_checkout_ref: list[SessionCheckout | None] | None = None,
     mcp_root_authority: McpConfiguredRootAuthority | None = None,
+    *,
+    working_revision: str | None = None,
+    result_sink: list[ToolResultVariant] | None = None,
 ) -> dict[str, Any]:
     """Dispatch a tool call and return a result dict.
 
@@ -393,13 +273,6 @@ def _dispatch_tool(
     if tool_name in _COMPOSER_TOOL_NAMES:
         argument_error = _validate_tool_arguments(tool_name, arguments, state, raise_on_error=True)
         assert argument_error is None
-        control_error = _tool_file_sink_collision_control_error(tool_name, arguments, state)
-        if control_error is not None:
-            return {
-                "success": False,
-                "error": control_error,
-                "state": state.to_dict(),
-            }
         plugin_snapshot = PluginAvailabilitySnapshot.for_trained_operator(catalog)
         policy_catalog = PolicyCatalogView.for_trained_operator(catalog, plugin_snapshot)
         result = execute_tool(
@@ -413,15 +286,28 @@ def _dispatch_tool(
             runtime_preflight=runtime_preflight,
             validate_arguments=True,
             require_data_dir_for_paths=True,
+            require_explicit_file_sink_policy=True,
             mcp_root_authority=mcp_root_authority,
+            current_state_id=working_revision if tool_name in ("inspect_prompt_targets", "change_substring") else None,
             raise_schema_argument_errors=True,
+            # This transport has no approval step and its record keeps the received
+            # arguments, so nothing compares or stores the admitted operation.
+            admission=AdmissionCapture.for_call(
+                tool_name, state, session_scope="composer-mcp", plugin_snapshot=plugin_snapshot, baseline=baseline
+            ),
         )
-        response = result.to_dict()
+        if result_sink is not None:
+            result_sink.append(ToolResultVariant.COMPLETED)
+        # Inventory contracts omit catalog hints. Detail contracts retain
+        # requirements until projection against MCP's advertised tools.
+        if response_contract_for(tool_name) in PLUGIN_DISCOVERY_RESPONSE_CONTRACTS:
+            response = dict(admit_discovery_result(tool_name, result).to_dict())
+        else:
+            response = dict(result.to_dict())
+            if "data" in response:
+                response["data"] = _ensure_serializable(response["data"])
+        # MCP adds its own state field to the Composer envelope.
         response["state"] = result.updated_state.to_dict()
-        # Discovery tools return Pydantic models (PluginSummary, PluginSchemaInfo)
-        # that aren't JSON-serializable. Recursively convert them.
-        if "data" in response:
-            response["data"] = _ensure_serializable(response["data"])
         return response
 
     return {
@@ -478,65 +364,30 @@ def _validation_to_dict(validation: Any) -> _ValidationPayload:
     }
 
 
-def _session_id_argument(arguments: dict[str, Any]) -> str:
-    """Return a validated session_id or raise the Tier-3 argument exception."""
+def _checked_session_id(selector: SessionSelectorArguments) -> str:
+    """Return the selected session, or refuse an ID this server never issues."""
     try:
-        session_id = arguments["session_id"]
-    except KeyError as exc:
-        raise ToolArgumentError(
-            argument="session_id",
-            expected="a 12-character lowercase hex string",
-            actual_type="missing",
-        ) from exc
-
-    try:
-        _validate_session_id(session_id)
+        _validate_session_id(selector.session_id)
     except InvalidSessionIdError as exc:
         raise ToolArgumentError(
             argument="session_id",
             expected="a 12-character lowercase hex string",
             actual_type="invalid_session_id",
+            code="semantic_rule",
         ) from exc
-    except TypeError as exc:
-        raise ToolArgumentError(
-            argument="session_id",
-            expected="a 12-character lowercase hex string",
-            actual_type=type(session_id).__name__,
-        ) from exc
-
-    return cast(str, session_id)
-
-
-def _new_session_name_argument(arguments: Mapping[str, object]) -> str:
-    """Return a validated new_session name or the documented default."""
-    if "name" not in arguments:
-        return "Untitled Pipeline"
-
-    name = arguments["name"]
-    if type(name) is not str:
-        raise ToolArgumentError(
-            argument="name",
-            expected="a string",
-            actual_type=type(name).__name__,
-        )
-
-    return name
+    return selector.session_id
 
 
 def _dispatch_session_tool(
     tool_name: str,
-    arguments: dict[str, Any],
+    arguments: Mapping[str, JsonValue],
     state: CompositionState,
     manager: SessionManager,
     active_checkout_ref: list[SessionCheckout | None],
 ) -> dict[str, Any]:
     """Handle session management tools."""
     if tool_name == "new_session":
-        # Tier-3 MCP args. ``name`` is optional (required: []); its schema
-        # documents the default "Untitled Pipeline", so absence is a declared
-        # API-contract default, not an inference from adjacent fields. If present,
-        # the value must match the advertised string schema exactly.
-        name = _new_session_name_argument(arguments)
+        name = _validate_mutation_arguments(NewSessionArguments, arguments, "new_session arguments").name
         session_id, new_state = manager.new_session(name=name)
         saved = manager.save_if_current(session_id, new_state, expected_token=None)
         active_checkout_ref[0] = SessionCheckout(
@@ -551,7 +402,7 @@ def _dispatch_session_tool(
         }
 
     if tool_name == "save_session":
-        session_id = _session_id_argument(arguments)
+        session_id = _checked_session_id(_validate_mutation_arguments(SessionSelectorArguments, arguments, "save_session arguments"))
         active_checkout = active_checkout_ref[0]
         if active_checkout is None or active_checkout.session_id != session_id:
             raise SessionCheckoutMismatchError(
@@ -575,7 +426,7 @@ def _dispatch_session_tool(
         }
 
     if tool_name == "load_session":
-        session_id = _session_id_argument(arguments)
+        session_id = _checked_session_id(_validate_mutation_arguments(SessionSelectorArguments, arguments, "load_session arguments"))
         try:
             checkout = manager.checkout(session_id)
         except SessionNotFoundError:
@@ -600,7 +451,7 @@ def _dispatch_session_tool(
         }
 
     if tool_name == "delete_session":
-        session_id = _session_id_argument(arguments)
+        session_id = _checked_session_id(_validate_mutation_arguments(SessionSelectorArguments, arguments, "delete_session arguments"))
         try:
             manager.delete(session_id)
         except SessionNotFoundError:
@@ -641,6 +492,31 @@ def _dispatch_session_tool(
     # Should not be reachable — _SESSION_TOOL_NAMES is derived from
     # _SESSION_TOOL_DEFS which is the only caller path.
     raise AssertionError(f"Unhandled session tool: {tool_name}")
+
+
+@dataclass(frozen=True, slots=True)
+class _WorkingSnapshot:
+    """Live MCP composition and its nondurable working revision."""
+
+    state: CompositionState
+    revision: str
+
+
+@dataclass(slots=True)
+class _AuditSession:
+    """A preview keeps this binding across preflight on the server loop.
+
+    Calls started before resolution share the buffer's first destination.
+    Subsequent checkouts get fresh bindings so they cannot redirect those calls.
+    """
+
+    session_id: str | None = None
+
+    def checkout(self, session_id: str) -> _AuditSession:
+        if self.session_id is None:
+            self.session_id = session_id
+            return self
+        return _AuditSession(session_id)
 
 
 def create_server(
@@ -701,24 +577,21 @@ def create_server(
     server = Server("elspeth-composer")
     session_manager = SessionManager(scratch_dir)
     coordinator = runtime_preflight_coordinator or RuntimePreflightCoordinator()
-    session_id_ref: list[str | None] = [None]
-    audit_recorder: ComposerToolRecorder = (
-        recorder
-        if recorder is not None
-        else JsonlEventRecorder(
-            scratch_dir,
-            lambda: session_id_ref[0],
-        )
-    )
+    audit_session = _AuditSession()
+    sidecar: JsonlEventRecorder | None = None
+    audit_recorder: ComposerToolRecorder
+    if recorder is None:
+        sidecar = JsonlEventRecorder(scratch_dir, lambda: audit_session.session_id)
+        audit_recorder = sidecar
+    else:
+        audit_recorder = recorder
 
     def current_session_scope() -> str:
         if session_scope_provider is not None:
             return session_scope_provider()
-        session_id = session_id_ref[0] if session_id_ref[0] is not None else "unsaved"
+        session_id = audit_session.session_id if audit_session.session_id is not None else "unsaved"
         return f"composer-mcp:{scratch_dir.resolve()}:{session_id}"
 
-    # Mutable state container — list-of-one pattern allows the
-    # inner closures to mutate without nonlocal.
     initial_state = CompositionState(
         source=None,
         nodes=(),
@@ -727,7 +600,13 @@ def create_server(
         metadata=PipelineMetadata(),
         version=1,
     )
-    state_ref: list[CompositionState] = [initial_state]
+    revision_namespace = uuid.uuid4().hex
+    revision_generation = count()
+
+    def next_working_revision() -> str:
+        return f"{revision_namespace}:{next(revision_generation)}"
+
+    state_ref = _WorkingSnapshot(initial_state, next_working_revision())
     # B5: Baseline for diff_pipeline — captured at session create/load.
     baseline_ref: list[CompositionState] = [initial_state]
     # Exact durable evidence for the state snapshot from the active session.
@@ -746,22 +625,50 @@ def create_server(
             for d in tool_defs
         ]
 
+    integrity_failed = False
+    # Damage found in work that no session holds, by its working revision.
+    # Leaving that work ends the refusal, because its revision never returns.
+    damaged_unsaved_revision: str | None = None
+
     @server.call_tool(validate_input=False)  # type: ignore[untyped-decorator]
     async def call_tool(
         name: str,
         arguments: dict[str, Any],
     ) -> CallToolResult | list[TextContent]:
+        nonlocal integrity_failed
+        if integrity_failed:
+            raise _McpClientSafeToolError(_INTEGRITY_STOP)
+        try:
+            return await audited_call(name, arguments)
+        except Exception as exc:
+            # The SDK publishes str(exc) verbatim. Preserve the original as
+            # the local cause and expose only the fixed refusal to the client.
+            if integrity_failed or carries_audit_integrity_failure(exc):
+                integrity_failed = True
+                raise _McpClientSafeToolError(_INTEGRITY_STOP) from exc
+            raise
+
+    async def audited_call(name: str, arguments: dict[str, JsonValue]) -> CallToolResult | list[TextContent]:
+        nonlocal state_ref, audit_session, integrity_failed, damaged_unsaved_revision
+        if sidecar is not None:
+            sidecar.require_dispatch_ready()
+        snapshot = state_ref
+        dispatch_session = audit_session
+        # Resolution can bind a later session to dispatch_session while a
+        # preview waits. This id names the session that owns the snapshot.
+        snapshot_session_id = dispatch_session.session_id
+        damage_found = False
         runtime_preflight_callback: RuntimePreflight | None = None
         # Audit envelope around the entire dispatch. The try/finally
         # makes "audit fires before return" structurally enforceable —
         # success path, ARG_ERROR path, and PLUGIN_CRASH path all flow
-        # through the recorder before this coroutine yields. Mirrors
+        # through the recorder before this coroutine exits. Mirrors
         # the AuditedLLMClient.chat_completion shape in
         # plugins/infrastructure/clients/llm.py.
         tool_call_id = uuid.uuid4().hex
         started_at = datetime.now(UTC)
         started_ns = time.monotonic_ns()
-        version_before = state_ref[0].version
+        version_before = snapshot.state.version
         # Pre-compute canonical args + hash so the audit record is
         # complete on every exit path. canonical_json may itself raise
         # ValueError on non-finite floats (Tier-3 boundary policy);
@@ -770,7 +677,7 @@ def create_server(
         try:
             arguments_canonical = canonical_json(arguments)
             arguments_hash = stable_hash(arguments)
-            canonicalization_failed: BaseException | None = None
+            canonicalization_failed: TypeError | ValueError | None = None
         except (ValueError, TypeError) as canon_exc:
             # Store only the argument-error class and top-level field count.
             projection = arg_error_arguments_projection(error_class=type(canon_exc).__name__, field_count=len(arguments))
@@ -779,17 +686,14 @@ def create_server(
             canonicalization_failed = canon_exc
 
         result_dict: dict[str, Any] | None = None
-        status: ComposerToolStatus = ComposerToolStatus.SUCCESS
+        status: ComposerToolStatus | None = None
         error_class: str | None = None
         error_category: ToolArgumentErrorCategory | None = None
         error_message: str | None = None
-        # Captured for ARG_ERROR/PLUGIN_CRASH paths so result_canonical can
-        # mirror what the LLM saw (Solution-architect review H4 — the LLM
-        # made a decision against this payload, audit primacy demands it
-        # is recorded).
-        error_payload_for_audit: dict[str, Any] | None = None
+        # Keep the same body sent to the client. Protective refusals and
+        # crashes have no retained response.
+        error_payload_for_audit: ComposerArgErrorPayload | None = None
         clear_session_after_audit = False
-        checkout_refused = False
 
         def _store_value_free_arguments(error_class: str) -> None:
             nonlocal arguments_canonical, arguments_hash
@@ -797,30 +701,57 @@ def create_server(
             arguments_canonical = canonical_json(projection)
             arguments_hash = stable_hash(projection)
 
-        def _argument_error_result(exc: BaseException, category: ToolArgumentErrorCategory) -> CallToolResult:
+        def _argument_error_result(exc: ToolArgumentError | TypeError | ValueError) -> CallToolResult:
             nonlocal status, error_class, error_category, error_message, error_payload_for_audit
             # Bad LLM arguments only. ToolArgumentError messages are
             # safe by construction; the canonicalization pre-dispatch
             # path records the class canonical_json actually raised and
             # uses class-name only to avoid echoing raw argument values.
-            status = ComposerToolStatus.ARG_ERROR
             error_class = type(exc).__name__
             _store_value_free_arguments(error_class)
+            if isinstance(exc, ToolArgumentError):
+                body = arg_error_payload(exc, name)
+                category = exc.category
+            else:
+                label = name if name in _COMPOSER_TOOL_NAMES or name in _SESSION_TOOL_NAMES else "unknown"
+                body = argument_refusal_body(
+                    code="argument_canonicalization_failed",
+                    error=f"Tool '{label}' arguments are not canonical JSON ({safe_arg_error_class(error_class)}).",
+                )
+                category = ToolArgumentErrorCategory.CANONICALIZATION
+            status = ComposerToolStatus.ARG_ERROR
             error_category = category
-            error_message = type(exc).__name__
-            # Build a structured payload so the LLM and the audit row
-            # see the same string (Solution-architect H4 symmetry fix).
-            safe_message = str(exc.args[0]) if type(exc) is ToolArgumentError and exc.args else error_message
-            error_payload_for_audit = {
-                "error": f"Tool error: {safe_message}",
-                "isError": True,
-            }
+            error_message = error_class
+            error_payload_for_audit = body
             return CallToolResult(
-                content=[TextContent(type="text", text=f"Tool error: {safe_message}")],
+                content=[TextContent(type="text", text=json.dumps(body))],
                 isError=True,
             )
 
-        def _capture_plugin_crash(exc: Exception) -> None:
+        def _working_session_refusal() -> DamagedSessionError | None:
+            if snapshot_session_id is not None:
+                return session_manager.refusal(snapshot_session_id)
+            return DamagedSessionError.for_unsaved_work() if snapshot.revision == damaged_unsaved_revision else None
+
+        def _require_undamaged_working_session() -> None:
+            refusal = None if name in _TOOLS_WITHOUT_WORKING_SESSION else _working_session_refusal()
+            if refusal is not None:
+                raise refusal
+
+        def _damaged_session_result(exc: DamagedSessionError) -> CallToolResult:
+            # Nothing was changed. Record the same body the client receives,
+            # as for a checkout mismatch.
+            nonlocal status, result_dict
+            result_dict = {
+                "success": False,
+                "error": str(exc),
+                "code": "session_damaged",
+                "session_id": exc.session_id,
+            }
+            status = ComposerToolStatus.FAILED
+            return CallToolResult(content=[TextContent(type="text", text=json.dumps(result_dict, indent=2))], isError=True)
+
+        def _capture_plugin_crash(exc: BaseException) -> None:
             nonlocal status, error_class, error_message
             # PLUGIN_CRASH path. Per docs/guides/data-trust-and-error-handling.md
             # §Plugin Ownership: let the exception propagate. Record the crash
@@ -830,23 +761,30 @@ def create_server(
             error_message = type(exc).__name__
 
         try:
+            _require_undamaged_working_session()
+
+            # These paths can return feedback or start preflight before
+            # _dispatch_tool applies its protective admission check.
+            if canonicalization_failed is not None or (name == "preview_pipeline" and runtime_preflight is not None):
+                require_no_credential_material_for_tool(
+                    name, arguments, surface="composer_mcp_tool_arguments", credential_state=snapshot.state
+                )
+
             if canonicalization_failed is not None:
                 # Pre-dispatch ARG_ERROR: malformed LLM arguments.
-                return _argument_error_result(canonicalization_failed, ToolArgumentErrorCategory.CANONICALIZATION)
-
-            if name in _COMPOSER_TOOL_NAMES:
-                try:
-                    argument_error = _validate_tool_arguments(name, arguments, state_ref[0], raise_on_error=True)
-                    assert argument_error is None
-                except ToolArgumentError as exc:
-                    return _argument_error_result(exc, exc.category)
+                return _argument_error_result(canonicalization_failed)
 
             if name == "preview_pipeline" and runtime_preflight is not None:
+                try:
+                    argument_error = _validate_tool_arguments(name, arguments, snapshot.state, raise_on_error=True)
+                    assert argument_error is None
+                except ToolArgumentError as exc:
+                    return _argument_error_result(exc)
                 try:
                     if preflight_settings_hash is None:
                         raise ValueError("runtime_preflight_settings_hash is required when runtime_preflight is configured")
                     preview_preflight = await _mcp_preview_runtime_preflight(
-                        state_ref[0],
+                        snapshot.state,
                         coordinator=coordinator,
                         session_scope=current_session_scope(),
                         settings_hash=preflight_settings_hash,
@@ -855,8 +793,15 @@ def create_server(
                     )
                 except Exception as exc:
                     _capture_plugin_crash(exc)
+                    if carries_audit_integrity_failure(exc):
+                        raise
                     raise _mcp_client_safe_tool_error(exc) from exc
 
+                # Another call may have stopped this server during preflight.
+                # Finish this admitted call's audit without invoking the tool.
+                if integrity_failed:
+                    raise AuditIntegrityError(_INTEGRITY_STOP)
+                _require_undamaged_working_session()
                 _captured = preview_preflight
 
                 def _make_mcp_callback(
@@ -870,10 +815,11 @@ def create_server(
                 runtime_preflight_callback = _make_mcp_callback()
 
             try:
+                completed_results: list[ToolResultVariant] = []
                 result_dict = _dispatch_tool(
                     name,
                     arguments,
-                    state_ref[0],
+                    snapshot.state,
                     catalog,
                     scratch_dir,
                     baseline=baseline_ref[0],
@@ -881,13 +827,14 @@ def create_server(
                     session_manager=session_manager,
                     session_checkout_ref=session_checkout_ref,
                     mcp_root_authority=mcp_root_authority,
+                    working_revision=snapshot.revision,
+                    result_sink=completed_results,
                 )
             except ToolArgumentError as exc:
-                return _argument_error_result(exc, exc.category)
+                return _argument_error_result(exc)
             except SessionCheckoutMismatchError as exc:
                 # Expected refusal: dispatch completed without changing state.
                 # Persist the same safe diagnostic the MCP client receives.
-                checkout_refused = True
                 result_dict = {
                     "success": False,
                     "error": str(exc),
@@ -895,18 +842,8 @@ def create_server(
                     "requested_session_id": exc.requested_session_id,
                     "active_session_id": exc.active_session_id,
                 }
-            except CredentialMaterialRefused as exc:
-                status = ComposerToolStatus.ARG_ERROR
-                error_class = type(exc).__name__
-                error_category = ToolArgumentErrorCategory.CREDENTIAL_MATERIAL
-                error_message = CREDENTIAL_REFUSAL_ERROR_MESSAGE
-                _store_value_free_arguments(error_class)
-                raise
-            except Exception as exc:
-                _capture_plugin_crash(exc)
-                raise
 
-            # Success path: handle state update, redaction, and MCP-visible
+            # Completed path: handle state update, redaction, and MCP-visible
             # response serialization. Wrap in its own try/except per
             # Solution-architect review H2: a Tier-1 invariant breach reading
             # back our own dispatch output (e.g. CompositionState.from_dict
@@ -915,24 +852,13 @@ def create_server(
             # a response that cannot be sent to the client is not a successful
             # dispatch.
             try:
+                success = result_dict["success"]
+                if type(success) is not bool:
+                    raise TypeError("MCP tool result must report a boolean operation outcome")
                 if "state" in result_dict:
                     new_state = CompositionState.from_dict(result_dict["state"])
-                    # generate_yaml is a read-only public-export operation.
-                    # Its adjacent state is intentionally the scrubbed public
-                    # projection, so never replace the private working state
-                    # with that projection after validating its wire shape.
-                    if name != "generate_yaml":
-                        state_ref[0] = new_state
-                    # Capture baseline when session is created or loaded.
-                    # load_session can return success=False on SessionNotFoundError;
-                    # in that case, leave session_id_ref unchanged so the scratch
-                    # session scope ("unsaved") is used.
-                    if name in ("new_session", "load_session"):
-                        baseline_ref[0] = new_state
-                        if result_dict["success"]:
-                            resolved_sid: str = result_dict["data"]["session_id"]
-                            session_id_ref[0] = resolved_sid
-                            audit_recorder.resolve_session(resolved_sid)
+                    if not success and new_state.version != version_before:
+                        raise ValueError("Refused MCP tool operation changed the revision")
                     # Keep the deleted session id active until the finally
                     # block records this destructive success. Then clear it
                     # so subsequent calls use the unsaved scope unless a
@@ -941,13 +867,40 @@ def create_server(
                         deleted_sid: str = result_dict["data"]["session_id"]
                         active_checkout = session_checkout_ref[0]
                         clear_session_after_audit = active_checkout is not None and active_checkout.session_id == deleted_sid
+                    replace_checkout = result_dict["success"] and (name in ("new_session", "load_session") or clear_session_after_audit)
+                    if replace_checkout or (result_dict["success"] and name in _MUTATION_TOOLS):
+                        # Dispatch and the working-state CAS run without yielding on
+                        # the server loop. The awaitable preview path is read-only.
+                        if state_ref is not snapshot:
+                            raise ValueError("MCP working snapshot changed during dispatch")
+                        changed = replace_checkout or composition_content_hash(new_state) != composition_content_hash(snapshot.state)
+                        revision = next_working_revision() if changed else snapshot.revision
+                        state_ref = _WorkingSnapshot(new_state, revision)
+                    if success and name in ("new_session", "load_session"):
+                        baseline_ref[0] = new_state
+                        resolved_sid: str = result_dict["data"]["session_id"]
+                        audit_session = audit_session.checkout(resolved_sid)
+                        audit_recorder.resolve_session(resolved_sid)
                     # B4: Redact storage paths from the response sent to the agent.
                     if name == "generate_yaml":
-                        result_dict["state"] = generate_public_composition_dict(state_ref[0])
+                        result_dict["state"] = generate_public_composition_dict(snapshot.state)
                     else:
                         result_dict["state"] = redact_source_storage_path(result_dict["state"])
+                    # A tool that left a damaged session in place must not
+                    # present its composition as usable.
+                    if state_ref is snapshot and _working_session_refusal() is not None:
+                        del result_dict["state"]
+                from elspeth.web.composer.hint_projection import project_wire_result
+
+                offered = frozenset(definition["name"] for definition in _build_tool_defs())
+                result_dict = project_wire_result(
+                    json.loads(json.dumps(result_dict)),
+                    offered,
+                    name,
+                    completed_results[0] if completed_results else ToolResultVariant.SUBSTITUTION,
+                )
                 response_text = json.dumps(result_dict, indent=2)
-            except (KeyError, TypeError, ValueError) as readback_exc:
+            except Exception as readback_exc:
                 # Tier-1 read-back failure on our own dispatch output.
                 # Reclassify as PLUGIN_CRASH and re-raise — the original
                 # success the dispatcher claimed is no longer truthful.
@@ -957,10 +910,46 @@ def create_server(
                 result_dict = None
                 raise
 
-            if checkout_refused:
-                return CallToolResult(content=[TextContent(type="text", text=response_text)], isError=True)
-            return [TextContent(type="text", text=response_text)]
+            status = ComposerToolStatus.SUCCESS if success else ComposerToolStatus.FAILED
+            return CallToolResult(content=[TextContent(type="text", text=response_text)], isError=not success)
+        except DamagedSessionError as exc:
+            return _damaged_session_result(exc)
+        except CredentialMaterialRefused as exc:
+            if status is None:
+                status = ComposerToolStatus.ARG_ERROR
+                error_class = type(exc).__name__
+                error_category = ToolArgumentErrorCategory.CREDENTIAL_MATERIAL
+                error_message = CREDENTIAL_REFUSAL_ERROR_MESSAGE
+                _store_value_free_arguments(error_class)
+            raise
+        except asyncio.CancelledError:
+            status = ComposerToolStatus.CANCELLED
+            error_class = "CancelledError"
+            error_message = "cancelled"
+            raise
+        except BaseException as exc:
+            if status not in (ComposerToolStatus.ARG_ERROR, ComposerToolStatus.PLUGIN_CRASH):
+                _capture_plugin_crash(exc)
+            # Refuse before recording. A recorder failure in finally can
+            # supersede the original exception at the SDK boundary.
+            if carries_audit_integrity_failure(exc):
+                if isinstance(exc, Exception) and is_confined_to_session_state(exc) and name not in _TOOLS_WITHOUT_WORKING_SESSION:
+                    damage_found = True
+                    # error_class keeps the cause; the client gets the refusal
+                    # that every later call gets.
+                    if snapshot_session_id is not None:
+                        session_manager.mark_damaged(snapshot_session_id)
+                    else:
+                        damaged_unsaved_revision = snapshot.revision
+                    refusal = _working_session_refusal()
+                    assert refusal is not None
+                    return _damaged_session_result(refusal)
+                # The damage is not known to belong to one session.
+                integrity_failed = True
+            raise
         finally:
+            if status is None:
+                raise RuntimeError("MCP tool dispatch finished without an audit disposition")
             finished_at = datetime.now(UTC)
             latency_ms = (time.monotonic_ns() - started_ns) // 1_000_000
 
@@ -969,7 +958,7 @@ def create_server(
             version_after: int | None
             result_canonicalization_failure: BaseException | None = None
 
-            if status == ComposerToolStatus.SUCCESS and result_dict is not None:
+            if status in (ComposerToolStatus.SUCCESS, ComposerToolStatus.FAILED) and result_dict is not None:
                 # Result canonicalization happens AFTER state-mutation +
                 # redaction so the recorded result mirrors what was sent
                 # back to the LLM. Crash-on-anomaly, no sentinel fallback
@@ -982,7 +971,11 @@ def create_server(
                 try:
                     result_canonical = canonical_json(result_dict)
                     result_hash = stable_hash(result_dict)
-                    version_after = state_ref[0].version
+                    # A read-only preview may have yielded to a mutation or checkout.
+                    if status is ComposerToolStatus.FAILED or name == "preview_pipeline":
+                        version_after = version_before
+                    else:
+                        version_after = state_ref.state.version
                 except (ValueError, TypeError) as canon_result_exc:
                     result_canonicalization_failure = canon_result_exc
                     status = ComposerToolStatus.PLUGIN_CRASH
@@ -998,9 +991,7 @@ def create_server(
                 result_hash = stable_hash(error_payload_for_audit)
                 version_after = None
             else:
-                # PLUGIN_CRASH path: no result was sent to the LLM (the
-                # exception propagates as a server error). version_after
-                # is None to signal "dispatch did not complete".
+                # A crash or cancellation did not return a completed result.
                 result_canonical = None
                 result_hash = None
                 version_after = None
@@ -1024,10 +1015,25 @@ def create_server(
                 error_category=error_category,
             )
             try:
-                audit_recorder.record(invocation)
+                if name == "preview_pipeline" and sidecar is not None and dispatch_session.session_id is not None:
+                    sidecar.record_for_session(invocation, dispatch_session.session_id)
+                else:
+                    audit_recorder.record(invocation)
+                # This call is on record, in a second file if need be. A
+                # session whose event file refuses records takes no more.
+                for recorded_session_id in (dispatch_session.session_id, audit_session.session_id):
+                    if sidecar is not None and recorded_session_id is not None and sidecar.events_unwritable(recorded_session_id):
+                        session_manager.mark_events_unwritable(recorded_session_id)
+            except Exception:
+                # The server's own recorder now refuses every call, and its
+                # error names a local path. Damage without its record cannot
+                # be left to one session either.
+                if damage_found or sidecar is not None:
+                    integrity_failed = True
+                raise
             finally:
                 if clear_session_after_audit:
-                    session_id_ref[0] = None
+                    audit_session = _AuditSession()
                     session_checkout_ref[0] = None
             if result_canonicalization_failure is not None:
                 # The client must not receive an unaudited success; the
@@ -1073,6 +1079,7 @@ def _build_stdio_server(
             profile_registry=None,
             catalog=catalog,
             secret_service=None,
+            deferred_secret_values=DeferredSecretValueValidation(),
             mcp_root_authority=authority,
         )
 

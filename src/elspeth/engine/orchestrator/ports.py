@@ -7,17 +7,20 @@ a runtime leaf while call sites can depend on focused capability slices.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any, Protocol
+from typing import TYPE_CHECKING, Protocol
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Mapping, Sequence
 
-    from elspeth.contracts import RowResult, TokenInfo
+    from elspeth.contracts import RowResult, SourceProtocol, SourceRow, TokenInfo, TransformProtocol
     from elspeth.contracts.barrier_scalars import BarrierScalars
     from elspeth.contracts.coordination import CoordinationToken
+    from elspeth.contracts.enums import TriggerType
+    from elspeth.contracts.errors import QuarantineSubstitution
     from elspeth.contracts.events import TelemetryEvent
     from elspeth.contracts.plugin_context import PluginContext
     from elspeth.contracts.scheduler import GroupLossSpec
+    from elspeth.contracts.schema_contract import SchemaContract
     from elspeth.contracts.types import CoalesceName, NodeID
     from elspeth.engine.admission import OwedWork, WorkPrevented
     from elspeth.engine.executors.collector import CollectorExecutor
@@ -57,9 +60,11 @@ class TokenCreationPort(RunIdentityPort, Protocol):
         source_row_index: int,
         ingest_sequence: int,
         row: object,
+        header_contract: SchemaContract | None = None,
         validation_error_id: str | None,
         quarantine_sink: str,
         quarantine_error: str,
+        substitutions: tuple[QuarantineSubstitution, ...],
         quarantine_edge_id: str,
     ) -> RowResult:
         raise NotImplementedError
@@ -73,7 +78,21 @@ class TokenCreationPort(RunIdentityPort, Protocol):
 class RowProcessingPort(Protocol):
     """Processor surface for source row execution."""
 
-    def process_row(self, *args: Any, **kwargs: Any) -> Any:
+    def process_row(
+        self,
+        row_index: int,
+        source_row: SourceRow,
+        transforms: Sequence[TransformProtocol],
+        ctx: PluginContext,
+        *,
+        coalesce_node_id: NodeID | None = None,
+        coalesce_name: CoalesceName | None = None,
+        source_node_id: NodeID | None = None,
+        source_plugin: SourceProtocol | None = None,
+        source_on_success: str | None = None,
+        source_row_index: int,
+        ingest_sequence: int,
+    ) -> list[RowResult]:
         raise NotImplementedError
 
 
@@ -84,13 +103,15 @@ class AggregationProcessorPort(Protocol):
         """Advance every continuation of one out-of-claim flush in one drain."""
         ...
 
-    def check_aggregation_timeout(self, *args: Any, **kwargs: Any) -> Any:
+    def check_aggregation_timeout(self, node_id: NodeID) -> tuple[bool, TriggerType | None]:
         raise NotImplementedError
 
-    def get_aggregation_buffer_count(self, *args: Any, **kwargs: Any) -> int:
+    def get_aggregation_buffer_count(self, node_id: NodeID) -> int:
         raise NotImplementedError
 
-    def handle_timeout_flush(self, *args: Any, **kwargs: Any) -> Any:
+    def handle_timeout_flush(
+        self, node_id: NodeID, transform: TransformProtocol, ctx: PluginContext, trigger_type: TriggerType
+    ) -> tuple[tuple[RowResult, ...], list[WorkItem]]:
         raise NotImplementedError
 
 
@@ -105,10 +126,6 @@ class SchedulerDrainPort(Protocol):
         """Return whether the durable scheduler has active non-terminal work."""
         ...
 
-    def summarize_scheduled_work(self) -> tuple[str, ...]:
-        """Return grouped active scheduler work for invariant diagnostics."""
-        ...
-
 
 class SchedulerQuiescencePort(RunIdentityPort, Protocol):
     """Processor surface for scheduler quiescence and peer-lease checks."""
@@ -121,12 +138,20 @@ class SchedulerQuiescencePort(RunIdentityPort, Protocol):
         """Return whether any peer worker holds an unexpired LEASED item."""
         ...
 
-    def peer_lease_wait_budget_seconds(self) -> float:
-        """Return bounded wait budget for peer-held active item leases."""
+    def peer_active_lease_owners(self) -> tuple[str, ...]:
+        """Return the distinct peers that still hold producer claims."""
         ...
 
-    def peer_active_lease_owners(self) -> tuple[str, ...]:
-        """Return distinct peer lease owners holding unexpired LEASED rows."""
+    def seconds_until_open_write_rows_are_free(self) -> float | None:
+        """Time left on another worker's last lease of a row of an unfinished output write, or None."""
+        ...
+
+    def peers_that_left_failed_work(self) -> Mapping[str, bool]:
+        """Other workers behind a failed row that still owes work, each with whether it has left the run."""
+        ...
+
+    def requeue_rows_of_departed_workers(self) -> int:
+        """Return to READY the rows that other workers failed without an outcome before they left the run."""
         ...
 
     def reap_expired_peer_leases(self) -> int:
@@ -156,12 +181,21 @@ class LateWorkDrainPort(SchedulerDrainPort, WorkPreventedSource, Protocol):
 class BarrierIntakePort(RunIdentityPort, Protocol):
     """Processor surface for journal-first barrier intake and quiescence."""
 
+    @property
+    def scheduler_drain_generation(self) -> int: ...
+
+    def drain_ready_continuations(self, ctx: PluginContext) -> list[RowResult]: ...
+
     def run_barrier_intake(self, ctx: PluginContext) -> list[RowResult]:
         """Run one journal-first barrier intake pass."""
         ...
 
     def has_blocked_barrier_work(self) -> bool:
         """Return whether durable BLOCKED barrier holds remain."""
+        ...
+
+    def owes_escalation(self) -> bool:
+        """Return whether a group failure has not yet reached its enclosing closer."""
         ...
 
     def count_unquiesced_scheduler_work(self) -> int:
@@ -238,14 +272,6 @@ class SchedulerTerminalizer(Protocol):
         ...
 
 
-class SinkTerminalizationPort(SchedulerTerminalizer, Protocol):
-    """Full processor surface for sink-bound scheduler terminalization."""
-
-    def mark_sink_bound_scheduler_terminal(self, token_id: str) -> None:
-        """Mark one scheduler sink handoff complete after sink outcome durability."""
-        ...
-
-
 class BarrierScalarsSource(Protocol):
     """Narrow processor surface the checkpoint-progress callback needs."""
 
@@ -304,7 +330,7 @@ class RowProcessorHandle(
     CoalesceCompletionPort,
     RowUnionExecutorSource,
     CollectorExecutorSource,
-    SinkTerminalizationPort,
+    SchedulerTerminalizer,
     BarrierScalarsSource,
     SinkStepResolver,
     WorkPreventedSource,

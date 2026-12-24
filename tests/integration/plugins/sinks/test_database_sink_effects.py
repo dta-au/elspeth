@@ -62,11 +62,11 @@ def _config(url: str, *, ledger: dict[str, object] | None = _LEDGER) -> dict[str
     return config
 
 
-def _provision(url: str, *, ledger: bool = True) -> None:
+def _provision(url: str, *, ledger: bool = True, table: str = "output") -> None:
     engine = create_engine(url)
     metadata = MetaData()
     Table(
-        "output",
+        table,
         metadata,
         Column("id", Integer, nullable=False, unique=True),
         Column("name", Text, nullable=False),
@@ -93,6 +93,28 @@ def _prepare(sink: DatabaseSink, rows: tuple[dict[str, object], ...], *, effect_
         ),
         _CTX,
     )
+
+
+@pytest.mark.parametrize(("table", "encoded"), [("sales@2026", "sales%402026"), ("sales%402026", "sales%25402026")])
+def test_quoted_table_survives_commit_and_recovery(tmp_path: Path, table: str, encoded: str) -> None:
+    url = f"sqlite:///{tmp_path / 'sales.db'}"
+    _provision(url, table=table)
+    options = {**_config(url), "table": table}
+    sink = inject_write_failure(DatabaseSink(options))
+    try:
+        plan = _prepare(sink, ({"id": 1, "name": "one"},))
+        committed = sink.commit_effect(plan, _CTX)
+        assert committed.descriptor.path_or_uri == f"db+quoted://{encoded}@{url}"
+        assert committed.descriptor.metadata == {"table": table, "row_count": 1}
+    finally:
+        sink.close()
+    reopened = inject_write_failure(DatabaseSink(options))
+    try:
+        recovered = reopened.reconcile_effect(plan, _CTX)
+        assert recovered.kind is SinkEffectReconcileKind.APPLIED_WITH_EXACT_DESCRIPTOR
+        assert recovered.descriptor == committed.descriptor
+    finally:
+        reopened.close()
 
 
 def test_inspection_is_read_only_and_refuses_missing_operator_ledger(tmp_path: Path) -> None:

@@ -1,4 +1,4 @@
-"""BLOB_QUOTA_EXCEEDED guidance is true for every refusal that carries the code.
+"""blob_quota_exceeded guidance is true for every refusal that carries the code.
 
 ``set_pipeline`` gives this code for three refusals: an inline file over the
 per-file limit, the call's inline files over the pipeline total for file-held
@@ -19,7 +19,7 @@ from tests.unit.web.composer.test_set_pipeline_inline_file_caps import _ascii, _
 
 
 def _guidance() -> tuple[str, str]:
-    guidance = explain_validation_code("BLOB_QUOTA_EXCEEDED")
+    guidance = explain_validation_code("blob_quota_exceeded")
     assert guidance is not None
     return guidance
 

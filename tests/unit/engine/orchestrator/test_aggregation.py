@@ -379,6 +379,7 @@ class TestCheckAggregationTimeouts:
             processor=processor,
             ctx=_make_context(),
             pending_tokens=pending,
+            check_coordination_latch=None,
         )
 
         assert result.rows_succeeded == 0
@@ -396,6 +397,7 @@ class TestCheckAggregationTimeouts:
             processor=processor,
             ctx=_make_context(),
             pending_tokens=pending,
+            check_coordination_latch=None,
         )
 
         assert result.rows_succeeded == 0
@@ -412,6 +414,7 @@ class TestCheckAggregationTimeouts:
             processor=processor,
             ctx=_make_context(),
             pending_tokens=pending,
+            check_coordination_latch=None,
         )
 
         assert result.rows_succeeded == 0
@@ -446,6 +449,7 @@ class TestCheckAggregationTimeouts:
             ctx=_make_context(),
             pending_tokens=pending,
             agg_transform_lookup=lookup,
+            check_coordination_latch=None,
         )
 
         # Condition trigger should flush (not be skipped)
@@ -469,6 +473,7 @@ class TestCheckAggregationTimeouts:
             processor=processor,
             ctx=_make_context(),
             pending_tokens=pending,
+            check_coordination_latch=None,
         )
 
         assert result.rows_succeeded == 0
@@ -498,6 +503,7 @@ class TestCheckAggregationTimeouts:
             ctx=_make_context(),
             pending_tokens=pending,
             agg_transform_lookup=lookup,
+            check_coordination_latch=None,
         )
 
         assert result.rows_succeeded == 1
@@ -531,6 +537,7 @@ class TestCheckAggregationTimeouts:
             ctx=_make_context(),
             pending_tokens=pending,
             agg_transform_lookup=lookup,
+            check_coordination_latch=None,
         )
 
         assert result.rows_failed == 1
@@ -563,6 +570,7 @@ class TestCheckAggregationTimeouts:
             ctx=_make_context(),
             pending_tokens=pending,
             agg_transform_lookup=lookup,
+            check_coordination_latch=None,
         )
 
         assert result.rows_succeeded == 1
@@ -598,6 +606,7 @@ class TestCheckAggregationTimeouts:
             ctx=_make_context(),
             pending_tokens=pending,
             agg_transform_lookup=lookup,
+            check_coordination_latch=None,
         )
 
         # The flush's own continuation, with its coalesce cursor, reaches the one drain unchanged.
@@ -628,6 +637,7 @@ class TestCheckAggregationTimeouts:
             ctx=_make_context(),
             pending_tokens=pending,
             agg_transform_lookup=lookup,
+            check_coordination_latch=None,
         )
 
         assert result.rows_routed_success == 1
@@ -661,6 +671,7 @@ class TestCheckAggregationTimeouts:
             ctx=_make_context(),
             pending_tokens=pending,
             agg_transform_lookup=lookup,
+            check_coordination_latch=None,
         )
 
         assert result.rows_quarantined == 1
@@ -690,6 +701,7 @@ class TestCheckAggregationTimeouts:
             ctx=_make_context(),
             pending_tokens=pending,
             agg_transform_lookup=lookup,
+            check_coordination_latch=None,
         )
 
         assert result.rows_coalesced == 1
@@ -720,6 +732,7 @@ class TestCheckAggregationTimeouts:
             ctx=_make_context(),
             pending_tokens=pending,
             agg_transform_lookup=lookup,
+            check_coordination_latch=None,
         )
 
         assert result.rows_failed == 1
@@ -755,6 +768,7 @@ class TestCheckAggregationTimeouts:
             ctx=_make_context(),
             pending_tokens=pending,
             agg_transform_lookup=lookup,
+            check_coordination_latch=None,
         )
 
         assert result.rows_succeeded == 1
@@ -789,6 +803,7 @@ class TestCheckAggregationTimeouts:
             ctx=_make_context(),
             pending_tokens=pending,
             agg_transform_lookup=lookup,
+            check_coordination_latch=None,
         )
 
         assert result.rows_forked == 1
@@ -824,6 +839,7 @@ class TestCheckAggregationTimeouts:
             ctx=_make_context(),
             pending_tokens=pending,
             agg_transform_lookup=lookup,
+            check_coordination_latch=None,
         )
 
         assert result.rows_succeeded == 1
@@ -850,6 +866,7 @@ class TestCheckAggregationTimeouts:
             ctx=_make_context(),
             pending_tokens=pending,
             agg_transform_lookup=None,
+            check_coordination_latch=None,
         )
 
         processor.handle_timeout_flush.assert_called_once()
@@ -875,6 +892,7 @@ class TestFlushRemainingAggregationBuffers:
             processor=processor,
             ctx=_make_context(),
             pending_tokens=pending,
+            check_coordination_latch=None,
         )
 
         assert result.rows_succeeded == 0
@@ -901,6 +919,7 @@ class TestFlushRemainingAggregationBuffers:
             processor=processor,
             ctx=_make_context(),
             pending_tokens=pending,
+            check_coordination_latch=None,
         )
 
         assert result.rows_succeeded == 1
@@ -924,6 +943,7 @@ class TestFlushRemainingAggregationBuffers:
             processor=processor,
             ctx=_make_context(),
             pending_tokens=pending,
+            check_coordination_latch=None,
         )
 
         call_kwargs = processor.handle_timeout_flush.call_args.kwargs
@@ -952,6 +972,7 @@ class TestFlushRemainingAggregationBuffers:
             processor=processor,
             ctx=_make_context(),
             pending_tokens=pending,
+            check_coordination_latch=None,
         )
 
         assert result.rows_succeeded == 1
@@ -984,6 +1005,7 @@ class TestFlushRemainingAggregationBuffers:
             processor=processor,
             ctx=_make_context(),
             pending_tokens=_make_pending(),
+            check_coordination_latch=None,
         )
 
         processor.drain_released_continuations.assert_called_once()
@@ -1012,6 +1034,7 @@ class TestFlushRemainingAggregationBuffers:
             processor=processor,
             ctx=_make_context(),
             pending_tokens=pending,
+            check_coordination_latch=None,
         )
 
         assert result.rows_routed_success == 1
@@ -1040,6 +1063,7 @@ class TestFlushRemainingAggregationBuffers:
             processor=processor,
             ctx=_make_context(),
             pending_tokens=pending,
+            check_coordination_latch=None,
         )
 
         assert result.rows_coalesced == 1
@@ -1071,6 +1095,7 @@ class TestFlushRemainingAggregationBuffers:
             processor=processor,
             ctx=_make_context(),
             pending_tokens=pending,
+            check_coordination_latch=None,
         )
 
         assert result.rows_succeeded == 1
@@ -1099,6 +1124,7 @@ class TestFlushRemainingAggregationBuffers:
             processor=processor,
             ctx=_make_context(),
             pending_tokens=pending,
+            check_coordination_latch=None,
         )
 
         assert result.rows_failed == 1
@@ -1131,6 +1157,7 @@ class TestFlushRemainingAggregationBuffers:
             processor=processor,
             ctx=_make_context(),
             pending_tokens=pending,
+            check_coordination_latch=None,
         )
 
         assert result.rows_succeeded == 1
@@ -1158,6 +1185,7 @@ class TestFlushRemainingAggregationBuffers:
             processor=processor,
             ctx=_make_context(),
             pending_tokens=pending,
+            check_coordination_latch=None,
         )
 
         assert result.rows_quarantined == 1
@@ -1188,6 +1216,7 @@ class TestFlushRemainingAggregationBuffers:
             processor=processor,
             ctx=_make_context(),
             pending_tokens=pending,
+            check_coordination_latch=None,
         )
 
         assert result.rows_forked == 1
@@ -1219,6 +1248,7 @@ class TestFlushRemainingAggregationBuffers:
             processor=processor,
             ctx=_make_context(),
             pending_tokens=pending,
+            check_coordination_latch=None,
         )
 
         # The flush's own continuation, with its coalesce cursor, reaches the one drain unchanged.
@@ -1250,6 +1280,7 @@ class TestFlushRemainingAggregationBuffers:
             processor=processor,
             ctx=_make_context(),
             pending_tokens=pending,
+            check_coordination_latch=None,
         )
 
         assert result.rows_succeeded == 1
@@ -1281,6 +1312,7 @@ class TestFlushRemainingAggregationBuffers:
             processor=processor,
             ctx=_make_context(),
             pending_tokens=pending,
+            check_coordination_latch=None,
         )
 
         assert result.rows_succeeded == 1

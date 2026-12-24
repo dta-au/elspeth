@@ -78,39 +78,37 @@ class _LineageSource:
         for parent in parents:
             self.parents.setdefault(parent.token_id, []).append(parent)
 
-    def get_token(self, token_id: str) -> _Token | None:
-        return self.tokens.get(token_id)
-
     def get_tokens_by_ids(self, token_ids: tuple[str, ...]) -> list[_Token]:
         return [self.tokens[token_id] for token_id in token_ids if token_id in self.tokens]
 
-    def get_token_parents(self, token_id: str) -> list[_Parent]:
-        return list(self.parents.get(token_id, ()))
+    def get_token_parents_for_tokens(self, token_ids: tuple[str, ...]) -> list[_Parent]:
+        return [parent for token_id in token_ids for parent in self.parents.get(token_id, ())]
 
-    def get_row(self, row_id: str) -> _Row | None:
-        return self.rows.get(row_id)
+    def get_rows_by_ids(self, row_ids: tuple[str, ...]) -> list[_Row]:
+        return [self.rows[row_id] for row_id in row_ids if row_id in self.rows]
 
 
 class _CountingLineageSource(_LineageSource):
     def __init__(self, *, tokens: tuple[_Token, ...], rows: tuple[_Row, ...], parents: tuple[_Parent, ...]) -> None:
         super().__init__(tokens=tokens, rows=rows, parents=parents)
-        self.reads = {"token": 0, "parents": 0, "tokens_by_ids": 0, "row": 0}
+        self.reads = {"tokens": 0, "parents": 0, "rows": 0}
+        self.named = {"tokens": 0, "parents": 0, "rows": 0}
 
-    def get_token(self, token_id: str) -> _Token | None:
-        self.reads["token"] += 1
-        return super().get_token(token_id)
+    def _count(self, kind: str, ids: tuple[str, ...]) -> None:
+        self.reads[kind] += 1
+        self.named[kind] += len(ids)
 
     def get_tokens_by_ids(self, token_ids: tuple[str, ...]) -> list[_Token]:
-        self.reads["tokens_by_ids"] += 1
+        self._count("tokens", token_ids)
         return super().get_tokens_by_ids(token_ids)
 
-    def get_token_parents(self, token_id: str) -> list[_Parent]:
-        self.reads["parents"] += 1
-        return super().get_token_parents(token_id)
+    def get_token_parents_for_tokens(self, token_ids: tuple[str, ...]) -> list[_Parent]:
+        self._count("parents", token_ids)
+        return super().get_token_parents_for_tokens(token_ids)
 
-    def get_row(self, row_id: str) -> _Row | None:
-        self.reads["row"] += 1
-        return super().get_row(row_id)
+    def get_rows_by_ids(self, row_ids: tuple[str, ...]) -> list[_Row]:
+        self._count("rows", row_ids)
+        return super().get_rows_by_ids(row_ids)
 
 
 def _candidate(token_id: str, value: int = 1) -> SinkEffectMemberCandidate:
@@ -153,7 +151,7 @@ def test_member_order_uses_ingest_then_recursive_parent_ordinals() -> None:
 
 
 @pytest.mark.parametrize("sibling_count", [100, 500])
-def test_shared_ancestor_reads_scale_with_unique_tokens(sibling_count: int) -> None:
+def test_shared_ancestors_are_read_once_and_a_level_at_a_time(sibling_count: int) -> None:
     depth = 16
     tokens = tuple(_Token(f"chain-{i}", "row-0", "run-1") for i in range(depth)) + tuple(
         _Token(f"member-{i}", "row-0", "run-1") for i in range(sibling_count)
@@ -166,9 +164,46 @@ def test_shared_ancestor_reads_scale_with_unique_tokens(sibling_count: int) -> N
 
     assert len(members) == sibling_count
     assert [member.token_id for member in members] == [f"member-{i}" for i in range(sibling_count)]
-    assert source.reads["parents"] <= sibling_count + depth
-    assert source.reads["tokens_by_ids"] <= sibling_count + depth
-    assert source.reads["row"] == 1
+    # One read for each level, and each token and row named once.
+    assert source.reads == {"tokens": depth + 1, "parents": depth + 1, "rows": 1}
+    assert source.named == {"tokens": sibling_count + depth, "parents": sibling_count + depth, "rows": 1}
+
+
+def test_the_reads_of_an_output_write_grow_by_the_page_of_its_members() -> None:
+    def reads(members: int) -> dict[str, int]:
+        source = _CountingLineageSource(
+            tokens=tuple(_Token(f"t{i}", f"row-{i}", "run-1") for i in range(members)),
+            rows=tuple(_Row(f"row-{i}", "run-1", i) for i in range(members)),
+            parents=(),
+        )
+        resolved = resolve_sink_effect_members(source, tuple(_candidate(f"t{i}") for i in reversed(range(members))))
+        assert [member.ingest_sequence for member in resolved] == list(range(members))
+        return source.reads
+
+    page = sink_effect_identity._MEMBER_PAGE
+    assert reads(1) == reads(page) == {"tokens": 1, "parents": 1, "rows": 1}
+    assert reads(page + 1) == {"tokens": 2, "parents": 2, "rows": 2}
+
+
+def test_loading_ahead_stops_and_the_member_is_still_judged(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Loading ahead ends one level past the bound. The resolver names the refusal."""
+    source = _CountingLineageSource(
+        tokens=tuple(_Token(f"t{i}", "row-0", "run-1") for i in range(12)),
+        rows=(_Row("row-0", "run-1", 0),),
+        parents=tuple(_Parent(f"t{i}", f"t{i - 1}", 0) for i in range(1, 12)),
+    )
+    loaded: list[int] = []
+    load = sink_effect_identity._LineageQueryCache.load
+
+    def counting(self: sink_effect_identity._LineageQueryCache, token_ids: tuple[str, ...]) -> None:
+        load(self, token_ids)
+        loaded.append(len(self._tokens))
+
+    monkeypatch.setattr(sink_effect_identity._LineageQueryCache, "load", counting)
+    monkeypatch.setattr(sink_effect_identity, "MAX_LINEAGE_NODES_PER_MEMBER", 3)
+    with pytest.raises(AuditIntegrityError, match="node count exceeds 3"):
+        resolve_sink_effect_members(source, (_candidate("t11"),))
+    assert loaded == [4]
 
 
 def test_shared_read_cache_does_not_waive_per_member_node_limit(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -204,7 +239,7 @@ def test_shared_read_cache_rejects_unrequested_parent_token() -> None:
         rows=(_Row("row-0", "run-1", 0),),
         parents=(_Parent("child", "parent", 0),),
     )
-    with pytest.raises(AuditIntegrityError, match="references missing parents"):
+    with pytest.raises(AuditIntegrityError, match="not asked for"):
         resolve_sink_effect_members(source, (_candidate("child"),))
 
 
@@ -484,7 +519,7 @@ def _export_input() -> SinkEffectAuditExportSnapshotInput:
         signer_key_id="UNSIGNED",
         record_count=1,
         total_bytes=len(chunk_bytes),
-        serialization_version="audit-export-v3",
+        serialization_version="audit-export-v4",
         exported_at="2026-07-16T01:02:03.456789Z",
         source_completed_at="2026-07-16T01:02:03.456789Z",
         source_status="completed",
@@ -502,7 +537,7 @@ def _export_input() -> SinkEffectAuditExportSnapshotInput:
         registry_key_hash="2" * 64,
         manifest_hash="3" * 64,
         snapshot_hash="4" * 64,
-        serialization_version="audit-export-v3",
+        serialization_version="audit-export-v4",
         export_format=AuditExportFormat.JSON,
         signing_mode=AuditExportSigningMode.UNSIGNED,
         signer_key_id="UNSIGNED",

@@ -12,7 +12,8 @@ import pytest
 from sqlalchemy import select, update
 from sqlalchemy.exc import IntegrityError
 
-from elspeth.contracts.composer_audit import ComposerToolStatus
+from elspeth.contracts.composer_audit import ComposerToolStatus, SchemaViolationCode
+from elspeth.contracts.composer_effect_receipts import EffectArgumentsDigest, UserRequest
 from elspeth.contracts.enums import CreationModality
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.freeze import deep_thaw
@@ -21,12 +22,12 @@ from elspeth.web.catalog.policy_view import PolicyCatalogView
 from elspeth.web.composer.audit import BufferingRecorder, ComposerToolFailure
 from elspeth.web.composer.discovery_cache import serialize_tool_result
 from elspeth.web.composer.pipeline_planner import _allowlisted_candidate_feedback
-from elspeth.web.composer.protocol import ComposerPluginCrashError
+from elspeth.web.composer.protocol import ComposerPluginCrashError, ToolArgumentError
 from elspeth.web.composer.redaction import redact_tool_call_response
 from elspeth.web.composer.redaction_telemetry import NoopRedactionTelemetry
 from elspeth.web.composer.service import ComposerAvailability
 from elspeth.web.composer.state import CompositionState, OutputSpec, ValidationSummary
-from elspeth.web.composer.tools import execute_tool, sources
+from elspeth.web.composer.tools import sources
 from elspeth.web.composer.tools._common import ToolContext, ToolResult, _validate_source_path, normalize_tool_result_validation
 from elspeth.web.composer.tools._dispatch import finalize_tool_result
 from elspeth.web.composer.tools.blobs import _persist_prepared_blob_create, _prepare_blob_create, _sync_get_blob
@@ -36,7 +37,10 @@ from elspeth.web.dependencies import create_catalog_service
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot, PluginId, PluginUnavailableReason
 from elspeth.web.plugin_policy.profiles import OperatorProfileRegistry
 from elspeth.web.sessions.models import blobs_table, sessions_table
+from tests.helpers.composer_effect_origins import composer_origin
+from tests.helpers.composer_tool_calls import call_declared_tool
 from tests.helpers.session_fences import fenced_operation_context
+from tests.helpers.tool_calls import execute_tool
 from tests.unit.web.blobs.test_service import _seed_pending_blob
 from tests.unit.web.composer import test_set_source_from_blobs as plural_blob_tests
 from tests.unit.web.composer._helpers import _composer_service_with_session, _persisted_tool_responses
@@ -85,14 +89,7 @@ def _options() -> dict[str, Any]:
 
 def _invoke(surface: Surface, tool: str, args: dict[str, Any], state: CompositionState, context: ToolContext) -> ToolResult:
     if surface == "handler":
-        handler = {
-            "set_source": sources._execute_set_source,
-            "set_source_from_blob": sources._execute_set_source_from_blob,
-            "set_source_from_blobs": sources._execute_set_source_from_blobs,
-            "patch_source_options": sources._handle_patch_source_options,
-            "clear_source": sources._execute_clear_source,
-        }[tool]
-        return handler(args, state, context)
+        return call_declared_tool(tool, args, state, context)
     return execute_tool(
         tool,
         args,
@@ -103,6 +100,22 @@ def _invoke(surface: Surface, tool: str, args: dict[str, Any], state: Compositio
         session_id=context.session_id,
         session_engine=context.session_engine,
     )
+
+
+def test_inspect_source_refuses_invalid_arguments_before_missing_context() -> None:
+    """Every caller meets the declared schema first; valid arguments then need the session."""
+    state, context = _empty_state(), _context()
+    with pytest.raises(ToolArgumentError) as caught:
+        execute_tool("inspect_source", {}, state, context.catalog, plugin_snapshot=context.plugin_snapshot)
+    assert caught.value.code == "schema_validation"
+    assert [(violation.loc, violation.code) for violation in caught.value.schema_violations] == [
+        (("blob_id",), SchemaViolationCode.MISSING)
+    ]
+
+    result = execute_tool("inspect_source", {"blob_id": str(uuid4())}, state, context.catalog, plugin_snapshot=context.plugin_snapshot)
+    assert not result.success and result.updated_state is state
+    rejection = result.validation.errors[0]
+    assert (rejection.error_code, rejection.message) == (None, "Blob tools require session context.")
 
 
 def _assert_refusal(result: ToolResult, state: CompositionState, code: str, subject: str | None, standing: ValidationSummary) -> None:
@@ -452,6 +465,7 @@ def _forbid_content_reads(monkeypatch: pytest.MonkeyPatch) -> None:
 
     monkeypatch.setattr(sources, "_locked_read_ready_blob", forbidden)
     monkeypatch.setattr(sources, "inspect_blob_content", forbidden)
+    monkeypatch.setattr(sources, "open_blob_custody_content", forbidden)
     monkeypatch.setattr(Path, "read_bytes", forbidden)
     monkeypatch.setattr(Path, "open", forbidden)
 
@@ -606,6 +620,13 @@ def test_plural_all_authored_modalities_require_review_from_real_persisted_prove
         assert (
             _persist_prepared_blob_create(
                 prepared,
+                origin=composer_origin(engine, operation, "create_blob", prepared.created_from_message_id),
+                effect_arguments=EffectArgumentsDigest.create_blob(
+                    filename=prepared.filename,
+                    mime_type=prepared.mime_type,
+                    content=prepared.content_bytes.decode(),
+                    description=prepared.description,
+                ),
                 session_engine=engine,
                 session_id=session_id,
                 session_operation_context=operation,
@@ -727,7 +748,12 @@ async def test_source_outer_fault_keeps_distinct_integrity_and_completed_outcome
         service_blobs = BlobServiceImpl(engine, tmp_path)
         with fenced_operation_context(engine, session_id) as operation:
             record = await service_blobs.create_blob(
-                session_id=UUID(session_id), filename="input.png", content=_PNG, mime_type="image/png", session_operation_context=operation
+                session_id=UUID(session_id),
+                filename="input.png",
+                content=_PNG,
+                mime_type="image/png",
+                session_operation_context=operation,
+                origin=UserRequest(),
             )
         with engine.begin() as conn:
             if fault == "ready-null":

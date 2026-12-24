@@ -105,10 +105,10 @@ checkpoint:
   checkpoint_interval: 100
 ```
 
-That setting is the intended durability/performance balance for this high-cardinality
-local benchmark. When comparing `every_row`, `every_n`, `aggregation_only`, or
-disabled checkpointing, record the checkpoint policy with the timing results; do
-not rely on runtime defaults.
+An output write makes at most one checkpoint, whatever the frequency, and the
+frequency does not change which rows a resume repeats. When comparing
+`every_row`, `every_n`, `aggregation_only`, or disabled checkpointing, record the
+checkpoint policy with the timing results; do not rely on runtime defaults.
 
 ## Performance Expectations
 
@@ -189,10 +189,11 @@ See the `batch_aggregation` example for batch processing at scale.
 
 ## Cleanup
 
-Remove generated outputs and audit databases while preserving the committed
+Remove generated outputs, audit databases and their payload folder while preserving the committed
 10,000-row input fixture:
 
 ```bash
 rm -rf examples/large_scale_test/output/*.csv
 rm -rf examples/large_scale_test/runs/*.db
+rm -rf examples/large_scale_test/runs/payloads
 ```

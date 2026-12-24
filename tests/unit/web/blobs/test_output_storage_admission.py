@@ -1,15 +1,20 @@
 """Physical local sink bytes reserve shared capacity before reaching disk."""
 
+import errno
+import os
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Never
 from uuid import UUID
 
 import pytest
 from sqlalchemy import Engine, insert, select, update
 
 from elspeth.contracts.blobs import BlobQuotaExceededError, IdentityStorageQuotaExceededError
+from elspeth.contracts.composer_effect_receipts import EffectArgumentsDigest, UserRequest
 from elspeth.contracts.session_operation import SessionOperationContext, SessionOperationKind
 from elspeth.contracts.sink_effects import SinkEffectInputKind, SinkEffectInspectionRequest
 from elspeth.plugins.sinks import _audit_export_bundle_effects as bundle_effects
@@ -25,10 +30,11 @@ from elspeth.plugins.sinks.document_sink import DocumentSink
 from elspeth.plugins.sinks.json_sink import JSONSink
 from elspeth.plugins.sinks.text_sink import TextSink
 from elspeth.web.blobs.replacement import BlobReplacementCoordinator
-from elspeth.web.blobs.service import BlobServiceImpl, content_hash
+from elspeth.web.blobs.service import BlobServiceImpl, OutputStoreAway, _require_output_store_answers, content_hash
 from elspeth.web.coordination.quota_authority import storage_bytes_used_on_connection
 from elspeth.web.sessions.models import output_storage_reservations_table, quota_policies_table, runs_table
 from tests.helpers.session_fences import seed_live_compose_context, seed_live_operation_context
+from tests.helpers.stage_entry import require_stage_entry
 from tests.unit.plugins.sinks.test_audit_export_bundle_effects import _prepare as prepare_bundle
 from tests.unit.plugins.sinks.test_local_file_sink_effects import _prepare as prepare_sink
 from tests.unit.web.blobs import test_service as fixtures
@@ -36,6 +42,11 @@ from tests.unit.web.blobs import test_service as fixtures
 compose_context = fixtures.compose_context
 db_engine = fixtures.db_engine
 session_id = fixtures.session_id
+
+
+def at_once(statement: Callable[[], None]) -> None:
+    """The wait of a store that always answers."""
+    statement()
 
 
 @pytest.fixture
@@ -101,7 +112,7 @@ async def test_audit_bundle_refuses_before_writing_and_releases_reservation(
     _cap(db_engine, "test-user", 1)
     target = tmp_path / "outputs" / execute.fence.session_id / "audit"
     target.parent.mkdir(parents=True)
-    with blob_service.run_output_write_admission(run, session_operation_context=execute):
+    with blob_service.run_output_write_admission(run, session_operation_context=execute, until_answered=at_once):
         with pytest.raises(IdentityStorageQuotaExceededError):
             prepare_bundle(target)
         assert not target.exists()
@@ -136,7 +147,7 @@ async def test_audit_bundle_cumulative_bytes_refuse_manifest_and_cleanup(
         return original_write(directory_fd, name, content, owned_names, storage)
 
     monkeypatch.setattr(bundle_effects, "_write_exact_file_at", observe_manifest)
-    with blob_service.run_output_write_admission(run, session_operation_context=execute):
+    with blob_service.run_output_write_admission(run, session_operation_context=execute, until_answered=at_once):
         with pytest.raises(IdentityStorageQuotaExceededError):
             prepare_bundle(target)
         assert observed == [csv_size]
@@ -165,7 +176,7 @@ async def test_audit_bundle_retained_bytes_remain_charged_across_restart(
     run, execute = await _run(db_engine, compose_context)
     target = tmp_path / "outputs" / execute.fence.session_id / "audit"
     target.parent.mkdir(parents=True)
-    with blob_service.run_output_write_admission(run, session_operation_context=execute):
+    with blob_service.run_output_write_admission(run, session_operation_context=execute, until_answered=at_once):
         plan = prepare_bundle(target)
         assert plan.expected_descriptor is not None
         expected_size = plan.expected_descriptor.size_bytes
@@ -178,7 +189,7 @@ async def test_audit_bundle_retained_bytes_remain_charged_across_restart(
     assert _reserved(db_engine, target) == expected_size
     _cap(db_engine, "test-user", expected_size)
     fresh = BlobServiceImpl(db_engine, tmp_path, quota_exceeded_recorder=lambda _event: None)
-    with fresh.run_output_write_admission(run, session_operation_context=execute):
+    with fresh.run_output_write_admission(run, session_operation_context=execute, until_answered=at_once):
         assert _reserved(db_engine, target) == expected_size
         with pytest.raises(IdentityStorageQuotaExceededError):
             _prepare(target.with_name("other.txt"), (b"x",))
@@ -195,7 +206,10 @@ async def test_refuses_chunk_before_bytes_and_releases_failed_stage(
     run, execute = await _run(db_engine, compose_context)
     _cap(db_engine, "test-user", 10)
     target = tmp_path / "outputs" / execute.fence.session_id / "result.txt"
-    with blob_service.run_output_write_admission(run, session_operation_context=execute), pytest.raises(IdentityStorageQuotaExceededError):
+    with (
+        blob_service.run_output_write_admission(run, session_operation_context=execute, until_answered=at_once),
+        pytest.raises(IdentityStorageQuotaExceededError),
+    ):
         _prepare(target, (b"a" * 5, b"b" * 6))
     assert not target.exists()
     assert list(target.parent.glob("*.stage*")) == []
@@ -214,7 +228,10 @@ async def test_existing_target_and_incoming_stage_both_consume_capacity(
     target = tmp_path / "outputs" / execute.fence.session_id / "result.txt"
     target.parent.mkdir(parents=True)
     target.write_bytes(b"prior")
-    with blob_service.run_output_write_admission(run, session_operation_context=execute), pytest.raises(IdentityStorageQuotaExceededError):
+    with (
+        blob_service.run_output_write_admission(run, session_operation_context=execute, until_answered=at_once),
+        pytest.raises(IdentityStorageQuotaExceededError),
+    ):
         _prepare(target, (b"newnew",))
     assert target.read_bytes() == b"prior"
     assert _reserved(db_engine, target) == 5
@@ -230,7 +247,10 @@ async def test_worker_thread_admission_keeps_only_retained_size_after_commit(
     run, execute = await _run(db_engine, compose_context)
     _cap(db_engine, "test-user", 10)
     target = tmp_path / "outputs" / execute.fence.session_id / "result.txt"
-    with blob_service.run_output_write_admission(run, session_operation_context=execute), ThreadPoolExecutor(max_workers=1) as pool:
+    with (
+        blob_service.run_output_write_admission(run, session_operation_context=execute, until_answered=at_once),
+        ThreadPoolExecutor(max_workers=1) as pool,
+    ):
         plan = pool.submit(_prepare, target, (b"hello",)).result()
         assert _reserved(db_engine, target) == 5
         pool.submit(commit_local_effect, plan).result()
@@ -248,11 +268,14 @@ async def test_restart_reconciles_retained_and_crashed_staging_bytes(
     run, execute = await _run(db_engine, compose_context)
     _cap(db_engine, "test-user", 10)
     target = tmp_path / "outputs" / execute.fence.session_id / "result.txt"
-    with blob_service.run_output_write_admission(run, session_operation_context=execute):
+    with blob_service.run_output_write_admission(run, session_operation_context=execute, until_answered=at_once):
         _prepare(target, (b"staged",))
         assert _reserved(db_engine, target) == 6
     fresh_service = BlobServiceImpl(db_engine, tmp_path, quota_exceeded_recorder=lambda _event: None)
-    with fresh_service.run_output_write_admission(run, session_operation_context=execute), pytest.raises(IdentityStorageQuotaExceededError):
+    with (
+        fresh_service.run_output_write_admission(run, session_operation_context=execute, until_answered=at_once),
+        pytest.raises(IdentityStorageQuotaExceededError),
+    ):
         _prepare(target, (b"other",), effect_id="b" * 64)
     assert _reserved(db_engine, target) == 6
 
@@ -266,7 +289,7 @@ async def test_session_limit_includes_retained_nonblob_outputs(
     service = BlobServiceImpl(db_engine, tmp_path, max_storage_per_session=10)
     run, execute = await _run(db_engine, compose_context)
     target = tmp_path / "outputs" / execute.fence.session_id / "result.txt"
-    with service.run_output_write_admission(run, session_operation_context=execute):
+    with service.run_output_write_admission(run, session_operation_context=execute, until_answered=at_once):
         plan = _prepare(target, (b"hello",))
         commit_local_effect(plan)
         with pytest.raises(BlobQuotaExceededError):
@@ -292,7 +315,10 @@ async def test_every_local_sink_prepares_under_physical_quota(
         sink = TextSink({**options, "field": "message"})
     else:
         sink = DocumentSink({**options, "field": "message"})
-    with blob_service.run_output_write_admission(run, session_operation_context=execute), pytest.raises(IdentityStorageQuotaExceededError):
+    with (
+        blob_service.run_output_write_admission(run, session_operation_context=execute, until_answered=at_once),
+        pytest.raises(IdentityStorageQuotaExceededError),
+    ):
         prepare_sink(sink, effect_id="c" * 64, rows=[{"message": "x" * 50}])
     assert not target.exists()
     assert _reserved(db_engine, target) == 0
@@ -305,7 +331,7 @@ async def test_pending_blob_finalization_keeps_crashed_stage_charged_once(
     run, execute = await _run(db_engine, compose_context)
     pending = fixtures.reserve_output_blob(blob_service, UUID(execute.fence.session_id), run, execute, filename="result.txt")
     target = Path(pending.storage_path)
-    with blob_service.run_output_write_admission(run, session_operation_context=execute):
+    with blob_service.run_output_write_admission(run, session_operation_context=execute, until_answered=at_once):
         _prepare(target, (b"staged",))
     with db_engine.connect() as connection:
         assert storage_bytes_used_on_connection(connection, identity_id="test-user") == 6
@@ -322,7 +348,7 @@ async def _finished_output(service: BlobServiceImpl, engine: Engine, compose: Se
     run, execute = await _run(engine, compose)
     pending = fixtures.reserve_output_blob(service, UUID(execute.fence.session_id), run, execute, filename="result.txt")
     target = Path(pending.storage_path)
-    with service.run_output_write_admission(run, session_operation_context=execute):
+    with service.run_output_write_admission(run, session_operation_context=execute, until_answered=at_once):
         plan = _prepare(target, (b"hello",))
         commit_local_effect(plan)
     await service.finalize_run_output_blobs(run, success=True, session_operation_context=execute)
@@ -338,7 +364,7 @@ async def test_deleting_finalized_output_reclaims_capacity_after_physical_purge(
 ) -> None:
     pending, target, compose = await _finished_output(blob_service, db_engine, compose_context)
     assert _reserved(db_engine, target) == 5
-    await blob_service.delete_blob(pending.id, session_operation_context=compose)
+    await blob_service.delete_blob(pending.id, session_operation_context=compose, origin=UserRequest())
     assert not target.exists()
     with db_engine.connect() as connection:
         assert storage_bytes_used_on_connection(connection, identity_id="test-user") == 0
@@ -358,19 +384,20 @@ async def test_interrupted_output_delete_retains_charge_until_fresh_service_purg
 
     def fail_tombstone(path: Path, missing_ok: bool = False) -> None:
         if path.name.startswith(f".{pending.id}.delete-"):
+            entered()
             raise OSError("injected physical purge failure")
         unlink(path, missing_ok=missing_ok)
 
     with monkeypatch.context() as faults:
         faults.setattr(Path, "unlink", fail_tombstone)
-        with pytest.raises(OSError, match="physical purge"):
-            await blob_service.delete_blob(pending.id, session_operation_context=compose)
+        with require_stage_entry() as entered, pytest.raises(OSError, match="physical purge"):
+            await blob_service.delete_blob(pending.id, session_operation_context=compose, origin=UserRequest())
     assert not target.exists()
     assert list(target.parent.glob(f".{pending.id}.delete-*"))
     with db_engine.connect() as connection:
         assert storage_bytes_used_on_connection(connection, identity_id="test-user") == 5
     fresh = BlobServiceImpl(db_engine, tmp_path, quota_exceeded_recorder=lambda _event: None)
-    await fresh.delete_blob(pending.id, session_operation_context=compose)
+    await fresh.delete_blob(pending.id, session_operation_context=compose, origin=UserRequest())
     with db_engine.connect() as connection:
         assert storage_bytes_used_on_connection(connection, identity_id="test-user") == 0
     assert list(target.parent.glob(f".{pending.id}.delete-*")) == []
@@ -397,10 +424,50 @@ async def test_shrinking_generated_output_reclaims_capacity_after_backup_cleanup
         content=b"new",
         context=compose,
         max_storage_per_session=1024,
-        accepting_proposal_id=None,
+        origin=UserRequest(),
+        effect_arguments=EffectArgumentsDigest.empty(),
     )
     assert result == replacement
     assert target.read_bytes() == b"new"
     assert _reserved(db_engine, target) == 3
     with db_engine.connect() as connection:
         assert storage_bytes_used_on_connection(connection, identity_id="test-user") == 3
+
+
+def test_the_output_store_answers_for_a_missing_session_folder_but_not_for_a_folder_it_cannot_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Measuring alone cannot tell these apart: it finds no bytes in each case."""
+    store = tmp_path / "outputs"
+    target = store / "session" / "output.csv"
+    with pytest.raises(OutputStoreAway):
+        _require_output_store_answers(target, store=store)
+    store.mkdir()
+    _require_output_store_answers(target, store=store)
+    target.parent.mkdir()
+
+    def stale(path: object) -> Never:
+        raise OSError(errno.ESTALE, "stale file handle", str(path))
+
+    monkeypatch.setattr(os, "scandir", stale)
+    assert local_file_storage_bytes(target) == 0
+    with pytest.raises(OSError, match="stale file handle"):
+        _require_output_store_answers(target, store=store)
+
+
+@pytest.mark.asyncio
+async def test_a_reservation_sent_twice_reserves_its_size_once(
+    blob_service: BlobServiceImpl, db_engine: Engine, compose_context: SessionOperationContext, tmp_path: Path
+) -> None:
+    """A store can commit a statement and lose the reply; the wait then sends it again."""
+    run, execute = await _run(db_engine, compose_context)
+    target = tmp_path / "outputs" / execute.fence.session_id / "result.txt"
+
+    def twice(statement: Callable[[], None]) -> None:
+        statement()
+        statement()
+
+    with blob_service.run_output_write_admission(run, session_operation_context=execute, until_answered=twice):
+        _prepare(target, (b"hello",))
+        assert _reserved(db_engine, target) == 5
+    assert _reserved(db_engine, target) == 5

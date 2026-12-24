@@ -564,7 +564,6 @@ class TestHandleTransformNode:
             ctx=_claimed_context(factory, token),
             node_id=NodeID("t-1"),
             child_items=[],
-            coalesce_node_id=None,
             coalesce_name=None,
             current_on_success_sink="default",
             attempt_offset=0,
@@ -596,7 +595,6 @@ class TestHandleTransformNode:
                 ctx=_claimed_context(factory, token),
                 node_id=NodeID("t-1"),
                 child_items=[],
-                coalesce_node_id=None,
                 coalesce_name=None,
                 current_on_success_sink="default",
                 attempt_offset=0,
@@ -622,7 +620,6 @@ class TestHandleTransformNode:
             ctx=_claimed_context(factory, token),
             node_id=NodeID("t-1"),
             child_items=[],
-            coalesce_node_id=None,
             coalesce_name=None,
             current_on_success_sink="default",
             attempt_offset=0,
@@ -667,7 +664,6 @@ class TestHandleTransformNode:
             ctx=_claimed_context(factory, token),
             node_id=NodeID("t-1"),
             child_items=[],
-            coalesce_node_id=None,
             coalesce_name=None,
             current_on_success_sink="default",
             attempt_offset=0,
@@ -708,7 +704,6 @@ class TestHandleTransformNode:
             ctx=_claimed_context(factory, token),
             node_id=NodeID("t-1"),
             child_items=[],
-            coalesce_node_id=None,
             coalesce_name=None,
             current_on_success_sink="default",
             attempt_offset=0,
@@ -755,7 +750,6 @@ class TestHandleTransformNode:
             ctx=_claimed_context(factory, token),
             node_id=NodeID("t-1"),
             child_items=[],
-            coalesce_node_id=NodeID("coalesce::merge"),
             coalesce_name=coalesce_name,
             current_on_success_sink="default",
             attempt_offset=0,
@@ -765,14 +759,9 @@ class TestHandleTransformNode:
         assert isinstance(outcome.result, RowResult)
         assert outcome.result.error is not None
         group_loss = processor._pending_group_losses.pop()
-        with db.write_connection() as conn:
-            assert record_group_loss(
-                conn,
-                run_id="test-run",
-                spec=group_loss,
-                recorded_by="worker-1",
-                now=datetime.now(UTC),
-            )
+        # The loss committed with the token's outcome, before its claim closes.
+        [recorded] = factory.scheduler.list_group_losses(run_id="test-run")
+        assert (recorded.token_id, recorded.reason) == (group_loss.token_id, group_loss.reason)
         with (
             caplog.at_level(logging.WARNING, logger="elspeth.core.landscape.scheduler.group_losses"),
             db.write_connection() as conn,
@@ -861,9 +850,7 @@ class TestHandleTransformErrorStatus:
         The detail travels via compute_error_hash on the token outcome; the
         column carries only the category token.
         """
-        from elspeth.core.landscape.scheduler.group_losses import record_group_loss
-
-        db, factory = _make_factory()
+        _db, factory = _make_factory()
         coalesce_name = CoalesceName("merge")
         processor = _make_processor(
             factory,
@@ -898,14 +885,6 @@ class TestHandleTransformErrorStatus:
         assert isinstance(outcome, _TransformTerminal)
         group_loss = processor._pending_group_losses.pop()
         assert group_loss.reason == "quarantined"
-        with db.write_connection() as conn:
-            assert record_group_loss(
-                conn,
-                run_id="test-run",
-                spec=group_loss,
-                recorded_by="worker-1",
-                now=datetime.now(UTC),
-            )
         [durable_loss] = factory.scheduler.list_group_losses(run_id="test-run")
         assert durable_loss.reason == "quarantined"
 
@@ -961,7 +940,7 @@ class TestHandleTransformErrorStatus:
         _db, factory = _make_factory()
         processor = _make_processor(factory)
         token = make_token_info(row_id="row-1", token_id="tok-1", data={"value": 1})
-        transform_result = SimpleNamespace(reason=None)
+        transform_result = SimpleNamespace(reason=None, recorded_reason=None)
 
         with pytest.raises(OrchestrationInvariantError, match="ROUTED_ON_ERROR requires transform_result"):
             processor._handle_transform_error_status(

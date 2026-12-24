@@ -26,10 +26,12 @@ from tests.fixtures.landscape import leader_coordination_token
 from tests.helpers.postgres_target import postgres_test_target
 from tests.unit.architecture import test_digest_column_shape_checks as digest_gate
 from tests.unit.core.test_schema_shape import _static_check_issues
+from tests.unit.web.sessions.test_effect_receipt_session_delete import assert_private_replay_lookup
 
 from elspeth.contracts import Artifact
 from elspeth.contracts.enums import NodeType
 from elspeth.contracts.errors import AuditIntegrityError
+from elspeth.contracts.rate_limit import NO_RATE_LIMIT_REGISTRY
 from elspeth.contracts.schema import SchemaConfig
 from elspeth.contracts.schema_contract import SchemaContract
 from elspeth.core.landscape.database import _REQUIRED_TRIGGERS, LandscapeDB, SchemaCompatibilityError
@@ -96,6 +98,21 @@ def postgres_engine(postgres_url: str) -> Iterator[Engine]:
         admin.dispose()
 
 
+@pytest.mark.asyncio
+async def test_postgres_private_replay_lookup(postgres_engine: Engine) -> None:
+    # Exercise planner statistics in an isolated database.
+    init_session_schema(postgres_engine)
+    await assert_private_replay_lookup(postgres_engine)
+
+
+def test_postgres_refuses_writable_private_replay_key(postgres_engine: Engine) -> None:
+    init_session_schema(postgres_engine)
+    with postgres_engine.begin() as conn:
+        conn.exec_driver_sql("ALTER TABLE chat_messages ALTER COLUMN private_payload_replay_key DROP EXPRESSION")
+    with pytest.raises(SessionSchemaError, match="private_payload_replay_key"):
+        initialize_session_schema(postgres_engine)
+
+
 def test_postgres_prompt_approval_update_refused_and_blob_deletable(postgres_engine: Engine) -> None:
     init_session_schema(postgres_engine)
     now = datetime.now(UTC)
@@ -157,6 +174,7 @@ def test_postgres_run_prompt_inputs_update_refused(postgres_engine: Engine) -> N
                 started_at=datetime.now(UTC),
                 config_hash="a" * 64,
                 settings_json="{}",
+                rate_limit_policy_json=NO_RATE_LIMIT_REGISTRY.to_json(),
                 canonical_version="v1",
                 status="running",
                 openrouter_catalog_sha256="a" * 64,
@@ -1178,6 +1196,7 @@ def test_landscape_server_default_is_false(postgres_engine: Engine) -> None:
         "run_id": "server-default-run",
         "config_hash": "0" * 64,
         "settings_json": "{}",
+        "rate_limit_policy_json": NO_RATE_LIMIT_REGISTRY.to_json(),
         "canonical_version": "test-v1",
         "status": "running",
         "openrouter_catalog_sha256": "0" * 64,
@@ -1188,11 +1207,11 @@ def test_landscape_server_default_is_false(postgres_engine: Engine) -> None:
             text(
                 """
                 INSERT INTO runs (
-                    run_id, started_at, config_hash, settings_json,
+                    run_id, started_at, config_hash, settings_json, rate_limit_policy_json,
                     canonical_version, status, openrouter_catalog_sha256,
                     openrouter_catalog_source
                 ) VALUES (
-                    :run_id, CURRENT_TIMESTAMP, :config_hash, :settings_json,
+                    :run_id, CURRENT_TIMESTAMP, :config_hash, :settings_json, :rate_limit_policy_json,
                     :canonical_version, :status, :openrouter_catalog_sha256,
                     :openrouter_catalog_source
                 )
@@ -1537,7 +1556,7 @@ def test_quoted_postgres_target_with_existing_object_is_not_empty(postgres_engin
         assert not database_target_is_empty(conn)
 
 
-@pytest.mark.parametrize("violation", [None, "mixed_first", "mixed_last", "wrong_role", "wrong_writer"])
+@pytest.mark.parametrize("violation", [None, "mixed_first", "mixed_last", "wrong_role", "wrong_writer", "unlocated"])
 def test_private_transcript_sql_on_postgres_preserves_custody_without_hydration(postgres_engine: Engine, violation, monkeypatch):
     init_session_schema(postgres_engine)
     with postgres_engine.begin() as conn:
@@ -1559,18 +1578,25 @@ def test_private_transcript_sql_on_postgres_preserves_custody_without_hydration(
                 calls,
             ),
         ]:
-            conn.execute(
-                insert(chat_messages_table).values(
-                    id=message_id,
-                    session_id=str(session.id),
-                    sequence_no=sequence,
-                    role=role,
-                    writer_principal=writer,
-                    content="retained",
-                    tool_calls=tool_calls,
-                    created_at=datetime.now(UTC),
-                )
+            message = insert(chat_messages_table).values(
+                id=message_id,
+                session_id=str(session.id),
+                sequence_no=sequence,
+                role=role,
+                writer_principal=writer,
+                content="retained",
+                tool_calls=tool_calls,
+                created_at=datetime.now(UTC),
             )
+            # Wrong-role and wrong-writer rows reach the read only unlocated.
+            # The custody CHECK rejects both if they carry a locator.
+            if message_id == private_id and violation in {None, "mixed_first", "mixed_last"}:
+                message = message.values(
+                    private_call_operation_id=str(uuid.uuid4()),
+                    private_call_operation_epoch=1,
+                    private_call_tool_call_id="private-call",
+                )
+            conn.execute(message)
     convert = service._row_to_chat_message_record
 
     def reject_private_hydration(row, *, operation_id=None):
@@ -1605,16 +1631,16 @@ def test_populated_pre_epoch_23_landscape_missing_policy_table_is_stale_without_
             text(
                 """
                 INSERT INTO runs (
-                    run_id, started_at, config_hash, settings_json,
+                    run_id, started_at, config_hash, settings_json, rate_limit_policy_json,
                     canonical_version, status, openrouter_catalog_sha256,
                     openrouter_catalog_source
                 ) VALUES (
-                    'pre-epoch-23', CURRENT_TIMESTAMP, :config_hash, '{}',
+                    'pre-epoch-23', CURRENT_TIMESTAMP, :config_hash, '{}', :rate_limit_policy_json,
                     'v1', 'completed', :catalog_hash, 'bundled'
                 )
                 """
             ),
-            {"config_hash": "a" * 64, "catalog_hash": "b" * 64},
+            {"config_hash": "a" * 64, "catalog_hash": "b" * 64, "rate_limit_policy_json": NO_RATE_LIMIT_REGISTRY.to_json()},
         )
         conn.exec_driver_sql("DROP TABLE run_web_plugin_policy")
     before_tables = inspect(postgres_engine).get_table_names()
@@ -1668,6 +1694,8 @@ def test_landscape_runtime_role_has_dml_but_no_ddl(postgres_engine: Engine) -> N
         "ALTER TABLE runs ALTER COLUMN config_hash SET DEFAULT 'changed'",
         "DROP INDEX ix_tokens_run_id; CREATE INDEX ix_tokens_run_id ON tokens (row_id)",
         "ALTER TABLE runs DROP CONSTRAINT ck_runs_openrouter_catalog_source",
+        "ALTER TABLE calls DROP CONSTRAINT calls_limiter_wait_nonnegative; "
+        "ALTER TABLE calls ADD CONSTRAINT calls_limiter_wait_nonnegative CHECK (limiter_wait_ms IS NULL OR limiter_wait_ms > 0)",
         "DROP INDEX ix_token_outcomes_terminal_unique; CREATE UNIQUE INDEX ix_token_outcomes_terminal_unique ON token_outcomes (token_id) WHERE completed = 0",
     ],
 )

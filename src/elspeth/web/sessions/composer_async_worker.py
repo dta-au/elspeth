@@ -10,11 +10,13 @@ from collections.abc import Awaitable, Iterable
 from contextlib import suppress
 from dataclasses import dataclass, field, replace
 from datetime import datetime
+from enum import Enum, auto
 from functools import partial
 from uuid import UUID
 
 import structlog
-from sqlalchemy.exc import OperationalError, SQLAlchemyError
+from sqlalchemy.exc import DisconnectionError, InterfaceError, OperationalError, SQLAlchemyError
+from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 from starlette.applications import Starlette
 
 from elspeth.contracts.errors import AuditIntegrityError, ComposerOwnedSettlementFailure
@@ -30,8 +32,8 @@ from elspeth.web.composer.private_diagnostic_facts import capture_failure_facts,
 from elspeth.web.composer_watch_reads import ComposerOperationWatchReader
 from elspeth.web.coordination.composer_operation_authority import ComposerAsyncOperationAuthority
 from elspeth.web.coordination.contracts import FenceLossReason, SessionOperationFenceLost
-from elspeth.web.coordination.lifecycle import SessionOperationLease
-from elspeth.web.coordination.repository import SessionOperationConflictError
+from elspeth.web.coordination.lifecycle import SessionOperationLease, store_gave_no_answer
+from elspeth.web.coordination.repository import SessionOperationConflictError, SessionOperationRecordDamagedError
 from elspeth.web.process_recovery import ProcessRecovery
 from elspeth.web.required_executor import RequiredGenerationUnavailable
 from elspeth.web.required_sql_outcomes import RequiredSQLRaised, RequiredSQLReturned
@@ -99,6 +101,18 @@ _UNSETTLED_OWNERS_RETAINED = 1_024
 # any other error, or on an OperationalError inside a reap's session lease or its
 # own-lapsed settlement, the loop ends and the process is restarted.
 _POLL_MAX_CONSECUTIVE_TRANSIENT_FAILURES = 5
+# The classes a scan's statement can fail with when the store gives it no answer.
+# Which of them got none is read from the driver's code, not from the class. A
+# custody-free one that got none is waited out and is not one of the five; inside
+# a reap's custody each of them ends the loop, as an OperationalError always did.
+_SCAN_STORE_ERRORS: tuple[type[Exception], ...] = (OperationalError, InterfaceError, PoolTimeoutError, DisconnectionError)
+# What a settlement of one turn raises when that turn's stored state, or its
+# session's lease record, is damaged. The reaper leaves that turn and goes on. A
+# statement that got no answer is none of these.
+_ONE_TURNS_DAMAGE: tuple[type[Exception], ...] = (AuditIntegrityError, SessionOperationRecordDamagedError)
+# While the store gives no answer, the loud line comes with the first such scan
+# and then at most this often.
+_POLL_UNANSWERED_REPORT_SECONDS = 60.0
 # A probe Task sleeps this long, repeatedly; waking this much later than asked
 # means some callback held the event loop, and is logged.
 _EVENT_LOOP_PROBE_SECONDS = 0.5
@@ -307,6 +321,10 @@ def _combine_operation_failures(original: BaseException, additional: tuple[BaseE
     return original if len(errors) == 1 else BaseExceptionGroup("Composer operation retained original outcomes", errors)
 
 
+class _PollExit(Enum):
+    DRAINED = auto()
+
+
 class ComposerAsyncWorker:
     def __init__(
         self,
@@ -338,7 +356,8 @@ class ComposerAsyncWorker:
         self._adoption_recovery_cancellations: dict[tuple[UUID, str], list[asyncio.CancelledError]] = {}
         self._stopping = False
         self._wake = asyncio.Event()
-        self._loop_task: asyncio.Task[None] | None = None
+        self._loop_task: asyncio.Task[_PollExit] | None = None
+        self._loop_cancel_requested = False
         self._jobs: dict[tuple[UUID, str], asyncio.Task[_AdoptionSettlementHandoff | None]] = {}
         self._local_cancels: dict[tuple[UUID, str], asyncio.Event] = {}
         # Operations whose owner Task ended in THIS process without writing a
@@ -356,30 +375,53 @@ class ComposerAsyncWorker:
         self._loop_task = asyncio.create_task(self._loop(), name="composer-async-worker")
         self._loop_task.add_done_callback(self._loop_finished)
 
-    def _loop_finished(self, task: asyncio.Task[None]) -> None:
-        if self._stopping:
+    def _loop_finished(self, task: asyncio.Task[_PollExit]) -> None:
+        # Drain may precede stop(), and stop() can race an already queued
+        # callback. A second cancellation request belongs to another caller.
+        own_cancel = self._loop_cancel_requested and task.cancelling() == 1
+        cancelled = task.cancelled()
+        if cancelled and own_cancel:
             return
         # Consume the exception without logging provider/request content.
-        failure = None if task.cancelled() else task.exception()
+        failure = None if cancelled else task.exception()
+        # An owned database operation may have joined through cancellation.
+        drained = not cancelled and failure is None and task.result() is _PollExit.DRAINED
+        if drained and (not task.cancelling() or own_cancel):
+            return
         cause = None if failure is None else failure.__cause__
         slog.error(
             "composer_operation.worker_loop_lost",
-            exc_class=type(failure).__name__,
+            exc_class="CancelledError" if cancelled else type(failure).__name__,
             cause_class=None if cause is None else type(cause).__name__,
         )
         self._process_recovery.request_shutdown()
 
-    async def _loop(self) -> None:
+    async def _loop(self) -> _PollExit:
         # Logging only; it holds no custody and ends with this loop.
         probe = asyncio.create_task(_probe_event_loop_lag(), name="composer-event-loop-probe")
         consecutive_failures = 0
+        unanswered_scans = 0
+        unanswered_reported_at: float | None = None
         try:
             while not self._stopping and not self._instance_draining.is_set():
                 self._wake.clear()
+                found_no_worker = False
                 try:
                     await self.reap_once()
                     await self._claim_once()
-                except (OperationalError, WORKER_ADMISSION_REFUSED) as exc:
+                except WORKER_ADMISSION_REFUSED as exc:
+                    # No worker was free, so nothing was submitted: that says
+                    # nothing about the store and is not one of its failures. It
+                    # neither counts towards the bound nor starts the count again.
+                    # When it refuses a reap lease's own release, that lease has
+                    # already stopped renewing, so its fence lapses with its lease.
+                    found_no_worker = True
+                    slog.warning(
+                        "composer_operation.worker_poll_found_no_worker",
+                        exc_class=type(exc).__name__,
+                        consecutive_failures=consecutive_failures,
+                    )
+                except _SCAN_STORE_ERRORS as exc:
                     # Only custody-free statements reach here: each is its own
                     # transaction and holds no lease or fence when it raises
                     # (a reap's session lease and its own-lapsed settlement
@@ -387,12 +429,26 @@ class ComposerAsyncWorker:
                     # commits each candidate separately: a claim whose commit
                     # is unknown, and any committed before the failing one, are
                     # never run here, stay queued, and are taken again with a
-                    # new token once their claim lease lapses. A refused
-                    # admission submits nothing; when it refuses a reap
-                    # lease's own release, that lease has already stopped
-                    # renewing, so its fence lapses with its lease. exc_info is
+                    # new token once their claim lease lapses. exc_info is
                     # deliberately omitted: SQLAlchemy cause chains carry the
                     # database URL.
+                    if store_gave_no_answer(exc, self._app.state.session_engine):
+                        # The store is away, and nothing is held: the scan is made
+                        # again after its interval for as long as that lasts. It
+                        # neither counts towards the bound nor starts the count again.
+                        unanswered_scans += 1
+                        reported_now = time.monotonic()
+                        if unanswered_reported_at is None or reported_now - unanswered_reported_at >= _POLL_UNANSWERED_REPORT_SECONDS:
+                            unanswered_reported_at = reported_now
+                            slog.error(
+                                "composer_operation.worker_poll_unanswered",
+                                exc_class=type(exc).__name__,
+                                unanswered_scans=unanswered_scans,
+                            )
+                        await asyncio.sleep(self._scan_interval)
+                        continue
+                    if not isinstance(exc, OperationalError):
+                        raise
                     consecutive_failures += 1
                     if consecutive_failures >= _POLL_MAX_CONSECUTIVE_TRANSIENT_FAILURES:
                         slog.error(
@@ -408,7 +464,12 @@ class ComposerAsyncWorker:
                     )
                 else:
                     consecutive_failures = 0
-                if consecutive_failures:
+                if unanswered_scans and not found_no_worker:
+                    # The store answered this scan, with rows or with a fault of its own.
+                    slog.info("composer_operation.worker_poll_answers_again", unanswered_scans=unanswered_scans)
+                    unanswered_scans = 0
+                    unanswered_reported_at = None
+                if consecutive_failures or found_no_worker:
                     # A failed scan waits its whole interval: new submissions
                     # set the wake, which must not spend the bound in a burst.
                     await asyncio.sleep(self._scan_interval)
@@ -417,6 +478,7 @@ class ComposerAsyncWorker:
                         await asyncio.wait_for(self._wake.wait(), timeout=self._scan_interval)
         finally:
             probe.cancel()
+        return _PollExit.DRAINED
 
     async def _claim_once(self) -> int:
         capacity = self._concurrency - len(self._jobs)
@@ -513,11 +575,13 @@ class ComposerAsyncWorker:
     async def stop(self) -> None:
         self._stopping = True
         self._wake.set()
-        tasks = tuple(self._jobs.values())
-        if self._loop_task is not None:
-            tasks = (*tasks, self._loop_task)
+        tasks: tuple[asyncio.Task[object], ...] = tuple(self._jobs.values())
         for task in tasks:
             task.cancel(COMPOSER_SHUTDOWN)
+        if self._loop_task is not None:
+            tasks = (*tasks, self._loop_task)
+            if not self._loop_cancel_requested:
+                self._loop_cancel_requested = self._loop_task.cancel(COMPOSER_SHUTDOWN)
         if tasks:
             # asyncio.wait does not cancel unfinished children on timeout.
             await _owned(asyncio.wait(tasks, timeout=self._drain_seconds))
@@ -610,6 +674,20 @@ class ComposerAsyncWorker:
             )
             started_handoff = True
             await self._run_started(services, running, lease)
+        except SessionOperationRecordDamagedError as damage:
+            # Nobody holds the session: a turn left to be claimed again would be claimed at every scan. It ends with the damage.
+            # Once the turn has started, the damage is an error of that turn like any other.
+            if running is not None:
+                raise
+            await _owned(
+                run_sync_in_worker(
+                    self._authority.settle_unstarted,
+                    claim,
+                    session_id=claim.session_id,
+                    operation_id=claim.operation_id,
+                    failure=project_composer_operation_error(damage, request_id=record.request_id),
+                )
+            )
         except SessionOperationConflictError:
             await _owned(run_sync_in_worker(self._authority.release_claim, claim))
         except ComposerOperationPreconditionRefused as exc:
@@ -1573,6 +1651,9 @@ class ComposerAsyncWorker:
                 count += 1
             except ComposerOperationFenceLost:
                 pass
+            except _ONE_TURNS_DAMAGE as damage:
+                # This one turn's stored state is damaged: it is left as it is, and the pass goes on with the others.
+                self._authority.set_aside(record, damage)
         expired = await _owned(run_sync_in_worker(self._authority.list_expired_running, limit=self._concurrency))
         for record in expired:
             if (record.session_id, record.operation_id) in self._jobs:
@@ -1591,20 +1672,27 @@ class ComposerAsyncWorker:
                     lease_seconds=services.session_service.session_operation_lease_seconds,
                 )
                 async with lease:
-                    await _owned(
-                        run_sync_in_worker(
-                            self._authority.settle_lost,
-                            session_operation_context=lease.context,
-                            session_id=record.session_id,
-                            operation_id=record.operation_id,
-                            failure=failure,
+                    try:
+                        await _owned(
+                            run_sync_in_worker(
+                                self._authority.settle_lost,
+                                session_operation_context=lease.context,
+                                session_id=record.session_id,
+                                operation_id=record.operation_id,
+                                failure=failure,
+                            )
                         )
-                    )
-                count += 1
-            except OperationalError as exc:
+                    except _ONE_TURNS_DAMAGE as damage:
+                        self._authority.set_aside(record, damage)
+                    else:
+                        count += 1
+            except _SCAN_STORE_ERRORS as exc:
                 # Acquire, settle or release may have committed: the fence's
                 # custody is unknown, so this is never a transient poll error.
                 raise ComposerReapCustodyUnknown("Reap session lease outcome is unknown") from exc
+            except SessionOperationRecordDamagedError as damage:
+                # Nobody can hold this session, so no settlement of its turn has a lease to stand on. The turn is left.
+                self._authority.set_aside(record, damage)
             except SessionOperationConflictError:
                 if record.claim_owner_instance_id == self._owner_instance_id:
                     try:
@@ -1620,7 +1708,9 @@ class ComposerAsyncWorker:
                         )
                     except ComposerOperationFenceLost:
                         pass
-                    except OperationalError as exc:
+                    except _ONE_TURNS_DAMAGE as damage:
+                        self._authority.set_aside(record, damage)
+                    except _SCAN_STORE_ERRORS as exc:
                         # The settlement's custody outcome is unknown: end the worker.
                         raise ComposerReapCustodyUnknown("Reap settlement outcome is unknown") from exc
                     else:
@@ -1628,15 +1718,19 @@ class ComposerAsyncWorker:
                         count += 1
             except SessionOperationFenceLost as exc:
                 if exc.reason is FenceLossReason.OWNER_INACTIVE:
-                    await _owned(
-                        run_sync_in_worker(
-                            self._authority.settle_lost_inactive_session,
-                            session_id=record.session_id,
-                            operation_id=record.operation_id,
-                            failure=failure,
+                    try:
+                        await _owned(
+                            run_sync_in_worker(
+                                self._authority.settle_lost_inactive_session,
+                                session_id=record.session_id,
+                                operation_id=record.operation_id,
+                                failure=failure,
+                            )
                         )
-                    )
-                    count += 1
+                    except _ONE_TURNS_DAMAGE as damage:
+                        self._authority.set_aside(record, damage)
+                    else:
+                        count += 1
                 elif exc.reason is not FenceLossReason.MISSING:
                     raise
             except ComposerOperationFenceLost:

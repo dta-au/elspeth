@@ -9,6 +9,7 @@ from pathlib import Path
 import pytest
 from sqlalchemy import insert
 
+from elspeth.contracts.rate_limit import NO_RATE_LIMIT_REGISTRY
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.factory import LandscapeReadRepositories
 from elspeth.core.landscape.schema import runs_table
@@ -34,6 +35,7 @@ def _create_file_backed_audit_db(db_path: Path) -> None:
                     started_at=datetime.now(UTC),
                     config_hash="0" * 64,
                     settings_json="{}",
+                    rate_limit_policy_json=NO_RATE_LIMIT_REGISTRY.to_json(),
                     canonical_version="v1",
                     status="completed",
                     seeded_from_cache=False,
@@ -90,6 +92,7 @@ def test_landscape_analyzer_reads_committed_rows_from_live_wal(tmp_path: Path) -
                     started_at=datetime.now(UTC),
                     config_hash="0" * 64,
                     settings_json="{}",
+                    rate_limit_policy_json=NO_RATE_LIMIT_REGISTRY.to_json(),
                     canonical_version="v1",
                     status="completed",
                     seeded_from_cache=False,

@@ -1,21 +1,27 @@
 """Private evidence retains authored meaning without credential/raw fallback."""
 
 import json
-from dataclasses import replace
+from dataclasses import asdict, replace
 
 import pytest
 
+from elspeth.contracts.composer_admission import AdmissionEvidence, AdmissionScope, AdmittedOperation
 from elspeth.contracts.errors import AuditIntegrityError
-from elspeth.contracts.hashing import canonical_json
+from elspeth.contracts.hashing import canonical_json, stable_hash
+from elspeth.web.composer import diagnostic_evidence
 from elspeth.web.composer.diagnostic_evidence import (
     DIAGNOSTIC_EVIDENCE_KIND,
     ComposerDiagnosticEvidence,
+    DiagnosticPayload,
     build_private_tool_evidence,
+    diagnostic_evidence_identity,
     is_diagnostic_evidence_envelope,
 )
 
 
-def build(arguments: object, *, wire: str | None = None, result: object = None, tool: str = "add_node") -> ComposerDiagnosticEvidence:
+def build(
+    arguments: object, *, wire: str | None = None, result: object = None, tool: str = "add_node", admission: AdmittedOperation | None = None
+) -> ComposerDiagnosticEvidence:
     return build_private_tool_evidence(
         session_id="session-a",
         operation_id="operation-a",
@@ -26,7 +32,128 @@ def build(arguments: object, *, wire: str | None = None, result: object = None, 
         arguments_canonical=canonical_json(arguments),
         result_canonical=canonical_json(result) if result is not None else None,
         raw_arguments=wire,
+        admission=admission,
     )
+
+
+def _operation(tool: str = "add_node") -> AdmittedOperation:
+    scope = AdmissionScope(stable_hash({"session_scope": "session:session-a"}), 1, "b" * 64, None, None)
+    return AdmittedOperation(tool, "a" * 64, scope)
+
+
+@pytest.mark.parametrize("admitted", [True, False])
+def test_private_admission_keeps_no_arguments_hash_beside_filtered_arguments(admitted: bool) -> None:
+    operation = _operation() if admitted else None
+    evidence = build({"api_key": "private-value"}, wire='{"api_key":"private-value"}', admission=operation)
+    envelope = evidence.to_envelope()
+    assert "private-value" not in json.dumps(envelope)
+    assert evidence.arguments.disposition == "filtered"
+    assert evidence.wire_arguments.disposition == "unavailable"
+    payload = envelope["evidence"]
+    assert payload["schema_version"] == "composer.private-tool-evidence.v2"
+    if operation is None:
+        assert payload["admission"] is None
+    else:
+        assert payload["admission"] == {"reference": operation.reference, "arguments_hash": None, "scope": asdict(operation.scope)}
+        assert operation.arguments_hash not in json.dumps(envelope) and operation.digest not in json.dumps(envelope)
+    assert ComposerDiagnosticEvidence.from_envelope(envelope, expected_session_id="session-a") == evidence
+
+
+def test_private_admission_keeps_the_arguments_hash_beside_complete_arguments() -> None:
+    operation = _operation()
+    evidence = build({"name": "kept"}, admission=operation)
+    assert evidence.arguments.disposition == "retained"
+    assert evidence.admission == AdmissionEvidence(operation.reference, operation.arguments_hash, operation.scope)
+    assert ComposerDiagnosticEvidence.from_envelope(evidence.to_envelope(), expected_session_id="session-a") == evidence
+
+
+def _incomplete_arguments(disposition: str) -> DiagnosticPayload:
+    if disposition == "filtered":
+        return build({"api_key": "private-value"}).arguments
+    return DiagnosticPayload(disposition, "json", None, None, ("not_recorded",) if disposition == "unavailable" else ())
+
+
+@pytest.mark.parametrize("disposition", sorted(diagnostic_evidence._DISPOSITIONS - {"retained"}))
+def test_no_record_keeps_an_arguments_hash_without_the_complete_arguments(disposition: str) -> None:
+    """Every writer constructs this record, and every reader restores it, so its own check covers them all."""
+    operation = _operation()
+    complete = build({"name": "kept"}, admission=operation)
+    assert complete.admission is not None and complete.admission.arguments_hash == operation.arguments_hash
+    incomplete = _incomplete_arguments(disposition)
+    assert incomplete.disposition == disposition
+    with pytest.raises(AuditIntegrityError, match="does not match the arguments"):
+        replace(complete, arguments=incomplete)
+    allowed = replace(complete, arguments=incomplete, admission=replace(complete.admission, arguments_hash=None))
+    envelope = allowed.to_envelope()
+    envelope["evidence"]["admission"]["arguments_hash"] = operation.arguments_hash
+    envelope["evidence_sha256"] = stable_hash(envelope["evidence"])
+    with pytest.raises(AuditIntegrityError, match="does not match the arguments"):
+        ComposerDiagnosticEvidence.from_envelope(envelope, expected_session_id="session-a")
+
+
+def test_a_record_with_the_complete_arguments_must_keep_their_hash() -> None:
+    evidence = build({"name": "kept"}, admission=_operation())
+    assert evidence.admission is not None
+    with pytest.raises(AuditIntegrityError, match="does not match the arguments"):
+        replace(evidence, admission=replace(evidence.admission, arguments_hash=None))
+
+
+@pytest.mark.parametrize("arguments", [None, '{"_canonicalization_error":"ValueError"}'], ids=["not-recorded", "sentinel"])
+def test_the_builder_drops_the_arguments_hash_when_it_cannot_keep_the_arguments(arguments: str | None) -> None:
+    operation = _operation()
+    evidence = build_private_tool_evidence(
+        session_id="session-a",
+        operation_id="operation-a",
+        operation_epoch=1,
+        tool_call_id="call-a",
+        tool_name="add_node",
+        status="success",
+        arguments_canonical=arguments,
+        result_canonical=None,
+        admission=operation,
+    )
+    assert evidence.arguments.disposition == "unavailable"
+    assert evidence.admission == AdmissionEvidence(operation.reference, None, operation.scope)
+
+
+@pytest.mark.parametrize("change", ["old", "missing", "malformed", "type"])
+def test_private_evidence_refuses_an_unreadable_admission_after_rehash(change: str) -> None:
+    envelope = build({}, wire="{}", admission=_operation()).to_envelope()
+    payload = envelope["evidence"]
+    if change == "old":
+        payload["schema_version"] = "composer.private-tool-evidence.v1"
+        del payload["admission"]
+    elif change == "missing":
+        del payload["admission"]
+    elif change == "malformed":
+        payload["admission"]["reference"] = payload["admission"]["reference"].upper()
+    else:
+        payload["admission"] = 1
+    envelope["evidence_sha256"] = stable_hash(payload)
+    with pytest.raises(AuditIntegrityError):
+        ComposerDiagnosticEvidence.from_envelope(envelope, expected_session_id="session-a")
+
+
+def test_private_admission_requires_an_admitted_origin() -> None:
+    for identity, status in (
+        ("planner-response:namespace:1:0", "received_response"),
+        (diagnostic_evidence_identity("planner-candidate", "namespace:1:call-a"), "received_not_dispatched"),
+        (diagnostic_evidence_identity("tool-failure", "call-a"), "tool_failure"),
+    ):
+        with pytest.raises(AuditIntegrityError):
+            build_private_tool_evidence(
+                session_id="session-a",
+                operation_id="operation-a",
+                operation_epoch=1,
+                tool_call_id="call-a",
+                evidence_id=identity,
+                tool_name="emit_pipeline_proposal",
+                status=status,
+                arguments_canonical="{}",
+                authority_arguments_canonical="{}",
+                result_canonical=None,
+                admission=_operation("emit_pipeline_proposal"),
+            )
 
 
 @pytest.mark.parametrize("tool", ("upsert_node", "splice_transform", "set_pipeline", "emit_pipeline_proposal"))
@@ -251,16 +378,17 @@ def test_planner_evidence_identity_is_separate_from_tool_call_identity() -> None
         operation_id="operation-a",
         operation_epoch=2,
         tool_call_id="reused-call",
-        evidence_id="provider-b:reused-call:received",
+        evidence_id="planner-response:provider-b:1:0",
         tool_name="set_pipeline",
-        status="received",
+        status="received_response",
         arguments_canonical='{"prompt":"ordinary"}',
         result_canonical=None,
     )
     assert evidence.tool_call_id == "reused-call"
-    assert evidence.evidence_id == "provider-b:reused-call:received"
+    assert evidence.evidence_id == "planner-response:provider-b:1:0"
     envelope = evidence.to_envelope()
-    envelope["evidence_id"] = "different-evidence"
+    # Another well-formed identity, so the refusal comes from the envelope binding.
+    envelope["evidence_id"] = "planner-response:provider-b:1:1"
     with pytest.raises(AuditIntegrityError):
         ComposerDiagnosticEvidence.from_envelope(envelope, expected_session_id="session-a")
 
@@ -332,19 +460,12 @@ def test_stored_metadata_requires_exact_primitive_types(field: str) -> None:
         ComposerDiagnosticEvidence.from_dict(data)
 
 
-@pytest.mark.parametrize("version", ["1", "2"])
-def test_stored_evidence_from_either_detector_version_reads_back(version: str) -> None:
+@pytest.mark.parametrize("version", ["1", "2", "4"])
+def test_evidence_from_another_detector_version_is_refused(version: str) -> None:
     data = build({"prompt": "ordinary"}).to_dict()
+    assert data["detector_version"] == "3"
+
     data["detector_version"] = version
-
-    assert ComposerDiagnosticEvidence.from_dict(data).detector_version == version
-
-
-def test_new_evidence_carries_detector_version_two_and_unknown_versions_are_refused() -> None:
-    data = build({"prompt": "ordinary"}).to_dict()
-    assert data["detector_version"] == "2"
-
-    data["detector_version"] = "3"
     with pytest.raises(AuditIntegrityError):
         ComposerDiagnosticEvidence.from_dict(data)
 
@@ -434,6 +555,7 @@ def test_planner_emit_authority_preserves_wrapped_pipeline_order() -> None:
         operation_id="operation-a",
         operation_epoch=1,
         tool_call_id="emit-a",
+        evidence_id=diagnostic_evidence_identity("planner-candidate", "namespace-a:1:emit-a"),
         tool_name="emit_pipeline_proposal",
         status="received_not_dispatched",
         arguments_canonical=canonical_json(arguments),
@@ -457,7 +579,7 @@ def test_authority_projection_bound_does_not_lose_admitted_generic_arguments() -
         operation_epoch=1,
         tool_call_id="call-a",
         tool_name="set_pipeline",
-        status="argument_error",
+        status="arg_error",
         arguments_canonical=canonical_json(arguments),
         authority_arguments_canonical=composer_authority_canonical_json(arguments),
         result_canonical=None,
@@ -474,7 +596,7 @@ def test_raw_number_outside_canonical_domain_is_explicitly_unavailable() -> None
         operation_epoch=1,
         tool_call_id="call-a",
         tool_name="set_metadata",
-        status="argument_error",
+        status="arg_error",
         arguments_canonical=canonical_json({"_canonicalization_error": "unsupported numeric domain"}),
         result_canonical=None,
         raw_arguments='{"value":1152921504606846976}',

@@ -14,18 +14,20 @@ from uuid import uuid4
 
 import pytest
 
+from elspeth.contracts.plugin_assistance import ComposerHint
 from elspeth.plugins.sinks.json_sink import JSONSink
 from elspeth.web.catalog.policy_view import PolicyCatalogView
 from elspeth.web.composer.state import CompositionState, OutputSpec, PipelineMetadata
-from elspeth.web.composer.tools import execute_tool, outputs
 from elspeth.web.composer.tools._common import ToolContext, ToolResult
 from elspeth.web.dependencies import create_catalog_service
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
+from tests.helpers.composer_tool_calls import call_declared_tool
+from tests.helpers.tool_calls import execute_tool
 
 _SINK = "battery_out"
 
 
-def _missing_choice_hints() -> tuple[str, ...]:
+def _missing_choice_hints() -> tuple[ComposerHint, ...]:
     """The hints the JSON sink emits when the choice is absent from the snapshot.
 
     Derived from the plugin rather than copied, so the test does not pin the
@@ -73,7 +75,7 @@ def _context(tmp_path: Path) -> ToolContext:
 def _patch(surface: str, patch: dict[str, object], state: CompositionState, context: ToolContext) -> ToolResult:
     arguments = {"sink_name": _SINK, "patch": patch}
     if surface == "handler":
-        return outputs._handle_patch_output_options(arguments, state, context)
+        return call_declared_tool("patch_output_options", arguments, state, context)
     return execute_tool(
         "patch_output_options",
         arguments,

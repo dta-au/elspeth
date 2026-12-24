@@ -18,7 +18,7 @@ Dependencies held by the factory:
 from __future__ import annotations
 
 import threading
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Mapping
 from typing import TYPE_CHECKING, cast
 
 from elspeth.contracts import (
@@ -26,14 +26,18 @@ from elspeth.contracts import (
 )
 from elspeth.contracts.call_governance import LLMCallGovernance
 from elspeth.contracts.call_mode import CallModeSession
+from elspeth.contracts.config import RuntimeRetryConfig
 from elspeth.contracts.enums import RunMode
+from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.plugin_context import PluginContext
 from elspeth.contracts.types import NodeID
-from elspeth.core.replay_payload_store import SourceBoundPayloadStore, collect_source_payload_refs
+from elspeth.core.config import RetrySettings
+from elspeth.core.payload_ledger.plugin_access import plugin_payload_port
+from elspeth.core.replay_payload_store import SourceBoundPayloadStore, collect_source_payload_refs, source_refusals
 from elspeth.engine.orchestrator.call_mode_session import AuditedCallModeSession
 from elspeth.engine.orchestrator.cleanup import cleanup_plugins, plugin_node_scope
-from elspeth.engine.orchestrator.graph_wiring import assign_plugin_node_ids
-from elspeth.engine.orchestrator.run_modes import RuntimeRunMode, resolve_runtime_run_mode
+from elspeth.engine.orchestrator.graph_wiring import assign_plugin_node_ids, collector_transforms
+from elspeth.engine.orchestrator.run_mode_policy import AdmittedRun, RuntimeRunMode, require_runtime_run_mode
 from elspeth.engine.orchestrator.run_state import (
     AggNodeEntry,
     RunContext,
@@ -43,7 +47,7 @@ from elspeth.engine.orchestrator.source_replay import AuditedSource, prepare_ver
 
 if TYPE_CHECKING:
     from elspeth.contracts.config.runtime import RuntimeConcurrencyConfig
-    from elspeth.contracts.coordination import CoordinationToken
+    from elspeth.contracts.coordination import CoordinationToken, StopCause
     from elspeth.contracts.payload_store import PayloadStore
     from elspeth.contracts.plugin_protocols import SinkProtocol, SourceProtocol
     from elspeth.core.config import ElspethSettings
@@ -77,34 +81,6 @@ def build_agg_transform_lookup(config: PipelineConfig) -> dict[str, AggNodeEntry
     return agg_transform_lookup
 
 
-def _configured_replay_blob_fields(transforms: Sequence[TransformProtocol]) -> tuple[set[str], set[str], set[str]]:
-    """Resolve admitted scalar, image-list, and multipart payload columns."""
-    scalar_fields: set[str] = set()
-    image_fields: set[str] = set()
-    multipart_fields: set[str] = set()
-    for transform in transforms:
-        if transform.name == "web_scrape" and "request_multipart_field" in transform.config:
-            field_name = transform.config["request_multipart_field"]
-            if type(field_name) is not str or not field_name:
-                raise RuntimeError("Invalid request_multipart_field for web_scrape")
-            multipart_fields.add(field_name)
-        if transform.name in {"blob_csv_expand", "blob_json_expand", "blob_text_expand", "pdf_rasterize", "aws_textract_inline_analysis"}:
-            source = transform.config["source"] if "source" in transform.config else None
-            if transform.name == "blob_csv_expand" and source == "field":
-                continue
-            field_name = transform.config["blob_ref_field"] if "blob_ref_field" in transform.config else "blob_ref"
-            if type(field_name) is not str or not field_name:
-                raise RuntimeError(f"Invalid blob_ref_field for {transform.name}")
-            scalar_fields.add(field_name)
-        if transform.name == "llm":
-            image_inputs = transform.config["image_inputs"] if "image_inputs" in transform.config else None
-            for spec in image_inputs or ():
-                if type(spec) is not dict or "field" not in spec or type(spec["field"]) is not str or not spec["field"]:
-                    raise RuntimeError("Invalid image_inputs field for llm")
-                image_fields.add(spec["field"])
-    return scalar_fields, image_fields, multipart_fields
-
-
 class RunContextFactory:
     """Builds the per-run RunContext: node ids, PluginContext, on_start, processor.
 
@@ -122,9 +98,11 @@ class RunContextFactory:
         rate_limit_registry: RateLimitRegistry | None,
         concurrency_config: RuntimeConcurrencyConfig | None,
         processor_factory: ProcessorFactory,
+        issued_runs: Mapping[int, AdmittedRun] | None = None,
         llm_call_governance: LLMCallGovernance | None = None,
         call_mode_session_factory: Callable[[RecorderFactory, RuntimeRunMode, str], CallModeSession] | None = None,
     ) -> None:
+        self._issued_runs = issued_runs if issued_runs is not None else {}
         self._ceremony = ceremony
         self._rate_limit_registry = rate_limit_registry
         self._concurrency_config = concurrency_config
@@ -142,14 +120,18 @@ class RunContextFactory:
         artifacts: GraphArtifacts,
         payload_store: PayloadStore,
         *,
+        shutdown_event: threading.Event,
         include_source_on_start: bool = True,
+        admitted_run: AdmittedRun | None = None,
         barrier_restore: BarrierJournalRestoreContext | None = None,
-        shutdown_event: threading.Event | None = None,
         coordination_token: CoordinationToken | None = None,
+        check_coordination_latch: Callable[[], None] | None,
+        stop_cause: Callable[[], StopCause] | None,
     ) -> RunContext:
         """Initialize run context: assign node IDs, create PluginContext, call on_start, build processor.
 
         Args:
+            shutdown_event: Active event shared by plugin execution and limiter waits.
             include_source_on_start: If True, call source.on_start(). False for resume
                 (source was fully consumed in original run).
             barrier_restore: Resume-only journal-restore inputs (F1); None on
@@ -163,6 +145,7 @@ class RunContextFactory:
             RunContext with ctx, processor, coalesce_executor, coalesce_node_map,
             and agg_transform_lookup.
         """
+        runtime_mode = require_runtime_run_mode(config, settings, admitted_run, self._issued_runs)
         source_id = artifacts.source_id
         sink_id_map = dict(artifacts.sink_id_map)
         transform_id_map = dict(artifacts.transform_id_map)
@@ -182,11 +165,11 @@ class RunContextFactory:
             sink_id_map=sink_id_map,
             aggregation_node_ids=aggregation_node_ids,
         )
+        transforms = (*config.transforms, *collector_transforms(graph))
 
         # Create context with the PluginAuditWriter
-        runtime_mode = resolve_runtime_run_mode(config, settings)
         call_mode_session: CallModeSession | None = None
-        plugin_payload_store = payload_store
+        plugin_payload_store = plugin_payload_port(payload_store)
         if runtime_mode.mode is not RunMode.LIVE:
             source_run_id = runtime_mode.replay_from
             if source_run_id is None:
@@ -194,14 +177,20 @@ class RunContextFactory:
             if factory.audited_sources is None:
                 raise RuntimeError("Replay/verify source snapshot was not admitted before plugin startup")
             admit_registered_graph(factory, source_run_id=source_run_id, current_run_id=run_id)
-            blob_ref_fields, image_ref_fields, multipart_ref_fields = _configured_replay_blob_fields(config.transforms)
+            audited = cast("Mapping[str, AuditedSource]", factory.audited_sources)
+            quarantined: set[tuple[str, int]] = set()
+            for audited_source in audited.values():
+                for row in audited_source.rows:
+                    if row.is_quarantined:
+                        if row.source_row_index is None:
+                            raise AuditIntegrityError("Quarantined source row has no recorded position")
+                        quarantined.add((audited_source.source_run_node_id, row.source_row_index))
             refs = collect_source_payload_refs(
                 factory,
                 source_run_id,
                 source_store=payload_store,
-                blob_ref_fields=blob_ref_fields,
-                image_ref_fields=image_ref_fields,
-                multipart_ref_fields=multipart_ref_fields,
+                graph=graph,
+                quarantined_rows=frozenset(quarantined),
             )
             plugin_payload_store = SourceBoundPayloadStore(
                 mode=runtime_mode.mode,
@@ -209,6 +198,8 @@ class RunContextFactory:
                 current_store=payload_store,
                 source_refs=refs.input_refs,
                 output_refs=refs.output_refs,
+                existence_refs=refs.existence_refs,
+                refusals=source_refusals(payload_store, source_run_id),
             )
             if self._call_mode_session_factory is None:
                 if coordination_token is None:
@@ -228,8 +219,9 @@ class RunContextFactory:
             config=config.config,
             landscape=factory.plugin_audit_writer(),
             payload_store=plugin_payload_store,
-            rate_limit_registry=self._rate_limit_registry,
+            rate_limit_registry=self._rate_limit_registry.for_run(shutdown_event) if self._rate_limit_registry is not None else None,
             concurrency_config=self._concurrency_config,
+            retry_config=RuntimeRetryConfig.from_settings(settings.retry if settings is not None else RetrySettings()),
             telemetry_emit=self._ceremony.emit_telemetry,
             shutdown_event=shutdown_event,
             coordination_token=coordination_token,
@@ -265,7 +257,7 @@ class RunContextFactory:
                     ctx,
                     coordination_token,
                 )
-            for transform in config.transforms:
+            for transform in transforms:
                 with plugin_node_scope(ctx, transform.node_id):
                     transform.on_start(ctx)
                 started_transforms.append(transform)
@@ -289,8 +281,10 @@ class RunContextFactory:
                 payload_store=payload_store,
                 barrier_restore=barrier_restore,
                 coordination_token=coordination_token,
+                check_coordination_latch=check_coordination_latch,
+                stop_cause=stop_cause,
             )
-        except Exception as pending_exc:
+        except BaseException as pending_exc:
             cleanup_plugins(
                 config,
                 ctx,
@@ -311,4 +305,5 @@ class RunContextFactory:
             coalesce_executor=coalesce_executor,
             coalesce_node_map=coalesce_node_map,
             agg_transform_lookup=agg_transform_lookup,
+            transforms=transforms,
         )

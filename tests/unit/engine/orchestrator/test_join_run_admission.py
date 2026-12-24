@@ -35,26 +35,27 @@ from sqlalchemy import insert, select, update
 
 from elspeth.contracts import ResumeCheck, RoutingMode
 from elspeth.contracts.audit import Edge
+from elspeth.contracts.config.runtime import RuntimeRateLimitConfig
 from elspeth.contracts.coordination import WorkerMembershipToken, mint_worker_id
-from elspeth.contracts.enums import NodeType
-from elspeth.contracts.errors import AuditIntegrityError, JoinNotReadyError, JoinRefusedError
+from elspeth.contracts.enums import NodeType, RunMode
+from elspeth.contracts.errors import AuditIntegrityError, JoinNotReadyError, JoinRefusedError, OrchestrationInvariantError
 from elspeth.contracts.hashing import CANONICAL_VERSION
+from elspeth.contracts.payload_identity import PayloadRunMode
+from elspeth.contracts.rate_limit import NO_RATE_LIMIT_REGISTRY, RateLimitPolicy
 from elspeth.contracts.routing import EdgeInfo
 from elspeth.contracts.types import NodeID
+from elspeth.core.config import RateLimitSettings
 from elspeth.core.landscape import run_coordination_repository as coordination_module
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.database_clock import read_landscape_decision_time, read_landscape_transaction_time
 from elspeth.core.landscape.factory import DataFlowReadRepository, RunLifecycleReadRepository
 from elspeth.core.landscape.run_lifecycle_repository import RunSourceLifecycleRecord
-from elspeth.core.landscape.schema import (
-    run_coordination_events_table,
-    run_coordination_table,
-    run_workers_table,
-    runs_table,
-)
+from elspeth.core.landscape.schema import run_coordination_events_table, run_coordination_table, run_workers_table, runs_table
+from elspeth.core.rate_limit import RateLimitRegistry
 from elspeth.engine.orchestrator.core import Orchestrator
 from tests.fixtures.audit_hashing import fake_sha256
 from tests.fixtures.landscape import expire_leader_seat, make_landscape_db, make_recorder_with_run
+from tests.helpers.run_coordination import make_worker_settings
 from tests.helpers.state_engine import capture_state_engine_image
 
 # ---------------------------------------------------------------------------
@@ -87,7 +88,7 @@ _RECORDED_EDGE = Edge(
 _LOADING_SOURCE = RunSourceLifecycleRecord(source_node_id="source", source_name="primary", lifecycle_state="loading")
 _SOURCE_NODE = types.SimpleNamespace(node_id="source", node_type=NodeType.SOURCE)
 _SINK_NODE = types.SimpleNamespace(node_id="sink", node_type=NodeType.SINK)
-_JOIN_INPUTS = {"config": types.SimpleNamespace(), "graph": types.SimpleNamespace(get_edges=lambda: [_GRAPH_EDGE])}
+_JOIN_INPUTS = {"config": types.SimpleNamespace(config={}), "graph": types.SimpleNamespace(get_edges=lambda: [_GRAPH_EDGE])}
 
 
 @pytest.fixture
@@ -110,7 +111,9 @@ def _orchestrator(db: LandscapeDB) -> Orchestrator:
     return Orchestrator(db)
 
 
-def _begin_run_with_leader(db: LandscapeDB, *, run_id: str = RUN_ID, config_hash: str = _SENTINEL_HASH) -> str:
+def _begin_run_with_leader(
+    db: LandscapeDB, *, run_id: str = RUN_ID, config_hash: str = _SENTINEL_HASH, policy: RateLimitPolicy = NO_RATE_LIMIT_REGISTRY
+) -> str:
     """Seed a RUNNING run via raw INSERT whose seat is live for WINDOW seconds of database time.
 
     Returns the minted leader worker_id.  Uses raw INSERT (not begin_run) so
@@ -126,6 +129,8 @@ def _begin_run_with_leader(db: LandscapeDB, *, run_id: str = RUN_ID, config_hash
                 started_at=NOW,
                 config_hash=config_hash,
                 settings_json="{}",
+                rate_limit_policy_json=policy.to_json(),
+                payload_mode=PayloadRunMode.AUDIT_ONLY,
                 canonical_version=CANONICAL_VERSION,
                 status="running",
                 openrouter_catalog_sha256="0" * 64,
@@ -180,7 +185,7 @@ class TestJoinRealReadiness:
     def test_live_leader_waits_for_recorded_edges(self) -> None:
         setup = make_recorder_with_run(run_id=RUN_ID, leader_worker_id=f"worker:{RUN_ID}:leader")
         with _PATCH_RESOLVE, pytest.raises(JoinNotReadyError, match="not finished registering its graph"):
-            _orchestrator(setup.db).join_run(run_id=RUN_ID, settings=types.SimpleNamespace(), **_JOIN_INPUTS)
+            _orchestrator(setup.db).join_run(run_id=RUN_ID, settings=make_worker_settings(), **_JOIN_INPUTS)
         assert [row for row in _worker_rows(setup.db) if row["role"] == "follower"] == []
         setup.db.close()
 
@@ -211,7 +216,7 @@ class TestJoinSourceLifecycleEvidence:
             patch.object(RunLifecycleReadRepository, "get_run_source_lifecycle_records", return_value=records),
             pytest.raises(AuditIntegrityError, match="outside RunSourceLifecycleState") as exc_info,
         ):
-            _orchestrator(db).join_run(run_id=RUN_ID, settings=types.SimpleNamespace(), **_JOIN_INPUTS)
+            _orchestrator(db).join_run(run_id=RUN_ID, settings=make_worker_settings(), **_JOIN_INPUTS)
         assert isinstance(exc_info.value.__cause__, ValueError)
         assert [row for row in _worker_rows(db) if row["role"] == "follower"] == []
         db.close()
@@ -235,7 +240,7 @@ class TestJoinSourceLifecycleEvidence:
             patch.object(DataFlowReadRepository, "get_nodes", return_value=nodes),
             pytest.raises(AuditIntegrityError, match="do not cover its recorded source nodes"),
         ):
-            _orchestrator(db).join_run(run_id=RUN_ID, settings=types.SimpleNamespace(), **_JOIN_INPUTS)
+            _orchestrator(db).join_run(run_id=RUN_ID, settings=make_worker_settings(), **_JOIN_INPUTS)
         assert [row for row in _worker_rows(db) if row["role"] == "follower"] == []
         db.close()
 
@@ -258,7 +263,7 @@ class TestJoinSourceLifecycleEvidence:
             ),
             pytest.raises(JoinNotReadyError, match="not finished registering its graph"),
         ):
-            _orchestrator(db).join_run(run_id=RUN_ID, settings=types.SimpleNamespace(), **_JOIN_INPUTS)
+            _orchestrator(db).join_run(run_id=RUN_ID, settings=make_worker_settings(), **_JOIN_INPUTS)
         assert [row for row in _worker_rows(db) if row["role"] == "follower"] == []
         db.close()
 
@@ -272,12 +277,48 @@ class TestJoinSourceLifecycleEvidence:
 class TestJoinAdmissionHappyPath:
     """§H contract (b): join_run attaches a follower to a RUNNING run."""
 
+    def test_join_requires_the_leaders_injected_rate_limit_policy(self) -> None:
+        db = make_landscape_db()
+        original = RuntimeRateLimitConfig.from_settings(RateLimitSettings())
+        capped = RuntimeRateLimitConfig.from_settings(RateLimitSettings(default_limiter_wait_seconds=2.5))
+        _begin_run_with_leader(db, policy=RateLimitRegistry(original).policy())
+        settings = make_worker_settings()
+        before = capture_state_engine_image(db, run_id=RUN_ID)
+        with _PATCH_RESOLVE, _PATCH_HASH_SENTINEL:
+            for registry in (RateLimitRegistry(capped), None):
+                joiner = Orchestrator(db, rate_limit_registry=registry)
+                with pytest.raises(JoinRefusedError, match="rate limit policy"):
+                    joiner.join_run(RUN_ID, settings, **_JOIN_INPUTS)
+                assert capture_state_engine_image(db, run_id=RUN_ID) == before
+            matching = Orchestrator(db, rate_limit_registry=RateLimitRegistry(original))
+            token = matching.join_run(RUN_ID, settings, **_JOIN_INPUTS)
+        assert token.worker_id in {row["worker_id"] for row in _worker_rows(db)}
+
+    @pytest.mark.parametrize("corrupt", [False, True])
+    def test_policy_is_checked_when_the_run_appears_after_preflight(self, corrupt: bool) -> None:
+        db = make_landscape_db()
+        _begin_run_with_leader(db, policy=RateLimitRegistry(RuntimeRateLimitConfig.from_settings(RateLimitSettings())).policy())
+        if corrupt:
+            with db.write_connection() as conn:
+                conn.execute(update(runs_table).where(runs_table.c.run_id == RUN_ID).values(rate_limit_policy_json="{}"))
+        before = capture_state_engine_image(db, run_id=RUN_ID)
+        with (
+            _PATCH_RESOLVE,
+            _PATCH_HASH_SENTINEL,
+            patch.object(RunLifecycleReadRepository, "get_run", return_value=None),
+            pytest.raises(
+                AuditIntegrityError if corrupt else JoinRefusedError, match="rate_limit_policy_json" if corrupt else "rate limit policy"
+            ),
+        ):
+            _orchestrator(db).join_run(RUN_ID, make_worker_settings(), **_JOIN_INPUTS)
+        assert capture_state_engine_image(db, run_id=RUN_ID) == before
+
     def test_join_attaches_follower_to_running_run(self) -> None:
         """Happy path: returns worker_id; follower row active; event in ledger."""
         db = make_landscape_db()
         _begin_run_with_leader(db)  # seeds run with _SENTINEL_HASH, seat live for WINDOW s of database time
 
-        fake_settings = types.SimpleNamespace()
+        fake_settings = make_worker_settings()
         with _PATCH_RESOLVE, _PATCH_HASH_SENTINEL:
             orch = _orchestrator(db)
             member = orch.join_run(run_id=RUN_ID, settings=fake_settings, **_JOIN_INPUTS)
@@ -310,7 +351,7 @@ class TestJoinAdmissionHappyPath:
         db = make_landscape_db()
         _begin_run_with_leader(db)
 
-        fake_settings = types.SimpleNamespace()
+        fake_settings = make_worker_settings()
         with _PATCH_RESOLVE, _PATCH_HASH_SENTINEL:
             orch = _orchestrator(db)
             wid1 = orch.join_run(run_id=RUN_ID, settings=fake_settings, **_JOIN_INPUTS)
@@ -329,6 +370,35 @@ class TestJoinAdmissionRefusals:
     """Four refusal arms: terminal run, config_hash mismatch, dead/vacant seat,
     filesystem permission failure."""
 
+    @pytest.mark.parametrize("mode", [RunMode.REPLAY, RunMode.VERIFY])
+    @pytest.mark.parametrize("agree", [True, False], ids=["nonlive", "conflicting-settings"])
+    def test_requested_nonlive_join_refused_before_registration(self, mode: RunMode, agree: bool) -> None:
+        db = make_landscape_db()
+        _begin_run_with_leader(db)
+        settings = make_worker_settings(mode if agree else RunMode.LIVE)
+        inputs = {**_JOIN_INPUTS, "config": types.SimpleNamespace(config={"run_mode": mode.value, "replay_from": "source"})}
+        with (
+            _PATCH_RESOLVE,
+            _PATCH_HASH_SENTINEL,
+            pytest.raises(JoinRefusedError if agree else OrchestrationInvariantError, match="single worker" if agree else "disagree"),
+        ):
+            _orchestrator(db).join_run(RUN_ID, settings, **inputs)
+        assert [worker["role"] for worker in _worker_rows(db)] == ["leader"]
+        assert _coord_events(db) == []
+
+    @pytest.mark.parametrize("mode", [RunMode.REPLAY, RunMode.VERIFY])
+    def test_nonlive_run_is_single_worker(self, mode: RunMode) -> None:
+        db = make_landscape_db()
+        _begin_run_with_leader(db, run_id="source")
+        _begin_run_with_leader(db)
+        with db.write_connection() as conn:
+            conn.execute(update(runs_table).where(runs_table.c.run_id == RUN_ID).values(run_mode=mode.value, replay_from_run_id="source"))
+
+        with _PATCH_RESOLVE, _PATCH_HASH_SENTINEL, pytest.raises(JoinRefusedError, match="single worker"):
+            _orchestrator(db).join_run(RUN_ID, make_worker_settings(), **_JOIN_INPUTS)
+        assert [worker["role"] for worker in _worker_rows(db)] == ["leader"]
+        assert _coord_events(db) == []
+
     def test_terminal_run_refused(self) -> None:
         """A COMPLETED run cannot be joined."""
         db = make_landscape_db()
@@ -340,6 +410,7 @@ class TestJoinAdmissionRefusals:
                     started_at=NOW,
                     config_hash=_SENTINEL_HASH,
                     settings_json="{}",
+                    rate_limit_policy_json=NO_RATE_LIMIT_REGISTRY.to_json(),
                     canonical_version=CANONICAL_VERSION,
                     status="completed",
                     completed_at=NOW,
@@ -357,7 +428,7 @@ class TestJoinAdmissionRefusals:
                 )
             )
 
-        fake_settings = types.SimpleNamespace()
+        fake_settings = make_worker_settings()
         with _PATCH_RESOLVE, _PATCH_HASH_SENTINEL, pytest.raises(JoinRefusedError) as exc_info:
             orch = _orchestrator(db)
             orch.join_run(run_id=RUN_ID, settings=fake_settings, **_JOIN_INPUTS)
@@ -375,6 +446,7 @@ class TestJoinAdmissionRefusals:
                     started_at=NOW,
                     config_hash=_SENTINEL_HASH,
                     settings_json="{}",
+                    rate_limit_policy_json=NO_RATE_LIMIT_REGISTRY.to_json(),
                     canonical_version=CANONICAL_VERSION,
                     status="failed",
                     openrouter_catalog_sha256="0" * 64,
@@ -391,7 +463,7 @@ class TestJoinAdmissionRefusals:
                 )
             )
 
-        fake_settings = types.SimpleNamespace()
+        fake_settings = make_worker_settings()
         with _PATCH_RESOLVE, _PATCH_HASH_SENTINEL, pytest.raises(JoinRefusedError) as exc_info:
             orch = _orchestrator(db)
             orch.join_run(run_id=RUN_ID, settings=fake_settings, **_JOIN_INPUTS)
@@ -404,7 +476,7 @@ class TestJoinAdmissionRefusals:
         db = make_landscape_db()
         _begin_run_with_leader(db, config_hash=fake_sha256("stored-hash-abc"))
 
-        fake_settings = types.SimpleNamespace()
+        fake_settings = make_worker_settings()
         with (
             patch("elspeth.engine.orchestrator.join_admission.resolve_config", return_value={}),
             patch("elspeth.engine.orchestrator.join_admission.stable_hash", return_value="different-hash-xyz"),
@@ -427,7 +499,7 @@ class TestJoinAdmissionRefusals:
         _begin_run_with_leader(db)
         expire_leader_seat(db, RUN_ID)  # the seat lapsed in the database clock's past
 
-        fake_settings = types.SimpleNamespace()
+        fake_settings = make_worker_settings()
         with (
             _PATCH_RESOLVE,
             _PATCH_HASH_SENTINEL,
@@ -455,6 +527,7 @@ class TestJoinAdmissionRefusals:
                     started_at=NOW,
                     config_hash=_SENTINEL_HASH,
                     settings_json="{}",
+                    rate_limit_policy_json=NO_RATE_LIMIT_REGISTRY.to_json(),
                     canonical_version=CANONICAL_VERSION,
                     status="running",
                     openrouter_catalog_sha256="0" * 64,
@@ -472,7 +545,7 @@ class TestJoinAdmissionRefusals:
                 )
             )
 
-        fake_settings = types.SimpleNamespace()
+        fake_settings = make_worker_settings()
         with _PATCH_RESOLVE, _PATCH_HASH_SENTINEL, pytest.raises(JoinRefusedError) as exc_info:
             orch = _orchestrator(db)
             orch.join_run(run_id=RUN_ID, settings=fake_settings, **_JOIN_INPUTS)
@@ -492,7 +565,7 @@ class TestJoinAdmissionRefusals:
                 return False
             return original_access(path, mode)  # type: ignore[arg-type]
 
-        fake_settings = types.SimpleNamespace()
+        fake_settings = make_worker_settings()
         with patch("elspeth.engine.orchestrator.join_admission.os.access", side_effect=fake_access):
             orch = _orchestrator(db)
             with pytest.raises(JoinRefusedError) as exc_info:
@@ -519,7 +592,7 @@ class TestJoinAdmissionRefusals:
                 return False
             return original_access(path, mode)  # type: ignore[arg-type]
 
-        fake_settings = types.SimpleNamespace()
+        fake_settings = make_worker_settings()
         with patch("elspeth.engine.orchestrator.join_admission.os.access", side_effect=fake_access):
             orch = _orchestrator(db)
             with pytest.raises(JoinRefusedError) as exc_info:
@@ -546,7 +619,7 @@ class TestJoinAdmissionAtomicity:
 
         events_before = _coord_events(db)
 
-        fake_settings = types.SimpleNamespace()
+        fake_settings = make_worker_settings()
         with (
             patch("elspeth.engine.orchestrator.join_admission.resolve_config", return_value={}),
             patch("elspeth.engine.orchestrator.join_admission.stable_hash", return_value="wrong-hash"),
@@ -571,7 +644,7 @@ class TestJoinAdmissionAtomicity:
 
         events_before = _coord_events(db)
 
-        fake_settings = types.SimpleNamespace()
+        fake_settings = make_worker_settings()
         with _PATCH_RESOLVE, _PATCH_HASH_SENTINEL, pytest.raises(JoinRefusedError):
             orch = _orchestrator(db)
             orch.join_run(run_id=RUN_ID, settings=fake_settings, **_JOIN_INPUTS)
@@ -595,7 +668,7 @@ class TestSeatLivenessBoundary:
     def test_seat_deadline_equal_to_database_time_admits_and_one_second_past_refuses(self, monkeypatch: pytest.MonkeyPatch) -> None:
         db = make_landscape_db()
         _begin_run_with_leader(db)
-        fake_settings = types.SimpleNamespace()
+        fake_settings = make_worker_settings()
 
         with db.write_connection() as conn:
             database_now = read_landscape_decision_time(conn)

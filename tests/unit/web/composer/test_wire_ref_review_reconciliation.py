@@ -28,7 +28,6 @@ from elspeth.web.composer.interpretation_surfacing import _backend_surface_args_
 from elspeth.web.composer.state import CompositionState, NodeSpec
 from elspeth.web.composer.tools import ToolResult
 from elspeth.web.composer.tools._common import ToolContext
-from elspeth.web.composer.tools.secrets import _execute_wire_secret_ref
 from elspeth.web.interpretation_state import (
     INTERPRETATION_REQUIREMENTS_KEY,
     WEB_SCRAPE_HTTP_IDENTITY_USER_TERM,
@@ -41,6 +40,7 @@ from elspeth.web.interpretation_state import (
 )
 from elspeth.web.secrets.wiring_policy import SecretWiringPolicy, SecretWiringRule
 from elspeth.web.sessions.models import blobs_table
+from tests.helpers.composer_tool_calls import call_declared_tool
 from tests.unit.web.composer import test_blob_inline_tools as blob_tools
 
 # Reuse the session/blob fixture the blob-tool suite already owns.
@@ -512,7 +512,7 @@ def test_wire_secret_ref_every_target_arm_refuses_a_drifted_resolved_review(targ
     state = _llm_state_with_model_review(drifted_model)
     args, context = _secret_wire(state, target)
 
-    result = _execute_wire_secret_ref(args, state, context)
+    result = call_declared_tool("wire_secret_ref", args, state, context)
 
     assert result.success is False
     assert result.updated_state is state
@@ -526,7 +526,7 @@ def test_wire_secret_ref_keeps_a_coherent_resolved_review(target: str) -> None:
     state = _llm_state_with_model_review(_MODEL)
     args, context = _secret_wire(state, target)
 
-    result = _execute_wire_secret_ref(args, state, context)
+    result = call_declared_tool("wire_secret_ref", args, state, context)
 
     assert result.success is True, [error.message for error in result.validation.errors]
     wired = result.updated_state

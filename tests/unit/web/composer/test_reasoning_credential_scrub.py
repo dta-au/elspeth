@@ -9,8 +9,20 @@ from uuid import uuid4
 import pytest
 
 from elspeth.contracts.composer_llm_audit import ComposerContextBudgetRecord, ComposerLLMCallStatus
+from elspeth.contracts.composer_messages import (
+    AssistantMessage,
+    ProviderThinking,
+    ToolCallRecord,
+    ToolResultMessage,
+    UserMessage,
+    lower_for_provider,
+)
+from elspeth.contracts.composer_result_origin import ToolResultOrigin, ToolResultVariant
+from elspeth.contracts.errors import AuditIntegrityError
+from elspeth.contracts.prompt_guard import PromptGuardContentPart, PromptGuardThinkingParts
 from elspeth.web.composer.audit import llm_call_audit_envelope
 from elspeth.web.composer.llm_response_parsing import build_llm_call_record
+from elspeth.web.composer.prompt_guard_rendering import json_content_parts
 from elspeth.web.composer.provider_gateway import _admit_composer_llm_completion
 from elspeth.web.composer.provider_quota import ProviderCallCustody
 from elspeth.web.credential_guard import CredentialMaterialRefused
@@ -19,9 +31,7 @@ from tests.unit.web.composer._helpers import _make_llm_response
 
 provider_custody = provider_custody_fixtures.provider_custody
 
-REASONING = '"password": "Client emailed the admin pass..."'
-# Visible output is refused only for a recognized pattern; the keyword assignment
-# in REASONING is withheld from reasoning but no longer refuses visible output.
+REASONING = "The key is sk-" + "r" * 30
 VISIBLE_CREDENTIAL = "sk-" + "v" * 30
 
 
@@ -67,7 +77,7 @@ def test_reasoning_withhold_is_value_free_and_durable(surface: str, field: str) 
         {
             "surface": surface,
             "category": "token_shape",
-            "detector_version": "2",
+            "detector_version": "3",
             "field_class": field,
         }
     ]
@@ -189,18 +199,19 @@ def test_visible_output_still_refuses(field: str) -> None:
             require_no_credential_material_in_tool_wire(call.function.name, call.function.arguments, surface="composer_provider_response")
 
 
-def test_a_keyword_assignment_is_admitted_in_visible_output_and_withheld_from_reasoning() -> None:
+def test_words_about_a_password_are_admitted_in_visible_output_and_in_reasoning() -> None:
     from elspeth.web.composer.provider_gateway import _require_no_credential_material_in_completion
 
-    response = _make_llm_response(content=REASONING)
-    response.choices[0].message.__dict__["reasoning_content"] = REASONING
+    words = '"password": "Client emailed the admin pass..."'
+    response = _make_llm_response(content=words)
+    response.choices[0].message.__dict__["reasoning_content"] = words
 
     completion = _require_no_credential_material_in_completion(
         _admit_composer_llm_completion(response), surface="composer_provider_response"
     )
 
-    assert completion.message.content == REASONING
-    assert completion.provider_metadata.reasoning_content is None
+    assert completion.message.content == words
+    assert completion.provider_metadata.reasoning_content == words
 
 
 class RequestInspected(Exception):
@@ -226,23 +237,20 @@ async def test_current_loop_outgoing_thinking_is_complete_or_request_refused(
         {"type": "redacted_thinking", "data": redacted},
         {"type": "thinking", "thinking": REASONING if credential_thinking else "last", "signature": last_signature},
     ]
-    assistant = {
-        "role": "assistant",
-        "content": "ordinary",
-        "tool_calls": [{"id": "call_a", "type": "function", "function": {"name": "list_plugins", "arguments": "{}"}}],
-    }
-    # Contaminated history exercises the physical boundary too, independently
-    # of admission, which already rejects that same current-loop response.
+    calls = (ToolCallRecord("call_a", "list_plugins", "{}"),)
     if credential_thinking:
-        assistant["thinking_blocks"] = blocks
+        # Exercise physical refusal independently of admission, with a matching partition.
+        serialized = json.dumps(blocks, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+        parts = PromptGuardThinkingParts((PromptGuardContentPart(serialized),))
+        assistant = AssistantMessage("ordinary", tool_calls=calls, thinking=ProviderThinking.from_blocks(blocks, parts))
     else:
-        assistant = attach_provider_thinking(assistant, blocks)
+        assistant = attach_provider_thinking(AssistantMessage("ordinary", tool_calls=calls), blocks)
     history = [
-        {"role": "user", "content": "inspect plugins"},
+        UserMessage("inspect plugins"),
         assistant,
-        {"role": "tool", "tool_call_id": "call_a", "content": "{}"},
+        ToolResultMessage("call_a", "{}", json_content_parts("{}"), ToolResultOrigin("list_plugins", ToolResultVariant.COMPLETED)),
     ]
-    outgoing = history if credential_thinking else _reply_only_messages(history)
+    projection = lower_for_provider(_reply_only_messages(history))
     captured = []
 
     async def inspect_request(**kwargs: Any) -> None:
@@ -273,7 +281,8 @@ async def test_current_loop_outgoing_thinking_is_complete_or_request_refused(
             prompt_guard_mount=None,
             prompt_guard_mode="required",
             prompt_guard_role="composer",
-            messages=outgoing,
+            prompt_guard_evidence=projection.evidence,
+            messages=projection.messages,
         )
     if credential_thinking:
         assert isinstance(caught.value, CredentialMaterialRefused)
@@ -282,8 +291,21 @@ async def test_current_loop_outgoing_thinking_is_complete_or_request_refused(
         assert captured == []
     else:
         assert captured[0][1]["thinking_blocks"] == blocks
-        assert captured[0][1]["tool_calls"] == assistant["tool_calls"]
-        assert captured[0][2] == history[2]
+        assert captured[0][1]["tool_calls"] == [
+            {"id": "call_a", "type": "function", "function": {"name": "list_plugins", "arguments": "{}"}}
+        ]
+        assert captured[0][2] == {"role": "tool", "tool_call_id": "call_a", "content": "{}"}
+
+
+def test_detached_thinking_must_still_match_the_admitted_partition() -> None:
+    from elspeth.web.composer.provider_thinking import attach_provider_thinking
+
+    assistant = AssistantMessage("ordinary", tool_calls=(ToolCallRecord("call_a", "list_plugins", "{}"),))
+    blocks = [{"type": "thinking", "thinking": "original", "signature": "opaque"}]
+    projection = lower_for_provider([attach_provider_thinking(assistant, blocks)])
+    projection.messages[0]["thinking_blocks"] = [{**blocks[0], "thinking": "changed"}]
+    with pytest.raises(AuditIntegrityError, match="Provider thinking partition does not cover its complete wire field"):
+        projection.evidence.for_transport(projection.messages)
 
 
 def test_completed_turn_history_has_no_native_thinking_to_shed() -> None:
@@ -298,7 +320,9 @@ def test_completed_turn_history_has_no_native_thinking_to_shed() -> None:
         created_at=datetime.now(UTC),
         writer_principal="compose_loop",
     )
-    assert _composer_chat_history([message]) == [{"role": "assistant", "content": "Finished."}]
+    history = _composer_chat_history([message])
+    assert history == [AssistantMessage("Finished.")]
+    assert lower_for_provider(history).messages == [{"role": "assistant", "content": "Finished."}]
 
 
 @pytest.mark.asyncio
@@ -327,12 +351,13 @@ async def test_final_native_thinking_is_withheld(monkeypatch: pytest.MonkeyPatch
         endpoint_api_key=None,
     )
     refusal = None
+    projection = lower_for_provider([UserMessage("ordinary")])
     try:
         if text_only:
-            result = await gateway._call_text_llm([{"role": "user", "content": "ordinary"}])
+            result = await gateway._call_text_llm(projection.messages, prompt_guard_evidence=projection.evidence)
             assert result.choices[0].message.content == "Finished."
         else:
-            admitted = await gateway._call_llm([{"role": "user", "content": "ordinary"}], [])
+            admitted = await gateway._call_llm(projection.messages, [], prompt_guard_evidence=projection.evidence)
             assert admitted.provider_metadata.thinking_blocks is None
             assert {event.field_class for event in admitted.provider_metadata.reasoning_withholds} == {
                 "reasoning_content",
@@ -443,7 +468,7 @@ async def test_text_audit_scrubs_before_call_record(monkeypatch) -> None:
         endpoint_base_url=None,
         endpoint_api_key=None,
     )
-    result = await gateway._call_text_llm_with_audit([{"role": "user", "content": "ordinary"}], timeout=5, recorder=BufferingRecorder())
+    result = await gateway._call_text_llm_with_audit([UserMessage("ordinary")], timeout=5, recorder=BufferingRecorder())
     assert result == "ordinary"
     assert len(captured) == 1
 

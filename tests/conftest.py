@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import gc
 import hashlib
+import importlib
 import os
 import stat
 import sys
@@ -74,6 +75,43 @@ import elspeth.engine.executors.declaration_contract_bootstrap  # noqa: F401
 # local before any row runs.
 configure_litellm_pricing()
 
+# ``elspeth.cli_helpers`` re-exports the plugin factory by name, and the CLI
+# imports it lazily. A test that patches the factory in ``runtime_factory``
+# and is the first in its process to reach that import would leave the patched
+# object bound in ``cli_helpers`` for every later test. Bind the real one here.
+importlib.import_module("elspeth.cli_helpers")
+
+
+@pytest.fixture(autouse=True)
+def _bundled_openrouter_catalog() -> Iterator[None]:
+    """Hold every test to the bundled model catalog unless it primes its own.
+
+    Starting the web app with an OpenRouter profile replaces the process-wide
+    catalog with a live snapshot, which would decide model checks in every
+    later test in the process.
+    """
+
+    def reset() -> None:
+        # Nothing to reset until some import has loaded the catalog module.
+        module = sys.modules.get("elspeth.plugins.llm.model_catalog")
+        if module is not None:
+            module.reset_live_openrouter_catalog()
+
+    reset()
+    yield
+    reset()
+
+
+@pytest.fixture
+def clean_provider_environment(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Isolate admission cases, including when run against earlier provider tables."""
+    prefixes = ("ANTHROPIC_", "AWS_", "AZURE_", "BEDROCK_", "BOTO_", "BOTOCORE_", "_X_AMZN_", "LITELLM_", "OPENAI_", "OPENROUTER_", "OR_")
+    for name in tuple(os.environ):
+        if name.startswith(prefixes) or name in {"ACTIONS_ID_TOKEN_REQUEST_TOKEN", "IDENTITY_HEADER", "MSI_SECRET", "USE_LITELLM_PROXY"}:
+            monkeypatch.delenv(name)
+    monkeypatch.setenv("LITELLM_LOCAL_MODEL_COST_MAP", "True")
+
+
 pytest_plugins = ["tests.fixtures.azurite"]
 
 # ---------------------------------------------------------------------------
@@ -112,6 +150,26 @@ def pytest_addoption(parser: pytest.Parser) -> None:
         default=False,
         help="Authorize execution of tests marked live_provider (credentials alone never authorize execution).",
     )
+
+
+# pytest-dotenv 0.5.2 registers this default in pytest_dotenv.plugin.
+_PYTEST_DOTENV_DEFAULT_ENVFILE = "foo"
+
+
+@pytest.hookimpl(tryfirst=True)
+def pytest_sessionstart(session: pytest.Session) -> None:
+    """Apply the session envfile only when explicitly requested."""
+    config = session.config
+    if not config.pluginmanager.has_plugin("dotenv") or config.getoption("envfile") != _PYTEST_DOTENV_DEFAULT_ENVFILE:
+        return
+
+    # The parsed value cannot distinguish the default from an explicit path of the same name.
+    for argument in config.invocation_params.args:
+        if argument == "--":
+            break
+        if argument == "--envfile" or argument.startswith("--envfile="):
+            return
+    config.option.envfile = None
 
 
 # ---------------------------------------------------------------------------
@@ -212,7 +270,8 @@ _TEST_HARNESS_OWNED_ENV_KEYS = frozenset({"ELSPETH_ALLOW_RAW_SECRETS"})
 def dotenv_free_environment(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> None:
     """Give an in-process ``elspeth --no-dotenv`` the environment it asks for.
 
-    ``pyproject.toml``'s ``env_files = [".env"]`` makes pytest-dotenv load the
+    pytest-dotenv's ``env_files`` default (``[".env"]``, pinned in
+    ``tests/unit/cicd/test_pytest_strictness.py``) makes it load the
     checkout's ``.env`` into ``os.environ`` before collection.  ``--no-dotenv``
     only stops the CLI's own load, so a ``CliRunner`` invocation still sees
     every variable that file set -- in a checkout whose ``.env`` points
@@ -226,6 +285,9 @@ def dotenv_free_environment(request: pytest.FixtureRequest, monkeypatch: pytest.
     value.  A variable the shell exported with a different value is kept: it
     did not come from ``.env``.
     """
+    if not request.config.pluginmanager.has_plugin("dotenv"):
+        return
+
     from dotenv import dotenv_values
 
     invocation_dir = request.config.invocation_params.dir
@@ -710,40 +772,59 @@ def explicit_owned_process_watchdog(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(web_app, "_FAILED_BOOTSTRAP_RECOVERY", None)
 
 
+class _FunctionTelemetryIsolation:
+    """How many ``explicit_owned_test_telemetry`` scopes are active now."""
+
+    active = 0
+
+
+@pytest.fixture(scope="session", autouse=True)
+def refuse_production_operator_telemetry() -> Iterator[None]:
+    """Refuse a production telemetry owner made outside a test function's isolation.
+
+    The rule: while no ``explicit_owned_test_telemetry`` scope is active, an
+    owner that selects the production installation (no installation, or
+    ``PRODUCTION_TELEMETRY_INSTALLATION``) raises at once. An owner given an
+    explicit test installation is never refused, and inside a test function's
+    isolation nothing is refused.
+
+    The production installation is write-once and cannot be reset, so an app
+    booted on it would refuse every later test that resets telemetry in the same
+    worker. A module-, class-, package- or session-scoped fixture runs before the
+    per-test isolation; refusing here makes such a fixture fail at its own first
+    test, naming the cause, instead of in a later file.
+    """
+    from elspeth.web.operator_telemetry_custody import OperatorTelemetryCleanupOwner
+    from elspeth.web.operator_telemetry_installation import PRODUCTION_TELEMETRY_INSTALLATION, TelemetryInstallation
+
+    original_init = OperatorTelemetryCleanupOwner.__init__
+
+    def refusing_init(self: OperatorTelemetryCleanupOwner, *, installation: TelemetryInstallation | None = None) -> None:
+        selects_production = installation is None or installation is PRODUCTION_TELEMETRY_INSTALLATION
+        if selects_production and _FunctionTelemetryIsolation.active == 0:
+            raise AssertionError(
+                "A telemetry owner took the production installation outside a test function's "
+                "isolation. A fixture wider than one test that boots the web app must wrap it in "
+                "tests.fixtures.operator_telemetry.owned_test_telemetry."
+            )
+        original_init(self, installation=installation)
+
+    with pytest.MonkeyPatch.context() as monkeypatch:
+        monkeypatch.setattr(OperatorTelemetryCleanupOwner, "__init__", refusing_init)
+        yield
+
+
 @pytest.fixture(autouse=True)
 def explicit_owned_test_telemetry(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     """Every ordinary app owns an isolated SDK provider with no exporter I/O."""
-    from opentelemetry.sdk.metrics.export import MetricExporter, MetricExportResult, MetricsData
+    from tests.fixtures.operator_telemetry import owned_test_telemetry
 
-    from elspeth.web import operator_telemetry
-    from elspeth.web.operator_telemetry_custody import OperatorTelemetryCleanupOwner
-    from elspeth.web.operator_telemetry_installation import OwnedTestTelemetryInstallation
-
-    class OfflineExporter(MetricExporter):
-        def export(self, metrics_data: MetricsData, timeout_millis: float = 10_000, **kwargs: object) -> MetricExportResult:
-            return MetricExportResult.SUCCESS
-
-        def force_flush(self, timeout_millis: float = 10_000) -> bool:
-            return True
-
-        def shutdown(self, timeout_millis: float = 30_000, **kwargs: object) -> None:
-            return None
-
-    owners: list[OperatorTelemetryCleanupOwner] = []
-
-    def create_owner(cls: type[OperatorTelemetryCleanupOwner]) -> OperatorTelemetryCleanupOwner:
-        owner = cls(installation=OwnedTestTelemetryInstallation())
-        owners.append(owner)
-        return owner
-
-    def factories() -> operator_telemetry.OwnedTestOperatorTelemetryFactories:
-        return operator_telemetry.OwnedTestOperatorTelemetryFactories(exporter_factory=lambda **kwargs: OfflineExporter())
-
-    monkeypatch.setattr(OperatorTelemetryCleanupOwner, "create_for_application", classmethod(create_owner))
-    monkeypatch.setattr(operator_telemetry, "_production_factories", factories)
-    yield
-    for owner in owners:
-        owner.shutdown_sync()
+    _FunctionTelemetryIsolation.active += 1
+    try:
+        with owned_test_telemetry(monkeypatch):
+            yield
+    finally:
+        _FunctionTelemetryIsolation.active -= 1
 
 
 # ---------------------------------------------------------------------------

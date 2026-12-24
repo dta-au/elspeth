@@ -7,9 +7,8 @@
 # Triggers:
 #   - Main CI completion is observed; automatic publication is held
 #   - On version tags (v*). This includes pre-release/RC tags such as
-#     v0.8.0-RC-280726: the tag may point at a release/* branch commit (CI
-#     runs on release/** pushes), and the required-checks gate below verifies
-#     that exact commit's CI evidence. Pushing the git tag is the operator
+#     v0.8.0-RC-280726. The required-checks gate below verifies CI evidence
+#     for the exact tagged commit. Pushing the git tag is the operator
 #     action that publishes a release-candidate image; nothing else does.
 #   - Manual dispatch with registry selection
 #
@@ -85,11 +84,9 @@ jobs:
       )
 
     permissions:
-      actions: read
       checks: read
       contents: read
       packages: write
-      pull-requests: read
       statuses: read
       id-token: write
 
@@ -135,8 +132,7 @@ jobs:
           python3 scripts/cicd/check_release_required_checks.py \
             --repo "$GITHUB_REPOSITORY" \
             --sha "$IMAGE_SHA" \
-            --ruleset-name main \
-            --target-branch main
+            --ruleset-name main
 
       - name: Set up QEMU (for multi-platform builds)
         uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1
@@ -151,7 +147,8 @@ jobs:
         run: |
           set -euo pipefail
           INSTALL_EXTRAS="webui llm aws postgres"
-          LEAN_IMAGE="elspeth-lean-postgres:${IMAGE_SHA}"
+          LEAN_IMAGE="elspeth-lean-postgres:${IMAGE_SHA}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          echo "LEAN_IMAGE=$LEAN_IMAGE" >> "$GITHUB_ENV"
           docker build --load \
             --build-arg INSTALL_EXTRAS="$INSTALL_EXTRAS" \
             --tag "$LEAN_IMAGE" \
@@ -199,7 +196,13 @@ jobs:
              cd /etc/elspeth/rds &&
              sha256sum -c global-bundle.pem.sha256'
 
-          docker image rm "$LEAN_IMAGE"
+      # Every shipped licence text must reach the lean image intact. The call
+      # is the step's whole run, so nothing in the step can pass it over.
+      - name: Check shipped licence texts in the lean image
+        run: bash scripts/cicd/check_shipped_licences.sh "$LEAN_IMAGE"
+
+      - name: Remove the lean image
+        run: docker image rm "$LEAN_IMAGE"
 
       # -----------------------------------------------------------------------
       # Determine which registries to push to
@@ -598,6 +601,8 @@ jobs:
       # own build.
       - name: Determine smoke-test images
         env:
+          PUSH_GHCR: ${{ needs.build-push.outputs.push_ghcr }}
+          PUSH_ACR: ${{ needs.build-push.outputs.push_acr }}
           GHCR_DIGEST: ${{ needs.build-push.outputs.ghcr_digest }}
           GATEWAY_GHCR_DIGEST: ${{ needs.build-push.outputs.gateway_ghcr_digest }}
           ACR_DIGEST: ${{ needs.build-push.outputs.acr_digest }}
@@ -608,6 +613,13 @@ jobs:
           GHCR_IMAGE=""
           ACR_IMAGE=""
           GATEWAY_SMOKE_IMAGE=""
+          if [[ "$PUSH_GHCR" == "true" ]]; then
+            : "${GHCR_DIGEST:?Missing digest for pushed GHCR image}"
+            : "${GATEWAY_GHCR_DIGEST:?Missing digest for pushed GHCR gateway image}"
+          fi
+          if [[ "$PUSH_ACR" == "true" ]]; then
+            : "${ACR_DIGEST:?Missing digest for pushed ACR image}"
+          fi
           if [[ -n "$GHCR_DIGEST" ]]; then
             GHCR_IMAGE="ghcr.io/${REPO_OWNER}/${IMAGE_NAME}@${GHCR_DIGEST}"
           fi
@@ -698,12 +710,19 @@ jobs:
                sha256sum -c global-bundle.pem.sha256'
           done
 
+      # Every shipped licence text must reach each published image intact. An
+      # empty variable is a registry this run did not push; the script checks
+      # every image given. The call is the step's whole run.
+      - name: Check shipped licence texts in the published images
+        run: bash scripts/cicd/check_shipped_licences.sh "$GHCR_IMAGE" "$ACR_IMAGE"
+
       - name: Verify published gateway digest runtime contract
         if: needs.build-push.outputs.gateway_ghcr_digest != ''
         run: |
           set -euo pipefail
           image="$GATEWAY_SMOKE_IMAGE"
           docker pull "$image"
+          python3 -m scripts.cicd.native_notices.check --gateway "$image"
           test "$(docker inspect --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}' "$image")" = "$IMAGE_SHA"
           test "$(docker inspect --format '{{ index .Config.Labels "io.elspeth.llm-gateway.runtime-identity" }}' "$image")" = elspeth-llm-gateway
           test "$(docker run --rm --entrypoint id "$image" -u)" = 65532
@@ -887,10 +906,7 @@ jobs:
           # on another user's file fails even when the mode would not change.
           chmod a+rX .
           find examples -user "$(id -u)" -exec chmod a+rX {} +
-          # These examples use the default payload store, .elspeth/payloads
-          # under the checkout root, so the image user must be able to create it.
-          mkdir -p .elspeth
-          chmod a+rwx .elspeth
+          # Each example keeps its database and payloads in its own runs/ folder.
           for example in boolean_routing batch_aggregation json_explode schema_contracts_demo; do
             echo "Running example: ${example}"
             rm -rf "examples/${example}/output" "examples/${example}/runs"
@@ -924,7 +940,7 @@ jobs:
       - name: Remove image-owned smoke outputs
         # Runs after failures too, so no per-run checkout directory is left
         # holding files the runner user cannot delete. The image user removes
-        # what it wrote (inside the runner-owned output/, runs/ and .elspeth/
+        # what it wrote (inside the runner-owned output/ and runs/
         # directories it was given); the runner then owns everything left.
         if: always() && env.SMOKE_IMAGE != ''
         run: |
@@ -933,7 +949,7 @@ jobs:
           paths=()
           while IFS= read -r p; do
             paths+=("/app/${p#./}")
-          done < <(find ./examples ./.elspeth -maxdepth 2 -type d -perm -0002 -user "$(id -u)" 2>/dev/null)
+          done < <(find ./examples -maxdepth 2 -type d -perm -0002 -user "$(id -u)" 2>/dev/null)
           if [[ ${#paths[@]} -gt 0 ]]; then
             # An earlier failure may have skipped the steps that let the image
             # user traverse the checkout; grant search (not read) on the

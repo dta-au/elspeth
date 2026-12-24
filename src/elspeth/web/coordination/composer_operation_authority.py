@@ -8,13 +8,38 @@ from __future__ import annotations
 
 import math
 import secrets
+import threading
+import time
+from collections.abc import Sequence
+from dataclasses import dataclass
 from datetime import datetime, timedelta
+from itertools import islice
 from typing import Any, Literal, NotRequired, TypedDict, cast, final
 from uuid import UUID
 
+import structlog
 from pydantic import JsonValue, ValidationError
-from sqlalchemy import Connection, Engine, Row, and_, case, func, insert, or_, select, update
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy import (
+    ColumnElement,
+    Connection,
+    Engine,
+    LargeBinary,
+    Row,
+    Select,
+    Text,
+    and_,
+    case,
+    func,
+    insert,
+    literal,
+    or_,
+    select,
+    true,
+    tuple_,
+    update,
+)
+from sqlalchemy import cast as sql_cast
+from sqlalchemy.exc import DataError, IntegrityError, OperationalError
 
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.hashing import canonical_json
@@ -34,6 +59,7 @@ from elspeth.web.sessions.composer_operations import (
     ComposerOperationCapacityError,
     ComposerOperationClaim,
     ComposerOperationConflictError,
+    ComposerOperationDamagedError,
     ComposerOperationError,
     ComposerOperationFailureCursor,
     ComposerOperationFailureOutcome,
@@ -48,6 +74,7 @@ from elspeth.web.sessions.composer_operations import (
     ComposerTurnDeadlineExpired,
     composer_operation_request_hash,
     composer_operation_result_hash,
+    require_canonical_operation_id,
 )
 from elspeth.web.sessions.locking import locked_session_transaction
 from elspeth.web.sessions.models import (
@@ -65,6 +92,19 @@ from elspeth.web.sessions.pipeline_settlement_payloads import ComposerOperationB
 from elspeth.web.sessions.schemas import MessageWithStateResponse, RecomposeRequest, SendMessageRequest
 from elspeth.web.sessions.time_normalization import restore_utc
 
+slog = structlog.get_logger()
+
+# Scans and the admission count read stored rows in pages of this size.
+_STORED_ROW_PAGE_SIZE = 64
+# A scan leaves out this many rows it knows to be damaged, so that it does not
+# read them every second. Each one is read again after the interval, in case it
+# was repaired. Any other damaged row is read and passed over, so the answer
+# never depends on what one process remembers.
+_DAMAGED_ROWS_SKIPPED = 256
+_DAMAGED_ROW_RECHECK_SECONDS = 60.0
+# Damaged rows a process remembers having reported; the oldest is forgotten first.
+_DAMAGED_ROWS_REPORTED = 10_000
+
 
 def _bounded(limit: int) -> None:
     if type(limit) is not int or not 1 <= limit <= 10_000:
@@ -74,6 +114,21 @@ def _bounded(limit: int) -> None:
 def _identity(session_id: UUID, operation_id: str) -> None:
     if type(session_id) is not UUID or type(operation_id) is not str or str(UUID(operation_id)) != operation_id:
         raise ValueError("session and operation identities must be canonical UUIDs")
+
+
+def _stored_session_id(row: Row[Any]) -> UUID:
+    """Read a scanned row's identity; a spelling no writer stores raises ValueError."""
+    if type(row.session_id) is not str or type(row.operation_id) is not str:
+        raise ValueError("stored operation identity must be text")
+    session_id = UUID(row.session_id)
+    if str(session_id) != row.session_id:
+        raise ValueError("stored session identity must be a canonical UUID")
+    require_canonical_operation_id(row.operation_id)
+    return session_id
+
+
+# Poll reads and scans leave the request body out.
+_SCANNED_COLUMNS = tuple(column for column in jobs.c if column.name != "request_json")
 
 
 def _key(session_id: UUID, operation_id: str) -> tuple[Any, ...]:
@@ -111,18 +166,241 @@ def _record_from_row(row: Row[Any], *, request_json: str | None = None) -> Compo
             result_sha256=row.result_sha256,
             request_json=request_json,
         )
-    except (ValueError, TypeError, ValidationError) as exc:
-        raise AuditIntegrityError("composer operation row violates its owned record contract") from exc
+    except (AuditIntegrityError, ValueError, TypeError, ValidationError) as exc:
+        raise ComposerOperationDamagedError("composer operation row violates its owned record contract") from exc
     if record.status in ("completed", "failed") and (
         record.result_json is None or composer_operation_result_hash(record.result_json) != record.result_sha256
     ):
-        raise AuditIntegrityError("composer operation result digest mismatch")
+        raise ComposerOperationDamagedError("composer operation result digest mismatch")
     return record
 
 
-def _read(conn: Connection, session_id: UUID, operation_id: str, *, body: bool = False) -> Row[Any] | None:
-    columns = tuple(jobs.c) if body else tuple(c for c in jobs.c if c.name != "request_json")
-    return conn.execute(select(*columns).where(*_key(session_id, operation_id)).limit(1)).one_or_none()
+# A stored value that the driver cannot load raises ValueError, TypeError or DataError.
+_NOT_UTF8 = "composer operation row holds text that is not UTF-8"
+
+
+def _as_bytes(columns: Sequence[ColumnElement[Any]]) -> tuple[ColumnElement[Any], ...]:
+    """Select every value as its stored bytes.
+
+    SQLite does not check that stored text is UTF-8. Its driver reports text
+    that is not as OperationalError, the type of a lost or locked database.
+    Bytes always load, so a second read of the same rows tells the two apart:
+    it fails as well when the database is at fault, and shows the text when
+    the row is.
+    """
+    return tuple(sql_cast(column, LargeBinary) for column in columns)
+
+
+def _is_utf8(value: bytes) -> bool:
+    try:
+        value.decode("utf-8")
+    except UnicodeDecodeError:
+        return False
+    return True
+
+
+def _hold_other_text(rows: Sequence[Row[Any]]) -> bool:
+    """Report whether any value read by ``_as_bytes`` is not UTF-8."""
+    return any(value is not None and not _is_utf8(value) for row in rows for value in row)
+
+
+def _read(conn: Connection, session_id: UUID, operation_id: str | None, *, body: bool = False) -> Row[Any] | None:
+    """Read one operation; without an id, the session's queued or running one."""
+    columns = tuple(jobs.c) if body else _SCANNED_COLUMNS
+    own = (
+        _key(session_id, operation_id)
+        if operation_id is not None
+        else (jobs.c.session_id == str(session_id), jobs.c.status.in_(("queued", "running")))
+    )
+    try:
+        return conn.execute(select(*columns).where(*own).limit(1)).one_or_none()
+    except (ValueError, TypeError, DataError) as exc:
+        raise ComposerOperationDamagedError("composer operation row holds a value that cannot be loaded") from exc
+    except OperationalError as exc:
+        if conn.dialect.name != "sqlite" or not _hold_other_text(conn.execute(select(*_as_bytes(columns)).where(*own).limit(1)).all()):
+            raise
+        raise ComposerOperationDamagedError(_NOT_UTF8) from exc
+
+
+def _decode_stored_row(row: Row[Any]) -> ComposerOperationRecord:
+    """Decode one scanned row; scans and the admission count share this rule of what is damaged."""
+    _stored_session_id(row)
+    return _record_from_row(row)
+
+
+# What decoding a damaged row raises. Any other failure, such as a lost
+# connection, propagates: it says nothing about the row.
+_DAMAGED_ROW_ERRORS = (AuditIntegrityError, ValueError, TypeError, DataError)
+
+
+@final
+@dataclass(frozen=True, slots=True)
+class _OtherText:
+    """Stored text that is not UTF-8, held as its bytes."""
+
+    raw: bytes
+
+
+# A scanned row's session and operation identity, exactly as stored.
+type _StoredKey = tuple[object, object]
+type _DecodedRow = tuple[_StoredKey, ComposerOperationRecord | Exception]
+type _DamagedRows = list[tuple[_StoredKey, Exception]]
+
+
+def _decode_or_damage(row: Row[Any]) -> ComposerOperationRecord | Exception:
+    try:
+        return _decode_stored_row(row)
+    except _DAMAGED_ROW_ERRORS as exc:
+        return exc
+
+
+def _stored_value(value: object) -> ColumnElement[Any]:
+    """Bind an identity as it was stored."""
+    return sql_cast(literal(value.raw, LargeBinary), Text) if type(value) is _OtherText else literal(value)
+
+
+def _stored_key(key: _StoredKey) -> tuple[ColumnElement[bool], ColumnElement[bool]]:
+    return jobs.c.session_id == _stored_value(key[0]), jobs.c.operation_id == _stored_value(key[1])
+
+
+def _next_page(
+    columns: Sequence[ColumnElement[Any]], predicates: Sequence[ColumnElement[bool]], after: _StoredKey | None
+) -> Select[tuple[Any, ...]]:
+    """Select one page of matching rows, oldest first, starting behind ``after``."""
+    query = select(*columns).where(*predicates)
+    if after is not None:
+        # The creation time is compared inside the database, because a damaged
+        # one cannot be loaded here.
+        session_id, operation_id = _stored_value(after[0]), _stored_value(after[1])
+        cursor = jobs.alias()
+        created_at = (
+            select(cursor.c.created_at).where(cursor.c.session_id == session_id, cursor.c.operation_id == operation_id).scalar_subquery()
+        )
+        query = query.where(
+            tuple_(jobs.c.created_at, jobs.c.operation_id, jobs.c.session_id) > tuple_(created_at, operation_id, session_id)
+        )
+    return query.order_by(jobs.c.created_at, jobs.c.operation_id, jobs.c.session_id).limit(_STORED_ROW_PAGE_SIZE)
+
+
+def _identity_columns(dialect_name: str) -> tuple[ColumnElement[Any], ...]:
+    """Select what ``_identity_as_stored`` reads; SQLite also gives each value's storage class and bytes."""
+    identity = (jobs.c.session_id, jobs.c.operation_id)
+    if dialect_name != "sqlite":
+        return identity
+    return tuple(part for column in identity for part in (func.typeof(column), sql_cast(column, LargeBinary)))
+
+
+def _identity_as_stored(row: Row[Any]) -> _StoredKey:
+    values = tuple(row)
+    if len(values) == 2:
+        return values[0], values[1]
+    session_id, operation_id = (
+        raw if storage != "text" else raw.decode("utf-8") if _is_utf8(raw) else _OtherText(raw) for storage, raw in (values[:2], values[2:])
+    )
+    return session_id, operation_id
+
+
+def _decode_each_alone(
+    conn: Connection, predicates: Sequence[ColumnElement[bool]], after: _StoredKey | None, *, unread: Exception
+) -> tuple[tuple[_StoredKey, ...], list[_DecodedRow]]:
+    """Decode a page that ``unread`` kept from loading whole, one row at a time.
+
+    One value the driver cannot load hides the whole page. An operational
+    error is taken for damage only where a row's own bytes show it, and
+    propagates when no row accounts for it.
+    """
+    explained = not isinstance(unread, OperationalError)
+    identities = conn.execute(_next_page(_identity_columns(conn.dialect.name), predicates, after)).all()
+    keys = tuple(_identity_as_stored(row) for row in identities)
+    decoded: list[_DecodedRow] = []
+    for key in keys:
+        own = _stored_key(key)
+        try:
+            stored = conn.execute(select(*_SCANNED_COLUMNS).where(*own).limit(1)).one_or_none()
+        except (ValueError, TypeError, DataError) as exc:
+            decoded.append((key, exc))
+            continue
+        except OperationalError:
+            if conn.dialect.name != "sqlite" or not _hold_other_text(
+                conn.execute(select(*_as_bytes(_SCANNED_COLUMNS)).where(*own).limit(1)).all()
+            ):
+                raise
+            explained = True
+            decoded.append((key, ComposerOperationDamagedError(_NOT_UTF8)))
+            continue
+        if stored is not None:
+            decoded.append((key, _decode_or_damage(stored)))
+    if not explained:
+        raise unread
+    return keys, decoded
+
+
+def _sound_records(
+    conn: Connection, *predicates: ColumnElement[bool], limit: int, damaged: _DamagedRows
+) -> tuple[ComposerOperationRecord, ...]:
+    """Read up to ``limit`` sound records, passing over the damaged rows among them."""
+    records: list[ComposerOperationRecord] = []
+    after: _StoredKey | None = None
+    passed: set[_StoredKey] = set()
+    lost_cursors: set[_StoredKey] = set()
+    while True:
+        try:
+            rows = conn.execute(_next_page(_SCANNED_COLUMNS, predicates, after)).all()
+        except (ValueError, TypeError, DataError, OperationalError) as exc:
+            if isinstance(exc, OperationalError) and conn.dialect.name != "sqlite":
+                # Only SQLite's driver reports damaged text with this type. Here
+                # the database is at fault, and the connection may be gone.
+                raise
+            keys, page = _decode_each_alone(conn, predicates, after, unread=exc)
+        else:
+            keys = tuple((row.session_id, row.operation_id) for row in rows)
+            page = [(key, _decode_or_damage(row)) for key, row in zip(keys, rows, strict=True)]
+        for key, decoded in page:
+            if key in passed:
+                continue
+            passed.add(key)
+            if isinstance(decoded, Exception):
+                damaged.append((key, decoded))
+                continue
+            records.append(decoded)
+            if len(records) == limit:
+                return tuple(records)
+        # The page is measured by the rows it found, not by those still there
+        # when each was read alone.
+        if len(keys) == _STORED_ROW_PAGE_SIZE:
+            after = keys[-1]
+            continue
+        if after is None or conn.execute(select(literal(1)).where(*_stored_key(after)).limit(1)).one_or_none() is not None:
+            return tuple(records)
+        # The row this page started behind was deleted with its session, so
+        # the page says nothing about the rows after it. Start over; rows
+        # already passed do not count twice.
+        if after in lost_cursors:
+            raise AuditIntegrityError("composer operation scan found a deleted row again")
+        lost_cursors.add(after)
+        after = None
+
+
+def _count_toward_capacity(conn: Connection, *, limit: int, damaged: _DamagedRows) -> int:
+    """Count queued and running operations up to ``limit``, without the damaged ones.
+
+    A damaged row never runs, so it holds no capacity; it still blocks its own
+    session through the one-operation index. The rows are decoded only when
+    the plain count reaches the limit.
+    """
+    nonterminal = jobs.c.status.in_(("queued", "running"))
+    stored = int(
+        conn.execute(select(func.count()).select_from(select(jobs.c.operation_id).where(nonterminal).limit(limit).subquery())).scalar_one()
+    )
+    return stored if stored < limit else len(_sound_records(conn, nonterminal, limit=limit, damaged=damaged))
+
+
+def _loggable_identity(value: object) -> str:
+    """Name a damaged row's identity in a log only when it is a canonical UUID."""
+    try:
+        return value if type(value) is str and str(UUID(value)) == value else "not a canonical UUID"
+    except ValueError:
+        return "not a canonical UUID"
 
 
 def _read_at_database_now(
@@ -135,9 +413,15 @@ def _read_at_database_now(
     Without a row there is no select list to carry it, so the clock is read
     on its own exactly as before.
     """
-    row = conn.execute(
-        select(*columns, database_now_column(conn.dialect.name)).where(*_key(session_id, operation_id)).limit(1)
-    ).one_or_none()
+    own = _key(session_id, operation_id)
+    try:
+        row = conn.execute(select(*columns, database_now_column(conn.dialect.name)).where(*own).limit(1)).one_or_none()
+    except (ValueError, TypeError, DataError) as exc:
+        raise ComposerOperationDamagedError("composer operation row holds a value that cannot be loaded") from exc
+    except OperationalError as exc:
+        if conn.dialect.name != "sqlite" or not _hold_other_text(conn.execute(select(*_as_bytes(columns)).where(*own).limit(1)).all()):
+            raise
+        raise ComposerOperationDamagedError(_NOT_UTF8) from exc
     if row is None:
         return None, database_now(conn)
     return row, database_now_value(row.database_now)
@@ -314,6 +598,9 @@ class ComposerAsyncOperationAuthority:
         self._engine = engine
         self._owner_instance_id = owner_instance_id
         self._claim_lease_seconds = claim_lease_seconds
+        # Damaged rows this process has reported, each with the time to read it again.
+        self._damaged_rows: dict[_StoredKey, float] = {}
+        self._damaged_rows_lock = threading.Lock()
 
     def admit(
         self,
@@ -361,13 +648,12 @@ class ComposerAsyncOperationAuthority:
             _require_owner(conn, session_id=session_id, actor_user_id=actor_user_id, auth_provider_type=auth_provider_type)
             old = _read(conn, session_id, operation_id)
             if old is not None:
+                recorded = _record_from_row(old)
                 _binding(old, kind=kind, request_hash=request_hash, actor_user_id=actor_user_id, base_state_id=base_state_id)
-                return _record_from_row(old), False
-            count = conn.execute(
-                select(func.count()).select_from(
-                    select(jobs.c.operation_id).where(jobs.c.status.in_(("queued", "running"))).limit(max_nonterminal).subquery()
-                )
-            ).scalar_one()
+                return recorded, False
+            damaged: _DamagedRows = []
+            count = _count_toward_capacity(conn, limit=max_nonterminal, damaged=damaged)
+            self._report_damaged(damaged)
             if count >= max_nonterminal:
                 raise ComposerOperationCapacityError(retry_after_seconds=5)
             if (
@@ -407,14 +693,14 @@ class ComposerAsyncOperationAuthority:
             except IntegrityError:
                 old = _read(conn, session_id, operation_id)
                 if old is not None:
+                    recorded = _record_from_row(old)
                     _binding(old, kind=kind, request_hash=request_hash, actor_user_id=actor_user_id, base_state_id=base_state_id)
-                    return _record_from_row(old), False
-                active = conn.execute(
-                    select(jobs.c.operation_id, jobs.c.kind)
-                    .where(jobs.c.session_id == str(session_id), jobs.c.status.in_(("queued", "running")))
-                    .limit(1)
-                ).one_or_none()
-                if active is not None:
+                    return recorded, False
+                live = _read(conn, session_id, None)
+                if live is not None:
+                    # A damaged operation is not in progress and never ends, so
+                    # decoding it refuses this session with its own reason.
+                    active = _record_from_row(live)
                     raise ComposerOperationActiveError(session_id=session_id, operation_id=active.operation_id, kind=active.kind) from None
                 raise
             inserted = _read(conn, session_id, operation_id)
@@ -431,7 +717,7 @@ class ComposerAsyncOperationAuthority:
     def get_with_database_now(self, *, session_id: UUID, operation_id: str) -> tuple[ComposerOperationRecord | None, datetime]:
         _identity(session_id, operation_id)
         with self._engine.connect() as conn:
-            row, now = _read_at_database_now(conn, session_id, operation_id, tuple(c for c in jobs.c if c.name != "request_json"))
+            row, now = _read_at_database_now(conn, session_id, operation_id, _SCANNED_COLUMNS)
             return (_record_from_row(row) if row is not None else None), now
 
     def get_for_turn(self, *, session_id: UUID, operation_id: str) -> ComposerOperationRecord | None:
@@ -460,21 +746,33 @@ class ComposerAsyncOperationAuthority:
                 raise ValueError("Exact operation lookup cannot be paginated")
         if cursor is not None and type(cursor) is not ComposerOperationFailureCursor:
             raise TypeError("Failure history cursor must be an owned cursor")
-        query = select(*(column for column in jobs.c if column.name != "request_json")).where(
-            jobs.c.session_id == str(session_id), jobs.c.actor_user_id == actor_user_id, jobs.c.status == "failed"
-        )
+        predicates: list[ColumnElement[bool]] = [
+            jobs.c.session_id == str(session_id),
+            jobs.c.actor_user_id == actor_user_id,
+            jobs.c.status == "failed",
+        ]
         if operation_id is not None:
-            query = query.where(jobs.c.operation_id == operation_id)
+            predicates.append(jobs.c.operation_id == operation_id)
         if cursor is not None:
-            query = query.where(
+            predicates.append(
                 or_(
                     jobs.c.settled_at < cursor.settled_at,
                     and_(jobs.c.settled_at == cursor.settled_at, jobs.c.operation_id < cursor.operation_id),
                 )
             )
-        query = query.order_by(jobs.c.settled_at.desc(), jobs.c.operation_id.desc()).limit(limit + 1)
+        newest_first = (jobs.c.settled_at.desc(), jobs.c.operation_id.desc())
         with self._engine.connect() as conn:
-            records = tuple(_record_from_row(row) for row in conn.execute(query))
+            try:
+                rows = conn.execute(select(*_SCANNED_COLUMNS).where(*predicates).order_by(*newest_first).limit(limit + 1)).all()
+            except (ValueError, TypeError, DataError) as exc:
+                raise ComposerOperationDamagedError("composer operation row holds a value that cannot be loaded") from exc
+            except OperationalError as exc:
+                if conn.dialect.name != "sqlite" or not _hold_other_text(
+                    conn.execute(select(*_as_bytes(_SCANNED_COLUMNS)).where(*predicates).order_by(*newest_first).limit(limit + 1)).all()
+                ):
+                    raise
+                raise ComposerOperationDamagedError(_NOT_UTF8) from exc
+            records = tuple(_record_from_row(row) for row in rows)
             selected = records[:limit]
             progress = _saved_failure_revisions(conn, session_id, selected)
             outcomes = []
@@ -496,31 +794,37 @@ class ComposerAsyncOperationAuthority:
 
     def claim_next(self, *, limit: int) -> tuple[ComposerOperationClaim, ...]:
         _bounded(limit)
+        damaged: _DamagedRows = []
         with self._engine.connect() as conn:
             now = database_now(conn)
-            candidates = conn.execute(
-                select(jobs.c.session_id, jobs.c.operation_id)
-                .where(
-                    jobs.c.status == "queued",
-                    jobs.c.cancel_requested_at.is_(None),
-                    jobs.c.deadline_at > now,
-                    or_(jobs.c.claim_token.is_(None), jobs.c.claim_expires_at <= now),
-                    ~select(fences.c.session_id)
-                    .where(fences.c.session_id == jobs.c.session_id, fences.c.released_at.is_(None), fences.c.lease_expires_at > now)
-                    .exists(),
-                    select(sessions_table.c.id)
-                    .where(sessions_table.c.id == jobs.c.session_id, sessions_table.c.archived_at.is_(None))
-                    .exists(),
-                )
-                .order_by(jobs.c.created_at, jobs.c.operation_id)
-                .limit(limit)
-            ).all()
+            candidates = _sound_records(
+                conn,
+                jobs.c.status == "queued",
+                jobs.c.cancel_requested_at.is_(None),
+                jobs.c.deadline_at > now,
+                or_(jobs.c.claim_token.is_(None), jobs.c.claim_expires_at <= now),
+                ~select(fences.c.session_id)
+                .where(fences.c.session_id == jobs.c.session_id, fences.c.released_at.is_(None), fences.c.lease_expires_at > now)
+                .exists(),
+                select(sessions_table.c.id)
+                .where(sessions_table.c.id == jobs.c.session_id, sessions_table.c.archived_at.is_(None))
+                .exists(),
+                self._not_known_damaged(),
+                limit=limit,
+                damaged=damaged,
+            )
+        self._report_damaged(damaged)
         claims: list[ComposerOperationClaim] = []
         for candidate in candidates:
-            sid = UUID(candidate.session_id)
-            with locked_session_transaction(self._engine, candidate.session_id) as conn:
+            sid = candidate.session_id
+            with locked_session_transaction(self._engine, str(sid)) as conn:
                 now = database_now(conn)
-                query = select(jobs).where(*_key(sid, candidate.operation_id), jobs.c.status == "queued").limit(1)
+                # Only what the claim writes from: the job decodes the body under its own claim.
+                query = (
+                    select(jobs.c.operation_id, jobs.c.attempt)
+                    .where(*_key(sid, candidate.operation_id), jobs.c.status == "queued")
+                    .limit(1)
+                )
                 if conn.dialect.name == "postgresql":
                     query = query.with_for_update(skip_locked=True)
                 row = conn.execute(query).one_or_none()
@@ -600,8 +904,10 @@ class ComposerAsyncOperationAuthority:
             row = _read(conn, session_id, operation_id)
             if row is None:
                 return None
-            if row.status in ("completed", "failed"):
-                return _record_from_row(row)
+            # A damaged operation is refused before anything is written.
+            current = _record_from_row(row)
+            if current.status in ("completed", "failed"):
+                return current
             now = database_now(conn)
             values: _ComposerTerminalValues = {"cancel_requested_at": row.cancel_requested_at or now, "updated_at": now}
             if row.status == "queued" and row.claim_token is None:
@@ -669,56 +975,95 @@ class ComposerAsyncOperationAuthority:
                 raise AuditIntegrityError("settled operation missing")
             return _record_from_row(settled)
 
+    def _not_known_damaged(self) -> ColumnElement[bool]:
+        """Leave out damaged rows that need no new look yet; a scan passes over any other one."""
+        now = time.monotonic()
+        with self._damaged_rows_lock:
+            known = (key for key, recheck_at in self._damaged_rows.items() if recheck_at > now and _OtherText not in map(type, key))
+            rows = tuple(islice(known, _DAMAGED_ROWS_SKIPPED))
+        return tuple_(jobs.c.session_id, jobs.c.operation_id).not_in(rows) if rows else true()
+
+    def _report_damaged(self, damaged: _DamagedRows) -> None:
+        """Report each damaged stored row once in this process.
+
+        The row is left exactly as stored: it never runs, its own reads still
+        refuse it, and its session admits no new turn until it is repaired.
+        """
+        recheck_at = time.monotonic() + _DAMAGED_ROW_RECHECK_SECONDS
+        for key, exc in damaged:
+            with self._damaged_rows_lock:
+                reported = key in self._damaged_rows
+                self._damaged_rows[key] = recheck_at
+                while len(self._damaged_rows) > _DAMAGED_ROWS_REPORTED:
+                    del self._damaged_rows[next(iter(self._damaged_rows))]
+            if not reported:
+                slog.error(
+                    "composer_operation.stored_row_set_aside",
+                    session_id=_loggable_identity(key[0]),
+                    operation_id=_loggable_identity(key[1]),
+                    exc_class=type(exc).__name__,
+                )
+
+    def set_aside(self, record: ComposerOperationRecord, damage: Exception) -> None:
+        """Leave one operation whose settlement met damaged stored state, as a scan leaves a row it cannot decode.
+
+        The damage is that operation's or its session's alone. It is reported
+        once, nothing stored is changed, and the scans pass the operation over
+        until it is time to look at it again. A statement that got no answer
+        is no damage and never comes here.
+        """
+        self._report_damaged([((str(record.session_id), record.operation_id), damage)])
+
     def list_expired_queued(self, *, limit: int) -> tuple[ComposerOperationRecord, ...]:
         _bounded(limit)
+        damaged: _DamagedRows = []
         with self._engine.connect() as conn:
             now = database_now(conn)
-            rows = conn.execute(
-                select(*(c for c in jobs.c if c.name != "request_json"))
-                .where(
-                    jobs.c.status == "queued",
-                    or_(jobs.c.deadline_at <= now, jobs.c.cancel_requested_at.is_not(None)),
-                    or_(jobs.c.claim_token.is_(None), jobs.c.claim_expires_at <= now),
-                )
-                .order_by(jobs.c.created_at)
-                .limit(limit)
-            ).all()
-            return tuple(_record_from_row(row) for row in rows)
+            records = _sound_records(
+                conn,
+                jobs.c.status == "queued",
+                or_(jobs.c.deadline_at <= now, jobs.c.cancel_requested_at.is_not(None)),
+                or_(jobs.c.claim_token.is_(None), jobs.c.claim_expires_at <= now),
+                self._not_known_damaged(),
+                limit=limit,
+                damaged=damaged,
+            )
+        self._report_damaged(damaged)
+        return records
 
     def list_expired_running(self, *, limit: int) -> tuple[ComposerOperationRecord, ...]:
         _bounded(limit)
+        damaged: _DamagedRows = []
         with self._engine.connect() as conn:
             now = database_now(conn)
-            rows = conn.execute(
-                select(*(c for c in jobs.c if c.name != "request_json"))
+            records = _sound_records(
+                conn,
+                jobs.c.status == "running",
+                ~select(fences.c.session_id)
                 .where(
-                    jobs.c.status == "running",
-                    ~select(fences.c.session_id)
-                    .where(
-                        fences.c.session_id == jobs.c.session_id,
-                        fences.c.operation_id == jobs.c.session_operation_id,
-                        fences.c.lease_token == jobs.c.session_operation_lease_token,
-                        fences.c.operation_epoch == jobs.c.session_operation_epoch,
-                        fences.c.released_at.is_(None),
-                        fences.c.lease_expires_at > now,
-                    )
-                    .exists(),
+                    fences.c.session_id == jobs.c.session_id,
+                    fences.c.operation_id == jobs.c.session_operation_id,
+                    fences.c.lease_token == jobs.c.session_operation_lease_token,
+                    fences.c.operation_epoch == jobs.c.session_operation_epoch,
+                    fences.c.released_at.is_(None),
+                    fences.c.lease_expires_at > now,
                 )
-                .order_by(jobs.c.created_at)
-                .limit(limit)
-            ).all()
-            return tuple(_record_from_row(row) for row in rows)
+                .exists(),
+                self._not_known_damaged(),
+                limit=limit,
+                damaged=damaged,
+            )
+        self._report_damaged(damaged)
+        return records
 
     def count_nonterminal(self, *, limit: int) -> int:
+        """Count what admission counts: queued and running operations that can still run."""
         _bounded(limit)
+        damaged: _DamagedRows = []
         with self._engine.connect() as conn:
-            return int(
-                conn.execute(
-                    select(func.count()).select_from(
-                        select(jobs.c.operation_id).where(jobs.c.status.in_(("queued", "running"))).limit(limit).subquery()
-                    )
-                ).scalar_one()
-            )
+            count = _count_toward_capacity(conn, limit=limit, damaged=damaged)
+        self._report_damaged(damaged)
+        return count
 
     def settle_lost(
         self,
@@ -810,7 +1155,7 @@ class ComposerAsyncOperationAuthority:
             now = database_now(conn)
             if row is None or row.status != "running":
                 raise ComposerOperationFenceLost(session_id=session_id, operation_id=operation_id)
-            fence = conn.execute(select(fences).where(fences.c.session_id == str(session_id)).with_for_update()).one_or_none()
+            fence = _lease_row(conn, str(session_id), for_update=True)
             session = conn.execute(select(sessions_table.c.archived_at).where(sessions_table.c.id == str(session_id))).one_or_none()
             exact_old = (
                 fence is not None
@@ -1029,6 +1374,14 @@ def require_composer_operation_mutation_on_connection(conn: Connection, context:
         )
 
 
+def _lease_row(conn: Connection, session_id: str, *, for_update: bool = False) -> Row[Any] | None:
+    """The session's lease row, read as the lease's own statements read it: a damaged stored value is that record's typed damage."""
+    # The lease's module imports this one.
+    from elspeth.web.coordination.repository import read_lease_row
+
+    return read_lease_row(conn, session_id, for_update=for_update)
+
+
 def _proposal_composer_binding(
     conn: Connection,
     context: SessionOperationContext,
@@ -1054,7 +1407,7 @@ def _proposal_composer_binding(
         if running is not None:
             raise AuditIntegrityError("durable proposal binding has no job")
         return None
-    lease = conn.execute(select(fences).where(fences.c.session_id == fence.session_id).limit(1)).one_or_none()
+    lease = _lease_row(conn, fence.session_id)
     now = database_now(conn)
     if (
         row.status != "running"

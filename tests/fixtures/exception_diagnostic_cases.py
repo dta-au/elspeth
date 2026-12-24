@@ -13,7 +13,9 @@ from functools import partial
 from io import StringIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 from typing import Any
+from unittest.mock import patch
 from uuid import uuid4
 
 from elspeth.composer_mcp import session
@@ -46,6 +48,7 @@ from tests.fixtures.exception_diagnostic_consumers import (
     exercise_plugin_retryable_decision,
     exercise_plugin_status_code,
 )
+from tests.fixtures.exception_session_damage_consumer import exercise_damaged_session_id, exercise_damaged_session_state
 from tests.helpers.exception_diagnostics import DiagnosticCase
 
 
@@ -222,6 +225,50 @@ def _exercise_resume_cause() -> None:
         }
 
 
+def _exercise_limiter_interruption() -> None:
+    from elspeth.plugins.infrastructure.clients.http import _http_error_evidence
+
+    interruption = errors.LimiterWaitInterrupted()
+    assert isinstance(interruption, InterruptedError)
+    message = "Limiter wait interrupted before dispatch"
+    assert str(interruption) == message
+    expected = {"type": "InterruptedError", "message": message}
+    assert _http_error_evidence(interruption).to_dict() == {**expected, "request_sent": False}
+    assert _http_error_evidence(InterruptedError(message)).to_dict() == expected
+
+
+def _exercise_preflight_cause() -> None:
+    from elspeth.contracts.config import RuntimeRetryConfig
+    from elspeth.contracts.generation import LLMClientError, MalformedGenerationError
+    from elspeth.engine import retry
+    from elspeth.engine.orchestrator.runtime_preflight import _runtime_preflight_is_retryable
+
+    manager = retry.RetryManager(RuntimeRetryConfig(max_attempts=2, base_delay=1.0, max_delay=5.0, jitter=0.0, exponential_base=2.0))
+
+    def retry_waits(cause: LLMClientError) -> list[float]:
+        failure = errors.RuntimePreflightFailedError(plugin_name="llm", provider="diagnostic-provider", cause=cause)
+        assert failure.cause is cause
+        outcomes = iter((failure, None))
+
+        def dispatch() -> str:
+            error = next(outcomes)
+            if error is not None:
+                raise error
+            return "ready"
+
+        waits: list[float] = []
+        with patch.object(retry, "time", new=SimpleNamespace(sleep=waits.append)):
+            assert (
+                manager.execute_with_retry(dispatch, is_retryable=_runtime_preflight_is_retryable, check_coordination_latch=None) == "ready"
+            )
+        return waits
+
+    # Both causes are retryable and have identical text. Only the rejected
+    # generation can be tried again without a capacity wait.
+    assert retry_waits(MalformedGenerationError("empty_completion")) == []
+    assert retry_waits(LLMClientError("empty_completion", retryable=True)) == [1.0]
+
+
 def _exercise_preflight_retryable() -> None:
     from elspeth.engine.orchestrator.runtime_preflight import _runtime_preflight_is_retryable
 
@@ -339,6 +386,8 @@ def _inherited_cases() -> tuple[DiagnosticCase, ...]:
             errors.PipelineLoweringError,
             errors.OrchestrationInvariantError,
             errors.PluginContractViolation,
+            errors.TransformEvidenceViolation,
+            errors.EarlierReleaseTransformVerdictError,
             errors.SinkTransactionalInvariantError,
         )
     ]
@@ -443,6 +492,13 @@ DIAGNOSTIC_CASES = (
         "Actual failed-turn producer to registered web response.",
         exercise_audit_failed_turn,
     ),
+    DiagnosticCase(
+        errors.AuditIntegrityError,
+        frozenset({"damaged_session_state"}),
+        "control",
+        "The actual MCP server refuses one session for damage inside it, and stops for damage of unknown reach.",
+        exercise_damaged_session_state,
+    ),
     *_text_cases(
         errors.SchedulerLeaseLostError,
         {"work_item_id": "fixed-work", "lease_owner": "fixed-owner", "run_id": "fixed-run"},
@@ -450,6 +506,7 @@ DIAGNOSTIC_CASES = (
         "lease_owner",
         "run_id",
     ),
+    *_text_cases(errors.HeartbeatUnansweredError, {"reason": "lock"}, "reason"),
     *_text_cases(
         errors.RunLeadershipLostError,
         {"run_id": "fixed-run", "worker_id": "fixed-worker", "leader_epoch": 7, "verb": "fixed-verb"},
@@ -543,6 +600,47 @@ DIAGNOSTIC_CASES = (
         "Actual pool timeout result preserves exact status or absence.",
         exercise_plugin_status_code,
     ),
+    *_text_cases(errors.PayloadNotYetVisibleError, {"fields": ("fixed_field",)}, "sha256"),
+    _message_case(
+        errors.PayloadNotYetVisibleError,
+        {"sha256": "fixed-file"},
+        "fields",
+        ((("field_alpha",), "Field: field_alpha."), (("field_omega",), "Field: field_omega.")),
+    ),
+    DiagnosticCase(
+        errors.LimiterWaitInterrupted,
+        frozenset(),
+        "control",
+        "HTTP audit records a known unsent request only for the typed limiter interruption.",
+        _exercise_limiter_interruption,
+    ),
+    *_structured_cases(
+        errors.LimiterWaitExceeded,
+        {"service": "fixed-service", "wait_budget_seconds": 1.5},
+        {"service": ("service-alpha", "service-omega"), "wait_budget_seconds": (0.25, 2.75)},
+    ),
+    *_structured_cases(
+        errors.BatchDeliveryTimeout,
+        {"token_id": "fixed-token", "state_id": "fixed-state", "flight_id": "fixed-flight"},
+        {
+            "token_id": ("token-alpha", "token-omega"),
+            "state_id": ("state-alpha", "state-omega"),
+            "flight_id": ("flight-alpha", "flight-omega"),
+        },
+    ),
+    *_structured_cases(
+        errors.BucketRegionRetryableError,
+        {"code": "fixed-code", "flight_id": "fixed-flight", "inherited": False},
+        {
+            "flight_id": ("flight-alpha", "flight-omega"),
+            "inherited": (False, True),
+        },
+    ),
+    *_structured_cases(
+        errors.VerifiedDocumentRetryableError,
+        {"message": "fixed-message", "flight_id": "fixed-flight"},
+        {"flight_id": ("flight-alpha", "flight-omega")},
+    ),
     *_text_cases(errors.RuntimePreflightFailedError, _PREFLIGHT, "plugin_name", "provider"),
     _message_case(
         errors.RuntimePreflightFailedError,
@@ -550,6 +648,13 @@ DIAGNOSTIC_CASES = (
         "cause_type",
         ((ValueError("same"), "ValueError"), (RuntimeError("same"), "RuntimeError")),
         parameter="cause",
+    ),
+    DiagnosticCase(
+        errors.RuntimePreflightFailedError,
+        frozenset({"cause"}),
+        "control",
+        "The retry manager uses the original preflight cause to distinguish generation rejections from capacity waits.",
+        _exercise_preflight_cause,
     ),
     DiagnosticCase(
         errors.RuntimePreflightFailedError,
@@ -822,6 +927,13 @@ DIAGNOSTIC_CASES = (
         {"requested_session_id": "fixed-requested", "active_session_id": "fixed-active"},
         "requested_session_id",
         "active_session_id",
+    ),
+    DiagnosticCase(
+        session.DamagedSessionError,
+        frozenset({"session_id"}),
+        "structured",
+        "The actual MCP refusal names the damaged session.",
+        exercise_damaged_session_id,
     ),
     *_text_cases(session.SessionNotFoundError, {"session_id": "fixed-session"}, "session_id"),
     *_inherited_cases(),

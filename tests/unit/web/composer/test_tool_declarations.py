@@ -19,8 +19,15 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
+from jsonschema import Draft202012Validator
 
 from elspeth.contracts.blobs import ALLOWED_MIME_TYPES
+from elspeth.web.composer.redaction import (
+    CreateBlobArgumentsModel,
+    SetSourceArgumentsModel,
+    SetSourceFromBlobArgumentsModel,
+    UpdateBlobArgumentsModel,
+)
 from elspeth.web.composer.tools._dispatch import get_tool_definitions
 from elspeth.web.composer.tools.blobs import (
     _CREATE_BLOB_DECLARATION,
@@ -28,9 +35,7 @@ from elspeth.web.composer.tools.blobs import (
     _LIST_COMPOSER_BLOBS_DECLARATION,
     _UPDATE_BLOB_DECLARATION,
     _WIRE_BLOB_INLINE_REF_DECLARATION,
-    _execute_create_blob,
-    _execute_delete_blob,
-    _execute_update_blob,
+    BlobIdArgumentsModel,
 )
 from elspeth.web.composer.tools.declarations import (
     ToolDeclaration,
@@ -42,10 +47,7 @@ from elspeth.web.composer.tools.declarations import (
     derive_name_set_for,
     derive_tool_definitions_by_name,
 )
-from elspeth.web.composer.tools.sources import (
-    _SET_SOURCE_FROM_BLOB_DECLARATION,
-    _execute_set_source_from_blob,
-)
+from elspeth.web.composer.tools.sources import _SET_SOURCE_FROM_BLOB_DECLARATION
 
 _EXPECTED_CREATE_BLOB_DEFINITION: dict[str, object] = {
     "name": "create_blob",
@@ -86,7 +88,8 @@ _EXPECTED_CREATE_BLOB_DEFINITION: dict[str, object] = {
 _EXPECTED_UPDATE_BLOB_DEFINITION: dict[str, object] = {
     "name": "update_blob",
     "description": (
-        "Update the content of an existing blob (file). Overwrites the file content while preserving metadata. "
+        "Update the content of an existing blob (file). Keeps the filename and MIME type; content you write makes the file yours, "
+        "not the user's, so binding it as a source then needs the user's review. "
         "Returns `blob_id`, `filename`, `mime_type`, and the new `content_hash` and `size_bytes`."
     ),
     "parameters": {
@@ -133,9 +136,8 @@ class TestCreateBlobMigration:
         create_blob = next(d for d in definitions if d["name"] == "create_blob")
         assert create_blob == _EXPECTED_CREATE_BLOB_DEFINITION
 
-    def test_declaration_handler_is_execute_create_blob(self) -> None:
-        """The declaration's handler is the same callable the registry holds."""
-        assert _CREATE_BLOB_DECLARATION.handler is _execute_create_blob
+    def test_declaration_binds_create_blob_arguments_model(self) -> None:
+        assert _CREATE_BLOB_DECLARATION.binding.model is CreateBlobArgumentsModel
 
     def test_declaration_kind_is_blob_mutation(self) -> None:
         assert _CREATE_BLOB_DECLARATION.kind is ToolKind.BLOB_MUTATION
@@ -157,8 +159,8 @@ class TestUpdateBlobMigration:
         update_blob = next(d for d in definitions if d["name"] == "update_blob")
         assert update_blob == _EXPECTED_UPDATE_BLOB_DEFINITION
 
-    def test_declaration_handler_matches(self) -> None:
-        assert _UPDATE_BLOB_DECLARATION.handler is _execute_update_blob
+    def test_declaration_binds_update_blob_arguments_model(self) -> None:
+        assert _UPDATE_BLOB_DECLARATION.binding.model is UpdateBlobArgumentsModel
 
     def test_declaration_kind_is_blob_mutation(self) -> None:
         assert _UPDATE_BLOB_DECLARATION.kind is ToolKind.BLOB_MUTATION
@@ -176,8 +178,8 @@ class TestDeleteBlobMigration:
         delete_blob = next(d for d in definitions if d["name"] == "delete_blob")
         assert delete_blob == _EXPECTED_DELETE_BLOB_DEFINITION
 
-    def test_declaration_handler_matches(self) -> None:
-        assert _DELETE_BLOB_DECLARATION.handler is _execute_delete_blob
+    def test_declaration_binds_blob_id_arguments_model(self) -> None:
+        assert _DELETE_BLOB_DECLARATION.binding.model is BlobIdArgumentsModel
 
     def test_declaration_blob_kwarg_shape(self) -> None:
         """delete_blob removes a row; blob-store-only (never advances CompositionState)."""
@@ -198,7 +200,12 @@ class TestSetSourceFromBlobMigration:
             "description": (
                 "Wire a blob as the pipeline source. Resolves the blob's storage path "
                 "internally and infers the source plugin from its MIME type. "
-                "Use 'options' for plugin-specific config (e.g., 'column' and 'schema' for text sources)."
+                "Use 'options' for plugin-specific config (e.g., 'column' and 'schema' for text sources). "
+                "Rebinding a source: omit 'options' to keep its configured options when the source plugin stays the same; "
+                "options you send replace all of them. The file binding, its reviews and what was derived from the earlier file "
+                "always follow the new file. "
+                "Look at the new file first and send options if its layout differs: "
+                "kept settings that do not fit its header are refused by name."
             ),
             "parameters": {
                 "type": "object",
@@ -243,8 +250,8 @@ class TestSetSourceFromBlobMigration:
         emitted = next(d for d in definitions if d["name"] == "set_source_from_blob")
         assert emitted == expected
 
-    def test_declaration_handler_matches(self) -> None:
-        assert _SET_SOURCE_FROM_BLOB_DECLARATION.handler is _execute_set_source_from_blob
+    def test_declaration_binds_set_source_from_blob_arguments_model(self) -> None:
+        assert _SET_SOURCE_FROM_BLOB_DECLARATION.binding.model is SetSourceFromBlobArgumentsModel
 
     def test_declaration_kind_is_blob_mutation(self) -> None:
         """Despite changing CompositionState, set_source_from_blob is dispatched via the blob path
@@ -307,12 +314,12 @@ class TestStep3DiscoveryTierMigration:
             "description": (
                 "List available source plugins. Each entry carries its full `config_fields` "
                 "(name, type, required, description, default per option), usage guidance, "
-                "`composer_hints`, and `secret_requirements` — not just a name and blurb. "
+                "and `secret_requirements`. "
                 "The result's `prohibited` array names any source categorically banned from "
                 "the web authoring surface by security policy, with its closed reason and "
                 "explanation — cite it when a user asks why a specific plugin is unavailable. "
                 "The request's `authoring_aids.discovery_digest` is the plugin index: call this listing "
-                "only for a fact it lacks. get_plugin_schema gives a chosen plugin's option contract."
+                "only for a fact it lacks. Call get_plugin_schema for a chosen plugin's option contract and hints."
             ),
             "parameters": {"type": "object", "properties": {}, "required": [], "additionalProperties": False},
         }
@@ -353,12 +360,12 @@ class TestStep3DiscoveryTierMigration:
             "description": (
                 "List available sink plugins. Each entry carries its full `config_fields` "
                 "(name, type, required, description, default per option), usage guidance, "
-                "`composer_hints`, and `secret_requirements` — not just a name and blurb. "
+                "and `secret_requirements`. "
                 "The result's `prohibited` array names any sink categorically banned from "
                 "the web authoring surface by security policy, with its closed reason and "
                 "explanation — cite it when a user asks why a specific plugin is unavailable. "
                 "The request's `authoring_aids.discovery_digest` is the plugin index: call this listing "
-                "only for a fact it lacks. get_plugin_schema gives a chosen plugin's option contract."
+                "only for a fact it lacks. Call get_plugin_schema for a chosen plugin's option contract and hints."
             ),
             "parameters": {"type": "object", "properties": {}, "required": [], "additionalProperties": False},
         }
@@ -372,10 +379,13 @@ class TestStep3DiscoveryTierMigration:
         assert self._get("get_plugin_schema") == {
             "name": "get_plugin_schema",
             "description": (
-                "Get the full configuration schema for a plugin. Result `data` carries `name`, `plugin_type`, "
-                "`description`, `json_schema`, `knob_schema`, `usage_when_not_to_use` (the plugin's own stated "
-                "prohibition, binding on selection; null when it states none), `composer_hints`, `secret_requirements`, and "
-                "`web_config_authority` (`user_configurable` — author raw `options` directly; "
+                "Get a plugin's configuration schema. Both `data` shapes share "
+                "`json_schema`, `knob_schema`, `composer_hints`, `aggregation_output_modes`, `usage_when_not_to_use`, "
+                "`web_config_authority`, `secret_requirements`. Compact results add `plugin_id` and `schema_hash`. "
+                "Full results add `name`, `plugin_type` and `description`. "
+                "`usage_when_not_to_use` is the plugin's own stated "
+                "prohibition, binding on selection, and is null when it states none. "
+                "`web_config_authority` tells you how to configure the plugin (`user_configurable` — author raw `options` directly; "
                 "`user_configurable_with_policy` — author raw `options` the same way; `operator_profiled` — do not "
                 "author raw options, author `options.profile` instead)."
             ),
@@ -431,9 +441,8 @@ class TestStep3DiscoveryTierMigration:
                 "Retrieve plugin-owned guidance for a source, transform, or sink. "
                 "Two modes by ``issue_code``:\n"
                 "  * Omit ``issue_code`` (or pass null) to get discovery-time guidance "
-                "    — a `summary` of the plugin and its `composer_hints`. (The same hints "
-                "    are also carried on list_sources / list_sinks / "
-                "    get_plugin_schema responses; this tool is the explicit path.) `examples` "
+                "    — a `summary` of the plugin and its `composer_hints`. "
+                "get_plugin_schema also returns these hints for the chosen plugin. `examples` "
                 "    may also be populated in this mode — it is plugin-defined, not exclusive "
                 "    to failure mode.\n"
                 "  * Pass an ``issue_code`` (validators emit these as requirement_code "
@@ -524,10 +533,11 @@ class TestStep3DiscoveryTierMigration:
     def test_get_pipeline_state(self) -> None:
         assert self._get("get_pipeline_state") == {
             "name": "get_pipeline_state",
-            "description": "Inspect graph or since_start changes. Oversized whole-graph reads return a structural `view`; "
+            "description": "Inspect graph or since_start changes. Oversized whole-graph reads return a structural `view`, "
+            "or are refused when full diagnostics leave no room (name a component or field_path); "
             "pages carry exact `content`, `encoding`, `field_path`, `offset_chars`, `total_chars`, `next_offset_chars` and `sha256`. "
             "Use field_path for exact values; pass the hash to continue. "
-            "When full diagnostics would crowd out a page, its `validation` lists only the first error codes and a `post_call_hints` line gives the totals; "
+            "When full diagnostics would crowd out any other page, its `validation` lists only the first error codes and a `post_call_hints` line gives the totals; "
             "preview_pipeline returns the full diagnostics. "
             "Changes give `baseline_kind`, `from_version`, `projection`, and `changes` with `operation`, `path`, optional `value`. "
             'For the web set_pipeline tool, put the flat `set_pipeline_arguments` document inside {"pipeline": <document>}; do not send its source/nodes/edges/outputs fields at the top level. '
@@ -659,17 +669,20 @@ class TestStep3MutationTierMigration:
     def _get(self, name: str) -> dict[str, object]:
         return next(d for d in get_tool_definitions() if d["name"] == name)
 
-    def test_set_source_kind_and_handler(self) -> None:
-        from elspeth.web.composer.tools.sources import _SET_SOURCE_DECLARATION, _handle_set_source
+    def test_set_source_kind_and_model(self) -> None:
+        from elspeth.web.composer.tools.sources import _SET_SOURCE_DECLARATION
 
         assert _SET_SOURCE_DECLARATION.kind is ToolKind.MUTATION
-        assert _SET_SOURCE_DECLARATION.handler is _handle_set_source
+        assert _SET_SOURCE_DECLARATION.binding.model is SetSourceArgumentsModel
         assert _SET_SOURCE_DECLARATION.cacheable is False
 
     def test_clear_source(self) -> None:
         assert self._get("clear_source") == {
             "name": "clear_source",
-            "description": "Remove a named source from the pipeline composition state.",
+            "description": (
+                "Clear a source. Before clearing a named source, repoint its edges with upsert_edge or remove them with remove_edge. "
+                "Clearing the default 'source' leaves its edges in place for reconfiguration."
+            ),
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -731,9 +744,9 @@ class TestStep3MutationTierMigration:
         assert self._get("set_metadata") == {
             "name": "set_metadata",
             "description": (
-                "Update pipeline metadata (name and description only). Pass null or an empty string for description "
-                "to clear it; name cannot be cleared, only replaced. Result `changed_fields` lists the fields whose "
-                "value changed. When it is empty nothing changed, and `message` says so."
+                "Update pipeline metadata (name and description only). Omit description to leave it unchanged. "
+                "Pass an empty string to clear it. Name can only be replaced with a nonblank string. "
+                "Result `changed_fields` lists the fields whose values changed. When it is empty nothing changed, and `message` says so."
             ),
             "parameters": {
                 "type": "object",
@@ -744,7 +757,7 @@ class TestStep3MutationTierMigration:
                         "additionalProperties": False,
                         "properties": {
                             "name": {"type": "string", "description": "Pipeline name. Cannot be cleared; a pipeline always has a name."},
-                            "description": {"type": ["string", "null"]},
+                            "description": {"type": "string"},
                         },
                     },
                 },
@@ -940,11 +953,17 @@ class TestStep3BlobDiscoveryTierMigration:
             "name": "list_blobs",
             "description": (
                 "List uploaded/created files (blobs) in this session with metadata: each entry carries `id`, `filename`, "
-                "`mime_type`, `size_bytes`, `status`, `created_by`, and `creation_modality`. Lists at most the 50 newest "
-                "files; when more exist, a `post_call_hints` entry starting `Incomplete list:` says how many are not listed. "
+                "`mime_type`, `size_bytes`, `status`, `created_by`, and `creation_modality`. "
+                "At most 50 per page, newest first. Start at `offset` 0. In `post_call_hints`, "
+                "`Incomplete list:` gives this tool's next offset or End of list. "
                 "An unlisted file still works by its id; no tool finds a file by name."
             ),
-            "parameters": {"type": "object", "properties": {}, "required": [], "additionalProperties": False},
+            "parameters": {
+                "type": "object",
+                "properties": {"offset": {"type": "integer", "minimum": 0, "maximum": 2**53 - 1}},
+                "required": [],
+                "additionalProperties": False,
+            },
         }
 
     def test_list_composer_blobs(self) -> None:
@@ -953,11 +972,17 @@ class TestStep3BlobDiscoveryTierMigration:
             "description": (
                 "List ready blobs available for audited inline-content authoring. "
                 "Returns a `blobs` list whose entries carry only `blob_id`, `mime_type`, `size_bytes`, `content_hash`, "
-                "and `filename`; never content bytes. Lists at most the 50 newest ready files; when more exist, a "
-                "`post_call_hints` entry starting `Incomplete list:` says how many are not listed. An unlisted file still "
-                "works by its id; no tool finds a file by name."
+                "and `filename`; never content bytes. "
+                "At most 50 per page, newest first. Start at `offset` 0. In `post_call_hints`, "
+                "`Incomplete list:` gives this tool's next offset or End of list. "
+                "An unlisted file still works by its id; no tool finds a file by name."
             ),
-            "parameters": {"type": "object", "properties": {}, "required": [], "additionalProperties": False},
+            "parameters": {
+                "type": "object",
+                "properties": {"offset": {"type": "integer", "minimum": 0, "maximum": 2**53 - 1}},
+                "required": [],
+                "additionalProperties": False,
+            },
         }
 
     def test_list_composer_blobs_declaration_kind(self) -> None:
@@ -1079,9 +1104,8 @@ class TestStep3BlobDiscoveryTierMigration:
                 "Only prompt_template, system_prompt, and individual query templates accept prompt files, never model or whole queries. "
                 "Wiring a file onto prompt_template REPLACES the whole prompt, whatever was there: prompt_template_parts and every vague-term review of the old text (pending or accepted) are removed, and the file gets its own review card. "
                 "Wiring a file onto system_prompt or one query template replaces only that text and removes no term review. "
-                "A query template is refused (vague_term_query_override) while the node-level prompt has a pending term review: "
-                "have the user approve that review first, then wire again. Bind the file to prompt_template instead only if it is "
-                "meant to be the prompt for every query: that replaces the whole node-level prompt and retires its term reviews. "
+                "A query template is refused (vague_term_query_override) if the wire would strand pending node-level term reviews. "
+                "The refusal names the repairs. "
                 "Returns the `field_path` that was wired, plus `superseded_review_ids` when the file superseded reviews of the old prompt."
             ),
             "parameters": {
@@ -1172,7 +1196,7 @@ class TestStep3SecretTierMigration:
                         "description": "Which component to wire the secret into.",
                     },
                     "target_id": {"type": "string", "description": "Node ID or output name (required for node/output targets)."},
-                    "option_key": {"type": "string", "description": "Config option key to set (e.g. 'api_key')."},
+                    "option_key": {"type": "string", "description": "Top-level config option key to set (e.g. 'api_key')."},
                 },
                 "required": ["name", "target", "option_key"],
                 "additionalProperties": False,
@@ -1210,7 +1234,7 @@ class TestToolDeclarationInvariants:
     def _make(**overrides: object) -> ToolDeclaration:
         defaults: dict[str, object] = {
             "name": "test_tool",
-            "handler": _execute_create_blob,  # any callable with the right signature
+            "binding": _CREATE_BLOB_DECLARATION.binding,
             "kind": ToolKind.DISCOVERY,
             "description": "A test tool.",
             "json_schema": {"type": "object", "properties": {}, "required": [], "additionalProperties": False},
@@ -1381,7 +1405,8 @@ class TestDerivationHelpers:
 
     def test_handler_map_filters_by_kind(self) -> None:
         result = derive_handler_map_for([_CREATE_BLOB_DECLARATION], ToolKind.BLOB_MUTATION)
-        assert dict(result) == {"create_blob": _execute_create_blob}
+        assert result.keys() == {"create_blob"}
+        assert result["create_blob"] is _CREATE_BLOB_DECLARATION
 
     def test_handler_map_excludes_other_kinds(self) -> None:
         result = derive_handler_map_for([_CREATE_BLOB_DECLARATION], ToolKind.DISCOVERY)
@@ -1415,3 +1440,27 @@ class TestAssertUniqueNames:
     def test_duplicate_names_raise(self) -> None:
         with pytest.raises(RuntimeError, match="registered more than once"):
             assert_unique_names([_CREATE_BLOB_DECLARATION, _CREATE_BLOB_DECLARATION])
+
+
+@pytest.mark.parametrize("tool", ["upsert_edge", "set_pipeline"])
+def test_registered_edge_enum_preserves_wire_order(tool: str) -> None:
+    schema = next(definition["parameters"] for definition in get_tool_definitions() if definition["name"] == tool)
+    properties = schema["properties"]
+    if tool == "set_pipeline":
+        properties = properties["edges"]["items"]["properties"]
+    edge_type = properties["edge_type"]
+    expected = ["on_success", "on_error", "route_true", "route_false", "fork"]
+    assert edge_type["enum"] == expected
+    validator = Draft202012Validator(edge_type)
+    assert all(validator.is_valid(value) for value in expected)
+    assert not validator.is_valid("unlisted")
+
+
+def test_registered_upsert_node_enum_preserves_wire_order() -> None:
+    schema = next(definition["parameters"] for definition in get_tool_definitions() if definition["name"] == "upsert_node")
+    node_type = schema["properties"]["node_type"]
+    expected = ["transform", "gate", "aggregation", "coalesce", "row_union", "queue", "collector"]
+    assert node_type["enum"] == expected
+    validator = Draft202012Validator(node_type)
+    assert all(validator.is_valid(value) for value in expected)
+    assert not validator.is_valid("unlisted")

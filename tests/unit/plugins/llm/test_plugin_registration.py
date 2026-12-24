@@ -32,6 +32,67 @@ from elspeth.plugins.sources.llm.config import (
 class TestLLMPluginConfigDispatch:
     """Tests for get_transform_config_model provider dispatch."""
 
+    @pytest.mark.usefixtures("clean_provider_environment")
+    @pytest.mark.parametrize("component", ["source", "transform"])
+    @pytest.mark.parametrize(
+        ("provider", "variable", "value", "field", "guidance"),
+        [
+            ("azure", "OPENAI_ORG_ID", "ExampleValueé", "OPENAI_ORG_ID", "ASCII"),
+            ("azure", "OPENAI_CUSTOM_HEADERS", "X-Example: ExampleValueé", "OPENAI_CUSTOM_HEADERS", "ASCII"),
+            ("bedrock", "AWS_SESSION_TOKEN", "ExampleValueé", "AWS_SESSION_TOKEN", "ASCII"),
+            ("azure", "AZURE_OPENAI_AD_TOKEN", "ExampleValue", "api_key", "Unset"),
+            ("bedrock", "AWS_BEARER_TOKEN_BEDROCK", "ExampleValue", "aws_access_key_id", "Unset"),
+        ],
+    )
+    def test_provider_environment_validation(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        component: str,
+        provider: str,
+        variable: str,
+        value: str,
+        field: str,
+        guidance: str,
+    ) -> None:
+        from elspeth.plugins.infrastructure.manager import get_shared_plugin_manager
+        from elspeth.plugins.infrastructure.validation import validate_source_config, validate_transform_config
+
+        config: dict[str, object] = {"provider": provider, "schema": {"mode": "observed"}, "prompt_template": "Hello"}
+        if component == "source":
+            config["on_validation_failure"] = "discard"
+        else:
+            config["required_input_fields"] = []
+        validate = validate_source_config if component == "source" else validate_transform_config
+        if provider == "azure":
+            config.update(deployment_name="gpt-4o-mini", endpoint="https://example.openai.azure.com", api_key="ConfiguredExample")
+        else:
+            config.update(model="bedrock/zai.glm-5", region_name="ap-northeast-1")
+            if variable == "AWS_BEARER_TOKEN_BEDROCK":
+                config.update(aws_access_key_id="ConfiguredExample", aws_secret_access_key="SyntheticPair")
+        assert validate("llm", config) == []
+        monkeypatch.setenv(variable, value)
+        (error,) = validate("llm", config)
+        assert error.field == field and error.value is None
+        assert variable in error.message and guidance in error.message
+        manager = get_shared_plugin_manager()
+        create = manager.create_source if component == "source" else manager.create_transform
+        with pytest.raises(ValueError, match=f"^Invalid configuration for {component} 'llm'") as raised:
+            create("llm", config)
+        assert error.message in str(raised.value)
+        for marker in ("ConfiguredExample", "SyntheticPair", "ExampleValue"):
+            assert marker not in repr((error, raised.value))
+
+    def test_uncategorized_header_error_propagates(self) -> None:
+        from unittest.mock import patch
+
+        from elspeth.contracts.http_header_values import InvalidHTTPHeaderValue
+
+        with (
+            patch.object(AzureOpenAILLMSourceConfig, "model_validate", side_effect=InvalidHTTPHeaderValue()),
+            pytest.raises(InvalidHTTPHeaderValue),
+        ):
+            AzureOpenAILLMSourceConfig.from_dict({}, plugin_name="llm")
+
     def test_llm_plugin_dispatches_to_azure_config(self) -> None:
         """verify get_transform_config_model("llm", {"provider": "azure"}) returns AzureOpenAIConfig."""
         from elspeth.plugins.transforms.llm.providers.azure import AzureOpenAIConfig

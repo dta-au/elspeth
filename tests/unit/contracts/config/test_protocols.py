@@ -5,7 +5,7 @@ from __future__ import annotations
 import inspect
 import re
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import Any, Protocol, get_origin
 
@@ -137,6 +137,8 @@ PROTOCOL_EXPECTED_PROPERTIES: dict[type, set[str]] = {
     RuntimeRateLimitProtocol: {
         "enabled",
         "default_requests_per_minute",
+        "default_limiter_wait_seconds",
+        "services",
         "persistence_path",
     },
     RuntimeConcurrencyProtocol: {
@@ -186,6 +188,8 @@ CONFIG_PROPERTY_READERS: Mapping[type, Mapping[str, Callable[[Any], object]]] = 
             {
                 "enabled": lambda config: config.enabled,
                 "default_requests_per_minute": lambda config: config.default_requests_per_minute,
+                "default_limiter_wait_seconds": lambda config: config.default_limiter_wait_seconds,
+                "services": lambda config: config.services,
                 "persistence_path": lambda config: config.persistence_path,
             }
         ),
@@ -302,19 +306,23 @@ class _FakeRetryWrongTypes:
 class _FakeRateLimitComplete:
     enabled: bool = True
     default_requests_per_minute: int = 60
+    default_limiter_wait_seconds: float | None = None
+    services: Mapping[str, _FakeServiceRateLimit] = field(default_factory=dict)
     persistence_path: str | None = None
 
     def get_service_config(self, service_name: str) -> ServiceRateLimitProtocol:
-        return _FakeServiceRateLimit(requests_per_minute=self.default_requests_per_minute)
+        return self.services.get(service_name, _FakeServiceRateLimit(self.default_requests_per_minute, self.default_limiter_wait_seconds))
 
 
 @dataclass
 class _FakeRateLimitMissingEnabled:
     default_requests_per_minute: int = 60
+    default_limiter_wait_seconds: float | None = None
+    services: Mapping[str, _FakeServiceRateLimit] = field(default_factory=dict)
     persistence_path: str | None = None
 
     def get_service_config(self, service_name: str) -> ServiceRateLimitProtocol:
-        return _FakeServiceRateLimit(requests_per_minute=self.default_requests_per_minute)
+        return self.services.get(service_name, _FakeServiceRateLimit(self.default_requests_per_minute, self.default_limiter_wait_seconds))
 
 
 @dataclass
@@ -366,6 +374,7 @@ class _FakeTelemetryMissingGranularity:
 @dataclass
 class _FakeServiceRateLimit:
     requests_per_minute: int
+    limiter_wait_seconds: float | None = None
 
 
 # ============================================================================
@@ -554,6 +563,7 @@ class TestCrossValidation:
             # Access should not raise; value should not be sentinel
             value = read(instance)
             assert value is not None or prop_name in {
+                "default_limiter_wait_seconds",
                 "persistence_path",
             }, f"{config_cls.__name__}.default().{prop_name} returned None unexpectedly"
 

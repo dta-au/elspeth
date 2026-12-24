@@ -45,20 +45,26 @@ import json
 import sys
 import threading
 import time
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Iterable, Mapping
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
+from enum import StrEnum
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, Final
+from typing import TYPE_CHECKING, Any, Final, Literal, TypeIs, assert_never
+from uuid import UUID
 
 import rfc8785
 from pydantic import BaseModel, ValidationError
 
+from elspeth.contracts.composer_admission import AdmittedOperation
 from elspeth.contracts.composer_audit import (
+    CanonicalValidationCode,
+    CanonicalValidationDiagnostic,
     ComposerToolInvocation,
     ComposerToolRecorder,
     ComposerToolStatus,
     PrivateToolAuthoring,
+    SchemaViolation,
     ToolArgumentErrorCategory,
 )
 from elspeth.contracts.composer_llm_audit import (
@@ -67,9 +73,11 @@ from elspeth.contracts.composer_llm_audit import (
     ComposerLLMCallStatus,
 )
 from elspeth.contracts.composer_planner_audit import ComposerPlannerAttempt, ComposerPlannerAttemptRecorder
-from elspeth.contracts.errors import AuditIntegrityError
+from elspeth.contracts.errors import AuditIntegrityError, FrameworkBugError
+from elspeth.contracts.literal_values import literal_values
 from elspeth.web.composer.authority_hashing import canonical_json_and_hash, project_composer_authority_payload
-from elspeth.web.composer.protocol import SchemaViolation, ToolArgumentError
+from elspeth.web.composer.protocol import ToolArgumentError
+from elspeth.web.composer.tool_admission import AdmissionCapture
 from elspeth.web.composer.visible_tool_event import VisibleToolEvent
 from elspeth.web.composer.withheld_replies import WithheldReply, WithheldReplyOrigin
 from elspeth.web.credential_guard import CredentialMaterialRefused
@@ -82,7 +90,6 @@ __all__ = [
     "BufferingRecorder",
     "DispatchAudit",
     "DispatchOutcome",
-    "audit_envelope",
     "begin_dispatch",
     "begin_dispatch_or_arg_error",
     "build_canonicalization_sentinel",
@@ -216,6 +223,55 @@ def build_canonicalization_sentinel(
     return sentinel
 
 
+class PrivateCandidateStatus(StrEnum):
+    """Closed planner decisions, with the existing private evidence spellings."""
+
+    RECEIVED_NOT_DISPATCHED = "received_not_dispatched"
+    CANDIDATE_EVALUATION_STARTED = "candidate_evaluation_started"
+    ACCEPTED = "accepted"
+    REJECTED = "rejected"
+    ARG_ERROR = "arg_error"
+
+
+PrivateCandidateStatusWithoutResult = Literal[
+    PrivateCandidateStatus.RECEIVED_NOT_DISPATCHED,
+    PrivateCandidateStatus.CANDIDATE_EVALUATION_STARTED,
+    PrivateCandidateStatus.ACCEPTED,
+]
+PrivateCandidateStatusWithResult = Literal[PrivateCandidateStatus.REJECTED, PrivateCandidateStatus.ARG_ERROR]
+
+_PRIVATE_CANDIDATE_WITHOUT_RESULT_STATUSES: Final = frozenset(literal_values(PrivateCandidateStatusWithoutResult))
+_PRIVATE_CANDIDATE_WITH_RESULT_STATUSES: Final = frozenset(literal_values(PrivateCandidateStatusWithResult))
+
+
+@dataclass(frozen=True, slots=True)
+class PrivateCandidateWithoutResult:
+    status: PrivateCandidateStatusWithoutResult
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.status, PrivateCandidateStatus) or self.status not in _PRIVATE_CANDIDATE_WITHOUT_RESULT_STATUSES:
+            raise AuditIntegrityError("Private candidate disposition requires a status without a result")
+
+
+@dataclass(frozen=True, slots=True)
+class PrivateCandidateWithResult:
+    status: PrivateCandidateStatusWithResult
+    result_canonical: str
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.status, PrivateCandidateStatus) or self.status not in _PRIVATE_CANDIDATE_WITH_RESULT_STATUSES:
+            raise AuditIntegrityError("Private candidate disposition requires a status with a result")
+        if type(self.result_canonical) is not str:
+            raise AuditIntegrityError("Private candidate disposition requires an exact string result")
+
+
+type PrivateCandidateDisposition = PrivateCandidateWithoutResult | PrivateCandidateWithResult
+
+_PRIVATE_CANDIDATE_TERMINAL_STATUSES: Final[frozenset[PrivateCandidateStatus]] = frozenset(
+    {PrivateCandidateStatus.ACCEPTED, PrivateCandidateStatus.REJECTED, PrivateCandidateStatus.ARG_ERROR}
+)
+
+
 @dataclass(frozen=True, slots=True)
 class PrivatePlannerCandidate:
     """Immutable received candidate; never a public audit or replay carrier."""
@@ -224,10 +280,43 @@ class PrivatePlannerCandidate:
     tool_call_id: str
     tool_name: str
     arguments_canonical: str
-    authority_arguments_canonical: str
+    authority_arguments_canonical: str | None
     raw_arguments: str
-    status: str = "received_not_dispatched"
-    result_canonical: str | None = None
+    disposition: PrivateCandidateDisposition = PrivateCandidateWithoutResult(PrivateCandidateStatus.RECEIVED_NOT_DISPATCHED)
+    canonicalization_error_class: str | None = None
+    admission: AdmittedOperation | None = None
+
+    def __post_init__(self) -> None:
+        if self.admission is not None and (
+            type(self.admission) is not AdmittedOperation
+            or self.admission.tool_name != self.tool_name
+            or self.canonicalization_error_class is not None
+            or self.disposition.status is PrivateCandidateStatus.RECEIVED_NOT_DISPATCHED
+        ):
+            raise AuditIntegrityError("Planner candidate does not match its admission")
+        if self.canonicalization_error_class is None:
+            if type(self.authority_arguments_canonical) is not str:
+                raise AuditIntegrityError("Planner candidate requires canonical authority arguments")
+        elif self.authority_arguments_canonical is not None or self.disposition.status in (
+            PrivateCandidateStatus.ACCEPTED,
+            PrivateCandidateStatus.REJECTED,
+        ):
+            raise AuditIntegrityError("A noncanonical planner candidate cannot supply authority or a validation decision")
+
+    @property
+    def status(self) -> str:
+        # Private diagnostic evidence requires an exact str, not a StrEnum.
+        return self.disposition.status.value
+
+    @property
+    def result_canonical(self) -> str | None:
+        match self.disposition:
+            case PrivateCandidateWithoutResult():
+                return None
+            case PrivateCandidateWithResult(result_canonical=result):
+                return result
+            case _ as unreachable:
+                assert_never(unreachable)
 
 
 class ComposerToolFailure(Exception):
@@ -235,7 +324,7 @@ class ComposerToolFailure(Exception):
 
     def __init__(
         self,
-        original_exception: Exception,
+        original_exception: Exception | BaseExceptionGroup[BaseException],
         *,
         tool_invocations: tuple[ComposerToolInvocation, ...],
         llm_calls: tuple[ComposerLLMCall, ...],
@@ -320,11 +409,35 @@ class BufferingRecorder(
                 raise AuditIntegrityError("planner private candidate identity repeats")
             self._private_candidates.append(candidate)
 
-    def settle_private_candidate(self, evidence_id: str, *, status: str, result_canonical: str | None = None) -> None:
+    def admit_private_candidate(self, evidence_id: str, admission: AdmittedOperation) -> None:
+        """Bind a validated terminal proposal before making any domain decision."""
         with self._lock:
             for index, candidate in enumerate(self._private_candidates):
                 if candidate.evidence_id == evidence_id:
-                    self._private_candidates[index] = replace(candidate, status=status, result_canonical=result_canonical)
+                    if (
+                        candidate.admission is not None
+                        or candidate.disposition.status is not PrivateCandidateStatus.CANDIDATE_EVALUATION_STARTED
+                    ):
+                        raise AuditIntegrityError("Expected one admission for the started planner candidate")
+                    self._private_candidates[index] = replace(candidate, admission=admission)
+                    return
+            raise AuditIntegrityError("planner private candidate identity is absent")
+
+    def settle_private_candidate(self, evidence_id: str, *, disposition: PrivateCandidateDisposition) -> None:
+        """Advance one candidate along received -> started -> terminal; a terminal record never changes."""
+        with self._lock:
+            for index, candidate in enumerate(self._private_candidates):
+                if candidate.evidence_id == evidence_id:
+                    current = candidate.disposition.status
+                    if current is PrivateCandidateStatus.RECEIVED_NOT_DISPATCHED:
+                        allowed = disposition.status is PrivateCandidateStatus.CANDIDATE_EVALUATION_STARTED
+                    elif current is PrivateCandidateStatus.CANDIDATE_EVALUATION_STARTED:
+                        allowed = disposition.status in _PRIVATE_CANDIDATE_TERMINAL_STATUSES
+                    else:
+                        allowed = False
+                    if not allowed:
+                        raise AuditIntegrityError("planner private candidate settlement must move received -> started -> terminal")
+                    self._private_candidates[index] = replace(candidate, disposition=disposition)
                     return
             raise AuditIntegrityError("planner private candidate identity is absent")
 
@@ -409,28 +522,6 @@ class BufferingRecorder(
         """
         del session_id  # explicit unused-arg discard
         return
-
-
-def audit_envelope(invocation: ComposerToolInvocation) -> dict[str, object]:
-    """Wrap an invocation in the canonical ``tool_calls`` JSON envelope.
-
-    Returns the dict that lands in the ``tool_calls`` JSON column on a
-    ``role=tool`` chat message row::
-
-        {"_kind": "audit", "invocation": {...}}
-
-    The ``_kind`` discriminator distinguishes audit-side payloads from
-    assistant-side OpenAI tool-call request payloads (which use the same
-    column on assistant rows). Code that reads back ``chat_messages`` and
-    needs to handle both shapes can dispatch on ``_kind``.
-
-    The ``invocation`` field is the dataclass's ``to_dict()`` output —
-    JSON-friendly (datetime → ISO 8601, StrEnum → str). Auditors verifying
-    Tier-1 integrity recompute SHA-256 over ``invocation.arguments_canonical``
-    and compare to ``invocation.arguments_hash``; mismatch is evidence of
-    tampering.
-    """
-    return {"_kind": "audit", "invocation": invocation.to_dict()}
 
 
 _LLM_CALL_PUBLIC_AUDIT_FIELDS: Final[tuple[str, ...]] = (
@@ -673,6 +764,17 @@ class DispatchAudit:
     authority_arguments_hash: str | None = None
     strict_sent: bool | None = None
     wire_conformant: bool | None = None
+    admission: AdmissionCapture | None = None
+
+    @property
+    def operation(self) -> AdmittedOperation | None:
+        return self.admission.operation if self.admission is not None else None
+
+    @property
+    def retry_hash(self) -> str:
+        """Compare admitted meaning, retaining received evidence for pre-binding refusals."""
+        operation = self.operation
+        return operation.digest if operation is not None else self.arguments_hash
 
     @property
     def binding_arguments_hash(self) -> str:
@@ -689,6 +791,7 @@ def begin_dispatch(
     actor: str,
     strict_sent: bool | None = None,
     wire_conformant: bool | None = None,
+    admission: AdmissionCapture | None = None,
 ) -> DispatchAudit:
     """Open a per-call audit envelope.
 
@@ -729,6 +832,7 @@ def begin_dispatch(
         actor=actor,
         authority_arguments_canonical=authority_canon,
         authority_arguments_hash=authority_hash,
+        admission=admission,
         strict_sent=strict_sent,
         wire_conformant=wire_conformant,
     )
@@ -743,6 +847,7 @@ def begin_dispatch_or_arg_error(
     actor: str,
     strict_sent: bool | None = None,
     wire_conformant: bool | None = None,
+    admission: AdmissionCapture | None = None,
 ) -> tuple[DispatchAudit, BaseException | None]:
     """Open an audit envelope without letting malformed args bypass audit.
 
@@ -763,6 +868,7 @@ def begin_dispatch_or_arg_error(
                 actor=actor,
                 strict_sent=strict_sent,
                 wire_conformant=wire_conformant,
+                admission=admission,
             ),
             None,
         )
@@ -823,18 +929,63 @@ def finish_success(
     result_payload: Mapping[str, Any],
     version_after: int,
     cache_hit: bool = False,
+    staged_proposal_id: UUID | None = None,
+    refused_before_admission: bool = False,
 ) -> ComposerToolInvocation:
-    """Build a SUCCESS-status invocation record.
+    """Record a completed ToolResult, including a domain refusal.
 
-    A "successful dispatch" includes handler returns where the underlying
-    tool reported ``success=False`` semantically — that is still a
-    successful dispatch, and the semantic outcome is recoverable from
-    ``result_canonical``. Only path-level failures (ARG_ERROR,
-    PLUGIN_CRASH) get a non-success status.
+    ``refused_before_admission`` states that the caller refused the call
+    before it opened an attempt. Such a record has no admitted operation.
+    """
+    success = result_payload["success"]
+    if type(success) is not bool:
+        raise TypeError("Completed tool result success must be a bool")
+    status = ComposerToolStatus.SUCCESS if success else ComposerToolStatus.FAILED
+    return _finish_completed(
+        audit,
+        result_payload=result_payload,
+        status=status,
+        version_after=version_after,
+        cache_hit=cache_hit,
+        staged_proposal_id=staged_proposal_id,
+        refused_before_admission=refused_before_admission,
+    )
+
+
+def finish_advisor_disposition(
+    audit: DispatchAudit,
+    *,
+    result_payload: object,
+    version_after: int,
+) -> ComposerToolInvocation:
+    """Record a manual advisor hint disposition, not a ToolResult."""
+    if audit.tool_name != "request_advisor_hint" or type(result_payload) is not dict or "success" in result_payload:
+        raise TypeError("Advisor disposition must use the advisor envelope, without a ToolResult success field")
+    return _finish_completed(
+        audit, result_payload=result_payload, status=ComposerToolStatus.SUCCESS, version_after=version_after, cache_hit=False
+    )
+
+
+def _finish_completed(
+    audit: DispatchAudit,
+    *,
+    result_payload: object,
+    status: ComposerToolStatus,
+    version_after: int,
+    cache_hit: bool,
+    staged_proposal_id: UUID | None = None,
+    refused_before_admission: bool = False,
+) -> ComposerToolInvocation:
+    """Record a handler return with the completed operation's outcome.
+
+    A completed refusal has ``success=False`` and retains its exact
+    result and revision. This is distinct from a rejected argument, an
+    exception, or cancellation. Advisor hint envelopes without a
+    ToolResult success field retain their own disposition vocabulary.
 
     Crash-on-anomaly (no sentinel fallback)
     ---------------------------------------
-    ``result_payload`` is the SUCCESS-path output of a composer tool
+    ``result_payload`` is the completed handler output of a composer tool
     handler (``ToolResult.to_dict()`` — our own code). It is a
     first-party authored value, so a non-finite float or non-serializable
     type here means one of our handlers produced un-canonicalizable
@@ -863,8 +1014,12 @@ def finish_success(
     that is in fact legitimate — normalization keeps well-formed handler
     results canonicalizable so only genuine anomalies trip the crash.
     """
+    if audit.operation is None and (
+        status is ComposerToolStatus.SUCCESS or not (refused_before_admission or (audit.admission is not None and audit.admission.refused))
+    ):
+        raise FrameworkBugError("A completed tool call must record the operation it was admitted as")
     normalized = _normalize_audit_payload(result_payload)
-    # ``result_payload`` is the SUCCESS-path output of a composer tool handler —
+    # ``result_payload`` is the completed output of a composer tool handler —
     # ``ToolResult.to_dict()`` (our own code building structured catalog/state
     # data). It is a first-party authored value, not an external-origin one: the
     # composer-LLM authors tool *arguments* (handled on the ARG_ERROR path), never
@@ -882,7 +1037,7 @@ def finish_success(
         arguments_hash=audit.arguments_hash,
         result_canonical=canon,
         result_hash=result_hash,
-        status=ComposerToolStatus.SUCCESS,
+        status=status,
         error_class=None,
         error_message=None,
         version_before=audit.version_before,
@@ -892,8 +1047,10 @@ def finish_success(
         latency_ms=(time.monotonic_ns() - audit.started_ns) // 1_000_000,
         actor=audit.actor,
         cache_hit=cache_hit,
+        staged_proposal_id=str(staged_proposal_id) if staged_proposal_id is not None else None,
         authority_arguments_canonical=audit.authority_arguments_canonical,
         authority_arguments_hash=audit.authority_arguments_hash,
+        admission=audit.operation,
         strict_sent=audit.strict_sent,
         wire_conformant=audit.wire_conformant,
     )
@@ -950,6 +1107,7 @@ def finish_arg_error(
         actor=audit.actor,
         authority_arguments_canonical=audit.authority_arguments_canonical,
         authority_arguments_hash=audit.authority_arguments_hash,
+        admission=audit.operation,
         strict_sent=audit.strict_sent,
         wire_conformant=audit.wire_conformant,
         error_category=error_category,
@@ -989,6 +1147,7 @@ def finish_cancelled(
         actor=audit.actor,
         authority_arguments_canonical=audit.authority_arguments_canonical,
         authority_arguments_hash=audit.authority_arguments_hash,
+        admission=audit.operation,
         strict_sent=audit.strict_sent,
         wire_conformant=audit.wire_conformant,
     )
@@ -1038,6 +1197,7 @@ def finish_plugin_crash(
         actor=audit.actor,
         authority_arguments_canonical=audit.authority_arguments_canonical,
         authority_arguments_hash=audit.authority_arguments_hash,
+        admission=audit.operation,
         strict_sent=audit.strict_sent,
         wire_conformant=audit.wire_conformant,
     )
@@ -1050,7 +1210,7 @@ def finish_plugin_crash(
 
 @dataclass(frozen=True, slots=True)
 class DispatchOutcome:
-    """Outcome of a successful (handler-returned) dispatch.
+    """Outcome of a completed dispatch, including a domain refusal.
 
     The helper :func:`dispatch_with_audit` returns this when
     ``do_dispatch`` returns normally. It carries the handler's result
@@ -1098,10 +1258,10 @@ async def dispatch_with_audit(
 
     Paths
     -----
-    SUCCESS
-        ``do_dispatch`` returned a value. The success branch records
-        the post-dispatch state version, and the ``finally`` clause
-        builds the SUCCESS invocation via :func:`finish_success`. If
+    SUCCESS / FAILED
+        ``do_dispatch`` returned a completed result. The ``finally`` clause
+        records its operation outcome and post-dispatch revision via
+        :func:`finish_success`. If
         :func:`finish_success` raises while canonicalizing first-party
         handler output (a bug producing un-canonicalizable data), the
         ``finally`` clause records PLUGIN_CRASH and re-raises — the
@@ -1115,7 +1275,8 @@ async def dispatch_with_audit(
         ``finally`` clause records ARG_ERROR via
         :func:`finish_arg_error` and the exception re-raises so the
         caller's ``except ToolArgumentError`` block runs the
-        LLM-message-append branch unchanged.
+        LLM-message-append branch unchanged. If feedback construction
+        fails, the escaping exception determines the audit status instead.
 
     ARG_ERROR (credential refusal)
         ``do_dispatch`` raised :class:`CredentialMaterialRefused`: the
@@ -1187,15 +1348,12 @@ async def dispatch_with_audit(
             ``KeyboardInterrupt``, ``GeneratorExit``): propagate after the
             ``finally`` clause records PLUGIN_CRASH.
     """
-    # Outcome variables — populated by the success branch / except
-    # blocks, consumed by the finally clause. The four-status discriminant
-    # ensures the finally block records exactly one invocation per path
-    # taken; ``status is None`` after finally entry means an unanticipated
-    # ``BaseException`` propagated past the typed handlers and the
-    # finally block must reconstruct the exception via ``sys.exc_info``.
+    # The dispatch path controls the finally branch. The completed arm
+    # selects SUCCESS or FAILED from the serialized operation result.
+    # If neither branch has a disposition on finally entry, recover the
+    # propagating exception via ``sys.exc_info``.
     status: ComposerToolStatus | None = None
-    success_result: Any = None
-    success_version_after: int | None = None
+    completed: DispatchOutcome | None = None
     arg_error_exc: ToolArgumentError | None = None
     arg_error_payload: Mapping[str, Any] | None = None
     credential_refusal: CredentialMaterialRefused | None = None
@@ -1209,9 +1367,11 @@ async def dispatch_with_audit(
             # args[0]) is enforced by ToolArgumentError's
             # safe-by-construction message: see the ToolArgumentError
             # docstring in protocol.py. Capture here; record in finally.
-            status = ComposerToolStatus.ARG_ERROR
-            arg_error_exc = exc
+            # Commit the refusal only after projection succeeds. Otherwise
+            # finally records the escaping failure with its original context.
             arg_error_payload = arg_error_payload_factory(exc)
+            arg_error_exc = exc
+            status = ComposerToolStatus.ARG_ERROR
             raise
         except CredentialMaterialRefused as refused:
             # The dispatcher's credential scan, not a plugin fault. Capture
@@ -1238,53 +1398,38 @@ async def dispatch_with_audit(
             crash_exc = plugin_exc
             raise
 
-        # SUCCESS path. The final recorder.record(...) lives in
+        # Completed path. The final recorder.record(...) lives in
         # ``finally`` for structural symmetry; here we only capture the
         # handler result and post-dispatch version. If ``finish_success``
         # raises while canonicalizing first-party handler output, the
         # ``finally`` clause records PLUGIN_CRASH and re-raises (see the
         # try/except around finish_success below), so a canonicalization
         # failure cannot skip the audit record.
-        success_result = result
-        success_version_after = version_after_provider(result)
-        status = ComposerToolStatus.SUCCESS
-        return DispatchOutcome(result=result, version_after=success_version_after)
+        completed = DispatchOutcome(result=result, version_after=version_after_provider(result))
+        return completed
     finally:
         # Single record point — fires on every exit, including
         # BaseException subclasses (CancelledError, SystemExit,
         # KeyboardInterrupt, GeneratorExit) that the typed except
-        # handlers above do not catch. ``status`` is ``None`` exactly
-        # when such an exception is propagating; we reconstruct it via
+        # handlers above do not catch. We reconstruct the exception via
         # sys.exc_info() and record CANCELLED for coordinator cancellation
         # or PLUGIN_CRASH for other BaseException subclasses before it leaves.
-        if status is None:
+        if status is None and completed is None:
             current_exc = sys.exc_info()[1]
-            # Offensive guard: status==None with no propagating
-            # exception is structurally impossible — every successful
-            # path assigns SUCCESS before the return statement
-            # evaluates the finally block. If we reach this branch
-            # without an exception, an audit row would be dropped
-            # silently — fail loudly instead.
             if current_exc is None:
-                raise RuntimeError(
-                    "dispatch_with_audit: finally entered with status=None and no propagating exception — audit invariant violated"
-                )
+                raise RuntimeError("dispatch_with_audit: no completed result or propagating exception")
             if isinstance(current_exc, asyncio.CancelledError):
                 recorder.record(finish_cancelled(audit, exc=current_exc))
             else:
                 recorder.record(finish_plugin_crash(audit, exc=current_exc))
-        elif status is ComposerToolStatus.SUCCESS:
-            # success_version_after was assigned alongside status.
-            # Offensive guard: the dataclass requires ``int`` here, so
-            # a None would crash on construction; mypy prefers the
-            # explicit narrow.
-            if success_version_after is None:
-                raise RuntimeError("dispatch_with_audit: SUCCESS status with no version_after captured")
+        elif completed is not None:
+            if completed.version_after is None:
+                raise RuntimeError("dispatch_with_audit: completed dispatch has no version_after")
             try:
                 invocation = finish_success(
                     audit,
-                    result_payload=_result_to_audit_payload(success_result),
-                    version_after=success_version_after,
+                    result_payload=_result_to_audit_payload(completed.result),
+                    version_after=completed.version_after,
                 )
             except Exception as exc:
                 recorder.record(finish_plugin_crash(audit, exc=exc))
@@ -1405,7 +1550,7 @@ _SAFE_PYDANTIC_CAUSE_LOC_FIELDS = frozenset(
 # The fixed message per closed validation code. Shared by the pydantic
 # canonicaliser below and the S-gate violation renderer, so the model reads
 # one vocabulary whichever gate rejected the call.
-VALIDATION_ERROR_MESSAGES: Final[Mapping[str, str]] = MappingProxyType(
+VALIDATION_ERROR_MESSAGES: Final[Mapping[CanonicalValidationCode, str]] = MappingProxyType(
     {
         "invalid": "Validation failed",
         "invalid_choice": "Value is not an allowed choice",
@@ -1414,11 +1559,22 @@ VALIDATION_ERROR_MESSAGES: Final[Mapping[str, str]] = MappingProxyType(
         "missing": "Required value is missing",
         "out_of_bounds": "Value is outside allowed bounds",
         "unexpected": "Unexpected value",
+        "truncated": f"Validation produced more than {_MAX_PYDANTIC_CAUSE_ERRORS} errors",
     }
 )
 
+_CANONICAL_VALIDATION_CODES: Final = frozenset(literal_values(CanonicalValidationCode))
 
-def canonicalize_pydantic_cause(exc: BaseException | None) -> list[dict[str, Any]] | None:
+
+def _is_canonical_validation_code(code: str) -> TypeIs[CanonicalValidationCode]:
+    return code in _CANONICAL_VALIDATION_CODES
+
+
+def _canonical_validation_diagnostic(loc: Iterable[str], code: CanonicalValidationCode) -> CanonicalValidationDiagnostic:
+    return {"loc": list(loc), "msg": VALIDATION_ERROR_MESSAGES[code], "type": code}
+
+
+def canonicalize_pydantic_cause(exc: BaseException | None) -> list[CanonicalValidationDiagnostic] | None:
     """Canonicalize a Pydantic ``ValidationError`` chained on ``__cause__``.
 
     F2 disposition (spec §4.2.6): promoted-handler ``ToolArgumentError``
@@ -1470,18 +1626,12 @@ def canonicalize_pydantic_cause(exc: BaseException | None) -> list[dict[str, Any
     if error_count == 0:
         return None
     if error_count > _MAX_PYDANTIC_CAUSE_ERRORS:
-        return [
-            {
-                "loc": [],
-                "msg": f"Validation produced more than {_MAX_PYDANTIC_CAUSE_ERRORS} errors",
-                "type": "truncated",
-            }
-        ]
+        return [_canonical_validation_diagnostic((), "truncated")]
     raw_errors = exc.errors()
     if not raw_errors:
         return None
 
-    def error_code(raw_type: object) -> str:
+    def error_code(raw_type: object) -> CanonicalValidationCode:
         value = raw_type if type(raw_type) is str and len(raw_type) <= 128 else ""
         if value == "missing":
             return "missing"
@@ -1497,10 +1647,10 @@ def canonicalize_pydantic_cause(exc: BaseException | None) -> list[dict[str, Any
             return "invalid_value"
         return "invalid"
 
-    canonicalized: list[dict[str, Any]] = []
+    canonicalized: list[CanonicalValidationDiagnostic] = []
     for err in raw_errors[:_MAX_PYDANTIC_CAUSE_ERRORS]:
         code = error_code(err["type"])
-        loc = [
+        loc = (
             (
                 "index"
                 if type(piece) is int
@@ -1511,18 +1661,12 @@ def canonicalize_pydantic_cause(exc: BaseException | None) -> list[dict[str, Any
                 else "item"
             )
             for position, piece in enumerate(err["loc"][:_MAX_PYDANTIC_CAUSE_LOC_DEPTH])
-        ]
-        canonicalized.append(
-            {
-                "loc": loc,
-                "msg": VALIDATION_ERROR_MESSAGES[code],
-                "type": code,
-            }
         )
+        canonicalized.append(_canonical_validation_diagnostic(loc, code))
     return canonicalized
 
 
-def canonicalize_schema_violations(violations: tuple[SchemaViolation, ...]) -> list[dict[str, Any]] | None:
+def canonicalize_schema_violations(violations: tuple[SchemaViolation, ...]) -> list[CanonicalValidationDiagnostic] | None:
     """Render S-gate violations in the pydantic canonicaliser's shape (S1 T9).
 
     The violations are already closed (owned ``SchemaViolation``: declared
@@ -1533,18 +1677,11 @@ def canonicalize_schema_violations(violations: tuple[SchemaViolation, ...]) -> l
     if not violations:
         return None
     if len(violations) > _MAX_PYDANTIC_CAUSE_ERRORS:
-        return [
-            {
-                "loc": [],
-                "msg": f"Validation produced more than {_MAX_PYDANTIC_CAUSE_ERRORS} errors",
-                "type": "truncated",
-            }
-        ]
-    return [
-        {
-            "loc": list(violation.loc),
-            "msg": VALIDATION_ERROR_MESSAGES[violation.code.value],
-            "type": violation.code.value,
-        }
-        for violation in violations
-    ]
+        return [_canonical_validation_diagnostic((), "truncated")]
+    canonicalized: list[CanonicalValidationDiagnostic] = []
+    for violation in violations:
+        code = violation.code.value
+        if not _is_canonical_validation_code(code):
+            raise AuditIntegrityError("Schema violation code is outside the canonical validation vocabulary")
+        canonicalized.append(_canonical_validation_diagnostic(violation.loc, code))
+    return canonicalized

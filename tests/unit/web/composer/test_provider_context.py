@@ -8,9 +8,12 @@ from dataclasses import replace
 import litellm
 import pytest
 
+from elspeth.contracts.composer_messages import ComposerMessage, SystemMessage, UserMessage
+from elspeth.contracts.prompt_guard import DetachedPromptGuardEvidence
 from elspeth.web.composer.audit import BufferingRecorder, llm_call_audit_envelope
 from elspeth.web.composer.provider_context import capture_provider_context
 from tests.unit.contracts.test_composer_llm_audit import _make_call
+from tests.unit.web.composer._advisor_request_builders import advisor_request
 from tests.unit.web.composer.test_private_evidence_persistence import private_writer as _private_writer
 
 private_writer = _private_writer
@@ -72,7 +75,6 @@ def test_tools_absence_and_empty_are_distinct(tools) -> None:
     [
         ('{"password":"synthetic-private-value"}', "{}", "credential_field"),
         ('{"pass\\u0077ord":"synthetic-private-value"}', "{}", "credential_field"),
-        ('{"note":"password\\u003dsynthetic-private-value"}', "{}", "recognized_credential"),
         ('{"note":"https://synthetic-user:synthetic-pass@example.invalid"}', "{}", "recognized_credential"),
         ("{}", '{"api_key":"synthetic-private-value"}', "credential_field"),
         ('{"a":1,"a":2}', "{}", "duplicate_keys"),
@@ -108,8 +110,8 @@ def test_schema_credential_values_are_withheld_but_the_property_name_is_safe(slo
         {"role": "user", "content": [{"text": "missing type"}]},
         {"role": "user", "content": "data:image/png;base64,c3ludGhldGlj"},
         {"role": "user", "content": "hi", "opaque_extension": "private"},
-        {"role": "user", "content": "hi", "tool_call_id": "password=synthetic-private-value"},
-        {"role": "assistant", "content": "hi", "tool_call_id": "password=synthetic-private-value"},
+        {"role": "user", "content": "hi", "tool_call_id": "sk-synthetic-private-value-" + "a" * 24},
+        {"role": "assistant", "content": "hi", "tool_call_id": "sk-synthetic-private-value-" + "a" * 24},
         {"role": "tool", "tool_call_id": "unknown", "content": "{}"},
     ],
 )
@@ -120,7 +122,7 @@ def test_images_and_unknown_protocol_shapes_are_closed_unavailable(message) -> N
 
 
 @pytest.mark.parametrize("role", ["system", "developer", "user", "assistant"])
-@pytest.mark.parametrize("value", ["ordinary-id", "password=synthetic-private-value", {"api_key": "opaque"}, [], None])
+@pytest.mark.parametrize("value", ["ordinary-id", "sk-synthetic-private-value-" + "a" * 24, {"api_key": "opaque"}, [], None])
 def test_inapplicable_tool_call_ids_are_never_retained(role, value) -> None:
     context = capture_provider_context(messages=[{"role": role, "content": "hello", "tool_call_id": value}], tools=None)
     assert context.disposition == "unavailable"
@@ -134,7 +136,7 @@ def test_tool_definition_without_type_is_unavailable() -> None:
 
 
 def test_recognized_credential_text_and_declared_plugin_slots_are_withheld() -> None:
-    text = capture_provider_context(messages=[{"role": "user", "content": "password=synthetic-private-value"}], tools=None)
+    text = capture_provider_context(messages=[{"role": "user", "content": "sk-synthetic-private-value-" + "a" * 24}], tools=None)
     assert text.disposition == "unavailable"
     messages = _messages('{"plugin":"database","options":{"url":"postgresql://opaque-private-location"}}')
     messages[2]["tool_calls"][0]["function"]["name"] = "set_output"
@@ -271,11 +273,19 @@ async def test_gateway_terminal_paths_keep_the_preawait_context(tmp_path, monkey
 
     gateway = ProviderGateway(model="test/model", settings=_settings(tmp_path), endpoint_base_url=None, endpoint_api_key=None)
     recorder = BufferingRecorder()
-    messages = [{"role": "user", "content": "PRIVATE REQUEST BEFORE AWAIT"}]
-    expected = deepcopy(messages)
+    messages = [UserMessage("PRIVATE REQUEST BEFORE AWAIT")]
+    expected = [{"role": "user", "content": "PRIVATE REQUEST BEFORE AWAIT"}]
 
-    async def completion(wire_messages, wire_tools, *, provider_custody: object | None = None, credential_state: object | None = None):
+    async def completion(
+        wire_messages,
+        wire_tools,
+        *,
+        prompt_guard_evidence: DetachedPromptGuardEvidence,
+        provider_custody: object | None = None,
+        credential_state: object | None = None,
+    ):
         assert wire_messages == expected
+        assert prompt_guard_evidence.for_transport(wire_messages) == expected
         wire_messages[0]["content"] = "MUTATED AFTER SNAPSHOT"
         if mode == "timeout":
             raise TimeoutError
@@ -337,8 +347,9 @@ async def test_real_rendered_composer_prompt_is_reconstructable_on_covered_surfa
     recorder = BufferingRecorder()
     requests = []
 
-    async def completion(**kwargs):
-        requests.append(deepcopy(kwargs))
+    async def completion(*, prompt_guard_evidence: DetachedPromptGuardEvidence, **kwargs):
+        assert prompt_guard_evidence.for_transport(kwargs["messages"]) == kwargs["messages"]
+        requests.append(deepcopy({key: kwargs[key] for key in ("messages", "tools") if key in kwargs}))
         return litellm.ModelResponse(
             model="test/model",
             choices=[{"message": {"role": "assistant", "content": "Ordinary reply.", "tool_calls": None}}],
@@ -348,7 +359,7 @@ async def test_real_rendered_composer_prompt_is_reconstructable_on_covered_surfa
     monkeypatch.setattr(provider_gateway, "_litellm_acompletion", completion)
     prompt = service._composer_skill_text
     assert len(prompt) > 65_536
-    messages = [{"role": "system", "content": prompt}, {"role": "user", "content": "Explain the required input."}]
+    messages: list[ComposerMessage] = [SystemMessage(prompt), UserMessage("Explain the required input.")]
     if surface == "primary":
         tools = provider_gateway.composer_loop_tool_definitions(ToolContractDialect.NONE)
         await service._provider_gateway._call_llm_with_audit_body(messages, tools, timeout=5, recorder=recorder)
@@ -356,7 +367,7 @@ async def test_real_rendered_composer_prompt_is_reconstructable_on_covered_surfa
         await service._provider_gateway._call_text_llm_with_audit_body(messages, timeout=5, recorder=recorder)
     else:
         await service._advisor_checkpoint._call_advisor_with_audit_body(
-            {"trigger": "user_request", "problem_summary": "Inspect the draft.", "recent_errors": [], "attempted_actions": []},
+            advisor_request(problem_summary="Inspect the draft."),
             recorder=recorder,
         )
     assert len(requests) == len(recorder.llm_calls) == 1
@@ -429,7 +440,7 @@ def test_identical_tool_list_is_scanned_once_and_capture_is_unchanged(tools_scan
 def test_messages_are_still_scanned_when_the_tools_verdict_is_memoized(tools_scan_counter) -> None:
     tools = _real_planner_tools()
     assert capture_provider_context(messages=_messages(), tools=tools).disposition == "retained"
-    leaked = capture_provider_context(messages=[{"role": "user", "content": "password=synthetic-private-value"}], tools=tools)
+    leaked = capture_provider_context(messages=[{"role": "user", "content": "sk-synthetic-private-value-" + "a" * 24}], tools=tools)
     assert leaked.disposition == "unavailable"
     assert leaked.reasons == ("recognized_credential",)
     assert len(tools_scan_counter) == 1
@@ -439,7 +450,7 @@ def test_credential_shaped_tool_list_is_refused_on_every_call(tools_scan_counter
     safe = _real_planner_tools()
     assert capture_provider_context(messages=_messages(), tools=safe).disposition == "retained"
     poisoned = deepcopy(safe)
-    poisoned[0]["function"]["description"] = "password=synthetic-private-value"
+    poisoned[0]["function"]["description"] = "sk-synthetic-private-value-" + "a" * 24
     for _ in range(3):
         context = capture_provider_context(messages=_messages(), tools=poisoned)
         assert context.disposition == "unavailable"

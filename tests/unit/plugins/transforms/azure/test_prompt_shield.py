@@ -2,24 +2,87 @@
 
 from __future__ import annotations
 
-import json
 import time
-from collections.abc import Generator
-from typing import TYPE_CHECKING, Any
-from unittest.mock import patch
+from typing import TYPE_CHECKING, Any, cast
+from unittest.mock import Mock, patch
 
+import httpx
 import pytest
 
-from elspeth.contracts import TransformResult
+from elspeth.contracts import CallStatus, TransformResult
 from elspeth.contracts.identity import TokenInfo
 from elspeth.contracts.schema_contract import SchemaContract
 from elspeth.plugins.infrastructure.batching.ports import CollectorOutputPort
 from elspeth.plugins.infrastructure.config_base import PluginConfigError
 from elspeth.testing import make_pipeline_row, make_row
 from tests.fixtures.factories import make_context
+from tests.unit.plugins.transforms.azure.safety_http import (
+    _create_mock_http_response,
+    _patch_httpx_client,
+    _RecordingHTTPXClient,
+)
 
 if TYPE_CHECKING:
     pass
+
+
+@pytest.mark.parametrize(
+    ("body", "reason"),
+    [
+        pytest.param("plain text", "json.invalid", id="invalid-json"),
+        pytest.param(
+            '{"userPromptAnalysis":{"attackDetected":false},"documentsAnalysis":[]}',
+            "prompt_shield.invalid_analysis",
+            id="missing-document",
+        ),
+        pytest.param('{"userPromptAnalysis":{"attackDetected":false},"documentsAnalysis":[{"attackDetected":false}]}', None, id="usable"),
+    ],
+)
+def test_http_audit_and_row_use_the_same_shield_analysis(body: str, reason: str | None) -> None:
+    from elspeth.plugins.transforms.azure.prompt_shield import AzurePromptShield
+
+    ctx = make_context()
+    recorder = cast(Mock, ctx.landscape)
+    recorder.allocate_call_index.return_value = 0
+    transform = AzurePromptShield(
+        {
+            "endpoint": "https://test.cognitiveservices.azure.com",
+            "api_key": "test-key",
+            "fields": ["prompt"],
+            "schema": {"mode": "observed"},
+        }
+    )
+    transport = httpx.MockTransport(lambda _: httpx.Response(200, text=body, headers={"Content-Type": "application/json"}))
+    port = CollectorOutputPort()
+    with (
+        httpx.Client(transport=transport, trust_env=False) as http_client,
+        patch("elspeth.plugins.infrastructure.clients.http.deadline_bound_client", autospec=True, return_value=http_client),
+        patch.object(transform, "_parse_analysis", wraps=transform._parse_analysis) as parse,
+    ):
+        try:
+            transform.on_start(ctx)
+            transform.connect_output(port, max_pending=1)
+            transform.accept(make_pipeline_row({"prompt": "Hello"}), ctx)
+            transform.flush_batch_processing(timeout=10.0)
+        finally:
+            transform.close()
+    parse.assert_called_once()
+    recorder.record_call.assert_called_once()
+    assert port.failures == []
+    [(_, result, _)] = port.results
+    assert isinstance(result, TransformResult)
+    call = recorder.record_call.call_args.kwargs
+    if reason is None:
+        assert call["status"] is CallStatus.SUCCESS
+        assert call["error"] is None
+        assert result.status == "success"
+    else:
+        assert call["status"] is CallStatus.ERROR
+        assert call["error"].to_dict()["reason"] == reason
+        assert call["error"].status_code == 200
+        assert result.status == "error"
+        assert result.reason is not None and result.reason["error_type"] == "malformed_response"
+        assert result.retryable is False
 
 
 def make_token(row_id: str = "row-1", token_id: str | None = None) -> TokenInfo:
@@ -30,95 +93,6 @@ def make_token(row_id: str = "row-1", token_id: str | None = None) -> TokenInfo:
         token_id=token_id or f"token-{row_id}",
         row_data=make_row({}, contract=contract),
     )
-
-
-class _AzureHTTPResponse:
-    """Minimal HTTP response contract used by AuditedHTTPClient and the transform."""
-
-    def __init__(
-        self,
-        response_data: dict[str, Any],
-        *,
-        body: str | None = None,
-        status_code: int = 200,
-    ) -> None:
-        self.status_code = status_code
-        self.headers = {"content-type": "application/json"}
-        self.text = body if body is not None else json.dumps(response_data)
-        self.content = self.text.encode("utf-8")
-        self._response_data = response_data
-
-    def json(self) -> dict[str, Any]:
-        return self._response_data
-
-    def raise_for_status(self) -> None:
-        return None
-
-
-class _PostCallRecorder:
-    """Scriptable replacement for httpx.Client.post with call inspection."""
-
-    def __init__(self) -> None:
-        self.return_value: Any = None
-        self.side_effect: Any = None
-        self.call_args: tuple[tuple[Any, ...], dict[str, Any]] | None = None
-        self.call_args_list: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
-
-    @property
-    def call_count(self) -> int:
-        return len(self.call_args_list)
-
-    def __call__(self, *args: Any, **kwargs: Any) -> Any:
-        self.call_args = (args, kwargs)
-        self.call_args_list.append(self.call_args)
-
-        if self.side_effect is None:
-            return self.return_value
-
-        if isinstance(self.side_effect, list):
-            next_result = self.side_effect.pop(0)
-            if isinstance(next_result, BaseException):
-                raise next_result
-            return next_result
-
-        if isinstance(self.side_effect, BaseException):
-            raise self.side_effect
-
-        if callable(self.side_effect):
-            return self.side_effect(*args, **kwargs)
-
-        raise TypeError(f"Unsupported side_effect type: {type(self.side_effect).__name__}")
-
-    def assert_called_once(self) -> None:
-        assert self.call_count == 1
-
-
-class _RecordingHTTPXClient:
-    """Fake underlying httpx.Client used by AuditedHTTPClient in these tests."""
-
-    def __init__(self) -> None:
-        self.post = _PostCallRecorder()
-        self.closed = False
-
-    def close(self) -> None:
-        self.closed = True
-
-
-def _patch_httpx_client() -> Generator[_RecordingHTTPXClient, None, None]:
-    with patch("httpx.Client") as client_factory:
-        client = _RecordingHTTPXClient()
-        client_factory.return_value = client
-        yield client
-
-
-def _create_mock_http_response(response_data: dict[str, Any]) -> _AzureHTTPResponse:
-    """Create an HTTP response double with the given JSON data."""
-    return _AzureHTTPResponse(response_data)
-
-
-def _create_mock_http_response_body(body: str, *, json_fallback: dict[str, Any]) -> _AzureHTTPResponse:
-    """Create a response whose raw body must be parsed instead of .json()."""
-    return _AzureHTTPResponse(json_fallback, body=body)
 
 
 def _http_status_error(message: str, status_code: int) -> BaseException:
@@ -733,20 +707,22 @@ class TestPromptShieldBatchProcessing:
     def test_raw_json_body_parse_failures_return_malformed_error(
         self,
         mock_httpx_client: _RecordingHTTPXClient,
+        monkeypatch: pytest.MonkeyPatch,
         body: str,
         message_fragment: str,
     ) -> None:
         """Strict raw-body parse failures must fail closed even if .json() looks safe."""
         from elspeth.plugins.transforms.azure.prompt_shield import AzurePromptShield
 
-        mock_response = _create_mock_http_response_body(
-            body,
-            json_fallback={
+        monkeypatch.setattr(
+            httpx.Response,
+            "json",
+            lambda self: {
                 "userPromptAnalysis": {"attackDetected": False},
                 "documentsAnalysis": [{"attackDetected": False}],
             },
         )
-        mock_httpx_client.post.return_value = mock_response
+        mock_httpx_client.post.return_value = httpx.Response(200, text=body, headers={"content-type": "application/json"})
 
         transform = AzurePromptShield(
             {
@@ -1326,8 +1302,8 @@ class TestPromptShieldInternalProcessing:
         assert result.status == "success"
         assert mock_httpx_client.post.call_count == 2
 
-    def test_connect_output_waits_longer_than_capacity_limiter_and_http_budgets(self) -> None:
-        """Batch waiter covers row capacity retries, limiter wait and HTTP dispatch."""
+    def test_connect_output_covers_capacity_and_http_budgets(self) -> None:
+        """The batch wait covers row retries and the final HTTP dispatch."""
         from elspeth.plugins.transforms.azure.base import _AZURE_HTTP_TIMEOUT_SECONDS
         from elspeth.plugins.transforms.azure.prompt_shield import AzurePromptShield
 
@@ -1345,7 +1321,7 @@ class TestPromptShieldInternalProcessing:
         collector = CollectorOutputPort()
         transform.connect_output(collector, max_pending=1)
         try:
-            assert transform._batch_wait_timeout == 1.0 + 2 * _AZURE_HTTP_TIMEOUT_SECONDS
+            assert transform._batch_wait_timeout == 1.0 + _AZURE_HTTP_TIMEOUT_SECONDS
         finally:
             transform.close()
 
@@ -1488,7 +1464,7 @@ class TestPromptShieldInternalProcessing:
         monkeypatch.setattr("elspeth.plugins.transforms.azure.base.time", _NoSleepAllowedTime())
         monkeypatch.setattr(transform, "_analyze_field_once", fake_analyze_once)
 
-        result = transform._analyze_field_with_capacity_retry("text", "prompt", "state-id", ctx=make_context())
+        result = transform._process_single_with_state(make_pipeline_row({"prompt": "text"}), "state-id", ctx=make_context())
 
         assert result is not None
         assert result.status == "error"
@@ -1556,9 +1532,7 @@ class TestResourceCleanup:
         """close() properly shuts down batch processing."""
         from elspeth.plugins.transforms.azure.prompt_shield import AzurePromptShield
 
-        with patch("httpx.Client") as mock_client_class:
-            mock_client_class.return_value = _RecordingHTTPXClient()
-
+        with patch("elspeth.plugins.infrastructure.clients.deadline.GuardedClient", autospec=True, return_value=_RecordingHTTPXClient()):
             transform = AzurePromptShield(
                 {
                     "endpoint": "https://test.cognitiveservices.azure.com",

@@ -26,14 +26,17 @@ from unittest.mock import patch
 import httpx
 import pytest
 
+from elspeth.contracts.call_data import HTTPCallError
+from elspeth.contracts.errors import LimiterWaitExceeded
 from elspeth.core.security.web import SSRFSafeRequest
 from elspeth.plugins.infrastructure.clients.dataverse import (
     DataverseClient,
     DataverseClientError,
     DataversePageResponse,
 )
+from tests.fixtures.deployment_options import DATAVERSE_OPTIONS
 
-ENV_URL = "https://myorg.crm.dynamics.com"
+ENV_URL = DATAVERSE_OPTIONS["environment_url"]
 FETCH_XML = '<fetch count="2"><entity name="contact"><attribute name="fullname" /></entity></fetch>'
 MORERECORDS = "@Microsoft.Dynamics.CRM.morerecords"
 PAGINGCOOKIE = "@Microsoft.Dynamics.CRM.fetchxmlpagingcookie"
@@ -327,11 +330,18 @@ class _ArchiveReplaySession:
         return SimpleNamespace(source_call_id=f"source-{matches[0]}")
 
     def admit_verify_operation_http_managed_identity(
-        self, *, request_data: Any, current_operation_id: str, current_call_index: int, source_call_id: str
+        self,
+        *,
+        request_data: Any,
+        current_operation_id: str,
+        current_call_index: int,
+        source_call_id: str,
+        refusal: LimiterWaitExceeded | HTTPCallError | None = None,
     ) -> str:
         from elspeth.contracts.errors import AuditIntegrityError
         from elspeth.engine.orchestrator.call_mode_session import _mi_non_auth_request
 
+        assert refusal is None
         archived = self._archived[int(source_call_id.removeprefix("source-"))]
         if _mi_non_auth_request(archived, before_dns=False) != _mi_non_auth_request(request_data, before_dns=False):
             raise AuditIntegrityError("non-auth request fields differ")
@@ -396,7 +406,7 @@ def test_verify_of_freshly_recorded_fetchxml_run_matches(monkeypatch: pytest.Mon
     with (
         patch.object(type(verifier._auth_config), "create_credential", return_value=_FakeCredential()),
         patch(
-            "elspeth.plugins.infrastructure.clients.dataverse.httpx.Client",
+            "elspeth.plugins.infrastructure.clients.deadline.GuardedClient",
             side_effect=lambda **_kwargs: real_httpx_client(transport=verify_transport, timeout=30.0),
         ),
     ):

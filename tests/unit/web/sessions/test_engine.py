@@ -1,12 +1,10 @@
 """Tests for session DB engine PRAGMA discipline and schema-epoch guard.
 
-Phase 5b Task 1.5 (archived issue elspeth-6815a49a7d). Mechanically enforces
-the operator-delete-DB policy: WAL mode, busy_timeout, FK enforcement,
-and a schema-version sentinel that produces an actionable crash when an
-operator forgets to delete a stale session DB across a schema-bumping
-release.
+Phase 5b Task 1.5 (archived issue elspeth-6815a49a7d). Pins WAL mode,
+busy_timeout, foreign-key enforcement, and the schema-version sentinel
+that tells operators to preserve a stale session DB and configure a new one.
 
-The five tests below cover:
+The core engine checks cover:
 
 1. WAL journal_mode actually takes effect on a fresh file-backed DB.
 2. busy_timeout is set to 5000ms (matches Landscape PRAGMA discipline).
@@ -25,22 +23,31 @@ so a meaningful WAL assertion requires a file-backed DB.
 
 from __future__ import annotations
 
+import ast
+from collections.abc import Callable
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
-from sqlalchemy import text
+from sqlalchemy import event, text
 from sqlalchemy.engine import Engine
+from sqlalchemy.engine.interfaces import DBAPIConnection
 from sqlalchemy.pool import StaticPool
 
+import elspeth.web.sessions.engine as session_engine
+from elspeth.web.sessions import schema
 from elspeth.web.sessions.engine import create_session_engine
 from elspeth.web.sessions.models import (
     SESSION_DB_APPLICATION_ID,
     SESSION_SCHEMA_EPOCH,
+    schema_identity_table,
 )
 from elspeth.web.sessions.schema import (
     SessionSchemaError,
     initialize_session_schema,
 )
+from tests.fixtures.sqlite_sync import PlantedSQLiteConnections, assert_planted
+from tests.fixtures.sqlite_sync import plant_sqlite_normal_sync as plant_sqlite_normal_sync
 
 
 @pytest.fixture
@@ -84,6 +91,7 @@ def test_create_session_engine_enables_foreign_keys(file_db_url: str) -> None:
 
 def test_create_session_engine_reapplies_sqlite_pragmas_after_reconnect(
     file_db_url: str,
+    sqlite_starts_at_normal_sync: PlantedSQLiteConnections,
 ) -> None:
     """PRAGMA discipline MUST be per DBAPI connection, not one-shot setup.
 
@@ -93,6 +101,7 @@ def test_create_session_engine_reapplies_sqlite_pragmas_after_reconnect(
     """
     engine = create_session_engine(file_db_url)
     with engine.connect() as conn:
+        assert_planted(sqlite_starts_at_normal_sync, conn.connection.driver_connection)
         first = {
             "foreign_keys": conn.execute(text("PRAGMA foreign_keys")).scalar_one(),
             "journal_mode": conn.execute(text("PRAGMA journal_mode")).scalar_one(),
@@ -103,6 +112,7 @@ def test_create_session_engine_reapplies_sqlite_pragmas_after_reconnect(
     engine.dispose()
 
     with engine.connect() as conn:
+        assert_planted(sqlite_starts_at_normal_sync, conn.connection.driver_connection)
         second = {
             "foreign_keys": conn.execute(text("PRAGMA foreign_keys")).scalar_one(),
             "journal_mode": conn.execute(text("PRAGMA journal_mode")).scalar_one(),
@@ -114,9 +124,42 @@ def test_create_session_engine_reapplies_sqlite_pragmas_after_reconnect(
         "foreign_keys": 1,
         "journal_mode": "wal",
         "busy_timeout": 5000,
-        "synchronous": 1,
+        "synchronous": 2,
     }
     assert second == first
+
+
+def test_create_session_engine_sets_full_sync_on_memory_db(sqlite_starts_at_normal_sync: PlantedSQLiteConnections) -> None:
+    engine = create_session_engine("sqlite:///:memory:")
+    try:
+        with engine.connect() as conn:
+            assert_planted(sqlite_starts_at_normal_sync, conn.connection.driver_connection)
+            assert conn.exec_driver_sql("PRAGMA synchronous").scalar_one() == 2
+    finally:
+        engine.dispose()
+
+
+def test_create_session_engine_rejects_normal_sync_at_startup(file_db_url: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    def set_normal(dbapi_connection: DBAPIConnection, _record: object) -> None:
+        cursor = dbapi_connection.cursor()
+        try:
+            cursor.execute("PRAGMA synchronous=NORMAL")
+        finally:
+            cursor.close()
+
+    def listens_for(engine: Engine, name: str) -> Callable[[Callable[..., None]], Callable[..., None]]:
+        def register(listener: Callable[..., None]) -> Callable[..., None]:
+            event.listen(engine, name, listener)
+            if name == "connect":
+                event.listen(engine, name, set_normal)
+            return listener
+
+        return register
+
+    # Run after the production connect listener and before the startup probe.
+    monkeypatch.setattr(session_engine, "event", SimpleNamespace(listens_for=listens_for))
+    with pytest.raises(RuntimeError, match=r"rejected PRAGMA synchronous=FULL \(got 1\)"):
+        create_session_engine(file_db_url).dispose()
 
 
 def _attach_trace(engine: Engine) -> list[str]:
@@ -199,27 +242,91 @@ def test_initialize_session_schema_stamps_application_id_and_user_version(
 def test_initialize_session_schema_rejects_stale_user_version(
     file_db_url: str,
 ) -> None:
-    """A pre-existing DB with wrong user_version MUST crash on startup
-    with the actionable delete-the-DB message.
-
-    Simulates an operator who upgraded ELSPETH across a SESSION_SCHEMA_EPOCH
-    bump without deleting their staging session DB. Without this guard
-    they would see obscure SQLAlchemy errors (missing columns, missing
-    tables) the first time a Phase 5b code path touched the DB. With it
-    they see a precise instruction to delete the DB and restart.
-    """
-    # Build a "stale" DB: full current schema BUT user_version pinned at
-    # an earlier epoch. The application_id is correct (this is genuinely
-    # one of our DBs, not a foreign file) — the mismatch is purely on the
-    # schema-version axis.
+    """Pin the full startup refusal for an epoch-79 SQLite header."""
     engine = create_session_engine(file_db_url)
     initialize_session_schema(engine)
-    with engine.connect() as conn:
-        conn.execute(text(f"PRAGMA user_version = {SESSION_SCHEMA_EPOCH - 1}"))
-        conn.commit()
+    with engine.begin() as conn:
+        conn.execute(text("PRAGMA user_version = 79"))
 
-    with pytest.raises(SessionSchemaError, match="Preserve this store unchanged"):
+    with pytest.raises(SessionSchemaError) as refusal:
         initialize_session_schema(engine)
+    assert str(refusal.value) == (
+        f"Session DB schema version 79 does not match SESSION_SCHEMA_EPOCH={SESSION_SCHEMA_EPOCH}. "
+        "Pre-release ELSPETH does not migrate session databases. "
+        "Preserve this store unchanged and configure an explicitly new session database. "
+        "See the upgrade notes for this release."
+    )
+    engine.dispose()
+
+
+def test_initialize_session_schema_rejects_stale_identity(file_db_url: str) -> None:
+    """Pin the shared identity-row refusal with a current SQLite header."""
+    engine = create_session_engine(file_db_url)
+    initialize_session_schema(engine)
+    with engine.begin() as conn:
+        conn.execute(schema_identity_table.update().values(schema_epoch=79))
+
+    with pytest.raises(SessionSchemaError) as refusal:
+        initialize_session_schema(engine)
+    assert str(refusal.value) == (
+        f"Session DB schema identity mismatch (schema_epoch) for SESSION_SCHEMA_EPOCH={SESSION_SCHEMA_EPOCH}. "
+        "Pre-release ELSPETH does not migrate session databases. "
+        "Preserve this store unchanged and configure an explicitly new session database. "
+        "See the upgrade notes for this release."
+    )
+    engine.dispose()
+
+
+def _assert_schema_refusals_have_upgrade_notes_pointer(source: str) -> None:
+    tree = ast.parse(source)
+    constructors = []
+    shared_paths = []
+    for node in ast.walk(tree):
+        match node:
+            case ast.Call(func=ast.Name(id="SessionSchemaError")):
+                constructors.append(node)
+            case ast.Call(func=ast.Name(id="_schema_error")):
+                shared_paths.append(node)
+
+    # Every delegated path formats its final message through this raise.
+    assert shared_paths
+    formatter = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "_schema_error")
+    shared_raise = formatter.body[-1]
+    assert isinstance(shared_raise, ast.Raise) and shared_raise.exc in constructors
+
+    # These two diagnostics describe defects in the build itself. Consume
+    # each exemption once so a new refusal cannot silently inherit it.
+    build_defect_prefixes = {
+        "Session database schema was reported as not current, but re-validating it found nothing wrong.",
+        "Session database initialization created no ",
+    }
+    for call in constructors:
+        site = f"schema.py:{call.lineno}"
+        assert len(call.args) == 1 and isinstance(call.args[0], ast.JoinedStr), f"{site}: inspect the refusal message"
+        message = call.args[0]
+        first = message.values[0]
+        if isinstance(first, ast.Constant) and isinstance(first.value, str):
+            prefix = next((prefix for prefix in build_defect_prefixes if first.value.startswith(prefix)), None)
+            if prefix is not None:
+                build_defect_prefixes.remove(prefix)
+                continue
+
+        suffix = message.values[-1]
+        assert (
+            isinstance(suffix, ast.FormattedValue)
+            and isinstance(suffix.value, ast.Name)
+            and suffix.value.id == "_UPGRADE_NOTES_POINTER"
+            and suffix.conversion == -1
+            and suffix.format_spec is None
+        ), f"{site}: refusal must end with _UPGRADE_NOTES_POINTER"
+        pointer_uses = [node for node in ast.walk(message) if isinstance(node, ast.Name) and node.id == "_UPGRADE_NOTES_POINTER"]
+        assert len(pointer_uses) == 1, f"{site}: refusal must use the pointer exactly once"
+    assert not build_defect_prefixes
+
+
+def test_all_session_schema_refusals_include_upgrade_notes_pointer() -> None:
+    source = Path(schema.__file__).read_text(encoding="utf-8")
+    _assert_schema_refusals_have_upgrade_notes_pointer(source)
 
 
 @pytest.mark.parametrize("store_epoch,reader_epoch", [(75, 76), (76, 75)])
@@ -237,9 +344,6 @@ def test_graph_review_epoch_cut_refuses_both_directions_without_store_changes(
     it does not migrate a real store or claim to run the old application.
     The separate private source control checks the actual 0.8.5 reader.
     """
-    import elspeth.web.sessions.schema as schema
-    from elspeth.web.sessions.models import schema_identity_table
-
     engine = create_session_engine(file_db_url)
     with monkeypatch.context() as creation:
         creation.setattr(schema, "SESSION_SCHEMA_EPOCH", store_epoch)

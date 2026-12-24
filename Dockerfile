@@ -51,10 +51,22 @@ RUN npm run build
 FROM debian:trixie-slim@sha256:a72b4433de1cf7d6bae0c4cee74d0547f58601a643b3375f070c51600d63b6b2 AS builder
 
 # psqlparse2 builds its bundled libpg_query and Python extension from source.
-# Keep make, the C compiler and libc headers in this builder stage only.
+# Both uv syncs compile lxml against Debian's XML stack. Keep the compiler
+# and development headers in this builder stage only.
 RUN apt-get update && \
-    apt-get install -y --no-install-recommends make gcc libc6-dev && \
+    apt-get install -y --no-install-recommends make gcc libc6-dev libxml2-dev libxslt1-dev zlib1g-dev && \
     rm -rf /var/lib/apt/lists/*
+
+# The pinned cc runtime already provides libc, zlib and Debian common licences.
+# Preserve the target architecture's shared objects and SONAME symlinks,
+# including libexslt's dependencies, package notices and scanner metadata.
+RUN set -e; \
+    mkdir -p /runtime-root/var/lib/dpkg/status.d; \
+    for pkg in libxml2 libxslt1.1 liblzma5 libgcrypt20 libgpg-error0; do \
+        dpkg-query -L "$pkg" | grep -E '^/usr/lib/[^/]+/lib[^/]+\.so\.' | xargs cp -a --parents -t /runtime-root; \
+        cp --parents "/usr/share/doc/$pkg/copyright" /runtime-root; \
+        dpkg-query -s "$pkg" > "/runtime-root/var/lib/dpkg/status.d/$pkg"; \
+    done
 
 # Install uv for fast, deterministic dependency resolution
 # Using official installer (https://docs.astral.sh/uv/getting-started/installation/)
@@ -106,7 +118,7 @@ RUN uv venv --python "$PYTHON_VERSION" /opt/venv && \
         set -- "$@" --extra "$e"; \
     done && \
     test "$#" -gt 0 && \
-    uv sync --frozen "$@" --no-install-project --active
+    uv sync --frozen "$@" --no-install-project --active --no-binary-package lxml
 
 # Copy source code
 COPY src/ ./src/
@@ -127,7 +139,7 @@ RUN . /opt/venv/bin/activate && \
         set -- "$@" --extra "$e"; \
     done && \
     test "$#" -gt 0 && \
-    uv sync --frozen "$@" --no-editable --active
+    uv sync --frozen "$@" --no-editable --active --no-binary-package lxml
 
 # Copy built SPA assets into the installed package, where app.py looks for
 # elspeth/web/frontend/dist at runtime.
@@ -148,6 +160,20 @@ RUN test "$(sha256sum /runtime-root/etc/elspeth/rds/global-bundle.pem | cut -d' 
     chown -R 0:0 /runtime-root/etc/elspeth && \
     find /runtime-root/etc/elspeth -type d -exec chmod 0755 {} + && \
     find /runtime-root/etc/elspeth -type f -exec chmod 0444 {} +
+
+# Ship the licence texts of bundled dependencies whose installed files carry
+# none. tests/unit/cicd/test_third_party_licence_notices.py checks each
+# upstream file against the version and digest in the licence policy.
+COPY deploy/third-party-licences/ /runtime-root/usr/share/doc/elspeth/third-party/
+# Measure the installed native artifacts after the final sync. Only the
+# selected notices leave this stage. Keep generation offline.
+COPY gateway/compiled_notices/*.py ./compiled_notices/
+COPY deploy/compiled-licences/ ./notice-data/
+RUN --network=none /opt/venv/bin/python -B -m compiled_notices.generate \
+    notice-data /runtime-root/usr/share/doc/elspeth/compiled --extras "$INSTALL_EXTRAS"
+RUN chown -R 0:0 /runtime-root/usr/share/doc/elspeth && \
+    find /runtime-root/usr/share/doc/elspeth -type d -exec chmod 0755 {} + && \
+    find /runtime-root/usr/share/doc/elspeth -type f -exec chmod 0444 {} +
 
 # Prepare everything the final stage would otherwise need to manufacture.
 # The debug distroless variant retains BusyBox utilities for the documented
@@ -175,7 +201,7 @@ RUN groupadd --gid 1654 elspeth && \
 # =============================================================================
 # Stage 3: Runtime
 # =============================================================================
-FROM gcr.io/distroless/cc-debian13:debug-nonroot@sha256:36978857457484568ebc541e7b47b291c30ffa2ae292d3d15ea5d294c0247f27 AS runtime
+FROM gcr.io/distroless/cc-debian13:debug-nonroot@sha256:c366020d90478ea2a9deee4bc99aac7517a43728d717cf3b5e1c9b61a996b68f AS runtime
 
 ARG INSTALL_EXTRAS
 ARG RDS_CA_BUNDLE_SHA256

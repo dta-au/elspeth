@@ -1,0 +1,74 @@
+@page {size: A4; margin: 0}
+* {box-sizing: border-box}
+body {margin:0; color:#172f3b; font:10pt/1.46 Inter,sans-serif}
+.sheet {width:210mm; height:296.8mm; padding:12mm 15mm 16mm; position:relative; break-after:page}
+.sheet:last-child {break-after:auto}
+header,footer {display:flex; justify-content:space-between; align-items:center; font-size:8pt; color:#49646a}
+header {border-bottom:1px solid #a2b7b7; padding-bottom:3mm; margin-bottom:6mm}
+header span:first-child,.brand,.release, footer span:last-child {font-family:"JetBrains Mono",monospace}
+header span:first-child {font-weight:650; letter-spacing:1px; color:#155b60}
+footer {position:absolute; left:15mm; right:15mm; bottom:8mm; border-top:1px solid #b4c4c4; padding-top:2mm}
+h1,h2,h3 {color:#0a2636; line-height:1.17; margin:0 0 3mm}
+h2 {font-size:22pt; margin-top:7mm}
+h3 {font-size:14.5pt}
+.content>:first-child {margin-top:0}
+p {margin:0 0 3mm}
+code,pre {font-family:"JetBrains Mono",monospace; font-variant-ligatures:none; font-size:.88em}
+a {color:#076468; text-decoration:underline; text-underline-offset:2px}
+.coverhead {padding:8mm 0 6mm; border-bottom:2.5pt solid #176864; margin:0 0 5mm}
+.brand {font-weight:700; letter-spacing:.18em; font-size:12pt}
+h1 {color:#102e40; font-weight:680; font-size:42pt; letter-spacing:-.045em; margin:3mm 0}
+.release {font-size:10pt; color:#245e61}
+.brand {color:#215c60}
+.cover .intro p:first-child {font-size:12pt; line-height:1.45}
+.cover h2 {font-size:16pt; margin:4mm 0 2mm}
+nav a {display:flex; justify-content:space-between; border-bottom:1px solid #cad8d8; padding:1.6mm 0; text-decoration:none}
+aside {margin-top:5mm; font-size:8.5pt}
+aside h3 {font-size:11pt; margin-bottom:1mm}
+aside p {margin-bottom:1mm}
+aside span {display:inline-block; width:40mm}
+.entry {border-top:1px solid #c7d4d3; margin-top:3.4mm; padding-top:3mm}
+.entry h3 {font-size:13pt; margin-bottom:1.3mm}
+.request, pre {background:#edf4f3; padding:2mm 3mm; color:#104e52; border-left:2px solid #368984; margin:0 0 2mm; overflow-wrap:anywhere}
+.entry p {margin:0}
+pre {white-space:pre-wrap; padding:4mm; line-height:1.65}
+pre code {font-size:8.3pt}
+table {border-collapse:collapse; width:100%; font-size:9pt}
+th {background:#e8f0f0; font-size:8pt; text-align:left; color:#234b50; font-weight:650}
+td,th {padding:1.6mm 2mm; border-bottom:1px solid #c9d6d6; vertical-align:top}
+.workflow th:first-child {width:46%}
+.workflow table {margin:4mm 0}
+.workflow td {overflow-wrap:anywhere}
+.workflow td:first-child a {display:block; margin-bottom:.75mm}
+.index h2 {margin:0 0 1.5mm}
+.category {margin-top:5mm}
+.category h3 {color:#11585c; font-size:16pt; margin-bottom:1.8mm}
+.category p,.index .content>p {font-size:9pt; margin:0 0 2.5mm}
+.category td {padding:1.25mm 1.5mm; font-size:8.6pt; line-height:1.23}
+.category th {padding:1.4mm 1.5mm; font-size:7.8pt}
+.category td:first-child,.category th:first-child {width:66%}
+.category td:first-child code {font-size:8.15pt; letter-spacing:-.12px; white-space:nowrap}
+.params {margin-top:.6mm; color:#365b60; overflow-wrap:anywhere; font-size:8pt}
+.index td a {text-decoration:none}
+.directory .content > p {max-width:161mm; font-size:11pt; line-height:1.5}
+.directory nav {columns:2; column-gap:9mm; margin-top:7mm}
+.directory nav a {break-inside:avoid; font-size:10pt; line-height:1.35; padding:3mm 0; gap:2mm}
+nav b {font:9pt "JetBrains Mono",monospace; color:#36585c}
+.models a span {font:8.4pt/1.5 "JetBrains Mono",monospace; overflow-wrap:anywhere}
+.contracts .content {font-size:10.25pt; line-height:1.45}
+.contracts .content > h3 {color:#133a46; font-size:22pt; letter-spacing:-.035em; margin:0 0 4mm}
+.contract {border-top:1.5pt solid #377675; padding:3mm 0 5mm}
+.contract h4,.contract h3 {color:#10333e; font-size:12pt; line-height:1.25; margin:0 0 2mm}
+.contract h4 code {font-weight:670; font-size:9.9pt}
+.contract h3 code {font-size:13pt}
+.contract p {margin:1.2mm 0; overflow-wrap:anywhere}
+.contract p.contract-label {margin:2mm 0 1mm}
+.contract-label > strong {display:block; color:#286563; font-size:9pt; font-weight:720; margin-bottom:.55mm}
+.contract table {table-layout:fixed; border-top:1px solid #acbfbd; font-size:9.2pt; line-height:1.38}
+.contract th {font-size:8pt; padding:1.35mm 2mm; color:#284d50; background:#e8f1ef}
+.contract td {padding:1.2mm 2mm; border-bottom:1px solid #d9e2e1; overflow-wrap:anywhere}
+.contract tr:nth-child(even) td {background:#f7f9f8}
+.contract td code {font-size:8.55pt}
+.contract th:first-child {width:43%}
+.contract th:first-child:has(~th:nth-child(3)) {width:21%}
+.contract th:nth-child(2):has(+th) {width:31%}

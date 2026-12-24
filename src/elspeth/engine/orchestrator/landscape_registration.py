@@ -67,6 +67,16 @@ _ENGINE_NODE_AUDIT_METADATA = NodeAuditMetadata(
 )
 
 
+def source_for_graph_name(config: PipelineConfig, source_name: str) -> SourceProtocol:
+    """Resolve the graph's source identity against the runtime configuration."""
+    try:
+        return config.sources[source_name]
+    except KeyError as exc:
+        raise OrchestrationInvariantError(
+            f"Source ID map references source {source_name!r}, but PipelineConfig.sources has no matching source."
+        ) from exc
+
+
 def resolve_node_audit_metadata(
     config: PipelineConfig,
     graph: ExecutionGraph,
@@ -91,7 +101,7 @@ def resolve_node_audit_metadata(
 
     plugin_by_node: dict[NodeID, _AuditMetadataPlugin] = {}
     for source_name, source_node_id in source_id_map.items():
-        plugin_by_node[source_node_id] = config.sources[source_name]
+        plugin_by_node[source_node_id] = source_for_graph_name(config, source_name)
 
     for collector_name, collector_node_id in collector_id_map.items():
         if collector_name not in collector_transforms:
@@ -119,12 +129,13 @@ def resolve_node_audit_metadata(
             metadata_by_node[node_id] = _ENGINE_NODE_AUDIT_METADATA
             continue
 
-        plugin = plugin_by_node.get(node_id)
-        if plugin is None:
+        try:
+            plugin = plugin_by_node[node_id]
+        except KeyError as exc:
             raise OrchestrationInvariantError(
                 f"Node {raw_node_id!r} ({node_info.node_type.value}/{node_info.plugin_name}) requires plugin-backed audit metadata, "
                 "but no plugin instance was resolved from the graph ID maps."
-            )
+            ) from exc
         metadata_by_node[node_id] = NodeAuditMetadata(
             plugin_version=plugin.plugin_version,
             determinism=plugin.determinism,
@@ -142,12 +153,7 @@ def resolve_source_contracts_by_node_id(
 
     source_contracts_by_node_id: dict[NodeID, SchemaContract | None] = {}
     for source_name, source_node_id in source_id_map.items():
-        try:
-            source = config.sources[source_name]
-        except KeyError as exc:
-            raise OrchestrationInvariantError(
-                f"Source ID map references source {source_name!r}, but PipelineConfig.sources has no matching source."
-            ) from exc
+        source = source_for_graph_name(config, source_name)
         source_contracts_by_node_id[source_node_id] = source.get_schema_contract()
     return source_contracts_by_node_id
 
@@ -204,7 +210,7 @@ def register_nodes_with_landscape(
             coordination_token=coordination_token,
             node_id=node_id,
             plugin_name=node_info.plugin_name,
-            node_type=NodeType(node_info.node_type),  # Already lowercase
+            node_type=node_info.node_type,
             plugin_version=audit_metadata.plugin_version,
             config=node_info.config,
             determinism=audit_metadata.determinism,

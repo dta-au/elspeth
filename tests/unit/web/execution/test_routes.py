@@ -23,15 +23,23 @@ from uuid import UUID, uuid4
 import pytest
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
+from jsonschema import Draft202012Validator
 from starlette.requests import Request
 from starlette.routing import Route
 
+from elspeth.contracts.composer_llm_audit import ComposerLLMCallStatus
+from elspeth.contracts.credential_material import CredentialMaterialFinding
+from elspeth.contracts.prompt_guard import PromptGuardDecision
 from elspeth.contracts.session_operation import SessionOperationContext, SessionOperationKind
 from elspeth.web.auth.models import UserIdentity
 from elspeth.web.composer.advisor_decision import AdvisorBlockCause, AdvisorSignoffGateFact
 from elspeth.web.composer.interpretation_surfacing import InterpretationSurfacing
-from elspeth.web.composer.protocol import ComposerService
+from elspeth.web.composer.llm_response_parsing import build_llm_call_record
+from elspeth.web.composer.prompt_guard import PromptGuardRefused
+from elspeth.web.composer.protocol import ComposerAdmissionRefused, ComposerService, ComposerServiceError
+from elspeth.web.composer.provider_gateway import _BadRequestLLMError
 from elspeth.web.composer.provider_quota import ProviderCallCustody
+from elspeth.web.credential_guard import CredentialMaterialRefused
 from elspeth.web.execution.accounting import RunAccountingBatch
 from elspeth.web.execution.progress import ProgressBroadcaster
 from elspeth.web.execution.protocol import ExecutionService
@@ -55,11 +63,14 @@ from elspeth.web.execution.schemas import (
 )
 from elspeth.web.middleware.rate_limit import ComposerRateLimiter
 from elspeth.web.sessions.protocol import (
+    CompositionStateNotFoundError,
     CompositionStateRecord,
     RunAlreadyActiveError,
     RunDiagnosticsAuditAuthority,
     RunDiagnosticsAuthorityLostError,
+    RunNotFoundError,
     RunRecord,
+    SessionNotFoundError,
     SessionRecord,
     SessionServiceProtocol,
 )
@@ -182,7 +193,7 @@ def _composition_state_record(
         nodes=(),
         edges=(),
         outputs=(),
-        metadata_={"name": None, "description": None},
+        metadata_={"name": "Untitled Pipeline", "description": ""},
         is_valid=True,
         validation_errors=None,
         created_at=datetime.now(UTC),
@@ -194,6 +205,20 @@ def _composition_state_record(
 
 def _request_for_app(app: FastAPI) -> Request:
     return Request({"type": "http", "app": app, "headers": [], "method": "GET", "path": "/"})
+
+
+def _diagnostics_evaluation_request(app: FastAPI, run_id: UUID) -> Request:
+    route = next(route for route in app.routes if isinstance(route, Route) and route.name == "evaluate_run_diagnostics")
+    return Request(
+        {
+            "type": "http",
+            "app": app,
+            "headers": [],
+            "method": "POST",
+            "path": f"/api/runs/{run_id}/diagnostics/evaluate",
+            "route": route,
+        }
+    )
 
 
 def _route_endpoint(app: FastAPI, name: str) -> Callable[..., Awaitable[Any]]:
@@ -645,7 +670,9 @@ class TestValidateEndpoint:
             spec=ExecutionService.validate_state,
         )
         app = _create_test_app(execution_service=svc)
-        app.state.session_service.get_state = AsyncMock(spec=SessionServiceProtocol.get_state, side_effect=ValueError("missing"))
+        app.state.session_service.get_state = AsyncMock(
+            spec=SessionServiceProtocol.get_state, side_effect=CompositionStateNotFoundError(state_id)
+        )
 
         async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
             resp = await client.post(
@@ -655,6 +682,10 @@ class TestValidateEndpoint:
 
         assert resp.status_code == 404
         assert resp.json() == {"detail": "State not found"}
+        # The spec is an unbound protocol method, so compare the recorded await rather than binding against ``self``.
+        app.state.session_service.get_state.assert_awaited_once()
+        assert app.state.session_service.get_state.await_args.args == (state_id,)
+        assert app.state.session_service.get_state.await_args.kwargs == {"visible_session_id": session_id}
         svc.validate.assert_not_awaited()
         svc.validate_state.assert_not_awaited()
 
@@ -671,9 +702,17 @@ class TestValidateEndpoint:
             spec=ExecutionService.validate_state,
         )
         app = _create_test_app(execution_service=svc)
-        app.state.session_service.get_state = AsyncMock(
-            spec=SessionServiceProtocol.get_state, return_value=_composition_state_record(session_id=uuid4(), state_id=state_id)
-        )
+        foreign = _composition_state_record(session_id=uuid4(), state_id=state_id)
+
+        async def scoped_get_state(
+            requested: UUID, *, visible_session_id: UUID | None = None, required_work: object = None
+        ) -> CompositionStateRecord:
+            # The real reader treats a row outside the requested session scope as absent.
+            if requested != foreign.id or visible_session_id != foreign.session_id:
+                raise CompositionStateNotFoundError(requested)
+            return foreign
+
+        app.state.session_service.get_state = AsyncMock(spec=SessionServiceProtocol.get_state, side_effect=scoped_get_state)
 
         async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
             resp = await client.post(
@@ -683,6 +722,10 @@ class TestValidateEndpoint:
 
         assert resp.status_code == 404
         assert resp.json() == {"detail": "State not found"}
+        # The spec is an unbound protocol method, so compare the recorded await rather than binding against ``self``.
+        app.state.session_service.get_state.assert_awaited_once()
+        assert app.state.session_service.get_state.await_args.args == (state_id,)
+        assert app.state.session_service.get_state.await_args.kwargs == {"visible_session_id": session_id}
         svc.validate.assert_not_awaited()
         svc.validate_state.assert_not_awaited()
 
@@ -714,8 +757,46 @@ class TestValidateEndpoint:
             assert body["is_valid"] is False
 
 
+def _assert_ack_matches_openapi(app: FastAPI, body: object) -> None:
+    document = app.openapi()
+    response = document["paths"]["/api/sessions/{session_id}/execute"]["post"]["responses"]["428"]
+    schema = response["content"]["application/json"]["schema"]
+    Draft202012Validator({**schema, "components": document["components"]}).validate(body)
+
+
 class TestExecuteEndpoint:
     """POST /api/sessions/{session_id}/execute"""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("terminal_status", ["failed", "cancelled"])
+    async def test_keyed_execute_finds_completed_holder_after_acquiring_fence(
+        self, execution_fixture: ExecutionTestCustody, terminal_status: Literal["failed", "cancelled"]
+    ) -> None:
+        app = _create_test_app(execution_fixture=execution_fixture)
+        session_id, state_id, key = app.state.execute_session_id, uuid4(), uuid4()
+        seen: list[UUID] = []
+
+        def read_run(run_id: UUID) -> RunRecord | None:
+            seen.append(run_id)
+            if len(seen) == 1:
+                return None
+            return _run_record(
+                run_id=run_id,
+                session_id=session_id,
+                state_id=state_id,
+                status=terminal_status,
+                error="execution failed" if terminal_status == "failed" else None,
+            )
+
+        app.state.session_service.find_run.side_effect = read_run
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            response = await client.post(
+                f"/api/sessions/{session_id}/execute", params={"state_id": str(state_id)}, json={"execution_key": str(key)}
+            )
+        assert response.status_code == 202, response.text
+        assert len(seen) == 2 and seen[0] == seen[1]
+        assert response.json() == {"run_id": str(seen[0])}
+        app.state.execution_service.execute.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_execute_returns_202_with_run_id(self, execution_fixture: ExecutionTestCustody) -> None:
@@ -815,19 +896,35 @@ class TestExecuteEndpoint:
             ),
         )
         svc = _execution_service()
-        svc.execute = AsyncMock(spec=ExecutionService.execute, side_effect=ExecutionFanoutGuardRequired(guard))
+
+        async def guarded_execute(*args: Any, requested_run_id: UUID, fanout_ack_token: str | None, **kwargs: Any) -> UUID:
+            if fanout_ack_token != guard.ack_token:
+                raise ExecutionFanoutGuardRequired(guard)
+            return requested_run_id
+
+        svc.execute = AsyncMock(spec=ExecutionService.execute, side_effect=guarded_execute)
         app = _create_test_app(execution_service=svc, execution_fixture=execution_fixture)
+        app.state.session_service.find_run.return_value = None
+        key = str(uuid4())
+        path = f"/api/sessions/{app.state.execute_session_id}/execute?state_id={uuid4()}"
 
         async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-            resp = await client.post(f"/api/sessions/{app.state.execute_session_id}/execute")
+            resp = await client.post(path, json={"execution_key": key})
+            accepted = await client.post(path, json={"execution_key": key, "fanout_ack_token": guard.ack_token})
 
         assert resp.status_code == 428
         detail = resp.json()["detail"]
         assert detail["error_type"] == "execution_fanout_ack_required"
+        _assert_ack_matches_openapi(app, resp.json())
         assert detail["fanout_guard"]["ack_token"] == "ack-line-explode"
         assert detail["fanout_guard"]["risks"][0]["provider"] == "openrouter"
         assert detail["fanout_guard"]["risks"][0]["model"] == "openai/gpt-4o-mini"
         assert detail["fanout_guard"]["risks"][0]["estimated_provider_calls"] is None
+        assert accepted.status_code == 202
+        launches = svc.execute.await_args_list
+        assert len(launches) == 2
+        assert launches[0].kwargs["requested_run_id"] == launches[1].kwargs["requested_run_id"]
+        assert accepted.json() == {"run_id": str(launches[1].kwargs["requested_run_id"])}
 
     @pytest.mark.asyncio
     async def test_execute_forwards_secret_ack_token_to_service(self, execution_fixture: ExecutionTestCustody) -> None:
@@ -876,6 +973,7 @@ class TestExecuteEndpoint:
         assert resp.status_code == 428
         detail = resp.json()["detail"]
         assert detail["error_type"] == "execution_secret_approval_required"
+        _assert_ack_matches_openapi(app, resp.json())
         assert detail["secret_guard"]["ack_token"] == "secret-ack-token"
         assert detail["secret_guard"]["wirings"][0]["secret_name"] == "OPENROUTER_API_KEY"
         assert detail["secret_guard"]["wirings"][0]["plugin"] == "llm"
@@ -1152,6 +1250,73 @@ class TestExecuteEndpoint:
 
 class TestRunDiagnosticsEndpoint:
     """GET/POST /api/runs/{run_id}/diagnostics."""
+
+    @staticmethod
+    def _failed_transform_app(tmp_path: Path) -> tuple[FastAPI, UUID, dict[str, object]]:
+        from elspeth.core.landscape.database import LandscapeDB
+        from tests.unit.web.execution.test_diagnostics import _seed_non_canonical_failed_state
+
+        run_id = uuid4()
+        settings = _FakeWebSettings(data_dir=tmp_path)
+        (tmp_path / "runs").mkdir()
+        with LandscapeDB.from_url(settings.get_landscape_url()) as db:
+            envelope = _seed_non_canonical_failed_state(db, str(run_id))
+
+        run = _run_record(run_id=run_id, status="failed", error="Transform failed", landscape_run_id=str(run_id))
+        svc = _execution_service()
+        svc.get_status.return_value = RunStatusResponse(
+            run_id=str(run_id),
+            status="failed",
+            started_at=run.started_at,
+            finished_at=run.finished_at,
+            error=run.error,
+            landscape_run_id=run.landscape_run_id,
+        )
+        app = _create_test_app(execution_service=svc)
+        app.state.settings = settings
+        app.state.session_service.get_run.return_value = run
+        app.state.session_service.get_session.return_value = _session_record(session_id=run.session_id)
+        return app, run_id, envelope
+
+    @pytest.mark.asyncio
+    async def test_run_diagnostics_returns_non_canonical_transform_error(self, tmp_path: Path) -> None:
+        app, run_id, envelope = self._failed_transform_app(tmp_path)
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            response = await client.get(f"/api/runs/{run_id}/diagnostics")
+
+        assert response.status_code == 200
+        (token,) = response.json()["tokens"]
+        (state,) = token["states"]
+        assert state["status"] == "failed"
+        assert state["error"] == envelope
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("endpoint", ["get_run_diagnostics", "evaluate_run_diagnostics"])
+    async def test_corrupt_node_error_reaches_audit_handler_before_evaluation(self, tmp_path: Path, endpoint: str) -> None:
+        from elspeth.contracts.errors import AuditIntegrityError
+        from elspeth.core.landscape.database import LandscapeDB
+        from elspeth.core.landscape.schema import node_states_table
+
+        app, run_id, _ = self._failed_transform_app(tmp_path)
+        with LandscapeDB.from_url(app.state.settings.get_landscape_url()) as db, db.write_connection() as conn:
+            conn.execute(
+                node_states_table.update()
+                .where(node_states_table.c.run_id == str(run_id))
+                .values(error_json='{"reason":"batch_failed","__non_canonical__":false}')
+            )
+            conn.commit()
+
+        request = _diagnostics_evaluation_request(app, run_id) if endpoint == "evaluate_run_diagnostics" else _request_for_app(app)
+        # The app-wide AuditIntegrityError handler owns the redacted HTTP 500.
+        with pytest.raises(AuditIntegrityError):
+            await _route_endpoint(app, endpoint)(
+                run_id,
+                request,
+                limit=50,
+                user=UserIdentity(user_id=_TEST_USER_ID, username="testuser"),
+                service=app.state.execution_service,
+            )
+        app.state.composer_service.explain_run_diagnostics.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_run_diagnostics_accepts_fanout_accounting(self, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1752,7 +1917,7 @@ class TestRunDiagnosticsEndpoint:
             with pytest.raises(RuntimeError, match="diagnostics crashed mid-flight"):
                 await endpoint(
                     run_id,
-                    _request_for_app(app),
+                    _diagnostics_evaluation_request(app, run_id),
                     limit=50,
                     user=UserIdentity(user_id=_TEST_USER_ID, username="testuser"),
                     service=svc,
@@ -1916,14 +2081,13 @@ class TestRunDiagnosticsEndpoint:
         assert not compose_lock.locked()
 
     @staticmethod
-    def _diagnostics_evaluation_app(monkeypatch: pytest.MonkeyPatch, *, fail_llm: bool) -> tuple[Any, Any, UUID, UUID, UUID, UUID]:
+    def _diagnostics_evaluation_app(
+        monkeypatch: pytest.MonkeyPatch, *, llm_error: Exception | None = None
+    ) -> tuple[Any, Any, UUID, UUID, UUID, UUID]:
         """Minimal evaluate-diagnostics app whose composer records one LLM call."""
         import time
 
-        from elspeth.contracts.composer_llm_audit import ComposerLLMCallStatus
         from elspeth.web.composer.audit import BufferingRecorder
-        from elspeth.web.composer.llm_response_parsing import build_llm_call_record
-        from elspeth.web.composer.protocol import ComposerServiceError
 
         run_id = uuid4()
         session_id = uuid4()
@@ -1978,22 +2142,34 @@ class TestRunDiagnosticsEndpoint:
                 assert provider_custody.context is session_operation_context
                 assert provider_custody.service is app.state.session_service
                 assert recorder is not None
+                status = ComposerLLMCallStatus.SUCCESS
+                error_class = None
+                error_message = None
+                if isinstance(llm_error, CredentialMaterialRefused):
+                    status = ComposerLLMCallStatus.MALFORMED_RESPONSE
+                    error_class = type(llm_error).__name__
+                    error_message = "credential_material_rejected"
+                elif llm_error is not None:
+                    status = ComposerLLMCallStatus.TIMEOUT
+                    error_class = "TimeoutError"
+                    error_message = "timed out"
                 recorder.record_llm_call(
                     build_llm_call_record(
                         model_requested="test/diagnostics",
                         messages=[{"role": "user", "content": "prompt"}],
                         tools=None,
-                        status=ComposerLLMCallStatus.TIMEOUT if fail_llm else ComposerLLMCallStatus.SUCCESS,
+                        status=status,
                         started_at=datetime.now(UTC),
                         started_ns=time.monotonic_ns(),
                         temperature=None,
                         seed=None,
-                        error_class="TimeoutError" if fail_llm else None,
-                        error_message="timed out" if fail_llm else None,
+                        error_class=error_class,
+                        error_message=error_message,
+                        failure=llm_error,
                     )
                 )
-                if fail_llm:
-                    raise ComposerServiceError("Run diagnostics explanation timed out")
+                if llm_error is not None:
+                    raise llm_error
                 return '{"headline":"Run active","evidence":[],"meaning":"Work continues.","next_steps":[]}'
 
         app = _create_test_app(execution_service=svc)
@@ -2017,7 +2193,7 @@ class TestRunDiagnosticsEndpoint:
         unaudited explanation rather than degrade to an unattributed write."""
         from fastapi import HTTPException
 
-        app, svc, run_id, _session_id, _state_id, _ = self._diagnostics_evaluation_app(monkeypatch, fail_llm=False)
+        app, svc, run_id, _session_id, _state_id, _ = self._diagnostics_evaluation_app(monkeypatch)
         endpoint = _route_endpoint(app, "evaluate_run_diagnostics")
 
         with pytest.raises(HTTPException) as exc_info:
@@ -2042,7 +2218,9 @@ class TestRunDiagnosticsEndpoint:
         the primary LLM failure the client needs to see."""
         from fastapi import HTTPException
 
-        app, svc, run_id, _session_id, _state_id, _ = self._diagnostics_evaluation_app(monkeypatch, fail_llm=True)
+        app, svc, run_id, _session_id, _state_id, _ = self._diagnostics_evaluation_app(
+            monkeypatch, llm_error=ComposerServiceError("Run diagnostics explanation timed out")
+        )
         endpoint = _route_endpoint(app, "evaluate_run_diagnostics")
 
         with pytest.raises(HTTPException) as exc_info:
@@ -2056,6 +2234,84 @@ class TestRunDiagnosticsEndpoint:
 
         assert exc_info.value.status_code == 502
         assert exc_info.value.detail["error_type"] == "run_diagnostics_explanation_failed"
+
+    @pytest.mark.parametrize(
+        ("llm_error", "expected_http_status", "expected_error_type"),
+        [
+            pytest.param(
+                PromptGuardRefused(decision=PromptGuardDecision("blocked", "policy_blocked"), audit_id="test-prompt-guard"),
+                422,
+                "prompt_guard_blocked",
+                id="prompt-guard",
+            ),
+            pytest.param(
+                _BadRequestLLMError("LLM request rejected (BadRequestError)"),
+                502,
+                "run_diagnostics_explanation_failed",
+                id="bad-request",
+            ),
+            pytest.param(
+                CredentialMaterialRefused(
+                    surface="composer_provider_response",
+                    finding=CredentialMaterialFinding(category="token_shape", location="mapping_value"),
+                ),
+                422,
+                "credential_material_rejected",
+                id="credential-refusal",
+            ),
+            pytest.param(ComposerAdmissionRefused("Composer admission refused"), 403, "composer_admission_refused", id="admission-refusal"),
+            pytest.param(ComposerServiceError("Composer failed"), 502, "run_diagnostics_explanation_failed", id="service-error"),
+            pytest.param(RuntimeError("Unexpected diagnostics failure"), None, None, id="runtime-error"),
+        ],
+    )
+    @pytest.mark.asyncio
+    async def test_evaluate_diagnostics_persists_buffered_call_on_unwind(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        llm_error: Exception,
+        expected_http_status: int | None,
+        expected_error_type: str | None,
+    ) -> None:
+        from fastapi import HTTPException
+
+        refusal_message_marker = "diagnostics-refusal-message-canary-816a4e"
+        if isinstance(llm_error, CredentialMaterialRefused):
+            # Set the exception message independently of its public detail.
+            llm_error.args = (refusal_message_marker,)
+
+        app, svc, run_id, _session_id, _state_id, _ = self._diagnostics_evaluation_app(monkeypatch, llm_error=llm_error)
+        persist = app.state.session_service.add_run_diagnostics_audit_messages_atomic
+        persist.side_effect = None
+        persist.return_value = ()
+        endpoint = _route_endpoint(app, "evaluate_run_diagnostics")
+
+        with pytest.raises(RuntimeError if expected_http_status is None else HTTPException) as exc_info:
+            await endpoint(
+                run_id,
+                _diagnostics_evaluation_request(app, run_id),
+                limit=50,
+                user=UserIdentity(user_id=_TEST_USER_ID, username="testuser"),
+                service=svc,
+            )
+
+        if isinstance(exc_info.value, HTTPException):
+            assert exc_info.value.status_code == expected_http_status
+            assert exc_info.value.detail["error_type"] == expected_error_type
+        else:
+            assert exc_info.value is llm_error
+
+        persist.assert_awaited_once()
+        (draft,) = persist.await_args.args[1]
+        (envelope,) = draft.tool_calls
+        assert envelope["run_id"] == str(run_id)
+        if isinstance(llm_error, CredentialMaterialRefused):
+            call = envelope["call"]
+            assert call["status"] == ComposerLLMCallStatus.MALFORMED_RESPONSE.value
+            assert call["error_message"] == "credential_material_rejected"
+            response_fields = {"content", "response", "response_content", "reasoning_content", "reasoning_details", "thinking_blocks"}
+            assert response_fields.isdisjoint(envelope)
+            assert response_fields.isdisjoint(call)
+            assert refusal_message_marker not in repr(envelope)
 
     @pytest.mark.asyncio
     async def test_evaluate_diagnostics_redacts_error_payloads_before_llm_prompt(self, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -2773,6 +3029,29 @@ class TestRunStatusEndpoint:
     """GET /api/runs/{run_id}"""
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("read", "absence"),
+        [
+            pytest.param("get_run", RunNotFoundError("private run lookup"), id="run-ownership-read"),
+            pytest.param("get_session", SessionNotFoundError(uuid4()), id="parent-session-read"),
+        ],
+    )
+    @pytest.mark.parametrize("internal_fault", [False, True], ids=["absent", "internal"])
+    async def test_ownership_reads_distinguish_absence_from_internal_fault(
+        self, read: str, absence: ValueError, internal_fault: bool
+    ) -> None:
+        app = _create_test_app()
+        session_service = app.state.session_service
+        storage_read = session_service.get_run if read == "get_run" else session_service.get_session
+        storage_read.side_effect = ValueError("private hydration failure") if internal_fault else absence
+        transport = ASGITransport(app=app, raise_app_exceptions=False)
+        async with AsyncClient(transport=transport, base_url="http://test") as client:
+            response = await client.get(f"/api/runs/{uuid4()}")
+        assert response.status_code == (500 if internal_fault else 404)
+        if not internal_fault:
+            assert response.json() == {"detail": "Run not found"}
+
+    @pytest.mark.asyncio
     async def test_status_uses_same_run_snapshot_when_run_completes_between_reads(self) -> None:
         """A running first read must not pair stale accounting with a later terminal reread."""
         from elspeth.web.sessions.protocol import RunRecord
@@ -3046,16 +3325,18 @@ class TestRunStatusEndpoint:
         assert body["discard_summary"] is None
 
     @pytest.mark.asyncio
-    async def test_status_returns_404_when_run_disappears_after_ownership_check(self) -> None:
-        """TOCTOU: post-verification ValueError must collapse to 404."""
+    @pytest.mark.parametrize("internal_fault", [False, True], ids=["absent", "internal"])
+    async def test_status_snapshot_read_distinguishes_absence_from_internal_fault(self, internal_fault: bool) -> None:
         run_id = uuid4()
-        svc = _execution_service()
-        svc.get_status = AsyncMock(spec=ExecutionService.get_status, side_effect=ValueError("run disappeared"))
-        app = _create_test_app(execution_service=svc)
+        app = _create_test_app()
+        session_service = app.state.session_service
+        fault = ValueError("private hydration failure") if internal_fault else RunNotFoundError("run disappeared")
+        session_service.get_run.side_effect = [session_service.get_run.return_value, fault]
         transport = ASGITransport(app=app, raise_app_exceptions=False)
         async with AsyncClient(transport=transport, base_url="http://test") as client:
             resp = await client.get(f"/api/runs/{run_id}")
-            assert resp.status_code == 404
+        assert resp.status_code == (500 if internal_fault else 404)
+        if not internal_fault:
             assert resp.json() == {"detail": "Run not found"}
 
 
@@ -3124,8 +3405,9 @@ class TestCancelEndpoint:
         svc.cancel = AsyncMock(
             spec=ExecutionService.cancel,
         )
-        svc.get_status = AsyncMock(spec=ExecutionService.get_status, side_effect=ValueError("run disappeared"))
         app = _create_test_app(execution_service=svc)
+        session_service = app.state.session_service
+        session_service.get_run.side_effect = [session_service.get_run.return_value, RunNotFoundError("run disappeared")]
         transport = ASGITransport(app=app, raise_app_exceptions=False)
         async with AsyncClient(transport=transport, base_url="http://test") as client:
             resp = await client.post(f"/api/runs/{run_id}/cancel")
@@ -3293,6 +3575,7 @@ class TestResultsEndpoint:
                 "transform_errors": 1,
                 "gate_errors": 0,
                 "sink_discards": 1,
+                "transform_details_error": None,
                 "stages": [],
             }
 
@@ -3300,9 +3583,9 @@ class TestResultsEndpoint:
     async def test_results_returns_404_when_run_disappears_after_ownership_check(self) -> None:
         """TOCTOU: post-verification status reread must preserve 404 contract."""
         run_id = uuid4()
-        svc = _execution_service()
-        svc.get_status = AsyncMock(spec=ExecutionService.get_status, side_effect=ValueError("run disappeared"))
-        app = _create_test_app(execution_service=svc)
+        app = _create_test_app()
+        session_service = app.state.session_service
+        session_service.get_run.side_effect = [session_service.get_run.return_value, RunNotFoundError("run disappeared")]
         transport = ASGITransport(app=app, raise_app_exceptions=False)
         async with AsyncClient(transport=transport, base_url="http://test") as client:
             resp = await client.get(f"/api/runs/{run_id}/results")

@@ -29,13 +29,13 @@ from tests.unit.web.test_app import _settings
 
 from elspeth.contracts.audit import TokenRef
 from elspeth.contracts.chargeable_admission import ChargeableAdmissionPolicy
+from elspeth.contracts.coordination import mint_worker_id
 from elspeth.contracts.declaration_contracts import freeze_declaration_registry
 from elspeth.contracts.enums import NodeType, RunStatus, TerminalOutcome, TerminalPath
 from elspeth.contracts.tier_registry import freeze_tier_registry
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.factory import RecorderFactory
 from elspeth.core.landscape.schema import run_coordination_table, run_workers_table
-from elspeth.core.payload_store import FilesystemPayloadStore
 from elspeth.web.blobs.service import BlobServiceImpl
 from elspeth.web.composer import yaml_generator
 from elspeth.web.coordination.contracts import SessionOperationKind
@@ -117,7 +117,8 @@ def _die_after_engine_result(session_url, landscape_url, data_dir, terminal, con
         freeze_declaration_registry()
         freeze_tier_registry()
         with LandscapeDB.from_url(landscape_url) as db:
-            repositories = RecorderFactory(db, payload_store=FilesystemPayloadStore(Path(data_dir) / "payloads"))
+            # The Landscape fixture is audit-only. The output under recovery belongs to the Web blob service.
+            repositories = RecorderFactory(db)
             repositories.run_lifecycle.begin_run(
                 config={},
                 canonical_version="v1",
@@ -151,6 +152,15 @@ def _die_after_engine_result(session_url, landscape_url, data_dir, terminal, con
                         lifecycle_state="loading",
                         coordination_token=leader,
                     )
+                    result_status = RunStatus.INTERRUPTED
+                elif terminal == "interrupted":
+                    # By an abandon: a run that its owner stopped in order is continued instead.
+                    repositories.run_coordination.release_seat(token=leader)
+                    leader = repositories.run_coordination.acquire_run_leadership(
+                        run_id=str(run.id), worker_id=mint_worker_id(str(run.id)), window_seconds=30, entry_point="abandon"
+                    )
+                    result_status = RunStatus.INTERRUPTED
+                elif terminal == "stopped_in_order":
                     result_status = RunStatus.INTERRUPTED
                 else:
                     result_status = RunStatus(terminal)
@@ -430,17 +440,17 @@ def test_dead_web_owner_with_live_landscape_seat_defers_without_terminal_project
     assert after == before
 
 
-@pytest.mark.parametrize("terminal_status", ["failed", "interrupted"])
-def test_cli_takeover_after_resumable_snapshot_defers_all_web_projection(recovery_databases, tmp_path, terminal_status):
-    from elspeth.contracts.coordination import mint_worker_id
-
+@pytest.mark.parametrize(
+    ("ending", "terminal_status"), [("failed", "failed"), ("interrupted", "interrupted"), ("stopped_in_order", "interrupted")]
+)
+def test_cli_takeover_after_resumable_snapshot_defers_all_web_projection(recovery_databases, tmp_path, ending, terminal_status):
     session_url, landscape_url = recovery_databases
     run_id, session_id, owner, blob_id, _ = _process(
         _die_after_engine_result,
         session_url,
         landscape_url,
         str(tmp_path),
-        terminal_status,
+        ending,
         expected_exit=73,
     )
     _expire_dead_owner(session_url, session_id, owner)
@@ -513,12 +523,19 @@ def test_cli_takeover_after_resumable_snapshot_defers_all_web_projection(recover
     "terminal_status,web_status,blob_status,expected_error",
     [
         pytest.param("failed", "failed", "error", "Recovered authoritative failed Landscape run", id="failed-failed-error"),
-        pytest.param("interrupted", "cancelled", "error", None, id="interrupted-cancelled-error"),
+        pytest.param(
+            "interrupted",
+            "cancelled",
+            "pending",
+            "This run was interrupted and then ended, and it cannot be continued here; run it again. No rows were written to the output.",
+            id="abandoned-cancelled-kept",
+        ),
         pytest.param(
             "interrupted_mid_read",
             "cancelled",
             "error",
-            "This run was interrupted while reading its input; run it again.",
+            "This run was interrupted while reading its input. Its output is missing or incomplete. Run it again. "
+            "No rows were written to the output.",
             id="interrupted-mid-read-cancelled-error",
         ),
     ],
@@ -546,7 +563,8 @@ def test_resumable_terminal_projection_preserves_original_landscape_result(
     assert events[0].event_type == web_status
     assert blob.content_hash is None
     assert blob.size_bytes == 0
-    assert not Path(storage_path).exists()
+    # An administrator's end of the run leaves its outputs as they were found.
+    assert Path(storage_path).exists() is (blob_status == "pending")
     with LandscapeDB.from_url(landscape_url, create_tables=False) as db:
         current = RecorderFactory(db).run_lifecycle.get_run(run_id)
     assert current.status == original.status

@@ -7,7 +7,7 @@ from datetime import UTC, datetime
 from types import SimpleNamespace
 
 import pytest
-from sqlalchemy import create_mock_engine, insert, inspect, select, text
+from sqlalchemy import CheckConstraint, UniqueConstraint, create_mock_engine, insert, inspect, select, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.pool import QueuePool
 
@@ -17,11 +17,15 @@ from elspeth.web.sessions.models import (
     blob_deletion_cleanups_table,
     blob_replacement_cleanups_table,
     blobs_table,
+    chat_messages_table,
     composition_states_table,
+    interpretation_events_table,
     metadata,
+    quota_provider_attempts_table,
     run_execution_inputs_table,
     run_start_permits_table,
     runs_table,
+    schema_identity_table,
     session_operation_fences_table,
     sessions_table,
     user_secrets_table,
@@ -31,6 +35,7 @@ from elspeth.web.sessions.models import (
 from elspeth.web.sessions.schema import (
     _COORDINATION_HARD_CUT_TABLES,
     SessionSchemaError,
+    _create_session_tables,
     _stamp_schema_sentinels,
     _user_tables,
     _validate_current_schema,
@@ -38,6 +43,7 @@ from elspeth.web.sessions.schema import (
     probe_current_schema,
 )
 from tests.fixtures.identities import ensure_test_identity
+from tests.helpers.composer_effect_receipts import EFFECT_RECEIPTS
 
 
 @pytest.mark.parametrize(
@@ -78,6 +84,150 @@ def engine():
     eng = create_session_engine("sqlite:///:memory:")
     initialize_session_schema(eng)
     return eng
+
+
+def test_open_refuses_current_identity_with_missing_session_table(tmp_path) -> None:
+    engine = create_session_engine(f"sqlite:///{tmp_path / 'sessions.db'}")
+    try:
+        initialize_session_schema(engine)
+        assert probe_current_schema(engine)
+        with engine.begin() as connection:
+            websocket_tickets_table.drop(connection)
+            identity_before = connection.execute(select(schema_identity_table)).one()
+        assert not inspect(engine).has_table(websocket_tickets_table.name)
+        assert not probe_current_schema(engine)
+        with pytest.raises(SessionSchemaError, match="table set mismatch"):
+            initialize_session_schema(engine)
+        assert not inspect(engine).has_table(websocket_tickets_table.name)
+        with engine.connect() as connection:
+            assert connection.execute(select(schema_identity_table)).one() == identity_before
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.parametrize(
+    ("table", "index_name"),
+    [
+        (blobs_table, "ix_blobs_created_from_message_id"),
+        (chat_messages_table, "ix_chat_messages_private_call"),
+        (chat_messages_table, "ix_chat_messages_private_envelope_replay"),
+        (chat_messages_table, "ix_chat_messages_private_payload_replay"),
+    ],
+)
+def test_open_refuses_missing_session_index(tmp_path, table, index_name) -> None:
+    engine = create_session_engine(f"sqlite:///{tmp_path / 'sessions.db'}")
+    try:
+        initialize_session_schema(engine)
+        (index,) = (index for index in table.indexes if index.name == index_name)
+        assert index.name in {row["name"] for row in inspect(engine).get_indexes(table.name)}
+        index.drop(engine)
+        assert not probe_current_schema(engine)
+        with pytest.raises(SessionSchemaError, match=index_name):
+            initialize_session_schema(engine)
+        assert index.name not in {row["name"] for row in inspect(engine).get_indexes(table.name)}
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.parametrize("copy", ["envelope", "payload"])
+def test_open_refuses_incorrect_replay_key_expression(tmp_path, monkeypatch, copy: str) -> None:
+    engine = create_session_engine(f"sqlite:///{tmp_path / 'sessions.db'}")
+    column = f"private_{copy}_replay_key"
+    try:
+        with monkeypatch.context() as changed:
+            changed.setattr(chat_messages_table.c[column].computed, "sqltext", text("NULL"))
+            _create_session_tables(engine)
+            _stamp_schema_sentinels(engine)
+        assert not probe_current_schema(engine)
+        with pytest.raises(SessionSchemaError, match=column):
+            initialize_session_schema(engine)
+    finally:
+        engine.dispose()
+
+
+def test_chat_private_call_locator_reflects_only_the_written_shape(engine) -> None:
+    inspector = inspect(engine)
+    columns = {column["name"]: column for column in inspector.get_columns("chat_messages")}
+    indexes = {index["name"]: index for index in inspector.get_indexes("chat_messages")}
+    fields = ("operation_id", "operation_epoch", "tool_call_id")
+    removed_columns = {f"private_{copy}_{field}" for copy in ("envelope", "payload") for field in fields}
+    removed_indexes = {"ix_chat_messages_private_envelope_call", "ix_chat_messages_private_payload_call"}
+    assert not removed_columns.intersection(columns)
+    assert not removed_indexes.intersection(indexes)
+    locator = [f"private_call_{field}" for field in fields]
+    assert all(columns[name]["nullable"] and "computed" not in columns[name] for name in locator)
+    index = indexes["ix_chat_messages_private_call"]
+    assert index["column_names"] == ["session_id", *locator]
+    assert str(index["dialect_options"]["sqlite_where"]) == "private_call_operation_id IS NOT NULL"
+
+
+@pytest.mark.parametrize(
+    ("old_shape", "diagnosis"),
+    [
+        ("pre_receipts", "table set mismatch"),
+        ("pre_attempt_unique", "quota_provider_attempts UNIQUE constraint mismatch"),
+        ("pre_rate_cap_check", r"interpretation_events\.ck_interpretation_events_no_surfaces_shape CHECK constraint SQL mismatch"),
+        ("pre_required_rate_cap_call", r"interpretation_events\.ck_interpretation_events_no_surfaces_shape CHECK constraint SQL mismatch"),
+    ],
+)
+def test_open_refuses_pre_effect_receipt_schema(tmp_path, old_shape: str, diagnosis: str) -> None:
+    engine = create_session_engine(f"sqlite:///{tmp_path / 'sessions.db'}")
+    rate_cap_table = interpretation_events_table
+    attempt_table = quota_provider_attempts_table
+    (current_check,) = (
+        constraint
+        for constraint in rate_cap_table.constraints
+        if isinstance(constraint, CheckConstraint) and constraint.name == "ck_interpretation_events_no_surfaces_shape"
+    )
+    attempt_keys = tuple(
+        constraint
+        for constraint in attempt_table.constraints
+        if isinstance(constraint, UniqueConstraint) and tuple(constraint.columns.keys()) == ("attempt_id", "session_id")
+    )
+    # Freeze the pre-amendment CHECK independently of the current declaration.
+    legacy_call_check = "tool_call_id IS NULL AND " if old_shape != "pre_required_rate_cap_call" else ""
+    old_check = CheckConstraint(
+        "(interpretation_source != 'auto_interpreted_no_surfaces') OR "
+        "(composition_state_id IS NULL AND affected_node_id IS NULL AND "
+        f"{legacy_call_check}user_term IS NULL AND kind IS NOT NULL AND llm_draft IS NULL AND "
+        "surface_origin IS NULL AND model_identifier IS NOT NULL AND model_version IS NOT NULL AND "
+        "provider IS NOT NULL AND composer_skill_hash IS NOT NULL)",
+        name=current_check.name,
+    )
+    legacy_attempt_key = old_shape in {"pre_receipts", "pre_attempt_unique"}
+    legacy_rate_cap = old_shape in {"pre_receipts", "pre_rate_cap_check", "pre_required_rate_cap_call"}
+    try:
+        # Keep the current sentinels and trigger DDL so each case reaches the
+        # intended shape validator. The real metadata is restored before open.
+        try:
+            if legacy_attempt_key:
+                attempt_table.constraints.difference_update(attempt_keys)
+            if legacy_rate_cap:
+                rate_cap_table.constraints.remove(current_check)
+                rate_cap_table.append_constraint(old_check)
+            _create_session_tables(engine)
+        finally:
+            if legacy_attempt_key:
+                attempt_table.constraints.update(attempt_keys)
+            if legacy_rate_cap:
+                rate_cap_table.constraints.discard(old_check)
+                rate_cap_table.constraints.add(current_check)
+        _stamp_schema_sentinels(engine)
+        with engine.begin() as connection:
+            if old_shape == "pre_receipts":
+                receipts = EFFECT_RECEIPTS.reflect_table(connection)
+                if receipts is not None:
+                    receipts.drop(connection)
+            schema_query = text("SELECT type, name, tbl_name, sql FROM sqlite_master ORDER BY type, name")
+            before = connection.execute(schema_query).all()
+            sentinel = connection.execute(select(schema_identity_table)).one()
+        with pytest.raises(SessionSchemaError, match=diagnosis):
+            initialize_session_schema(engine)
+        with engine.connect() as connection:
+            assert connection.execute(schema_query).all() == before
+            assert connection.execute(select(schema_identity_table)).one() == sentinel
+    finally:
+        engine.dispose()
 
 
 def _seed_session_state(conn) -> tuple[str, str]:
@@ -374,7 +524,13 @@ def test_current_schema_includes_coordination_hard_cut_tables_and_expiry_indexes
     # Epoch 77 retains that authority, makes container storage optional and
     # enforces its singleton across actors; neither epoch-76 predecessor suffices.
     # Epoch 79 adds optional full-text prompt review snapshots and approval evidence.
-    assert SESSION_SCHEMA_EPOCH == 79
+    # Epoch 80 adds Composer tool effect receipts.
+    # Epoch 81 indexes private replay identities on both JSON copies.
+    # Epoch 82 persists independent shared import custody.
+    # Epoch 83 changes the stored Composer hint and inventory contracts.
+    # Epoch 84 distinguishes the admitted operation from received tool arguments.
+    # Epoch 85 changes the detector version and the advisor checkpoint record.
+    assert SESSION_SCHEMA_EPOCH == 85
     assert {"prompt_review_snapshots", "prompt_file_approvals"} <= set(inspector.get_table_names())
     approval_columns = {column["name"]: column for column in inspector.get_columns("prompt_file_approvals")}
     assert approval_columns["blob_id"]["nullable"] is False
@@ -642,7 +798,10 @@ def test_epoch_36_database_is_rejected_by_epoch_44_runtime() -> None:
 def test_postgres_schema_emits_native_audit_trigger_ddl() -> None:
     """PostgreSQL bootstrap emits all native triggers, never SQLite syntax."""
     emitted: list[str] = []
-    engine = create_mock_engine("postgresql://", lambda sql, *_, **__: emitted.append(str(sql)))
+    engine = create_mock_engine(
+        "postgresql://",
+        lambda sql, *_, **__: emitted.append(str(sql.compile(dialect=engine.dialect))),
+    )
 
     _create_all_on_mock_engine(engine)
 

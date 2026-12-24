@@ -25,6 +25,7 @@ import pytest
 from sqlalchemy import select
 
 from elspeth.contracts.blobs import BlobDeletionPlan, BlobIntegrityError, BlobNotFoundError, BlobRecord
+from elspeth.contracts.composer_effect_receipts import UserRequest
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.session_operation import SessionOperationContext, SessionOperationKind
 from elspeth.web.blobs.service import BlobServiceImpl
@@ -60,7 +61,9 @@ async def _strand_deletion(
     observation, so the deleting operation can neither finish nor undo its
     work: what a process that died at that point leaves behind.
     """
-    record = await blob_service.create_blob(session_id, "doomed.csv", _CONTENT, "text/csv", session_operation_context=compose_context)
+    record = await blob_service.create_blob(
+        session_id, "doomed.csv", _CONTENT, "text/csv", session_operation_context=compose_context, origin=UserRequest()
+    )
     authority = blob_service._session_operation_authority
     original_mutate = authority.mutate
     original_cas = authority.compare_and_swap
@@ -84,7 +87,7 @@ async def _strand_deletion(
     monkeypatch.setattr(authority, "mutate", lose_ack)
     monkeypatch.setattr(authority, "compare_and_swap", refuse_observation)
     with pytest.raises(ConnectionError):
-        await blob_service.delete_blob(record.id, session_operation_context=compose_context)
+        await blob_service.delete_blob(record.id, session_operation_context=compose_context, origin=UserRequest())
     assert committed, "the deletion must reach the phase under test"
     return record
 
@@ -122,7 +125,9 @@ async def test_uncommitted_deletion_is_undone_by_the_next_create(
 
     successor = seed_live_compose_context(db_engine, session_id)
     restarted = BlobServiceImpl(db_engine, tmp_path)
-    other = await restarted.create_blob(session_id, "other.csv", b"unrelated", "text/csv", session_operation_context=successor)
+    other = await restarted.create_blob(
+        session_id, "other.csv", b"unrelated", "text/csv", session_operation_context=successor, origin=UserRequest()
+    )
 
     assert _obligation_phases(db_engine) == []
     assert sorted(_blob_ids(db_engine)) == sorted([str(record.id), str(other.id)])
@@ -178,7 +183,9 @@ async def test_committed_deletion_is_finished_by_the_next_create(
 
     successor = seed_live_compose_context(db_engine, session_id)
     restarted = BlobServiceImpl(db_engine, tmp_path)
-    other = await restarted.create_blob(session_id, "other.csv", b"unrelated", "text/csv", session_operation_context=successor)
+    other = await restarted.create_blob(
+        session_id, "other.csv", b"unrelated", "text/csv", session_operation_context=successor, origin=UserRequest()
+    )
 
     assert _obligation_phases(db_engine) == []
     assert _blob_ids(db_engine) == [str(other.id)]
@@ -203,7 +210,9 @@ async def test_committed_deletion_is_finished_even_when_the_bytes_are_back_at_th
 
     successor = seed_live_compose_context(db_engine, session_id)
     restarted = BlobServiceImpl(db_engine, tmp_path)
-    other = await restarted.create_blob(session_id, "other.csv", b"unrelated", "text/csv", session_operation_context=successor)
+    other = await restarted.create_blob(
+        session_id, "other.csv", b"unrelated", "text/csv", session_operation_context=successor, origin=UserRequest()
+    )
 
     assert _obligation_phases(db_engine) == []
     assert [path.name for path in storage.parent.iterdir()] == [Path(other.storage_path).name]
@@ -273,7 +282,9 @@ async def test_staged_deletion_whose_set_aside_bytes_changed_is_not_restored(
     successor = seed_live_compose_context(db_engine, session_id)
     restarted = BlobServiceImpl(db_engine, tmp_path)
     with pytest.raises(_INTEGRITY_REFUSALS):
-        await restarted.create_blob(session_id, "other.csv", b"unrelated", "text/csv", session_operation_context=successor)
+        await restarted.create_blob(
+            session_id, "other.csv", b"unrelated", "text/csv", session_operation_context=successor, origin=UserRequest()
+        )
 
     assert not Path(record.storage_path).exists()
     assert tombstone.read_bytes() == b"not the bytes the deletion recorded"
@@ -309,7 +320,9 @@ async def test_uncommitted_deletion_with_unexpected_evidence_stops_the_next_oper
     successor = seed_live_compose_context(db_engine, session_id)
     restarted = BlobServiceImpl(db_engine, tmp_path)
     with pytest.raises(_INTEGRITY_REFUSALS):
-        await restarted.create_blob(session_id, "other.csv", b"unrelated", "text/csv", session_operation_context=successor)
+        await restarted.create_blob(
+            session_id, "other.csv", b"unrelated", "text/csv", session_operation_context=successor, origin=UserRequest()
+        )
 
     assert {path.name: path.read_bytes() for path in session_dir.iterdir()} == before
     assert _obligation_phases(db_engine) == [phase]
@@ -338,7 +351,9 @@ async def test_committed_deletion_with_unexpected_canonical_bytes_destroys_nothi
     successor = seed_live_compose_context(db_engine, session_id)
     restarted = BlobServiceImpl(db_engine, tmp_path)
     with pytest.raises(_INTEGRITY_REFUSALS):
-        await restarted.create_blob(session_id, "other.csv", b"unrelated", "text/csv", session_operation_context=successor)
+        await restarted.create_blob(
+            session_id, "other.csv", b"unrelated", "text/csv", session_operation_context=successor, origin=UserRequest()
+        )
 
     assert {path.name: path.read_bytes() for path in session_dir.iterdir()} == before
     assert _obligation_phases(db_engine) == ["purge_pending"]

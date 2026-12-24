@@ -3,11 +3,50 @@
 from __future__ import annotations
 
 import json
+from datetime import UTC, datetime
 from unittest.mock import patch
 
-from elspeth.cli_formatters import create_console_formatters, create_json_formatters
+import pytest
+
+from elspeth.cli_formatters import create_console_formatters, create_json_formatters, subscribe_formatters
 from elspeth.contracts.cli import ProgressEvent
-from elspeth.contracts.events import RunCompletionStatus, RunSummary
+from elspeth.contracts.config.runtime import RuntimeRateLimitConfig
+from elspeth.contracts.events import RateLimitSummary, RunCompletionStatus, RunStarted, RunSummary
+from elspeth.core.config import RateLimitSettings, ServiceRateLimit
+from elspeth.core.events import EventBus, NullEventBus
+from elspeth.core.rate_limit import RateLimitRegistry
+
+
+@pytest.mark.parametrize(
+    ("settings", "line"),
+    [
+        (RateLimitSettings(), "Rate limits: 60/min default, no wait cap; 0 services configured"),
+        (RateLimitSettings(enabled=False), "Rate limits: disabled"),
+        (
+            RateLimitSettings(default_requests_per_minute=81, default_limiter_wait_seconds=2.5, services={"api": ServiceRateLimit()}),
+            "Rate limits: 81/min default, 2.5s wait cap; 1 service configured",
+        ),
+    ],
+)
+def test_run_started_output_modes(settings: RateLimitSettings, line: str, capsys: pytest.CaptureFixture[str]) -> None:
+    policy = RateLimitRegistry(RuntimeRateLimitConfig.from_settings(settings)).policy()
+    event = RunStarted(datetime.now(UTC), "run", "hash", "csv", RateLimitSummary.from_policy(policy))
+    console = EventBus()
+    subscribe_formatters(console, create_console_formatters())
+    console.emit(event)
+    assert capsys.readouterr().out.splitlines() == [line]
+    structured = EventBus()
+    subscribe_formatters(structured, create_json_formatters())
+    structured.emit(event)
+    output = json.loads(capsys.readouterr().out)
+    assert output["event"] == "run_started"
+    assert output["run_id"] == "run"
+    assert output["rate_limit_policy"]["enabled"] is policy.enabled
+    assert output["rate_limit_policy"]["default_limiter_wait_seconds"] == policy.default_limiter_wait_seconds
+    assert output["rate_limit_policy"]["service_count"] == len(policy.services)
+    assert output["rate_limit_policy"]["truncated"] is False
+    NullEventBus().emit(event)
+    assert capsys.readouterr() == ("", "")
 
 
 class TestConsoleFormatters:

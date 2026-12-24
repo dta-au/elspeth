@@ -16,17 +16,17 @@ import sys
 import textwrap
 from collections import Counter
 from collections.abc import Iterable, Iterator, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Literal
 
 import pytest
 from sqlalchemy import Table
-from tests.helpers.tree_gate import iter_gate_files
 
 from elspeth.web.sessions import models as session_models
 from elspeth.web.sessions.models import metadata as sessions_metadata
 from elspeth_lints.core.ast_dump import stable_ast_dump
+from tests.helpers.tree_gate import iter_gate_files
 
 Scope = Literal["session", "global"]
 DatabaseDomain = Literal["sessions", "non_sessions", "unknown"]
@@ -54,7 +54,14 @@ class WriterIdentity:
     fingerprint: str
     ordinal: int
     authority: str | None
-    line: int = 0
+    # Where the live scanner found the site, for failure messages only. A
+    # reviewed manifest entry never records a line and keeps 0 ("not recorded";
+    # source lines start at 1), enforced by
+    # test_reviewed_writer_identities_record_no_line. Identity is the statement
+    # fingerprint plus its ordinal among same-fingerprint sites in the same
+    # symbol, so an edit above a writer that leaves the writer unchanged is not
+    # drift. Excluded from equality and hashing for that reason.
+    line: int = field(default=0, compare=False)
     connection_escape: bool = False
 
 
@@ -179,6 +186,12 @@ _TABLE_POLICIES: tuple[TablePolicy, ...] = (
     TablePolicy("prompt_file_approvals", "session", "SessionInterpretationAuthority"),
     TablePolicy("proposal_events", "session", "SessionComposerMutationAuthority"),
     TablePolicy(
+        "composer_tool_effect_receipts",
+        "session",
+        "SessionBlobMutationAuthority",
+        (("SessionComposerMutationAuthority", frozenset({"update"})),),
+    ),
+    TablePolicy(
         "proposal_blob_effect_receipts",
         "session",
         "SessionComposerMutationAuthority",
@@ -245,6 +258,24 @@ _TABLE_POLICIES: tuple[TablePolicy, ...] = (
         ),
     ),
     TablePolicy("sessions_cleanup_claims", "global", "SessionCleanupClaimAuthority"),
+    # Recipient custody survives deletion of the session. CREATE attaches
+    # the provisional row and the first COMPOSE seed consumes it in place.
+    TablePolicy(
+        "shared_import_attempts",
+        "session",
+        "SessionOperationAuthority",
+        operation_authorities=(
+            ("SessionMutationAuthority", frozenset({"delete"})),
+            ("SharedImportAuthority", frozenset({"update"})),
+        ),
+    ),
+    TablePolicy("shared_import_files", "global", "SharedImportAuthority"),
+    TablePolicy(
+        "shared_imports",
+        "global",
+        "SharedImportAuthority",
+        operation_authorities=(("SessionMutationAuthority", frozenset({"update"})),),
+    ),
     TablePolicy("skill_markdown_history", "global", "SkillMarkdownHistoryAuthority"),
     TablePolicy("user_preferences", "global", "UserPreferenceAuthority"),
     TablePolicy("user_secrets", "global", "UserSecretAuthority"),
@@ -263,7 +294,26 @@ _PROTECTED_LOGICAL_TABLES = {
     "web_instances": "web_instances",
 }
 
+_SHARED_IMPORT_PATH = "src/elspeth/web/sessions/shared_imports.py"
+
 _NAMED_AUTHORITY_SYMBOLS: tuple[AuthoritySymbol, ...] = (
+    AuthoritySymbol(_SHARED_IMPORT_PATH, "attach_import_on", "SessionOperationAuthority"),
+    AuthoritySymbol(_SHARED_IMPORT_PATH, "publish_import_on", "SessionMutationAuthority"),
+    AuthoritySymbol(_SHARED_IMPORT_PATH, "_delete_files_on", "SharedImportAuthority"),
+    *(
+        AuthoritySymbol(_SHARED_IMPORT_PATH, f"SessionImportRepository.{method}", "SharedImportAuthority")
+        for method in ("prepare", "accept", "resolve", "_discard_on", "discard_unclaimed", "abandon", "orphans")
+    ),
+    AuthoritySymbol(
+        "src/elspeth/web/sessions/composer_effect_receipts.py",
+        "insert_composer_effect_receipt",
+        "SessionBlobMutationAuthority",
+    ),
+    AuthoritySymbol(
+        "src/elspeth/web/sessions/composer_effect_receipts.py",
+        "_settle_receipt",
+        "SessionComposerMutationAuthority",
+    ),
     AuthoritySymbol(
         "src/elspeth/web/coordination/repository.py",
         "_RepositoryBlobMutations._set_run_output_storage",
@@ -881,11 +931,6 @@ _NAMED_AUTHORITY_SYMBOLS: tuple[AuthoritySymbol, ...] = (
     ),
     AuthoritySymbol(
         "src/elspeth/web/blobs/service.py",
-        "persist_inline_custody_blob_on_connection",
-        "SessionBlobMutationAuthority",
-    ),
-    AuthoritySymbol(
-        "src/elspeth/web/blobs/service.py",
         "BlobServiceImpl._delete_fork_blob_row_locked",
         "SessionBlobMutationAuthority",
     ),
@@ -1137,6 +1182,10 @@ _NAMED_AUTHORITY_SYMBOLS: tuple[AuthoritySymbol, ...] = (
 # Entries here are exact (not prefixes) and may only contain the acquisition;
 # returned, yielded, or forwarded raw connections remain violations.
 _CONTAINED_CONNECTION_AUTHORITIES: tuple[AuthoritySymbol, ...] = (
+    *(
+        AuthoritySymbol(_SHARED_IMPORT_PATH, f"SessionImportRepository.{method}", "SharedImportAuthority")
+        for method in ("prepare", "accept", "resolve", "discard_unclaimed", "abandon", "orphans")
+    ),
     AuthoritySymbol(
         "src/elspeth/web/coordination/auth_session_authority.py",
         "RepositoryAuthSessionAuthority.create",
@@ -1513,6 +1562,117 @@ _CONTAINED_CONNECTION_AUTHORITIES: tuple[AuthoritySymbol, ...] = (
 # This manifest grows only after routing a site through its table-specific
 # typed authority.
 _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
+    # Only the original CREATE and seed transactions may attach and publish.
+    WriterIdentity(
+        _SHARED_IMPORT_PATH, "attach_import_on", "shared_import_attempts", "insert", "24cd5352e4df475d", 1, "SessionOperationAuthority"
+    ),
+    WriterIdentity(
+        _SHARED_IMPORT_PATH, "publish_import_on", "shared_import_attempts", "delete", "6e95e472bcad6539", 1, "SessionMutationAuthority"
+    ),
+    WriterIdentity(_SHARED_IMPORT_PATH, "publish_import_on", "shared_imports", "update", "8ecc1bc9e384fd36", 1, "SessionMutationAuthority"),
+    WriterIdentity(
+        _SHARED_IMPORT_PATH, "_delete_files_on", "shared_import_files", "delete", "a070e1c0b34c6ff9", 1, "SharedImportAuthority"
+    ),
+    WriterIdentity(
+        _SHARED_IMPORT_PATH,
+        "SessionImportRepository._discard_on",
+        "shared_imports",
+        "update",
+        "a09cf3d73887e8dc",
+        1,
+        "SharedImportAuthority",
+    ),
+    WriterIdentity(
+        _SHARED_IMPORT_PATH,
+        "SessionImportRepository.abandon",
+        "shared_import_attempts",
+        "update",
+        "aeb745c918d3fa21",
+        1,
+        "SharedImportAuthority",
+    ),
+    WriterIdentity(
+        _SHARED_IMPORT_PATH, "SessionImportRepository.accept", "shared_imports", "update", "61947da5b3ab29af", 1, "SharedImportAuthority"
+    ),
+    WriterIdentity(
+        _SHARED_IMPORT_PATH,
+        "SessionImportRepository.orphans",
+        "shared_import_attempts",
+        "update",
+        "9e7a14d2e21feaf2",
+        1,
+        "SharedImportAuthority",
+    ),
+    WriterIdentity(
+        _SHARED_IMPORT_PATH,
+        "SessionImportRepository.prepare",
+        "shared_import_files",
+        "insert",
+        "17164e4392c727f2",
+        1,
+        "SharedImportAuthority",
+    ),
+    # The two dialect constructors feed the same conflict-safe statement.
+    WriterIdentity(
+        _SHARED_IMPORT_PATH, "SessionImportRepository.prepare", "shared_imports", "upsert", "99ddccc85521b080", 1, "SharedImportAuthority"
+    ),
+    WriterIdentity(
+        _SHARED_IMPORT_PATH, "SessionImportRepository.prepare", "shared_imports", "upsert", "99ddccc85521b080", 2, "SharedImportAuthority"
+    ),
+    WriterIdentity(
+        _SHARED_IMPORT_PATH,
+        "SessionImportRepository.abandon",
+        "<sessions-write-connection>",
+        "write_connection",
+        "183164e6b348972b",
+        1,
+        "SharedImportAuthority",
+    ),
+    WriterIdentity(
+        _SHARED_IMPORT_PATH,
+        "SessionImportRepository.accept",
+        "<sessions-write-connection>",
+        "write_connection",
+        "9ff357435b3485d7",
+        1,
+        "SharedImportAuthority",
+    ),
+    WriterIdentity(
+        _SHARED_IMPORT_PATH,
+        "SessionImportRepository.discard_unclaimed",
+        "<sessions-write-connection>",
+        "write_connection",
+        "858b39bf3199b443",
+        1,
+        "SharedImportAuthority",
+    ),
+    WriterIdentity(
+        _SHARED_IMPORT_PATH,
+        "SessionImportRepository.orphans",
+        "<sessions-write-connection>",
+        "write_connection",
+        "7efddee0517238ae",
+        1,
+        "SharedImportAuthority",
+    ),
+    WriterIdentity(
+        _SHARED_IMPORT_PATH,
+        "SessionImportRepository.prepare",
+        "<sessions-write-connection>",
+        "write_connection",
+        "e5ed14bf55cc3e52",
+        1,
+        "SharedImportAuthority",
+    ),
+    WriterIdentity(
+        _SHARED_IMPORT_PATH,
+        "SessionImportRepository.resolve",
+        "<sessions-write-connection>",
+        "write_connection",
+        "6a1d894e5d4554db",
+        1,
+        "SharedImportAuthority",
+    ),
     # Prompt review snapshots are appended with interpretation events by the
     # same fenced transaction facet. Approval evidence is appended by the
     # dedicated helper invoked from the card/save session authority flow.
@@ -1527,7 +1687,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="5fad7ea49bddf789",
         ordinal=1,
         authority="SessionInterpretationAuthority",
-        line=1504,
     ),
     WriterIdentity(
         path="src/elspeth/web/sessions/prompt_file_approval.py",
@@ -1537,7 +1696,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="25d067430d78e918",
         ordinal=1,
         authority="SessionInterpretationAuthority",
-        line=302,
     ),
     # A card resolve writes the same approval row shape for every file binding
     # of the card in one pass (the per-binding loop re-resolved the snapshot
@@ -1551,7 +1709,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="77d195e2763385c0",
         ordinal=1,
         authority="SessionInterpretationAuthority",
-        line=433,
     ),
     # An editor save that approves the whole pending surface retires the
     # pending prompt card in the same transaction as the approval row above
@@ -1566,7 +1723,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="c2f3cb9cac30a37c",
         ordinal=1,
         authority="SessionInterpretationAuthority",
-        line=321,
     ),
     # Durable output bytes are reserved and reclaimed by the fenced blob facet.
     WriterIdentity(
@@ -1577,7 +1733,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="eeb24b28f3f2ab1c",
         ordinal=1,
         authority="SessionBlobMutationAuthority",
-        line=2886,
     ),
     WriterIdentity(
         path="src/elspeth/web/coordination/repository.py",
@@ -1587,7 +1742,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="3d723c4f6c791eec",
         ordinal=1,
         authority="SessionBlobMutationAuthority",
-        line=3939,
     ),
     WriterIdentity(
         path="src/elspeth/web/coordination/repository.py",
@@ -1597,7 +1751,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="3d723c4f6c791eec",
         ordinal=1,
         authority="SessionBlobMutationAuthority",
-        line=3941,
     ),
     WriterIdentity(
         path="src/elspeth/web/coordination/repository.py",
@@ -1607,7 +1760,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="8c40ff41aedf8438",
         ordinal=1,
         authority="SessionBlobMutationAuthority",
-        line=4267,
     ),
     WriterIdentity(
         path="src/elspeth/web/coordination/repository.py",
@@ -1617,7 +1769,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="8c40ff41aedf8438",
         ordinal=1,
         authority="SessionBlobMutationAuthority",
-        line=4270,
     ),
     WriterIdentity(
         path="src/elspeth/web/coordination/repository.py",
@@ -1627,7 +1778,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="4cfeafb2df7dcb9d",
         ordinal=1,
         authority="SessionBlobMutationAuthority",
-        line=4275,
     ),
     WriterIdentity(
         path="src/elspeth/web/coordination/auth_session_authority.py",
@@ -1637,7 +1787,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="10eac740e83df33f",
         ordinal=1,
         authority="AuthSessionAuthority",
-        line=39,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -1648,7 +1797,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="10eac740e83df33f",
         ordinal=1,
         authority="AuthSessionAuthority",
-        line=41,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -1659,7 +1807,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="d3630bdbd2842697",
         ordinal=1,
         authority="AuthSessionAuthority",
-        line=69,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -1670,7 +1817,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="0fea2ad9f5760fbc",
         ordinal=1,
         authority="AuthSessionAuthority",
-        line=25,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -1681,7 +1827,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="95ec6423471f1d8d",
         ordinal=1,
         authority="AuthSessionAuthority",
-        line=66,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -1692,7 +1837,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="9b90d82880bb90f1",
         ordinal=1,
         authority="AuthSessionAuthority",
-        line=50,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -1703,7 +1847,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         "d3d44124ea706a23",
         1,
         "SessionComposerMutationAuthority",
-        line=9604,
     ),
     WriterIdentity(
         "src/elspeth/web/sessions/service.py",
@@ -1713,7 +1856,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         "d3d44124ea706a23",
         1,
         "SessionComposerMutationAuthority",
-        line=9615,
     ),
     WriterIdentity(
         "src/elspeth/web/sessions/service.py",
@@ -1723,7 +1865,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         "31d3aae13a5ff8a2",
         1,
         "SessionComposerMutationAuthority",
-        line=9637,
     ),
     WriterIdentity(
         path="src/elspeth/web/sessions/service.py",
@@ -1733,7 +1874,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="15bc250bcfdb1eee",
         ordinal=1,
         authority="SessionComposerMutationAuthority",
-        line=646,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -1741,10 +1881,9 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         symbol="SessionServiceImpl._settle_pipeline_composition_proposal._sync",
         table="proposal_events",
         operation="insert",
-        fingerprint="8ba02e09ad3156f9",
+        fingerprint="63e1ddd365255e3e",
         ordinal=1,
         authority="SessionComposerMutationAuthority",
-        line=4036,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -1752,10 +1891,9 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         symbol="SessionServiceImpl._settle_pipeline_composition_proposal._sync",
         table="composition_proposals",
         operation="update",
-        fingerprint="8ba02e09ad3156f9",
+        fingerprint="63e1ddd365255e3e",
         ordinal=1,
         authority="SessionComposerMutationAuthority",
-        line=4047,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -1766,7 +1904,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="ebfdb28c357d5286",
         ordinal=1,
         authority="SessionComposerMutationAuthority",
-        line=4300,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -1777,7 +1914,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="ceea1c242cbfdb83",
         ordinal=1,
         authority="SessionBlobMutationAuthority",
-        line=4453,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -1788,7 +1924,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="ceea1c242cbfdb83",
         ordinal=2,
         authority="SessionBlobMutationAuthority",
-        line=4496,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -1799,7 +1934,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="ceea1c242cbfdb83",
         ordinal=3,
         authority="SessionBlobMutationAuthority",
-        line=4609,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -1810,7 +1944,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="ceea1c242cbfdb83",
         ordinal=4,
         authority="SessionBlobMutationAuthority",
-        line=4533,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -1821,7 +1954,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="16da07b191192600",
         ordinal=1,
         authority="SessionBlobMutationAuthority",
-        line=4396,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -1832,7 +1964,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="16da07b191192600",
         ordinal=1,
         authority="SessionBlobMutationAuthority",
-        line=4406,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -1843,7 +1974,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="1039c549bf5d962c",
         ordinal=1,
         authority="SessionBlobMutationAuthority",
-        line=4425,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -1854,7 +1984,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="9adc75e8d72e71ad",
         ordinal=1,
         authority="SessionBlobMutationAuthority",
-        line=4428,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -1865,7 +1994,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="726caad0e48b0bcc",
         ordinal=1,
         authority="SessionBlobMutationAuthority",
-        line=1498,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -1876,7 +2004,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="dfb9e7995e5fc483",
         ordinal=1,
         authority="SessionBlobMutationAuthority",
-        line=1500,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -1887,7 +2014,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="9f94f34df90428d1",
         ordinal=1,
         authority="SessionBlobMutationAuthority",
-        line=1471,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -1898,7 +2024,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="69ac6eeb2d6a3bb4",
         ordinal=1,
         authority="SessionBlobMutationAuthority",
-        line=1481,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -1909,7 +2034,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="bb9d60d5e991d99d",
         ordinal=1,
         authority="SessionBlobMutationAuthority",
-        line=1357,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -1920,18 +2044,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="58557289c6621c6c",
         ordinal=1,
         authority="SessionBlobMutationAuthority",
-        line=1393,
-        connection_escape=False,
-    ),
-    WriterIdentity(
-        path="src/elspeth/web/blobs/service.py",
-        symbol="persist_inline_custody_blob_on_connection",
-        table="blobs",
-        operation="update",
-        fingerprint="8269e201d89d7e63",
-        ordinal=1,
-        authority="SessionBlobMutationAuthority",
-        line=2097,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -1939,10 +2051,9 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         symbol="reconcile_inline_custody_publications",
         table="<sessions-write-connection>",
         operation="write_connection",
-        fingerprint="c29cebfe705db1ba",
+        fingerprint="65ffaca70cc2578a",
         ordinal=1,
         authority="SessionBlobMutationAuthority",
-        line=1933,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -1953,7 +2064,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="c569a38e8104cade",
         ordinal=1,
         authority="ApprovalAuthority",
-        line=529,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -1964,7 +2074,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="6fe838fe433f806f",
         ordinal=1,
         authority="ApprovalAuthority",
-        line=551,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -1975,7 +2084,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="c28afff08b74f188",
         ordinal=1,
         authority="ApprovalAuthority",
-        line=539,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -1986,7 +2094,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="2faba18c5b689ec7",
         ordinal=1,
         authority="ApprovalAuthority",
-        line=643,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -1997,7 +2104,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="5b088eab323c8df5",
         ordinal=1,
         authority="ApprovalAuthority",
-        line=479,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -2008,7 +2114,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="9cfb13353c200db5",
         ordinal=1,
         authority="ApprovalAuthority",
-        line=595,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -2019,7 +2124,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="ac140b482c767c7b",
         ordinal=1,
         authority="ApprovalAuthority",
-        line=438,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -2030,7 +2134,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="00ddaa61c4eab21b",
         ordinal=1,
         authority="IdentityApprovalLifecycleAuthority",
-        line=24,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -2041,7 +2144,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="46877d2158c95014",
         ordinal=1,
         authority="AuditAccessLogAuthority",
-        line=119,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -2052,7 +2154,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="cc5cb2bc63256a4b",
         ordinal=1,
         authority="AuditAccessLogAuthority",
-        line=251,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -2060,10 +2161,9 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         symbol="ComposerAsyncOperationAuthority._settle_recovery",
         table="composer_async_operations",
         operation="update",
-        fingerprint="15db5cd1d6005cfa",
+        fingerprint="136140e43645048a",
         ordinal=1,
         authority="ComposerAsyncOperationAuthority",
-        line=858,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -2071,10 +2171,9 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         symbol="ComposerAsyncOperationAuthority._settle_recovery",
         table="session_operation_fences",
         operation="update",
-        fingerprint="15db5cd1d6005cfa",
+        fingerprint="136140e43645048a",
         ordinal=1,
         authority="ComposerAsyncOperationAuthority",
-        line=869,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -2082,10 +2181,9 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         symbol="ComposerAsyncOperationAuthority.admit",
         table="composer_async_operations",
         operation="insert",
-        fingerprint="661322c7334a6826",
+        fingerprint="9140d8145e7bda08",
         ordinal=1,
         authority="ComposerAsyncOperationAuthority",
-        line=391,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -2093,10 +2191,9 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         symbol="ComposerAsyncOperationAuthority.claim_next",
         table="<sessions-write-connection>",
         operation="write_connection",
-        fingerprint="d850e84e8bd07ac3",
+        fingerprint="6883b685aed6fd52",
         ordinal=1,
         authority="ComposerAsyncOperationAuthority",
-        line=499,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -2104,10 +2201,9 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         symbol="ComposerAsyncOperationAuthority.claim_next",
         table="composer_async_operations",
         operation="update",
-        fingerprint="f30e3938a134ee32",
+        fingerprint="1df63f3b047f4192",
         ordinal=1,
         authority="ComposerAsyncOperationAuthority",
-        line=531,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -2118,7 +2214,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="a877c067c7fb9b34",
         ordinal=1,
         authority="ComposerAsyncOperationAuthority",
-        line=583,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -2129,7 +2224,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="fa1b54bc87c1e912",
         ordinal=1,
         authority="ComposerAsyncOperationAuthority",
-        line=562,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -2137,10 +2231,9 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         symbol="ComposerAsyncOperationAuthority.request_cancel",
         table="composer_async_operations",
         operation="update",
-        fingerprint="f46c53eaff5fb60a",
+        fingerprint="60c9ab44b86b86d6",
         ordinal=1,
         authority="ComposerAsyncOperationAuthority",
-        line=609,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -2151,7 +2244,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="58fbd65151c6c9c8",
         ordinal=1,
         authority="ComposerAsyncOperationAuthority",
-        line=663,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -2162,7 +2254,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="2cea0ab45c22d2ef",
         ordinal=1,
         authority="ComposerAsyncOperationAuthority",
-        line=1178,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -2173,7 +2264,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="b503d2bcd2964b30",
         ordinal=1,
         authority="ComposerAsyncOperationAuthority",
-        line=1218,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -2184,7 +2274,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="8e3ef4dcb4d93f6d",
         ordinal=1,
         authority="ComposerAsyncOperationAuthority",
-        line=944,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -2195,7 +2284,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="c4b9af12f44388dc",
         ordinal=1,
         authority="SessionComposerProgressAuthority",
-        line=167,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -2206,7 +2294,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="bc6ecdb154a02b26",
         ordinal=1,
         authority="SessionComposerProgressAuthority",
-        line=174,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -2217,7 +2304,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="4802538f313140d8",
         ordinal=1,
         authority="SessionComposerProgressAuthority",
-        line=320,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -2228,7 +2314,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="272a0310bf8229fd",
         ordinal=1,
         authority="SessionComposerProgressAuthority",
-        line=338,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -2239,7 +2324,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="272a0310bf8229fd",
         ordinal=1,
         authority="SessionComposerProgressAuthority",
-        line=341,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -2250,7 +2334,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="dc83506c2259ff2a",
         ordinal=1,
         authority="SessionComposerProgressAuthority",
-        line=194,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -2261,7 +2344,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="a349f2d62d766362",
         ordinal=1,
         authority="SessionComposerProgressAuthority",
-        line=212,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -2272,7 +2354,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="5a29bcfa540fb6e5",
         ordinal=1,
         authority="SessionComposerProgressAuthority",
-        line=244,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -2283,7 +2364,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="5a29bcfa540fb6e5",
         ordinal=1,
         authority="SessionComposerProgressAuthority",
-        line=273,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -2294,7 +2374,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="0560bd960d5f864d",
         ordinal=1,
         authority="SessionComposerProgressAuthority",
-        line=498,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -2305,7 +2384,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="c06c9530fe996a68",
         ordinal=1,
         authority="SessionComposerProgressAuthority",
-        line=511,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -2316,7 +2394,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="49b50c96c1b65cdd",
         ordinal=1,
         authority="SessionComposerProgressAuthority",
-        line=307,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -2327,7 +2404,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="32511df076237e41",
         ordinal=1,
         authority="SessionComposerProgressAuthority",
-        line=310,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -2338,7 +2414,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="faab8cb7b7dbf7bc",
         ordinal=1,
         authority="SessionComposerProgressAuthority",
-        line=284,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -2349,7 +2424,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="99fca7056f3d3886",
         ordinal=1,
         authority="SessionComposerProgressAuthority",
-        line=291,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -2360,7 +2434,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="ba2d11b4e2ca2927",
         ordinal=1,
         authority="SessionComposerProgressAuthority",
-        line=364,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -2371,7 +2444,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="1ddf3a39508b66ea",
         ordinal=1,
         authority="SessionComposerProgressAuthority",
-        line=385,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -2382,7 +2454,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="5ef4f434b5f9bc83",
         ordinal=1,
         authority="SessionComposerProgressAuthority",
-        line=400,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -2393,7 +2464,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="3ce1fd0f18f5a71e",
         ordinal=1,
         authority="SessionComposerProgressAuthority",
-        line=428,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -2404,7 +2474,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="3ce1fd0f18f5a71e",
         ordinal=1,
         authority="SessionComposerProgressAuthority",
-        line=430,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -2415,7 +2484,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="7c1f93ebc3809d59",
         ordinal=1,
         authority="IdentityAuthority",
-        line=1740,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -2426,7 +2494,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="e310fc6b719eca5c",
         ordinal=1,
         authority="IdentityAuthority",
-        line=1752,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -2437,7 +2504,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="e310fc6b719eca5c",
         ordinal=1,
         authority="IdentityAuthority",
-        line=1920,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -2448,7 +2514,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="e310fc6b719eca5c",
         ordinal=2,
         authority="IdentityAuthority",
-        line=1983,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -2459,7 +2524,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="e310fc6b719eca5c",
         ordinal=3,
         authority="IdentityAuthority",
-        line=1994,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -2470,7 +2534,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="e310fc6b719eca5c",
         ordinal=4,
         authority="IdentityAuthority",
-        line=2065,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -2481,7 +2544,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="e310fc6b719eca5c",
         ordinal=5,
         authority="IdentityAuthority",
-        line=2100,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -2492,7 +2554,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="e310fc6b719eca5c",
         ordinal=1,
         authority="IdentityAuthority",
-        line=1765,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -2503,7 +2564,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="53f8d5060a8ccd59",
         ordinal=1,
         authority="IdentityAuthority",
-        line=2642,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -2514,7 +2574,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="86b807ed9282c11d",
         ordinal=1,
         authority="IdentityAuthority",
-        line=2685,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -2525,7 +2584,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="86b807ed9282c11d",
         ordinal=1,
         authority="IdentityAuthority",
-        line=2735,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -2536,7 +2594,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="86b807ed9282c11d",
         ordinal=1,
         authority="IdentityAuthority",
-        line=2724,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -2547,7 +2604,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="86b807ed9282c11d",
         ordinal=1,
         authority="IdentityAuthority",
-        line=2758,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -2558,7 +2614,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="17aa7612712d5a10",
         ordinal=1,
         authority="IdentityAuthority",
-        line=3201,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -2569,7 +2624,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="308ebe493f3f0ef5",
         ordinal=1,
         authority="IdentityAuthority",
-        line=3250,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -2580,7 +2634,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="e22f80664b9d4f29",
         ordinal=1,
         authority="IdentityAuthority",
-        line=2305,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -2591,7 +2644,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="be987c75034cf706",
         ordinal=1,
         authority="IdentityAuthority",
-        line=2328,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -2602,7 +2654,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="be987c75034cf706",
         ordinal=1,
         authority="IdentityAuthority",
-        line=2346,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -2613,7 +2664,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="be987c75034cf706",
         ordinal=1,
         authority="IdentityAuthority",
-        line=2400,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -2624,7 +2674,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="be987c75034cf706",
         ordinal=1,
         authority="IdentityAuthority",
-        line=2389,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -2635,7 +2684,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="be987c75034cf706",
         ordinal=1,
         authority="IdentityAuthority",
-        line=2420,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -2646,7 +2694,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="b9b81285d027489a",
         ordinal=1,
         authority="IdentityAuthority",
-        line=2867,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -2657,7 +2704,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="ce8d337f1991d92c",
         ordinal=1,
         authority="IdentityAuthority",
-        line=2886,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -2668,7 +2714,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="ce8d337f1991d92c",
         ordinal=1,
         authority="IdentityAuthority",
-        line=2900,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -2679,7 +2724,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="3bfbd936fadf40f1",
         ordinal=1,
         authority="IdentityAuthority",
-        line=2788,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -2690,7 +2734,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="dcb7f41f12737477",
         ordinal=1,
         authority="IdentityAuthority",
-        line=2820,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -2701,7 +2744,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="dcb7f41f12737477",
         ordinal=2,
         authority="IdentityAuthority",
-        line=2833,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -2712,7 +2754,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="5639ad7e37ba32f5",
         ordinal=1,
         authority="IdentityAuthority",
-        line=3029,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -2723,7 +2764,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="ba48d06fed21b349",
         ordinal=1,
         authority="IdentityAuthority",
-        line=3110,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -2734,7 +2774,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="ba48d06fed21b349",
         ordinal=1,
         authority="IdentityAuthority",
-        line=3100,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -2745,7 +2784,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="e3d77322605549e8",
         ordinal=1,
         authority="IdentityAuthority",
-        line=2949,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -2756,7 +2794,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="721ceaad9603c7ab",
         ordinal=1,
         authority="IdentityAuthority",
-        line=2996,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -2767,7 +2804,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="721ceaad9603c7ab",
         ordinal=1,
         authority="IdentityAuthority",
-        line=2986,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -2778,7 +2814,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="5714529637b0f42e",
         ordinal=1,
         authority="IdentityAuthority",
-        line=2543,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -2789,7 +2824,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="9411154a76ad29ef",
         ordinal=1,
         authority="IdentityAuthority",
-        line=2553,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -2800,7 +2834,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="9411154a76ad29ef",
         ordinal=1,
         authority="IdentityAuthority",
-        line=2587,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -2811,7 +2844,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="9411154a76ad29ef",
         ordinal=1,
         authority="IdentityAuthority",
-        line=2597,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -2822,7 +2854,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="ddc16a55f28dc84f",
         ordinal=1,
         authority="IdentityAuthority",
-        line=3335,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -2833,7 +2864,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="49747f53f62640c7",
         ordinal=1,
         authority="IdentityAuthority",
-        line=3355,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -2844,7 +2874,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="50404ff4df6a1bbd",
         ordinal=1,
         authority="IdentityAuthority",
-        line=2226,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -2855,7 +2884,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="7f18a0be324079ac",
         ordinal=1,
         authority="IdentityAuthority",
-        line=2242,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -2866,7 +2894,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="cadd8f3c38da33a4",
         ordinal=1,
         authority="IdentityAuthority",
-        line=3286,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -2877,7 +2904,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="5f5d22dec256fa12",
         ordinal=1,
         authority="IdentityAuthority",
-        line=3299,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -2888,7 +2914,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="3f69dcd3712320a1",
         ordinal=1,
         authority="IdentityAuthority",
-        line=3134,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -2899,7 +2924,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="3fbfb33d729d5c9d",
         ordinal=1,
         authority="IdentityAuthority",
-        line=3156,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -2910,7 +2934,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="c4c60b6243740912",
         ordinal=1,
         authority="LibraryAuthority",
-        line=411,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -2921,7 +2944,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="63f7e34f83c9ffcf",
         ordinal=1,
         authority="LibraryAuthority",
-        line=423,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -2932,7 +2954,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="71688a4b4a19098c",
         ordinal=1,
         authority="LibraryAuthority",
-        line=483,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -2943,7 +2964,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="c558171359798dcd",
         ordinal=1,
         authority="LibraryAuthority",
-        line=495,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -2954,7 +2974,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="af51bf4ee299ba3a",
         ordinal=1,
         authority="LibraryAuthority",
-        line=374,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -2965,7 +2984,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="52549f3f8509d8af",
         ordinal=1,
         authority="LibraryAuthority",
-        line=385,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -2976,7 +2994,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="3d11236ebd84f79c",
         ordinal=1,
         authority="LibraryAuthority",
-        line=524,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -2987,7 +3004,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="dd0f0638fced233b",
         ordinal=1,
         authority="LibraryAuthority",
-        line=536,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -2998,7 +3014,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="63c53d6e378cca97",
         ordinal=1,
         authority="LibraryAuthority",
-        line=447,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -3009,7 +3024,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="0884f0f1ab16471a",
         ordinal=1,
         authority="LibraryAuthority",
-        line=459,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -3020,7 +3034,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="a47e3378270afb37",
         ordinal=1,
         authority="WebInstanceMembershipAuthority",
-        line=286,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -3031,7 +3044,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="e6c0ef953cf62cb0",
         ordinal=1,
         authority="WebInstanceMembershipAuthority",
-        line=289,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -3042,7 +3054,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="533c1b25ffa1ee1e",
         ordinal=1,
         authority="WebInstanceMembershipAuthority",
-        line=264,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -3053,7 +3064,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="4a57c6b416e7ec0c",
         ordinal=1,
         authority="WebInstanceMembershipAuthority",
-        line=267,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -3064,7 +3074,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="98cbb1797485b7df",
         ordinal=1,
         authority="WebInstanceMembershipAuthority",
-        line=219,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -3075,7 +3084,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="d1c75b36e93fe17d",
         ordinal=1,
         authority="WebInstanceMembershipAuthority",
-        line=241,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -3086,7 +3094,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="d1c75b36e93fe17d",
         ordinal=1,
         authority="WebInstanceMembershipAuthority",
-        line=247,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -3097,7 +3104,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="2012cb1c65850228",
         ordinal=1,
         authority="WebInstanceMembershipAuthority",
-        line=308,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -3108,7 +3114,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="269c851ff2ba0f82",
         ordinal=1,
         authority="WebInstanceMembershipAuthority",
-        line=311,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -3119,7 +3124,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="0f7437b34c5461ed",
         ordinal=1,
         authority="QuotaAuthority",
-        line=181,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -3130,7 +3134,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="00b0b61322fe7af1",
         ordinal=1,
         authority="QuotaAuthority",
-        line=383,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -3141,7 +3144,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="a78f71b01aa1d2d2",
         ordinal=1,
         authority="QuotaAuthority",
-        line=368,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -3149,10 +3151,9 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         symbol="record_token_usage_on_connection",
         table="token_usage_ledger",
         operation="insert",
-        fingerprint="4ef5987a855f75de",
+        fingerprint="2faad7e40ef7977d",
         ordinal=1,
         authority="QuotaAuthority",
-        line=595,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -3163,7 +3164,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="1463fd51b854c37f",
         ordinal=1,
         authority="QuotaAuthority",
-        line=254,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -3174,7 +3174,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="8c9956b9782cefa0",
         ordinal=1,
         authority="QuotaAuthority",
-        line=239,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -3185,7 +3184,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="10050ea6a0b8cacb",
         ordinal=1,
         authority="QuotaAuthority",
-        line=417,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -3196,7 +3194,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="1c4250a90b02c127",
         ordinal=1,
         authority="QuotaAuthority",
-        line=359,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -3207,7 +3204,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="7354b624f4237487",
         ordinal=1,
         authority="QuotaAuthority",
-        line=355,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -3218,7 +3214,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="dceb76e38470da07",
         ordinal=1,
         authority="QuotaAuthority",
-        line=397,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -3229,7 +3224,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="8ab45ac2d5d5ca4a",
         ordinal=1,
         authority="QuotaAuthority",
-        line=251,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -3240,7 +3234,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="f1b6d455ae9ee9e2",
         ordinal=1,
         authority="QuotaAuthority",
-        line=225,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -3251,7 +3244,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="312e6193316eb448",
         ordinal=1,
         authority="QuotaAuthority",
-        line=294,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -3262,7 +3254,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="87be625dc78e1268",
         ordinal=1,
         authority="RateLimitAuthority",
-        line=74,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -3273,7 +3264,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="f6fd4ec9f5000035",
         ordinal=1,
         authority="RateLimitAuthority",
-        line=87,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -3284,7 +3274,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="4d88ce2c96fd9487",
         ordinal=1,
         authority="RateLimitAuthority",
-        line=93,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -3295,7 +3284,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="fe14e176d18e862c",
         ordinal=1,
         authority="RateLimitAuthority",
-        line=153,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -3306,7 +3294,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="e0c929d753b99606",
         ordinal=1,
         authority="RateLimitAuthority",
-        line=113,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -3317,7 +3304,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="e0c929d753b99606",
         ordinal=2,
         authority="RateLimitAuthority",
-        line=113,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -3328,7 +3314,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="5d8368403315e63c",
         ordinal=1,
         authority="RateLimitAuthority",
-        line=137,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -3339,7 +3324,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="19c945ecf80fee01",
         ordinal=1,
         authority="RateLimitAuthority",
-        line=150,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -3350,7 +3334,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="b3fcd50e04854888",
         ordinal=1,
         authority="SessionForkChildMutations",
-        line=4655,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -3361,7 +3344,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="a20e7856361bd56b",
         ordinal=1,
         authority="SessionForkChildMutations",
-        line=4602,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -3372,7 +3354,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="93116a46895f86ed",
         ordinal=1,
         authority="SessionForkParentReceiptMutations",
-        line=4784,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -3383,7 +3364,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="d8e2ea36cf4bd35c",
         ordinal=1,
         authority="SessionBlobMutationAuthority",
-        line=4079,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -3394,7 +3374,26 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="8c66fbb679cf7fa3",
         ordinal=1,
         authority="SessionBlobMutationAuthority",
-        line=3573,
+        connection_escape=False,
+    ),
+    WriterIdentity(
+        path="src/elspeth/web/sessions/composer_effect_receipts.py",
+        symbol="insert_composer_effect_receipt",
+        table="composer_tool_effect_receipts",
+        operation="insert",
+        fingerprint="5de2930023b7a9a4",
+        ordinal=1,
+        authority="SessionBlobMutationAuthority",
+        connection_escape=False,
+    ),
+    WriterIdentity(
+        path="src/elspeth/web/sessions/composer_effect_receipts.py",
+        symbol="_settle_receipt",
+        table="composer_tool_effect_receipts",
+        operation="update",
+        fingerprint="347079896678dc5d",
+        ordinal=1,
+        authority="SessionComposerMutationAuthority",
         connection_escape=False,
     ),
     WriterIdentity(
@@ -3405,7 +3404,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="4f9e61b1cf7247b0",
         ordinal=1,
         authority="SessionBlobMutationAuthority",
-        line=3978,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -3416,7 +3414,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="75415f0d12b7a661",
         ordinal=1,
         authority="SessionBlobMutationAuthority",
-        line=2947,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -3427,7 +3424,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="32bd4fca1428b085",
         ordinal=1,
         authority="SessionBlobMutationAuthority",
-        line=3891,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -3438,7 +3434,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="87f41b9adb5c8772",
         ordinal=1,
         authority="SessionBlobMutationAuthority",
-        line=3898,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -3449,7 +3444,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="2ecd759927d60392",
         ordinal=1,
         authority="SessionBlobMutationAuthority",
-        line=2851,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -3463,7 +3457,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="5bc8446e966cea72",
         ordinal=1,
         authority="SessionBlobMutationAuthority",
-        line=2859,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -3474,7 +3467,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="0e357be387ddc260",
         ordinal=1,
         authority="SessionBlobMutationAuthority",
-        line=3274,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -3485,7 +3477,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="d2eb84d546dbcdd2",
         ordinal=1,
         authority="SessionBlobMutationAuthority",
-        line=3050,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -3496,7 +3487,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="4c42110eaa7c5994",
         ordinal=1,
         authority="SessionBlobMutationAuthority",
-        line=4447,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -3507,7 +3497,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="05fd90838bf9a030",
         ordinal=1,
         authority="SessionBlobMutationAuthority",
-        line=4003,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -3518,7 +3507,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="afe03ed89b5a16c7",
         ordinal=1,
         authority="SessionBlobMutationAuthority",
-        line=3850,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -3526,10 +3514,9 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         symbol="_RepositoryBlobMutations.mark_blob_ready",
         table="blobs",
         operation="update",
-        fingerprint="3fd8ace829dbb08b",
+        fingerprint="1461043426c5e503",
         ordinal=1,
         authority="SessionBlobMutationAuthority",
-        line=3245,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -3540,7 +3527,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="6128417bd9a69f02",
         ordinal=1,
         authority="SessionBlobMutationAuthority",
-        line=2804,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -3551,7 +3537,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="f7b3307ef1e90c89",
         ordinal=1,
         authority="SessionBlobMutationAuthority",
-        line=4364,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -3562,7 +3547,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="a2e525368ada9268",
         ordinal=1,
         authority="SessionBlobMutationAuthority",
-        line=4336,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -3573,7 +3557,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="850298970c19565f",
         ordinal=1,
         authority="SessionBlobMutationAuthority",
-        line=3700,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -3584,7 +3567,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="bca2ee74a8a93022",
         ordinal=1,
         authority="SessionBlobMutationAuthority",
-        line=2741,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -3595,7 +3577,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="d112eae374c9b904",
         ordinal=1,
         authority="SessionBlobMutationAuthority",
-        line=3167,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -3606,7 +3587,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="d4eba14bc84728e8",
         ordinal=1,
         authority="SessionBlobMutationAuthority",
-        line=3120,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -3617,7 +3597,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="c997a216a1a51351",
         ordinal=1,
         authority="SessionBlobMutationAuthority",
-        line=2966,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -3628,7 +3607,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="d22b3792b721f8ac",
         ordinal=1,
         authority="SessionBlobMutationAuthority",
-        line=3341,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -3639,7 +3617,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="2f1a2d64948bf4b7",
         ordinal=1,
         authority="SessionBlobMutationAuthority",
-        line=3801,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -3650,7 +3627,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="4f9e61b1cf7247b0",
         ordinal=1,
         authority="SessionBlobMutationAuthority",
-        line=3960,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -3661,7 +3637,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="75415f0d12b7a661",
         ordinal=1,
         authority="SessionBlobMutationAuthority",
-        line=2927,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -3669,10 +3644,9 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         symbol="_RepositoryComposerCompletionMutations.mark_ready_for_review",
         table="composer_completion_events",
         operation="insert",
-        fingerprint="b0eb63d6e0d9027b",
+        fingerprint="45214a89d1381aa7",
         ordinal=1,
         authority="SessionComposerMutationAuthority",
-        line=6541,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -3683,7 +3657,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="2e42be4b632cb581",
         ordinal=1,
         authority="SessionComposerMutationAuthority",
-        line=6565,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -3694,7 +3667,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="ac69541fd42b27b5",
         ordinal=1,
         authority="SessionMutationAuthority",
-        line=923,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -3705,7 +3677,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="41c9e2e9e0ed6283",
         ordinal=1,
         authority="SessionInterpretationAuthority",
-        line=1534,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -3716,7 +3687,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="0a4fa2d4c69e1069",
         ordinal=1,
         authority="SessionInterpretationAuthority",
-        line=1447,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -3727,7 +3697,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="146bbcd39bedce3b",
         ordinal=1,
         authority="SessionInterpretationAuthority",
-        line=1475,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -3738,7 +3707,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="b62dec99662793d2",
         ordinal=1,
         authority="SessionInterpretationAuthority",
-        line=1357,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -3746,10 +3714,9 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         symbol="_RepositoryInterpretationMutations.record_auto_interpreted_no_surfaces_event",
         table="interpretation_events",
         operation="insert",
-        fingerprint="9cb6f5b7f0c9310b",
+        fingerprint="0578878244e5cbff",
         ordinal=1,
         authority="SessionInterpretationAuthority",
-        line=1669,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -3760,7 +3727,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="b12fb9db66a3bddd",
         ordinal=1,
         authority="SessionInterpretationAuthority",
-        line=1610,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -3771,7 +3737,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="3966641511f4795d",
         ordinal=1,
         authority="SessionInterpretationAuthority",
-        line=1638,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -3782,7 +3747,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="569666d773a0b112",
         ordinal=1,
         authority="SessionInterpretationAuthority",
-        line=1727,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -3793,7 +3757,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="5009526a773c2d16",
         ordinal=1,
         authority="SessionRunMutationAuthority",
-        line=2252,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -3804,7 +3767,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="ab417310ef40b484",
         ordinal=1,
         authority="SessionRunMutationAuthority",
-        line=1928,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -3815,7 +3777,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="46b7dd19a3e250fc",
         ordinal=1,
         authority="SessionRunMutationAuthority",
-        line=1850,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -3826,7 +3787,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="6e3fcabf86bb6ffa",
         ordinal=1,
         authority="SessionRunMutationAuthority",
-        line=1833,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -3837,7 +3797,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="46b7dd19a3e250fc",
         ordinal=1,
         authority="SessionRunMutationAuthority",
-        line=1854,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -3848,7 +3807,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="805f241af46f7918",
         ordinal=1,
         authority="SessionRunMutationAuthority",
-        line=1981,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -3859,7 +3817,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="6613984de3a26bff",
         ordinal=1,
         authority="SessionRunMutationAuthority",
-        line=2001,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -3870,7 +3827,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="30a302f7df7eaa82",
         ordinal=1,
         authority="SessionRunMutationAuthority",
-        line=2027,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -3881,7 +3837,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="689b6fe5868d4901",
         ordinal=1,
         authority="SessionRunMutationAuthority",
-        line=2054,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -3892,7 +3847,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="5778a131f8816b22",
         ordinal=1,
         authority="SessionRunMutationAuthority",
-        line=2092,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -3903,7 +3857,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="911ff034cb757589",
         ordinal=1,
         authority="SessionRunMutationAuthority",
-        line=1955,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -3914,7 +3867,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="f926157e24accee8",
         ordinal=1,
         authority="SessionRunMutationAuthority",
-        line=2153,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -3925,7 +3877,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="2aec308084effcf4",
         ordinal=1,
         authority="SessionMutationAuthority",
-        line=868,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -3936,7 +3887,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="44e58336446946af",
         ordinal=1,
         authority="SessionMutationAuthority",
-        line=684,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -3947,7 +3897,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="e0386cbdb277f0b0",
         ordinal=1,
         authority="SessionMutationAuthority",
-        line=719,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -3958,7 +3907,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="016ef4c50b5e5390",
         ordinal=1,
         authority="SessionMutationAuthority",
-        line=658,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -3969,7 +3917,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="feed562da5394634",
         ordinal=1,
         authority="SessionMutationAuthority",
-        line=753,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -3980,7 +3927,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="8761973a8a40c2d8",
         ordinal=1,
         authority="SessionOperationAuthority",
-        line=5491,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -3991,7 +3937,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="8761973a8a40c2d8",
         ordinal=1,
         authority="SessionOperationAuthority",
-        line=5499,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -4002,7 +3947,19 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="4ad5425d08f127f8",
         ordinal=1,
         authority="SessionOperationAuthority",
-        line=5369,
+        connection_escape=False,
+    ),
+    # An identified acquisition that is sent again extends the row its own
+    # first try wrote: same session, same operation id and lease token, still
+    # unreleased. It writes under the same session lock as the update above.
+    WriterIdentity(
+        path="src/elspeth/web/coordination/repository.py",
+        symbol="_SessionOperationAuthorityRepository._advance_exclusive_fence_on_connection",
+        table="session_operation_fences",
+        operation="update",
+        fingerprint="8889a2887523c832",
+        ordinal=1,
+        authority="SessionOperationAuthority",
         connection_escape=False,
     ),
     WriterIdentity(
@@ -4013,7 +3970,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="ff923dcba8b3e8e7",
         ordinal=1,
         authority="SessionOperationAuthority",
-        line=5624,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -4024,7 +3980,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="d5ab9aa3497d191a",
         ordinal=1,
         authority="SessionOperationAuthority",
-        line=6027,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -4035,7 +3990,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="7326f9c03db2a1c7",
         ordinal=1,
         authority="SessionOperationAuthority",
-        line=6041,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -4046,7 +4000,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="b964b22650d92b97",
         ordinal=1,
         authority="SessionOperationAuthority",
-        line=6012,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -4057,7 +4010,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="988ac755147ef9bc",
         ordinal=1,
         authority="SessionOperationAuthority",
-        line=6102,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -4068,7 +4020,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="66cc108182d86009",
         ordinal=1,
         authority="SessionOperationAuthority",
-        line=6319,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -4076,10 +4027,9 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         symbol="_SessionOperationAuthorityRepository.create_session_with_initial_fence",
         table="session_operation_fences",
         operation="insert",
-        fingerprint="0bc7f0fc2442fe51",
+        fingerprint="357b09ec6028268b",
         ordinal=1,
         authority="SessionOperationAuthority",
-        line=5245,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -4087,10 +4037,9 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         symbol="_SessionOperationAuthorityRepository.create_session_with_initial_fence",
         table="session_operation_fences",
         operation="update",
-        fingerprint="0bc7f0fc2442fe51",
+        fingerprint="357b09ec6028268b",
         ordinal=1,
         authority="SessionOperationAuthority",
-        line=5259,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -4098,10 +4047,9 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         symbol="_SessionOperationAuthorityRepository.create_session_with_initial_fence",
         table="sessions",
         operation="insert",
-        fingerprint="0bc7f0fc2442fe51",
+        fingerprint="357b09ec6028268b",
         ordinal=1,
         authority="SessionOperationAuthority",
-        line=5235,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -4112,7 +4060,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="7b84539400c1c53a",
         ordinal=1,
         authority="SessionOperationAuthority",
-        line=6148,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -4123,7 +4070,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="bafc06df8fd8905b",
         ordinal=1,
         authority="SessionOperationAuthority",
-        line=6253,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -4134,7 +4080,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="bafc06df8fd8905b",
         ordinal=1,
         authority="SessionOperationAuthority",
-        line=6243,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -4145,7 +4090,19 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="5d0580cd991d5963",
         ordinal=1,
         authority="SessionOperationAuthority",
-        line=6286,
+        connection_escape=False,
+    ),
+    # The first step of a recovery pass: the release of one run's lease row
+    # of this server that has run out, compared by operation, token and epoch
+    # under its session's lock.
+    WriterIdentity(
+        path="src/elspeth/web/coordination/repository.py",
+        symbol="_SessionOperationAuthorityRepository.release_ended_run_leases",
+        table="session_operation_fences",
+        operation="update",
+        fingerprint="9105974c9eba065c",
+        ordinal=1,
+        authority="SessionOperationAuthority",
         connection_escape=False,
     ),
     WriterIdentity(
@@ -4156,7 +4113,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="d41bbaef242667cd",
         ordinal=1,
         authority="SessionOperationAuthority",
-        line=5703,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -4167,7 +4123,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="d41bbaef242667cd",
         ordinal=1,
         authority="SessionOperationAuthority",
-        line=5690,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -4178,7 +4133,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="a39578b8580ab49c",
         ordinal=1,
         authority="SessionOperationAuthority",
-        line=5807,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -4189,7 +4143,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="e492fa20d6a8dfab",
         ordinal=1,
         authority="ReviewAuthority",
-        line=450,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -4200,7 +4153,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="b8e70db5d58e2f72",
         ordinal=1,
         authority="ReviewAuthority",
-        line=471,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -4211,7 +4163,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="ffde8034e3e99c0e",
         ordinal=1,
         authority="ReviewAuthority",
-        line=403,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -4222,7 +4173,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="6bb6cfab0cd78339",
         ordinal=1,
         authority="ReviewAuthority",
-        line=413,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -4233,7 +4183,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="b13fd4250983dc81",
         ordinal=1,
         authority="ReviewAuthority",
-        line=365,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -4244,7 +4193,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="4ccf4c6401042ca7",
         ordinal=1,
         authority="ReviewAuthority",
-        line=385,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -4255,7 +4203,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="dfe4849b8e30c8ee",
         ordinal=1,
         authority="RunCancellationAuthority",
-        line=88,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -4266,7 +4213,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="dfe4849b8e30c8ee",
         ordinal=1,
         authority="RunCancellationAuthority",
-        line=72,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -4277,7 +4223,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="dfe4849b8e30c8ee",
         ordinal=1,
         authority="RunCancellationAuthority",
-        line=60,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -4285,10 +4230,9 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         symbol="RepositoryRunDiagnosticsAuditAuthority.append_audit_messages",
         table="chat_messages",
         operation="insert",
-        fingerprint="92ca8bf5ed23f242",
+        fingerprint="f7b1a0f711a9c5ab",
         ordinal=1,
         authority="RunDiagnosticsAuditMutationAuthority",
-        line=169,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -4296,10 +4240,9 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         symbol="RepositoryRunDiagnosticsAuditAuthority.append_audit_messages",
         table="sessions",
         operation="update",
-        fingerprint="92ca8bf5ed23f242",
+        fingerprint="f7b1a0f711a9c5ab",
         ordinal=1,
         authority="RunDiagnosticsAuditMutationAuthority",
-        line=192,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -4310,7 +4253,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="d0201318f8fb5abf",
         ordinal=1,
         authority="GlobalRunRecoveryAuthority",
-        line=204,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -4321,7 +4263,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="39fa7162805bc149",
         ordinal=1,
         authority="GlobalRunRecoveryAuthority",
-        line=219,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -4332,7 +4273,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="22158e810234d589",
         ordinal=1,
         authority="GlobalRunRecoveryAuthority",
-        line=263,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -4343,7 +4283,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="ad4dba99faef80aa",
         ordinal=1,
         authority="GlobalRunRecoveryAuthority",
-        line=256,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -4354,7 +4293,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="cb2014f436e30ee8",
         ordinal=1,
         authority="GlobalRunRecoveryAuthority",
-        line=287,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -4365,7 +4303,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="2f5970706a950c82",
         ordinal=1,
         authority="RunStartPermitAuthority",
-        line=118,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -4376,7 +4313,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="2f5970706a950c82",
         ordinal=2,
         authority="RunStartPermitAuthority",
-        line=129,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -4387,7 +4323,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="2f5970706a950c82",
         ordinal=1,
         authority="RunStartPermitAuthority",
-        line=137,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -4398,7 +4333,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="5ca949fbdbbc2acc",
         ordinal=1,
         authority="RunStartPermitAuthority",
-        line=46,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -4409,7 +4343,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="6e53f9d56ee85506",
         ordinal=1,
         authority="RunStartPermitAuthority",
-        line=203,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -4420,7 +4353,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="6e53f9d56ee85506",
         ordinal=1,
         authority="RunStartPermitAuthority",
-        line=216,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -4431,7 +4363,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="a062388a6f53ecd5",
         ordinal=1,
         authority="SessionWebsocketTicketAuthority",
-        line=120,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -4442,7 +4373,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="06fcc042373bbee0",
         ordinal=1,
         authority="SessionWebsocketTicketAuthority",
-        line=152,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -4453,7 +4383,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="d345ab8c70c33ee3",
         ordinal=1,
         authority="SessionWebsocketTicketAuthority",
-        line=48,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -4464,7 +4393,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="6f3538a7ef19fc52",
         ordinal=1,
         authority="SessionWebsocketTicketAuthority",
-        line=97,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -4475,7 +4403,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="6f3538a7ef19fc52",
         ordinal=1,
         authority="SessionWebsocketTicketAuthority",
-        line=101,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -4486,7 +4413,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="dd66e2b6844ab7aa",
         ordinal=1,
         authority="UserPreferenceAuthority",
-        line=312,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -4497,7 +4423,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="0243ed1529036b7e",
         ordinal=1,
         authority="UserPreferenceAuthority",
-        line=403,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -4508,7 +4433,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="264a09182bad6708",
         ordinal=1,
         authority="UserPreferenceAuthority",
-        line=405,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -4519,7 +4443,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="bc9adb13d7ec6188",
         ordinal=1,
         authority="UserSecretAuthority",
-        line=195,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -4530,7 +4453,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="758e78719a4da071",
         ordinal=1,
         authority="UserSecretAuthority",
-        line=197,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -4541,7 +4463,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="ee8349cdf55a82f7",
         ordinal=1,
         authority="UserSecretAuthority",
-        line=190,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -4552,7 +4473,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="bf6f84502dde47d2",
         ordinal=1,
         authority="UserSecretAuthority",
-        line=187,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -4563,7 +4483,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="3c2c7c4ba74f1683",
         ordinal=1,
         authority="UserSecretAuthority",
-        line=171,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -4574,7 +4493,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="9ba92d555134ed3e",
         ordinal=1,
         authority="UserSecretAuthority",
-        line=179,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -4585,7 +4503,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="4774a95a0073f434",
         ordinal=1,
         authority="SessionInterpretationAuthority",
-        line=135,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -4596,7 +4513,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="136c26279232b29b",
         ordinal=1,
         authority="SessionComposerMutationAuthority",
-        line=515,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -4607,7 +4523,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="838f74d6c673e89a",
         ordinal=1,
         authority="SessionComposerMutationAuthority",
-        line=503,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -4615,10 +4530,9 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         symbol="_SessionComposerMutations.accept_pending_ordinary_proposal",
         table="proposal_events",
         operation="insert",
-        fingerprint="f381d823a069aec1",
+        fingerprint="e26027f7eed5234b",
         ordinal=1,
         authority="SessionComposerMutationAuthority",
-        line=491,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -4629,7 +4543,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="4d7437366c54fbeb",
         ordinal=1,
         authority="SessionComposerMutationAuthority",
-        line=153,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -4637,10 +4550,9 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         symbol="_SessionComposerMutations.create_composition_proposal",
         table="proposal_events",
         operation="insert",
-        fingerprint="55c8854837524a3f",
+        fingerprint="30416797be493c70",
         ordinal=1,
         authority="SessionComposerMutationAuthority",
-        line=137,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -4651,7 +4563,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="be0a21ec508fea9c",
         ordinal=1,
         authority="SessionComposerMutationAuthority",
-        line=236,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -4662,7 +4573,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="58a94a42ebf58130",
         ordinal=1,
         authority="SessionComposerMutationAuthority",
-        line=225,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -4673,7 +4583,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="8b790876eab3ca5d",
         ordinal=1,
         authority="SessionComposerMutationAuthority",
-        line=376,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -4681,10 +4590,9 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         symbol="_SessionComposerMutations.reject_pending_proposal",
         table="proposal_events",
         operation="insert",
-        fingerprint="17277db356846ba4",
+        fingerprint="f545b4d36769ae3b",
         ordinal=1,
         authority="SessionComposerMutationAuthority",
-        line=365,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -4695,7 +4603,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="8231597815c8cffa",
         ordinal=1,
         authority="SessionOperationReceiptAuthority",
-        line=247,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -4706,7 +4613,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="9a30090f0e6a6363",
         ordinal=1,
         authority="SessionOperationReceiptAuthority",
-        line=417,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -4717,7 +4623,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="4040baccf08a6a25",
         ordinal=1,
         authority="SessionOperationReceiptAuthority",
-        line=367,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -4728,7 +4633,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="8626117f71d6b7bc",
         ordinal=1,
         authority="SessionOperationReceiptAuthority",
-        line=286,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -4739,7 +4643,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="fd2c5e74756673c0",
         ordinal=1,
         authority="SessionOperationReceiptAuthority",
-        line=315,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -4750,7 +4653,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="836a0e91a70eeb63",
         ordinal=1,
         authority="SessionOperationReceiptAuthority",
-        line=492,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -4761,7 +4663,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="d4488e1d873fd3e5",
         ordinal=1,
         authority="SessionBlobMutationAuthority",
-        line=170,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -4772,7 +4673,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="dc1da0e98009a36e",
         ordinal=1,
         authority="SessionSchemaAuthority",
-        line=312,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -4783,7 +4683,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="ae6f27adb45e82ea",
         ordinal=1,
         authority="SessionSchemaAuthority",
-        line=308,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -4794,7 +4693,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="ae6f27adb45e82ea",
         ordinal=2,
         authority="SessionSchemaAuthority",
-        line=309,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -4805,7 +4703,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="730473cf9d5628ab",
         ordinal=1,
         authority="SessionSchemaAuthority",
-        line=290,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -4813,10 +4710,9 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         symbol="SessionServiceImpl._insert_chat_message",
         table="chat_messages",
         operation="insert",
-        fingerprint="53042278a36c4c3d",
+        fingerprint="b9253386aa899adb",
         ordinal=1,
         authority="SessionMutationAuthority",
-        line=1697,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -4827,7 +4723,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="cead0bcc3bfd62ba",
         ordinal=1,
         authority="SessionMutationAuthority",
-        line=1895,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -4838,7 +4733,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="7bca5022ef616220",
         ordinal=1,
         authority="SessionMutationAuthority",
-        line=1734,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -4846,10 +4740,9 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         symbol="SessionServiceImpl.revert_state_for_operation_receipt._sync",
         table="composition_proposals",
         operation="update",
-        fingerprint="67270dd69f914f16",
+        fingerprint="ffc3d9f7c34f3839",
         ordinal=1,
         authority="SessionComposerMutationAuthority",
-        line=8467,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -4857,10 +4750,9 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         symbol="SessionServiceImpl.revert_state_for_operation_receipt._sync",
         table="proposal_events",
         operation="insert",
-        fingerprint="67270dd69f914f16",
+        fingerprint="ffc3d9f7c34f3839",
         ordinal=1,
         authority="SessionComposerMutationAuthority",
-        line=8456,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -4868,10 +4760,9 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         symbol="SessionServiceImpl.settle_fork_operation_receipt._sync",
         table="chat_messages",
         operation="update",
-        fingerprint="c459564fff2f29ce",
+        fingerprint="107dc30c67393217",
         ordinal=1,
         authority="SessionForkAuthority",
-        line=9179,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -4879,10 +4770,9 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         symbol="SessionServiceImpl.settle_fork_operation_receipt._sync",
         table="chat_messages",
         operation="update",
-        fingerprint="c459564fff2f29ce",
+        fingerprint="107dc30c67393217",
         ordinal=2,
         authority="SessionForkAuthority",
-        line=9210,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -4890,10 +4780,9 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         symbol="SessionServiceImpl.settle_fork_operation_receipt._sync",
         table="composition_states",
         operation="delete",
-        fingerprint="c459564fff2f29ce",
+        fingerprint="107dc30c67393217",
         ordinal=1,
         authority="SessionForkAuthority",
-        line=9190,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -4901,10 +4790,9 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         symbol="SessionServiceImpl.settle_fork_operation_receipt._sync",
         table="sessions",
         operation="update",
-        fingerprint="c459564fff2f29ce",
+        fingerprint="107dc30c67393217",
         ordinal=1,
         authority="SessionForkAuthority",
-        line=9222,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -4915,7 +4803,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="473d58f284d34114",
         ordinal=1,
         authority="SessionComposerMutationAuthority",
-        line=3116,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -4926,7 +4813,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="473d58f284d34114",
         ordinal=1,
         authority="SessionComposerMutationAuthority",
-        line=3131,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -4937,7 +4823,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="0ab6a3fc35863c72",
         ordinal=1,
         authority="SkillMarkdownHistoryAuthority",
-        line=63,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -4948,7 +4833,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="4a428fcdfa48f3bf",
         ordinal=1,
         authority="SkillMarkdownHistoryAuthority",
-        line=58,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -4959,7 +4843,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="b6800432c410bf7d",
         ordinal=1,
         authority="SkillMarkdownHistoryAuthority",
-        line=56,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -4970,7 +4853,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="776f801ca8b2be96",
         ordinal=1,
         authority="SsoHandoffAuthority",
-        line=109,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -4981,7 +4863,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="6c55e19965dc4706",
         ordinal=1,
         authority="SsoHandoffAuthority",
-        line=124,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -4992,7 +4873,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="3fd95b6dc7620925",
         ordinal=1,
         authority="SsoHandoffAuthority",
-        line=112,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -5003,7 +4883,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="3e5d66c4e0feb243",
         ordinal=1,
         authority="SsoHandoffAuthority",
-        line=76,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -5014,7 +4893,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="637344665f07bd53",
         ordinal=1,
         authority="SsoHandoffAuthority",
-        line=84,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -5025,7 +4903,6 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="637344665f07bd53",
         ordinal=1,
         authority="SsoHandoffAuthority",
-        line=90,
         connection_escape=False,
     ),
 )
@@ -5036,6 +4913,53 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
 # drift reopens review, and any DML added beside them is independently caught.
 _REVIEWED_READ_CONNECTIONS: tuple[WriterIdentity, ...] = (
     WriterIdentity(
+        _SHARED_IMPORT_PATH,
+        "SessionImportRepository.lookup",
+        "<sessions-write-connection>",
+        "write_connection",
+        "b058d0d9b24f3bbd",
+        1,
+        None,
+    ),
+    WriterIdentity(
+        _SHARED_IMPORT_PATH,
+        "SessionImportRepository.read_copy",
+        "<sessions-write-connection>",
+        "write_connection",
+        "dff2735fa17abc4c",
+        1,
+        None,
+    ),
+    WriterIdentity(
+        _SHARED_IMPORT_PATH,
+        "SessionImportRepository.reconcile",
+        "<sessions-write-connection>",
+        "write_connection",
+        "172cd37e8846aa33",
+        1,
+        None,
+    ),
+    WriterIdentity(
+        path="src/elspeth/web/sessions/service.py",
+        symbol="SessionServiceImpl._read_composer_effect_receipts.read",
+        table="<sessions-write-connection>",
+        operation="write_connection",
+        fingerprint="1ebcc810b8b0b882",
+        ordinal=1,
+        authority=None,
+        connection_escape=False,
+    ),
+    WriterIdentity(
+        path="src/elspeth/web/sessions/service.py",
+        symbol="SessionServiceImpl.durable_composer_tool_call_ids.read",
+        table="<sessions-write-connection>",
+        operation="write_connection",
+        fingerprint="022e8eb355b54d5e",
+        ordinal=1,
+        authority=None,
+        connection_escape=False,
+    ),
+    WriterIdentity(
         path="src/elspeth/web/sessions/schema.py",
         symbol="assert_empty_session_target",
         table="<sessions-write-connection>",
@@ -5043,8 +4967,18 @@ _REVIEWED_READ_CONNECTIONS: tuple[WriterIdentity, ...] = (
         fingerprint="0f0d2bcbf88ed81a",
         ordinal=1,
         authority=None,
-        line=191,
         connection_escape=False,
+    ),
+    # Cold enrollment checks PostgreSQL durability and catalog occupancy
+    # on the prospective Sessions or Landscape target before schema creation.
+    WriterIdentity(
+        "src/elspeth/core/payload_ledger/activation.py",
+        "_require_fresh_database",
+        "<sessions-write-connection>",
+        "write_connection",
+        "7c1e20d58492d04b",
+        1,
+        None,
     ),
     # Occupancy and epoch probes execute catalog/header reads only. Their
     # connection-specific helpers return scalars and retain no capability.
@@ -5056,7 +4990,6 @@ _REVIEWED_READ_CONNECTIONS: tuple[WriterIdentity, ...] = (
         fingerprint="8cd1e6319b24d2db",
         ordinal=1,
         authority=None,
-        line=44,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -5064,10 +4997,19 @@ _REVIEWED_READ_CONNECTIONS: tuple[WriterIdentity, ...] = (
         symbol="probe_schema_shape",
         table="<sessions-write-connection>",
         operation="write_connection",
-        fingerprint="701a4d03f32ac0d4",
+        fingerprint="202aed5dd18d0414",
         ordinal=1,
         authority=None,
-        line=957,
+        connection_escape=False,
+    ),
+    WriterIdentity(
+        path="src/elspeth/core/landscape/database.py",
+        symbol="probe_schema_shape",
+        table="<sessions-write-connection>",
+        operation="write_connection",
+        fingerprint="7acb007111b8cb7e",
+        ordinal=1,
+        authority=None,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -5078,47 +5020,82 @@ _REVIEWED_READ_CONNECTIONS: tuple[WriterIdentity, ...] = (
         "4bb364b6aaae806f",
         1,
         None,
-        line=6789,
     ),
     WriterIdentity(
         "src/elspeth/web/sessions/service.py",
         "SessionServiceImpl.read_current_composition_graph._sync",
         "<sessions-write-connection>",
         "write_connection",
-        "66cfb9a36fb5dc5c",
+        "74d1bcadc5915e99",
         1,
         None,
-        line=6813,
+    ),
+    WriterIdentity(
+        "src/elspeth/web/sessions/service.py",
+        "SessionServiceImpl.refuse_unregistered_pending_decision_events._sync",
+        "<sessions-write-connection>",
+        "write_connection",
+        "4869b89111b989fc",
+        1,
+        None,
     ),
     WriterIdentity(
         "src/elspeth/web/sessions/service.py",
         "SessionServiceImpl.load_graph_recovery_context._sync",
         "<sessions-write-connection>",
         "write_connection",
-        "b645a860a999e647",
+        "5681aab5af9269f5",
         1,
         None,
-        line=6869,
     ),
     WriterIdentity(
         "src/elspeth/web/sessions/service.py",
         "SessionServiceImpl.prepare_graph_recovery._sync",
         "<sessions-write-connection>",
         "write_connection",
-        "ca17b9f3761cf09d",
+        "c337ab531b20144e",
         1,
         None,
-        line=6963,
     ),
     WriterIdentity(
         path="src/elspeth/cli.py",
         symbol="health",
         table="<sessions-write-connection>",
         operation="write_connection",
-        fingerprint="b50078a98f79748e",
+        # The URL and filename are checked before opening. The engine is disposed after the single SELECT.
+        fingerprint="42da23b74236977c",
         ordinal=1,
         authority=None,
-        line=5043,
+        connection_escape=False,
+    ),
+    WriterIdentity(
+        path="src/elspeth/web/blobs/replacement.py",
+        symbol="BlobReplacementCoordinator.replace_blob",
+        table="<sessions-write-connection>",
+        operation="write_connection",
+        fingerprint="3d5e2ce35d79cf1b",
+        ordinal=1,
+        authority=None,
+        connection_escape=False,
+    ),
+    WriterIdentity(
+        path="src/elspeth/web/blobs/service.py",
+        symbol="BlobServiceImpl._delete_blob_with_ledger",
+        table="<sessions-write-connection>",
+        operation="write_connection",
+        fingerprint="ba6842ab392373ab",
+        ordinal=1,
+        authority=None,
+        connection_escape=False,
+    ),
+    WriterIdentity(
+        path="src/elspeth/web/blobs/service.py",
+        symbol="BlobServiceImpl._persist_fenced_blob_record._sync",
+        table="<sessions-write-connection>",
+        operation="write_connection",
+        fingerprint="5212dd914b0469c4",
+        ordinal=1,
+        authority=None,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -5129,7 +5106,6 @@ _REVIEWED_READ_CONNECTIONS: tuple[WriterIdentity, ...] = (
         fingerprint="990aa332b8773eb8",
         ordinal=1,
         authority=None,
-        line=4093,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -5140,7 +5116,6 @@ _REVIEWED_READ_CONNECTIONS: tuple[WriterIdentity, ...] = (
         fingerprint="4536b6d6104a3575",
         ordinal=1,
         authority=None,
-        line=4315,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -5151,7 +5126,16 @@ _REVIEWED_READ_CONNECTIONS: tuple[WriterIdentity, ...] = (
         fingerprint="86374a2a12d20ebf",
         ordinal=1,
         authority=None,
-        line=4177,
+        connection_escape=False,
+    ),
+    WriterIdentity(
+        path="src/elspeth/web/blobs/service.py",
+        symbol="BlobServiceImpl.delete_blob._sync",
+        table="<sessions-write-connection>",
+        operation="write_connection",
+        fingerprint="d4c22b111b2aeed0",
+        ordinal=1,
+        authority=None,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -5162,7 +5146,6 @@ _REVIEWED_READ_CONNECTIONS: tuple[WriterIdentity, ...] = (
         fingerprint="793b2531e21a4ec2",
         ordinal=1,
         authority=None,
-        line=3679,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -5173,7 +5156,6 @@ _REVIEWED_READ_CONNECTIONS: tuple[WriterIdentity, ...] = (
         fingerprint="4fa518a6c8ccdf63",
         ordinal=1,
         authority=None,
-        line=2942,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -5184,7 +5166,6 @@ _REVIEWED_READ_CONNECTIONS: tuple[WriterIdentity, ...] = (
         fingerprint="ef84064b21eb8128",
         ordinal=1,
         authority=None,
-        line=1836,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -5195,7 +5176,6 @@ _REVIEWED_READ_CONNECTIONS: tuple[WriterIdentity, ...] = (
         fingerprint="46b9abcd81c9824c",
         ordinal=1,
         authority=None,
-        line=165,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -5206,7 +5186,6 @@ _REVIEWED_READ_CONNECTIONS: tuple[WriterIdentity, ...] = (
         fingerprint="6d19cc377aa5042b",
         ordinal=1,
         authority=None,
-        line=510,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -5214,10 +5193,9 @@ _REVIEWED_READ_CONNECTIONS: tuple[WriterIdentity, ...] = (
         symbol="_sync_read_blob_list",
         table="<sessions-write-connection>",
         operation="write_connection",
-        fingerprint="267d030b86495a05",
+        fingerprint="7a7f101f49301c2e",
         ordinal=1,
         authority=None,
-        line=601,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -5225,10 +5203,9 @@ _REVIEWED_READ_CONNECTIONS: tuple[WriterIdentity, ...] = (
         symbol="_header_only_inline_csv_conflict",
         table="<sessions-write-connection>",
         operation="write_connection",
-        fingerprint="cb9dd966393cab1d",
+        fingerprint="e2a9052bb5402fd3",
         ordinal=1,
         authority=None,
-        line=1851,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -5239,7 +5216,6 @@ _REVIEWED_READ_CONNECTIONS: tuple[WriterIdentity, ...] = (
         fingerprint="0f528cfef4940359",
         ordinal=1,
         authority=None,
-        line=680,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -5250,7 +5226,6 @@ _REVIEWED_READ_CONNECTIONS: tuple[WriterIdentity, ...] = (
         fingerprint="29021cc5f54842e6",
         ordinal=1,
         authority=None,
-        line=686,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -5261,7 +5236,6 @@ _REVIEWED_READ_CONNECTIONS: tuple[WriterIdentity, ...] = (
         fingerprint="ce77dc5e8665a307",
         ordinal=1,
         authority=None,
-        line=714,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -5272,7 +5246,6 @@ _REVIEWED_READ_CONNECTIONS: tuple[WriterIdentity, ...] = (
         fingerprint="c4cddb94685264c8",
         ordinal=1,
         authority=None,
-        line=675,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -5280,10 +5253,9 @@ _REVIEWED_READ_CONNECTIONS: tuple[WriterIdentity, ...] = (
         symbol="ComposerAsyncOperationAuthority.count_nonterminal",
         table="<sessions-write-connection>",
         operation="write_connection",
-        fingerprint="a7fbf8af54359567",
+        fingerprint="c61bd7a4c24cf961",
         ordinal=1,
         authority=None,
-        line=714,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -5294,7 +5266,6 @@ _REVIEWED_READ_CONNECTIONS: tuple[WriterIdentity, ...] = (
         fingerprint="372fadb1c4791e25",
         ordinal=1,
         authority=None,
-        line=439,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -5302,10 +5273,9 @@ _REVIEWED_READ_CONNECTIONS: tuple[WriterIdentity, ...] = (
         symbol="ComposerAsyncOperationAuthority.get_with_database_now",
         table="<sessions-write-connection>",
         operation="write_connection",
-        fingerprint="a903a711719fdf56",
+        fingerprint="d577e02ab5617c1f",
         ordinal=1,
         authority=None,
-        line=433,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -5313,10 +5283,9 @@ _REVIEWED_READ_CONNECTIONS: tuple[WriterIdentity, ...] = (
         symbol="ComposerAsyncOperationAuthority.list_expired_queued",
         table="<sessions-write-connection>",
         operation="write_connection",
-        fingerprint="d56ccb07be2ae620",
+        fingerprint="c73f5de77ee32d22",
         ordinal=1,
         authority=None,
-        line=674,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -5324,10 +5293,9 @@ _REVIEWED_READ_CONNECTIONS: tuple[WriterIdentity, ...] = (
         symbol="ComposerAsyncOperationAuthority.list_expired_running",
         table="<sessions-write-connection>",
         operation="write_connection",
-        fingerprint="6f640bbe44a67b99",
+        fingerprint="5d819e9d2326bfc6",
         ordinal=1,
         authority=None,
-        line=690,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -5338,7 +5306,6 @@ _REVIEWED_READ_CONNECTIONS: tuple[WriterIdentity, ...] = (
         fingerprint="d873e7092f094d6c",
         ordinal=1,
         authority=None,
-        line=446,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -5349,7 +5316,6 @@ _REVIEWED_READ_CONNECTIONS: tuple[WriterIdentity, ...] = (
         fingerprint="48b0c5d940b7b12c",
         ordinal=1,
         authority=None,
-        line=466,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -5360,7 +5326,6 @@ _REVIEWED_READ_CONNECTIONS: tuple[WriterIdentity, ...] = (
         fingerprint="dd1e68a142eb0dc0",
         ordinal=1,
         authority=None,
-        line=1526,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -5371,7 +5336,6 @@ _REVIEWED_READ_CONNECTIONS: tuple[WriterIdentity, ...] = (
         fingerprint="ca1febe802ca7e0c",
         ordinal=1,
         authority=None,
-        line=1498,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -5382,7 +5346,6 @@ _REVIEWED_READ_CONNECTIONS: tuple[WriterIdentity, ...] = (
         fingerprint="5f4e1ab2d96959bd",
         ordinal=1,
         authority=None,
-        line=1533,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -5393,7 +5356,6 @@ _REVIEWED_READ_CONNECTIONS: tuple[WriterIdentity, ...] = (
         fingerprint="48e2c3672fabff1f",
         ordinal=1,
         authority=None,
-        line=1513,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -5404,7 +5366,6 @@ _REVIEWED_READ_CONNECTIONS: tuple[WriterIdentity, ...] = (
         fingerprint="f08bab8c5093f4cc",
         ordinal=1,
         authority=None,
-        line=2447,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -5415,7 +5376,6 @@ _REVIEWED_READ_CONNECTIONS: tuple[WriterIdentity, ...] = (
         fingerprint="a2bf53c2207d440f",
         ordinal=1,
         authority=None,
-        line=2478,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -5426,7 +5386,6 @@ _REVIEWED_READ_CONNECTIONS: tuple[WriterIdentity, ...] = (
         fingerprint="cf08c773a1418b0e",
         ordinal=1,
         authority=None,
-        line=1507,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -5437,7 +5396,6 @@ _REVIEWED_READ_CONNECTIONS: tuple[WriterIdentity, ...] = (
         fingerprint="746e360b9ece6bc9",
         ordinal=1,
         authority=None,
-        line=2503,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -5448,7 +5406,6 @@ _REVIEWED_READ_CONNECTIONS: tuple[WriterIdentity, ...] = (
         fingerprint="aacf64b0b472d7a0",
         ordinal=1,
         authority=None,
-        line=1391,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -5459,7 +5416,6 @@ _REVIEWED_READ_CONNECTIONS: tuple[WriterIdentity, ...] = (
         fingerprint="da5ad711342dec32",
         ordinal=1,
         authority=None,
-        line=1573,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -5470,7 +5426,6 @@ _REVIEWED_READ_CONNECTIONS: tuple[WriterIdentity, ...] = (
         fingerprint="d27c1be3c6032030",
         ordinal=1,
         authority=None,
-        line=1547,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -5481,7 +5436,6 @@ _REVIEWED_READ_CONNECTIONS: tuple[WriterIdentity, ...] = (
         fingerprint="447e2ca011fe13a9",
         ordinal=1,
         authority=None,
-        line=1369,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -5492,7 +5446,6 @@ _REVIEWED_READ_CONNECTIONS: tuple[WriterIdentity, ...] = (
         fingerprint="785026bfc68cad16",
         ordinal=1,
         authority=None,
-        line=1376,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -5503,7 +5456,6 @@ _REVIEWED_READ_CONNECTIONS: tuple[WriterIdentity, ...] = (
         fingerprint="6125a227b352c35d",
         ordinal=1,
         authority=None,
-        line=1468,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -5514,7 +5466,6 @@ _REVIEWED_READ_CONNECTIONS: tuple[WriterIdentity, ...] = (
         fingerprint="2be09707110fb626",
         ordinal=1,
         authority=None,
-        line=1384,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -5525,7 +5476,6 @@ _REVIEWED_READ_CONNECTIONS: tuple[WriterIdentity, ...] = (
         fingerprint="2f7be821f289a289",
         ordinal=1,
         authority=None,
-        line=1487,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -5536,7 +5486,6 @@ _REVIEWED_READ_CONNECTIONS: tuple[WriterIdentity, ...] = (
         fingerprint="eee72851ff001a7a",
         ordinal=1,
         authority=None,
-        line=1455,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -5547,7 +5496,6 @@ _REVIEWED_READ_CONNECTIONS: tuple[WriterIdentity, ...] = (
         fingerprint="d89f2e7d98c8d01d",
         ordinal=1,
         authority=None,
-        line=325,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -5558,7 +5506,6 @@ _REVIEWED_READ_CONNECTIONS: tuple[WriterIdentity, ...] = (
         fingerprint="5c3986019be8744b",
         ordinal=1,
         authority=None,
-        line=298,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -5569,7 +5516,6 @@ _REVIEWED_READ_CONNECTIONS: tuple[WriterIdentity, ...] = (
         fingerprint="3fb165f849a020a3",
         ordinal=1,
         authority=None,
-        line=305,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -5580,7 +5526,6 @@ _REVIEWED_READ_CONNECTIONS: tuple[WriterIdentity, ...] = (
         fingerprint="5df578dd6aecec07",
         ordinal=1,
         authority=None,
-        line=316,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -5591,7 +5536,6 @@ _REVIEWED_READ_CONNECTIONS: tuple[WriterIdentity, ...] = (
         fingerprint="77be48d4595cea35",
         ordinal=1,
         authority=None,
-        line=291,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -5602,7 +5546,6 @@ _REVIEWED_READ_CONNECTIONS: tuple[WriterIdentity, ...] = (
         fingerprint="9c1026073d2af782",
         ordinal=1,
         authority=None,
-        line=268,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -5613,7 +5556,44 @@ _REVIEWED_READ_CONNECTIONS: tuple[WriterIdentity, ...] = (
         fingerprint="f98bc6d74193a045",
         ordinal=1,
         authority="SessionOperationAuthority",
-        line=5200,
+        connection_escape=False,
+    ),
+    # One select of this server's unreleased run lease rows on a connection
+    # of its own, closed before the first session lock is taken; it writes
+    # nothing.
+    WriterIdentity(
+        path="src/elspeth/web/coordination/repository.py",
+        symbol="_SessionOperationAuthorityRepository.release_ended_run_leases",
+        table="<sessions-write-connection>",
+        operation="write_connection",
+        fingerprint="79328cbcb089d602",
+        ordinal=1,
+        authority="SessionOperationAuthority",
+        connection_escape=False,
+    ),
+    # The same list with the session ids only, on a connection of its own,
+    # where the first could not be read; it writes nothing either.
+    WriterIdentity(
+        path="src/elspeth/web/coordination/repository.py",
+        symbol="_SessionOperationAuthorityRepository.release_ended_run_leases",
+        table="<sessions-write-connection>",
+        operation="write_connection",
+        fingerprint="79328cbcb089d602",
+        ordinal=2,
+        authority="SessionOperationAuthority",
+        connection_escape=False,
+    ),
+    # One select of a session's lease row (operation id, lease token,
+    # released_at) on a connection of its own, closed before the method
+    # returns; it takes no lock and writes nothing.
+    WriterIdentity(
+        path="src/elspeth/web/coordination/repository.py",
+        symbol="_SessionOperationAuthorityRepository.unreleased_holder",
+        table="<sessions-write-connection>",
+        operation="write_connection",
+        fingerprint="6902da74aec36a9d",
+        ordinal=1,
+        authority="SessionOperationAuthority",
         connection_escape=False,
     ),
     WriterIdentity(
@@ -5624,7 +5604,6 @@ _REVIEWED_READ_CONNECTIONS: tuple[WriterIdentity, ...] = (
         fingerprint="33b17fb9a39835ba",
         ordinal=1,
         authority=None,
-        line=318,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -5635,7 +5614,6 @@ _REVIEWED_READ_CONNECTIONS: tuple[WriterIdentity, ...] = (
         fingerprint="286771c98ce5cf9c",
         ordinal=1,
         authority=None,
-        line=281,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -5646,7 +5624,6 @@ _REVIEWED_READ_CONNECTIONS: tuple[WriterIdentity, ...] = (
         fingerprint="7d46d83ba1d1203a",
         ordinal=1,
         authority=None,
-        line=299,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -5657,7 +5634,6 @@ _REVIEWED_READ_CONNECTIONS: tuple[WriterIdentity, ...] = (
         fingerprint="3e308ffe3d9645ee",
         ordinal=1,
         authority=None,
-        line=275,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -5668,18 +5644,40 @@ _REVIEWED_READ_CONNECTIONS: tuple[WriterIdentity, ...] = (
         fingerprint="3273273772e0d3f7",
         ordinal=1,
         authority=None,
-        line=324,
+        connection_escape=False,
+    ),
+    # Discovery reads the candidates' ids on a connection of its own, and each
+    # row under its session's lock. The second look reads one run's row and its
+    # start permit without a lock. None of them writes: claiming a run takes a
+    # fresh EXECUTE lease.
+    WriterIdentity(
+        path="src/elspeth/web/coordination/run_recovery_authority.py",
+        symbol="RepositoryGlobalRunRecoveryAuthority._candidates",
+        table="<sessions-write-connection>",
+        operation="write_connection",
+        fingerprint="f1a79eb716b09494",
+        ordinal=1,
+        authority=None,
         connection_escape=False,
     ),
     WriterIdentity(
         path="src/elspeth/web/coordination/run_recovery_authority.py",
-        symbol="RepositoryGlobalRunRecoveryAuthority.list_recoverable_run_records",
+        symbol="RepositoryGlobalRunRecoveryAuthority.read_recoverable_run_record",
         table="<sessions-write-connection>",
         operation="write_connection",
-        fingerprint="1df9e28a3d44d4d9",
+        fingerprint="50e925a7f9fb507b",
         ordinal=1,
         authority=None,
-        line=153,
+        connection_escape=False,
+    ),
+    WriterIdentity(
+        path="src/elspeth/web/coordination/run_recovery_authority.py",
+        symbol="RepositoryGlobalRunRecoveryAuthority.verify_recoverable_start_permit",
+        table="<sessions-write-connection>",
+        operation="write_connection",
+        fingerprint="d9e316c4531b1677",
+        ordinal=1,
+        authority=None,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -5690,7 +5688,6 @@ _REVIEWED_READ_CONNECTIONS: tuple[WriterIdentity, ...] = (
         fingerprint="9477e12bd6a42837",
         ordinal=1,
         authority=None,
-        line=122,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -5698,10 +5695,9 @@ _REVIEWED_READ_CONNECTIONS: tuple[WriterIdentity, ...] = (
         symbol="RepositoryRunProgressReader.read_after",
         table="<sessions-write-connection>",
         operation="write_connection",
-        fingerprint="f035cfe99ca1d247",
+        fingerprint="d304d1b4ac26d164",
         ordinal=1,
         authority=None,
-        line=30,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -5712,7 +5708,6 @@ _REVIEWED_READ_CONNECTIONS: tuple[WriterIdentity, ...] = (
         fingerprint="b48e4e5116bf6cfd",
         ordinal=1,
         authority=None,
-        line=198,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -5723,7 +5718,6 @@ _REVIEWED_READ_CONNECTIONS: tuple[WriterIdentity, ...] = (
         fingerprint="be2696cf53e4c1ab",
         ordinal=1,
         authority=None,
-        line=421,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -5734,7 +5728,6 @@ _REVIEWED_READ_CONNECTIONS: tuple[WriterIdentity, ...] = (
         fingerprint="b19ea6cb7533b9a9",
         ordinal=1,
         authority=None,
-        line=381,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -5742,10 +5735,10 @@ _REVIEWED_READ_CONNECTIONS: tuple[WriterIdentity, ...] = (
         symbol="create_session_engine",
         table="<sessions-write-connection>",
         operation="write_connection",
-        fingerprint="95902b022db8ac54",
+        # Filename checks precede startup. The connection still stays in its with block for PRAGMA readback.
+        fingerprint="03901c733128cdd2",
         ordinal=1,
         authority=None,
-        line=182,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -5756,7 +5749,6 @@ _REVIEWED_READ_CONNECTIONS: tuple[WriterIdentity, ...] = (
         fingerprint="7f7d1624e7e0466f",
         ordinal=1,
         authority=None,
-        line=452,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -5767,7 +5759,6 @@ _REVIEWED_READ_CONNECTIONS: tuple[WriterIdentity, ...] = (
         fingerprint="d7ac5811a7ee7916",
         ordinal=1,
         authority="SessionSchemaAuthority",
-        line=325,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -5778,7 +5769,6 @@ _REVIEWED_READ_CONNECTIONS: tuple[WriterIdentity, ...] = (
         fingerprint="46cdac8e318335f1",
         ordinal=1,
         authority="SessionSchemaAuthority",
-        line=445,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -5789,7 +5779,6 @@ _REVIEWED_READ_CONNECTIONS: tuple[WriterIdentity, ...] = (
         fingerprint="c514e5bde4f595c7",
         ordinal=1,
         authority=None,
-        line=7740,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -5800,7 +5789,6 @@ _REVIEWED_READ_CONNECTIONS: tuple[WriterIdentity, ...] = (
         fingerprint="3a0d4f58a95545b6",
         ordinal=1,
         authority=None,
-        line=9121,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -5811,7 +5799,6 @@ _REVIEWED_READ_CONNECTIONS: tuple[WriterIdentity, ...] = (
         fingerprint="397c36aee21eb535",
         ordinal=1,
         authority=None,
-        line=6393,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -5822,7 +5809,6 @@ _REVIEWED_READ_CONNECTIONS: tuple[WriterIdentity, ...] = (
         fingerprint="e2674828bb9717c7",
         ordinal=1,
         authority=None,
-        line=8137,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -5833,7 +5819,6 @@ _REVIEWED_READ_CONNECTIONS: tuple[WriterIdentity, ...] = (
         fingerprint="23b76e499150501f",
         ordinal=1,
         authority=None,
-        line=2993,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -5841,10 +5826,9 @@ _REVIEWED_READ_CONNECTIONS: tuple[WriterIdentity, ...] = (
         symbol="SessionServiceImpl.get_current_state._sync",
         table="<sessions-write-connection>",
         operation="write_connection",
-        fingerprint="447fd94563656d10",
+        fingerprint="36b131251d674742",
         ordinal=1,
         authority=None,
-        line=7120,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -5855,7 +5839,6 @@ _REVIEWED_READ_CONNECTIONS: tuple[WriterIdentity, ...] = (
         fingerprint="461d8ee922fa0a3b",
         ordinal=1,
         authority=None,
-        line=6351,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -5866,7 +5849,6 @@ _REVIEWED_READ_CONNECTIONS: tuple[WriterIdentity, ...] = (
         fingerprint="ca8f655fc0ca3318",
         ordinal=1,
         authority=None,
-        line=1359,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -5877,18 +5859,16 @@ _REVIEWED_READ_CONNECTIONS: tuple[WriterIdentity, ...] = (
         fingerprint="e55c3bb74cb8ef7c",
         ordinal=1,
         authority=None,
-        line=4464,
         connection_escape=False,
     ),
     WriterIdentity(
         path="src/elspeth/web/sessions/service.py",
-        symbol="SessionServiceImpl.get_run._sync",
+        symbol="SessionServiceImpl.find_run._sync",
         table="<sessions-write-connection>",
         operation="write_connection",
         fingerprint="5bc478ef3c0f3159",
         ordinal=1,
         authority=None,
-        line=7978,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -5899,7 +5879,6 @@ _REVIEWED_READ_CONNECTIONS: tuple[WriterIdentity, ...] = (
         fingerprint="060f65def285276f",
         ordinal=1,
         authority=None,
-        line=7947,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -5907,10 +5886,9 @@ _REVIEWED_READ_CONNECTIONS: tuple[WriterIdentity, ...] = (
         symbol="SessionServiceImpl.get_session._sync",
         table="<sessions-write-connection>",
         operation="write_connection",
-        fingerprint="3082b284dcdde398",
+        fingerprint="7ff2f884cd4a5cbe",
         ordinal=1,
         authority=None,
-        line=2529,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -5918,10 +5896,9 @@ _REVIEWED_READ_CONNECTIONS: tuple[WriterIdentity, ...] = (
         symbol="SessionServiceImpl.get_session_for_stream",
         table="<sessions-write-connection>",
         operation="write_connection",
-        fingerprint="d6a0fbd187f898c4",
+        fingerprint="5d84a797ded023e3",
         ordinal=1,
         authority=None,
-        line=2519,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -5929,11 +5906,37 @@ _REVIEWED_READ_CONNECTIONS: tuple[WriterIdentity, ...] = (
         symbol="SessionServiceImpl.get_state._sync",
         table="<sessions-write-connection>",
         operation="write_connection",
-        fingerprint="e24adb8cb182f817",
+        fingerprint="66ea5a2428e0c2ee",
         ordinal=1,
         authority=None,
-        line=8161,
         connection_escape=False,
+    ),
+    WriterIdentity(
+        path="src/elspeth/web/sessions/service.py",
+        symbol="SessionServiceImpl.get_state_history_page._sync",
+        table="<sessions-write-connection>",
+        operation="write_connection",
+        fingerprint="625b4b85d2ad1550",
+        ordinal=1,
+        authority=None,
+    ),
+    WriterIdentity(
+        path="src/elspeth/web/sessions/service.py",
+        symbol="SessionServiceImpl.has_revert_target._sync",
+        table="<sessions-write-connection>",
+        operation="write_connection",
+        fingerprint="4b97b556eaaed250",
+        ordinal=1,
+        authority=None,
+    ),
+    WriterIdentity(
+        path="src/elspeth/web/sessions/service.py",
+        symbol="SessionServiceImpl.latest_revert_target._sync",
+        table="<sessions-write-connection>",
+        operation="write_connection",
+        fingerprint="a616fd1f08b5869d",
+        ordinal=1,
+        authority=None,
     ),
     WriterIdentity(
         path="src/elspeth/web/sessions/service.py",
@@ -5943,7 +5946,6 @@ _REVIEWED_READ_CONNECTIONS: tuple[WriterIdentity, ...] = (
         fingerprint="79cbcb06fa877308",
         ordinal=1,
         authority=None,
-        line=10221,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -5954,7 +5956,6 @@ _REVIEWED_READ_CONNECTIONS: tuple[WriterIdentity, ...] = (
         fingerprint="6757120a29297f2a",
         ordinal=1,
         authority=None,
-        line=7145,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -5965,7 +5966,6 @@ _REVIEWED_READ_CONNECTIONS: tuple[WriterIdentity, ...] = (
         fingerprint="227880bc8eb4fb5a",
         ordinal=1,
         authority=None,
-        line=7178,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -5976,7 +5976,6 @@ _REVIEWED_READ_CONNECTIONS: tuple[WriterIdentity, ...] = (
         fingerprint="18a44c2f30b08436",
         ordinal=1,
         authority=None,
-        line=6491,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -5987,7 +5986,6 @@ _REVIEWED_READ_CONNECTIONS: tuple[WriterIdentity, ...] = (
         fingerprint="fd1953dc5c4daaaa",
         ordinal=1,
         authority=None,
-        line=10244,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -5995,10 +5993,9 @@ _REVIEWED_READ_CONNECTIONS: tuple[WriterIdentity, ...] = (
         symbol="SessionServiceImpl.list_interpretation_events._sync",
         table="<sessions-write-connection>",
         operation="write_connection",
-        fingerprint="68b7373dab65abcf",
+        fingerprint="7f5a11e9c45d2b5c",
         ordinal=1,
         authority=None,
-        line=5722,
         connection_escape=False,
     ),
     # PFR prompt review reads (c1da5114a). get_prompt_review_snapshot reads the
@@ -6010,10 +6007,9 @@ _REVIEWED_READ_CONNECTIONS: tuple[WriterIdentity, ...] = (
         symbol="SessionServiceImpl.get_prompt_review_snapshot._sync",
         table="<sessions-write-connection>",
         operation="write_connection",
-        fingerprint="992299ffe35cbc34",
+        fingerprint="1fcac72cea1872de",
         ordinal=1,
         authority=None,
-        line=5732,
         connection_escape=False,
     ),
     # Forwards the connection to prompt_file_approval.assert_prompt_file_approvals,
@@ -6028,7 +6024,6 @@ _REVIEWED_READ_CONNECTIONS: tuple[WriterIdentity, ...] = (
         fingerprint="fb4e6c7b8571e56a",
         ordinal=1,
         authority=None,
-        line=5800,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -6039,7 +6034,6 @@ _REVIEWED_READ_CONNECTIONS: tuple[WriterIdentity, ...] = (
         fingerprint="af0aa9fb126f5b07",
         ordinal=1,
         authority=None,
-        line=8474,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -6050,7 +6044,6 @@ _REVIEWED_READ_CONNECTIONS: tuple[WriterIdentity, ...] = (
         fingerprint="7017fa5ec317a4b4",
         ordinal=1,
         authority=None,
-        line=4958,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -6061,7 +6054,6 @@ _REVIEWED_READ_CONNECTIONS: tuple[WriterIdentity, ...] = (
         fingerprint="3d5bacc9c0cc086c",
         ordinal=1,
         authority=None,
-        line=8042,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -6072,7 +6064,6 @@ _REVIEWED_READ_CONNECTIONS: tuple[WriterIdentity, ...] = (
         fingerprint="0b7e7759f27b0141",
         ordinal=1,
         authority=None,
-        line=7993,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -6080,10 +6071,9 @@ _REVIEWED_READ_CONNECTIONS: tuple[WriterIdentity, ...] = (
         symbol="SessionServiceImpl.list_sessions._sync",
         table="<sessions-write-connection>",
         operation="write_connection",
-        fingerprint="f21d3063ecae59cf",
+        fingerprint="a17f35989e07f11a",
         ordinal=1,
         authority=None,
-        line=2603,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -6094,7 +6084,6 @@ _REVIEWED_READ_CONNECTIONS: tuple[WriterIdentity, ...] = (
         fingerprint="cdb73b156f37ffa7",
         ordinal=1,
         authority=None,
-        line=1267,
         connection_escape=False,
     ),
 )
@@ -6106,6 +6095,77 @@ _REVIEWED_READ_CONNECTIONS: tuple[WriterIdentity, ...] = (
 # other identities below moved by line only. Connection acquisition expressions, database
 # domains, escape flags, authority and multiplicity remain unchanged.
 _REVIEWED_NON_SESSION_CONNECTIONS: tuple[WriterIdentity, ...] = (
+    # SQLite write intent bounds BEGIN IMMEDIATE on the connection
+    # supplied by the Landscape begin_write factory.
+    WriterIdentity(
+        "src/elspeth/core/landscape/database.py",
+        "_begin_sqlite_write",
+        "<sessions-write-connection>",
+        "write_connection",
+        "47120fd437622389",
+        1,
+        None,
+    ),
+    # The engine-only coordination path checks the reserved handle belongs
+    # to that engine and confirms on an independent read-only transaction.
+    WriterIdentity(
+        "src/elspeth/core/payload_ledger/durability.py",
+        "_reserved_transaction",
+        "<sessions-write-connection>",
+        "write_connection",
+        "4a3f98cdecc39d66",
+        1,
+        None,
+    ),
+    WriterIdentity(
+        "src/elspeth/core/payload_ledger/durability.py",
+        "durable_engine_transaction.reader",
+        "<sessions-write-connection>",
+        "write_connection",
+        "1d4f91bcbeca0563",
+        1,
+        None,
+        connection_escape=True,
+    ),
+    # Export acquires distinct snapshot and heartbeat capacity from the run
+    # database. Resume checks the same database for rows already ingested.
+    WriterIdentity(
+        "src/elspeth/engine/orchestrator/export_renewal.py",
+        "ExportRenewal._run",
+        "<non-session-write-connection>",
+        "write_connection",
+        "ee7ec2dfcd95af75",
+        1,
+        None,
+        connection_escape=True,
+    ),
+    WriterIdentity(
+        "src/elspeth/engine/orchestrator/export_renewal.py",
+        "ExportRenewal.reserve",
+        "<non-session-write-connection>",
+        "write_connection",
+        "2825cc5027ed9976",
+        1,
+        None,
+    ),
+    WriterIdentity(
+        "src/elspeth/engine/orchestrator/resume.py",
+        "pending_source_snapshot_rows",
+        "<non-session-write-connection>",
+        "write_connection",
+        "1b88581d903d77c9",
+        1,
+        None,
+    ),
+    WriterIdentity(
+        "src/elspeth/engine/orchestrator/resume.py",
+        "pending_source_snapshot_rows",
+        "<non-session-write-connection>",
+        "write_connection",
+        "a7bb7df0354d182a",
+        1,
+        None,
+    ),
     # This initializer holds the Landscape target lock and stamps only its
     # proven empty Landscape store, never the separate Sessions database.
     # Table creation now uses the shared constraint-rule restoration helper;
@@ -6118,49 +6178,27 @@ _REVIEWED_NON_SESSION_CONNECTIONS: tuple[WriterIdentity, ...] = (
         fingerprint="b887ed3ea6657001",
         ordinal=1,
         authority=None,
-        line=359,
         connection_escape=False,
     ),
-    # Permit retry observations stay on the Landscape database and pass the
-    # connection only to the reviewed immutable-baseline readers.
+    # Delivery receipts and cancellation readback use the attached Landscape
+    # store. Initial admission now uses LandscapeDB.read_only_connection().
     WriterIdentity(
-        "src/elspeth/core/landscape/run_lifecycle_repository.py",
-        "RunLifecycleRepository.begin_run",
-        "<non-session-write-connection>",
+        "src/elspeth/core/landscape/journal.py",
+        "LandscapeJournal.resolve",
+        "<sessions-write-connection>",
         "write_connection",
-        # X2 (5c0c9cada) made the rejected-write error value-free, and
-        # perf fix 7 moved the frozen manifest cache into
-        # contracts.runtime_val_manifest; 81cfb29b8 records the run's prompt
-        # inputs (run_prompt_inputs) inside begin_run's transaction. The
-        # acquisition, domain and escape are unchanged.
-        "0de24f98742971fb",
+        "7d545055529bef6e",
         1,
         None,
-        # The refusal-cause import: +1 line above; POSITION only.
-        line=513,
-        connection_escape=True,
     ),
     WriterIdentity(
         "src/elspeth/core/landscape/run_lifecycle_repository.py",
         "RunLifecycleRepository.materialize_cancelled_permit",
         "<non-session-write-connection>",
         "write_connection",
-        # 73d844a2c: the cancelled-permit header now keeps the run's prompt
-        # evidence (run_prompt_inputs); acquisition, domain and escape unchanged.
-        # 9e9509309: its seat read is renamed live_leader -> seat_holder (body
-        # text only); 407d144e… -> 4ed1cfc1…, line unchanged.
-        # A run that ends on its own before the cancel's takeover is returned
-        # as it ended (body text only); 4ed1cfc1… -> the value below, and the
-        # refusal-cause import above moves it +1 line. Acquisition, domain and
-        # escape unchanged.
-        # A run revived before the cancel's re-read re-raises the refusal (a
-        # missing run alone fails closed); body text only, cc91630c… -> the
-        # value below, line unchanged.
-        # Merged after a sibling change that adds a line above: POSITION only.
-        "cffd9c4cde587511",
+        "10f12de40104431b",
         1,
         None,
-        line=658,
         connection_escape=True,
     ),
     # db303fc21: a resume reads the run's stored prompt-input evidence on a
@@ -6176,7 +6214,6 @@ _REVIEWED_NON_SESSION_CONNECTIONS: tuple[WriterIdentity, ...] = (
         1,
         None,
         # The refusal-cause import: +1 line above; POSITION only.
-        line=630,
     ),
     # ADR-047 fresh-time amendment: the PRAGMA verifier installs the reviewed
     # commit guard; three advisory lease readers use the fresh clock helper.
@@ -6200,7 +6237,6 @@ _REVIEWED_NON_SESSION_CONNECTIONS: tuple[WriterIdentity, ...] = (
         "4e9098161956fab6",
         1,
         None,
-        line=151,
     ),
     WriterIdentity(
         "src/elspeth/core/landscape/database.py",
@@ -6210,7 +6246,6 @@ _REVIEWED_NON_SESSION_CONNECTIONS: tuple[WriterIdentity, ...] = (
         "1084a431b73718a3",
         1,
         None,
-        line=901,
     ),
     # Re-pinned by P4-D6 step 5 (cross-module rule): the connection is handed
     # to ``read_schema_identities`` behind a plain import, whose body executes
@@ -6223,7 +6258,6 @@ _REVIEWED_NON_SESSION_CONNECTIONS: tuple[WriterIdentity, ...] = (
         "54f25c9b2650a66b",
         1,
         None,
-        line=926,
     ),
     WriterIdentity(
         "src/elspeth/core/landscape/database.py",
@@ -6233,27 +6267,25 @@ _REVIEWED_NON_SESSION_CONNECTIONS: tuple[WriterIdentity, ...] = (
         "f95bb339c5816e92",
         1,
         None,
-        line=1032,
     ),
     WriterIdentity(
         "src/elspeth/core/landscape/database.py",
         "LandscapeDB._verify_sqlite_pragmas",
         "<sessions-write-connection>",
         "write_connection",
-        "7b14f45607d6611f",
+        "ee7d65d2fec50203",
         1,
         None,
-        line=1252,
     ),
     WriterIdentity(
         "src/elspeth/core/landscape/database.py",
         "LandscapeDB._create_sqlcipher_engine._creator",
         "<sessions-write-connection>",
         "write_connection",
-        "bc4b6272008ed6ec",
+        # The SQLCipher creator uses the same compiled arguments as its descriptor.
+        "a4287874fa09c6e8",
         1,
         None,
-        line=1397,
         connection_escape=True,
     ),
     # Re-pinned by P4-D6 step 5 (cross-module rule): same shape as
@@ -6266,7 +6298,6 @@ _REVIEWED_NON_SESSION_CONNECTIONS: tuple[WriterIdentity, ...] = (
         "bca7301699f0abd0",
         1,
         None,
-        line=1418,
     ),
     # ``with begin_write(self._engine) as conn`` inside LandscapeDB: the
     # in-file wrapper hop is transparent and ``self`` carries the declared
@@ -6279,7 +6310,6 @@ _REVIEWED_NON_SESSION_CONNECTIONS: tuple[WriterIdentity, ...] = (
         "dc8b3ee57e650e2d",
         1,
         None,
-        line=1431,
         connection_escape=True,
     ),
     WriterIdentity(
@@ -6290,17 +6320,16 @@ _REVIEWED_NON_SESSION_CONNECTIONS: tuple[WriterIdentity, ...] = (
         "4644a6cc893b4d09",
         1,
         None,
-        line=1458,
     ),
     WriterIdentity(
         "src/elspeth/core/landscape/database.py",
         "LandscapeDB._validate_schema",
         "<non-session-write-connection>",
         "write_connection",
-        "2cfb5322571d6d44",
+        # Schema diagnostics use the configured descriptor. The shared trigger check reads the same Landscape connection.
+        "d372970c8d2739c8",
         1,
         None,
-        line=1715,
     ),
     WriterIdentity(
         "src/elspeth/core/landscape/database.py",
@@ -6310,7 +6339,6 @@ _REVIEWED_NON_SESSION_CONNECTIONS: tuple[WriterIdentity, ...] = (
         "44c4543542ceeb85",
         1,
         None,
-        line=2265,
         connection_escape=True,
     ),
     WriterIdentity(
@@ -6318,34 +6346,22 @@ _REVIEWED_NON_SESSION_CONNECTIONS: tuple[WriterIdentity, ...] = (
         "LandscapeDB.write_connection",
         "<non-session-write-connection>",
         "write_connection",
-        "222b5f4b0d258dbe",
+        "2020ff28b5b01dfa",
         1,
         None,
-        line=2247,
         connection_escape=True,
     ),
+    # The connection context includes the PostgreSQL isolation setting and
+    # yields the read model on this same handle, so the escape stays pinned.
     WriterIdentity(
         "src/elspeth/core/landscape/export_read_model.py",
         "open_export_read_transaction",
         "<sessions-write-connection>",
         "write_connection",
-        "ffdb0616b1c68213",
+        "abdee2d7dae584d4",
         1,
         None,
-        line=542,
         connection_escape=True,
-    ),
-    # open_export_read_transaction acquires twice: engine.connect()
-    # (yielded, so an escape) and the REPEATABLE READ rebinding.
-    WriterIdentity(
-        "src/elspeth/core/landscape/export_read_model.py",
-        "open_export_read_transaction",
-        "<sessions-write-connection>",
-        "write_connection",
-        "9d39978e72854dca",
-        1,
-        None,
-        line=547,
     ),
     WriterIdentity(
         "src/elspeth/core/landscape/scheduler/leases.py",
@@ -6357,7 +6373,6 @@ _REVIEWED_NON_SESSION_CONNECTIONS: tuple[WriterIdentity, ...] = (
         "e6f248b018079f85",
         1,
         None,
-        line=1281,
         connection_escape=True,
     ),
     WriterIdentity(
@@ -6370,7 +6385,6 @@ _REVIEWED_NON_SESSION_CONNECTIONS: tuple[WriterIdentity, ...] = (
         None,
         # p5-db-chroma (2026-11-15): 493 -> 487, POSITION ONLY. The fingerprint is
         # byte-identical; the -6 is the removed if_exists replace path above it.
-        line=487,
         connection_escape=True,
     ),
     WriterIdentity(
@@ -6382,8 +6396,18 @@ _REVIEWED_NON_SESSION_CONNECTIONS: tuple[WriterIdentity, ...] = (
         1,
         None,
         # p5-db-chroma (2026-11-15): 921 -> 915, POSITION ONLY (same -6 shift).
-        line=915,
         connection_escape=True,
+    ),
+    # Asks the output's own target database whether the target table exists. It
+    # reads the catalogue of that database, never Sessions, and writes nothing.
+    WriterIdentity(
+        "src/elspeth/plugins/sinks/database_sink.py",
+        "DatabaseSink._target_table_exists",
+        "<sessions-write-connection>",
+        "write_connection",
+        "6696683ff53c685d",
+        1,
+        None,
     ),
     WriterIdentity(
         "src/elspeth/plugins/sinks/database_sink.py",
@@ -6394,7 +6418,6 @@ _REVIEWED_NON_SESSION_CONNECTIONS: tuple[WriterIdentity, ...] = (
         1,
         None,
         # p5-db-chroma (2026-11-15): 941 -> 935, POSITION ONLY (same -6 shift).
-        line=935,
         connection_escape=True,
     ),
     # ``with LandscapeDB.from_url(...) as database`` then ``database.engine
@@ -6410,17 +6433,17 @@ _REVIEWED_NON_SESSION_CONNECTIONS: tuple[WriterIdentity, ...] = (
         "df00dc245a757212",
         1,
         None,
-        line=1132,
     ),
+    # 6f8ac51139..e9c13618ff sets full sync after the writable open. Both opens remain local-auth-only and return the connection.
+    # Both local-auth opens now close the connection if setup or descriptor cleanup fails.
     WriterIdentity(
         "src/elspeth/web/auth/local.py",
         "_connect_owner_only_database",
         "<non-session-write-connection>",
         "write_connection",
-        "04f8f6924fdd0d05",
+        "76dda56f1ada9f59",
         1,
         None,
-        line=291,
         connection_escape=True,
     ),
     WriterIdentity(
@@ -6428,33 +6451,30 @@ _REVIEWED_NON_SESSION_CONNECTIONS: tuple[WriterIdentity, ...] = (
         "_connect_owner_only_database",
         "<non-session-write-connection>",
         "write_connection",
-        "04f8f6924fdd0d05",
+        "76dda56f1ada9f59",
         2,
         None,
-        line=291,
         connection_escape=True,
     ),
-    # Exact read-only Landscape admission; neither URI/SQLCipher path writes.
+    # Admission and readiness share the SQLite inspection engine in read-only mode.
     WriterIdentity(
         "src/elspeth/core/landscape/database.py",
         "LandscapeDB.admit_existing_sqlite_store",
         "<sessions-write-connection>",
         "write_connection",
-        "40f92c2195132323",
+        "d56db4c5688659fa",
         1,
         None,
-        line=1981,
     ),
-    # The reference schema exists only in a private sqlite3 :memory: store.
+    # 6f8ac51139..e9c13618ff sets full sync on the reference connection. The reference schema still uses a private :memory: store.
     WriterIdentity(
         "src/elspeth/web/auth/local_schema.py",
         "admit_local_auth_schema",
         "<non-session-write-connection>",
         "write_connection",
-        "f7269e1274dccdd6",
+        "62146de2460b2ee3",
         1,
         None,
-        line=53,
         connection_escape=True,
     ),
     # Proven non-Sessions acquisitions (P4-D6 step 1): every origin is a
@@ -6470,11 +6490,8 @@ _REVIEWED_NON_SESSION_CONNECTIONS: tuple[WriterIdentity, ...] = (
         None,
         # CKPT-SNAP (elspeth-43ddb79074): 219 -> 205, POSITION ONLY. The fingerprint is
         # byte-identical across the move; the -14 is the height of the deleted
-        # CheckpointManager._fenced_or_plain_write above it. Edited in place rather than
-        # delete-and-append: _identity_key includes site.line, so a pure line shift
-        # leaves a SURVIVING STALE ROW that the row count cannot see, and appending
-        # instead of moving is the merge shape that loses rows when two lanes both add.
-        line=206,
+        # CheckpointManager._fenced_or_plain_write above it. (Since 0.8.21 a pure line
+        # shift is not drift: _identity_key excludes line.)
     ),
     WriterIdentity(
         "src/elspeth/core/checkpoint/manager.py",
@@ -6486,7 +6503,6 @@ _REVIEWED_NON_SESSION_CONNECTIONS: tuple[WriterIdentity, ...] = (
         None,
         # CKPT-SNAP (elspeth-43ddb79074): 241 -> 227, POSITION ONLY, same -14 and the
         # same byte-identical fingerprint as the row above.
-        line=228,
     ),
     WriterIdentity(
         "src/elspeth/core/checkpoint/recovery.py",
@@ -6499,7 +6515,6 @@ _REVIEWED_NON_SESSION_CONNECTIONS: tuple[WriterIdentity, ...] = (
         # Source snapshot admission imports moved all three recovery readers
         # down 27 lines; the scanner confirms identical owned identities.
         # #187's ``defaultdict`` import moved all three down one more line.
-        line=137,
     ),
     # Fingerprint re-pinned by elspeth-5dd23f4df9: the refuse reason this
     # function builds dropped its phantom "source-aware resume path" clause
@@ -6515,34 +6530,18 @@ _REVIEWED_NON_SESSION_CONNECTIONS: tuple[WriterIdentity, ...] = (
         "check_source_lifecycle_resumable",
         "<non-session-write-connection>",
         "write_connection",
-        "4a125a85b3de2efa",
+        "6ecbf04c54666c79",
         1,
         None,
-        # A shared canonical-version resume check was added above.
-        line=261,
-    ),
-    # Re-pinned by P4-D6 step 5: the connection is forwarded only to a
-    # same-module private callee that executes on it, which the forwarding
-    # proof now inspects; same acquisition, same fingerprint, no escape.
-    # Fingerprint re-pinned by #187: the fork-member grouping inside this
-    # connection's block became one pass over the query result instead of a
-    # rescan per group. Same acquisition, same reads, same non-session domain.
-    WriterIdentity(
-        "src/elspeth/core/checkpoint/recovery.py",
-        "check_group_satisfiability_resumable",
-        "<non-session-write-connection>",
-        "write_connection",
-        "84ae91f9ab3fd929",
-        1,
-        None,
-        line=456,
+        # A shared canonical-version resume check was added above. The states
+        # it reads are judged by source_lifecycle.incomplete_sources; the
+        # connection and its one SELECT are as reviewed.
     ),
     # MEMBER-FENCE (elspeth-43ddb79074): the three entries below moved by LINE
     # ONLY -- same symbol, same fingerprint, same domain -- because the
-    # membership fence added ~200 lines above them. This manifest is
-    # POSITION-DEPENDENT (it pins path:line per writer), unlike the fencing
-    # gate's DML digest, which is position-independent. A re-pin here is a
-    # POSITION movement and must never be ledgered as threading.
+    # membership fence added ~200 lines above them. (Since 0.8.21 this manifest
+    # is position-independent like the fencing gate's DML digest: line is
+    # recorded for messages but excluded from identity.)
     # SHARED-CONNECTION GUARD: seat_holder and the 14 other plain coordination
     # and scheduler reads now open under _maybe_serialize_shared_connection, so
     # their FINGERPRINTS moved at unchanged lines; the database.py entries moved
@@ -6564,8 +6563,17 @@ _REVIEWED_NON_SESSION_CONNECTIONS: tuple[WriterIdentity, ...] = (
         # The web-durable-cancel takeover joining the running-only set: +7 lines above; POSITION only.
         # The takeover entry points becoming a closed set: +14 lines above; POSITION only.
         # The takeover entry point becoming required, checked before BEGIN: +11 lines above; POSITION only.
-        line=1540,
         connection_escape=True,
+    ),
+    # One SELECT of the run's own seat key; it returns nothing and opens no transaction of its own.
+    WriterIdentity(
+        "src/elspeth/core/landscape/run_coordination_repository.py",
+        "RunCoordinationRepository.require_seat",
+        "<non-session-write-connection>",
+        "write_connection",
+        "97d1a4d0bad36eca",
+        1,
+        None,
     ),
     WriterIdentity(
         "src/elspeth/core/landscape/run_coordination_repository.py",
@@ -6581,7 +6589,6 @@ _REVIEWED_NON_SESSION_CONNECTIONS: tuple[WriterIdentity, ...] = (
         # The web-durable-cancel takeover joining the running-only set: +7 lines above; POSITION only.
         # The takeover entry points becoming a closed set: +14 lines above; POSITION only.
         # The takeover entry point becoming required, checked before BEGIN: +11 lines above; POSITION only.
-        line=2039,
         connection_escape=True,
     ),
     WriterIdentity(
@@ -6598,7 +6605,6 @@ _REVIEWED_NON_SESSION_CONNECTIONS: tuple[WriterIdentity, ...] = (
         # The web-durable-cancel takeover joining the running-only set: +7 lines above; POSITION only.
         # The takeover entry points becoming a closed set: +14 lines above; POSITION only.
         # The takeover entry point becoming required, checked before BEGIN: +11 lines above; POSITION only.
-        line=2064,
     ),
     WriterIdentity(
         "src/elspeth/core/landscape/run_lifecycle_repository.py",
@@ -6611,7 +6617,6 @@ _REVIEWED_NON_SESSION_CONNECTIONS: tuple[WriterIdentity, ...] = (
         # The refusal-cause import and the prepared cancel's ended-run arm:
         # +13 lines above; POSITION only.
         # The prepared cancel deferring a revived run: +4 lines above; POSITION only.
-        line=926,
     ),
     # C6 stage 3 (ADR-047): the barrier journal's database-clock read for
     # hold ages; the read connection is handed to read_landscape_transaction_time.
@@ -6623,7 +6628,6 @@ _REVIEWED_NON_SESSION_CONNECTIONS: tuple[WriterIdentity, ...] = (
         "f135ee18e5393629",
         1,
         None,
-        line=97,
         connection_escape=True,
     ),
     WriterIdentity(
@@ -6631,10 +6635,10 @@ _REVIEWED_NON_SESSION_CONNECTIONS: tuple[WriterIdentity, ...] = (
         "BarrierJournalRepository.list_blocked_barrier_items",
         "<non-session-write-connection>",
         "write_connection",
-        "82702490a6fe2a82",
+        "4822ce839682d971",
         1,
         None,
-        line=1035,
+        connection_escape=True,
     ),
     WriterIdentity(
         "src/elspeth/core/landscape/scheduler/barrier.py",
@@ -6644,37 +6648,119 @@ _REVIEWED_NON_SESSION_CONNECTIONS: tuple[WriterIdentity, ...] = (
         "ffa5ad525a376cf1",
         1,
         None,
-        line=1054,
     ),
     WriterIdentity(
         "src/elspeth/core/landscape/scheduler/barrier.py",
         "BarrierJournalRepository.list_pending_blocked_barrier_items",
         "<non-session-write-connection>",
         "write_connection",
-        "16f69926e90cddae",
+        "63bab8fbd7ee24ca",
         1,
         None,
-        line=1078,
+        connection_escape=True,
     ),
+    # After rollback, the Landscape handle is forwarded to the recovery
+    # event SELECT, then used to verify the caller's run_workers role.
+    WriterIdentity(
+        "src/elspeth/core/landscape/scheduler/dispositions.py",
+        "SchedulerDispositionRepository._verify_disposition_loss",
+        "<non-session-write-connection>",
+        "write_connection",
+        "b371c73610da4c96",
+        1,
+        None,
+        connection_escape=True,
+    ),
+    WriterIdentity(
+        "src/elspeth/core/landscape/scheduler/group_losses.py",
+        "GroupLossRepository.has_pending_coalesce_sibling",
+        "<non-session-write-connection>",
+        "write_connection",
+        "f275d2e403b5b827",
+        1,
+        None,
+        # The SELECT seeks group frames before probing work by token. The
+        # connection acquisition and read-only authority are unchanged.
+    ),
+    # Re-pinned: the read gains optional group, unadopted and lineage-frame
+    # predicates, then the run's bindings to prove each loss's closer; same
+    # acquisition, same read-only SELECT, no event.
     WriterIdentity(
         "src/elspeth/core/landscape/scheduler/group_losses.py",
         "GroupLossRepository.list_unadopted_group_losses",
         "<non-session-write-connection>",
         "write_connection",
-        "96de5f8f04d0d42b",
+        "ca40767912dd6f18",
         1,
         None,
-        line=259,
     ),
+    # Re-pinned: the read gains optional group, unadopted and lineage-frame
+    # predicates, then the run's bindings to prove each loss's closer; same
+    # acquisition, same read-only SELECT, no event.
     WriterIdentity(
         "src/elspeth/core/landscape/scheduler/group_losses.py",
         "GroupLossRepository.list_group_losses",
         "<non-session-write-connection>",
         "write_connection",
-        "b1352aa1e42a3d57",
+        "bb303085e0fa99ef",
         1,
         None,
-        line=294,
+    ),
+    # The three peer queries read the scheduler journal under the same
+    # shared-connection lock as the status checks. None exposes a connection.
+    # follower_results re-pinned: it also reads whether the failed item recorded
+    # the outcome itself; same acquisition, still one read-only SELECT.
+    WriterIdentity(
+        "src/elspeth/core/landscape/scheduler/read_model.py",
+        "SchedulerReadModel.follower_results",
+        "<non-session-write-connection>",
+        "write_connection",
+        "b15780bddc813036",
+        1,
+        None,
+    ),
+    WriterIdentity(
+        "src/elspeth/core/landscape/scheduler/read_model.py",
+        "SchedulerReadModel.peer_producer_owners",
+        "<non-session-write-connection>",
+        "write_connection",
+        "8911216a3fbd8681",
+        1,
+        None,
+    ),
+    # How long another worker's rows of an unfinished output write stay leased: one
+    # read-only SELECT under the same lock, then the one database-clock read, which
+    # is the only call that receives the connection.
+    WriterIdentity(
+        "src/elspeth/core/landscape/scheduler/read_model.py",
+        "SchedulerReadModel.seconds_until_open_write_rows_are_free",
+        "<non-session-write-connection>",
+        "write_connection",
+        "3e0febaaf0ad1fda",
+        1,
+        None,
+        connection_escape=True,
+    ),
+    # The workers behind failed rows that still owe work: two read-only SELECTs under
+    # the same lock, the workers of the run and then the failed items. It exposes no
+    # connection.
+    WriterIdentity(
+        "src/elspeth/core/landscape/scheduler/read_model.py",
+        "SchedulerReadModel.peers_that_left_failed_work",
+        "<non-session-write-connection>",
+        "write_connection",
+        "8b214370e6b280c3",
+        1,
+        None,
+    ),
+    WriterIdentity(
+        "src/elspeth/core/landscape/scheduler/read_model.py",
+        "SchedulerReadModel.can_relinquish_pending",
+        "<non-session-write-connection>",
+        "write_connection",
+        "c479dbb240be1d01",
+        1,
+        None,
     ),
     WriterIdentity(
         "src/elspeth/core/landscape/scheduler/read_model.py",
@@ -6684,27 +6770,24 @@ _REVIEWED_NON_SESSION_CONNECTIONS: tuple[WriterIdentity, ...] = (
         "d183782faa1d9736",
         1,
         None,
-        line=92,
     ),
     WriterIdentity(
         "src/elspeth/core/landscape/scheduler/read_model.py",
         "SchedulerReadModel.count_failed_in_set",
         "<non-session-write-connection>",
         "write_connection",
-        "51f823e60b2dae34",
+        "ef70fbfb919654ee",
         1,
         None,
-        line=124,
     ),
     WriterIdentity(
         "src/elspeth/core/landscape/scheduler/read_model.py",
         "SchedulerReadModel.has_peer_owned_work",
         "<non-session-write-connection>",
         "write_connection",
-        "37b90253dbe117d3",
+        "d9bd3a9455dd3f62",
         1,
         None,
-        line=170,
     ),
     WriterIdentity(
         "src/elspeth/core/landscape/scheduler/read_model.py",
@@ -6714,7 +6797,15 @@ _REVIEWED_NON_SESSION_CONNECTIONS: tuple[WriterIdentity, ...] = (
         "1161692089f437fd",
         1,
         None,
-        line=195,
+    ),
+    WriterIdentity(
+        "src/elspeth/core/landscape/scheduler/read_model.py",
+        "SchedulerReadModel.count_work_awaiting_resume",
+        "<non-session-write-connection>",
+        "write_connection",
+        "ac17992d2da3971d",
+        1,
+        None,
     ),
     WriterIdentity(
         "src/elspeth/core/landscape/scheduler/read_model.py",
@@ -6724,7 +6815,17 @@ _REVIEWED_NON_SESSION_CONNECTIONS: tuple[WriterIdentity, ...] = (
         "162a10c17730aa7b",
         1,
         None,
-        line=206,
+    ),
+    # The drain guard's progress measure: one read-only SELECT over the journal
+    # under the same shared-connection lock. It exposes no connection.
+    WriterIdentity(
+        "src/elspeth/core/landscape/scheduler/read_model.py",
+        "SchedulerReadModel.remaining_work",
+        "<non-session-write-connection>",
+        "write_connection",
+        "03967b3b349f2fd8",
+        1,
+        None,
     ),
     WriterIdentity(
         "src/elspeth/core/landscape/scheduler/read_model.py",
@@ -6734,7 +6835,6 @@ _REVIEWED_NON_SESSION_CONNECTIONS: tuple[WriterIdentity, ...] = (
         "fadce3c6136f935d",
         1,
         None,
-        line=217,
     ),
     WriterIdentity(
         "src/elspeth/core/landscape/scheduler/read_model.py",
@@ -6744,7 +6844,6 @@ _REVIEWED_NON_SESSION_CONNECTIONS: tuple[WriterIdentity, ...] = (
         "dd1c02977153bea7",
         1,
         None,
-        line=248,
     ),
     WriterIdentity(
         "src/elspeth/core/landscape/scheduler/read_model.py",
@@ -6754,7 +6853,6 @@ _REVIEWED_NON_SESSION_CONNECTIONS: tuple[WriterIdentity, ...] = (
         "d9ed176fbed442d6",
         1,
         None,
-        line=259,
     ),
     WriterIdentity(
         "src/elspeth/core/landscape/scheduler/read_model.py",
@@ -6764,7 +6862,6 @@ _REVIEWED_NON_SESSION_CONNECTIONS: tuple[WriterIdentity, ...] = (
         "c97683f0ca47a888",
         1,
         None,
-        line=296,
     ),
     WriterIdentity(
         "src/elspeth/core/rate_limit/limiter.py",
@@ -6773,10 +6870,11 @@ _REVIEWED_NON_SESSION_CONNECTIONS: tuple[WriterIdentity, ...] = (
         "write_connection",
         # 2026-11-16 http-deadline: the same rate-limiter-owned SQLite file, now
         # wrapped in _RollbackSQLiteBucket (rolls back a failed bucket write).
-        "9885e663524766b2",
+        # 6f8ac51139..e9c13618ff sets full sync on that file. Its ownership and rollback wrapper are unchanged.
+        # The bucket and its cleanup worker still share this limiter-owned connection.
+        "b8ad7e4aa5058268",
         1,
         None,
-        line=258,
         connection_escape=True,
     ),
     WriterIdentity(
@@ -6787,7 +6885,6 @@ _REVIEWED_NON_SESSION_CONNECTIONS: tuple[WriterIdentity, ...] = (
         "7e1168bb961c9d7e",
         1,
         None,
-        line=738,
     ),
     # ``with open_landscape_db(settings) as db, db.read_only_connection() as conn``:
     # the tutorial's live-run projection reads Landscape data and hands the
@@ -6800,7 +6897,6 @@ _REVIEWED_NON_SESSION_CONNECTIONS: tuple[WriterIdentity, ...] = (
         "5684c68046118475",
         1,
         None,
-        line=506,
         connection_escape=True,
     ),
 )
@@ -6839,6 +6935,8 @@ _NON_SESSION_ENGINE_FACTORIES = frozenset(
         # One leader-fenced begin_write on a Tier1Engine (ADR-030); yields the
         # Landscape connection it opened.
         "elspeth.core.landscape.run_coordination_repository.fenced_leader_transaction",
+        "elspeth.core.landscape.run_coordination_repository.fenced_member_transaction",
+        "elspeth.core.landscape.item_fencing.fenced_item_transaction",
         # The scheduler's two named transaction factories over a Tier1Engine:
         # ``fenced_write`` returns ``fenced_leader_transaction(engine, ...)``
         # after refusing a missing token, ``legacy_unfenced_recover_expired_
@@ -6857,6 +6955,7 @@ _NON_SESSION_ENGINE_FACTORIES = frozenset(
 # so the Landscape repositories keep their statement-level classification
 # (package premise) rather than acquiring a manifest row per site.
 _LANDSCAPE_CONNECTION_VERBS = frozenset({"connection", "write_connection", "read_only_connection"})
+_ARBITRATION_SCOPE = "elspeth.core.payload_ledger.arbitration.ArbitrationScope"
 _NON_SESSION_ENGINE_TYPES = frozenset(
     {
         "elspeth.core.landscape.database.LandscapeDB",
@@ -6877,6 +6976,7 @@ _NON_SESSION_ENGINE_TYPES = frozenset(
 _DECLARED_NON_SESSION_PACKAGES = (
     "src/elspeth/core/landscape/",
     "src/elspeth/core/checkpoint/",
+    "src/elspeth/core/payload_ledger/",
     "src/elspeth/core/retention/",
 )
 _SESSION_SHAPED_IMPORT_ROOT = "elspeth.web"
@@ -6918,6 +7018,29 @@ _TRANSACTION_CONTROL_SQL = frozenset(
     }
 )
 _PRAGMA_ASSIGNMENT = re.compile(r"PRAGMA\s+[A-Za-z_][A-Za-z0-9_]*\s*=\s*[A-Za-z0-9_]+", flags=re.IGNORECASE)
+
+# Bind each exact connection control to its symbol and the module that
+# establishes its receiver. The limiter passes its SQLite connection into
+# the bucket, whose put and leak methods reserve the writer before counting.
+_REVIEWED_SQLITE_CONNECTION_CONTROLS: dict[str, tuple[str, frozenset[tuple[str, str]]]] = {
+    # A wait for the limiter renews the row's claim between its polls. The bucket, its
+    # connection and its transaction statements are unchanged.
+    "src/elspeth/core/rate_limit/limiter.py": (
+        "df7f48616402f55f66b04f8b4fec235707ff0b1444788566fa483e8e98455234",
+        frozenset(
+            {
+                ("RateLimiter.__init__", "self._conn.execute('PRAGMA synchronous=FULL')"),
+                ("_RollbackSQLiteBucket.put", "self.conn.execute('BEGIN IMMEDIATE')"),
+                ("_RollbackSQLiteBucket.leak", "self.conn.execute('BEGIN IMMEDIATE')"),
+            }
+        ),
+    ),
+    # The module binds the listener's cursor and the installer's SQLite dialect guard.
+    "src/elspeth/core/sqlite.py": (
+        "8e96bb244ef03cac9297e2bb7c92d1afa91e5110ea80a2c55d3fcb6a8a23b4fb",
+        frozenset({("_set_full_sync", "cursor.execute('PRAGMA synchronous=FULL')")}),
+    ),
+}
 # The two SQLite header sentinels the session schema stamps (P4-D6 family S):
 # a statement of exactly this shape is a typed write on the schema-identity
 # table (operation ``stamp_sqlite_sentinel``), so it needs an authority and a
@@ -6960,9 +7083,12 @@ _IDENTITY_LIFECYCLE_REGISTRY_SHA256 = "67f72b7de915319ba67966d764851268b122c9bde
 # a scalar decision only. Changing either source withdraws this grant.
 # These pins require semantic review and adversarial runtime controls;
 # computing a new hash alone does not review a changed transfer.
-_COMPOSER_QUOTA_CALLER_SHA256 = "187562009fd7e5a485e138bc891999d14f981d75771761fc9ce57ebb5c635e9f"
+_COMPOSER_QUOTA_CALLER_SHA256 = "13a08d5145ea97a37f863654d781b40a23a2088797213c3b1e40514300921318"
 _COMPOSER_QUOTA_MODULE_SHA256 = "1589d3e46b329b32619a87ccb9b984e5bf57b3d782d3602d2097b7fb6647c9db"
 _STORAGE_READ_HOP_FINGERPRINT = "2a7323eaf645d96a"
+# Creation delegates to a public validator in the same module. Bind both
+# bodies and still require the ordinary strict proof for every connection use.
+_BLOB_CREATION_READ_FINGERPRINT = "69bd1bc6543d0992"
 # Session settings a probe may set on its own connection (P4-D6 family K):
 # ``SET LOCAL <name> = <literal>`` for a CLOSED set of names, and nothing
 # else. The value is scoped to the current transaction, changes no row and
@@ -6985,13 +7111,16 @@ _EXPLICIT_NON_SQL_EXECUTE_RECEIVER_TYPES = frozenset(
 )
 _TRANSPARENT_SQLALCHEMY_STATEMENT_METHODS = frozenset(
     {
+        "add_columns",
         "cte",
         "distinct",
         "execution_options",
+        "filter_by",
         "from_select",
         "group_by",
         "inline",
         "join",
+        "join_from",
         "limit",
         "on_conflict_do_nothing",
         "on_conflict_do_update",
@@ -7037,6 +7166,7 @@ _READ_ONLY_BARE_PRAGMAS = frozenset(
         "PAGE_SIZE",
         "QUERY_ONLY",
         "SCHEMA_VERSION",
+        "SYNCHRONOUS",
         "TABLE_LIST",
         "USER_VERSION",
     }
@@ -7148,8 +7278,9 @@ def _parent_node(node: ast.AST) -> ast.AST:
 def _attach_parents(tree: ast.AST) -> None:
     for parent in ast.walk(tree):
         for child in ast.iter_child_nodes(parent):
-            # CPython shares one Load/Store/Del instance across every parsed tree; a parent link there leaks.
-            if isinstance(child, ast.expr_context):
+            # CPython shares one instance of each context and operator across parsed trees.
+            # A parent link on any of them leaks into unrelated trees.
+            if isinstance(child, (ast.expr_context, ast.boolop, ast.operator, ast.unaryop, ast.cmpop)):
                 continue
             child._inventory_parent = parent  # type: ignore[attr-defined]
 
@@ -7623,12 +7754,116 @@ class _ProductionWriterCollector(ast.NodeVisitor):
             return False
         if self._qualified_database_domain(self._declared_factory_qualified_name(expression.func, use=use)) == "non_sessions":
             return True
+        if self._landscape_payload_context(expression, use=use, depth=depth):
+            return True
         if self._enclosing_declared_engine_type(use) is not None:
             return True
         callee = self._local_callable_definition(expression)
         if callee is not None and depth <= 3 and self._returns_only_module_rooted_contexts(callee, depth=depth + 1):
             return True
         return self._call_roots_in_module(expression, use=use, depth=depth)
+
+    def _landscape_payload_handle(self, db: ast.expr, *, use: ast.AST, engine: bool = False) -> bool:
+        """``db``, the first argument of a payload ledger transaction or phase, is a Landscape handle of this package."""
+        if not self.declared_non_session_module:
+            return False
+        if self._expression_database_domain(db, use=use) == "non_sessions":
+            return True
+        return (
+            not engine
+            and isinstance(db, ast.Attribute)
+            and (
+                (isinstance(db.value, ast.Name) and self._self_binding_method(use, db.value.id) is not None)
+                or (
+                    db.attr == "db"
+                    and self._payload_handle_owner(db.value, use=use)
+                    in {
+                        _ARBITRATION_SCOPE,
+                        "elspeth.core.payload_ledger.store.LedgerStore",
+                    }
+                )
+            )
+        )
+
+    def _landscape_payload_context(self, call: ast.Call, *, use: ast.AST, depth: int) -> bool:
+        """Keep the payload ledger's context proof inside the package premise.
+
+        The generic Engine variant needs positive engine provenance. The
+        LandscapeDB-only variants also admit the unshadowed repository's own
+        handle. A deadline, confirm callback or worker token is not a handle.
+        """
+        if not self.declared_non_session_module or depth > 3:
+            return False
+        qualified = self._declared_factory_qualified_name(call.func, use=use)
+        if (
+            qualified
+            in {
+                "elspeth.core.payload_ledger.durability.durable_transaction",
+                "elspeth.core.payload_ledger.durability.durable_engine_transaction",
+                "elspeth.core.payload_ledger.arbitration._transaction",
+            }
+            and call.args
+        ):
+            return self._landscape_payload_handle(call.args[0], use=use, engine=qualified.endswith(".durable_engine_transaction"))
+        if not isinstance(call.func, ast.Attribute):
+            return False
+        receiver = call.func.value
+        if call.func.attr in _LANDSCAPE_CONNECTION_VERBS:
+            return self._expression_database_domain(receiver, use=use) == "non_sessions"
+        if call.func.attr not in {"transaction", "coordination_transaction", "_decision"}:
+            return False
+        owner = self._payload_handle_owner(receiver, use=use)
+        if owner == _ARBITRATION_SCOPE:
+            return call.func.attr == "transaction" or (
+                call.func.attr == "coordination_transaction"
+                and len(call.args) == 1
+                and self._expression_database_domain(call.args[0], use=use) == "non_sessions"
+            )
+        if owner == "elspeth.core.payload_ledger.grants.ShareGrants" and call.func.attr == "_decision":
+            # HeldShare borrows the grant service's transaction. Verify its
+            # factory still returns only Landscape contexts.
+            methods = [
+                method
+                for method in self.class_methods.values()
+                if method is not None
+                and _symbol(method) == "ShareGrants._decision"
+                and self._module_qualified_name() == "elspeth.core.payload_ledger.grants"
+            ]
+            return len(methods) == 1 and self._returns_only_module_rooted_contexts(methods[0], depth=depth + 1)
+        return False
+
+    def _payload_handle_owner(self, receiver: ast.expr, *, use: ast.AST) -> str | None:
+        """One nominal parameter, an owned field, or a unique local alias of that field."""
+        if isinstance(receiver, ast.Name):
+            reaching, complete, _ = self._visible_reaching_bindings(use, receiver.id)
+            if not complete or len(reaching) != 1:
+                return None
+            binding = reaching[0]
+            if isinstance(binding.node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                args = binding.node.args
+                for parameter in (*args.posonlyargs, *args.args, *args.kwonlyargs):
+                    if parameter.arg == receiver.id:
+                        names = self._annotation_type_qualified_names(parameter.annotation)
+                        return next(iter(names)) if names and len(names) == 1 else None
+            if not isinstance(binding.value, ast.Attribute):
+                return None
+            receiver = binding.value
+        if not isinstance(receiver, ast.Attribute) or not isinstance(receiver.value, ast.Name):
+            return None
+        method = self._self_binding_method(use, receiver.value.id)
+        if method is None:
+            return None
+        # Dataclass fields are declared on the class, ordinary instance
+        # fields have a single constructor assignment.
+        fields = [
+            node.annotation
+            for node in self.method_owners[id(method)].body
+            if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.target.id == receiver.attr
+        ]
+        if not fields:
+            return self._self_attribute_class(use, receiver)
+        names = self._annotation_type_qualified_names(fields[0]) if len(fields) == 1 else None
+        return next(iter(names)) if names and len(names) == 1 else None
 
     def _returns_only_module_rooted_contexts(self, callee: ast.FunctionDef | ast.AsyncFunctionDef, *, depth: int) -> bool:
         """A same-module factory whose every return is a module-rooted transaction context, judged in ITS scope.
@@ -7839,11 +8074,15 @@ class _ProductionWriterCollector(ast.NodeVisitor):
         return annotations[0] if len(annotations) == 1 else None
 
     def _is_local_session_setting(self, statement: ast.expr | None, *, use: ast.AST) -> bool:
-        """Every text the statement can hold is ``SET LOCAL <allowlisted setting> = <literal>``."""
+        """Only the reviewed transaction isolation statement or allowlisted SET LOCAL timeouts."""
 
         texts = self._literal_statement_texts(statement, use=use)
         if texts is None:
             return False
+        # Payload retention checks take one PostgreSQL snapshot. This
+        # statement only sets isolation for the current transaction.
+        if texts == ["SET TRANSACTION ISOLATION LEVEL REPEATABLE READ"]:
+            return True
         matches = [_SESSION_LOCAL_SETTING_STATEMENT.fullmatch(text.strip()) for text in texts]
         return bool(matches) and all(match is not None and match.group("setting").lower() in _SESSION_LOCAL_SETTINGS for match in matches)
 
@@ -7867,6 +8106,30 @@ class _ProductionWriterCollector(ast.NodeVisitor):
         if text.upper() in _TRANSACTION_CONTROL_SQL:
             return True
         return _PRAGMA_ASSIGNMENT.fullmatch(text) is not None
+
+    def _is_reviewed_sqlite_connection_control(self, execution: ast.Call) -> bool:
+        if self.path == "src/elspeth/core/landscape/database.py" and _symbol(execution) == "sqlite_busy_timeout":
+            # All three raw PRAGMAs, the checked wait, the prior value and
+            # the restore-or-invalidate path belong to this one helper.
+            owner = self._enclosing_function(execution)
+            return (
+                owner is not None
+                and self.declared_non_session_module
+                and _statement_fingerprint(owner) == "432e1c3fb67f1350"
+                and ast.unparse(execution)
+                in {
+                    "raw.execute('PRAGMA busy_timeout')",
+                    "raw.execute(f'PRAGMA busy_timeout={wait}')",
+                    "raw.execute(f'PRAGMA busy_timeout={previous}')",
+                }
+            )
+        reviewed = _REVIEWED_SQLITE_CONNECTION_CONTROLS.get(self.path)
+        if reviewed is None:
+            return False
+        digest, calls = reviewed
+        if (_symbol(execution), ast.unparse(execution)) not in calls:
+            return False
+        return hashlib.sha256(stable_ast_dump(self.tree).encode()).hexdigest() == digest
 
     def _record_connection(self, acquisition: ast.Call, *, escapes: bool) -> None:
         # A transparent hop (a factory-return call, or a wrapper that acquires
@@ -8840,6 +9103,34 @@ class _ProductionWriterCollector(ast.NodeVisitor):
     def _has_explicit_non_sql_execute_receiver(self, execution: ast.Call) -> bool:
         if not (isinstance(execution.func, ast.Attribute) and execution.func.attr == "execute"):
             return False
+        if (
+            self._module_qualified_name() == "elspeth.core.payload_ledger.executor"
+            and self.declared_non_session_module
+            and not execution.args
+            and not execution.keywords
+        ):
+            # The purge executor's private _batch(...).execute() dispatches
+            # work. Require the single return to construct that exact local type.
+            constructor: ast.expr | None = execution.func.value
+            if isinstance(constructor, ast.Name):
+                bindings, complete, _ = self._visible_reaching_bindings(execution, constructor.id)
+                if not complete or len(bindings) != 1:
+                    return False
+                constructor = bindings[0].value
+            if not isinstance(constructor, ast.Call):
+                return False
+            factory = self._local_callable_definition(constructor)
+            if factory is None or factory.name != "_batch" or factory.decorator_list:
+                return False
+            batch = "elspeth.core.payload_ledger.executor._Batch"
+            returns = self._direct_returns(factory)
+            if self._annotation_type_qualified_names(factory.returns) != {batch} or len(returns) != 1:
+                return False
+            value = returns[0].value
+            if not isinstance(value, ast.Call) or not isinstance(value.func, ast.Name) or value.func.id != "_Batch":
+                return False
+            reaching, complete, scope = self._visible_reaching_bindings(value, value.func.id)
+            return complete and scope is self.tree and len(reaching) == 1 and isinstance(reaching[0].node, ast.ClassDef)
         if isinstance(execution.func.value, ast.Attribute):
             annotation = self._self_attribute_annotation(execution, execution.func.value)
             declared = self._annotation_type_qualified_names(annotation)
@@ -9829,7 +10120,11 @@ class _ProductionWriterCollector(ast.NodeVisitor):
                     and self._is_obviously_read_only_statement(func.value, use=use, visited=visited)
                     and all(self._is_obviously_read_only_statement(arg, use=use, visited=visited) for arg in expression.args)
                 )
-            if isinstance(func, ast.Attribute) and func.attr in _TRANSPARENT_SQLALCHEMY_STATEMENT_METHODS:
+            # Follow outerjoin_from only to prove an existing SELECT. Its
+            # receiver alone does not establish the joined tables' domain.
+            if isinstance(func, ast.Attribute) and (
+                func.attr == "outerjoin_from" or func.attr in _TRANSPARENT_SQLALCHEMY_STATEMENT_METHODS
+            ):
                 return self._is_obviously_read_only_statement(func.value, use=use, visited=visited)
             return self._private_helper_returns_only_read_only_statements(expression, visited=visited)
         if isinstance(expression, ast.Constant) and isinstance(expression.value, str):
@@ -10288,7 +10583,10 @@ class _ProductionWriterCollector(ast.NodeVisitor):
             if any(id(linked) == id(acquisition) for linked in self._connection_acquisitions_for(candidate)):
                 statement = candidate.args[0] if candidate.args else None
                 statement_domain = self._statement_database_domain(statement)
-                if statement_domain == "unknown" and self._is_obviously_read_only_statement(statement, use=candidate):
+                if statement_domain == "unknown" and (
+                    self._is_obviously_read_only_statement(statement, use=candidate)
+                    or self._is_reviewed_sqlite_connection_control(candidate)
+                ):
                     continue
                 # Raw SQL that names no Sessions table cannot contradict a
                 # proven non-Sessions origin; raw SQL naming one still does.
@@ -10665,6 +10963,34 @@ class _ProductionWriterCollector(ast.NodeVisitor):
         collector, and from there on the walk is strict.
         """
 
+        if (
+            self.path == "src/elspeth/core/payload_ledger/activation.py"
+            and _symbol(call) == "_require_fresh_database"
+            and isinstance(call.func, ast.Name)
+            and call.func.id in {"_require_local", "database_target_is_empty"}
+        ):
+            # The durability check reads raw driver state and a module SQL
+            # constant. The catalog helper also accepts an Engine, but here
+            # receives the existing Connection. Neither returns a capability.
+            # Bind the imports and both modules, including SQL and helpers.
+            imported = self._resolvable_imported_callee(call)
+            if imported is None or call.args != [argument] or call.keywords or argument.id != "conn":
+                return False
+            peer, definition = imported
+            if definition.name == "_require_local":
+                return (
+                    peer.path == "src/elspeth/core/payload_ledger/durability.py"
+                    # Rebound when the confirmation read gained its repeat
+                    # loop in _confirm, and again when durable_phase was added
+                    # beside it. _require_local itself is unchanged.
+                    and hashlib.sha256(stable_ast_dump(peer.tree).encode()).hexdigest()
+                    == "d76e391ced5a633a73e6ab81cdc95ad242eec4a698495e4a28d5db54233545a9"
+                )
+            return (
+                peer.path == "src/elspeth/core/schema_shape.py"
+                and hashlib.sha256(stable_ast_dump(peer.tree).encode()).hexdigest()
+                == "71d2f183c1b379bd49f3bb908851d48de42923eb353d690ff9bcb20aebb49c1f"
+            )
         if self._forward_is_own_wrapper_acquisition(call, argument, depth=depth, active=active, strict=strict):
             return True
         owner: _ProductionWriterCollector = self
@@ -10681,6 +11007,16 @@ class _ProductionWriterCollector(ast.NodeVisitor):
         if self._is_reviewed_storage_read_hop(call, argument):
             return True
         callee = self._resolvable_private_callee(call)
+        if strict and self.path == "src/elspeth/web/sessions/composer_effect_receipts.py":
+            caller = self._enclosing_function(call)
+            if (
+                caller is not None
+                and caller.name == "validate_blob_creation_origin"
+                and isinstance(call.func, ast.Name)
+                and call.func.id == "validate_effect_origin"
+                and self._connection_reach_fingerprint(caller) == _BLOB_CREATION_READ_FINGERPRINT
+            ):
+                callee = self._local_callable_definition(call)
         if callee is None:
             imported = self._resolvable_imported_callee(call)
             if imported is None:
@@ -10693,6 +11029,18 @@ class _ProductionWriterCollector(ast.NodeVisitor):
         key = (id(callee), parameter)
         if key in active:
             return False
+        if (
+            owner is self
+            and self.path == "src/elspeth/web/sessions/service.py"
+            and _symbol(call) == "SessionServiceImpl._effective_state_record_on_connection"
+            and _symbol(callee) == "SessionServiceImpl._apply_graph_review_on_connection"
+            and parameter == "conn"
+        ):
+            # A revert candidate reaches the effective record at the depth
+            # limit. Prove the projection separately, retaining the cycle
+            # guard and requiring every downstream execution to be a read.
+            depth = 1
+            strict = True
         return owner._connection_uses_are_contained(callee, parameter, depth=depth, active=active | {key}, strict=strict)
 
     def _is_reviewed_storage_read_hop(self, call: ast.Call, argument: ast.Name) -> bool:
@@ -10949,7 +11297,7 @@ class _ProductionWriterCollector(ast.NodeVisitor):
                 if self._is_sqlite_sentinel_stamp(statement, use=call):
                     self._emit(call, _SCHEMA_IDENTITY_TABLE, "stamp_sqlite_sentinel")
                     continue
-                if self._is_session_engine_configuration(call, statement):
+                if self._is_session_engine_configuration(call, statement) or self._is_reviewed_sqlite_connection_control(call):
                     self.classified_execution_calls.add(id(call))
                     continue
                 if self._is_local_session_setting(statement, use=call):
@@ -11717,6 +12065,7 @@ class _CallerSideProof:
         self._collectors = [collector for collector, _ in collected]
         self._calls_by_name: dict[str, list[tuple[_ProductionWriterCollector, ast.Call]]] = {}
         self._references_by_name: dict[str, list[tuple[_ProductionWriterCollector, ast.AST]]] = {}
+        self._from_imports: list[tuple[_ProductionWriterCollector, ast.ImportFrom]] = []
         self._classes: dict[str, tuple[_ProductionWriterCollector, ast.ClassDef]] = {}
         self._functions: dict[
             str,
@@ -11732,7 +12081,9 @@ class _CallerSideProof:
         self._alias_package_reexports()
         for collector in self._collectors:
             for node in ast.walk(collector.tree):
-                if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
+                if isinstance(node, ast.ImportFrom):
+                    self._from_imports.append((collector, node))
+                elif isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
                     self._references_by_name.setdefault(node.id, []).append((collector, node))
                 elif isinstance(node, ast.Attribute):
                     self._references_by_name.setdefault(node.attr, []).append((collector, node))
@@ -11747,10 +12098,21 @@ class _CallerSideProof:
         self._memo: dict[tuple[int, str], bool | None] = {}
         self._unreferenced: dict[int, bool] = {}
         self._cutoffs = 0
+        self._credential_initializer = self._reviewed_credential_initializer()
 
     def proven_site_indexes(self) -> dict[int, set[int]]:
         proven: dict[int, set[int]] = {}
         for collector in self._collectors:
+            # Only the BEGIN itself is local. CREATE still needs the separate
+            # schema and all-callers proof for its received connection.
+            if self._credential_initializer is not None and collector.path == "src/elspeth/web/auth/local.py":
+                for index, node in enumerate(collector.site_nodes):
+                    if (
+                        collector._enclosing_function(node) is self._credential_initializer
+                        and isinstance(node, ast.Call)
+                        and ast.unparse(node) == "conn.execute('BEGIN IMMEDIATE')"
+                    ):
+                        proven.setdefault(id(collector), set()).add(index)
             for index, definition, parameter in collector.parameter_received:
                 if self._parameter_proves_non_session(collector, definition, parameter, depth=0, active=frozenset()) is True:
                     proven.setdefault(id(collector), set()).add(index)
@@ -11806,6 +12168,14 @@ class _CallerSideProof:
             if targets is False:
                 continue
             if targets is None and self._receiver_cannot_hold(caller, call, collector, definition):
+                continue
+            if (
+                targets is None
+                and (isinstance(call.func, ast.Attribute) or caller is not collector)
+                and self._local_function_stays_in_its_scope(collector, definition, parameter)
+            ):
+                # ``owner.claim(x)`` elsewhere shares only the name of a
+                # function defined inside another function.
                 continue
             argument = caller._call_argument_for_parameter(
                 call,
@@ -11906,9 +12276,153 @@ class _CallerSideProof:
         kwonly = [candidate.arg for candidate in definition.args.kwonlyargs]
         sites: list[tuple[_ProductionWriterCollector, ast.Call, ast.expr]] = []
         for passer, call in self._callback_passings(collector, definition):
+            arbitration = self._arbitration_callback(passer, call, definition, parameter)
+            if arbitration is not None:
+                sites.append(arbitration)
+                continue
             if not self._follow_callback(passer, call, definition, names, kwonly, parameter, sites, depth=0):
                 return None
         return sites
+
+    def _arbitration_callback(
+        self,
+        caller: _ProductionWriterCollector,
+        call: ast.Call,
+        definition: ast.FunctionDef | ast.AsyncFunctionDef,
+        parameter: str,
+    ) -> tuple[_ProductionWriterCollector, ast.Call, ast.expr] | None:
+        """Resolve the one partially bound preflight to its real invocation.
+
+        LedgerStore only binds the admission flag. The transaction must
+        supply the first argument in ArbitrationScope.transaction, which the
+        normal all-call-sites proof checks in that method's own scope.
+        """
+        if (
+            caller._module_qualified_name() != "elspeth.core.payload_ledger.store"
+            or _symbol(definition) != "LedgerStore._authorize"
+            or parameter != "conn"
+            or caller._imported_qualified_name(call.func) != "functools.partial"
+        ):
+            return None
+        if len(call.args) == 1 and _names_callback(call.args[0], definition):
+            if len(call.keywords) != 1 or call.keywords[0].arg != "admitting":
+                return None
+            binding = _parent_node(call)
+            if not isinstance(binding, ast.keyword) or binding.arg != "before_binding":
+                return None
+            outer = _parent_node(binding)
+            if not isinstance(outer, ast.Call) or caller._imported_qualified_name(outer.func) != "functools.partial":
+                return None
+            call = outer
+        # The opener takes the preflight and, for a completion step, the time by
+        # which that step must end. Nothing else is bound here.
+        options = [keyword.arg for keyword in call.keywords]
+        if len(call.args) != 1 or options not in (["before_binding"], ["before_binding", "completing"]):
+            return None
+        opener = call.args[0]
+        if (
+            not isinstance(opener, ast.Attribute)
+            or opener.attr != "transaction"
+            or caller._payload_handle_owner(opener.value, use=call) != _ARBITRATION_SCOPE
+        ):
+            return None
+        option = _parent_node(call)
+        if not isinstance(option, ast.keyword) or option.arg != "transaction":
+            return None
+        transaction = _parent_node(option)
+        if (
+            not isinstance(transaction, ast.Call)
+            or not transaction.args
+            or _ARBITRATION_SCOPE not in self._classes
+            or not self._opens_the_handed_transaction(caller, transaction, option)
+        ):
+            return None
+        owner, klass = self._classes[_ARBITRATION_SCOPE]
+        method = owner.class_methods.get((id(klass), "transaction"))
+        if (
+            method is None
+            or len(method.decorator_list) != 1
+            or not owner.declared_non_session_module
+            or not owner._is_contextmanager_definition(method)
+        ):
+            return None
+        # Only a null check and one direct single-argument call. Storing or
+        # forwarding this callback would leave an unexamined call site.
+        uses = [_parent_node(n) for n in ast.walk(method) if isinstance(n, ast.Name) and n.id == "before_binding"]
+        if len(uses) != 2:
+            return None
+        guard, invocation = uses
+        if (
+            not isinstance(guard, ast.Compare)
+            or ast.unparse(guard) != "before_binding is not None"
+            or not isinstance(invocation, ast.Call)
+            or not isinstance(invocation.func, ast.Name)
+            or invocation.func.id != "before_binding"
+            or len(invocation.args) != 1
+            or invocation.keywords
+        ):
+            return None
+        return owner, invocation, invocation.args[0]
+
+    def _opens_the_handed_transaction(self, caller: _ProductionWriterCollector, call: ast.Call, option: ast.keyword) -> bool:
+        """``call`` opens the ``transaction=`` opener it is handed on the Landscape handle that is its first argument.
+
+        ``durable_transaction`` does so itself. ``durable_phase`` is followed
+        like any other callback: every use of the opener must end as the
+        ``transaction=`` option of ``durable_transaction`` on the same handle.
+        """
+        name = caller._imported_qualified_name(call.func)
+        if name == "elspeth.core.payload_ledger.durability.durable_transaction":
+            return caller._landscape_payload_context(call, use=call, depth=0)
+        if name != "elspeth.core.payload_ledger.durability.durable_phase" or not caller._landscape_payload_handle(call.args[0], use=call):
+            return False
+        resolved = self._resolve_callee(caller, call)
+        if resolved is None:
+            return False
+        owner, phase = resolved
+        return self._hands_on_to_durable_transaction(owner, phase, "db", option.arg or "", depth=0)
+
+    def _hands_on_to_durable_transaction(
+        self,
+        owner: _ProductionWriterCollector,
+        function: ast.FunctionDef | ast.AsyncFunctionDef,
+        handle: str,
+        opener: str,
+        *,
+        depth: int,
+    ) -> bool:
+        """Every use of the parameter ``opener`` forwards it, beside ``handle``, until ``durable_transaction`` takes both."""
+        if depth > 2 or owner._name_reassigned_in(function, opener) or owner._name_reassigned_in(function, handle):
+            return False
+        positional = [item.arg for item in (*function.args.posonlyargs, *function.args.args)]
+        if not positional or positional[0] != handle:
+            return False
+        uses = [node for node in ast.walk(function) if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load) and node.id == opener]
+        if not uses:
+            return False
+        for node in uses:
+            parent = _parent_node(node)
+            call = _parent_node(parent) if isinstance(parent, ast.keyword) else parent
+            if (
+                not isinstance(call, ast.Call)
+                or call.func is node
+                or not call.args
+                or not (isinstance(call.args[0], ast.Name) and call.args[0].id == handle)
+                or any(isinstance(argument, ast.Starred) for argument in call.args)
+                or any(keyword.arg is None for keyword in call.keywords)
+            ):
+                return False
+            local = owner._local_callable_definition(call)
+            if local is None:
+                return False
+            if _symbol(local) == "durable_transaction" and owner.path == "src/elspeth/core/payload_ledger/durability.py":
+                if not (isinstance(parent, ast.keyword) and parent.arg == "transaction"):
+                    return False
+                continue
+            received = self._callee_parameter_receiving(call, local, owner, local, carried=opener)
+            if received is None or not self._hands_on_to_durable_transaction(owner, local, handle, received, depth=depth + 1):
+                return False
+        return True
 
     def _callback_passings(
         self,
@@ -11959,8 +12473,14 @@ class _CallerSideProof:
         sites: list[tuple[_ProductionWriterCollector, ast.Call, ast.expr]],
         *,
         depth: int,
+        carried: str | None = None,
     ) -> bool:
-        """Follow one passing of the callback into its callee; ``False`` when the callback's fate is unknowable."""
+        """Follow one passing of the callback into its callee; ``False`` when the callback's fate is unknowable.
+
+        ``carried`` is the parameter that holds the callback in the function
+        that forwards it: past the first hop the argument is that parameter's
+        name, which need not be the name of the definition.
+        """
 
         if depth > 4:
             return False
@@ -11968,7 +12488,7 @@ class _CallerSideProof:
         if resolved is None:
             return False
         callee_collector, callee = resolved
-        bound = self._callee_parameter_receiving(call, callee, callee_collector, definition)
+        bound = self._callee_parameter_receiving(call, callee, callee_collector, definition, carried)
         if bound is None or callee_collector._name_reassigned_in(callee, bound):
             return False
         for node in ast.walk(callee):
@@ -11994,6 +12514,7 @@ class _CallerSideProof:
                     parameter,
                     sites,
                     depth=depth + 1,
+                    carried=bound,
                 ):
                     return False
                 continue
@@ -12030,8 +12551,14 @@ class _CallerSideProof:
         callee: ast.FunctionDef | ast.AsyncFunctionDef,
         callee_collector: _ProductionWriterCollector,
         definition: ast.FunctionDef | ast.AsyncFunctionDef,
+        carried: str | None = None,
     ) -> str | None:
         """The callee parameter that this call binds to the callback ``definition``, or ``None`` when unknowable."""
+
+        def names(argument: ast.expr) -> bool:
+            if carried is None:
+                return _names_callback(argument, definition)
+            return isinstance(argument, ast.Name) and argument.id == carried
 
         if any(isinstance(argument, ast.Starred) for argument in call.args) or any(keyword.arg is None for keyword in call.keywords):
             return None
@@ -12039,10 +12566,10 @@ class _CallerSideProof:
         if callee_collector._is_instance_method(callee) and isinstance(call.func, ast.Attribute):
             positional = positional[1:]
         for index, argument in enumerate(call.args):
-            if _names_callback(argument, definition):
+            if names(argument):
                 return positional[index].arg if index < len(positional) else None
         for keyword in call.keywords:
-            if _names_callback(keyword.value, definition):
+            if names(keyword.value):
                 return keyword.arg
         return None
 
@@ -12088,6 +12615,54 @@ class _CallerSideProof:
                             added = True
             if not added:
                 return
+
+    def _local_function_stays_in_its_scope(
+        self,
+        collector: _ProductionWriterCollector,
+        definition: ast.FunctionDef | ast.AsyncFunctionDef,
+        parameter: str,
+    ) -> bool:
+        """``definition`` is defined inside a function and cannot be reached there by an attribute call elsewhere.
+
+        A function defined inside a function is no attribute of any object
+        unless something puts it there. It leaves the by-name candidates only
+        when it has no decorator, no ``global`` or ``nonlocal`` names it, and
+        every use of its name in the enclosing function is a direct call, or
+        an argument to a call whose callee resolves to one definition in which
+        the receiving parameter is again only called or forwarded
+        (``_callback_sites``). Returned, yielded, assigned, kept in a container
+        or an attribute, handed to an unresolved callee or to one that keeps
+        it: each leaves the by-name match in force.
+        """
+        scope = collector._next_lexical_scope(definition)
+        if not isinstance(scope, (ast.FunctionDef, ast.AsyncFunctionDef)) or definition.decorator_list:
+            return False
+        handed_on = False
+        for node in ast.walk(scope):
+            if isinstance(node, (ast.Global, ast.Nonlocal)) and definition.name in node.names:
+                return False
+            if not (isinstance(node, ast.Name) and node.id == definition.name):
+                continue
+            if not isinstance(node.ctx, ast.Load):
+                return False
+            reaching, complete, _ = collector._visible_reaching_bindings(node, node.id)
+            if not complete or not reaching:
+                return False
+            ours = [binding.value is None and binding.node is definition for binding in reaching]
+            if not any(ours):
+                continue
+            if not all(ours):
+                return False
+            parent = _parent_node(node)
+            if isinstance(parent, ast.Call) and parent.func is node:
+                continue
+            if isinstance(parent, ast.keyword) and parent.arg is not None:
+                parent = _parent_node(parent)
+            if not isinstance(parent, ast.Call) or any(isinstance(argument, ast.Starred) for argument in parent.args):
+                return False
+            handed_on = True
+        # Each hand-on must be one the callback proof follows to its calls.
+        return not handed_on or self._callback_sites(collector, definition, parameter) is not None
 
     def _receiver_cannot_hold(
         self,
@@ -12197,6 +12772,71 @@ class _CallerSideProof:
             return argument.id
         return caller._parameter_behind_name(call, argument.id)
 
+    def _only_credential_import(self, name: str, module: str, path: str) -> bool:
+        """Require a single direct import and refuse wildcard exports of either credential module."""
+        imports = [
+            (collector.path, collector._relative_import_module(statement), alias.name, alias.asname)
+            for collector, statement in self._from_imports
+            for alias in statement.names
+            if alias.name == name
+            or (alias.name == "*" and collector._relative_import_module(statement) in {module, "elspeth.web.auth.local"})
+        ]
+        return imports == [(path, module, name, None)]
+
+    def _reviewed_credential_initializer(self) -> ast.FunctionDef | None:
+        """Bind the direct transaction to the owner-only opener and the two credential paths."""
+        name = "initialize_local_auth_store"
+        module = "elspeth.web.auth.local"
+        entry = self._functions.get(f"{module}.{name}")
+        if entry is None:
+            return None
+        local, definition = entry
+        if (
+            local.path != "src/elspeth/web/auth/local.py"
+            or not isinstance(definition, ast.FunctionDef)
+            or len(local.definition_bindings.get((id(local.tree), name), ())) != 1
+            or hashlib.sha256(stable_ast_dump(definition).encode()).hexdigest()
+            != "488ed16237760c9a2f045545783f5e8ac9366da97b900fd9c8fef30d68016944"
+        ):
+            return None
+        for node in ast.walk(definition):
+            if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Name):
+                continue
+            if node.func.id == "closing" and local._imported_qualified_name(node.func) != "contextlib.closing":
+                return None
+            if node.func.id == "_connect_owner_only_database":
+                opener = local._local_callable_definition(node)
+                if (
+                    opener is None
+                    or hashlib.sha256(stable_ast_dump(opener).encode()).hexdigest()
+                    != "9fb563dea77e6ab415df2cf3483b08c067b5cb8bb6d08231c0b04ea5cec921cb"
+                ):
+                    return None
+        enroll = "src/elspeth/web/enroll.py"
+        if not self._only_credential_import(name, module, enroll):
+            return None
+        expected = {
+            (local.path, "LocalAuthProvider.__init__"): ("db_path", "initialize_local_auth_store(db_path)"),
+            (enroll, "enroll"): ("settings", "initialize_local_auth_store(settings.data_dir / 'auth.db')"),
+        }
+        calls = self._calls_by_name.get(name, [])
+        for caller, call in calls:
+            shape = expected.pop((caller.path, _symbol(call)), None)
+            owner = caller._enclosing_function(call)
+            if (
+                shape is None
+                or owner is None
+                or ast.unparse(call) != shape[1]
+                or not any(arg.arg == shape[0] for arg in owner.args.args)
+                or caller._name_reassigned_in(owner, shape[0])
+                or caller._call_targets_definition(call, definition, local.path) is not True
+            ):
+                return None
+        functions = {id(call.func) for _, call in calls}
+        if expected or any(id(node) not in functions for _, node in self._references_by_name.get(name, [])):
+            return None
+        return definition
+
     def _fresh_credential_schema_argument(self, caller: _ProductionWriterCollector, call: ast.AST, argument: ast.expr) -> bool:
         """The exact reviewed fresh-auth bootstrap, never an arbitrary SQLite connection.
 
@@ -12209,64 +12849,32 @@ class _CallerSideProof:
         helper = "create_local_auth_schema"
         if (
             caller.path != local_path
-            or _symbol(call) != "LocalAuthProvider._ensure_schema"
+            or self._credential_initializer is None
+            or caller._enclosing_function(call) is not self._credential_initializer
             or not isinstance(argument, ast.Name)
             or argument.id != "conn"
             or not isinstance(call, ast.Call)
             or caller._imported_qualified_name(call.func) != f"elspeth.web.auth.local_schema.{helper}"
         ):
             return False
-        expected = {
-            (local_path, "_ensure_schema"): "284f1553301ba2cce25a9a7bb498eb680241e217410794162fa9949412db1f03",
-            (schema_path, "<module>"): "c9a57c1f8ef403896f9beb041c92478c176709cd604a94ba22aa0a7ea5787f16",
-        }
-        observed: dict[tuple[str, str], str] = {}
-        for collector in self._collectors:
-            if collector.path == schema_path:
-                observed[(schema_path, "<module>")] = hashlib.sha256(stable_ast_dump(collector.tree).encode()).hexdigest()
-            for node in ast.walk(collector.tree):
-                name = ""
-                if isinstance(node, ast.FunctionDef):
-                    name = node.name
-                elif isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
-                    name = node.targets[0].id
-                key = (collector.path, name)
-                if key in expected:
-                    if key in observed:
-                        return False
-                    observed[key] = hashlib.sha256(stable_ast_dump(node).encode()).hexdigest()
-                    guards = [
-                        candidate
-                        for candidate in ast.walk(node)
-                        if isinstance(candidate, ast.Call)
-                        and isinstance(candidate.func, ast.Name)
-                        and candidate.func.id == "admit_local_auth_schema"
-                    ]
-                    if len(guards) != 1 or collector._imported_qualified_name(guards[0].func) != (
-                        "elspeth.web.auth.local_schema.admit_local_auth_schema"
-                    ):
-                        return False
-                if isinstance(node, ast.ImportFrom) and any(
-                    (
-                        alias.name == "*"
-                        and collector._relative_import_module(node) in {"elspeth.web.auth.local_schema", "elspeth.web.auth.local"}
-                    )
-                    or (
-                        alias.name == helper
-                        and (
-                            collector.path != local_path
-                            or alias.asname
-                            or collector._relative_import_module(node) != "elspeth.web.auth.local_schema"
-                        )
-                    )
-                    for alias in node.names
-                ):
-                    return False
-        if observed != expected:
+        schema = caller.peers.get(schema_path)
+        if (
+            schema is None
+            or hashlib.sha256(stable_ast_dump(schema.tree).encode()).hexdigest()
+            != "6c42f727ab1fb43fa67965b287a2965891d516d96fdaca20a3e9e1a5cb3cf6c1"
+            or not self._only_credential_import(helper, "elspeth.web.auth.local_schema", local_path)
+        ):
+            return False
+        guards = [
+            candidate
+            for candidate in ast.walk(self._credential_initializer)
+            if isinstance(candidate, ast.Call) and isinstance(candidate.func, ast.Name) and candidate.func.id == "admit_local_auth_schema"
+        ]
+        if len(guards) != 1 or caller._imported_qualified_name(guards[0].func) != "elspeth.web.auth.local_schema.admit_local_auth_schema":
             return False
         calls = self._calls_by_name.get(helper, [])
         if len(calls) != 2 or {(collector.path, _symbol(node)) for collector, node in calls} != {
-            (local_path, "LocalAuthProvider._ensure_schema"),
+            (local_path, "initialize_local_auth_store"),
             (schema_path, "admit_local_auth_schema"),
         }:
             return False
@@ -12418,7 +13026,9 @@ def _names_callback(expression: ast.expr, definition: ast.FunctionDef | ast.Asyn
 
 def _identity_key(
     site: WriterIdentity,
-) -> tuple[str, str, str, str, str, int, str | None, int, bool]:
+) -> tuple[str, str, str, str, str, int, str | None, bool]:
+    # ``line`` is deliberately absent: it locates a site in a failure message
+    # but is not part of what was reviewed (see ``WriterIdentity.line``).
     return (
         site.path,
         site.symbol,
@@ -12427,7 +13037,6 @@ def _identity_key(
         site.fingerprint,
         site.ordinal,
         site.authority,
-        site.line,
         site.connection_escape,
     )
 
@@ -12537,6 +13146,54 @@ def reviewed_read_connection_policy_violations(
         for site in reviewed
         if site.operation != "write_connection" or site.table != "<sessions-write-connection>" or site.connection_escape
     ]
+
+
+def _identity_line_arguments(source: str) -> list[int]:
+    """Lines of ``WriterIdentity(...)`` calls that pass a line, outside the live scanner.
+
+    Only ``_ProductionWriterCollector._append_site`` records where a site was
+    found. Any other call -- a reviewed manifest entry or a test's expected
+    identity -- passing ``line=`` or an eighth positional argument is a line
+    pin creeping back in.
+    """
+
+    tree = ast.parse(source)
+    scanner = next(node for node in ast.walk(tree) if isinstance(node, ast.FunctionDef) and node.name == "_append_site")
+    scanner_calls = {id(node) for node in ast.walk(scanner)}
+    return [
+        node.lineno
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == "WriterIdentity"
+        and id(node) not in scanner_calls
+        and (len(node.args) > 7 or any(keyword.arg == "line" for keyword in node.keywords))
+    ]
+
+
+def test_reviewed_writer_identities_record_no_line() -> None:
+    # The manifests are reviewed by statement fingerprint and ordinal; a
+    # recorded line is a change detector that also misleads once it goes
+    # stale. A lane that re-adds one fails here, not silently.
+    assert _identity_line_arguments(Path(__file__).read_text(encoding="utf-8")) == []
+    for manifest in (_REVIEWED_WRITERS, _REVIEWED_READ_CONNECTIONS, _REVIEWED_NON_SESSION_CONNECTIONS):
+        assert [site for site in manifest if site.line != 0] == []
+
+
+@pytest.mark.parametrize(
+    "entry",
+    [
+        'WriterIdentity("p", "s", "t", "o", "f", 1, None, line=9)',
+        'WriterIdentity("p", "s", "t", "o", "f", 1, None, 9)',
+    ],
+    ids=("keyword", "positional"),
+)
+def test_line_guard_rejects_a_recorded_line(entry: str) -> None:
+    # Control for the guard above: both ways of passing a line are found, and
+    # the scanner's own call is not.
+    scanner = "def _append_site(node):\n    WriterIdentity('p', 's', 't', 'o', 'f', 0, None, line=node.lineno)\n"
+    assert _identity_line_arguments(scanner + f"MANIFEST = ({entry},)\n") == [3]
+    assert _identity_line_arguments(scanner) == []
 
 
 def test_identity_workflow_authority_manifest_is_exact() -> None:
@@ -12783,6 +13440,100 @@ def test_sessions_metadata_table_policy_is_exact_and_protected() -> None:
         assert policies[table].authority, f"protected Sessions table {logical_name!r} has no named authority"
 
 
+def test_shared_import_authorities_are_exact_and_contained(tmp_path: Path) -> None:
+    root = _repo_root()
+    path = root / _SHARED_IMPORT_PATH
+    reviewed = [site for site in _REVIEWED_WRITERS if site.path == _SHARED_IMPORT_PATH]
+    reads = [site for site in _REVIEWED_READ_CONNECTIONS if site.path == _SHARED_IMPORT_PATH]
+    live, stale = subtract_reviewed_read_identities(scan_production_writers([path], anchor=root), reads)
+    assert len(reads) == 3 and not stale
+    assert inventory_drift(live, reviewed) == ([], [])
+    assert authority_policy_violations(live, _TABLE_POLICIES) == ([], [])
+    assert connection_authority_violations(live) == []
+    assert Counter((site.authority, site.table, site.operation) for site in live) == Counter(
+        {
+            ("SessionOperationAuthority", "shared_import_attempts", "insert"): 1,
+            ("SessionMutationAuthority", "shared_import_attempts", "delete"): 1,
+            ("SessionMutationAuthority", "shared_imports", "update"): 1,
+            ("SharedImportAuthority", "shared_imports", "upsert"): 2,
+            ("SharedImportAuthority", "shared_imports", "update"): 2,
+            ("SharedImportAuthority", "shared_import_files", "insert"): 1,
+            ("SharedImportAuthority", "shared_import_files", "delete"): 1,
+            ("SharedImportAuthority", "shared_import_attempts", "update"): 2,
+            ("SharedImportAuthority", "<sessions-write-connection>", "write_connection"): 6,
+        }
+    )
+    # Publication consumes exactly the live attempt. An edited predicate
+    # must invalidate the identity even with the same authority and count.
+    [deletion] = [site for site in live if site.table == "shared_import_attempts" and site.operation == "delete"]
+    wrong = replace(deletion, authority="SharedImportAuthority")
+    assert [site for site, _ in authority_policy_violations([wrong], _TABLE_POLICIES)[1]] == [wrong]
+    mutant = tmp_path / _SHARED_IMPORT_PATH
+    mutant.parent.mkdir(parents=True)
+    # Keep the same external helper visibility on both sides of the edit.
+    source = path.read_text()
+    mutant.write_text(source)
+    baseline = scan_production_writers([mutant], anchor=tmp_path)
+    assert deletion in baseline
+    mutant.write_text(source.replace("a.import_id == identifier, a.abandoned_at.is_(None)", "a.import_id == identifier"))
+    changed = scan_production_writers([mutant], anchor=tmp_path)
+    unexpected, removed = inventory_drift(changed, baseline)
+    assert removed == [deletion]
+    assert len(unexpected) == 1 and replace(unexpected[0], fingerprint=deletion.fingerprint) == deletion
+
+
+@pytest.mark.parametrize(
+    ("path", "helper", "symbol", "transaction_pin", "helper_pin", "guard"),
+    [
+        (
+            "src/elspeth/web/coordination/repository.py",
+            "attach_import_on",
+            "_SessionOperationAuthorityRepository.create_session_with_initial_fence",
+            "357b09ec6028268b",
+            "d0f0d5b9cced6282",
+            "_require_draft_on",
+        ),
+        (
+            "src/elspeth/web/sessions/service.py",
+            "publish_import_on",
+            "SessionServiceImpl.save_composition_state_with_interpretations._sync",
+            "6b02beeba512f390",
+            "90eff3d378f51fa8",
+            "_verify_seed_on",
+        ),
+    ],
+)
+def test_shared_import_transaction_and_callee_are_reviewed_together(
+    path: str,
+    helper: str,
+    symbol: str,
+    transaction_pin: str,
+    helper_pin: str,
+    guard: str,
+) -> None:
+    """Bind provisional attachment to CREATE and one-time publication to the seed transaction."""
+    root = _repo_root()
+    tree = ast.parse((root / path).read_text())
+    _attach_parents(tree)
+    collector = _ProductionWriterCollector(path, tree, anchor=root)
+    [call] = [node for node in ast.walk(tree) if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == helper]
+    assert _symbol(call) == symbol
+    imported = collector._resolvable_imported_callee(call)
+    assert imported is not None
+    target, definition = imported
+    assert target.path == _SHARED_IMPORT_PATH
+    assert _statement_fingerprint(call) == transaction_pin
+    assert target._connection_reach_fingerprint(definition) == helper_pin
+    # An unrelated connection, or a different validation helper with the
+    # same write, must independently invalidate its side of the transfer.
+    assert isinstance(call.args[0], ast.Name) and call.args[0].id == "conn"
+    call.args[0].id = "other"
+    assert _statement_fingerprint(call) != transaction_pin
+    [check] = [node for node in ast.walk(definition) if isinstance(node, ast.Name) and node.id == guard]
+    check.id = "other"
+    assert target._connection_reach_fingerprint(definition) != helper_pin
+
+
 def test_skill_markdown_history_authority_is_exact_contained_and_complete() -> None:
     root = _repo_root()
     authority_path = root / "src/elspeth/web/sessions/skill_markdown_history.py"
@@ -12805,7 +13556,6 @@ def test_skill_markdown_history_authority_is_exact_contained_and_complete() -> N
             "0ab6a3fc35863c72",
             1,
             "SkillMarkdownHistoryAuthority",
-            line=63,
         )
     ]
     assert connection_authority_violations(authority_live) == []
@@ -12854,7 +13604,6 @@ def test_user_preference_authority_is_exact_contained_and_complete() -> None:
             "dd66e2b6844ab7aa",
             1,
             "UserPreferenceAuthority",
-            line=312,
         )
     ]
     assert inventory_drift(connections, reviewed_connections) == ([], [])
@@ -13329,7 +14078,6 @@ def test_blob_service_writers_are_exactly_bound_to_the_blob_mutation_authority()
         "_finalize_reserved_blob",
         "_discard_nonidempotent_reservation",
         "reconcile_inline_custody_publications",
-        "persist_inline_custody_blob_on_connection",
         "BlobServiceImpl._delete_fork_blob_row_locked",
         "BlobServiceImpl._finalize_registered_fork_blob_deletion",
         "BlobServiceImpl._cleanup_blobs_for_fork_sync",
@@ -13380,12 +14128,11 @@ def test_blob_service_writers_are_exactly_bound_to_the_blob_mutation_authority()
     }
     writes = [site for site in scanned if site.table in blob_tables]
     reviewed_writes = [site for site in _REVIEWED_WRITERS if site.path in {service_path, composer_path} and site.table in blob_tables]
-    assert len(writes) == len(reviewed_writes) == 7
+    assert len(writes) == len(reviewed_writes) == 6
     assert {(site.path, site.symbol, site.table, site.operation) for site in writes} == {
         (service_path, "_insert_pending_blob_row", "blobs", "insert"),
         (service_path, "_finalize_reserved_blob", "blobs", "update"),
         (service_path, "_discard_nonidempotent_reservation", "blobs", "delete"),
-        (service_path, "persist_inline_custody_blob_on_connection", "blobs", "update"),
         (
             service_path,
             "BlobServiceImpl._delete_fork_blob_row_locked",
@@ -13503,6 +14250,7 @@ def test_blob_custody_read_connection_admissions_are_exact_and_not_mutation_auth
     root = _repo_root()
     path = "src/elspeth/web/blobs/service.py"
     symbols = {
+        "BlobServiceImpl._delete_blob_with_ledger",
         "BlobServiceImpl._locked_blob_row_for_read",
         "BlobServiceImpl._persist_fenced_blob_record._sync",
         "BlobServiceImpl.delete_blob._sync",
@@ -13511,10 +14259,13 @@ def test_blob_custody_read_connection_admissions_are_exact_and_not_mutation_auth
     }
     live = [site for site in scan_production_writers([root / path], anchor=root) if site.symbol in symbols]
     reviewed = [site for site in _REVIEWED_READ_CONNECTIONS if site.path == path and site.symbol in symbols]
-    # Four custody-only caller sites moved with their wrapper to locking.py;
-    # the error-staging SELECT remains the sole local read acquisition.
-    assert len(live) == len(reviewed) == 1
-    assert {site.symbol for site in live} == {"BlobServiceImpl._stage_output_blob_error_and_remove_bytes"}
+    assert len(live) == len(reviewed) == 4
+    assert {site.symbol for site in live} == {
+        "BlobServiceImpl._delete_blob_with_ledger",
+        "BlobServiceImpl._persist_fenced_blob_record._sync",
+        "BlobServiceImpl.delete_blob._sync",
+        "BlobServiceImpl._stage_output_blob_error_and_remove_bytes",
+    }
     assert subtract_reviewed_read_identities(live, reviewed) == ([], [])
     assert reviewed_read_connection_policy_violations(reviewed) == []
     for site in reviewed:
@@ -13543,7 +14294,17 @@ def test_blob_custody_read_admissions_reject_injected_production_mutations_and_e
     original = (_repo_root() / relative).read_text()
     source = tmp_path / relative
     source.parent.mkdir(parents=True)
+    peer = "src/elspeth/web/sessions/composer_effect_receipts.py"
+    (tmp_path / peer).parent.mkdir(parents=True)
+    peer_source = (_repo_root() / peer).read_text()
+    (tmp_path / peer).write_text(peer_source)
+    source.write_text(original)
+    clean = scan_production_writers([source], anchor=tmp_path)
     cases = (
+        (
+            "BlobServiceImpl._delete_blob_with_ledger",
+            "            validate_effect_origin(connection, context, origin)\n",
+        ),
         (
             "BlobServiceImpl._persist_fenced_blob_record._sync",
             "                self._reconcile_abandoned_creations_locked(session_operation_context)\n",
@@ -13568,8 +14329,16 @@ def test_blob_custody_read_admissions_reject_injected_production_mutations_and_e
     for symbol, marker in cases:
         assert original.count(marker) == 1
         reviewed = [site for site in _REVIEWED_READ_CONNECTIONS if site.path == relative and site.symbol == symbol]
-        baseline = [site for site in scan_production_writers([_repo_root() / relative], anchor=_repo_root()) if site.symbol == symbol]
-        assert len(reviewed) == (1 if symbol == "BlobServiceImpl._stage_output_blob_error_and_remove_bytes" else 0)
+        baseline = [site for site in clean if site.symbol == symbol]
+        assert len(reviewed) == int(
+            symbol
+            in {
+                "BlobServiceImpl._delete_blob_with_ledger",
+                "BlobServiceImpl._persist_fenced_blob_record._sync",
+                "BlobServiceImpl.delete_blob._sync",
+                "BlobServiceImpl._stage_output_blob_error_and_remove_bytes",
+            }
+        )
         assert subtract_reviewed_read_identities(baseline, reviewed) == ([], [])
         indent = marker[: len(marker) - len(marker.lstrip())]
         for effect in (
@@ -13592,6 +14361,17 @@ def test_blob_custody_read_admissions_reject_injected_production_mutations_and_e
                 escapes = [site for site in remaining if site.operation == "write_connection" and site.connection_escape]
                 assert escapes
                 assert connection_authority_violations(escapes) == escapes
+
+    # Keep the acquisition unchanged and vary only the transitive read helper.
+    source.write_text(original)
+    marker = "    fence = context.fence\n"
+    assert peer_source.count(marker) == 1
+    (tmp_path / peer).write_text(peer_source.replace(marker, "    context.connection = conn\n" + marker))
+    symbol = "BlobServiceImpl._persist_fenced_blob_record._sync"
+    changed = [site for site in scan_production_writers([source], anchor=tmp_path) if site.symbol == symbol]
+    assert len(changed) == 1
+    assert changed[0].connection_escape
+    assert connection_authority_violations(changed) == changed
 
 
 @pytest.mark.parametrize(
@@ -13780,6 +14560,41 @@ def test_global_run_recovery_writer_is_exact_contained_and_replaces_direct_servi
     assert inventory_drift(acquisitions, reviewed_acquisitions) == ([], [])
 
 
+@pytest.mark.parametrize(
+    ("symbol", "read"),
+    [
+        (
+            "RepositoryGlobalRunRecoveryAuthority._candidates",
+            "select(*ids).where(_recoverable_run_predicate())",
+        ),
+        (
+            "RepositoryGlobalRunRecoveryAuthority.read_recoverable_run_record",
+            "select(runs_table)\n                .join(sessions_table, sessions_table.c.id == runs_table.c.session_id)",
+        ),
+        (
+            "RepositoryGlobalRunRecoveryAuthority.verify_recoverable_start_permit",
+            "select(run_start_permits_table).where(run_start_permits_table.c.run_id == str(run.id))",
+        ),
+    ],
+)
+def test_global_run_recovery_readers_refuse_an_injected_write(tmp_path: Path, symbol: str, read: str) -> None:
+    path = "src/elspeth/web/coordination/run_recovery_authority.py"
+    source = (_repo_root() / path).read_text(encoding="utf-8")
+    copied = tmp_path / path
+    copied.parent.mkdir(parents=True)
+    copied.write_text(source, encoding="utf-8")
+    reviewed = [site for site in _REVIEWED_READ_CONNECTIONS if site.path == path and site.symbol == symbol]
+    baseline = [site for site in scan_production_writers([copied], anchor=tmp_path) if site.symbol == symbol]
+    assert len(baseline) == len(reviewed) == 1
+    assert subtract_reviewed_read_identities(baseline, reviewed) == ([], [])
+    assert source.count(read) == 1
+    copied.write_text(source.replace(read, 'update(runs_table).values(status="failed")'), encoding="utf-8")
+    mutated = [site for site in scan_production_writers([copied], anchor=tmp_path) if site.symbol == symbol]
+    remaining, stale = subtract_reviewed_read_identities(mutated, reviewed)
+    assert stale == reviewed
+    assert any(site.table == "runs" and site.operation == "update" for site in remaining)
+
+
 def test_web_instance_membership_writer_is_exact_contained_and_operation_exact() -> None:
     """``web_instances`` has one writer: the membership authority's four lifecycle methods.
 
@@ -13823,50 +14638,49 @@ def test_web_instance_membership_writer_is_exact_contained_and_operation_exact()
 
     connections = sorted(
         (site for site in authority_live if site.operation == "write_connection"),
-        key=lambda site: site.line,
+        key=_identity_key,
     )
-    assert connections == [
-        WriterIdentity(
-            authority_relpath,
-            "RepositoryWebInstanceMembershipAuthority.register",
-            "<sessions-write-connection>",
-            "write_connection",
-            "98cbb1797485b7df",
-            1,
-            "WebInstanceMembershipAuthority",
-            line=219,
-        ),
-        WriterIdentity(
-            authority_relpath,
-            "RepositoryWebInstanceMembershipAuthority.heartbeat",
-            "<sessions-write-connection>",
-            "write_connection",
-            "533c1b25ffa1ee1e",
-            1,
-            "WebInstanceMembershipAuthority",
-            line=264,
-        ),
-        WriterIdentity(
-            authority_relpath,
-            "RepositoryWebInstanceMembershipAuthority.begin_drain",
-            "<sessions-write-connection>",
-            "write_connection",
-            "a47e3378270afb37",
-            1,
-            "WebInstanceMembershipAuthority",
-            line=286,
-        ),
-        WriterIdentity(
-            authority_relpath,
-            "RepositoryWebInstanceMembershipAuthority.stop",
-            "<sessions-write-connection>",
-            "write_connection",
-            "2012cb1c65850228",
-            1,
-            "WebInstanceMembershipAuthority",
-            line=308,
-        ),
-    ]
+    assert connections == sorted(
+        [
+            WriterIdentity(
+                authority_relpath,
+                "RepositoryWebInstanceMembershipAuthority.register",
+                "<sessions-write-connection>",
+                "write_connection",
+                "98cbb1797485b7df",
+                1,
+                "WebInstanceMembershipAuthority",
+            ),
+            WriterIdentity(
+                authority_relpath,
+                "RepositoryWebInstanceMembershipAuthority.heartbeat",
+                "<sessions-write-connection>",
+                "write_connection",
+                "533c1b25ffa1ee1e",
+                1,
+                "WebInstanceMembershipAuthority",
+            ),
+            WriterIdentity(
+                authority_relpath,
+                "RepositoryWebInstanceMembershipAuthority.begin_drain",
+                "<sessions-write-connection>",
+                "write_connection",
+                "a47e3378270afb37",
+                1,
+                "WebInstanceMembershipAuthority",
+            ),
+            WriterIdentity(
+                authority_relpath,
+                "RepositoryWebInstanceMembershipAuthority.stop",
+                "<sessions-write-connection>",
+                "write_connection",
+                "2012cb1c65850228",
+                1,
+                "WebInstanceMembershipAuthority",
+            ),
+        ],
+        key=_identity_key,
+    )
     assert connection_authority_violations(authority_live) == []
 
     non_writers = [
@@ -14078,6 +14892,50 @@ def test_receipt_bound_state_revert_and_fork_settlement_have_exact_authorities()
     assert inventory_drift(live, reviewed) == ([], [])
     assert authority_policy_violations(live, _TABLE_POLICIES) == ([], [])
     assert {site.authority for site in live} == set(expected.values())
+
+
+def test_checkpoint_authorities_reject_reader_side_effects_and_settlement_drift(tmp_path: Path) -> None:
+    """Mutate the real read boundaries and both pending proposal compare-and-set checks."""
+    relative = "src/elspeth/web/sessions/service.py"
+    source = (_repo_root() / relative).read_text(encoding="utf-8")
+    history = "for identity, row in "
+    review = 'if fact.identity.source != "model":'
+    for original, changed in (
+        (history, f"leak(conn)\n                {history}"),
+        (review, f"conn.execute(delete(composition_states_table))\n        {review}"),
+        ("if settled.rowcount != 1:", "if settled.rowcount > 1:"),
+        ("                    if rejected.rowcount != 1:", "                    if rejected.rowcount > 1:"),
+    ):
+        assert source.count(original) == 1
+        source = source.replace(original, changed)
+    injected = scan_production_writers([_s_module(tmp_path, relative, source)], anchor=tmp_path)
+    # The projection changed below the three-hop bound. Its four callers
+    # have unchanged statements but must lose their read admissions.
+    readers = {
+        "SessionServiceImpl.get_state_history_page._sync",
+        "SessionServiceImpl.has_revert_target._sync",
+        "SessionServiceImpl.latest_revert_target._sync",
+        "SessionServiceImpl.get_state._sync",
+        "SessionServiceImpl.get_current_state._sync",
+    }
+    reviewed = [site for site in _REVIEWED_READ_CONNECTIONS if site.path == relative and site.symbol in readers]
+    remaining, stale = subtract_reviewed_read_identities([site for site in injected if site.symbol in readers], reviewed)
+    assert len(stale) == len(readers) and stale == reviewed
+    assert {site.symbol for site in remaining if site.connection_escape} == readers
+    leaf = [site for site in injected if site.symbol == "SessionServiceImpl._assert_graph_review_receipt"]
+    mutations, mismatched = authority_policy_violations(leaf, _TABLE_POLICIES)
+    assert not mismatched
+    assert [(site.table, site.operation) for site in mutations] == [("composition_states", "delete")]
+
+    writers = {
+        "SessionServiceImpl.revert_state_for_operation_receipt._sync",
+        "SessionServiceImpl._settle_pipeline_composition_proposal._sync",
+    }
+    expected = [site for site in _REVIEWED_WRITERS if site.path == relative and site.symbol in writers]
+    unexpected, stale = inventory_drift([site for site in injected if site.symbol in writers], expected)
+    assert len(unexpected) == len(stale) == 4
+    assert stale == expected
+    assert {site.symbol for site in unexpected} == writers
 
 
 def test_operation_receipt_inventory_detects_settlement_mutation(
@@ -14876,6 +15734,15 @@ def test_pragma_reads_use_a_closed_allowlist_and_unknown_or_mutating_forms_fail_
             def known_bare_read(conn):
                 conn.exec_driver_sql("PRAGMA foreign_keys")
 
+            def sync_read(conn):
+                conn.exec_driver_sql("PRAGMA synchronous")
+
+            def sync_assignment(conn):
+                conn.exec_driver_sql("PRAGMA synchronous=FULL")
+
+            def sync_argument(conn):
+                conn.exec_driver_sql("PRAGMA synchronous(FULL)")
+
             def known_argument_read(conn):
                 conn.exec_driver_sql("PRAGMA table_info('runs')")
 
@@ -14900,6 +15767,8 @@ def test_pragma_reads_use_a_closed_allowlist_and_unknown_or_mutating_forms_fail_
     sites = scan_production_writers([source], anchor=tmp_path)
     assert Counter((site.symbol, site.table, site.operation) for site in sites) == Counter(
         {
+            ("sync_assignment", "<unresolved-session-write>", "unknown_exec_driver_sql"): 1,
+            ("sync_argument", "<unresolved-session-write>", "unknown_exec_driver_sql"): 1,
             ("optimize", "<unresolved-session-write>", "unknown_exec_driver_sql"): 1,
             ("vacuum", "<unresolved-session-write>", "unknown_exec_driver_sql"): 1,
             ("checkpoint", "<unresolved-session-write>", "unknown_exec_driver_sql"): 1,
@@ -17299,12 +18168,14 @@ def _package_premise_findings(tmp_path: Path, relative: str, *, imports: str = "
     return Counter((site.symbol, site.table, site.operation) for site in scan_production_writers([source], anchor=tmp_path))
 
 
+@pytest.mark.parametrize("package", ["landscape", "payload_ledger"])
 def test_package_premise_classifies_module_bound_executions_in_a_declared_landscape_module(
     tmp_path: Path,
+    package: str,
 ) -> None:
     """Rule 1 acceptance: a declared module with no elspeth.web import executes on the connection it bound."""
 
-    assert _package_premise_findings(tmp_path, "src/elspeth/core/landscape/repo.py") == Counter(
+    assert _package_premise_findings(tmp_path, f"src/elspeth/core/{package}/repo.py") == Counter(
         {
             # The parameter-received helper stays fail-closed (merge writer's default).
             ("parameter_received", "<unresolved-session-write>", "unknown_execute"): 1,
@@ -17329,7 +18200,8 @@ def test_package_premise_does_not_apply_outside_the_declared_packages(
     )
 
 
-def test_package_premise_is_revoked_by_a_session_shaped_import(tmp_path: Path) -> None:
+@pytest.mark.parametrize("package", ["landscape", "payload_ledger"])
+def test_package_premise_is_revoked_by_a_session_shaped_import(tmp_path: Path, package: str) -> None:
     """Rule 1 tripwire: one elspeth.web import in a declared module re-opens every execution it classified."""
 
     for imports in (
@@ -17337,7 +18209,7 @@ def test_package_premise_is_revoked_by_a_session_shaped_import(tmp_path: Path) -
         "from elspeth.web.sessions.engine import create_session_engine\n",
         "import elspeth.web.sessions.models\n",
     ):
-        assert _package_premise_findings(tmp_path, "src/elspeth/core/landscape/repo.py", imports=imports) == Counter(
+        assert _package_premise_findings(tmp_path, f"src/elspeth/core/{package}/repo.py", imports=imports) == Counter(
             {
                 (
                     "Repo.module_bound",
@@ -17402,6 +18274,368 @@ def _caller_side_findings(tmp_path: Path, extra: dict[str, str] | None = None) -
         for site in scan_production_writers(files, anchor=tmp_path)
         if site.table == "<unresolved-session-write>"
     )
+
+
+def test_transition_digest_requires_proven_landscape_callers(tmp_path: Path) -> None:
+    """The real three digest statements stay visible without a caller or with one unproven caller."""
+    path = "src/elspeth/core/payload_ledger/transitions.py"
+    transitions = (_repo_root() / path).read_text()
+    caller = """\
+        from elspeth.core.landscape.database import LandscapeDB
+        from elspeth.core.payload_ledger.durability import durable_transaction
+        from elspeth.core.payload_ledger.transitions import transition_digest
+
+        def decide(db: LandscapeDB, confirm, binding, request):
+            with durable_transaction(db, confirm=confirm) as conn:
+                transition_digest(conn, binding, sha256=request.sha256, expected=None, state=request.state,
+                                  byte_receipt=None, protection_hint=0, operation_id=request.operation_id, actor_id=request.actor_id)
+    """
+    unproven = Counter({(path, "transition_digest", "<unresolved-session-write>"): 3})
+    assert _caller_side_findings(tmp_path, {path: transitions}) == unproven
+    files = {path: transitions, "src/elspeth/core/payload_ledger/store.py": caller}
+    assert _caller_side_findings(tmp_path, files) == Counter()
+    foreign = caller.replace("elspeth.core.payload_ledger.durability", "another.store").replace("db: LandscapeDB", "db")
+    assert _caller_side_findings(tmp_path, files | {"src/elspeth/web/other.py": foreign}) == unproven
+
+
+def test_payload_cleanup_requires_the_real_reap_caller(tmp_path: Path) -> None:
+    attempts = "src/elspeth/core/payload_ledger/attempts.py"
+    cleanup = "src/elspeth/core/payload_ledger/cleanup.py"
+    root = _repo_root()
+    modules = {path: (root / path).read_text() for path in (attempts, cleanup)}
+    key = (attempts, "reap_on", "<unresolved-session-write>")
+    assert _caller_side_findings(tmp_path, {attempts: modules[attempts]})[key] == 1
+    assert _caller_side_findings(tmp_path, modules)[key] == 0
+    replacement = modules[cleanup].replace("reap_on(conn, scope.binding", "reap_on(other, scope.binding")
+    assert _caller_side_findings(tmp_path, modules | {cleanup: replacement})[key] == 1
+
+
+def test_payload_contexts_require_real_ownership(tmp_path: Path) -> None:
+    source = """\
+        from elspeth.core.landscape.database import LandscapeDB, Tier1Engine
+        from elspeth.core.payload_ledger.durability import durable_engine_transaction
+        from elspeth.core.payload_ledger.arbitration import ArbitrationScope, _transaction
+
+        def proven(db: LandscapeDB, engine: Tier1Engine, scope: ArbitrationScope, limits, deadline, confirm, stmt):
+            with db.read_only_connection() as conn:
+                conn.execute(stmt)
+            with _transaction(db, limits, deadline) as conn:
+                conn.execute(stmt)
+            with durable_engine_transaction(engine, confirm=confirm) as conn:
+                conn.execute(stmt)
+            with scope.coordination_transaction(engine) as conn:
+                conn.execute(stmt)
+    """
+    path = "src/elspeth/core/payload_ledger/subject.py"
+    assert _caller_side_findings(tmp_path, {path: source}) == Counter()
+    unknown = source.replace("db: LandscapeDB, engine: Tier1Engine, scope: ArbitrationScope", "db, engine, scope")
+    assert _caller_side_findings(tmp_path, {path: unknown}) == Counter({(path, "proven", "<unresolved-session-write>"): 4})
+
+
+def test_payload_contexts_require_a_unique_scope_alias(tmp_path: Path) -> None:
+    source = """\
+        from elspeth.core.payload_ledger.arbitration import ArbitrationScope
+
+        class Worker:
+            scope: ArbitrationScope
+
+            def decide(self, other, stmt):
+                scope = self.scope
+                with scope.transaction() as conn:
+                    conn.execute(stmt)
+    """
+    path = "src/elspeth/core/payload_ledger/subject.py"
+    assert _caller_side_findings(tmp_path, {path: source}) == Counter()
+    for changed in (
+        source.replace("scope = self.scope", "scope = other"),
+        source.replace("scope = self.scope", "scope = self.scope if other is None else other"),
+        source.replace("elspeth.core.payload_ledger.arbitration", "another"),
+    ):
+        assert _caller_side_findings(tmp_path, {path: changed}) == Counter({(path, "Worker.decide", "<unresolved-session-write>"): 1})
+
+
+def test_enrollment_read_requires_both_reviewed_helpers(tmp_path: Path) -> None:
+    root = _repo_root()
+    activation = "src/elspeth/core/payload_ledger/activation.py"
+    durability = "src/elspeth/core/payload_ledger/durability.py"
+    schema = "src/elspeth/core/schema_shape.py"
+    for path in (activation, durability, schema):
+        _s_module(tmp_path, path, (root / path).read_text())
+    source = tmp_path / activation
+    reviewed = [site for site in _REVIEWED_READ_CONNECTIONS if site.path == activation]
+    live = scan_production_writers([source], anchor=tmp_path)
+    assert len(live) == len(reviewed) == 1
+    assert subtract_reviewed_read_identities(live, reviewed) == ([], [])
+    assert live[0].authority is None and not live[0].connection_escape
+
+    for path, marker, replacement in (
+        (
+            durability,
+            "SELECT pg_catalog.current_setting('fsync')",
+            "DELETE FROM sessions RETURNING pg_catalog.current_setting('fsync')",
+        ),
+        (durability, "if driver.autocommit is not False:", "if store(driver):"),
+        (schema, "return _connection_target_is_empty(bind)", "return store(bind)"),
+        (schema, "SELECT 1 FROM pg_catalog.pg_namespace", "DELETE FROM sessions"),
+        (activation, "from elspeth.core.payload_ledger.durability import _require_local", "from other import _require_local"),
+        (activation, "from elspeth.core.schema_shape import database_target_is_empty", "from other import database_target_is_empty"),
+    ):
+        original = (root / path).read_text()
+        assert original.count(marker) == 1
+        (tmp_path / path).write_text(original.replace(marker, replacement))
+        changed = scan_production_writers([source], anchor=tmp_path)
+        assert changed == [replace(live[0], connection_escape=True)]
+        assert subtract_reviewed_read_identities(changed, reviewed) == (changed, reviewed)
+        (tmp_path / path).write_text(original)
+
+
+def test_payload_batch_execute_requires_the_local_batch_factory(tmp_path: Path) -> None:
+    path = "src/elspeth/core/payload_ledger/executor.py"
+    source = """\
+        class _Batch:
+            def __init__(self, db):
+                self.db = db
+
+            def execute(self):
+                return 1
+
+        def _batch(db) -> _Batch:
+            return _Batch(db)
+
+        def invoke(db):
+            return _batch(db).execute()
+    """
+    assert _caller_side_findings(tmp_path, {path: source}) == Counter()
+    alias = source.replace("return _batch(db).execute()", "batch = _batch(db)\n            return batch.execute()")
+    assert _caller_side_findings(tmp_path, {path: alias}) == Counter()
+    for changed in (
+        source.replace("return _Batch(db)", "return db"),
+        alias.replace("batch = _batch(db)", "batch = db"),
+        source.replace("return _Batch(db)", "_Batch = db\n            return _Batch(db)"),
+        source.replace("execute()", "execute(statement)"),
+        source.replace("_batch(db).execute()", "db.execute()"),
+    ):
+        assert _caller_side_findings(tmp_path, {path: changed}) == Counter({(path, "invoke", "<unresolved-session-write>"): 1})
+
+
+def test_payload_arbitration_callback_proves_the_actual_invocation(tmp_path: Path) -> None:
+    path = "src/elspeth/core/payload_ledger/store.py"
+    arbitration = "src/elspeth/core/payload_ledger/arbitration.py"
+    scope = (_repo_root() / arbitration).read_text()
+    caller = """\
+        from functools import partial
+        from elspeth.core.payload_ledger.durability import durable_transaction
+        from elspeth.core.payload_ledger.arbitration import ArbitrationScope
+
+        class LedgerStore:
+            def _authorize(self, conn, *, admitting=False):
+                conn.execute(opaque_statement)
+
+            def _claim(self, scope: ArbitrationScope, confirm):
+                with durable_transaction(
+                    self.db, transaction=partial(scope.transaction, before_binding=partial(self._authorize, admitting=True)), confirm=confirm
+                ) as conn:
+                    return None
+    """
+
+    def findings(body: str, invoker: str) -> int:
+        sites = _caller_side_findings(tmp_path, {path: body, arbitration: invoker})
+        return sites[path, "LedgerStore._authorize", "<unresolved-session-write>"]
+
+    assert findings(caller, scope) == 0
+    direct = caller.replace("partial(self._authorize, admitting=True)", "self._authorize")
+    assert findings(direct, scope) == 0
+    for changed in (
+        caller.replace("from functools", "from another"),
+        caller.replace("scope: ArbitrationScope", "scope"),
+        caller.replace("scope.transaction", "scope.unverified"),
+        caller.replace("admitting=True", "conn=another"),
+        caller.replace("transaction=partial", "confirm=partial").replace("confirm=confirm", "transaction=confirm"),
+    ):
+        assert findings(changed, scope) == 1
+    assert findings(caller, scope.replace("before_binding(conn)", "before_binding(other)")) == 1
+    assert findings(caller, scope.replace("before_binding(conn)", "save(before_binding)")) == 1
+
+
+def test_a_ledger_phase_proves_its_body_and_its_preflight_through_the_repeat(tmp_path: Path) -> None:
+    """``durable_phase`` hands the opener and the body on under its own parameter names.
+
+    The body's connection is the one ``_attempt`` opens with
+    ``durable_transaction``; the preflight is invoked by
+    ``ArbitrationScope.transaction``, which the phase must open on the same
+    handle. Each hop is read from the real modules.
+    """
+    path = "src/elspeth/core/payload_ledger/store.py"
+    arbitration = "src/elspeth/core/payload_ledger/arbitration.py"
+    durability = "src/elspeth/core/payload_ledger/durability.py"
+    scope = (_repo_root() / arbitration).read_text()
+    repeat = (_repo_root() / durability).read_text()
+    caller = """\
+        from functools import partial
+        from elspeth.core.payload_ledger.durability import durable_phase
+        from elspeth.core.payload_ledger.arbitration import ArbitrationScope
+
+        class LedgerStore:
+            def _authorize(self, conn, *, admitting=False):
+                conn.execute(opaque_statement)
+
+            def _seal(self, scope: ArbitrationScope, confirm, completing):
+                def seal(conn):
+                    conn.execute(opaque_statement)
+
+                return durable_phase(
+                    self.db,
+                    completing,
+                    "seal",
+                    transaction=partial(scope.transaction, before_binding=self._authorize, completing=completing),
+                    body=seal,
+                    confirm=confirm,
+                )
+    """
+
+    def findings(body: str, phase: str = repeat) -> tuple[int, int]:
+        sites = _caller_side_findings(tmp_path, {path: body, arbitration: scope, durability: phase})
+        return (
+            sites[path, "LedgerStore._authorize", "<unresolved-session-write>"],
+            sites[path, "LedgerStore._seal.seal", "<unresolved-session-write>"],
+        )
+
+    assert findings(caller) == (0, 0)
+    assert findings(caller.replace(", completing=completing)", ")")) == (0, 0)
+    for changed in (
+        caller.replace("completing=completing)", "other=completing)"),
+        caller.replace("completing=completing)", "completing=completing, other=1)"),
+        caller.replace("self.db,", "other,"),
+        caller.replace("transaction=partial", "opener=partial"),
+    ):
+        assert findings(changed)[0] == 1, changed
+    opened = "with durable_transaction(db, transaction=transaction, confirm=committed) as conn:"
+    forwarded = "return _attempt(db, transaction, body, confirm)"
+    assert repeat.count(opened) == repeat.count(forwarded) == repeat.count("done.append(body(conn))") == 1
+    for before, after, expected in (
+        (opened, "with durable_transaction(other, transaction=transaction, confirm=committed) as conn:", (1, 1)),
+        (opened, "with durable_transaction(db, transaction=other, confirm=committed) as conn:", (1, 0)),
+        (opened, "with durable_transaction(db, confirm=committed, transaction=None) as conn:\n        keep(transaction)", (1, 0)),
+        (forwarded, "return _attempt(other, transaction, body, confirm)", (1, 0)),
+        (forwarded, "return _attempt(db, other, body, confirm)", (1, 0)),
+        (forwarded, "keep(transaction)\n            return _attempt(db, transaction, body, confirm)", (1, 0)),
+        (forwarded, "return _attempt(db, transaction, other, confirm)", (0, 1)),
+        (forwarded, "keep(body)\n            return _attempt(db, transaction, body, confirm)", (0, 1)),
+        ("done.append(body(conn))", "done.append(body(other))", (0, 1)),
+        ("done.append(body(conn))", "done.append(body(conn))\n        keep.append(body)", (0, 1)),
+    ):
+        assert findings(caller, repeat.replace(before, after)) == expected, after
+
+
+_LOCAL_FUNCTION_OWNER = """\
+class Owner:
+    def __init__(self, db):
+        self._db = db
+
+    def phase(self, stmt):
+        def claim(conn):
+            conn.execute(stmt)
+
+        with self._db.write_connection() as conn:
+            claim(conn)
+
+    def handed(self, stmt):
+        def seal(conn):
+            conn.execute(stmt)
+
+        self._run(seal)
+
+    def _run(self, body):
+        with self._db.write_connection() as conn:
+            body(conn)
+"""
+_SAME_NAME_ELSEWHERE = "def run(owner, capability):\n    owner.claim(capability)\n    owner.seal(capability)\n"
+
+
+def _local_function_findings(tmp_path: Path, owner: str) -> tuple[int, int]:
+    path = "src/elspeth/core/landscape/owner.py"
+    sites = _caller_side_findings(tmp_path, {path: owner, "src/elspeth/web/elsewhere.py": _SAME_NAME_ELSEWHERE})
+    return (
+        sites[path, "Owner.phase.claim", "<unresolved-session-write>"],
+        sites[path, "Owner.handed.seal", "<unresolved-session-write>"],
+    )
+
+
+def test_a_call_elsewhere_that_shares_a_local_function_name_is_not_its_call_site(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A function defined inside another function is reached by its name there, or as a value the proof follows."""
+    assert _local_function_findings(tmp_path, _LOCAL_FUNCTION_OWNER) == (0, 0)
+    # The proof of the connection still decides.
+    assert _local_function_findings(tmp_path, _LOCAL_FUNCTION_OWNER.replace("claim(conn)\n", "claim(other)\n")) == (1, 0)
+    assert _local_function_findings(tmp_path, _LOCAL_FUNCTION_OWNER.replace("body(conn)\n", "body(other)\n")) == (0, 1)
+    # A method is an attribute: the same call elsewhere stays a possible call site.
+    method = "class Owner:\n    def claim(self, conn):\n        conn.execute(opaque_statement)\n"
+    sites = _caller_side_findings(
+        tmp_path, {"src/elspeth/core/landscape/method.py": method, "src/elspeth/web/elsewhere.py": _SAME_NAME_ELSEWHERE}
+    )
+    assert sites["src/elspeth/core/landscape/method.py", "Owner.claim", "<unresolved-session-write>"] == 1
+    # Control: without the rule, the calls elsewhere keep both rows.
+    monkeypatch.setattr(_CallerSideProof, "_local_function_stays_in_its_scope", lambda *args: False)
+    assert _local_function_findings(tmp_path, _LOCAL_FUNCTION_OWNER) == (1, 1)
+
+
+_CALLED = "            claim(conn)\n"
+_DEFINED = "        def claim(conn):\n"
+_INVOKED = "            body(conn)\n"
+
+
+@pytest.mark.parametrize(
+    ("before", "after", "expected"),
+    [
+        (_CALLED, _CALLED + "            return claim\n", (1, 0)),
+        (_CALLED, _CALLED + "            yield claim\n", (1, 0)),
+        (_CALLED, "            again = claim\n            again(conn)\n", (1, 0)),
+        (_CALLED, _CALLED + "            kept = [claim]\n", (1, 0)),
+        (_CALLED, _CALLED + "            kept = {'claim': claim}\n", (1, 0)),
+        (_CALLED, _CALLED + "            self.claim = claim\n", (1, 0)),
+        (_CALLED, _CALLED + "            setattr(self, 'claim', claim)\n", (1, 0)),
+        (_CALLED, _CALLED + "            register(claim)\n", (1, 0)),
+        (_CALLED, _CALLED + "            register(*[claim])\n", (1, 0)),
+        (_CALLED, _CALLED + "            self._db.register(body=claim)\n", (1, 0)),
+        (_DEFINED, "        @registered\n" + _DEFINED, (1, 0)),
+        (_DEFINED, "        global claim\n\n" + _DEFINED, (1, 0)),
+        (_CALLED, _CALLED + "\n        def swap():\n            nonlocal claim\n            claim = other\n", (1, 0)),
+        (_CALLED, _CALLED + "\n        def later(conn):\n            claim(conn)\n\n        return later\n", (1, 0)),
+        # The callee keeps what it was handed, under the same name or any other.
+        (_INVOKED, _INVOKED + "        self.seal = body\n", (0, 1)),
+        (_INVOKED, _INVOKED + "        return body\n", (0, 1)),
+        (_INVOKED, _INVOKED + "        register(body)\n", (0, 1)),
+        ("self._run(seal)", "self._db.run(seal)", (0, 1)),
+        ("self._run(seal)", "self._run(partial(seal))", (0, 1)),
+    ],
+    ids=[
+        "returned",
+        "yielded",
+        "aliased",
+        "in-a-list",
+        "in-a-dict",
+        "on-an-attribute",
+        "setattr",
+        "unresolved-callee",
+        "starred",
+        "unresolved-method",
+        "decorated",
+        "global",
+        "nonlocal",
+        "captured-by-a-function-that-leaves",
+        "callee-keeps-it",
+        "callee-returns-it",
+        "callee-hands-it-to-an-unresolved-callee",
+        "handed-to-an-unresolved-callee",
+        "wrapped",
+    ],
+)
+def test_a_local_function_that_can_leave_its_scope_keeps_the_calls_elsewhere(
+    tmp_path: Path, before: str, after: str, expected: tuple[int, int]
+) -> None:
+    assert _LOCAL_FUNCTION_OWNER.count(before) == 1
+    changed = _LOCAL_FUNCTION_OWNER.replace(before, after)
+    ast.parse(changed)
+    assert _local_function_findings(tmp_path, changed) == expected
 
 
 def test_caller_side_proof_clears_a_helper_every_caller_binds_to_a_module_bound_connection(
@@ -17607,11 +18841,10 @@ def test_caller_side_proof_binds_the_parameter_of_an_imported_method_after_self(
 def test_scheduler_fencing_factories_are_declared_landscape_acquisitions(
     tmp_path: Path,
 ) -> None:
-    """``fenced_write`` and ``legacy_unfenced_recover_expired_leases_write`` return the declared factories' transactions.
+    """The scheduler's leader, worker and item fences use Landscape transactions.
 
     Placed outside the declared packages so the package premise cannot
-    classify anything: the two factories alone make the acquisition a
-    Landscape one, and an undeclared wrapper of the same shape does not.
+    classify anything. Only declared factories establish the provenance.
     """
 
     source = tmp_path / "src/elspeth/engine/scheduler_client.py"
@@ -17620,6 +18853,8 @@ def test_scheduler_fencing_factories_are_declared_landscape_acquisitions(
         textwrap.dedent(
             """\
             from sqlalchemy import update
+            from elspeth.core.landscape.item_fencing import fenced_item_transaction
+            from elspeth.core.landscape.run_coordination_repository import fenced_member_transaction
             from elspeth.core.landscape.scheduler.fencing import fenced_write, legacy_unfenced_recover_expired_leases_write
             from elspeth.core.landscape.scheduler.other import undeclared_write
             from elspeth.core.landscape.schema import token_work_items_table
@@ -17636,6 +18871,14 @@ def test_scheduler_fencing_factories_are_declared_landscape_acquisitions(
                     with legacy_unfenced_recover_expired_leases_write(self._engine) as conn:
                         conn.execute(update(token_work_items_table).values(status="ready"))
 
+                def rotate_member(self, member):
+                    with fenced_member_transaction(self._engine, member_token=member, verb="rotate") as conn:
+                        conn.execute(update(token_work_items_table).values(status="ready"))
+
+                def rotate_item(self, member, item):
+                    with fenced_item_transaction(self._engine, member_token=member, work_item=item, verb="rotate") as conn:
+                        conn.execute(update(token_work_items_table).values(status="ready"))
+
                 def rotate_undeclared(self):
                     with undeclared_write(self._engine) as conn:
                         conn.execute(update(token_work_items_table).values(status="ready"))
@@ -17645,7 +18888,7 @@ def test_scheduler_fencing_factories_are_declared_landscape_acquisitions(
     sites = scan_production_writers([source], anchor=tmp_path)
     # A proven non-Sessions execution leaves no row anywhere; an undeclared
     # wrapper of the same shape is not an acquisition and its execution is
-    # unresolved. Reverting the two factory declarations adds two such rows.
+    # unresolved. Removing a factory declaration adds a row for that method.
     assert Counter((site.symbol, site.table, site.operation) for site in sites) == Counter(
         {
             (
@@ -19384,6 +20627,52 @@ def test_self_attribute_with_a_declared_non_sql_type_is_not_a_database_execute(
     )
 
 
+def test_landscape_sqlite_busy_timeout_is_exactly_scoped(tmp_path: Path) -> None:
+    """Only the reviewed check, set and restore on one raw SQLite handle are connection controls."""
+    path = "src/elspeth/core/landscape/database.py"
+    source = (_repo_root() / path).read_text()
+    target = tmp_path / path
+    target.parent.mkdir(parents=True)
+
+    def unresolved(body: str) -> int:
+        target.write_text(body)
+        return sum(
+            site.symbol == "sqlite_busy_timeout" and site.operation == "unknown_execute"
+            for site in scan_production_writers([target], anchor=tmp_path)
+        )
+
+    assert unresolved(source) == 0
+    for original, changed in (
+        ("raw = conn.connection.driver_connection", "raw = other.connection.driver_connection"),
+        ("PRAGMA busy_timeout={wait}", "PRAGMA busy_timeout={previous}"),
+        ("type(wait) is not int", "type(wait) is not float"),
+    ):
+        assert original in source
+        assert unresolved(source.replace(original, changed)) == 3
+
+
+def test_rate_limiter_transaction_controls_require_the_reviewed_connection(tmp_path: Path) -> None:
+    """Changing the bucket's connection or transaction statements reopens review."""
+    relative = "src/elspeth/core/rate_limit/limiter.py"
+    target = tmp_path / relative
+    target.parent.mkdir(parents=True)
+    source = (_repo_root() / relative).read_text(encoding="utf-8")
+
+    def unresolved(code: str) -> Counter[str]:
+        target.write_text(code, encoding="utf-8")
+        return Counter(site.symbol for site in scan_production_writers([target], anchor=tmp_path) if site.operation == "unknown_execute")
+
+    assert unresolved(source) == Counter({"RateLimiter.__init__": 2, "RateLimiter._attempt": 2})
+    for original, changed in (
+        ("conn=self._conn,", "conn=other,"),
+        ('self.conn.execute("BEGIN IMMEDIATE")', 'self.conn.execute("BEGIN")'),
+    ):
+        assert original in source
+        reopened = unresolved(source.replace(original, changed))
+        assert reopened["_RollbackSQLiteBucket.put"] == 1
+        assert reopened["_RollbackSQLiteBucket.leak"] == 1
+
+
 def test_session_engine_factory_configuration_is_not_a_table_write(
     tmp_path: Path,
 ) -> None:
@@ -20193,6 +21482,9 @@ def test_read_only_detection_rejects_arbitrary_wrappers_but_accepts_closed_fluen
                     conn.execute(
                         sa.select(runs_table)
                         .select_from(runs_table)
+                        .join_from(runs_table, other_table)
+                        .add_columns(other_table.c.name)
+                        .filter_by(name="source")
                         .where(runs_table.c.run_id == "run-1")
                         .order_by(runs_table.c.run_id)
                         .limit(1)
@@ -20655,9 +21947,11 @@ def test_read_only_resolution_fails_closed_on_cyclic_assignment(tmp_path: Path, 
     assert [(site.symbol, site.line, site.table, site.operation) for site in sites] == expected
 
 
-def test_writer_identity_detects_unchanged_block_moved_within_symbol(
+def test_writer_identity_ignores_an_unchanged_writer_shifted_within_its_symbol(
     tmp_path: Path,
 ) -> None:
+    # An edit above an unchanged writer moves its line but not what was
+    # reviewed (statement fingerprint and ordinal), so it is not drift.
     source = tmp_path / "moved.py"
     source.write_text(
         "from sqlalchemy import insert\n"
@@ -20677,9 +21971,10 @@ def test_writer_identity_detects_unchanged_block_moved_within_symbol(
     moved = scan_production_writers([source], anchor=tmp_path)
 
     assert _statement_fingerprint(ast.parse("conn.execute(insert(sessions_table))").body[0]) == reviewed[0].fingerprint
-    unexpected, stale = inventory_drift(moved, reviewed)
-    assert unexpected == moved
-    assert stale == reviewed
+    # Control: the scanner did see the writer on a different line.
+    assert [site.line for site in reviewed] == [4]
+    assert [site.line for site in moved] == [5]
+    assert inventory_drift(moved, reviewed) == ([], [])
 
 
 def test_connection_begin_transaction_handle_is_not_raw_acquisition(
@@ -20834,6 +22129,17 @@ def test_writer_manifest_is_bidirectional_and_multiplicity_aware(
         "reexport_alias",
         "reexport_star",
         "alias_reference",
+        "begin",
+        "opener_binding",
+        "opener_destination",
+        "closing_binding",
+        "provider_path",
+        "enroll_path",
+        "enroll_binding",
+        "missing_enroll",
+        "initializer_alias",
+        "initializer_reference",
+        "extra_initializer",
     ],
 )
 def test_credential_schema_premise_is_exact_and_rejects_changed_inputs(tmp_path: Path, mutation: str) -> None:
@@ -20842,6 +22148,8 @@ def test_credential_schema_premise_is_exact_and_rejects_changed_inputs(tmp_path:
     schema_path = Path("src/elspeth/web/auth/local_schema.py")
     local_source = (root / local_path).read_text()
     schema_source = (root / schema_path).read_text()
+    enroll_path = Path("src/elspeth/web/enroll.py")
+    enroll_source = (root / enroll_path).read_text()
     extra_source = ""
     if mutation == "sql":
         original = "password_hash TEXT NOT NULL"
@@ -20882,10 +22190,41 @@ def test_credential_schema_premise_is_exact_and_rejects_changed_inputs(tmp_path:
         extra_source = "from elspeth.web.auth.local import create_local_auth_schema as alias\ndef extra(conn):\n    alias(conn)\n"
     elif mutation == "reexport_star":
         extra_source = "from elspeth.web.auth.local import *\ndef extra(conn):\n    create_local_auth_schema(conn)\n"
+    elif mutation == "begin":
+        original = 'conn.execute("BEGIN IMMEDIATE")\n        if admit_local_auth_schema(conn):'
+        assert local_source.count(original) == 1
+        local_source = local_source.replace(original, original.replace("BEGIN IMMEDIATE", "BEGIN"))
+    elif mutation == "opener_binding":
+        local_source += "\n_connect_owner_only_database = lambda path: other_connection\n"
+    elif mutation == "opener_destination":
+        original = "conn = sqlite3.connect(connection_path)"
+        assert local_source.count(original) == 1
+        local_source = local_source.replace(original, "conn = sqlite3.connect(other_path)")
+    elif mutation == "closing_binding":
+        local_source += "\nclosing = lambda connection: other_connection\n"
+    elif mutation == "provider_path":
+        original = "initialize_local_auth_store(db_path)"
+        assert local_source.count(original) == 1
+        local_source = local_source.replace(original, "initialize_local_auth_store(other_path)")
+    elif mutation == "enroll_path":
+        original = 'initialize_local_auth_store(settings.data_dir / "auth.db")'
+        assert enroll_source.count(original) == 1
+        enroll_source = enroll_source.replace(original, original.replace("auth.db", "sessions.db"))
+    elif mutation == "enroll_binding":
+        enroll_source += "\ninitialize_local_auth_store = other\n"
+    elif mutation == "missing_enroll":
+        enroll_source = ""
+    elif mutation == "initializer_alias":
+        extra_source = "from elspeth.web.auth.local import initialize_local_auth_store as init\ninit(other_path)\n"
+    elif mutation == "initializer_reference":
+        extra_source = "import elspeth.web.auth.local as local\nalias = local.initialize_local_auth_store\n"
+    elif mutation == "extra_initializer":
+        local_source += "\ndef extra(path):\n    initialize_local_auth_store(path)\n"
     (tmp_path / local_path).parent.mkdir(parents=True)
     (tmp_path / local_path).write_text(local_source)
     (tmp_path / schema_path).write_text(schema_source)
-    paths = [tmp_path / local_path, tmp_path / schema_path]
+    (tmp_path / enroll_path).write_text(enroll_source)
+    paths = [tmp_path / local_path, tmp_path / schema_path, tmp_path / enroll_path]
     if extra_source:
         extra_path = tmp_path / "src/elspeth/extra.py"
         extra_path.write_text(extra_source)
@@ -20893,6 +22232,23 @@ def test_credential_schema_premise_is_exact_and_rejects_changed_inputs(tmp_path:
     sites = scan_production_writers(paths, anchor=tmp_path)
     schema_writes = [site for site in sites if site.path == schema_path.as_posix() and site.operation != "write_connection"]
     assert bool(schema_writes) is (mutation != "none")
+    transactions = [site.operation for site in sites if site.path == local_path.as_posix() and site.symbol == "initialize_local_auth_store"]
+    shared_premise_changed = mutation in {
+        "begin",
+        "guard",
+        "opener_binding",
+        "opener_destination",
+        "closing_binding",
+        "provider_path",
+        "enroll_path",
+        "enroll_binding",
+        "missing_enroll",
+        "initializer_alias",
+        "initializer_reference",
+        "extra_initializer",
+        "reexport_star",
+    }
+    assert transactions == (["unknown_execute"] if shared_premise_changed else [])
 
 
 def test_non_session_connection_manifest_is_bidirectional_and_exact() -> None:
@@ -20904,18 +22260,39 @@ def test_non_session_connection_manifest_is_bidirectional_and_exact() -> None:
         fingerprint="other-database",
         ordinal=1,
         authority=None,
-        line=10,
     )
 
     assert inventory_drift([reviewed], [reviewed]) == ([], [])
     assert inventory_drift([reviewed, reviewed], [reviewed]) == ([reviewed], [])
     assert inventory_drift([], [reviewed]) == ([], [reviewed])
 
+    # A recorded line is location only: the same reviewed identity found on
+    # another line is not drift.
     moved = replace(reviewed, line=11)
-    assert inventory_drift([moved], [reviewed]) == ([moved], [reviewed])
+    assert inventory_drift([moved], [reviewed]) == ([], [])
 
     replacement = replace(reviewed, fingerprint="replacement")
     assert inventory_drift([replacement], [reviewed]) == ([replacement], [reviewed])
+
+
+def test_disposition_recovery_connection_review_is_bound_to_the_evidence_read(tmp_path: Path) -> None:
+    path = "src/elspeth/core/landscape/scheduler/dispositions.py"
+    symbol = "SchedulerDispositionRepository._verify_disposition_loss"
+    root = _repo_root()
+    live = [site for site in scan_production_writers([root / path], anchor=root) if site.symbol == symbol]
+    reviewed = [site for site in _REVIEWED_NON_SESSION_CONNECTIONS if site.path == path and site.symbol == symbol]
+    assert len(live) == 1
+    assert live == reviewed
+
+    source = (root / path).read_text(encoding="utf-8")
+    target = tmp_path / path
+    target.parent.mkdir(parents=True)
+    needle = "self._events.recovery_event_for_previous_work_item(conn,"
+    assert source.count(needle) == 1
+    target.write_text(source.replace(needle, "self._events.unreviewed(conn,"), encoding="utf-8")
+    changed = [site for site in scan_production_writers([target], anchor=tmp_path) if site.symbol == symbol]
+    assert len(changed) == 1
+    assert inventory_drift(changed, reviewed) == (changed, reviewed)
 
 
 def test_live_connection_domain_classification_is_exact() -> None:
@@ -20924,13 +22301,12 @@ def test_live_connection_domain_classification_is_exact() -> None:
         "open_export_read_transaction",
         "<sessions-write-connection>",
         "write_connection",
-        "ffdb0616b1c68213",
+        "abdee2d7dae584d4",
         1,
         None,
-        line=542,
         connection_escape=True,
     )
-    assert len(_REVIEWED_NON_SESSION_CONNECTIONS) == 54
+    assert len(_REVIEWED_NON_SESSION_CONNECTIONS) == 70
     assert export_read_transaction in _REVIEWED_NON_SESSION_CONNECTIONS
     expected_session_reachable: tuple[WriterIdentity, ...] = (
         WriterIdentity(
@@ -20941,7 +22317,6 @@ def test_live_connection_domain_classification_is_exact() -> None:
             "0f0d2bcbf88ed81a",
             1,
             None,
-            line=191,
         ),
         # The f-string ``PRAGMA user_version = {epoch}`` is opaque raw SQL,
         # so it poisons the otherwise-proven Landscape origin of this
@@ -20955,7 +22330,6 @@ def test_live_connection_domain_classification_is_exact() -> None:
             "145b5590f940eae3",
             1,
             None,
-            line=1470,
         ),
         WriterIdentity(
             "src/elspeth/core/schema_shape.py",
@@ -20965,7 +22339,6 @@ def test_live_connection_domain_classification_is_exact() -> None:
             "0564af7982a64ad9",
             1,
             None,
-            line=772,
         ),
         # Exhaustive Engine|Connection|None dispatch with assert_never
         # (fbb2c8392): the acquisition moved under the try and the
@@ -20978,7 +22351,6 @@ def test_live_connection_domain_classification_is_exact() -> None:
             "9d26eba31115d8ff",
             1,
             None,
-            line=793,
             connection_escape=True,
         ),
         # _inspect_database / _initialize_database became the explicit-return
@@ -20989,10 +22361,9 @@ def test_live_connection_domain_classification_is_exact() -> None:
             "_inspect_via_engine",
             "<sessions-write-connection>",
             "write_connection",
-            "0d13e49af38d8ee4",
+            "ad2ab72d9d62e206",
             1,
             None,
-            line=385,
             connection_escape=True,
         ),
         WriterIdentity(
@@ -21003,7 +22374,6 @@ def test_live_connection_domain_classification_is_exact() -> None:
             "b87b8f33fcdb54e2",
             1,
             None,
-            line=480,
             connection_escape=True,
         ),
         WriterIdentity(
@@ -21011,10 +22381,10 @@ def test_live_connection_domain_classification_is_exact() -> None:
             "_probe_with_connection_budget",
             "<sessions-write-connection>",
             "write_connection",
-            "e9abbfc4fb7d4b08",
+            # The label now uses SchemaLabel. Each retry still passes one connection to the same probe.
+            "bf2f8fec481730a8",
             1,
             None,
-            line=117,
             connection_escape=True,
         ),
         WriterIdentity(
@@ -21022,10 +22392,9 @@ def test_live_connection_domain_classification_is_exact() -> None:
             "_probe_database_engine",
             "<sessions-write-connection>",
             "write_connection",
-            "366439004953a9ab",
+            "8f2cba98f337143b",
             1,
             None,
-            line=218,
             connection_escape=True,
         ),
         WriterIdentity(
@@ -21036,7 +22405,6 @@ def test_live_connection_domain_classification_is_exact() -> None:
             "6577c8508024422b",
             1,
             None,
-            line=248,
             connection_escape=True,
         ),
         # The session-lock wrapper: an honest escape until every caller proves
@@ -21049,7 +22417,6 @@ def test_live_connection_domain_classification_is_exact() -> None:
             "e938e86c91ec013e",
             1,
             "SessionOperationAuthority",
-            line=301,
             connection_escape=True,
         ),
         # The relocated custody wrapper yields its lock connection to blob
@@ -21063,7 +22430,6 @@ def test_live_connection_domain_classification_is_exact() -> None:
             "aa7551b102d956a4",
             1,
             None,
-            line=436,
             connection_escape=True,
         ),
         WriterIdentity(
@@ -21074,7 +22440,6 @@ def test_live_connection_domain_classification_is_exact() -> None:
             "7f7d1624e7e0466f",
             1,
             None,
-            line=452,
         ),
         # SessionSchemaAuthority (P4-D6 family S): one contained write
         # transaction and two read-only operations, none escaping.
@@ -21086,7 +22451,6 @@ def test_live_connection_domain_classification_is_exact() -> None:
             "730473cf9d5628ab",
             1,
             "SessionSchemaAuthority",
-            line=290,
         ),
         WriterIdentity(
             "src/elspeth/web/sessions/schema.py",
@@ -21096,7 +22460,6 @@ def test_live_connection_domain_classification_is_exact() -> None:
             "d7ac5811a7ee7916",
             1,
             "SessionSchemaAuthority",
-            line=325,
         ),
         WriterIdentity(
             "src/elspeth/web/sessions/schema.py",
@@ -21106,7 +22469,15 @@ def test_live_connection_domain_classification_is_exact() -> None:
             "46cdac8e318335f1",
             1,
             "SessionSchemaAuthority",
-            line=445,
+        ),
+        WriterIdentity(
+            "src/elspeth/core/payload_ledger/activation.py",
+            "_require_fresh_database",
+            "<sessions-write-connection>",
+            "write_connection",
+            "7c1e20d58492d04b",
+            1,
+            None,
         ),
         WriterIdentity(
             "src/elspeth/core/schema_shape.py",
@@ -21116,17 +22487,24 @@ def test_live_connection_domain_classification_is_exact() -> None:
             "8cd1e6319b24d2db",
             1,
             None,
-            line=44,
         ),
         WriterIdentity(
             "src/elspeth/core/landscape/database.py",
             "probe_schema_shape",
             "<sessions-write-connection>",
             "write_connection",
-            "701a4d03f32ac0d4",
+            "202aed5dd18d0414",
             1,
             None,
-            line=957,
+        ),
+        WriterIdentity(
+            "src/elspeth/core/landscape/database.py",
+            "probe_schema_shape",
+            "<sessions-write-connection>",
+            "write_connection",
+            "7acb007111b8cb7e",
+            1,
+            None,
         ),
     )
     expected = (
@@ -21264,64 +22642,1019 @@ def test_connections_that_outlive_their_with_block_are_escapes(tmp_path: Path) -
     )
 
 
-def test_all_production_sessions_writers_are_reviewed_typed_authorities() -> None:
-    root = _repo_root()
-    production_root = root / "src" / "elspeth"
-    scanned = scan_production_writers(iter_gate_files(production_root), anchor=root)
-    reviewed_read_policy_violations = reviewed_read_connection_policy_violations(_REVIEWED_READ_CONNECTIONS)
-    sessions_domain, stale_non_session_connections = subtract_reviewed_identities(
-        scanned,
-        _REVIEWED_NON_SESSION_CONNECTIONS,
-    )
+DriftCategory = Literal[
+    "unexpected_writer",
+    "stale_reviewed_writer",
+    "uncontained_connection",
+    "unresolved_write",
+    "writer_without_authority",
+    "writer_under_wrong_authority",
+    "stale_read_connection",
+    "stale_non_session_connection",
+    "invalid_read_connection",
+]
+
+
+@dataclass(frozen=True, slots=True)
+class KnownDrift:
+    """A count of known, not yet reviewed whole-tree drift, pinned by the ratchet.
+
+    Keyed without line or statement fingerprint: an edit to a pinned statement
+    keeps the count, a new site in the same symbol raises it, and a removed
+    site lowers it. Either change of count fails the ratchet.
+    """
+
+    category: DriftCategory
+    path: str
+    symbol: str
+    table: str
+    operation: str
+    count: int
+
+
+def whole_tree_drift(root: Path) -> dict[DriftCategory, list[WriterIdentity]]:
+    """Return every production writer that is not exactly reviewed, by category."""
+
+    scanned = scan_production_writers(iter_gate_files(root / "src" / "elspeth"), anchor=root)
+    sessions_domain, stale_non_session_connections = subtract_reviewed_identities(scanned, _REVIEWED_NON_SESSION_CONNECTIONS)
     live, stale_read_connections = subtract_reviewed_read_identities(sessions_domain, _REVIEWED_READ_CONNECTIONS)
     unexpected, stale = inventory_drift(live, _REVIEWED_WRITERS)
-    connection_violations = connection_authority_violations(live)
-    unresolved_writers = [site for site in live if site.table == "<unresolved-session-write>"]
     unclassified_writers, authority_mismatches = authority_policy_violations(live, _TABLE_POLICIES)
+    return {
+        "unexpected_writer": unexpected,
+        "stale_reviewed_writer": stale,
+        "uncontained_connection": connection_authority_violations(live),
+        "unresolved_write": [site for site in live if site.table == "<unresolved-session-write>"],
+        "writer_without_authority": unclassified_writers,
+        "writer_under_wrong_authority": [site for site, _policy in authority_mismatches],
+        "stale_read_connection": stale_read_connections,
+        "stale_non_session_connection": stale_non_session_connections,
+        "invalid_read_connection": reviewed_read_connection_policy_violations(_REVIEWED_READ_CONNECTIONS),
+    }
 
-    def describe(site: WriterIdentity) -> str:
-        return (
-            f"{site.path}:{site.line} {site.symbol} "
-            f"{site.operation} {site.table} fp={site.fingerprint}#{site.ordinal} "
-            f"authority={site.authority or 'UNCLASSIFIED'} "
-            f"connection_escape={site.connection_escape}"
-        )
 
-    if not (
-        unexpected
-        or stale
-        or connection_violations
-        or unresolved_writers
-        or unclassified_writers
-        or authority_mismatches
-        or stale_read_connections
-        or stale_non_session_connections
-        or reviewed_read_policy_violations
-    ):
-        return
-    pytest.xfail(
-        "Sessions mutation authority inventory drift.\n"
-        "Every production writer must appear exactly once in _REVIEWED_WRITERS "
-        "after routing through the named typed authority in _TABLE_POLICIES.\n"
-        f"Unexpected/unreviewed ({len(unexpected)}):\n"
-        + "\n".join(f"  {describe(site)}" for site in unexpected[:80])
-        + f"\nStale reviewed ({len(stale)}):\n"
-        + "\n".join(f"  {describe(site)}" for site in stale[:40])
-        + f"\nConnections outside exact contained authority ({len(connection_violations)}):\n"
-        + "\n".join(f"  {describe(site)}" for site in connection_violations[:40])
-        + f"\nUnresolved write executions ({len(unresolved_writers)}):\n"
-        + "\n".join(f"  {describe(site)}" for site in unresolved_writers[:40])
-        + f"\nWriters without a named authority ({len(unclassified_writers)}):\n"
-        + "\n".join(f"  {describe(site)}" for site in unclassified_writers[:80])
-        + f"\nWriters under the wrong table authority ({len(authority_mismatches)}):\n"
-        + "\n".join(f"  {describe(site)} expected={policy.authority}" for site, policy in authority_mismatches[:80])
-        + f"\nStale reviewed read connections ({len(stale_read_connections)}):\n"
-        + "\n".join(f"  {describe(site)}" for site in stale_read_connections[:40])
-        + f"\nStale non-Sessions connection classifications ({len(stale_non_session_connections)}):\n"
-        + "\n".join(f"  {describe(site)}" for site in stale_non_session_connections[:40])
-        + f"\nInvalid reviewed read connections ({len(reviewed_read_policy_violations)}):\n"
-        + "\n".join(f"  {describe(site)}" for site in reviewed_read_policy_violations[:40])
+def drift_counts(drift: dict[DriftCategory, list[WriterIdentity]]) -> Counter[tuple[DriftCategory, str, str, str, str]]:
+    return Counter((category, site.path, site.symbol, site.table, site.operation) for category, sites in drift.items() for site in sites)
+
+
+def known_drift_delta(
+    current: Counter[tuple[DriftCategory, str, str, str, str]],
+    known: Sequence[KnownDrift],
+) -> tuple[list[KnownDrift], list[KnownDrift]]:
+    """Return (counts above the pin, counts below the pin), each as the corrected entry."""
+
+    pinned: Counter[tuple[DriftCategory, str, str, str, str]] = Counter()
+    for entry in known:
+        key = (entry.category, entry.path, entry.symbol, entry.table, entry.operation)
+        assert key not in pinned and entry.count > 0, f"duplicate or empty known-drift entry: {entry}"
+        pinned[key] = entry.count
+    keys = sorted(set(current) | set(pinned))
+    above = [KnownDrift(*key, current[key]) for key in keys if current[key] > pinned[key]]
+    below = [KnownDrift(*key, current[key]) for key in keys if current[key] < pinned[key]]
+    return above, below
+
+
+# Known whole-tree drift at the time the ratchet replaced the old
+# xfail-on-any-drift ending (0.8.21). It may only shrink: review a writer into
+# _REVIEWED_WRITERS / _TABLE_POLICIES (or remove it), then lower or delete its
+# entry here. Never add an entry to make new drift pass.
+_KNOWN_SESSIONS_WRITER_DRIFT: tuple[KnownDrift, ...] = (
+    KnownDrift(
+        "stale_reviewed_writer",
+        "src/elspeth/web/coordination/repository.py",
+        "_RepositoryRunMutations.mark_recovery_outputs_finalized",
+        "runs",
+        "update",
+        1,
+    ),
+    KnownDrift(
+        "stale_reviewed_writer",
+        "src/elspeth/web/sessions/prompt_file_approval.py",
+        "record_prompt_file_card_approvals",
+        "prompt_file_approvals",
+        "insert",
+        1,
+    ),
+    KnownDrift(
+        "uncontained_connection",
+        "src/elspeth/core/landscape/database.py",
+        "LandscapeDB._set_sqlite_schema_epoch",
+        "<sessions-write-connection>",
+        "write_connection",
+        1,
+    ),
+    KnownDrift(
+        "uncontained_connection",
+        "src/elspeth/core/landscape/run_start_admission.py",
+        "RunStartAdmissionRepository.observe",
+        "<non-session-write-connection>",
+        "write_connection",
+        1,
+    ),
+    KnownDrift(
+        "uncontained_connection",
+        "src/elspeth/core/schema_shape.py",
+        "_collect_sqlite_table_option_issues",
+        "<sessions-write-connection>",
+        "write_connection",
+        1,
+    ),
+    KnownDrift(
+        "uncontained_connection",
+        "src/elspeth/core/schema_shape.py",
+        "_proven_pg_catalog_text_builtin_calls",
+        "<sessions-write-connection>",
+        "write_connection",
+        1,
+    ),
+    KnownDrift(
+        "uncontained_connection",
+        "src/elspeth/engine/orchestrator/abandon.py",
+        "_read_run_work",
+        "<non-session-write-connection>",
+        "write_connection",
+        1,
+    ),
+    KnownDrift(
+        "uncontained_connection",
+        "src/elspeth/engine/orchestrator/abandon.py",
+        "abandon_leaderless_run",
+        "<non-session-write-connection>",
+        "write_connection",
+        1,
+    ),
+    KnownDrift(
+        "uncontained_connection",
+        "src/elspeth/plugins/infrastructure/clients/deadline.py",
+        "DeadlineNetworkBackend.connect_tcp",
+        "<sessions-write-connection>",
+        "write_connection",
+        1,
+    ),
+    KnownDrift(
+        "uncontained_connection",
+        "src/elspeth/web/blobs/prompt_text_routes.py",
+        "create_prompt_text_router.save_prompt_text.attested_before_save",
+        "<sessions-write-connection>",
+        "write_connection",
+        1,
+    ),
+    KnownDrift(
+        "uncontained_connection",
+        "src/elspeth/web/composer/tools/reports.py",
+        "_session_report_count",
+        "<sessions-write-connection>",
+        "write_connection",
+        1,
+    ),
+    KnownDrift(
+        "uncontained_connection",
+        "src/elspeth/web/coordination/composer_operation_authority.py",
+        "ComposerAsyncOperationAuthority.list_failure_outcomes",
+        "<sessions-write-connection>",
+        "write_connection",
+        1,
+    ),
+    KnownDrift(
+        "uncontained_connection",
+        "src/elspeth/web/coordination/repository.py",
+        "_SessionOperationAuthorityRepository.__build_locked_fork_pair_controls.locked_pair_transaction",
+        "<sessions-write-connection>",
+        "write_connection",
+        1,
+    ),
+    KnownDrift(
+        "uncontained_connection",
+        "src/elspeth/web/doctor.py",
+        "_initialize_via_engine",
+        "<sessions-write-connection>",
+        "write_connection",
+        1,
+    ),
+    KnownDrift(
+        "uncontained_connection", "src/elspeth/web/doctor.py", "_inspect_via_engine", "<sessions-write-connection>", "write_connection", 1
+    ),
+    KnownDrift(
+        "uncontained_connection",
+        "src/elspeth/web/external_state_startup.py",
+        "_probe_with_connection_budget",
+        "<sessions-write-connection>",
+        "write_connection",
+        1,
+    ),
+    KnownDrift(
+        "uncontained_connection",
+        "src/elspeth/web/operator_telemetry_custody.py",
+        "OwnedMeterProvider.shutdown",
+        "<sessions-write-connection>",
+        "write_connection",
+        1,
+    ),
+    KnownDrift(
+        "uncontained_connection",
+        "src/elspeth/web/operator_telemetry_custody.py",
+        "OwnedPeriodicExportingMetricReader.shutdown",
+        "<sessions-write-connection>",
+        "write_connection",
+        1,
+    ),
+    KnownDrift(
+        "uncontained_connection",
+        "src/elspeth/web/operator_telemetry_custody.py",
+        "OwnedPrometheusMetricReader.shutdown",
+        "<sessions-write-connection>",
+        "write_connection",
+        1,
+    ),
+    KnownDrift(
+        "uncontained_connection",
+        "src/elspeth/web/operator_telemetry_custody.py",
+        "RawMetricExporterCustodian.shutdown",
+        "<sessions-write-connection>",
+        "write_connection",
+        1,
+    ),
+    KnownDrift(
+        "uncontained_connection",
+        "src/elspeth/web/readiness.py",
+        "_probe_database_engine",
+        "<sessions-write-connection>",
+        "write_connection",
+        1,
+    ),
+    KnownDrift(
+        "uncontained_connection", "src/elspeth/web/schema_probe.py", "_run_locked", "<sessions-write-connection>", "write_connection", 1
+    ),
+    KnownDrift(
+        "uncontained_connection",
+        "src/elspeth/web/sessions/locking.py",
+        "_blob_custody_session_lock",
+        "<sessions-write-connection>",
+        "write_connection",
+        1,
+    ),
+    KnownDrift(
+        "uncontained_connection",
+        "src/elspeth/web/sessions/locking.py",
+        "locked_session_transaction",
+        "<sessions-write-connection>",
+        "write_connection",
+        1,
+    ),
+    KnownDrift(
+        "uncontained_connection",
+        "src/elspeth/web/sessions/service.py",
+        "SessionServiceImpl._preflight_state_pair._read",
+        "<sessions-write-connection>",
+        "write_connection",
+        1,
+    ),
+    KnownDrift(
+        "uncontained_connection",
+        "src/elspeth/web/sessions/service.py",
+        "SessionServiceImpl._prepare_inline_blob_snapshot._metadata_hint",
+        "<sessions-write-connection>",
+        "write_connection",
+        1,
+    ),
+    KnownDrift(
+        "uncontained_connection",
+        "src/elspeth/web/sessions/service.py",
+        "SessionServiceImpl._session_pair_locked_begin",
+        "<sessions-write-connection>",
+        "write_connection",
+        1,
+    ),
+    KnownDrift(
+        "uncontained_connection",
+        "src/elspeth/web/sessions/service.py",
+        "SessionServiceImpl._session_process_locked_begin",
+        "<sessions-write-connection>",
+        "write_connection",
+        1,
+    ),
+    KnownDrift(
+        "uncontained_connection",
+        "src/elspeth/web/sessions/service.py",
+        "SessionServiceImpl.get_authoritative_composition_proposal._sync",
+        "<sessions-write-connection>",
+        "write_connection",
+        1,
+    ),
+    KnownDrift(
+        "uncontained_connection",
+        "src/elspeth/web/sessions/service.py",
+        "SessionServiceImpl.list_composition_proposals._sync",
+        "<sessions-write-connection>",
+        "write_connection",
+        1,
+    ),
+    KnownDrift(
+        "uncontained_connection",
+        "src/elspeth/web/sessions/service.py",
+        "SessionServiceImpl.replay_pipeline_composition_proposal._sync",
+        "<sessions-write-connection>",
+        "write_connection",
+        1,
+    ),
+    KnownDrift(
+        "uncontained_connection",
+        "src/elspeth/web/sessions/service.py",
+        "SessionServiceImpl.resolve_interpretation_event._read_pending_event",
+        "<sessions-write-connection>",
+        "write_connection",
+        1,
+    ),
+    KnownDrift(
+        "unexpected_writer",
+        "src/elspeth/core/landscape/_database_ops.py",
+        "ReadSnapshot.select_all",
+        "<unresolved-session-write>",
+        "unknown_execute",
+        1,
+    ),
+    KnownDrift(
+        "unexpected_writer",
+        "src/elspeth/core/landscape/_database_ops.py",
+        "ReadSnapshot.stream_partitions",
+        "<unresolved-session-write>",
+        "unknown_execute",
+        1,
+    ),
+    KnownDrift(
+        "unexpected_writer",
+        "src/elspeth/core/landscape/database.py",
+        "LandscapeDB._set_sqlite_schema_epoch",
+        "<sessions-write-connection>",
+        "write_connection",
+        1,
+    ),
+    KnownDrift(
+        "unexpected_writer",
+        "src/elspeth/core/landscape/run_coordination_repository.py",
+        "RunCoordinationRepository.worker_heartbeat",
+        "<unresolved-session-write>",
+        "unknown_execute",
+        2,
+    ),
+    KnownDrift(
+        "unexpected_writer",
+        "src/elspeth/core/landscape/run_start_admission.py",
+        "RunStartAdmissionRepository.observe",
+        "<non-session-write-connection>",
+        "write_connection",
+        1,
+    ),
+    KnownDrift(
+        "unexpected_writer",
+        "src/elspeth/core/landscape/scheduler/events.py",
+        "SchedulerEventStore.record",
+        "<unresolved-session-write>",
+        "unknown_execute",
+        1,
+    ),
+    KnownDrift(
+        "unexpected_writer",
+        "src/elspeth/core/rate_limit/limiter.py",
+        "RateLimiter.__init__",
+        "<unresolved-session-write>",
+        "unknown_execute",
+        2,
+    ),
+    KnownDrift(
+        "unexpected_writer",
+        "src/elspeth/core/rate_limit/limiter.py",
+        "RateLimiter._attempt",
+        "<unresolved-session-write>",
+        "unknown_execute",
+        2,
+    ),
+    KnownDrift(
+        "unexpected_writer",
+        "src/elspeth/core/schema_identity.py",
+        "insert_schema_identity",
+        "<unresolved-session-write>",
+        "unknown_execute",
+        1,
+    ),
+    KnownDrift(
+        "unexpected_writer",
+        "src/elspeth/core/schema_shape.py",
+        "_collect_sqlite_table_option_issues",
+        "<sessions-write-connection>",
+        "write_connection",
+        1,
+    ),
+    KnownDrift(
+        "unexpected_writer",
+        "src/elspeth/core/schema_shape.py",
+        "_proven_pg_catalog_text_builtin_calls",
+        "<sessions-write-connection>",
+        "write_connection",
+        1,
+    ),
+    KnownDrift(
+        "unexpected_writer",
+        "src/elspeth/core/schema_shape.py",
+        "_text_builtin_identity_rows_on_connection",
+        "<unresolved-session-write>",
+        "unknown_execute",
+        1,
+    ),
+    KnownDrift(
+        "unexpected_writer",
+        "src/elspeth/engine/orchestrator/abandon.py",
+        "_read_run_work",
+        "<non-session-write-connection>",
+        "write_connection",
+        1,
+    ),
+    KnownDrift(
+        "unexpected_writer",
+        "src/elspeth/engine/orchestrator/abandon.py",
+        "abandon_leaderless_run",
+        "<non-session-write-connection>",
+        "write_connection",
+        1,
+    ),
+    KnownDrift("unexpected_writer", "src/elspeth/mcp/analyzers/queries.py", "query", "<unresolved-session-write>", "unknown_execute", 1),
+    KnownDrift(
+        "unexpected_writer", "src/elspeth/mcp/server.py", "create_server.call_tool", "<unresolved-session-write>", "unknown_execute", 1
+    ),
+    KnownDrift(
+        "unexpected_writer",
+        "src/elspeth/plugins/infrastructure/clients/deadline.py",
+        "DeadlineNetworkBackend.connect_tcp",
+        "<sessions-write-connection>",
+        "write_connection",
+        1,
+    ),
+    KnownDrift(
+        "unexpected_writer",
+        "src/elspeth/plugins/sinks/database_sink.py",
+        "DatabaseSink._insert_effect_rows",
+        "<unresolved-session-write>",
+        "unknown_execute",
+        2,
+    ),
+    KnownDrift(
+        "unexpected_writer",
+        "src/elspeth/plugins/sinks/database_sink.py",
+        "DatabaseSink.commit_effect",
+        "<unresolved-session-write>",
+        "unknown_exec_driver_sql",
+        1,
+    ),
+    KnownDrift(
+        "unexpected_writer",
+        "src/elspeth/plugins/sinks/database_sink.py",
+        "DatabaseSink.commit_effect",
+        "<unresolved-session-write>",
+        "unknown_opaque",
+        1,
+    ),
+    KnownDrift(
+        "unexpected_writer",
+        "src/elspeth/web/auth/local.py",
+        "LocalAuthProvider._clear_token_audit_intent",
+        "<unresolved-session-write>",
+        "unknown_execute",
+        1,
+    ),
+    KnownDrift(
+        "unexpected_writer",
+        "src/elspeth/web/auth/local.py",
+        "LocalAuthProvider._connect",
+        "<unresolved-session-write>",
+        "unknown_execute",
+        1,
+    ),
+    KnownDrift(
+        "unexpected_writer",
+        "src/elspeth/web/auth/local.py",
+        "LocalAuthProvider._delete_user_rows",
+        "<unresolved-session-write>",
+        "unknown_execute",
+        4,
+    ),
+    KnownDrift(
+        "unexpected_writer",
+        "src/elspeth/web/auth/local.py",
+        "LocalAuthProvider._insert_verification_delivery",
+        "<unresolved-session-write>",
+        "unknown_execute",
+        2,
+    ),
+    KnownDrift(
+        "unexpected_writer",
+        "src/elspeth/web/auth/local.py",
+        "LocalAuthProvider._reap_stale_pending_registrations",
+        "<unresolved-session-write>",
+        "unknown_execute",
+        3,
+    ),
+    KnownDrift(
+        "unexpected_writer",
+        "src/elspeth/web/auth/local.py",
+        "LocalAuthProvider.create_email_verification_token",
+        "<unresolved-session-write>",
+        "unknown_execute",
+        2,
+    ),
+    KnownDrift(
+        "unexpected_writer",
+        "src/elspeth/web/auth/local.py",
+        "LocalAuthProvider.create_user",
+        "<unresolved-session-write>",
+        "unknown_execute",
+        1,
+    ),
+    KnownDrift(
+        "unexpected_writer",
+        "src/elspeth/web/auth/local.py",
+        "LocalAuthProvider.publish_pending_email_verifications",
+        "<unresolved-session-write>",
+        "unknown_execute",
+        1,
+    ),
+    KnownDrift(
+        "unexpected_writer",
+        "src/elspeth/web/auth/local.py",
+        "LocalAuthProvider.register_email_verified_user",
+        "<unresolved-session-write>",
+        "unknown_execute",
+        3,
+    ),
+    KnownDrift(
+        "unexpected_writer",
+        "src/elspeth/web/auth/local.py",
+        "LocalAuthProvider.register_open_user_with_audit",
+        "<unresolved-session-write>",
+        "unknown_execute",
+        2,
+    ),
+    KnownDrift(
+        "unexpected_writer",
+        "src/elspeth/web/auth/local.py",
+        "LocalAuthProvider.set_password",
+        "<unresolved-session-write>",
+        "unknown_execute",
+        1,
+    ),
+    KnownDrift(
+        "unexpected_writer",
+        "src/elspeth/web/auth/local.py",
+        "LocalAuthProvider.verify_email",
+        "<unresolved-session-write>",
+        "unknown_execute",
+        2,
+    ),
+    KnownDrift(
+        "unexpected_writer",
+        "src/elspeth/web/blobs/prompt_text_routes.py",
+        "create_prompt_text_router.save_prompt_text.attested_before_save",
+        "<sessions-write-connection>",
+        "write_connection",
+        1,
+    ),
+    KnownDrift(
+        "unexpected_writer",
+        "src/elspeth/web/composer/tools/reports.py",
+        "_session_report_count",
+        "<sessions-write-connection>",
+        "write_connection",
+        1,
+    ),
+    KnownDrift(
+        "unexpected_writer",
+        "src/elspeth/web/coordination/composer_operation_authority.py",
+        "ComposerAsyncOperationAuthority.list_failure_outcomes",
+        "<sessions-write-connection>",
+        "write_connection",
+        1,
+    ),
+    KnownDrift(
+        "unexpected_writer",
+        "src/elspeth/web/coordination/repository.py",
+        "_RepositoryRunMutations.mark_recovery_outputs_finalized",
+        "runs",
+        "update",
+        1,
+    ),
+    KnownDrift(
+        "unexpected_writer",
+        "src/elspeth/web/coordination/repository.py",
+        "_SessionOperationAuthorityRepository.__build_locked_fork_pair_controls.locked_pair_transaction",
+        "<sessions-write-connection>",
+        "write_connection",
+        1,
+    ),
+    KnownDrift(
+        "unexpected_writer", "src/elspeth/web/doctor.py", "_initialize_via_engine", "<sessions-write-connection>", "write_connection", 1
+    ),
+    KnownDrift(
+        "unexpected_writer", "src/elspeth/web/doctor.py", "_inspect_via_engine", "<sessions-write-connection>", "write_connection", 1
+    ),
+    KnownDrift(
+        "unexpected_writer",
+        "src/elspeth/web/external_state_startup.py",
+        "_probe_with_connection_budget",
+        "<sessions-write-connection>",
+        "write_connection",
+        1,
+    ),
+    KnownDrift(
+        "unexpected_writer",
+        "src/elspeth/web/operator_telemetry_custody.py",
+        "OwnedMeterProvider.shutdown",
+        "<sessions-write-connection>",
+        "write_connection",
+        1,
+    ),
+    KnownDrift(
+        "unexpected_writer",
+        "src/elspeth/web/operator_telemetry_custody.py",
+        "OwnedPeriodicExportingMetricReader.shutdown",
+        "<sessions-write-connection>",
+        "write_connection",
+        1,
+    ),
+    KnownDrift(
+        "unexpected_writer",
+        "src/elspeth/web/operator_telemetry_custody.py",
+        "OwnedPrometheusMetricReader.shutdown",
+        "<sessions-write-connection>",
+        "write_connection",
+        1,
+    ),
+    KnownDrift(
+        "unexpected_writer",
+        "src/elspeth/web/operator_telemetry_custody.py",
+        "RawMetricExporterCustodian.shutdown",
+        "<sessions-write-connection>",
+        "write_connection",
+        1,
+    ),
+    KnownDrift(
+        "unexpected_writer", "src/elspeth/web/readiness.py", "_probe_database_engine", "<sessions-write-connection>", "write_connection", 1
+    ),
+    KnownDrift("unexpected_writer", "src/elspeth/web/schema_probe.py", "_run_locked", "<sessions-write-connection>", "write_connection", 1),
+    KnownDrift(
+        "unexpected_writer",
+        "src/elspeth/web/sessions/locking.py",
+        "_blob_custody_session_lock",
+        "<sessions-write-connection>",
+        "write_connection",
+        1,
+    ),
+    KnownDrift(
+        "unexpected_writer",
+        "src/elspeth/web/sessions/locking.py",
+        "locked_session_transaction",
+        "<sessions-write-connection>",
+        "write_connection",
+        1,
+    ),
+    KnownDrift(
+        "unexpected_writer",
+        "src/elspeth/web/sessions/prompt_file_approval.py",
+        "record_prompt_file_card_approvals",
+        "prompt_file_approvals",
+        "insert",
+        1,
+    ),
+    KnownDrift(
+        "unexpected_writer",
+        "src/elspeth/web/sessions/service.py",
+        "SessionServiceImpl._preflight_state_pair._read",
+        "<sessions-write-connection>",
+        "write_connection",
+        1,
+    ),
+    KnownDrift(
+        "unexpected_writer",
+        "src/elspeth/web/sessions/service.py",
+        "SessionServiceImpl._prepare_inline_blob_snapshot._metadata_hint",
+        "<sessions-write-connection>",
+        "write_connection",
+        1,
+    ),
+    KnownDrift(
+        "unexpected_writer",
+        "src/elspeth/web/sessions/service.py",
+        "SessionServiceImpl._reject_pipeline_composition_proposal._sync",
+        "composition_proposals",
+        "update",
+        1,
+    ),
+    KnownDrift(
+        "unexpected_writer",
+        "src/elspeth/web/sessions/service.py",
+        "SessionServiceImpl._reject_pipeline_composition_proposal._sync",
+        "proposal_events",
+        "insert",
+        1,
+    ),
+    KnownDrift(
+        "unexpected_writer",
+        "src/elspeth/web/sessions/service.py",
+        "SessionServiceImpl._session_pair_locked_begin",
+        "<sessions-write-connection>",
+        "write_connection",
+        1,
+    ),
+    KnownDrift(
+        "unexpected_writer",
+        "src/elspeth/web/sessions/service.py",
+        "SessionServiceImpl._session_process_locked_begin",
+        "<sessions-write-connection>",
+        "write_connection",
+        1,
+    ),
+    KnownDrift(
+        "unexpected_writer",
+        "src/elspeth/web/sessions/service.py",
+        "SessionServiceImpl.get_authoritative_composition_proposal._sync",
+        "<sessions-write-connection>",
+        "write_connection",
+        1,
+    ),
+    KnownDrift(
+        "unexpected_writer",
+        "src/elspeth/web/sessions/service.py",
+        "SessionServiceImpl.list_composition_proposals._sync",
+        "<sessions-write-connection>",
+        "write_connection",
+        1,
+    ),
+    KnownDrift(
+        "unexpected_writer",
+        "src/elspeth/web/sessions/service.py",
+        "SessionServiceImpl.replay_pipeline_composition_proposal._sync",
+        "<sessions-write-connection>",
+        "write_connection",
+        1,
+    ),
+    KnownDrift(
+        "unexpected_writer",
+        "src/elspeth/web/sessions/service.py",
+        "SessionServiceImpl.resolve_interpretation_event._read_pending_event",
+        "<sessions-write-connection>",
+        "write_connection",
+        1,
+    ),
+    KnownDrift(
+        "unresolved_write",
+        "src/elspeth/core/landscape/_database_ops.py",
+        "ReadSnapshot.select_all",
+        "<unresolved-session-write>",
+        "unknown_execute",
+        1,
+    ),
+    KnownDrift(
+        "unresolved_write",
+        "src/elspeth/core/landscape/_database_ops.py",
+        "ReadSnapshot.stream_partitions",
+        "<unresolved-session-write>",
+        "unknown_execute",
+        1,
+    ),
+    KnownDrift(
+        "unresolved_write",
+        "src/elspeth/core/landscape/run_coordination_repository.py",
+        "RunCoordinationRepository.worker_heartbeat",
+        "<unresolved-session-write>",
+        "unknown_execute",
+        2,
+    ),
+    KnownDrift(
+        "unresolved_write",
+        "src/elspeth/core/landscape/scheduler/events.py",
+        "SchedulerEventStore.record",
+        "<unresolved-session-write>",
+        "unknown_execute",
+        1,
+    ),
+    KnownDrift(
+        "unresolved_write",
+        "src/elspeth/core/rate_limit/limiter.py",
+        "RateLimiter.__init__",
+        "<unresolved-session-write>",
+        "unknown_execute",
+        2,
+    ),
+    KnownDrift(
+        "unresolved_write",
+        "src/elspeth/core/rate_limit/limiter.py",
+        "RateLimiter._attempt",
+        "<unresolved-session-write>",
+        "unknown_execute",
+        2,
+    ),
+    KnownDrift(
+        "unresolved_write",
+        "src/elspeth/core/schema_identity.py",
+        "insert_schema_identity",
+        "<unresolved-session-write>",
+        "unknown_execute",
+        1,
+    ),
+    KnownDrift(
+        "unresolved_write",
+        "src/elspeth/core/schema_shape.py",
+        "_text_builtin_identity_rows_on_connection",
+        "<unresolved-session-write>",
+        "unknown_execute",
+        1,
+    ),
+    KnownDrift("unresolved_write", "src/elspeth/mcp/analyzers/queries.py", "query", "<unresolved-session-write>", "unknown_execute", 1),
+    KnownDrift(
+        "unresolved_write", "src/elspeth/mcp/server.py", "create_server.call_tool", "<unresolved-session-write>", "unknown_execute", 1
+    ),
+    KnownDrift(
+        "unresolved_write",
+        "src/elspeth/plugins/sinks/database_sink.py",
+        "DatabaseSink._insert_effect_rows",
+        "<unresolved-session-write>",
+        "unknown_execute",
+        2,
+    ),
+    KnownDrift(
+        "unresolved_write",
+        "src/elspeth/plugins/sinks/database_sink.py",
+        "DatabaseSink.commit_effect",
+        "<unresolved-session-write>",
+        "unknown_exec_driver_sql",
+        1,
+    ),
+    KnownDrift(
+        "unresolved_write",
+        "src/elspeth/plugins/sinks/database_sink.py",
+        "DatabaseSink.commit_effect",
+        "<unresolved-session-write>",
+        "unknown_opaque",
+        1,
+    ),
+    KnownDrift(
+        "unresolved_write",
+        "src/elspeth/web/auth/local.py",
+        "LocalAuthProvider._clear_token_audit_intent",
+        "<unresolved-session-write>",
+        "unknown_execute",
+        1,
+    ),
+    KnownDrift(
+        "unresolved_write",
+        "src/elspeth/web/auth/local.py",
+        "LocalAuthProvider._connect",
+        "<unresolved-session-write>",
+        "unknown_execute",
+        1,
+    ),
+    KnownDrift(
+        "unresolved_write",
+        "src/elspeth/web/auth/local.py",
+        "LocalAuthProvider._delete_user_rows",
+        "<unresolved-session-write>",
+        "unknown_execute",
+        4,
+    ),
+    KnownDrift(
+        "unresolved_write",
+        "src/elspeth/web/auth/local.py",
+        "LocalAuthProvider._insert_verification_delivery",
+        "<unresolved-session-write>",
+        "unknown_execute",
+        2,
+    ),
+    KnownDrift(
+        "unresolved_write",
+        "src/elspeth/web/auth/local.py",
+        "LocalAuthProvider._reap_stale_pending_registrations",
+        "<unresolved-session-write>",
+        "unknown_execute",
+        3,
+    ),
+    KnownDrift(
+        "unresolved_write",
+        "src/elspeth/web/auth/local.py",
+        "LocalAuthProvider.create_email_verification_token",
+        "<unresolved-session-write>",
+        "unknown_execute",
+        2,
+    ),
+    KnownDrift(
+        "unresolved_write",
+        "src/elspeth/web/auth/local.py",
+        "LocalAuthProvider.create_user",
+        "<unresolved-session-write>",
+        "unknown_execute",
+        1,
+    ),
+    KnownDrift(
+        "unresolved_write",
+        "src/elspeth/web/auth/local.py",
+        "LocalAuthProvider.publish_pending_email_verifications",
+        "<unresolved-session-write>",
+        "unknown_execute",
+        1,
+    ),
+    KnownDrift(
+        "unresolved_write",
+        "src/elspeth/web/auth/local.py",
+        "LocalAuthProvider.register_email_verified_user",
+        "<unresolved-session-write>",
+        "unknown_execute",
+        3,
+    ),
+    KnownDrift(
+        "unresolved_write",
+        "src/elspeth/web/auth/local.py",
+        "LocalAuthProvider.register_open_user_with_audit",
+        "<unresolved-session-write>",
+        "unknown_execute",
+        2,
+    ),
+    KnownDrift(
+        "unresolved_write",
+        "src/elspeth/web/auth/local.py",
+        "LocalAuthProvider.set_password",
+        "<unresolved-session-write>",
+        "unknown_execute",
+        1,
+    ),
+    KnownDrift(
+        "unresolved_write",
+        "src/elspeth/web/auth/local.py",
+        "LocalAuthProvider.verify_email",
+        "<unresolved-session-write>",
+        "unknown_execute",
+        2,
+    ),
+    KnownDrift(
+        "writer_under_wrong_authority",
+        "src/elspeth/web/coordination/composer_operation_authority.py",
+        "ComposerAsyncOperationAuthority._settle_recovery",
+        "session_operation_fences",
+        "update",
+        1,
+    ),
+    KnownDrift(
+        "writer_without_authority",
+        "src/elspeth/web/sessions/service.py",
+        "SessionServiceImpl._reject_pipeline_composition_proposal._sync",
+        "composition_proposals",
+        "update",
+        1,
+    ),
+    KnownDrift(
+        "writer_without_authority",
+        "src/elspeth/web/sessions/service.py",
+        "SessionServiceImpl._reject_pipeline_composition_proposal._sync",
+        "proposal_events",
+        "insert",
+        1,
+    ),
+)
+
+
+def test_all_production_sessions_writers_are_reviewed_typed_authorities() -> None:
+    above, below = known_drift_delta(drift_counts(whole_tree_drift(_repo_root())), _KNOWN_SESSIONS_WRITER_DRIFT)
+
+    assert (above, below) == ([], []), (
+        "Sessions mutation authority inventory drift against the pinned known drift.\n"
+        "Every production writer must appear exactly once in _REVIEWED_WRITERS after routing "
+        "through the named typed authority in _TABLE_POLICIES; _KNOWN_SESSIONS_WRITER_DRIFT pins "
+        "the debt that predates this ratchet and may only shrink.\n"
+        f"NEW drift, review it into the manifests ({len(above)}; count shown is the live count):\n"
+        + "\n".join(f"  {entry}" for entry in above)
+        + f"\nFIXED drift, lower or delete the pinned entry ({len(below)}; count shown is the live count, 0 = delete):\n"
+        + "\n".join(f"  {entry}" for entry in below)
     )
+
+
+def test_known_drift_ratchet_flags_new_and_fixed_drift_by_count(tmp_path: Path) -> None:
+    source = tmp_path / "planted.py"
+    source.write_text(
+        "from sqlalchemy import insert\n"
+        "from elspeth.web.sessions.models import sessions_table\n"
+        "def writer(conn):\n"
+        "    conn.execute(insert(sessions_table))\n"
+    )
+    planted = scan_production_writers([source], anchor=tmp_path)
+    assert len(planted) == 1
+    site = planted[0]
+    key = ("unexpected_writer", site.path, site.symbol, site.table, site.operation)
+    pin = KnownDrift("unexpected_writer", site.path, site.symbol, site.table, site.operation, 1)
+
+    assert known_drift_delta(drift_counts({"unexpected_writer": planted}), (pin,)) == ([], [])
+    # A new site is red even beside known debt; a fixed one is red until the pin shrinks.
+    assert known_drift_delta(drift_counts({"unexpected_writer": planted}), ()) == ([KnownDrift(*key, 1)], [])
+    assert known_drift_delta(drift_counts({"unexpected_writer": planted * 2}), (pin,)) == ([KnownDrift(*key, 2)], [])
+    assert known_drift_delta(drift_counts({}), (pin,)) == ([], [KnownDrift(*key, 0)])
+    # An edit to a pinned statement keeps its count.
+    edited = replace(site, fingerprint="edited-statement", line=site.line + 3)
+    assert known_drift_delta(drift_counts({"unexpected_writer": [edited]}), (pin,)) == ([], [])
 
 
 # ── P4-D6 family S: sessions substrate (elspeth-9ebb0fcf10) ─────────────────
@@ -21947,7 +24280,6 @@ def test_session_schema_authority_is_exact_contained_and_bidirectional() -> None
         "e938e86c91ec013e",
         1,
         "SessionOperationAuthority",
-        line=301,
         connection_escape=True,
     )
     custody_escape = WriterIdentity(
@@ -21958,7 +24290,6 @@ def test_session_schema_authority_is_exact_contained_and_bidirectional() -> None
         "aa7551b102d956a4",
         1,
         None,
-        line=436,
         connection_escape=True,
     )
 
@@ -22053,6 +24384,47 @@ def test_local_session_settings_use_a_closed_allowlist_and_every_other_form_is_u
         }
     )
     assert {setting.islower() for setting in _SESSION_LOCAL_SETTINGS} == {True}
+
+
+def test_payload_snapshot_reads_do_not_admit_other_settings_or_opaque_statements(tmp_path: Path) -> None:
+    source = tmp_path / "snapshot.py"
+    source.write_text(
+        textwrap.dedent(
+            """\
+            from sqlalchemy import select, text
+
+            def snapshot(conn):
+                conn.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ"))
+                headers = select(rows).outerjoin_from(rows, holders, predicate).outerjoin(publications, predicate)
+                conn.execute(headers.execution_options(yield_per=100))
+
+            def other_isolation(conn):
+                conn.execute(text("SET TRANSACTION ISOLATION LEVEL READ COMMITTED"))
+
+            def session_default(conn):
+                conn.execute(text("SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL REPEATABLE READ"))
+
+            def trailing(conn):
+                conn.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ; TRUNCATE audit_access_log"))
+
+            def computed(conn, level):
+                conn.execute(text(f"SET TRANSACTION ISOLATION LEVEL {level}"))
+
+            def opaque(conn, statement):
+                conn.execute(statement.outerjoin_from(rows, holders, predicate))
+
+            def mixed(conn, statement, flag):
+                headers = select(rows)
+                if flag:
+                    headers = statement
+                conn.execute(headers.outerjoin_from(rows, holders, predicate))
+            """
+        )
+    )
+    sites = scan_production_writers([source], anchor=tmp_path)
+    assert Counter((site.symbol, site.operation) for site in sites) == Counter(
+        (symbol, "unknown_execute") for symbol in ("other_isolation", "session_default", "trailing", "computed", "opaque", "mixed")
+    )
 
 
 def test_readiness_probe_sets_only_an_allowlisted_local_timeout() -> None:

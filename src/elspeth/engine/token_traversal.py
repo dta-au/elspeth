@@ -20,13 +20,15 @@ here and are re-exported from ``processor.py`` for callers that import them ther
 from __future__ import annotations
 
 import logging
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from elspeth.contracts import RowResult, TokenInfo, TransformProtocol, TransformResult
 from elspeth.contracts.audit import TokenRef
 from elspeth.contracts.enums import RoutingKind, TerminalOutcome, TerminalPath
-from elspeth.contracts.errors import MaxRetriesExceeded, OrchestrationInvariantError
+from elspeth.contracts.errors import AuditIntegrityError, MaxRetriesExceeded, OrchestrationInvariantError
+from elspeth.contracts.pending_decision import PendingDecisionKind, PendingDecisionRef
 from elspeth.contracts.plugin_context import PluginContext
 from elspeth.contracts.results import FailureInfo
 from elspeth.contracts.types import BranchName, CoalesceName, CollectorName, NodeID, RowUnionName
@@ -39,6 +41,7 @@ from elspeth.engine.scheduler_drain import ClaimProgress, UnstartedWorkInterrupt
 from elspeth.engine.work_items import WorkItem
 
 if TYPE_CHECKING:
+    from elspeth.contracts.schema_contract import PipelineRow
     from elspeth.engine.executors import GateOutcome
     from elspeth.engine.processor import RowProcessor
 
@@ -54,10 +57,12 @@ def _branch_loss_reason(transform_result: TransformResult, *, default: str) -> s
     Categories that carry their own audit meaning pass through explicitly;
     everything else takes the arm's default.
     """
-    reason = transform_result.reason
-    if reason is None:
+    if transform_result.recorded_reason is not None:
+        category = transform_result.recorded_reason.category
+    elif transform_result.reason is not None:
+        category = transform_result.reason["reason"]
+    else:
         return default
-    category = reason["reason"]
     if category == "retry_exhausted":
         return "max_retries_exceeded"
     if category == "expand_width_exceeded":
@@ -124,7 +129,6 @@ class TokenTraversalEngine:
         ctx: PluginContext,
         node_id: NodeID,
         child_items: list[WorkItem],
-        coalesce_node_id: NodeID | None,
         coalesce_name: CoalesceName | None,
         current_on_success_sink: str,
         *,
@@ -141,7 +145,6 @@ class TokenTraversalEngine:
             node_id: Current DAG node ID (needed for deaggregation expand_token() and
                 child work item creation via WorkItemFactory.create_continuation()).
             child_items: Mutable list — deaggregation appends child work items here.
-            coalesce_node_id: Coalesce barrier node for fork branches (or None).
             coalesce_name: Coalesce point name for fork branches (or None).
             current_on_success_sink: Current sink name, may be updated by transform.on_success.
 
@@ -184,6 +187,7 @@ class TokenTraversalEngine:
                 outcome=TerminalOutcome.FAILURE,
                 path=TerminalPath.UNROUTED,
                 error_hash=error_hash,
+                group_losses=self._processor.member_loss_specs(current_token, "max_retries_exceeded"),
             )
             # Emit TokenCompleted telemetry AFTER Landscape recording
             self._processor._emit_token_completed(
@@ -196,6 +200,7 @@ class TokenTraversalEngine:
                 current_token,
                 "max_retries_exceeded",
                 child_items,
+                committed_with_outcome=True,
             )
             current_result = RowResult(
                 token=current_token,
@@ -256,6 +261,7 @@ class TokenTraversalEngine:
                     transform_name=transform.name,
                     node_id=node_id,
                     path_label="after success_empty()",
+                    loss_reason="dropped_by_filter",
                 )
                 self._processor._emit_token_completed(
                     current_token,
@@ -266,6 +272,7 @@ class TokenTraversalEngine:
                     current_token,
                     "dropped_by_filter",
                     child_items,
+                    committed_with_outcome=True,
                 )
                 current_result = RowResult(
                     token=current_token,
@@ -308,82 +315,80 @@ class TokenTraversalEngine:
                     },
                     retryable=False,
                 )
+                if transform.on_error != "discard":
+                    if transform_result.opener_state_id is None:
+                        raise OrchestrationInvariantError("Expansion refusal requires the successful opener state")
+                    refusal.pending_decision = PendingDecisionRef(PendingDecisionKind.EXPANSION_REFUSAL, transform_result.opener_state_id)
                 # error_sink from the execute call above is None here (the
                 # transform SUCCEEDED; the engine refuses the expansion), so
                 # route by the transform's own on_error — always non-None at
                 # runtime (TransformSettings requires it).
                 return self.handle_transform_error_status(refusal, current_token, transform.on_error, child_items, ctx=ctx)
 
-            # Deaggregation: create child tokens for each output row
-            # NOTE: Parent EXPANDED outcome is recorded atomically in expand_token()
-            # Contract consistency is enforced by TransformResult.success_multi()
-            output_contract = transform_result.rows[0].contract
-            child_tokens, _expand_group_id = self._processor._token_manager.expand_token(
-                parent_token=current_token,
-                expanded_rows=[r.to_dict() for r in transform_result.rows],
-                output_contract=output_contract,
+            return self._mint_expansion(
+                transform_result.rows,
+                current_token,
+                ctx=ctx,
                 node_id=node_id,
-                member_token=ctx.require_member_token(),
+                child_items=child_items,
+                coalesce_name=coalesce_name,
+                row_union_name=row_union_name,
+                on_success_sink=updated_sink,
             )
 
-            # A declared scope opener's children are bound members of an
-            # EXPAND group that closes at a collector (spec §3): they carry
-            # the collector CURSOR and nothing else — inside the scope the
-            # collector is the innermost barrier, and the enclosing
-            # coalesce/row_union cursor (if any) is re-derived from the
-            # remaining lineage when the collector releases
-            # (RowProcessor._released_collector_cursor). An unbound expansion
-            # keeps today's shape exactly.
-            bound_collector: CollectorName | None = None
-            if node_id in self._processor._opener_binding_by_node_id:
-                opener_binding = self._processor._opener_binding_by_node_id[node_id]
-                if opener_binding.closer_kind is CloserKind.COLLECTOR:
-                    bound_collector = CollectorName(opener_binding.closer_name)
-            if bound_collector is not None:
-                for child_token in child_tokens:
-                    child_items.append(
-                        self._processor._work_items.create_continuation(
-                            token=child_token,
-                            current_node_id=node_id,
-                            collector_name=bound_collector,
-                            on_success_sink=updated_sink,
-                        )
-                    )
-                return _TransformTerminal(
-                    result=RowResult(
-                        token=current_token,
-                        final_data=current_token.row_data,
-                        outcome=TerminalOutcome.TRANSIENT,
-                        path=TerminalPath.EXPAND_PARENT,
-                    )
-                )
+        # 5. Single row success — continue to next node
+        # (current_token already updated by _execute_transform_with_retry)
+        return _TransformContinue(updated_token=current_token, updated_sink=updated_sink)
 
-            # Queue each child for continued processing.
-            # Pass updated_sink so terminal children inherit the
-            # expanding transform's sink instead of defaulting to source_on_success.
-            # Children born during a re-drive get fresh token_ids with no prior node_states,
-            # so they use the default resume_attempt_offset=0 / resume_checkpoint_id=None.
+    def _mint_expansion(
+        self,
+        rows: Sequence[PipelineRow],
+        current_token: TokenInfo,
+        *,
+        ctx: PluginContext,
+        node_id: NodeID,
+        child_items: list[WorkItem],
+        coalesce_name: CoalesceName | None,
+        row_union_name: RowUnionName | None,
+        on_success_sink: str,
+    ) -> _TransformTerminal:
+        """Commit an expansion's children, or match them to the ones a lost claim committed, and queue their work."""
+        # Deaggregation: create child tokens for each output row
+        # NOTE: Parent EXPANDED outcome is recorded atomically in expand_token()
+        # Contract consistency is enforced by TransformResult.success_multi()
+        output_contract = rows[0].contract
+        child_tokens, _expand_group_id = self._processor._token_manager.expand_token(
+            parent_token=current_token,
+            expanded_rows=[r.to_dict() for r in rows],
+            output_contract=output_contract,
+            node_id=node_id,
+            member_token=ctx.require_member_token(),
+            work_item=ctx.require_work_item(),
+        )
+
+        # A declared scope opener's children are bound members of an
+        # EXPAND group that closes at a collector (spec §3): they carry
+        # the collector CURSOR and nothing else — inside the scope the
+        # collector is the innermost barrier, and the enclosing
+        # coalesce/row_union cursor (if any) is re-derived from the
+        # remaining lineage when the collector releases
+        # (RowProcessor._released_collector_cursor). An unbound expansion
+        # keeps today's shape exactly.
+        bound_collector: CollectorName | None = None
+        if node_id in self._processor._opener_binding_by_node_id:
+            opener_binding = self._processor._opener_binding_by_node_id[node_id]
+            if opener_binding.closer_kind is CloserKind.COLLECTOR:
+                bound_collector = CollectorName(opener_binding.closer_name)
+        if bound_collector is not None:
             for child_token in child_tokens:
-                on_branch = child_token.branch_name is not None
-                child_coalesce_name = coalesce_name if coalesce_name is not None and on_branch else None
-                # The barrier binding must survive expansion, exactly as the
-                # coalesce binding does. Dropping it lets the children walk
-                # through the structural barrier node and split their group
-                # silently; carrying it makes an unsatisfiable expansion
-                # (N children sharing one row_id) fail closed at the barrier.
-                child_row_union_name = row_union_name if row_union_name is not None and on_branch else None
                 child_items.append(
                     self._processor._work_items.create_continuation(
                         token=child_token,
                         current_node_id=node_id,
-                        coalesce_name=child_coalesce_name,
-                        row_union_name=child_row_union_name,
-                        on_success_sink=updated_sink,
+                        collector_name=bound_collector,
+                        on_success_sink=on_success_sink,
                     )
                 )
-
-            # NOTE: Parent EXPANDED outcome is recorded atomically in expand_token()
-            # to eliminate crash window between child creation and outcome recording.
             return _TransformTerminal(
                 result=RowResult(
                     token=current_token,
@@ -393,9 +398,68 @@ class TokenTraversalEngine:
                 )
             )
 
-        # 5. Single row success — continue to next node
-        # (current_token already updated by _execute_transform_with_retry)
-        return _TransformContinue(updated_token=current_token, updated_sink=updated_sink)
+        # Queue each child for continued processing.
+        # Pass on_success_sink so terminal children inherit the
+        # expanding transform's sink instead of defaulting to source_on_success.
+        # Children born during a re-drive get fresh token_ids with no prior node_states,
+        # so they use the default resume_attempt_offset=0 / resume_checkpoint_id=None.
+        # Expansion only appends an EXPAND frame, so every child inherits
+        # the parent's fork-branch membership and pending barrier.
+        on_branch = current_token.branch_name is not None
+        child_coalesce_name = coalesce_name if on_branch else None
+        child_row_union_name = row_union_name if on_branch else None
+        for child_token in child_tokens:
+            child_items.append(
+                self._processor._work_items.create_continuation(
+                    token=child_token,
+                    current_node_id=node_id,
+                    coalesce_name=child_coalesce_name,
+                    row_union_name=child_row_union_name,
+                    on_success_sink=on_success_sink,
+                )
+            )
+
+        # NOTE: Parent EXPANDED outcome is recorded atomically in expand_token()
+        # to eliminate crash window between child creation and outcome recording.
+        return _TransformTerminal(
+            result=RowResult(
+                token=current_token,
+                final_data=current_token.row_data,
+                outcome=TerminalOutcome.TRANSIENT,
+                path=TerminalPath.EXPAND_PARENT,
+            )
+        )
+
+    def finish_committed_expansion(
+        self,
+        token: TokenInfo,
+        ctx: PluginContext,
+        *,
+        coalesce_name: CoalesceName | None,
+        row_union_name: RowUnionName | None,
+    ) -> tuple[RowResult | tuple[RowResult, ...], list[WorkItem]]:
+        """Queue the children a lost claim's expansion committed, from their recorded rows. No plugin is called."""
+        rows, step = self._processor._token_manager.read_committed_expansion(
+            token, member_token=ctx.require_member_token(), work_item=ctx.require_work_item()
+        )
+        node_id = next((node for node, at in self._processor._node_step_map.items() if at == step), None)
+        transform = None if node_id is None else self._processor._nav.resolve_plugin_for_node(node_id)
+        if node_id is None or transform is None or isinstance(transform, GateSettings) or transform.on_success is None:
+            raise AuditIntegrityError(
+                f"Expansion of token {token.token_id!r} is recorded at step {step}, which is no transform of this graph"
+            )
+        child_items: list[WorkItem] = []
+        minted = self._mint_expansion(
+            rows,
+            token,
+            ctx=ctx,
+            node_id=node_id,
+            child_items=child_items,
+            coalesce_name=coalesce_name,
+            row_union_name=row_union_name,
+            on_success_sink=transform.on_success,
+        )
+        return minted.result, child_items
 
     def handle_transform_error_status(
         self,
@@ -417,6 +481,9 @@ class TokenTraversalEngine:
         Returns:
             _TransformTerminal with QUARANTINED or ROUTED_ON_ERROR outcome.
         """
+        # Expansion-width refusal follows a successful transform and has no
+        # recorded failure. Only synthetic errors retain the old string form.
+        recorded = transform_result.recorded_reason
         if error_sink == "discard" or (error_sink is not None and self._processor._group_bindings.is_error_routable_closer(error_sink)):
             # Intentionally discarded - QUARANTINED. Also covers rule 9
             # (spec §7, WS3 Task 9b, Ruling 50): on_error naming this
@@ -438,7 +505,9 @@ class TokenTraversalEngine:
             # travels as compute_error_hash(error_detail) on the token outcome,
             # never inline — an unbounded repr overflows the column on
             # PostgreSQL and the audit write kills the run (elspeth-74b795208f).
-            error_detail = str(transform_result.reason) if transform_result.reason else "unknown_error"
+            error_detail = (
+                recorded.text if recorded is not None else (str(transform_result.reason) if transform_result.reason else "unknown_error")
+            )
             branch_loss_reason = _branch_loss_reason(transform_result, default="quarantined")
             quarantine_error_hash = compute_error_hash(error_detail)
             self._processor._data_flow.record_token_outcome(
@@ -448,6 +517,7 @@ class TokenTraversalEngine:
                 outcome=TerminalOutcome.FAILURE,
                 path=TerminalPath.QUARANTINED_AT_SOURCE,
                 error_hash=quarantine_error_hash,
+                group_losses=self._processor.member_loss_specs(current_token, branch_loss_reason),
             )
             # Emit TokenCompleted telemetry AFTER Landscape recording
             self._processor._emit_token_completed(
@@ -460,6 +530,7 @@ class TokenTraversalEngine:
                 current_token,
                 branch_loss_reason,
                 child_items,
+                committed_with_outcome=True,
             )
             current_result = RowResult(
                 token=current_token,
@@ -480,14 +551,13 @@ class TokenTraversalEngine:
         # here is correct because emitting `FailureInfo.message="unknown_error"`
         # would create a deterministic error_hash collision across unrelated
         # falsy-error failures and falsify the audit trail.
-        if not transform_result.reason:
+        if recorded is None and not transform_result.reason:
             raise OrchestrationInvariantError(
                 "ROUTED_ON_ERROR requires transform_result.reason; refusing to "
                 "fabricate FailureInfo.message='unknown_error' for audit hashing"
             )
         # Category token only (see the quarantine arm above): the detail rides
         # the FailureInfo below, which the accumulator hashes onto the outcome.
-        error_detail = str(transform_result.reason)
         branch_loss_reason = _branch_loss_reason(transform_result, default="error_routed")
 
         sibling_results = self._processor._settle_member_losses(
@@ -499,7 +569,11 @@ class TokenTraversalEngine:
         # sink_name and error_hash on the ROUTED_ON_ERROR outcome (mirror of DIVERTED's
         # contract). The accumulator converts FailureInfo.message -> error_hash before
         # the pending-sink record is handed to SinkExecutor for durable recording.
-        failure = FailureInfo(exception_type="TransformError", message=error_detail)
+        failure = (
+            FailureInfo.from_recorded(recorded)
+            if recorded is not None
+            else FailureInfo(exception_type="TransformError", message=str(transform_result.reason))
+        )
         current_result = RowResult(
             token=current_token,
             final_data=current_token.row_data,
@@ -507,6 +581,7 @@ class TokenTraversalEngine:
             path=TerminalPath.ON_ERROR_ROUTED,
             sink_name=error_sink,
             error=failure,
+            pending_decision=transform_result.pending_decision,
         )
         if sibling_results:
             return _TransformTerminal(result=(current_result, *sibling_results))
@@ -610,6 +685,7 @@ class TokenTraversalEngine:
                 token=current_token,
                 gate_name=gate.name,
                 node_id=node_id,
+                loss_reason="gate_discarded",
             )
             with best_effort(
                 "TokenCompleted telemetry after gate discard audit",
@@ -627,6 +703,7 @@ class TokenTraversalEngine:
                 current_token,
                 "gate_discarded",
                 child_items,
+                committed_with_outcome=True,
             )
             current_result = RowResult(
                 token=current_token,
@@ -667,6 +744,11 @@ class TokenTraversalEngine:
             #
             # IMPORTANT: Use outcome.next_node_id (not the caller's node_id param)
             # because we're validating the JUMP TARGET, not the current position.
+            #
+            # A row merged by its outermost coalesce keeps that coalesce's name
+            # (see _merged_continuation_cursor), so a gate downstream of the
+            # barrier still sees it here. That token has been through the
+            # barrier; only a gate upstream of the barrier can jump past it.
             #
             # The tuple is deliberately TWO-way where process_single_token's
             # entry check is three-way (it also covers collector). The two
@@ -709,9 +791,9 @@ class TokenTraversalEngine:
             #     graph (builder.py:1971 calls ExecutionGraph.build_step_map,
             #     which just numbers get_pipeline_node_sequence — an
             #     nx.topological_sort over the whole edge set), so this trigger
-            #     jump_target_step > barrier_step implies no path from the
-            #     target back to the collector — exactly what rule 4 rejects.
-            #     This arm's trigger set is a SUBSET of rule 4's.
+            #     gate_step < barrier_step < jump_target_step implies no path
+            #     from the target back to the collector — exactly what rule 4
+            #     rejects. This arm's trigger set is a SUBSET of rule 4's.
             #
             #     Two refusals fire EARLIER on particular shapes and are NOT
             #     what makes this safe: routing onto the collector's own
@@ -750,23 +832,6 @@ class TokenTraversalEngine:
             #     test_collector_region_gate_leg_without_path_to_closer_rejected
             #     and its _control_builds sibling.
             #
-            # SCOPE LIMITATION — everything above is a claim about THIS
-            # BARRIER TUPLE's reachability, and about nothing else in this
-            # function. It must NOT be read as "collector is handled
-            # correctly nearby". A DIFFERENT missing collector arm sits
-            # EARLIER in this same function on the JUMP path — the
-            # resolve_jump_target_sink call above, in
-            # engine/dag_navigator.py, a module in which the string
-            # "collector" does not appear at all. As filed 2026-08-26 that
-            # arm was reachable and fatal: a gate inside a collector-bound
-            # scope WHOSE COLLECTOR CLOSES TO A SINK validates clean and
-            # then aborts the run on the first good row. Filed as
-            # elspeth-b6a0a85a15 (P0) — read the ticket for its current
-            # state rather than trusting this line. A collector that is NOT
-            # terminal runs clean, so the trigger is not the loose "gate in
-            # a collector scope" shape; hunting for that one searches the
-            # wrong pipelines.
-            #
             # BREAKAGE TRIGGER — widen this tuple to three-way if ANY of these
             # stops holding: (a) rule 4's no-path-to-closer limb is narrowed or
             # made conditional; (b) a collector becomes authorable without a
@@ -776,6 +841,7 @@ class TokenTraversalEngine:
             # node reached only by a DIVERT edge. None of this is a reason not
             # to widen the tuple — it is three lines and one parameter — only
             # the reason it is not load-bearing today.
+            gate_step = self._processor._node_step_map[node_id]
             jump_target_step = self._processor._node_step_map[outcome.next_node_id]
             for barrier_node_id, barrier_name, barrier_kind in (
                 (coalesce_node_id, coalesce_name, "coalesce"),
@@ -784,7 +850,7 @@ class TokenTraversalEngine:
                 if barrier_node_id is None or barrier_name is None:
                     continue
                 barrier_step = self._processor._node_step_map[barrier_node_id]
-                if jump_target_step > barrier_step:
+                if gate_step < barrier_step < jump_target_step:
                     raise OrchestrationInvariantError(
                         f"Gate jump moved token '{current_token.token_id}' to node '{outcome.next_node_id}' "
                         f"(step {jump_target_step}) which is past its {barrier_kind} node '{barrier_node_id}' "
@@ -843,6 +909,7 @@ class TokenTraversalEngine:
                 outcome=TerminalOutcome.FAILURE,
                 path=TerminalPath.GATE_ERROR_DISCARDED,
                 error_hash=error_hash,
+                group_losses=self._processor.member_loss_specs(current_token, "gate_error_discarded"),
             )
             with best_effort(
                 "TokenCompleted telemetry after gate-error discard audit",
@@ -862,6 +929,7 @@ class TokenTraversalEngine:
                 current_token,
                 "gate_error_discarded",
                 child_items,
+                committed_with_outcome=True,
             )
             current_result = RowResult(
                 token=current_token,
@@ -891,6 +959,7 @@ class TokenTraversalEngine:
             path=TerminalPath.ON_ERROR_ROUTED,
             sink_name=error_sink,
             error=failure,
+            pending_decision=outcome.pending_decision,
         )
         if sibling_results:
             return _GateTerminal(result=(current_result, *sibling_results))
@@ -918,56 +987,33 @@ class TokenTraversalEngine:
             _GateTerminal with FORKED outcome for the parent token.
         """
         for child_token in outcome.child_tokens:
-            # Look up barrier info for this branch (coalesce or row_union)
-            cfg_branch_name = child_token.branch_name
-            cfg_coalesce_name: CoalesceName | None = None
-            cfg_row_union_name: RowUnionName | None = None
-
-            if cfg_branch_name and BranchName(cfg_branch_name) in self._processor._branch_to_coalesce:
-                cfg_coalesce_name = self._processor._branch_to_coalesce[BranchName(cfg_branch_name)]
-            elif cfg_branch_name and BranchName(cfg_branch_name) in self._processor._branch_to_row_union:
-                cfg_row_union_name = self._processor._branch_to_row_union[BranchName(cfg_branch_name)]
-
-            # See config gate fork handler above for routing logic.
-            # Children born during a re-drive get fresh token_ids with no prior node_states,
-            # so they use the default resume_attempt_offset=0 / resume_checkpoint_id=None.
-            if (
-                cfg_coalesce_name is None
-                and cfg_row_union_name is None
-                and cfg_branch_name
-                and BranchName(cfg_branch_name) in self._processor._branch_to_sink
-            ):
+            name = child_token.branch_name
+            branch = BranchName(name) if name else None
+            coalesce_name = None
+            row_union_name = None
+            if branch and branch in self._processor._branch_to_coalesce:
+                coalesce_name = self._processor._branch_to_coalesce[branch]
+            elif branch and branch in self._processor._branch_to_row_union:
+                row_union_name = self._processor._branch_to_row_union[branch]
+            elif branch and branch in self._processor._branch_to_sink:
+                child_items.append(self._processor._work_items.create(token=child_token, current_node_id=None))
+                continue
+            elif branch and branch in self._processor._unbound_branch_first_node:
                 child_items.append(
                     self._processor._work_items.create(
-                        token=child_token,
-                        current_node_id=None,
+                        token=child_token, current_node_id=self._processor._unbound_branch_first_node[branch]
                     )
                 )
-            elif (
-                cfg_coalesce_name is None
-                and cfg_row_union_name is None
-                and cfg_branch_name
-                and BranchName(cfg_branch_name) in self._processor._unbound_branch_first_node
-            ):
-                # fork -> ordinary consumer, no barrier at all (spec §7 E2):
-                # dispatch straight to the branch's one consuming node.
-                # create_continuation's coalesce/row_union-only barrier path
-                # does not apply here — there is no barrier to restore.
-                child_items.append(
-                    self._processor._work_items.create(
-                        token=child_token,
-                        current_node_id=self._processor._unbound_branch_first_node[BranchName(cfg_branch_name)],
-                    )
+                continue
+
+            child_items.append(
+                self._processor._work_items.create_continuation(
+                    token=child_token,
+                    current_node_id=node_id,
+                    coalesce_name=coalesce_name,
+                    row_union_name=row_union_name,
                 )
-            else:
-                child_items.append(
-                    self._processor._work_items.create_continuation(
-                        token=child_token,
-                        current_node_id=node_id,
-                        coalesce_name=cfg_coalesce_name,
-                        row_union_name=cfg_row_union_name,
-                    )
-                )
+            )
 
         # NOTE: Parent FORKED outcome is now recorded atomically in fork_token()
         # to eliminate crash window between child creation and outcome recording.
@@ -1012,16 +1058,6 @@ class TokenTraversalEngine:
                     f"which is downstream of {barrier_kind} '{barrier_name}' (step {barrier_step}). "
                     f"Work items with {barrier_kind} metadata must start at or before the barrier."
                 )
-
-    def validate_coalesce_ordering(
-        self,
-        token: TokenInfo,
-        current_node_id: NodeID | None,
-        coalesce_node_id: NodeID | None,
-        coalesce_name: CoalesceName | None,
-    ) -> None:
-        """Compatibility wrapper for the original coalesce-only helper."""
-        self.validate_barrier_ordering(token, current_node_id, coalesce_node_id, coalesce_name, "coalesce")
 
     def handle_terminal_token(
         self,
@@ -1096,19 +1132,19 @@ class TokenTraversalEngine:
                 (inherited on_success_sink or branch_to_sink mapping).
             coalesce_node_id: Node ID at which fork children should coalesce
             coalesce_name: Name of the coalesce point for merging
+            row_union_node_id: Node ID for the pending row union
+            row_union_name: Name of the pending row union
+            collector_name: Name of the collector for a bound expansion
             on_success_sink: Inherited sink from parent (e.g. terminal deagg parent's on_success)
             attempt_offset: Starting audit attempt offset for lease-recovered work
 
         Returns:
-            Tuple of (RowResult or list of RowResults or None if held for coalesce,
-                      list of child WorkItems to queue)
-            - Single RowResult for most operations
-            - List of RowResults for passthrough aggregation mode
-            - None for held coalesce tokens
+            The outcome and child work items. Settling sibling losses can return
+            a tuple of outcomes. A journal-held token can return no outcome.
         """
         current_token = token
         # MUTATION CONTRACT: child_items is passed by reference to _handle_transform_node(),
-        # _handle_gate_node(), _settle_member_losses(), and _maybe_coalesce_token().
+        # _handle_gate_node() and _settle_member_losses().
         # These methods append child WorkItems (fork paths, deaggregation, coalesce merges)
         # directly into this list. The caller returns child_items alongside the RowResult.
         # Do NOT replace with return-value-based patterns without updating all call sites.
@@ -1171,7 +1207,6 @@ class TokenTraversalEngine:
                 current_node_id=node_id,
                 coalesce_node_id=coalesce_node_id,
                 coalesce_name=coalesce_name,
-                child_items=child_items,
             )
             if handled:
                 return (result, child_items)
@@ -1254,10 +1289,7 @@ class TokenTraversalEngine:
                     return self._processor._process_batch_aggregation_node(
                         transform=row_transform,
                         current_token=current_token,
-                        ctx=ctx,
                         child_items=child_items,
-                        coalesce_node_id=coalesce_node_id,
-                        coalesce_name=coalesce_name,
                     )
 
                 # ADR-030 §B (slice 5, follower aggregation barrier hand-off):
@@ -1291,7 +1323,6 @@ class TokenTraversalEngine:
                     ctx,
                     node_id,
                     child_items,
-                    coalesce_node_id,
                     coalesce_name,
                     last_on_success_sink,
                     attempt_offset=attempt_offset,

@@ -1366,7 +1366,7 @@ describe("sessionStore", () => {
 
     it.each([
       ["the compose loop", { status: 422, error_type: "convergence", reason: "context_budget_exceeded" }],
-      ["the planner", { status: 422, error_type: "composer_planner_failure", planner_code: "CONTEXT_BUDGET_EXHAUSTED" }],
+      ["the planner", { status: 422, error_type: "composer_planner_failure", planner_code: "context_budget_exhausted" }],
     ])("shows the context budget refusal from %s verbatim on a failed row without Retry", async (_source, envelope) => {
       const detail = "This conversation is too large for the composer to continue. Start a new session, or shorten your request.";
       const { sendMessage: mockSendMessage } = await import("@/api/client");
@@ -1380,6 +1380,22 @@ describe("sessionStore", () => {
       expect(state.messages[0].local_status).toBe("failed");
       expect(state.messages[0].local_error).toBe(detail);
       expect(state.messages[0].local_failure_code).toBe("context_budget_exceeded");
+    });
+
+    it("shows the damaged-request refusal verbatim and leaves nothing in progress", async () => {
+      const detail = "A stored request in this session is damaged and cannot continue. Your other sessions are not affected. If this session accepts no new messages, archive it and start a new one.";
+      const { sendMessage: mockSendMessage } = await import("@/api/client");
+      (mockSendMessage as ReturnType<typeof vi.fn>).mockRejectedValueOnce({ status: 409, error_type: "composer_operation_damaged", detail });
+
+      useSessionStore.setState({ compositionStateLoaded: true, activeSessionId: "20000000-0000-4000-8000-000000000001" });
+      await useSessionStore.getState().sendMessage("hello");
+
+      const state = useSessionStore.getState();
+      expect(state.error).toBe(detail);
+      expect(state.isComposing).toBe(false);
+      expect(state.messages[0].local_status).toBe("failed");
+      expect(state.messages[0].local_error).toBe(detail);
+      expect(state.messages[0].local_failure_code).toBe("composer_operation_damaged");
     });
 
     it("threads failure_code onto the failed optimistic message for policy_blocked (S1)", async () => {
@@ -1401,6 +1417,25 @@ describe("sessionStore", () => {
       expect(state.messages[0].local_status).toBe("failed");
       expect(state.messages[0].local_failure_code).toBe("policy_blocked");
       expect(state.composerFailureOutcomes[0].failure_code).toBe("http_error");
+    });
+
+    it("marks a message the content check blocked and shows the text of the server", async () => {
+      const { sendMessage: mockSendMessage } = await import("@/api/client");
+      (mockSendMessage as ReturnType<typeof vi.fn>).mockRejectedValueOnce({
+        status: 422,
+        detail: "The content check blocked this request.",
+        error_type: "prompt_guard_blocked",
+      });
+
+      useSessionStore.setState({ compositionStateLoaded: true, activeSessionId: "20000000-0000-4000-8000-000000000001" });
+      await useSessionStore.getState().sendMessage("hello");
+
+      const state = useSessionStore.getState();
+      expect(state.messages[0]).toMatchObject({
+        local_status: "failed",
+        local_failure_code: "prompt_guard_blocked",
+        local_error: "The content check blocked this request.",
+      });
     });
 
     it("leaves local_failure_code unset when the send failure carries no failure_code (S1)", async () => {
@@ -2733,7 +2768,7 @@ describe("sessionStore", () => {
       ]);
     });
 
-    it.each(["proposal_validation_failed", "proposal_argument_invalid", "proposal_no_change"])(
+    it.each(["proposal_validation_failed", "proposal_argument_invalid", "proposal_no_change", "proposal_required_controls_changed", "proposal_tool_not_eligible"])(
       "refreshes terminal proposals after %s and retains error details",
       async (errorType) => {
         const api = await import("@/api/client");
@@ -2763,7 +2798,7 @@ describe("sessionStore", () => {
       },
     );
 
-    it.each(["proposal_argument_invalid", "proposal_no_change"])(
+    it.each(["proposal_argument_invalid", "proposal_no_change", "proposal_required_controls_changed", "proposal_tool_not_eligible"])(
       "keeps %s refusal detail when refresh fails",
       async (errorType) => {
         const api = await import("@/api/client");
@@ -2783,7 +2818,7 @@ describe("sessionStore", () => {
       },
     );
 
-    it.each(["proposal_argument_invalid", "proposal_no_change"])(
+    it.each(["proposal_argument_invalid", "proposal_no_change", "proposal_required_controls_changed", "proposal_tool_not_eligible"])(
       "does not publish delayed %s refresh into a different session",
       async (errorType) => {
         const api = await import("@/api/client");
@@ -2804,7 +2839,7 @@ describe("sessionStore", () => {
       },
     );
 
-    it.each(["proposal_argument_invalid", "proposal_no_change"])(
+    it.each(["proposal_argument_invalid", "proposal_no_change", "proposal_required_controls_changed", "proposal_tool_not_eligible"])(
       "does not publish delayed %s refresh after the same session is reselected",
       async (errorType) => {
         const api = await import("@/api/client");
@@ -2831,6 +2866,29 @@ describe("sessionStore", () => {
         expect(useSessionStore.getState().proposalActionPendingIds).toEqual([]);
       },
     );
+
+    it("shows the backend sentence and drops the proposal when its tool cannot be accepted", async () => {
+      const api = await import("@/api/client");
+      const pending = makeCompositionProposal();
+      const rejected = makeCompositionProposal({ status: "rejected" });
+      const sentence =
+        "This tool cannot be accepted from a stored proposal, so nothing was applied. The proposal has been automatically rejected.";
+      // The accept route's exact 422 bytes, parsed by the real client over HTTP/2 (no status text).
+      const refusal = await api.parseResponse(new Response(
+        JSON.stringify({ detail: { detail: sentence, error_type: "proposal_tool_not_eligible", tool_name: pending.tool_name } }),
+        { status: 422, statusText: "", headers: { "Content-Type": "application/json" } },
+      )).catch((err: unknown) => err);
+      vi.mocked(api.acceptCompositionProposal).mockRejectedValue(refusal);
+      vi.mocked(api.fetchCompositionProposals).mockResolvedValue([rejected]);
+      useSessionStore.setState({ activeSessionId: pending.session_id, compositionProposals: [pending] });
+
+      await useSessionStore.getState().acceptProposal(pending.id);
+
+      expect(api.fetchCompositionProposals).toHaveBeenCalledWith(pending.session_id);
+      expect(useSessionStore.getState().compositionProposals).toEqual([rejected]);
+      expect(useSessionStore.getState().error).toBe(sentence);
+      expect(useSessionStore.getState().proposalActionPendingIds).toEqual([]);
+    });
 
     it("keeps a transient accept failure pending without a proposal refresh", async () => {
       const api = await import("@/api/client");
@@ -3634,6 +3692,36 @@ describe("sessionStore", () => {
       updated_at: "2026-07-19T00:00:00Z",
       forked_from_session_id: parentId,
     };
+
+    it("surfaces an earlier-release child refusal without activating the fork", async () => {
+      const apiClient = await import("@/api/client");
+      const message = "This session was recorded by an earlier release. Start a new session to continue in this release.";
+      vi.mocked(apiClient.forkFromMessage).mockResolvedValueOnce({ session_id: childId });
+      vi.mocked(apiClient.fetchSessions).mockResolvedValueOnce([child]);
+      vi.mocked(apiClient.fetchMessages).mockImplementationOnce(() => apiClient.parseResponse(new Response(
+        JSON.stringify({ detail: { code: "session_conversation_earlier_release", message } }),
+        { status: 409 },
+      )));
+      vi.mocked(apiClient.fetchCompositionState).mockResolvedValueOnce(null);
+      vi.mocked(apiClient.fetchCompositionProposals).mockResolvedValueOnce([]);
+      vi.mocked(apiClient.fetchComposerPreferences).mockResolvedValueOnce({
+        session_id: parentId,
+        trust_mode: "auto_commit",
+        density_default: "high",
+        interpretation_review_disabled: false,
+        updated_at: "2026-10-06T00:00:00Z",
+      });
+      useSessionStore.setState({ compositionStateLoaded: true, activeSessionId: parentId });
+
+      await useSessionStore.getState().forkFromMessage("message-1", "edited");
+
+      const state = useSessionStore.getState();
+      expect(state.earlierReleaseConversation).toBe(message);
+      expect(state.error).toBeNull();
+      expect(state.activeSessionId).toBe(parentId);
+      expect(state.compositionStateLoaded).toBe(true);
+      expect(state.sessions).toEqual([child]);
+    });
 
     it("reuses the exact operation id after an ambiguous POST failure", async () => {
       const apiClient = await import("@/api/client");

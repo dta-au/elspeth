@@ -24,6 +24,7 @@ from httpx import ASGITransport, AsyncClient
 from pydantic import SecretBytes
 
 from elspeth.contracts.blobs import BlobRecord
+from elspeth.contracts.composer_effect_receipts import ComposerEffectReceiptFinding
 from elspeth.contracts.enums import CreationModality
 from elspeth.contracts.secrets import SecretInventoryItem
 from elspeth.contracts.session_operation import SessionOperationContext
@@ -98,6 +99,9 @@ class _ReadinessSessionService:
 
     async def list_interpretation_events(self, *args: object, **kwargs: object) -> list[object]:
         raise AssertionError("the memo test state has no LLM transform")
+
+    async def unsettled_effect_receipts(self, session_id: UUID) -> tuple[ComposerEffectReceiptFinding, ...]:
+        return ()
 
 
 class _Inventory:
@@ -263,7 +267,7 @@ async def test_validate_route_reuses_the_memo_for_the_same_explicit_state(
     app = _create_test_app(execution_service=service)
     app.state.session_service.get_state.return_value = _composition_state_record(session_id=session_id, state_id=state_id)
     try:
-        with patch("elspeth.web.execution.routes.state_from_record", return_value=state):
+        with patch("elspeth.web.execution.routes.state_from_committed_record", return_value=state):
             async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
                 first = await client.post(f"/api/sessions/{session_id}/validate", params={"state_id": str(state_id)})
                 second = await client.post(f"/api/sessions/{session_id}/validate", params={"state_id": str(state_id)})

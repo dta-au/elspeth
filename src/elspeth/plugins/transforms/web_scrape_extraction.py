@@ -9,13 +9,15 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass
 from typing import Literal
 
-import html2text
 import soupsieve
-from bs4 import BeautifulSoup
 from bs4.element import AttributeValueList
 from pydantic import BaseModel, Field, field_validator, model_validator
 
 from elspeth.contracts.freeze import freeze_fields
+from elspeth.contracts.malformed_response import ResponseRefusedReason
+from elspeth.plugins.transforms.web_scrape_html import parse_html
+from elspeth.plugins.transforms.web_scrape_markdown import MarkdownConverter
+from elspeth.plugins.transforms.web_scrape_response import RecordLimitError
 
 
 def _validate_css_selector(value: str) -> str:
@@ -136,9 +138,10 @@ class CSSRecordExtraction:
             for record in self.records
         ]
 
-    def to_provenance_rows(self) -> list[dict[str, dict[str, str | int | None]]]:
-        """Create detached, JSON-ready field evidence for the output row."""
-        return [{field: asdict(evidence) for field, evidence in record.items()} for record in self.provenance]
+
+def check_css_source_url(source_url: str) -> None:
+    if not source_url or len(source_url) > 2048:
+        raise ValueError("source_url must be nonempty and at most 2048 characters")
 
 
 def _extract_css_records(
@@ -149,16 +152,11 @@ def _extract_css_records(
     source_url: str | None,
     url_resolver: Callable[[str], str] | None,
 ) -> CSSRecordExtraction:
-    if source_url is not None and (not source_url or len(source_url) > 2048):
-        raise ValueError("source_url must be nonempty and at most 2048 characters")
     try:
-        soup = BeautifulSoup(html, "html.parser")
-        for tag_name in strip_elements:
-            for tag in soup.find_all(tag_name):
-                tag.decompose()
+        soup = parse_html(html, strip_elements)
         selected = soup.select(config.selector, limit=config.max_records + 1)
         if len(selected) > config.max_records:
-            raise ValueError(f"record count exceeds max_records {config.max_records}")
+            raise RecordLimitError(f"record count exceeds max_records {config.max_records}", refusal=ResponseRefusedReason.RESULT_LIMIT)
 
         output: list[dict[str, str | list[str] | None]] = []
         provenance: list[dict[str, CSSFieldProvenance]] = []
@@ -177,10 +175,10 @@ def _extract_css_records(
                 if column.multiple == "one" and len(targets) > 1:
                     raise ValueError(f"record column {column.field!r} has multiple matches")
                 if column.multiple == "all" and len(targets) > column.max_values:
-                    raise ValueError(f"record column {column.field!r} exceeds max_values")
+                    raise RecordLimitError(f"record column {column.field!r} exceeds max_values", refusal=ResponseRefusedReason.RESULT_LIMIT)
                 total_values += len(targets)
                 if total_values > config.max_total_values:
-                    raise ValueError("record extraction exceeds max_total_values")
+                    raise RecordLimitError("record extraction exceeds max_total_values", refusal=ResponseRefusedReason.RESULT_LIMIT)
 
                 values: list[str] = []
                 for target in targets:
@@ -202,7 +200,9 @@ def _extract_css_records(
                     raise ValueError(f"required record column {column.field!r} is missing")
                 for value in values:
                     if len(value) > config.max_value_chars:
-                        raise ValueError(f"record column {column.field!r} exceeds max_value_chars")
+                        raise RecordLimitError(
+                            f"record column {column.field!r} exceeds max_value_chars", refusal=ResponseRefusedReason.SIZE_LIMIT
+                        )
                     output_chars += len(value)
                 output_chars += len(column.field)
                 if source_url is not None:
@@ -217,7 +217,7 @@ def _extract_css_records(
                         selected_count=len(targets),
                     )
                 if output_chars > config.max_output_chars:
-                    raise ValueError("record output exceeds max_output_chars")
+                    raise RecordLimitError("record output exceeds max_output_chars", refusal=ResponseRefusedReason.SIZE_LIMIT)
                 field_value: str | list[str] | None = values if column.multiple == "all" else values[0] if values else None
                 record[column.field] = field_value
             serialized_chars += len(json.dumps(record, ensure_ascii=False, separators=(",", ":")))
@@ -234,12 +234,12 @@ def _extract_css_records(
                 if provenance:
                     serialized_chars += 1
             if serialized_chars > config.max_output_chars:
-                raise ValueError("record output exceeds max_output_chars")
+                raise RecordLimitError("record output exceeds max_output_chars", refusal=ResponseRefusedReason.SIZE_LIMIT)
             output.append(record)
             if source_url is not None:
                 provenance.append(record_provenance)
         if serialized_chars > config.max_output_chars:
-            raise ValueError("record output exceeds max_output_chars")
+            raise RecordLimitError("record output exceeds max_output_chars", refusal=ResponseRefusedReason.SIZE_LIMIT)
         return CSSRecordExtraction(records=tuple(output), provenance=tuple(provenance))
     except ValueError:
         raise
@@ -272,6 +272,7 @@ def extract_css_records_with_provenance(
     same sanitized/fingerprinted URL used for persisted fetch provenance.
     Values remain untrusted row data; this function does not bless HTML text.
     """
+    check_css_source_url(source_url)
     return _extract_css_records(html, config, strip_elements, source_url=source_url, url_resolver=url_resolver)
 
 
@@ -284,7 +285,7 @@ def extract_content(
     """Extract content from HTML in specified format.
 
     This is a Tier 3 trust boundary: ``html`` is external data and
-    third-party libraries (BeautifulSoup, html2text) may raise
+    third-party libraries (BeautifulSoup, markdownify) may raise
     ``AttributeError`` or ``TypeError`` on pathological input.  These
     are caught here and re-raised as ``ValueError`` so callers only
     need to handle the documented exception contract.
@@ -299,34 +300,18 @@ def extract_content(
         Extracted content as string
 
     Raises:
-        ValueError: If format is invalid, or if HTML parsing/extraction
-            fails due to malformed external content.
+        ValueError: If the format is invalid, extraction fails on malformed
+            HTML or the page exceeds the parsing or Markdown work limits.
     """
     if format == "raw":
         return html
 
     try:
-        # Parse HTML and strip unwanted elements
-        soup = BeautifulSoup(html, "html.parser")
-
-        if strip_elements:
-            for tag_name in strip_elements:
-                for tag in soup.find_all(tag_name):
-                    tag.decompose()
+        soup = parse_html(html, strip_elements)
 
         # Extract based on format
         if format == "markdown":
-            # Get cleaned HTML back from soup
-            cleaned_html = str(soup)
-
-            h = html2text.HTML2Text()
-            h.ignore_links = False
-            h.ignore_images = False
-            h.body_width = 0  # Don't wrap lines
-            h.ignore_tables = False
-            h.ignore_emphasis = False
-
-            return h.handle(cleaned_html)
+            return MarkdownConverter().convert_soup(soup)
 
         elif format == "text":
             text = soup.get_text(separator=text_separator, strip=True)

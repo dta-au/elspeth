@@ -16,7 +16,7 @@ from typing import TYPE_CHECKING, Any, Literal
 from pydantic import BaseModel, Field, field_validator, model_validator
 
 from elspeth.contracts import Determinism
-from elspeth.contracts.plugin_assistance import PluginAssistance
+from elspeth.contracts.plugin_assistance import ComposerHint, PluginAssistance
 from elspeth.contracts.schema import FieldDefinition, SchemaConfig
 from elspeth.contracts.schema_contract import FieldContract, PipelineRow, SchemaContract
 from elspeth.core.canonical import is_non_canonical_number
@@ -372,7 +372,7 @@ class TypeCoerce(BaseTransform):
     name = "type_coerce"
     determinism = Determinism.DETERMINISTIC
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:09861e25cfae3f30"
+    source_file_hash: str | None = "sha256:17399b73abf16931"
     config_model = TypeCoerceConfig
     usage_when_to_use: str = (
         "Use for explicit field-by-field type normalization when values such as CSV strings must become "
@@ -619,17 +619,32 @@ class TypeCoerce(BaseTransform):
                 issue_code=None,
                 summary="Explicit type casting for values arriving from sources or upstream transforms. Use on_error to route failed rows.",
                 composer_hints=(
-                    "Use type_coerce when values arrive with the wrong type: observed source values may be strings, and upstream transforms may emit an unresolved any.",
-                    "A missing declared conversion field routes as missing_field to on_error; an uncoercible present value routes too. Use a quarantine sink to retain failed rows; discard records them without output.",
-                    "conversions is a LIST of {field, to} entries, e.g. conversions: [{field: price, to: float}, "
-                    "{field: quantity, to: int}] — a field-to-type mapping is rejected; to accepts 'int', 'float', "
-                    "'bool', 'str'.",
-                    "A type_coerce node's schema: block declares the types that ARRIVE at the node (the pre-coercion input, "
-                    "e.g. score: str from a string-typed source); the coerced type belongs to the node's OUTPUT contract and "
-                    "is derived automatically from its conversions.",
-                    "Never declare a field's conversion target type in the node's own schema: block — that authors an "
-                    "unsatisfiable input contract (rows would fail the strict runtime gate) and the edge is rejected at "
-                    "build time.",
+                    ComposerHint(
+                        "Use type_coerce when values arrive with the wrong type: observed source values may be strings, and upstream transforms may emit an unresolved any.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        "A missing declared conversion field routes as missing_field to on_error; an uncoercible present value routes too. Use a quarantine sink to retain failed rows; discard records them without output.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        "conversions is a LIST of {field, to} entries, e.g. conversions: [{field: price, to: float}, "
+                        "{field: quantity, to: int}] — a field-to-type mapping is rejected; to accepts 'int', 'float', "
+                        "'bool', 'str'.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        "A type_coerce node's schema: block declares the types that ARRIVE at the node (the pre-coercion input, "
+                        "e.g. score: str from a string-typed source); the coerced type belongs to the node's OUTPUT contract and "
+                        "is derived automatically from its conversions.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        "Never declare a field's conversion target type in the node's own schema: block — that authors an "
+                        "unsatisfiable input contract (rows would fail the strict runtime gate) and the edge is rejected at "
+                        "build time.",
+                        requires_tools=frozenset(),
+                    ),
                 ),
             )
         return None

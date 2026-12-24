@@ -13,6 +13,7 @@ from elspeth.web.composer.prompt_guard import _request
 from elspeth.web.composer.tools.sessions import ADVISOR_TRIGGER_DETERMINISTIC_END
 from elspeth.web.composer.turn_effects import TurnEvidence
 from tests.helpers.advisor_review import parse_advisor_publication_review
+from tests.unit.web.composer._advisor_request_builders import advisor_request
 from tests.unit.web.composer._helpers import _empty_state
 
 
@@ -29,13 +30,11 @@ def test_publication_review_preserves_decoded_guard_projection_and_sentinel_spel
         initial_state=state,
     )
     review = evidence.review_candidate(candidate=candidate, request=user, current_state=state)
-    arguments = {
-        "trigger": ADVISOR_TRIGGER_DETERMINISTIC_END,
-        "problem_summary": "Review the candidate explanation.",
-        "recent_errors": [],
-        "attempted_actions": [],
-        "publication_review": review,
-    }
+    arguments = advisor_request(
+        trigger=ADVISOR_TRIGGER_DETERMINISTIC_END,
+        problem_summary="Review the candidate explanation.",
+        publication_review=review,
+    )
     rendered = build_advisor_user_message(arguments)
     assert len(rendered) < 16_000  # Fixture also fits the historical complete-message allowance.
     parts = advisor_user_content_parts(arguments)

@@ -5,18 +5,22 @@ from __future__ import annotations
 import re
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
-from typing import Any, Final
+from itertools import count
+from typing import Any, Final, cast
 
 from sqlalchemy import ColumnElement, Row, bindparam, func, select
 from sqlalchemy.engine import Connection
 
 from elspeth.contracts import CallStatus, CallType
-from elspeth.contracts.audit import SinkEffect, SinkEffectAttempt
+from elspeth.contracts.audit import SinkEffect, SinkEffectAttempt, decode_call_error, validate_call_admission_outcome
 from elspeth.contracts.coordination import DEFAULT_RUN_LIVENESS_WINDOW_SECONDS, CoordinationToken
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.hashing import canonical_json, stable_hash
+from elspeth.contracts.results import ArtifactDescriptor
+from elspeth.contracts.sink_effect_timing import MemberCallTiming, are_error_answers
 from elspeth.contracts.sink_effects import (
     SinkEffectAttemptAction,
+    SinkEffectAttemptRefusal,
     SinkEffectAttemptRequest,
     SinkEffectAttemptResult,
     SinkEffectAttemptState,
@@ -35,10 +39,13 @@ from elspeth.core.landscape._helpers import now
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.database_clock import landscape_clock_resolution, read_landscape_decision_time
 from elspeth.core.landscape.errors import LandscapeRecordError, SinkEffectLeaseLiveError
+from elspeth.core.landscape.execution.result_payloads import require_sink_members_on
 from elspeth.core.landscape.execution.sink_effect_attempt_results import (
     decode_sink_effect_returned_result,
     encode_sink_effect_returned_result,
 )
+from elspeth.core.landscape.execution.sink_effect_chain import published_before
+from elspeth.core.landscape.execution.sink_effect_identity import EMPTY_TARGET_JSON
 from elspeth.core.landscape.lease_deadlines import DeadlineKey, DeadlineKind, record_issued_deadline
 from elspeth.core.landscape.model_loaders import SinkEffectAttemptLoader, SinkEffectLoader
 from elspeth.core.landscape.run_coordination_repository import fenced_leader_transaction
@@ -129,6 +136,7 @@ def _plan_json(plan: SinkEffectPlan) -> str:
 
 
 def _attempt_id(request: SinkEffectAttemptRequest, *, ordinal: int) -> str:
+    """The id of attempt number ``ordinal`` of this request, counted from 0 for each request."""
     return stable_hash(
         {
             "action": request.action.value,
@@ -142,6 +150,28 @@ def _attempt_id(request: SinkEffectAttemptRequest, *, ordinal: int) -> str:
     )
 
 
+def _open_or_next_attempt_on(conn: Connection, request: SinkEffectAttemptRequest) -> tuple[str, Row[Any] | None]:
+    """The attempt of ``request`` that is still open with its id, or the id of its next one.
+
+    The caller holds the effect's row lock. An attempt is added only when none
+    of its request is open, and none is deleted, so the numbers have no gap and
+    the open one is the last. Each number is one lookup by primary key. The
+    generation is part of the request, so the lookups do not grow with the
+    attempts of other members or earlier generations.
+    """
+    for ordinal in count():
+        attempt_id = _attempt_id(request, ordinal=ordinal)
+        row = conn.execute(select(sink_effect_attempts_table).where(sink_effect_attempts_table.c.attempt_id == attempt_id)).fetchone()
+        if row is None:
+            return attempt_id, None
+        stored = (row.effect_id, row.member_ordinal, row.generation, row.action, row.request_hash)
+        if stored != (request.effect_id, request.member_ordinal, request.generation, request.action.value, request.request_hash):
+            raise LandscapeRecordError(f"sink effect attempt {attempt_id} is stored for another request than its id names")
+        if row.state == SinkEffectAttemptState.INTENT.value:
+            return attempt_id, row
+    raise AssertionError("unreachable: the numbers do not end")
+
+
 # The exact refusal type names a RESULT_REFUSED attempt may record: the two
 # refusal types the executor catches and canonical JSON's own ValueError
 # subclasses (rfc8785). A closed set, never free text, because unlike the
@@ -151,17 +181,28 @@ RESULT_REFUSAL_TYPE_NAMES: Final[frozenset[str]] = frozenset(
 )
 
 
-def response_lost_evidence(cause: SinkEffectResponseLostCause, refusal_type: str | None) -> dict[str, str]:
+def response_lost_evidence(
+    cause: SinkEffectResponseLostCause, refusal_type: str | None, statuses: tuple[int | None, ...] = ()
+) -> dict[str, str | list[int]]:
     """The evidence a ``response_lost`` attempt records, for its row and its call.
 
     UNRECORDED is exactly the payload every earlier release wrote, so existing
     rows and their hashes keep their meaning. RESULT_REFUSED names only the
     refusing exception's type, from ``RESULT_REFUSAL_TYPE_NAMES``: its
     message can quote plugin-supplied keys, and the refused result itself is
-    not recorded.
+    not recorded. ERROR_ANSWERS holds the HTTP status of every send. NOT_SENT
+    holds nothing else: there was no send.
     """
     if type(cause) is not SinkEffectResponseLostCause:
         raise TypeError("cause must be SinkEffectResponseLostCause")
+    if cause is SinkEffectResponseLostCause.ERROR_ANSWERS:
+        if refusal_type is not None or not are_error_answers(statuses):
+            raise ValueError("error answers require one HTTP error status for every send and no refusal type")
+        return {"cause": cause.value, "classification": "response_lost", "statuses": list(statuses)}
+    if cause is SinkEffectResponseLostCause.NOT_SENT:
+        if refusal_type is not None or statuses:
+            raise ValueError("a write that was not sent has no send and no refusal type")
+        return {"cause": cause.value, "classification": "response_lost"}
     if cause is SinkEffectResponseLostCause.UNRECORDED:
         if refusal_type is not None:
             raise ValueError("an unrecorded response-lost attempt has no refusal type")
@@ -169,6 +210,42 @@ def response_lost_evidence(cause: SinkEffectResponseLostCause, refusal_type: str
     if type(refusal_type) is not str or refusal_type not in RESULT_REFUSAL_TYPE_NAMES:
         raise ValueError("a refused result requires one of the closed refusal type names")
     return {"cause": cause.value, "classification": "response_lost", "refusal_type": refusal_type}
+
+
+def error_answers(attempt: SinkEffectAttempt) -> tuple[int, ...] | None:
+    """The HTTP status of every send of a closed member write, or None where the record does not hold them all.
+
+    An empty tuple means that nothing was sent. Lost-response evidence in any
+    shape that ``response_lost_evidence`` does not write is refused.
+    """
+    if attempt.state is SinkEffectAttemptState.ERROR:
+        # The attempt record validated this evidence when it was loaded: the last send was stopped locally.
+        data = decode_call_error(attempt.evidence_json)
+        assert data is not None
+        return tuple(cast("list[int]", data["prior_statuses"])) if data["request_sent"] is True else ()
+    if attempt.state is not SinkEffectAttemptState.RESPONSE_LOST:
+        return None
+    data = decode_call_error(attempt.evidence_json)
+    if data is None:
+        raise LandscapeRecordError("a response-lost sink effect attempt has no evidence")
+    statuses: tuple[int, ...] | None = None
+    if data == {"classification": "response_lost"}:
+        expected = response_lost_evidence(SinkEffectResponseLostCause.UNRECORDED, None)
+    elif data == {"cause": "not_sent", "classification": "response_lost"}:
+        statuses = ()
+        expected = response_lost_evidence(SinkEffectResponseLostCause.NOT_SENT, None)
+    elif set(data) == {"cause", "classification", "refusal_type"} and (
+        type(data["refusal_type"]) is str and data["refusal_type"] in RESULT_REFUSAL_TYPE_NAMES
+    ):
+        expected = response_lost_evidence(SinkEffectResponseLostCause.RESULT_REFUSED, data["refusal_type"])
+    elif set(data) == {"cause", "classification", "statuses"} and type(data["statuses"]) is list and are_error_answers(data["statuses"]):
+        statuses = tuple(data["statuses"])
+        expected = response_lost_evidence(SinkEffectResponseLostCause.ERROR_ANSWERS, None, statuses)
+    else:
+        raise LandscapeRecordError("the evidence of a response-lost sink effect attempt is malformed")
+    if attempt.evidence_json != canonical_json(expected) or attempt.evidence_hash != stable_hash(expected):
+        raise LandscapeRecordError("the evidence of a response-lost sink effect attempt is malformed")
+    return statuses
 
 
 class SinkEffectLifecycle:
@@ -280,6 +357,8 @@ class SinkEffectLifecycle:
                 raise LandscapeRecordError("sink effect plan input kind is divergent")
             if row.state != SinkEffectState.RESERVED.value:
                 if row.plan_json == encoded_plan and row.plan_hash == plan.plan_hash:
+                    if row.input_kind == SinkEffectInputKind.PIPELINE_MEMBERS.value:
+                        require_sink_members_on(conn, run_id=row.run_id, effect_id=effect_id)
                     return self._effect_loader.load(row)
                 raise LandscapeRecordError("sink effect has a divergent plan")
             # The bind fence is ownership identity, not expiry: any rival
@@ -302,7 +381,11 @@ class SinkEffectLifecycle:
                         sink_effect_attempts_table.c.action == SinkEffectAttemptAction.INSPECT.value,
                         sink_effect_attempts_table.c.state == SinkEffectAttemptState.RETURNED.value,
                     )
-                    .order_by(sink_effect_attempts_table.c.completed_at.desc(), sink_effect_attempts_table.c.attempt_id.desc())
+                    .order_by(
+                        sink_effect_attempts_table.c.generation.desc(),
+                        sink_effect_attempts_table.c.completed_at.desc(),
+                        sink_effect_attempts_table.c.attempt_id.desc(),
+                    )
                     .limit(1)
                 ).fetchone()
                 if attempt is None:
@@ -380,10 +463,83 @@ class SinkEffectLifecycle:
                         ),
                         member_dispositions,
                     )
+                require_sink_members_on(conn, run_id=row.run_id, effect_id=effect_id)
             winner = conn.execute(select(sink_effects_table).where(sink_effects_table.c.effect_id == effect_id)).fetchone()
             if winner is None:  # pragma: no cover - same transaction
                 raise LandscapeRecordError("prepared sink effect disappeared")
             return self._effect_loader.load(winner)
+
+    def reopen_plan(self, effect_id: str, *, lease: SinkEffectLease, coordination_token: CoordinationToken) -> SinkEffect:
+        """Return an unpublished first write of a chain to RESERVED, so that it is inspected and planned again.
+
+        It is the first while no earlier effect published: refused rows leave
+        the target as it was.
+
+        The attempts stay: the inspection the old plan was built on and the
+        reconciliation that found another target than that one. The caller
+        keeps its lease and claims the preparation under the next generation.
+        """
+        if type(lease) is not SinkEffectLease:
+            raise TypeError("lease must be exact SinkEffectLease")
+        if lease.effect_id != effect_id:
+            raise ValueError("lease effect_id does not match the requested effect")
+        with fenced_leader_transaction(
+            self._db.engine,
+            token=coordination_token,
+            window_seconds=DEFAULT_RUN_LIVENESS_WINDOW_SECONDS,
+            verb="reopen_plan",
+        ) as conn:
+            row = self._lock_effect(conn, effect_id, include_stream=True, coordination_token=coordination_token)
+            if (
+                row.input_kind != SinkEffectInputKind.PIPELINE_MEMBERS.value
+                or published_before(conn, effect_id=effect_id, predecessor_effect_id=row.predecessor_effect_id) is not None
+            ):
+                raise LandscapeRecordError("only the first pipeline write of a chain can be planned again")
+            if row.state != SinkEffectState.IN_FLIGHT.value or row.lease_owner != lease.owner or int(row.generation) != lease.generation:
+                raise LandscapeRecordError("sink effect plan reopening requires the owning execution lease")
+            attempts = conn.execute(
+                select(
+                    sink_effect_attempts_table.c.state, sink_effect_attempts_table.c.action, sink_effect_attempts_table.c.generation
+                ).where(sink_effect_attempts_table.c.effect_id == effect_id)
+            ).fetchall()
+            if any(
+                attempt.state == SinkEffectAttemptState.INTENT.value
+                or (attempt.action, attempt.state) == (SinkEffectAttemptAction.COMMIT.value, SinkEffectAttemptState.RETURNED.value)
+                for attempt in attempts
+            ):
+                raise LandscapeRecordError("sink effect with an open or returned commit cannot be planned again")
+            if not any(
+                (attempt.action, attempt.state, attempt.generation)
+                == (SinkEffectAttemptAction.RECONCILE.value, SinkEffectAttemptState.RETURNED.value, lease.generation)
+                for attempt in attempts
+            ):
+                raise LandscapeRecordError("sink effect plan reopening requires a reconciliation under the same lease")
+            conn.execute(
+                sink_effects_table.update()
+                .where(sink_effects_table.c.effect_id == effect_id)
+                .values(
+                    state=SinkEffectState.RESERVED.value,
+                    target_json=EMPTY_TARGET_JSON,
+                    inspection_mode=None,
+                    inspection_attempt_id=None,
+                    plan_json=None,
+                    plan_hash=None,
+                    descriptor_mode=None,
+                    expected_descriptor_hash=None,
+                    precondition_hash=None,
+                    prepared_at=None,
+                    updated_at=now(),
+                )
+            )
+            conn.execute(
+                sink_effect_members_table.update()
+                .where(sink_effect_members_table.c.effect_id == effect_id)
+                .values(prepared_disposition=None, reason_hash=None, member_state=None)
+            )
+            reopened = conn.execute(select(sink_effects_table).where(sink_effects_table.c.effect_id == effect_id)).fetchone()
+            if reopened is None:  # pragma: no cover - same transaction
+                raise LandscapeRecordError("reopened sink effect disappeared")
+            return self._effect_loader.load(reopened)
 
     @staticmethod
     def _planned_member_partition(
@@ -411,6 +567,7 @@ class SinkEffectLifecycle:
         if tuple(sorted((*accepted, *diverted))) != durable_ordinals:
             raise LandscapeRecordError("planned accepted/diverted ordinals must exactly partition durable members")
         reason_hashes: dict[int, str] = {}
+        diverted_members = frozenset(diverted)
         if "diversion_attribution" in evidence:
             raw_attribution = evidence["diversion_attribution"]
         else:
@@ -425,7 +582,7 @@ class SinkEffectLifecycle:
             error_hash = item["error_hash"]
             if (
                 type(ordinal) is not int
-                or ordinal not in diverted
+                or ordinal not in diverted_members
                 or ordinal in reason_hashes
                 or type(reason_hash) is not str
                 or _LOWER_HEX_64.fullmatch(reason_hash) is None
@@ -605,6 +762,13 @@ class SinkEffectLifecycle:
         remaining = (_utc(deadline) - database_now).total_seconds()
         return None if remaining < 0.0 else remaining
 
+    def published_before(self, effect_id: str, *, predecessor_effect_id: str | None) -> ArtifactDescriptor | None:
+        """Return what the latest earlier effect that published left at the target; None if none of them did."""
+        if predecessor_effect_id is None:
+            return None
+        with self._db.read_only_connection() as conn:
+            return published_before(conn, effect_id=effect_id, predecessor_effect_id=predecessor_effect_id)
+
     def begin_attempt(self, request: SinkEffectAttemptRequest, *, coordination_token: CoordinationToken) -> SinkEffectAttempt:
         if type(request) is not SinkEffectAttemptRequest:
             raise TypeError("request must be exact SinkEffectAttemptRequest")
@@ -628,32 +792,11 @@ class SinkEffectLifecycle:
                 if member is None:
                     raise LandscapeRecordError("sink effect attempt references a missing member")
             operation = self._lock_operation(conn, request.effect_id)
-            member_predicate = (
-                sink_effect_attempts_table.c.member_ordinal.is_(None)
-                if request.member_ordinal is None
-                else sink_effect_attempts_table.c.member_ordinal == request.member_ordinal
-            )
-            existing_intent = conn.execute(
-                select(sink_effect_attempts_table).where(
-                    sink_effect_attempts_table.c.effect_id == request.effect_id,
-                    member_predicate,
-                    sink_effect_attempts_table.c.generation == request.generation,
-                    sink_effect_attempts_table.c.action == request.action.value,
-                    sink_effect_attempts_table.c.request_hash == request.request_hash,
-                    sink_effect_attempts_table.c.state == SinkEffectAttemptState.INTENT.value,
-                )
-            ).fetchone()
+            attempt_id, existing_intent = _open_or_next_attempt_on(conn, request)
             if existing_intent is not None:
+                if effect.input_kind == SinkEffectInputKind.PIPELINE_MEMBERS.value:
+                    require_sink_members_on(conn, run_id=effect.run_id, effect_id=request.effect_id, ordinal=request.member_ordinal)
                 return self._attempt_loader.load(existing_intent)
-            ordinal = int(
-                conn.scalar(
-                    select(func.count())
-                    .select_from(sink_effect_attempts_table)
-                    .where(sink_effect_attempts_table.c.effect_id == request.effect_id)
-                )
-                or 0
-            )
-            attempt_id = _attempt_id(request, ordinal=ordinal)
             timestamp = now()
             conn.execute(
                 sink_effect_attempts_table.insert().values(
@@ -685,6 +828,8 @@ class SinkEffectLifecycle:
                     )
                     .values(member_state=SinkEffectState.IN_FLIGHT.value)
                 )
+            if effect.input_kind == SinkEffectInputKind.PIPELINE_MEMBERS.value:
+                require_sink_members_on(conn, run_id=effect.run_id, effect_id=request.effect_id, ordinal=request.member_ordinal)
             row = conn.execute(select(sink_effect_attempts_table).where(sink_effect_attempts_table.c.attempt_id == attempt_id)).one()
             assert operation is not None
             return self._attempt_loader.load(row)
@@ -699,10 +844,15 @@ class SinkEffectLifecycle:
             ).fetchall()
         return tuple(self._attempt_loader.load(row) for row in rows)
 
-    def record_attempt_result(self, result: SinkEffectAttemptResult, *, coordination_token: CoordinationToken) -> SinkEffectAttempt:
-        if type(result) is not SinkEffectAttemptResult:
-            raise TypeError("result must be exact SinkEffectAttemptResult")
+    def record_attempt_result(
+        self, result: SinkEffectAttemptResult | SinkEffectAttemptRefusal, *, coordination_token: CoordinationToken
+    ) -> SinkEffectAttempt:
+        if type(result) not in (SinkEffectAttemptResult, SinkEffectAttemptRefusal):
+            raise TypeError("result must be exact SinkEffectAttemptResult or SinkEffectAttemptRefusal")
+        refused = type(result) is SinkEffectAttemptRefusal
+        state = SinkEffectAttemptState.ERROR if refused else SinkEffectAttemptState.RETURNED
         evidence_json = canonical_json(deep_thaw(result.evidence))
+        error_json = evidence_json if refused else None
         evidence_hash = sha256(evidence_json.encode("utf-8")).hexdigest()
         with fenced_leader_transaction(
             self._db.engine,
@@ -720,7 +870,7 @@ class SinkEffectLifecycle:
             attempt = self._lock_attempt(conn, result.attempt_id)
             if result.member_scoped != (attempt.member_ordinal is not None):
                 raise LandscapeRecordError("attempt result scope disagrees with locked attempt")
-            if attempt.state == SinkEffectAttemptState.RETURNED.value:
+            if attempt.state == state.value:
                 if (
                     attempt.evidence_json == evidence_json
                     and attempt.evidence_hash == evidence_hash
@@ -732,9 +882,22 @@ class SinkEffectLifecycle:
                 raise LandscapeRecordError(f"attempt cannot return from state {attempt.state!r}")
             if effect.generation != attempt.generation:
                 raise LandscapeRecordError("attempt result has stale generation")
-            returned = decode_sink_effect_returned_result(SinkEffectAttemptAction(attempt.action), evidence_json)
-            if attempt.member_ordinal is None and (type(returned) is SinkEffectCommitResult or type(returned) is SinkEffectReconcileResult):
-                self._require_partition_within_members(conn, optimistic.effect_id, returned)
+            if refused:
+                if attempt.action == SinkEffectAttemptAction.INSPECT.value:
+                    raise LandscapeRecordError("A limiter refusal requires a member commit or reconciliation")
+            else:
+                returned = decode_sink_effect_returned_result(SinkEffectAttemptAction(attempt.action), evidence_json)
+                if type(returned) is SinkEffectCommitResult and attempt.member_ordinal is not None:
+                    # A diversion can be a valid sink result despite an unsent provider request.
+                    failure = returned.member_limiter_refusal(attempt.member_ordinal)
+                    if failure is not None:
+                        if result.member_timing is None:
+                            raise LandscapeRecordError("A limiter diversion requires member transport measurements")
+                        error_json = canonical_json(result.member_timing.admission_failure(failure))
+                if attempt.member_ordinal is None and (
+                    type(returned) is SinkEffectCommitResult or type(returned) is SinkEffectReconcileResult
+                ):
+                    self._require_partition_within_members(conn, optimistic.effect_id, returned)
             timestamp = now()
             conn.execute(
                 sink_effect_attempts_table.update()
@@ -743,7 +906,7 @@ class SinkEffectLifecycle:
                     sink_effect_attempts_table.c.state == SinkEffectAttemptState.INTENT.value,
                 )
                 .values(
-                    state=SinkEffectAttemptState.RETURNED.value,
+                    state=state.value,
                     evidence_json=evidence_json,
                     evidence_hash=evidence_hash,
                     completed_at=timestamp,
@@ -754,11 +917,12 @@ class SinkEffectLifecycle:
                 conn,
                 operation_id=operation.operation_id,
                 call_type=self._call_type(attempt.call_kind),
-                status=CallStatus.SUCCESS,
+                status=CallStatus.ERROR if error_json is not None else CallStatus.SUCCESS,
                 request_hash=attempt.request_hash,
-                response_hash=evidence_hash,
-                error_json=None,
-                latency_ms=result.latency_ms,
+                response_hash=None if error_json is not None else evidence_hash,
+                error_json=error_json,
+                latency_ms=result.latency_ms if result.member_timing is None else result.member_timing.latency_ms,
+                limiter_wait_ms=None if result.member_timing is None else result.member_timing.limiter_wait_ms,
             )
             winner = conn.execute(
                 select(sink_effect_attempts_table).where(sink_effect_attempts_table.c.attempt_id == result.attempt_id)
@@ -875,6 +1039,7 @@ class SinkEffectLifecycle:
                     raise LandscapeRecordError("finalized member result descriptor is divergent")
                 if member.evidence_hash != evidence_hash:
                     raise LandscapeRecordError("finalized member result evidence is divergent")
+                require_sink_members_on(conn, run_id=effect.run_id, effect_id=effect.effect_id, ordinal=attempt.member_ordinal)
                 return
             disposition, reason_hash = self._member_result_disposition(result, member_ordinal=int(attempt.member_ordinal))
             values: dict[str, object] = {
@@ -885,7 +1050,7 @@ class SinkEffectLifecycle:
             }
             if reason_hash is not None:
                 values["reason_hash"] = reason_hash
-            conn.execute(
+            updated = conn.execute(
                 sink_effect_members_table.update()
                 .where(
                     sink_effect_members_table.c.effect_id == effect.effect_id,
@@ -894,6 +1059,9 @@ class SinkEffectLifecycle:
                 )
                 .values(**values)
             )
+            if updated.rowcount != 1:
+                raise LandscapeRecordError("sink effect member result was not recorded")
+            require_sink_members_on(conn, run_id=effect.run_id, effect_id=effect.effect_id, ordinal=attempt.member_ordinal)
 
     @staticmethod
     def _member_result_disposition(
@@ -941,11 +1109,16 @@ class SinkEffectLifecycle:
         coordination_token: CoordinationToken,
         cause: SinkEffectResponseLostCause = SinkEffectResponseLostCause.UNRECORDED,
         refusal_type: str | None = None,
+        member_timing: MemberCallTiming | None = None,
     ) -> SinkEffectAttempt:
         _require_hash(attempt_id, "attempt_id")
         if recovery_lease is not None and type(recovery_lease) is not SinkEffectLease:
             raise TypeError("recovery_lease must be exact SinkEffectLease or None")
-        evidence = response_lost_evidence(cause, refusal_type)
+        if member_timing is not None and type(member_timing) is not MemberCallTiming:
+            raise TypeError("member_timing must be exact MemberCallTiming or None")
+        if cause is SinkEffectResponseLostCause.NOT_SENT and (member_timing is None or not member_timing.nothing_was_sent):
+            raise ValueError("a write is recorded as not sent only when its client reported it")
+        evidence = response_lost_evidence(cause, refusal_type, () if member_timing is None else member_timing.statuses)
         evidence_json = canonical_json(evidence)
         evidence_hash = sha256(evidence_json.encode("utf-8")).hexdigest()
         with fenced_leader_transaction(
@@ -981,7 +1154,17 @@ class SinkEffectLifecycle:
                 return self._attempt_loader.load(attempt)
             if attempt.state != SinkEffectAttemptState.INTENT.value:
                 raise LandscapeRecordError(f"attempt cannot become response-lost from state {attempt.state!r}")
-            latency_ms = max(0.0, (timestamp - _utc(attempt.started_at)).total_seconds() * 1_000)
+            if member_timing is not None and (attempt.member_ordinal is None or recovery_lease is not None):
+                raise LandscapeRecordError("Transport measurements require a current member attempt")
+            limiter_wait_ms = None if member_timing is None else member_timing.limiter_wait_ms
+            duration_ms = (timestamp - _utc(attempt.started_at)).total_seconds() * 1_000
+            latency_ms = max(0.0, duration_ms - (limiter_wait_ms if limiter_wait_ms is not None else 0.0))
+            call_latency_ms: float | None = latency_ms
+            if member_timing is not None:
+                call_latency_ms = member_timing.latency_ms
+            elif attempt.member_ordinal is not None and attempt.call_kind == CallType.HTTP.value:
+                # A recovered intent spans downtime. Only the lost worker could measure the send.
+                call_latency_ms = None
             conn.execute(
                 sink_effect_attempts_table.update()
                 .where(
@@ -1004,7 +1187,8 @@ class SinkEffectLifecycle:
                 request_hash=attempt.request_hash,
                 response_hash=None,
                 error_json=evidence_json,
-                latency_ms=latency_ms,
+                latency_ms=call_latency_ms,
+                limiter_wait_ms=limiter_wait_ms,
             )
             winner = conn.execute(select(sink_effect_attempts_table).where(sink_effect_attempts_table.c.attempt_id == attempt_id)).one()
             return self._attempt_loader.load(winner)
@@ -1093,8 +1277,18 @@ class SinkEffectLifecycle:
         request_hash: str,
         response_hash: str | None,
         error_json: str | None,
-        latency_ms: float,
+        latency_ms: float | None,
+        limiter_wait_ms: float | None,
     ) -> None:
+        validate_call_admission_outcome(
+            call_type=call_type,
+            status=status,
+            error_data=decode_call_error(error_json),
+            latency_ms=latency_ms,
+            limiter_wait_ms=limiter_wait_ms,
+            has_response=response_hash is not None,
+            has_provider_usage=False,
+        )
         current = conn.scalar(select(func.max(calls_table.c.call_index)).where(calls_table.c.operation_id == operation_id))
         call_index = 0 if current is None else int(current) + 1
         call_id = stable_hash({"call_index": call_index, "operation_id": operation_id, "schema": "sink-effect-call-v1"})
@@ -1113,6 +1307,7 @@ class SinkEffectLifecycle:
                 approved_prompt_artifact_hash=None,
                 error_json=error_json,
                 latency_ms=latency_ms,
+                limiter_wait_ms=limiter_wait_ms,
                 created_at=now(),
             )
         )
@@ -1147,5 +1342,6 @@ __all__ = [
     "SinkEffectAttemptResult",
     "SinkEffectLease",
     "SinkEffectLifecycle",
+    "error_answers",
     "response_lost_evidence",
 ]

@@ -64,6 +64,9 @@ class _CollectorOnlyProcessor:
     def has_blocked_barrier_work(self) -> bool:
         return self.blocked_rows > 0
 
+    def owes_escalation(self) -> bool:
+        return False
+
     def get_aggregation_buffer_count(self, node_id: Any) -> int:
         raise AssertionError("no aggregation in a collector-only pipeline")
 
@@ -77,6 +80,7 @@ def _run(processor: _CollectorOnlyProcessor) -> None:
         pending_tokens={},
         coalesce_executor=None,
         coalesce_node_map={},
+        check_coordination_latch=None,
     )
 
 
@@ -95,6 +99,34 @@ def test_flush_loop_raises_on_nonconverging_collector_holds_naming_the_buffered_
     ):
         _run(processor)
     assert processor.intake_calls == 4
+
+
+class _FailureOwedAfterFinalIntakeProcessor(_CollectorOnlyProcessor):
+    """No BLOCKED holds at any point. Nothing is owed when the forced flushes
+    are decided; the collector's final intake then fails a group whose verdict
+    the next intake pass carries to its enclosing closer."""
+
+    def __init__(self) -> None:
+        super().__init__(collector_executor=_CollectorExecutorDouble(buffered=0), blocked_rows=0, resolved_per_intake=0)
+        self.owed = False
+
+    def run_barrier_intake(self, ctx: Any) -> list[Any]:
+        super().run_barrier_intake(ctx)
+        # The second intake is the collector's final one; the third carries what it left owed.
+        self.owed = self.intake_calls == 2
+        return []
+
+    def owes_escalation(self) -> bool:
+        return self.owed
+
+
+def test_flush_loop_does_not_exit_while_a_failure_is_owed_after_the_final_intake() -> None:
+    processor = _FailureOwedAfterFinalIntakeProcessor()
+    _run(processor)
+    # The round that left a failure owed is followed by a full round: its
+    # intake carries the failure, then the final intake finds nothing owed.
+    assert processor.intake_calls == 4
+    assert processor.owed is False
 
 
 def test_pipeline_with_no_barriers_at_all_still_early_returns() -> None:

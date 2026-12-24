@@ -37,7 +37,6 @@ CredentialScanSurface = Literal[
     "composer_provider_thinking",
     "composer_read_attachment",
     "composer_recovery_reply",
-    "composer_recovery_request",
     "composer_source_inspection",
     "composer_tool_arguments",
     "composer_tool_batch",
@@ -92,7 +91,7 @@ def scan_best_effort(
     traverse is not a match: the value goes through, and the skip is counted
     by surface and reason. Everything after a limit goes unscanned.
     """
-    finding = find_credential_material(value, policy, purpose="admission")
+    finding = find_credential_material(value, policy)
     if finding is None:
         return None
     if is_credential_match(finding):

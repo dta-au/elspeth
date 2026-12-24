@@ -18,7 +18,7 @@ from elspeth.contracts import (
 )
 from elspeth.contracts.audit import TokenRef
 from elspeth.contracts.call_data import CallPayload
-from elspeth.contracts.errors import ContractViolation, TransformErrorReason
+from elspeth.contracts.errors import ContractViolation, RecordedReason, TransformErrorReason
 from elspeth.contracts.schema_contract import SchemaContract
 from elspeth.contracts.token_usage import UNKNOWN_TOKEN_USAGE, TokenUsage
 from elspeth.core.landscape.data_flow_repository import DataFlowRepository
@@ -71,6 +71,7 @@ class PluginAuditWriterAdapter:
         error: CallPayload | None = None,
         latency_ms: float | None = None,
         *,
+        limiter_wait_ms: float | None = None,
         member_token: WorkerMembershipToken,
         work_item: TokenWorkItem,
         request_ref: str | None = None,
@@ -89,7 +90,8 @@ class PluginAuditWriterAdapter:
             request_data,
             response_data,
             error,
-            latency_ms,
+            latency_ms=latency_ms,
+            limiter_wait_ms=limiter_wait_ms,
             member_token=member_token,
             work_item=work_item,
             request_ref=request_ref,
@@ -111,6 +113,7 @@ class PluginAuditWriterAdapter:
         error: CallPayload | None = None,
         latency_ms: float | None = None,
         *,
+        limiter_wait_ms: float | None = None,
         coordination_token: CoordinationToken,
         call_index: int | None = None,
         request_ref: str | None = None,
@@ -128,7 +131,8 @@ class PluginAuditWriterAdapter:
             request_data,
             response_data,
             error,
-            latency_ms,
+            latency_ms=latency_ms,
+            limiter_wait_ms=limiter_wait_ms,
             coordination_token=coordination_token,
             call_index=call_index,
             request_ref=request_ref,
@@ -212,6 +216,7 @@ class PluginAuditWriterAdapter:
         error_details: TransformErrorReason,
         destination: str,
         *,
+        recorded_reason: RecordedReason | None = None,
         member_token: WorkerMembershipToken,
         work_item: TokenWorkItem,
     ) -> str:
@@ -221,6 +226,7 @@ class PluginAuditWriterAdapter:
             row_data,
             error_details,
             destination,
+            recorded_reason=recorded_reason,
             member_token=member_token,
             work_item=work_item,
         )

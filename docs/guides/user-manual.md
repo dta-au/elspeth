@@ -23,7 +23,7 @@ building and running auditable pipelines.
 
 ### Installation
 
-Install Python 3.14 or newer and `uv`, then synchronize the locked source
+Install Python 3.14 and `uv`, then synchronize the locked source
 checkout:
 
 ```bash
@@ -76,7 +76,8 @@ Options:
 | `validate` | Validate configuration without running |
 | `explain` | Explain lineage for a row or token |
 | `plugins list` | List available plugins |
-| `purge` | Delete old payloads to free storage |
+| `--managed purge` | Preview or retire eligible payloads on an enrolled local deployment |
+| `--managed reconcile-payloads` | Report, and with `--delete` remove, payload files that no ledger record accounts for |
 | `resume` | Resume a failed run from checkpoint |
 | `export-resume` | Resume a finalized run's unfinished audit export |
 | `audit-export verify` | Verify a bounded private snapshot of a delivered JSON file or portable CSV bundle without its Landscape database, and report its artifact digest |
@@ -150,6 +151,40 @@ trail later, use `--format json` — the `run_completed` and `execution_result`
 events both carry `run_id` — or query the most recent run with
 `elspeth explain --run latest`.
 
+### Errors in JSON Mode
+
+`run`, `resume`, `export-resume`, `abandon` and `join` take `--format json`.
+Standard output then carries only the result document or event stream. Error
+events go to stderr, one JSON object per line, and share that stream with
+diagnostics. Read stderr line by line:
+
+- An **error event** is a line with a JSON object that has `event` and no
+  `level`. One failure can write more than one, such as `phase_error` and then
+  `error` from `run`.
+- A **log record** is a JSON object with `event`, `level` and `timestamp`. It
+  can come before or after an error event.
+- **Skip every other line.** Console telemetry has its own format, and a
+  library or Python itself can write a warning as text.
+
+```bash
+elspeth run --settings settings.yaml --execute --format json 2>run.err
+jq -cR 'fromjson? | objects | select(has("event") and (has("level") | not))' run.err
+```
+
+A failure found before the work starts, such as a missing settings file or an
+invalid setting, is still reported as text with a nonzero exit code and no
+error event. So is `run --format json` without `--execute` or with
+`--dry-run`: it checks the configuration, runs nothing and exits with code 1.
+
+Once a run has started, a write that finds the audit database locked waits for
+up to 80 seconds. The command logs that it is waiting: as a text line in
+console mode, and as a log record with `"level": "warning"` in JSON mode. See
+[Resume a failed run](../runbooks/resume-failed-run.md). The start of `run`
+waits a shorter time and logs nothing. If the database stays locked, the
+command exits with code 1 and a payload database error (the event
+`payload_error` in JSON mode). No row has been processed then; start the run
+again when the database is free.
+
 ### Exit Codes
 
 `elspeth run --execute` (and `elspeth resume --execute`) exit with the
@@ -166,7 +201,10 @@ result:
 
 Rows a source drops via a configured `on_validation_failure: discard` never
 enter the pipeline: the validation error is still recorded in the audit
-trail, but the run exits `0` when every ingested row succeeds. A transform's
+trail, but the run exits `0` when every ingested row succeeds. The web shows
+such rows as rejected by the source. A rejected row that the source sends to an
+output did enter the run: it counts as failed and quarantined wherever it ends,
+also when that output refuses it and it is discarded there. A transform's
 `on_error: discard` is different — the dropped row is recorded as a
 quarantined outcome, so the run reports completed-with-failures (exit `1`).
 
@@ -318,23 +356,12 @@ terminals or CI, prefer `--no-tui` or `--json`.
 
 ### Purge Old Payloads
 
-Over time, payload storage grows. Purge old data while preserving audit metadata:
-
-```bash
-# See what would be deleted (dry run)
-elspeth purge --dry-run --retention-days 90
-
-# Actually delete (with confirmation)
-elspeth purge --retention-days 90
-
-# Skip confirmation prompt
-elspeth purge --retention-days 90 --yes
-
-# Specify database and payload directory explicitly
-elspeth purge --database ./runs/audit.db --payload-dir ./runs/payloads --retention-days 30
-```
-
-**Note:** Purging deletes payload blobs but preserves hashes in the audit trail. You can still verify what data existed, you just can't retrieve the content.
+Cleanup is manual. Follow the [enrollment and purge runbook](../runbooks/database-maintenance.md#payload-retention)
+before first use. Stop all managed clients before SQLite preview, then run
+`elspeth --managed purge --settings settings.yaml --dry-run`. The default
+cutoff is 90 days. Finish exports before confirming removal. A marked run
+cannot resume, supply payloads for replay or verification, or restart its
+audit export. Check the audit before retrying partial work.
 
 ---
 
@@ -398,10 +425,15 @@ Output:
     Has barrier scalars: No
     Blocked barrier rows (journal): 0
     Scheduler work items (to re-drive): 55
+    Rows in work, waiting for resume: 55
 
   Dry run - use --execute to actually resume processing.
   Topology validation passed - checkpoint is compatible with current config.
 ```
+
+`Rows in work, waiting for resume` counts the rows that the run had taken
+from its sources and not finished. Rows that it had not read yet are not in
+this number.
 
 ### Execute Resume
 
@@ -416,9 +448,19 @@ Resume mode:
 
 - Uses stored row payloads and, when enabled and sealed, the source snapshot;
   it does not reload the original input file
-- Appends to existing output files (doesn't overwrite)
+- Writes each output in its configured `mode` and with its configured
+  `collision_policy`, and leaves the files a run without the interruption
+  would have left. With `mode: write` (the default) the rows are not added to
+  an earlier run's file; with `mode: append` they are
 - Continues from last successful checkpoint
 - Exits with the same [exit codes](#exit-codes) as `elspeth run --execute`
+
+A run that a web server started and that is still `running` belongs to the web
+service: a web server continues it, also after a restart. `elspeth resume
+--execute` refuses it with the reason `run_owned_by_admitting_service` and
+writes nothing. The dry run does not check this. To take such a run over, end
+it first with [`elspeth abandon`](#leaderless-runs-abandon), then resume it. A
+web run that is already `failed` or `interrupted` can be resumed directly.
 
 ### Leaderless Runs (`abandon`)
 
@@ -464,7 +506,8 @@ elspeth abandon run-abc123 --settings settings.yaml --database ./runs/audit.db -
 or is led by a live seat — a live-led run should be joined, not abandoned.
 When the dry run reports `Resumable: yes`, prefer `elspeth resume`; abandoning
 a resumable run finalizes it as `interrupted` without abandoning any token,
-and it stays resumable.
+and it stays resumable. A `running` run that a web server started is the
+exception: `elspeth resume` refuses it until it is abandoned.
 
 ---
 
@@ -826,7 +869,7 @@ What Composer will not do:
   so is a copy, in a forked session, of a file the LLM created.
 - **Use `default_content`.** A fallback value for rows that match no entry is
   not available in Composer. Ask for unmatched rows to fail and go to an error
-  output (`on_miss: fail`, the default) or to carry a null (`on_miss: null`).
+  output (`on_miss: fail`, the default) or to carry a null (`on_miss: "null"`, quoted).
 - **Import literal content.** **Import YAML** refuses a `file_inject` node
   whose `content` is written out as text, or that sets `default_content`. The
   message names the node and the option. Remove that option from the YAML,

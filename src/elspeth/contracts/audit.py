@@ -8,14 +8,18 @@ Per the three-tier trust model (docs/guides/data-trust-and-error-handling.md
 garbage from it, something catastrophic happened - crash immediately.
 """
 
+import math
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import TYPE_CHECKING, Any, ClassVar, Literal, TypedDict
+from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, Self, TypedDict
+
+from pydantic import JsonValue
 
 from elspeth.contracts.freeze import freeze_fields, require_int
 from elspeth.contracts.identity import LineageFrame
+from elspeth.contracts.rate_limit import RateLimitPolicy
 
 if TYPE_CHECKING:
     pass  # Placeholder for future type-only imports
@@ -38,6 +42,7 @@ from elspeth.contracts.enums import (
     TerminalPath,
     TriggerType,
 )
+from elspeth.contracts.results import require_recorded_database_location
 from elspeth.contracts.sink_effects import (
     AuditExportFormat,
     AuditExportSigningMode,
@@ -140,6 +145,7 @@ class Run:
     started_at: datetime
     config_hash: str
     settings_json: str
+    rate_limit_policy_json: str = field(kw_only=True)
     canonical_version: str
     status: RunStatus  # Strict: enum only
     run_mode: RunMode = RunMode.LIVE
@@ -157,6 +163,7 @@ class Run:
 
     def __post_init__(self) -> None:
         """Validate enum fields - Tier 1 crash on invalid types."""
+        RateLimitPolicy.from_json(self.rate_limit_policy_json)
         require_int(self.llm_call_count, "llm_call_count", optional=True, min_value=0)
         _validate_enum(self.status, RunStatus, "status")
         _validate_enum(self.run_mode, RunMode, "run_mode")
@@ -285,6 +292,40 @@ class TokenParent:
 
 
 @dataclass(frozen=True, slots=True)
+class NodeAttempt:
+    """One attempt of a token at a node, with the attempt at which its claim began there.
+
+    A retry inside a claim keeps ``claim_first``. A claim that takes the token
+    up again, after a stop, a lost lease or the end of its worker, begins above
+    every attempt the token has recorded. So the attempts at a node that share
+    the highest ``claim_first`` are those of the last claim, and the earlier
+    ones were superseded.
+    """
+
+    number: int
+    claim_first: int
+
+    def __post_init__(self) -> None:
+        """Validate int fields - Tier 1 crash on invalid types."""
+        require_int(self.number, "attempt", min_value=0)
+        require_int(self.claim_first, "claim_first_attempt", min_value=0)
+        if self.claim_first > self.number:
+            raise ValueError(f"claim_first_attempt {self.claim_first} is above attempt {self.number}")
+
+    @classmethod
+    def begins_claim(cls, number: int) -> Self:
+        """The first attempt of a claim at a node."""
+        return cls(number=number, claim_first=number)
+
+    def raised_by(self, offset: int) -> Self:
+        """The same attempt, counted from ``offset``."""
+        return type(self)(number=self.number + offset, claim_first=self.claim_first + offset)
+
+
+FIRST_NODE_ATTEMPT: Final = NodeAttempt.begins_claim(0)
+
+
+@dataclass(frozen=True, slots=True)
 class NodeStateOpen:
     """A node state currently being processed.
 
@@ -299,6 +340,7 @@ class NodeStateOpen:
     node_id: str
     step_index: int
     attempt: int
+    claim_first_attempt: int
     status: Literal[NodeStateStatus.OPEN]
     input_hash: str
     started_at: datetime
@@ -307,7 +349,7 @@ class NodeStateOpen:
     def __post_init__(self) -> None:
         """Validate int fields - Tier 1 crash on invalid types."""
         require_int(self.step_index, "step_index", min_value=0)
-        require_int(self.attempt, "attempt", min_value=0)
+        NodeAttempt(number=self.attempt, claim_first=self.claim_first_attempt)
 
 
 @dataclass(frozen=True, slots=True)
@@ -328,6 +370,7 @@ class NodeStatePending:
     node_id: str
     step_index: int
     attempt: int
+    claim_first_attempt: int
     status: Literal[NodeStateStatus.PENDING]
     input_hash: str
     started_at: datetime
@@ -339,7 +382,7 @@ class NodeStatePending:
     def __post_init__(self) -> None:
         """Validate int fields - Tier 1 crash on invalid types."""
         require_int(self.step_index, "step_index", min_value=0)
-        require_int(self.attempt, "attempt", min_value=0)
+        NodeAttempt(number=self.attempt, claim_first=self.claim_first_attempt)
 
 
 @dataclass(frozen=True, slots=True)
@@ -357,6 +400,7 @@ class NodeStateCompleted:
     node_id: str
     step_index: int
     attempt: int
+    claim_first_attempt: int
     status: Literal[NodeStateStatus.COMPLETED]
     input_hash: str
     started_at: datetime
@@ -370,7 +414,7 @@ class NodeStateCompleted:
     def __post_init__(self) -> None:
         """Validate int fields - Tier 1 crash on invalid types."""
         require_int(self.step_index, "step_index", min_value=0)
-        require_int(self.attempt, "attempt", min_value=0)
+        NodeAttempt(number=self.attempt, claim_first=self.claim_first_attempt)
 
 
 @dataclass(frozen=True, slots=True)
@@ -388,6 +432,7 @@ class NodeStateFailed:
     node_id: str
     step_index: int
     attempt: int
+    claim_first_attempt: int
     status: Literal[NodeStateStatus.FAILED]
     input_hash: str
     started_at: datetime
@@ -401,7 +446,7 @@ class NodeStateFailed:
     def __post_init__(self) -> None:
         """Validate int fields - Tier 1 crash on invalid types."""
         require_int(self.step_index, "step_index", min_value=0)
-        require_int(self.attempt, "attempt", min_value=0)
+        NodeAttempt(number=self.attempt, claim_first=self.claim_first_attempt)
 
 
 # Discriminated union type
@@ -526,6 +571,125 @@ def validate_node_state_completion_fields(
             raise ValueError(message)
 
 
+def validate_limiter_wait_ms(value: float | None) -> None:
+    """Reject corrupt timing before a write and when loading a stored call."""
+    if value is not None and (type(value) is not float or not math.isfinite(value) or value < 0):
+        from elspeth.contracts.errors import AuditIntegrityError
+
+        raise AuditIntegrityError("limiter_wait_ms must be NULL or a finite non-negative float")
+
+
+def _unique_call_error_fields(pairs: list[tuple[str, JsonValue]]) -> dict[str, JsonValue]:
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError("Duplicate call error field")
+    return fields
+
+
+def decode_call_error(error_json: str | None) -> dict[str, JsonValue] | None:
+    """Decode the stored error once, without losing duplicate discriminators."""
+    if error_json is None:
+        return None
+    from elspeth.contracts.errors import AuditIntegrityError
+    from elspeth.contracts.hashing import canonical_json_loads
+
+    try:
+        data = canonical_json_loads(error_json, object_pairs_hook=_unique_call_error_fields)
+    except (TypeError, ValueError, RecursionError) as exc:
+        raise AuditIntegrityError("Stored call error evidence is malformed") from exc
+    if type(data) is not dict:
+        raise AuditIntegrityError("Stored call error evidence is not an object")
+    return data
+
+
+def call_has_limiter_outcome(error_data: Mapping[str, JsonValue] | None) -> bool:
+    """Distinguish a queued interruption from an interrupted provider send."""
+    if error_data is None or "type" not in error_data:
+        return False
+    kind = error_data["type"]
+    return kind in ("LimiterWaitExceeded", "LimiterRetryNotSent") or (
+        kind == "InterruptedError" and "request_sent" in error_data and error_data["request_sent"] is not True
+    )
+
+
+def validate_call_admission_outcome(
+    *,
+    call_type: CallType,
+    status: CallStatus,
+    error_data: Mapping[str, JsonValue] | None,
+    latency_ms: float | None,
+    limiter_wait_ms: float | None,
+    has_response: bool,
+    has_provider_usage: bool,
+) -> bool:
+    """Check measurements against the recorded outcome. True means the entire call was unsent."""
+    validate_limiter_wait_ms(limiter_wait_ms)
+    if error_data is None or "type" not in error_data:
+        return False
+    from elspeth.contracts.errors import AuditIntegrityError, LimiterWaitExceeded
+    from elspeth.contracts.http_header_values import InvalidHTTPHeaderValue
+
+    if error_data["type"] in (InvalidHTTPHeaderValue.code, InvalidHTTPHeaderValue.__name__):
+        from elspeth.contracts.call_data import HTTPCallError, LLMCallError
+
+        # Configured headers can be checked before acquiring a permit. Final
+        # wire headers can also be refused after an entirely valid wait.
+        is_llm = call_type is CallType.LLM
+        expected = LLMCallError.invalid_header() if is_llm else HTTPCallError.invalid_header()
+        if (
+            status is not CallStatus.ERROR
+            or call_type not in (CallType.HTTP, CallType.HTTP_REDIRECT, CallType.LLM)
+            or latency_ms is not None
+            or has_response
+            or has_provider_usage
+            or error_data != expected.to_dict()
+            or error_data["request_sent"] is not False
+            or (is_llm and error_data["retryable"] is not False)
+        ):
+            raise AuditIntegrityError("Inconsistent header refusal evidence")
+        return True
+
+    header_retry = error_data["type"] == "HeaderRetryNotSent"
+    if not header_retry and not call_has_limiter_outcome(error_data):
+        return False
+    if status is not CallStatus.ERROR or (not header_retry and limiter_wait_ms is None) or has_provider_usage:
+        raise AuditIntegrityError("Inconsistent header or limiter outcome, usage or wait")
+    if header_retry or error_data["type"] == "LimiterRetryNotSent":
+        from elspeth.contracts.sink_effect_timing import validate_retry_not_sent
+
+        # Earlier throttled attempts were sent. Only the final retry was refused.
+        validate_retry_not_sent(error_data)
+        if (
+            call_type is not CallType.HTTP
+            or has_response
+            or type(latency_ms) is not float
+            or not math.isfinite(latency_ms)
+            or latency_ms < 0
+        ):
+            raise AuditIntegrityError("Inconsistent header or limiter retry measurements")
+        return False
+
+    # Textract retains local zero-attempt metadata on HTTP admission refusal.
+    may_have_local_metadata = call_type is CallType.HTTP and error_data["type"] == "LimiterWaitExceeded"
+    is_llm = call_type is CallType.LLM
+    if (
+        latency_ms is not None
+        or (not is_llm and call_type is not CallType.HTTP and call_type is not CallType.HTTP_REDIRECT)
+        or (has_response and not may_have_local_metadata)
+        or is_llm != ("retryable" in error_data)
+    ):
+        raise AuditIntegrityError("Inconsistent limiter no-send evidence")
+    if error_data["type"] == "InterruptedError":
+        from elspeth.contracts.call_data import HTTPCallError, LLMCallError
+
+        expected = LLMCallError.interrupted_before_send() if is_llm else HTTPCallError.interrupted_before_send()
+        if error_data["request_sent"] is not False or (is_llm and error_data["retryable"] is not False) or error_data != expected.to_dict():
+            raise AuditIntegrityError("Invalid limiter interruption evidence")
+    else:
+        LimiterWaitExceeded.from_audit_dict(error_data)
+    return True
+
+
 @dataclass(frozen=True, slots=True)
 class Call:
     """An external call made during node processing or operation.
@@ -554,6 +718,7 @@ class Call:
     source_call_id: str | None = None
     error_json: str | None = None
     latency_ms: float | None = None
+    limiter_wait_ms: float | None = field(default=None, kw_only=True)
     # Cross-DB hash anchor for LLM transforms downstream of an interpretation
     # event (Phase 5b Task 9 / Option A). Populated at execution time by the
     # LLM plugin when it reads ``options.approved_prompt_artifact_hash`` from
@@ -576,6 +741,21 @@ class Call:
         _validate_enum(self.call_type, CallType, "call_type")
         _validate_enum(self.status, CallStatus, "status")
         validate_approved_prompt_artifact_hash(self.call_type, self.approved_prompt_artifact_hash)
+        validate_call_admission_outcome(
+            call_type=self.call_type,
+            status=self.status,
+            error_data=decode_call_error(self.error_json),
+            latency_ms=self.latency_ms,
+            limiter_wait_ms=self.limiter_wait_ms,
+            has_response=self.response_hash is not None or self.response_ref is not None,
+            has_provider_usage=(
+                self.prompt_tokens is not None
+                or self.completion_tokens is not None
+                or self.cached_prompt_tokens is not None
+                or self.reasoning_tokens is not None
+                or self.returned_model is not None
+            ),
+        )
         require_int(self.prompt_tokens, "prompt_tokens", optional=True, min_value=0)
         require_int(self.completion_tokens, "completion_tokens", optional=True, min_value=0)
         require_int(self.cached_prompt_tokens, "cached_prompt_tokens", optional=True, min_value=0)
@@ -611,7 +791,6 @@ class SinkEffectStream:
     stream_id: str
     run_id: str
     sink_node_id: str
-    role: SinkEffectRole
     requested_target_hash: str
     resolved_target: str | None
     next_sequence: int
@@ -621,7 +800,6 @@ class SinkEffectStream:
 
     def __post_init__(self) -> None:
         _validate_hash(self.stream_id, "stream_id")
-        _validate_enum(self.role, SinkEffectRole, "role")
         _validate_hash(self.requested_target_hash, "requested_target_hash")
         require_int(self.next_sequence, "next_sequence", min_value=0)
         _validate_hash(self.tail_effect_id, "tail_effect_id", optional=True)
@@ -1044,6 +1222,30 @@ class SinkEffectAttempt:
                 or self.evidence_hash is not None
             ):
                 raise ValueError("intent attempts cannot contain completion evidence")
+        elif self.state is SinkEffectAttemptState.ERROR:
+            from elspeth.contracts.errors import AuditIntegrityError
+            from elspeth.contracts.hashing import canonical_json, stable_hash
+            from elspeth.contracts.sink_effect_timing import validate_member_no_send, validate_retry_not_sent
+
+            if (
+                self.completed_at is None
+                or self.evidence_json is None
+                or self.call_kind != CallType.HTTP.value
+                or self.member_ordinal is None
+                or self.action is SinkEffectAttemptAction.INSPECT
+            ):
+                raise AuditIntegrityError("Invalid member no-send outcome")
+            data = decode_call_error(self.evidence_json)
+            if data is None:
+                raise AuditIntegrityError("Invalid member no-send evidence")
+            if self.latency_ms is None:
+                validate_member_no_send(data)
+            else:
+                if type(self.latency_ms) is not float or not math.isfinite(self.latency_ms):
+                    raise AuditIntegrityError("Invalid member retry latency")
+                validate_retry_not_sent(data)
+            if self.evidence_json != canonical_json(data) or self.evidence_hash != stable_hash(data):
+                raise AuditIntegrityError("Divergent member no-send evidence")
         elif self.completed_at is None or self.latency_ms is None:
             raise ValueError("closed attempts require completed_at and latency_ms")
         if (self.evidence_json is None) != (self.evidence_hash is None):
@@ -1072,6 +1274,7 @@ class Artifact:
         """Validate exclusive producer linkage and publication evidence."""
         if (self.produced_by_state_id is None) == (self.sink_effect_id is None):
             raise ValueError("Artifact requires exactly one producer link")
+        require_recorded_database_location(self.artifact_type, self.path_or_uri)
         require_int(self.size_bytes, "size_bytes", min_value=0)
         if type(self.publication_performed) is not bool:
             raise TypeError("publication_performed must be bool")

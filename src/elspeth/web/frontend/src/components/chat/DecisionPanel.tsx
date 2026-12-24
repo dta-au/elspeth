@@ -49,11 +49,14 @@
 import { type JSX, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 
 import { Button } from "@/components/ui";
+import { isMessageTooLong, SUGGESTION_TOO_LONG } from "@/lib/messageLength";
+import { applySuggestionPrompt } from "@/lib/suggestionPrompts";
 import { humaniseValidationSuggestion } from "@/lib/validationHumaniser";
 import type { CompositionProposal, ValidationEntryDTO } from "@/types/index";
 
 import { ConfirmDialog } from "@/components/common/ConfirmDialog";
 import { actionableProposals } from "./actionableProposals";
+import { MessageLengthNotice } from "./MessageLengthNotice";
 import { proposalEffectLabel } from "./proposalEffectLabel";
 import type { BlockedVerb, DecisionRow } from "./decisionPanelRows";
 
@@ -385,6 +388,8 @@ function SuggestionItem({
 }: SuggestionItemProps): JSX.Element {
   const finding = humaniseValidationSuggestion(suggestion, phraseFor, stepLabelFor);
   const phrase = phraseFor(suggestion.component);
+  const prompt = applySuggestionPrompt(suggestion);
+  const tooLong = isMessageTooLong(prompt);
   return (
     <>
       <span className="decision-panel-item-text">
@@ -395,16 +400,17 @@ function SuggestionItem({
         compact
         variant={prominent ? "primary" : "secondary"}
         className="decision-panel-apply-btn"
-        disabled={applyDisabled}
+        disabled={applyDisabled || tooLong}
         title={gateReason ?? undefined}
         aria-label={`Apply optional suggestion: ${phrase}: ${finding.headline}`}
         onClick={() => {
-          if (applyDisabled) return;
+          if (applyDisabled || tooLong) return;
           onApply(suggestion);
         }}
       >
         {applying ? "Applying..." : "Apply"}
       </Button>}
+      {onApply !== undefined && tooLong && <MessageLengthNotice text={prompt} advice={SUGGESTION_TOO_LONG} />}
     </>
   );
 }

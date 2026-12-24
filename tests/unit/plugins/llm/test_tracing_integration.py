@@ -20,10 +20,12 @@ from uuid import uuid4
 
 import pytest
 
+from elspeth.contracts.completion_verdict import CompletionCheck
 from elspeth.contracts.coordination import CoordinationToken
 from elspeth.contracts.identity import TokenInfo
 from elspeth.contracts.plugin_context import PluginContext
 from elspeth.contracts.token_usage import TokenUsage
+from elspeth.plugins.infrastructure.clients.base import CallTiming
 from elspeth.plugins.transforms.llm.langfuse import ActiveLangfuseTracer, NoOpLangfuseTracer
 from elspeth.plugins.transforms.llm.provider import LLMAuditParent, LLMQueryResult
 from elspeth.plugins.transforms.llm.transform import LLMTransform
@@ -122,8 +124,13 @@ class _ErroringProvider:
         max_tokens: int | None,
         audit_parent: LLMAuditParent,
         response_format: dict[str, Any] | None = None,
+        completion_check: CompletionCheck | None = None,
+        timing: CallTiming | None = None,
     ) -> LLMQueryResult:
         del messages, model, temperature, max_tokens, audit_parent, response_format
+        if timing is not None:
+            timing.latency_ms = 9.25
+            timing.limiter_wait_ms = 1100.0
         raise self.error
 
     def runtime_preflight(self, *, coordination_token: CoordinationToken, operation_id: str, model: str, temperature: float | None) -> None:
@@ -426,6 +433,7 @@ class TestProcessRowErrorTracing:
         assert len(gen_record["updates"]) == 1
         assert gen_record["updates"][0]["level"] == "ERROR"
         assert "Content policy violation" in gen_record["updates"][0]["status_message"]
+        assert gen_record["updates"][0]["metadata"] == {"latency_ms": 9.25, "limiter_wait_ms": 1100.0}
 
     def test_process_row_records_error_trace_on_retryable_failure(self) -> None:
         """_process_row records Langfuse trace even for retryable errors before re-raising."""

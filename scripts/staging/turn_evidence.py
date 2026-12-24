@@ -213,19 +213,27 @@ def _end_review(record: object) -> JsonObject | None:
     return {key: safe_value(record[key]) if key in record else None for key in END_REVIEW_FIELDS}
 
 
-def _timed_invocation(entry: Mapping[str, Any]) -> tuple[JsonObject, tuple[datetime, datetime]] | None:
-    invocation = entry["invocation"] if "invocation" in entry else None
-    if type(invocation) is not dict or not {"tool_name", "started_at", "finished_at"} <= set(invocation):
-        return None
-    if invocation["started_at"] is None or invocation["finished_at"] is None:
-        return None
-    interval = (_instant(invocation["started_at"], "tool started_at"), _instant(invocation["finished_at"], "tool finished_at"))
+def _timed_invocation(entry: Mapping[str, Any], row: Mapping[str, Any]) -> tuple[JsonObject, tuple[datetime, datetime]]:
+    # Load Composer only for a claimed invocation. Primary rows have no such timing.
+    from elspeth.contracts.errors import AuditIntegrityError
+    from elspeth.web.composer.stored_tool_invocation import EarlierReleaseStoredToolInvocationError, ListedToolInvocation
+
+    try:
+        invocation = ListedToolInvocation.from_envelope(entry)
+    except (AuditIntegrityError, EarlierReleaseStoredToolInvocationError):
+        raise OperationFailed("Malformed listed tool invocation") from None
+    if len(row["tool_calls"]) != 1 or row.get("tool_call_id") != invocation.tool_call_id:
+        raise OperationFailed("Listed tool invocation does not identify a unique call on its row")
+    start = _instant(invocation.started_at, "tool started_at")
+    end = _instant(invocation.finished_at, "tool finished_at")
+    if start.tzinfo is None or end.tzinfo is None or end < start or invocation.latency_ms < 0:
+        raise OperationFailed("Invalid listed tool timing")
     record: JsonObject = {
-        "tool": safe_value(invocation["tool_name"]),
-        "status": safe_value(invocation["status"]) if "status" in invocation else None,
-        "latency_ms": invocation["latency_ms"] if "latency_ms" in invocation and type(invocation["latency_ms"]) is int else _ms(*interval),
+        "tool": safe_value(invocation.tool_name),
+        "status": safe_value(invocation.status.value),
+        "latency_ms": invocation.latency_ms,
     }
-    return record, interval
+    return record, (start, end)
 
 
 def _completion_tokens_by_model(calls: Sequence[Mapping[str, Any]]) -> dict[str, int]:
@@ -246,6 +254,8 @@ def turn_evidence(rows: Sequence[Mapping[str, Any]], operation_id: str, *, shed_
     end_reviews: list[JsonObject] = []
     tool_timings: list[JsonObject] = []
     tool_intervals: list[tuple[datetime, datetime]] = []
+    requested: dict[str, str] = {}
+    timed_ids: set[str] = set()
     tool_counts: dict[str, int] = {}
     tool_outcomes: dict[str, dict[str, int]] = {}
     for row in own:
@@ -260,12 +270,19 @@ def turn_evidence(rows: Sequence[Mapping[str, Any]], operation_id: str, *, shed_
                 if review is not None:
                     end_reviews.append(review)
             elif row["role"] == "tool" and kind == TOOL_INVOCATION_AUDIT:
-                timed = _timed_invocation(entry)
-                if timed is not None:
-                    tool_timings.append(timed[0])
-                    tool_intervals.append(timed[1])
+                timing, interval = _timed_invocation(entry, row)
+                call_id = row["tool_call_id"]
+                if call_id in timed_ids or call_id not in requested or timing["tool"] != requested[call_id]:
+                    raise OperationFailed("Listed timing does not match a unique assistant tool call")
+                timed_ids.add(call_id)
+                tool_timings.append(timing)
+                tool_intervals.append(interval)
             elif row["role"] == "assistant" and "function" in entry:
                 name = entry["function"]["name"]
+                call_id = entry.get("id")
+                if type(call_id) is not str or not call_id or call_id in requested:
+                    raise OperationFailed("Assistant tool call lacks a unique ID")
+                requested[call_id] = name
                 outcome = entry["outcome"] if "outcome" in entry and entry["outcome"] is not None else "unstamped"
                 tool_counts[name] = tool_counts[name] + 1 if name in tool_counts else 1
                 if name not in tool_outcomes:
@@ -285,7 +302,7 @@ def turn_evidence(rows: Sequence[Mapping[str, Any]], operation_id: str, *, shed_
         span = _ms(min(stamps), end)
     busy = busy_ms(intervals) if len(intervals) == len(calls) else None
     tool_total = sum(tool_counts.values())
-    tools_complete = len(tool_timings) == tool_total
+    tools_complete = timed_ids == requested.keys()
     outside: int | None = None
     if span is not None and busy is not None and tools_complete:
         occupied = busy_ms([*intervals, *tool_intervals])

@@ -31,7 +31,7 @@ from unittest.mock import patch
 
 import pytest
 from scripts.state_engine_profile_reporter import RuntimeProfileReporter
-from sqlalchemy import event, func, insert, select, update
+from sqlalchemy import delete, event, func, insert, select, update
 from sqlalchemy.engine import Connection
 from tests.fixtures.audit_hashing import fake_sha256
 from tests.fixtures.landscape import (
@@ -52,6 +52,7 @@ from elspeth.contracts.coordination import (
     CoordinationToken,
 )
 from elspeth.contracts.errors import RunMembershipLostError, SchedulerLeaseLostError
+from elspeth.contracts.rate_limit import NO_RATE_LIMIT_REGISTRY
 from elspeth.contracts.scheduler import SchedulerEventType, TokenWorkItem, TokenWorkStatus
 from elspeth.contracts.schema_contract import PipelineRow, SchemaContract
 from elspeth.core.landscape.database import LandscapeDB
@@ -98,6 +99,7 @@ def _seed(
                 started_at=now,
                 config_hash=fake_sha256("config"),
                 settings_json="{}",
+                rate_limit_policy_json=NO_RATE_LIMIT_REGISTRY.to_json(),
                 canonical_version="v1",
                 status="running",
                 openrouter_catalog_sha256="0" * 64,
@@ -132,6 +134,7 @@ def _seed(
                 worker_id=leader_id,
                 run_id=run_id,
                 role="leader",
+                entry_point="run",
                 status="active",
                 registered_at=now,
                 heartbeat_expires_at=now + timedelta(seconds=leader_window_seconds),
@@ -144,6 +147,7 @@ def _seed(
                     worker_id=worker_id,
                     run_id=run_id,
                     role="follower",
+                    entry_point="join",
                     status="active",
                     registered_at=now,
                     heartbeat_expires_at=worker_heartbeat_expires_at,
@@ -289,7 +293,7 @@ def _run_two_contenders(
             thread.start()
             started.append(thread)
             if leader_serialized and thread is threads[0]:
-                assert reached_update["first"].wait(timeout=10), "leader claimant never reached its CAS"
+                assert reached_update["first"].wait(timeout=10), f"leader claimant never reached its CAS: {outcomes!r}"
 
         if leader_serialized:
             state = _await_done_or_lock_wait(first_db, done=second_done, pid_holder=pids, pid_key="second", timeout=4)
@@ -665,16 +669,17 @@ def test_postgresql_heartbeat_cas_loss_after_strict_recovery_records_only_lease_
 
 @pytest.mark.timeout(120)
 def test_postgresql_transform_recovery_excludes_expiry_equality_then_rotates_once(postgres_url: str) -> None:
+    """The holder is a joined worker, which a takeover leaves in the run, so only the time ends its lease."""
     now = datetime(2026, 8, 12, 3, 0, tzinfo=UTC)
     run_id = "run-transform-recovery-boundary"
-    original_leader = "leader-transform-original"
+    holder = "worker-transform-holder"
     db = LandscapeDB.from_url(postgres_url)
-    original_token = _seed(
+    _seed(
         db.engine,
         run_id=run_id,
-        leader_id=original_leader,
-        worker_id=None,
-        worker_heartbeat_expires_at=None,
+        leader_id="leader-transform-original",
+        worker_id=holder,
+        worker_heartbeat_expires_at=now + timedelta(hours=1),
         now=now,
         leader_window_seconds=1,
     )
@@ -682,8 +687,8 @@ def test_postgresql_transform_recovery_excludes_expiry_equality_then_rotates_onc
     coord = RunCoordinationRepository(db.engine)
     original = _enqueue_ready_item(db.engine, run_id=run_id, token_id="tok-transform-recovery", now=now)
     claimed = repo.claim_ready(
-        member_token=member_token_for(db.engine, worker_id=original_token.worker_id, run_id=run_id),
-        lease_owner=original_token.worker_id,
+        member_token=member_token_for(db.engine, worker_id=holder, run_id=run_id),
+        lease_owner=holder,
         lease_seconds=10,
     )
     assert claimed is not None
@@ -754,8 +759,48 @@ def test_postgresql_transform_recovery_excludes_expiry_equality_then_rotates_onc
 
 
 @pytest.mark.timeout(120)
+def test_postgresql_takeover_ends_the_lease_of_the_former_leader_before_its_time(postgres_url: str) -> None:
+    run_id = "run-takeover-ends-lease"
+    db = LandscapeDB.from_url(postgres_url)
+    try:
+        former = _seed(
+            db.engine,
+            run_id=run_id,
+            leader_id="leader-former",
+            worker_id=None,
+            worker_heartbeat_expires_at=None,
+            now=datetime(2026, 8, 12, 3, 30, tzinfo=UTC),
+            leader_window_seconds=1,
+        )
+        repo = TokenSchedulerRepository(db.engine)
+        item = _enqueue_ready_item(db.engine, run_id=run_id, token_id="tok-takeover", now=landscape_database_now(db.engine))
+        claimed = repo.claim_ready(
+            member_token=member_token_for(db.engine, worker_id=former.worker_id, run_id=run_id),
+            lease_owner=former.worker_id,
+            lease_seconds=3600,
+        )
+        assert claimed is not None
+        successor = RunCoordinationRepository(db.engine).acquire_run_leadership(
+            run_id=run_id, worker_id="leader-next", window_seconds=WINDOW, entry_point="resume"
+        )
+        assert _work_item_row(db, run_id=run_id)["lease_expires_at"] > landscape_database_now(db.engine)
+
+        assert repo.recover_expired_leases(coordination_token=successor) == 1
+        recovered = _work_item_row(db, run_id=run_id)
+        assert recovered["work_item_id"] != item.work_item_id
+        assert (recovered["status"], recovered["attempt"], recovered["lease_owner"]) == (TokenWorkStatus.READY.value, 2, None)
+        assert _scheduler_event_types(db, run_id=run_id).count(SchedulerEventType.RECOVER_EXPIRED_LEASE.value) == 1
+        assert repo.recover_expired_leases(coordination_token=successor) == 0
+    finally:
+        db.close()
+
+
+@pytest.mark.timeout(120)
 def test_postgresql_sink_redrive_recovery_excludes_expiry_equality_and_preserves_bundle(postgres_url: str) -> None:
-    """TS-06 preserves a legal COALESCED bundle through claim and recovery."""
+    """TS-06 preserves a legal COALESCED bundle through claim and recovery.
+
+    The registration of the former leader is gone, so nothing says that it has left, and only the time ends its lease.
+    """
     now = datetime(2026, 8, 12, 4, 0, tzinfo=UTC)
     run_id = "run-sink-recovery-boundary"
     original_leader = "leader-sink-original"
@@ -827,6 +872,8 @@ def test_postgresql_sink_redrive_recovery_excludes_expiry_equality_and_preserves
         window_seconds=WINDOW,
         entry_point="resume",
     )
+    with db.write_connection() as conn:
+        conn.execute(delete(run_workers_table).where(run_workers_table.c.worker_id == original_leader))
     try:
         before_equality = capture_state_engine_image(db, run_id=run_id)
         fenced_from = landscape_database_now(db.engine)

@@ -42,3 +42,5 @@ sinks:
       format: jsonl
 landscape:
   url: sqlite:///examples/statistical_batch_plugins/runs/drift_compare.db
+payload_store:
+  base_path: examples/statistical_batch_plugins/runs/payloads/drift_compare

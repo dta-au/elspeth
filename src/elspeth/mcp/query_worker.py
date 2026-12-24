@@ -14,7 +14,7 @@ import sqlite3
 import struct
 import sys
 from contextlib import suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, BinaryIO
 
 from elspeth.mcp.query_protocol import (
@@ -40,8 +40,8 @@ if TYPE_CHECKING:
 class QueryRequest:
     """Child-owned parsed request; JSON parameters intentionally remain mutable."""
 
-    database_url: str
-    passphrase: str | None
+    database_url: str = field(repr=False)
+    passphrase: str | None = field(repr=False)
     sql: str
     params: dict[str, JsonValue] | None
     limit: int
@@ -244,6 +244,7 @@ def _run_query(stream: BinaryIO) -> bytes:
     # Deferred until after RLIMIT_AS, including parsing and driver imports.
     from sqlalchemy.exc import SQLAlchemyError
 
+    from elspeth.contracts.database_url import InvalidDatabaseURL
     from elspeth.contracts.errors import AuditIntegrityError
     from elspeth.core.landscape.database import LandscapeDB, SchemaCompatibilityError
     from elspeth.core.landscape.factory import RecorderFactory
@@ -273,7 +274,7 @@ def _run_query(stream: BinaryIO) -> bytes:
         return encode_frame(FrameKind.INTEGRITY)
     except SQLPolicyError:
         return encode_frame(FrameKind.POLICY)
-    except (SQLAlchemyError, SchemaCompatibilityError, native_error):
+    except (InvalidDatabaseURL, SQLAlchemyError, SchemaCompatibilityError, native_error):
         return encode_frame(FrameKind.DATABASE)
     except ValueError:
         return encode_frame(FrameKind.VALIDATION)

@@ -11,7 +11,7 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping, MutableMapping
 from dataclasses import dataclass
 from hashlib import sha256
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal, get_args
 from uuid import UUID
 
 from elspeth.contracts.blobs import ALLOWED_MIME_TYPES, BlobRecord
@@ -43,10 +43,14 @@ _PART_KEYS = {"text": {"kind", "text"}, "interpretation_ref": {"kind", "requirem
 _REQUIREMENT_SKELETON_KEYS = {"id", "event_id", "user_term"}
 
 
+PromptFileReviewHttpCode = Literal["prompt_file_review_stale", "prompt_file_approval_stale"]
+PROMPT_FILE_REVIEW_HTTP_CODES = frozenset(get_args(PromptFileReviewHttpCode))
+
+
 class PromptFileReviewStale(ValueError):
     """Current prompt bytes or binding differ from the reviewed evidence."""
 
-    error_code = "prompt_file_review_stale"
+    error_code: PromptFileReviewHttpCode = "prompt_file_review_stale"
 
     def __init__(self, *, node_id: str | None = None) -> None:
         self.node_id = node_id

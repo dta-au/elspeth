@@ -26,6 +26,7 @@ from elspeth.contracts.enums import (
     TerminalPath,
 )
 from elspeth.contracts.freeze import freeze_fields, require_bool, require_int
+from elspeth.contracts.rate_limit import NO_RATE_LIMIT_REGISTRY, RateLimitPolicy
 from elspeth.contracts.secret_scrub import scrub_text_for_audit
 from elspeth.contracts.token_usage import TokenUsage
 
@@ -608,16 +609,64 @@ class TokenCompleted(TelemetryEvent):
 
 
 @dataclass(frozen=True, slots=True)
+class ServiceRateLimitSummary:
+    name: str
+    requests_per_minute: int
+    limiter_wait_seconds: float | None
+
+
+@dataclass(frozen=True, slots=True)
+class RateLimitSummary:
+    """Bound both dimensions without abbreviating a name into another identity."""
+
+    MAX_SERVICES: ClassVar[int] = 16
+    MAX_NAME_CHARS: ClassVar[int] = 96
+
+    enabled: bool
+    default_requests_per_minute: int
+    default_limiter_wait_seconds: float | None
+    service_count: int
+    services: tuple[ServiceRateLimitSummary, ...]
+    truncated: bool
+
+    def __post_init__(self) -> None:
+        require_int(self.service_count, "service_count", min_value=len(self.services))
+        if len(self.services) > self.MAX_SERVICES or any(len(service.name) > self.MAX_NAME_CHARS for service in self.services):
+            raise ValueError("Rate limit summary exceeds the service or name bound")
+        if self.truncated is not (self.service_count > len(self.services)):
+            raise ValueError("Rate limit summary truncation disagrees with service count")
+
+    @classmethod
+    def from_policy(cls, policy: RateLimitPolicy) -> "RateLimitSummary":
+        services = tuple(
+            ServiceRateLimitSummary(entry.name, entry.requests_per_minute, entry.limiter_wait_seconds)
+            for entry in policy.services[: cls.MAX_SERVICES]
+            if len(entry.name) <= cls.MAX_NAME_CHARS
+        )
+        count = len(policy.services)
+        return cls(
+            enabled=policy.enabled,
+            default_requests_per_minute=policy.default_requests_per_minute,
+            default_limiter_wait_seconds=policy.default_limiter_wait_seconds,
+            service_count=count,
+            services=services,
+            truncated=count != len(services),
+        )
+
+
+@dataclass(frozen=True, slots=True)
 class RunStarted(TelemetryEvent):
     """Emitted when a pipeline run begins.
 
     Attributes:
         config_hash: Hash of the pipeline configuration for change detection
         source_plugin: Name of the source plugin being used
+        rate_limit_policy: Bounded summary of the policy written to the run header
     """
 
     config_hash: str
     source_plugin: str
+    rate_limit_policy: RateLimitSummary = dataclasses.field(default_factory=lambda: RateLimitSummary.from_policy(NO_RATE_LIMIT_REGISTRY))
 
 
 @dataclass(frozen=True, slots=True)
@@ -731,7 +780,8 @@ class ExternalCallCompleted(TelemetryEvent):
         call_type: Type of external call (llm, http, sql, filesystem)
         provider: Service provider (e.g., "azure-openai", "anthropic")
         status: Call result (success, error)
-        latency_ms: Call duration in milliseconds, or None when unmeasured
+        latency_ms: Provider duration in milliseconds, or None when not measured
+        limiter_wait_ms: Acquisition duration in milliseconds, or None when no acquisition was measured
         request_hash: Hash of request payload for debugging (optional)
         response_hash: Hash of response payload for debugging (optional)
         request_payload: Full request data for observability (optional).
@@ -755,6 +805,7 @@ class ExternalCallCompleted(TelemetryEvent):
     request_payload: CallPayload | None = None
     response_payload: CallPayload | None = None
     token_usage: TokenUsage | None = None
+    limiter_wait_ms: float | None = None
 
     def __post_init__(self) -> None:
         """Validate XOR constraint.

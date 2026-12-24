@@ -1,5 +1,6 @@
 """Checkout refusal diagnostics through the SDK and durable JSONL audit."""
 
+import asyncio
 import json
 from dataclasses import replace
 from pathlib import Path
@@ -70,12 +71,16 @@ async def test_checkout_refusal_preserves_diagnostic_in_sdk_and_audit(tmp_path: 
     save_rows = [row for row in rows if row["tool_name"] == "save_session"]
     assert len(save_rows) == 1
     row = save_rows[0]
-    assert row["status"] == "success"
+    assert row["status"] == "failed"
     assert row["result_canonical"] == canonical_json(payload)
     assert row["result_hash"] == stable_hash(payload)
     assert row["error_class"] is None
     assert row["error_message"] is None
     assert row["version_before"] == row["version_after"] == (3 if active is not None else 1)
+    assert row["result_variant"] == row["display_result_variant"] == "completed"
+    (load_row,) = [item for item in rows if item["tool_name"] == "load_session"]
+    assert load_row["status"] == "success"
+    assert load_row["result_variant"] == load_row["display_result_variant"] == "completed"
     verify_events_sidecar_integrity(sidecar)
 
     # The refusal must leave checkout authority and in-memory state usable.
@@ -107,4 +112,30 @@ async def test_unexpected_save_failure_remains_plugin_crash(tmp_path: Path) -> N
     assert row["result_canonical"] is None
     assert row["result_hash"] is None
     assert row["version_after"] is None
+    assert "result_variant" not in row
+    assert row["display_result_variant"] == "substitution"
+    verify_events_sidecar_integrity(sidecar)
+
+
+@pytest.mark.asyncio
+async def test_cancelled_save_records_only_a_display_substitution(tmp_path: Path) -> None:
+    session_id = "aaaaaaaaaaaa"
+    SessionManager(tmp_path).save(session_id, _empty_state())
+    server = create_server(_mock_catalog(), tmp_path, runtime_preflight=None, runtime_preflight_settings_hash=None)
+    loaded = await _call(server, "load_session", session_id)
+    assert loaded.isError is False
+    with (
+        patch.object(SessionManager, "save_if_current", autospec=True, side_effect=asyncio.CancelledError()),
+        pytest.raises(asyncio.CancelledError),
+    ):
+        await _call(server, "save_session", session_id)
+    sidecar = events_sidecar_path(tmp_path, session_id)
+    _, row = [json.loads(line) for line in sidecar.read_text(encoding="utf-8").splitlines()]
+    assert row["tool_name"] == "save_session"
+    assert row["status"] == "cancelled"
+    assert row["result_canonical"] is None
+    assert row["result_hash"] is None
+    assert row["version_after"] is None
+    assert "result_variant" not in row
+    assert row["display_result_variant"] == "substitution"
     verify_events_sidecar_integrity(sidecar)

@@ -287,7 +287,7 @@ def test_agent_assistance_teaches_wiring_and_the_upload_rule() -> None:
 
     assert assistance is not None
     assert assistance.plugin_name == "file_inject"
-    hints = " ".join(assistance.composer_hints)
+    hints = " ".join(hint.text for hint in assistance.composer_hints)
     assert "mode: all writes every files entry onto every row" in hints
     assert "mode: select writes one entry" in hints
     assert "never inferred" in hints
@@ -306,9 +306,9 @@ def test_agent_assistance_teaches_wiring_and_the_upload_rule() -> None:
     assert "Do not use create_blob to supply file_inject content" in hints
     assert "do not write literal text into content" in hints
     # The composer refuses default_content, so no hint may offer it as a way to continue there.
-    assert "The composer does not accept default_content: use on_miss null or fail there" in hints
+    assert 'The composer does not accept default_content: use on_miss: "null" (that string) or on_miss: "fail" there' in hints
     assert "or default with default_content, to continue" not in hints
-    assert all(len(hint) <= 280 for hint in assistance.composer_hints)
+    assert all(len(hint.text) <= 280 for hint in assistance.composer_hints)
     assert FileInject.get_agent_assistance(issue_code="anything") is None
 
 

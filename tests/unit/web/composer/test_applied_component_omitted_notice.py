@@ -15,6 +15,9 @@ from typing import Any
 
 import pytest
 
+from elspeth.contracts.composer_result_origin import ToolResultVariant
+from elspeth.plugins.sinks.json_sink import JSONSink
+from elspeth.web.composer.hint_projection import project_wire_result
 from elspeth.web.composer.state import CompositionState, NodeSpec, OutputSpec, PipelineMetadata, SourceSpec
 from elspeth.web.composer.tools import ToolResult
 from tests.unit.web.composer.test_applied_component_echo import _run
@@ -94,7 +97,7 @@ def _resend_node() -> dict[str, Any]:
 
 
 def _notices(result: ToolResult) -> list[str]:
-    return [hint for hint in result.post_call_hints if _MARK in hint]
+    return [hint.text for hint in result.post_call_hints if _MARK in hint.text]
 
 
 def test_mutation_on_a_graph_without_an_exact_form_says_the_echo_is_omitted() -> None:
@@ -107,6 +110,21 @@ def test_mutation_on_a_graph_without_an_exact_form_says_the_echo_is_omitted() ->
     assert "omitted for this graph" in notice
     assert "get_pipeline_state" in notice
     assert len(notice) <= 160
+
+
+def test_output_patch_keeps_the_echo_notice_alongside_plugin_advice() -> None:
+    tool = "patch_output_options"
+    result = _run(tool, {"sink_name": "results", "patch": {"format": "json"}}, _state(named_upload=True))
+    assert result.success, [entry.message for entry in result.validation.errors]
+    assert result.applied_component is None
+    [advice] = JSONSink.get_post_call_hints(tool_name=tool, config_snapshot={"format": "json", "on_write_failure": "discard"})
+    assert advice in result.post_call_hints
+    [notice] = _notices(result)
+    payload: dict[str, Any] = result.to_dict()
+    offered = project_wire_result(payload, frozenset({"get_pipeline_state"}), tool, ToolResultVariant.COMPLETED)
+    without = project_wire_result(payload, frozenset(), tool, ToolResultVariant.COMPLETED)
+    assert offered["post_call_hints"] == [notice, advice.text]
+    assert without["post_call_hints"] == [advice.text]
 
 
 def test_mutation_on_a_single_source_graph_echoes_and_adds_no_line() -> None:

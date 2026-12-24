@@ -20,6 +20,7 @@ from tests.helpers.postgres_target import postgres_test_target
 from tests.integration.pipeline.quarantine_resume_matrix import (
     KINDS,
     scenario_crash_then_resume,
+    scenario_cut_resumes_then_resume,
     scenario_mid_ingest_death_is_refused_then_abandoned,
 )
 
@@ -51,6 +52,20 @@ def test_every_kind_resumes_after_process_death_past_publication_on_postgres(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, postgres_url: str, kind_name: str
 ) -> None:
     scenario_crash_then_resume(tmp_path, monkeypatch, kind_name=kind_name, window_name="W3", process_death=True, db_url=postgres_url)
+
+
+@pytest.mark.parametrize("process_death", [False, True], ids=["raise", "process_death"])
+def test_a_rejected_row_survives_two_cut_resumes_on_postgres(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, postgres_url: str, process_death: bool
+) -> None:
+    scenario_cut_resumes_then_resume(
+        tmp_path,
+        monkeypatch,
+        kind_name="json_type",
+        window_names=("W1", "W2", "W3"),
+        process_death=process_death,
+        db_url=postgres_url,
+    )
 
 
 @pytest.mark.parametrize("kind_name", ["json_type", "json_drift"])

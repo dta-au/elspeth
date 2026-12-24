@@ -12,6 +12,7 @@ from tests.fixtures.identities import ensure_test_identity
 
 from elspeth.contracts.blobs import blob_record_snapshot_hash
 from elspeth.contracts.blobs_inline import ResolvedBlobContent
+from elspeth.contracts.composer_effect_receipts import EffectArgumentsDigest, ProposalAcceptance, UserRequest
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.web.coordination.approval_authority import ApprovalBinding, ApprovalTransactionAuthority, RepositoryApprovalAuthority
 from elspeth.web.coordination.contracts import SessionOperationFenceLost, SessionOperationKind
@@ -359,7 +360,7 @@ def test_compose_prepares_durable_blob_replacement_intent(engine: Engine) -> Non
             staging_path=f"{expected.storage_path}.replacement-stage",
             backup_path=f"{expected.storage_path}.replacement-backup",
             max_storage_per_session=100,
-            accepting_proposal_id=None,
+            origin=UserRequest(),
         ),
     )
 
@@ -387,7 +388,7 @@ def test_non_proposal_blob_mutations_cannot_inherit_proposal_retention_exclusion
     replacement = replace(expected, size_bytes=7, content_hash="b" * 64)
     asserted_proposal_id = uuid4()
 
-    with pytest.raises(AuditIntegrityError, match="non-proposal blob replacement cannot exclude proposal retention"):
+    with pytest.raises(AuditIntegrityError, match="Blob effect origin does not have the required operation custody"):
         authority.mutate(
             context,
             lambda transaction: transaction.blobs.prepare_blob_replacement(
@@ -397,10 +398,10 @@ def test_non_proposal_blob_mutations_cannot_inherit_proposal_retention_exclusion
                 staging_path=f"{expected.storage_path}.replacement-stage",
                 backup_path=f"{expected.storage_path}.replacement-backup",
                 max_storage_per_session=100,
-                accepting_proposal_id=asserted_proposal_id,
+                origin=ProposalAcceptance(asserted_proposal_id),
             ),
         )
-    with pytest.raises(AuditIntegrityError, match="non-proposal blob deletion cannot exclude proposal retention"):
+    with pytest.raises(AuditIntegrityError, match="Blob effect origin does not have the required operation custody"):
         authority.mutate(
             context,
             lambda transaction: transaction.blobs.prepare_blob_deletion(
@@ -410,7 +411,7 @@ def test_non_proposal_blob_mutations_cannot_inherit_proposal_retention_exclusion
                 expected_file_present=True,
                 expected_file_size=expected.size_bytes,
                 expected_file_hash=expected.content_hash,
-                accepting_proposal_id=asserted_proposal_id,
+                origin=ProposalAcceptance(asserted_proposal_id),
             ),
         )
 
@@ -439,7 +440,7 @@ def test_blob_replacement_ledger_commits_exact_metadata_and_retires(engine: Engi
             staging_path=f"{expected.storage_path}.{replacement_id}.stage",
             backup_path=f"{expected.storage_path}.{replacement_id}.backup",
             max_storage_per_session=100,
-            accepting_proposal_id=None,
+            origin=UserRequest(),
         ),
     )
 
@@ -461,7 +462,8 @@ def test_blob_replacement_ledger_commits_exact_metadata_and_retires(engine: Engi
         lambda transaction: transaction.blobs.commit_blob_replacement(
             plan=staged,
             max_storage_per_session=100,
-            accepting_proposal_id=None,
+            origin=UserRequest(),
+            effect_arguments=EffectArgumentsDigest.empty(),
             on_metadata_commit=None,
         ),
     )
@@ -509,7 +511,7 @@ def test_blob_deletion_and_replacement_ledgers_exclude_each_other_and_invocation
             staging_path=f"{expected.storage_path}.{replacement_id}.stage",
             backup_path=f"{expected.storage_path}.{replacement_id}.backup",
             max_storage_per_session=100,
-            accepting_proposal_id=None,
+            origin=UserRequest(),
         ),
     )
     with pytest.raises(AuditIntegrityError, match="different blob replacement invocation"):
@@ -522,7 +524,7 @@ def test_blob_deletion_and_replacement_ledgers_exclude_each_other_and_invocation
                 staging_path=f"{expected.storage_path}.other.stage",
                 backup_path=f"{expected.storage_path}.other.backup",
                 max_storage_per_session=100,
-                accepting_proposal_id=None,
+                origin=UserRequest(),
             ),
         )
     with pytest.raises(AuditIntegrityError, match="replacement is in progress"):
@@ -535,7 +537,7 @@ def test_blob_deletion_and_replacement_ledgers_exclude_each_other_and_invocation
                 expected_file_present=True,
                 expected_file_size=expected.size_bytes,
                 expected_file_hash=expected.content_hash,
-                accepting_proposal_id=None,
+                origin=UserRequest(),
             ),
         )
     assert (
@@ -554,7 +556,7 @@ def test_blob_deletion_and_replacement_ledgers_exclude_each_other_and_invocation
             expected_file_present=True,
             expected_file_size=expected.size_bytes,
             expected_file_hash=expected.content_hash,
-            accepting_proposal_id=None,
+            origin=UserRequest(),
         ),
     )
     with pytest.raises(AuditIntegrityError, match="deletion is in progress"):
@@ -567,7 +569,7 @@ def test_blob_deletion_and_replacement_ledgers_exclude_each_other_and_invocation
                 staging_path=f"{expected.storage_path}.third.stage",
                 backup_path=f"{expected.storage_path}.third.backup",
                 max_storage_per_session=100,
-                accepting_proposal_id=None,
+                origin=UserRequest(),
             ),
         )
     assert (
@@ -601,7 +603,7 @@ def test_ready_blob_replacement_rejects_wrong_kind_and_quota_without_row_delta(e
                 staging_path=f"{expected.storage_path}.wrong-kind.stage",
                 backup_path=f"{expected.storage_path}.wrong-kind.backup",
                 max_storage_per_session=100,
-                accepting_proposal_id=None,
+                origin=UserRequest(),
             ),
         )
     authority.release(execute_context)
@@ -622,7 +624,7 @@ def test_ready_blob_replacement_rejects_wrong_kind_and_quota_without_row_delta(e
                 staging_path=f"{expected.storage_path}.quota.stage",
                 backup_path=f"{expected.storage_path}.quota.backup",
                 max_storage_per_session=6,
-                accepting_proposal_id=None,
+                origin=UserRequest(),
             ),
         )
     observed = authority.mutate(compose_context, lambda transaction: transaction.blobs.read_blob(blob_id=blob_id))

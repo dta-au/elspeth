@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 from elspeth.contracts.freeze import freeze_fields
@@ -21,6 +21,10 @@ class ToolProposalSummary:
 
     def __post_init__(self) -> None:
         freeze_fields(self, "affects", "arguments_redacted_json")
+
+    def with_notes(self, notes: tuple[str, ...]) -> ToolProposalSummary:
+        """State what the preview left unchecked, for the planner and whoever approves the call."""
+        return replace(self, summary=" ".join((self.summary, *notes))) if notes else self
 
 
 def _plural(count: int, singular: str) -> str:
@@ -95,13 +99,10 @@ def build_tool_proposal_summary(
     if tool_name == "change_substring":
         target = redacted_arguments.get("target")
         label = "selected prompt"
-        if isinstance(target, Mapping):
+        if isinstance(target, Mapping) and _string_argument(target, "kind") in ("node_option", "prompt_part"):
             node_id = _string_argument(target, "node_id")
-            blob_id = _string_argument(target, "blob_id")
             if node_id is not None:
                 label = f'node "{node_id}"'
-            elif blob_id is not None:
-                label = f'session file "{blob_id}"'
         edits = redacted_arguments.get("edits")
         count = len(edits) if isinstance(edits, list | tuple) else 0
         return ToolProposalSummary(

@@ -1,5 +1,7 @@
 import pytest
 
+from elspeth.web.composer.error_codes import REQUIRED_CONTROL_MODE_FACT as _MODE_FACT
+
 
 def test_profile_unavailable_finding_enumerates_available_aliases() -> None:
     """When operator profiles EXIST and the options simply failed to select
@@ -365,7 +367,7 @@ def test_textract_alias_as_literal_bucket_value_names_the_confusion() -> None:
     assert "profile" in finding.suggestion
 
 
-def test_plugin_policy_returns_typed_finding_for_malformed_rehydrated_source() -> None:
+def test_plugin_policy_returns_typed_finding_for_invalid_admitted_source_plugin_names() -> None:
     from typing import Any, cast
 
     from elspeth.web.catalog.protocol import CatalogService
@@ -373,21 +375,12 @@ def test_plugin_policy_returns_typed_finding_for_malformed_rehydrated_source() -
     from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
     from elspeth.web.plugin_policy.validation import validate_plugin_policy
 
-    malformed = SourceSpec(
-        plugin=[],  # type: ignore[arg-type]
-        on_success=[],  # type: ignore[arg-type]
-        options=[],  # type: ignore[arg-type]
-        on_validation_failure=[],  # type: ignore[arg-type]
-    )
-    state = CompositionState(
+    # These textual scalars are representable in a saved draft but are not
+    # valid plugin identifiers. They must reach the policy enablement check.
+    authored = CompositionState(
         sources={
-            "rows": SourceSpec(
-                plugin=[],  # type: ignore[arg-type]
-                on_success="unused",
-                options={},
-                on_validation_failure="discard",
-            ),
-            7: malformed,  # type: ignore[dict-item]
+            "rows": SourceSpec(plugin="", on_success="unused", options={}, on_validation_failure="discard"),
+            "7": SourceSpec(plugin="not a plugin id", on_success="unused", options={}, on_validation_failure="discard"),
         },
         nodes=(),
         edges=(),
@@ -395,6 +388,7 @@ def test_plugin_policy_returns_typed_finding_for_malformed_rehydrated_source() -
         metadata=PipelineMetadata(),
         version=1,
     )
+    state = CompositionState.from_dict(authored.to_dict())
     snapshot = PluginAvailabilitySnapshot.create(
         policy_hash="malformed-source-policy",
         principal_scope="local:test",
@@ -413,9 +407,9 @@ def test_plugin_policy_returns_typed_finding_for_malformed_rehydrated_source() -
         catalog=cast(CatalogService, cast(Any, object())),
     )
 
-    assert [(finding.component_id, finding.component_type, finding.stage) for finding in result.findings] == [
-        ("source:rows", "source", "plugin_enablement"),
-        ("source:<invalid>", "source", "plugin_enablement"),
+    assert [(finding.component_id, finding.component_type, finding.stage, finding.error_code) for finding in result.findings] == [
+        ("source:7", "source", "plugin_enablement", "plugin_unavailable"),
+        ("source:rows", "source", "plugin_enablement", "plugin_unavailable"),
     ]
 
 
@@ -514,17 +508,19 @@ def test_unprovable_input_without_dominating_control_does_not_claim_wiring_is_co
     assert "fields: 'all'" in finding.suggestion
 
 
-def test_error_route_coverage_message_routes_retention_to_the_operator() -> None:
-    """Retaining failed rows is real, but it is not an authoring change.
+def test_error_route_coverage_message_states_the_mode_is_an_operator_setting() -> None:
+    """Retaining failed rows is blocked by the mode, which the composer cannot change.
 
     ``on_error: <quarantine sink>`` builds and runs — only the *required*
-    control mode rejects it. Without naming the operator-side escape hatch the
-    author reads the requirement as a bug and re-attempts quarantine shapes.
+    control mode rejects it. The message states that fact so the author does
+    not read the requirement as a bug, and does not steer anyone towards a
+    particular mode or runtime.
     """
     message = _coverage_message("output_error_route_not_post_dominated", uncovered_stream="quarantine")
 
-    assert "operator decision" in message
-    assert "'recommend'" in message
+    assert message.endswith(_MODE_FACT)
+    assert "'recommend'" not in message
+    assert "CLI/batch" not in message
     assert "content hash" in message
 
 
@@ -581,7 +577,8 @@ def test_error_route_coverage_suggestion_names_the_on_error_repair() -> None:
 
     assert "on_error" in suggestion
     assert "'discard'" in suggestion
-    assert "'recommend'" in suggestion
+    assert suggestion.endswith(_MODE_FACT)
+    assert "'recommend'" not in suggestion
     # The error-route advice must never send the author upstream — that is
     # the input-domination repair, and the graph rejects a control on an
     # error branch.
@@ -600,7 +597,8 @@ def test_input_domination_coverage_suggestion_interposes_the_shield_upstream() -
 
     assert "upstream" in suggestion
     assert "Interpose" in suggestion
-    assert "'recommend'" in suggestion
+    assert suggestion.endswith(_MODE_FACT)
+    assert "'recommend'" not in suggestion
     assert "on_error" not in suggestion
     assert "'discard'" not in suggestion
 
@@ -610,7 +608,8 @@ def test_generic_output_coverage_suggestion_wires_the_control_before_sinks() -> 
 
     assert "every path" in suggestion
     assert "before any sink" in suggestion
-    assert "'recommend'" in suggestion
+    assert suggestion.endswith(_MODE_FACT)
+    assert "'recommend'" not in suggestion
     assert "on_error" not in suggestion
 
 
@@ -656,7 +655,8 @@ def test_scope_mismatch_suggestion_repairs_the_control_scope_not_the_wiring() ->
     assert "fields" in finding.suggestion
     assert "untrusted_prompt" in finding.suggestion
     assert "benign_label" in finding.suggestion
-    assert "'recommend'" in finding.suggestion
+    assert finding.suggestion.endswith(_MODE_FACT)
+    assert "'recommend'" not in finding.suggestion
 
 
 def _search_policy_context(*, secret_wiring_allowlist: tuple[str, ...] = ()) -> tuple[object, object, object]:

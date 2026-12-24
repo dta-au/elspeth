@@ -14,12 +14,13 @@ from sqlalchemy import delete, event, func, insert, select, update
 from sqlalchemy.pool import StaticPool
 
 from elspeth.contracts.composer_audit import ComposerToolStatus
+from elspeth.contracts.composer_effect_receipts import UserRequest
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.session_operation import SessionOperationKind
 from elspeth.core.canonical import canonical_json, stable_hash
 from elspeth.web.catalog.policy_view import PolicyCatalogView
-from elspeth.web.composer.audit import BufferingRecorder, begin_dispatch, finish_plugin_crash, finish_success
+from elspeth.web.composer.audit import BufferingRecorder, finish_plugin_crash, finish_success
 from elspeth.web.composer.authority_hashing import composer_authority_canonical_json, composer_authority_hash
 from elspeth.web.composer.pipeline_commit import (
     PipelineCommitConfig,
@@ -39,6 +40,7 @@ from elspeth.web.composer.pipeline_proposal import (
 from elspeth.web.composer.redaction import redact_tool_call_arguments, semantic_redacted_pipeline_arguments_hash
 from elspeth.web.composer.redaction_telemetry import NoopRedactionTelemetry
 from elspeth.web.composer.state import CompositionState, PipelineMetadata
+from elspeth.web.composer.stored_tool_invocation import EarlierReleaseStoredToolInvocationError
 from elspeth.web.dependencies import create_catalog_service
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
 from elspeth.web.sessions.engine import create_session_engine
@@ -64,7 +66,10 @@ from elspeth.web.sessions.schema import initialize_session_schema
 from elspeth.web.sessions.service import SessionServiceImpl
 from elspeth.web.sessions.telemetry import build_sessions_telemetry
 from tests.fixtures.identities import ensure_test_identity
+from tests.helpers.proposal_admission import admitted, stand_in_admission
 from tests.helpers.session_fences import acquire_operation_context, fenced_operation_context
+from tests.helpers.stage_entry import require_stage_entry
+from tests.helpers.tool_calls import begin_dispatch
 from tests.unit.web.sessions.session_test_authority import FencedSessionServiceHarness
 
 
@@ -278,7 +283,7 @@ async def _persist_dispatch(
         tool_call_id,
         "set_pipeline",
         _pipeline(),
-        version_before=0,
+        version_before=1,
         actor="user:alice",
     )
     invocation = finish_success(
@@ -294,7 +299,7 @@ async def _persist_dispatch(
         bindings = await _persist_tool_invocations(
             service,
             session_id,
-            (invocation,),
+            (admitted(invocation, session_id),),
             None,
             plugin_crash_pending=False,
             session_operation_context=compose_context,
@@ -313,7 +318,7 @@ async def _persist_failed_dispatch(
         tool_call_id,
         "set_pipeline",
         _pipeline(),
-        version_before=0,
+        version_before=1,
         actor="user:alice",
     )
     async with service._call_context(session_id, SessionOperationKind.COMPOSE) as compose_context:
@@ -764,11 +769,12 @@ async def test_settlement_rolls_back_state_event_and_status_when_interrupted_aft
     original = service._insert_composition_state
 
     def interrupt_after_insert(*args, **kwargs):
+        entered()
         original(*args, **kwargs)
         raise RuntimeError("settlement interruption")
 
     monkeypatch.setattr(service, "_insert_composition_state", interrupt_after_insert)
-    with pytest.raises(RuntimeError, match="settlement interruption"):
+    with require_stage_entry() as entered, pytest.raises(RuntimeError, match="settlement interruption"):
         await service.settle_pipeline_composition_proposal(
             session_id=session_id,
             proposal_id=row.id,
@@ -867,6 +873,7 @@ async def test_settlement_fails_closed_when_the_pending_cas_matches_no_row(
     original = service._insert_composition_state
 
     def terminalize_before_cas(conn, /, **kwargs):
+        entered()
         state_id = original(conn, **kwargs)
         # Same connection, so this lands inside the settling transaction and
         # is exactly what the CAS predicate exists to detect.
@@ -875,7 +882,7 @@ async def test_settlement_fails_closed_when_the_pending_cas_matches_no_row(
 
     monkeypatch.setattr(service, "_insert_composition_state", terminalize_before_cas)
 
-    with pytest.raises(AuditIntegrityError, match="pending"):
+    with require_stage_entry() as entered, pytest.raises(AuditIntegrityError, match="pending"):
         await service.settle_pipeline_composition_proposal(
             session_id=session_id,
             proposal_id=row.id,
@@ -953,8 +960,8 @@ async def test_settlement_rejects_concurrent_successes_for_same_proposal_call_id
     plan = _plan()
     row = await _create(service, session_id, plan)
     state_hash = _state_content_hash(_state_data())
-    first_audit = begin_dispatch(plan.tool_call_id, "set_pipeline", _pipeline(), version_before=0, actor="user:alice")
-    second_audit = begin_dispatch(plan.tool_call_id, "set_pipeline", _pipeline(), version_before=0, actor="user:alice")
+    first_audit = begin_dispatch(plan.tool_call_id, "set_pipeline", _pipeline(), version_before=1, actor="user:alice")
+    second_audit = begin_dispatch(plan.tool_call_id, "set_pipeline", _pipeline(), version_before=1, actor="user:alice")
     first = finish_success(
         first_audit,
         result_payload=_pipeline_dispatch_result(pipeline_content_hash=state_hash),
@@ -971,10 +978,20 @@ async def test_settlement_rejects_concurrent_successes_for_same_proposal_call_id
     async with service._call_context(session_id, SessionOperationKind.COMPOSE) as compose_context:
         persisted = await asyncio.gather(
             _persist_tool_invocations(
-                service, session_id, (first,), None, plugin_crash_pending=False, session_operation_context=compose_context
+                service,
+                session_id,
+                (admitted(first, session_id),),
+                None,
+                plugin_crash_pending=False,
+                session_operation_context=compose_context,
             ),
             _persist_tool_invocations(
-                service, session_id, (second,), None, plugin_crash_pending=False, session_operation_context=compose_context
+                service,
+                session_id,
+                (admitted(second, session_id),),
+                None,
+                plugin_crash_pending=False,
+                session_operation_context=compose_context,
             ),
         )
     binding = persisted[0][0]
@@ -1023,7 +1040,9 @@ async def test_pipeline_dispatch_recovery_rejects_noncanonical_json_representati
     assert type(invocation) is dict
     result_canonical = invocation["result_canonical"]
     assert type(result_canonical) is str
-    invocation["result_canonical"] = f" {result_canonical}"
+    noncanonical = f" {result_canonical}"
+    invocation["result_canonical"] = noncanonical
+    invocation["result_hash"] = hashlib.sha256(noncanonical.encode("utf-8")).hexdigest()
     _replace_audit_envelope(service, session_id, message_id, envelope)
     authority = await service.get_authoritative_pipeline_proposal(
         session_id=session_id,
@@ -1047,11 +1066,13 @@ async def test_pipeline_dispatch_recovery_rejects_duplicate_json_object_key(serv
     arguments_canonical = invocation["arguments_canonical"]
     assert type(arguments_canonical) is str
     assert arguments_canonical.count('"sources":{}') == 1
-    invocation["arguments_canonical"] = arguments_canonical.replace(
+    duplicate_key = arguments_canonical.replace(
         '"sources":{}',
         '"sources":{},"sources":{}',
         1,
     )
+    invocation["arguments_canonical"] = duplicate_key
+    invocation["arguments_hash"] = hashlib.sha256(duplicate_key.encode("utf-8")).hexdigest()
     _replace_audit_envelope(service, session_id, message_id, envelope)
     authority = await service.get_authoritative_pipeline_proposal(
         session_id=session_id,
@@ -1075,29 +1096,44 @@ def test_pipeline_dispatch_binding_round_trips_reserved_mapping(
 ) -> None:
     arguments_canonical = canonical_json(arguments)
     result_canonical = canonical_json({"success": True})
+    admission = stand_in_admission("set_pipeline", uuid4())
     assert '"__elspeth_canonical_type__":{"literal":true}' in arguments_canonical
     assert '"entries":[' not in arguments_canonical
     arguments_hash = hashlib.sha256(arguments_canonical.encode("utf-8")).hexdigest()
     authority_arguments_canonical = composer_authority_canonical_json(arguments)
     authority_arguments_hash = hashlib.sha256(authority_arguments_canonical.encode("utf-8")).hexdigest()
     result_hash = hashlib.sha256(result_canonical.encode("utf-8")).hexdigest()
-    envelope: dict[str, object] = {
-        "_kind": "audit",
-        "invocation": {
-            "tool_call_id": "reserved-mapping-call",
-            "tool_name": "set_pipeline",
-            "status": ComposerToolStatus.SUCCESS.value,
-            "arguments_canonical": arguments_canonical,
-            "arguments_hash": arguments_hash,
-            "authority_arguments_canonical": authority_arguments_canonical,
-            "authority_arguments_hash": authority_arguments_hash,
-            "result_canonical": result_canonical,
-            "result_hash": result_hash,
-        },
+    invocation: dict[str, object] = {
+        "admission_reference": admission.reference,
+        "tool_call_id": "reserved-mapping-call",
+        "tool_name": "set_pipeline",
+        "status": ComposerToolStatus.SUCCESS.value,
+        "version_before": 1,
+        "version_after": 2,
+        "arguments_canonical": arguments_canonical,
+        "arguments_hash": arguments_hash,
+        "authority_arguments_canonical": authority_arguments_canonical,
+        "authority_arguments_hash": authority_arguments_hash,
+        "result_canonical": result_canonical,
+        "result_hash": result_hash,
+        "result_variant": "completed",
+        "display_result_variant": "completed",
+        "error_class": None,
+        "error_message": None,
+        "started_at": "2026-05-04T00:00:00+00:00",
+        "finished_at": "2026-05-04T00:00:00+00:00",
+        "latency_ms": 0,
+        "actor": "test",
+        "cache_hit": False,
+        "error_category": None,
+        "strict_sent": None,
+        "wire_conformant": None,
     }
+    envelope = {"_kind": "audit", "invocation": invocation}
 
     binding = PipelineDispatchAuditBinding.from_persisted_envelope(envelope)
 
+    assert binding.admission_reference == admission.reference
     assert binding.tool_call_id == "reserved-mapping-call"
     assert binding.tool_name == "set_pipeline"
     assert binding.status is ComposerToolStatus.SUCCESS
@@ -1106,7 +1142,7 @@ def test_pipeline_dispatch_binding_round_trips_reserved_mapping(
     assert binding.result_hash == result_hash
 
 
-def test_pipeline_dispatch_binding_reads_pre_upgrade_stored_text() -> None:
+def test_pipeline_dispatch_binding_refuses_pre_upgrade_stored_text() -> None:
     arguments_canonical = (
         '{"__elspeth_canonical_type__":"mapping","entries":[{"key":"__elspeth_canonical_type__","value":{"literal":true}}]}'
     )
@@ -1118,6 +1154,8 @@ def test_pipeline_dispatch_binding_reads_pre_upgrade_stored_text() -> None:
             "tool_call_id": "stored-mapping-call",
             "tool_name": "set_pipeline",
             "status": ComposerToolStatus.SUCCESS.value,
+            "version_before": 1,
+            "version_after": 2,
             "arguments_canonical": arguments_canonical,
             "arguments_hash": pre_upgrade_hash,
             "authority_arguments_canonical": arguments_canonical,
@@ -1127,9 +1165,8 @@ def test_pipeline_dispatch_binding_reads_pre_upgrade_stored_text() -> None:
         },
     }
 
-    binding = PipelineDispatchAuditBinding.from_persisted_envelope(envelope)
-
-    assert binding.arguments_hash == pre_upgrade_hash
+    with pytest.raises(EarlierReleaseStoredToolInvocationError):
+        PipelineDispatchAuditBinding.from_persisted_envelope(envelope)
 
 
 def test_pre_upgrade_raw_reserved_mapping_hash_differs_from_stored_hash() -> None:
@@ -1164,6 +1201,7 @@ async def test_settlement_refuses_pre_upgrade_hash_for_reserved_mapping(service:
         status=ComposerToolStatus.SUCCESS,
         arguments_hash=pre_upgrade_hash,
         result_hash="a" * 64,
+        admission_reference="00000000-0000-4000-8000-000000000000",
     )
 
     with pytest.raises(AuditIntegrityError, match="arguments do not match"):
@@ -1565,8 +1603,9 @@ def test_dispatch_binding_is_closed_and_success_only() -> None:
         status=ComposerToolStatus.SUCCESS,
         arguments_hash="a" * 64,
         result_hash="b" * 64,
+        admission_reference="00000000-0000-4000-8000-000000000000",
     )
-    assert set(binding.to_dict()) == {"tool_call_id", "tool_name", "status", "arguments_hash", "result_hash"}
+    assert set(binding.to_dict()) == {"tool_call_id", "tool_name", "status", "arguments_hash", "result_hash", "admission_reference"}
     with pytest.raises((TypeError, ValueError, AuditIntegrityError)):
         PipelineDispatchAuditBinding(
             tool_call_id="call",
@@ -1574,6 +1613,7 @@ def test_dispatch_binding_is_closed_and_success_only() -> None:
             status=ComposerToolStatus.PLUGIN_CRASH,
             arguments_hash="a" * 64,
             result_hash="b" * 64,
+            admission_reference="00000000-0000-4000-8000-000000000000",
         )
 
 
@@ -1820,6 +1860,7 @@ async def test_prepare_pipeline_commit_bounds_owned_blob_source_db_without_block
             b"value\nreviewed\n",
             "text/csv",
             session_operation_context=create_context,
+            origin=UserRequest(),
         )
     source_options = {
         "schema": {"fields": ["value: str"], "mode": "flexible"},
@@ -2105,11 +2146,11 @@ async def test_prepare_pipeline_commit_uses_one_total_timeout_budget(
 
     from elspeth.web.composer.tools.sessions import build_set_pipeline_candidate as original_candidate
 
-    def slow_candidate(arguments, state, context):
+    def slow_candidate(arguments, state, context, *, admission):
         delayed_candidate_states.append(state)
         loop.call_soon_threadsafe(candidate_entered.set)
         assert release_candidate.wait(timeout=10), "candidate release watchdog expired"
-        return original_candidate(arguments, state, context)
+        return original_candidate(arguments, state, context, admission=admission)
 
     monkeypatch.setattr(policy, "validate_composition_state", slow_validate)
     monkeypatch.setattr("elspeth.web.composer.pipeline_commit.build_set_pipeline_candidate", slow_candidate)
@@ -2194,6 +2235,7 @@ async def test_pipeline_commit_preserves_accepted_proposal_transform_nodes(
             b"url\nhttps://example.gov.au/project-1.html\n",
             "text/csv",
             session_operation_context=create_context,
+            origin=UserRequest(),
         )
     source_options = {
         "schema": {"fields": ["url: str"], "mode": "flexible"},
@@ -2375,6 +2417,7 @@ async def test_prepare_pipeline_commit_detects_candidate_executor_mismatch_after
     original_execute = commit_module.execute_tool
 
     def mismatching_execute(*args, **kwargs):
+        entered()
         result = original_execute(*args, **kwargs)
         return replace(
             result,
@@ -2389,7 +2432,7 @@ async def test_prepare_pipeline_commit_detects_candidate_executor_mismatch_after
         )
 
     monkeypatch.setattr(commit_module, "execute_tool", mismatching_execute)
-    with pytest.raises(PipelineCommitMismatchError):
+    with require_stage_entry() as entered, pytest.raises(PipelineCommitMismatchError):
         async with acquire_operation_context(service, session_id, SessionOperationKind.PROPOSAL) as proposal_context:
             await prepare_pipeline_proposal_commit(
                 authority=authority,
@@ -2458,11 +2501,12 @@ async def test_owned_pipeline_executor_mismatch_binds_hash_and_supports_recovery
     original_execute = commit_module.execute_tool
 
     def mismatching_execute(*args, **kwargs):
+        entered()
         result = original_execute(*args, **kwargs)
         return replace(result, updated_state=replace(result.updated_state, metadata=PipelineMetadata(name="mismatch")))
 
     monkeypatch.setattr(commit_module, "execute_tool", mismatching_execute)
-    with pytest.raises(PipelineCommitMismatchError) as exc_info:
+    with require_stage_entry() as entered, pytest.raises(PipelineCommitMismatchError) as exc_info:
         async with acquire_operation_context(service, session_id, SessionOperationKind.PROPOSAL) as proposal_context:
             await prepare_pipeline_proposal_commit(
                 authority=authority,
@@ -2558,7 +2602,7 @@ async def _create_sparse_presence_dispatch(service: SessionServiceImpl, *, expli
         composer_provider="provider",
     )
     invocation = finish_success(
-        begin_dispatch(plan.tool_call_id, "set_pipeline", pipeline, version_before=0, actor="user:alice"),
+        begin_dispatch(plan.tool_call_id, "set_pipeline", pipeline, version_before=1, actor="user:alice"),
         result_payload=_pipeline_dispatch_result(pipeline_content_hash=_state_content_hash(_state_data())),
         version_after=1,
     )
@@ -2566,7 +2610,7 @@ async def _create_sparse_presence_dispatch(service: SessionServiceImpl, *, expli
         bindings = await _persist_tool_invocations(
             service,
             session_id,
-            (invocation,),
+            (admitted(invocation, session_id),),
             None,
             plugin_crash_pending=False,
             session_operation_context=context,
@@ -2762,11 +2806,16 @@ async def test_listing_refuses_mismatched_dispatch_result_with_shared_index(serv
     session_id = uuid4()
     _insert_session(service, session_id)
     bindings = await _commit_proposals(service, session_id, 3)
-    audit = begin_dispatch(bindings[2].tool_call_id, "set_pipeline", _pipeline(), version_before=0, actor="user:alice")
+    audit = begin_dispatch(bindings[2].tool_call_id, "set_pipeline", _pipeline(), version_before=1, actor="user:alice")
     mismatched = finish_success(audit, result_payload=_pipeline_dispatch_result(pipeline_content_hash="f" * 64), version_after=1)
     async with service._call_context(session_id, SessionOperationKind.COMPOSE) as compose_context:
         await _persist_tool_invocations(
-            service, session_id, (mismatched,), None, plugin_crash_pending=False, session_operation_context=compose_context
+            service,
+            session_id,
+            (admitted(mismatched, session_id),),
+            None,
+            plugin_crash_pending=False,
+            session_operation_context=compose_context,
         )
 
     with pytest.raises(AuditIntegrityError, match="does not match the terminal binding"):

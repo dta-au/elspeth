@@ -11,9 +11,12 @@ from __future__ import annotations
 import json
 import logging
 import math
+import sys
 import threading
 import time
-from collections.abc import Callable, Mapping, Sequence
+from collections import defaultdict
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
@@ -21,27 +24,36 @@ from typing import ClassVar, Final, Literal, Protocol, cast, overload
 
 import rfc8785
 
+import elspeth.contracts.errors as contract_errors
 from elspeth.contracts.audit import SinkEffect, SinkEffectAttempt, SinkEffectMemberRecord, TokenOutcome
 from elspeth.contracts.coordination import CoordinationToken
 from elspeth.contracts.enums import CallType, TerminalOutcome, TerminalPath
-from elspeth.contracts.errors import FrameworkBugError
+from elspeth.contracts.errors import FrameworkBugError, LimiterWaitExceeded, LimiterWaitInterrupted
 from elspeth.contracts.freeze import deep_thaw, freeze_fields
 from elspeth.contracts.hashing import canonical_json, canonical_json_loads, stable_hash
+from elspeth.contracts.http_header_values import InvalidHTTPHeaderValue
+from elspeth.contracts.limiter_wait import LimiterWaitClock, cancel_limiter_waits_on, exclude_limiter_waits
 from elspeth.contracts.results import ArtifactDescriptor
+from elspeth.contracts.schema_contract import SchemaContract
 from elspeth.contracts.sink_effect_http import (
     SinkEffectHTTPBindContext,
     SinkEffectHTTPEnvironment,
     SinkEffectHTTPPost,
     SinkEffectHTTPPostFactory,
 )
+from elspeth.contracts.sink_effect_timing import MemberCallMeasurements, MemberCallTiming, are_error_answers, member_call_timing
 from elspeth.contracts.sink_effects import (
+    FreshMemberReconcileCapability,
     MemberSinkEffectCapability,
+    ReplanningSinkEffectCapability,
     RestagingSinkEffectCapability,
     RestrictedSinkEffectContext,
     SinkEffectAttemptAction,
+    SinkEffectAttemptRefusal,
     SinkEffectAttemptRequest,
     SinkEffectAttemptResult,
     SinkEffectAttemptState,
+    SinkEffectAuditExportSnapshotInput,
     SinkEffectCommitResult,
     SinkEffectDescriptorMode,
     SinkEffectFinalizationMember,
@@ -49,7 +61,6 @@ from elspeth.contracts.sink_effects import (
     SinkEffectFinalizeRequest,
     SinkEffectInputKind,
     SinkEffectInspection,
-    SinkEffectInspectionMode,
     SinkEffectInspectionRequest,
     SinkEffectLease,
     SinkEffectMember,
@@ -65,15 +76,20 @@ from elspeth.contracts.sink_effects import (
     SinkEffectState,
 )
 from elspeth.core.clock import Clock
-from elspeth.core.landscape.errors import LandscapeRecordError, SinkEffectLeaseLiveError
+from elspeth.core.landscape.errors import LandscapeRecordError, SinkEffectLeaseLiveError, SinkEffectPredecessorOpenError
+from elspeth.core.landscape.execution.result_payloads import hold_sink_member
 from elspeth.core.landscape.execution.sink_effect_attempt_results import (
     SinkEffectReturnedResult,
     decode_sink_effect_returned_result,
     encode_sink_effect_returned_result,
 )
+from elspeth.core.landscape.execution.sink_effect_chain import decode_sink_effect_plan
 from elspeth.core.landscape.execution.sink_effect_identity import compute_pipeline_membership_hash
+from elspeth.core.landscape.execution.sink_effect_lifecycle import error_answers
 from elspeth.core.landscape.execution.sink_effects import SinkEffectRepository
 from elspeth.core.landscape.factory import RecorderFactory
+from elspeth.core.payload_ledger.runtime import RunPayloadStore
+from elspeth.engine._tier_1_chain import raise_keeping_own_links
 from elspeth.engine.clock import DEFAULT_CLOCK, SystemClock
 
 logger = logging.getLogger(__name__)
@@ -95,26 +111,18 @@ _LANDSCAPE_CLOCK_RESOLUTION_SECONDS = 1.0
 # union. Both are ELSPETH bugs in our own code (the executor or the plugin),
 # not refusals of data, so like any exception other than these two they keep
 # the unrecorded classification, which asserts nothing, and re-raise.
-# ``_build_returned_record`` catches the two bases in their own except
-# clauses, so each knows the base it caught.
-#
 # The exact refusal types whose own name is recorded. Any other subclass
-# records the refusal base it was caught as, so the recorded name stays in
-# the lifecycle's closed set.
+# records the matching refusal base to stay in the lifecycle's closed set.
 _NAMED_RESULT_REFUSALS: Final[frozenset[type[Exception]]] = frozenset(
     {ValueError, LandscapeRecordError, rfc8785.CanonicalizationError, rfc8785.IntegerDomainError, rfc8785.FloatDomainError}
 )
 
 
-def _refusal_type_name(exc: Exception, caught_as: type[Exception]) -> str:
-    """The closed name a refused result records for the exception that refused it.
-
-    Chosen by type identity, never by name: an exact named type keeps its
-    name, and any other subclass records the base its except clause caught.
-    """
+def _refusal_type_name(exc: LandscapeRecordError | ValueError) -> str:
+    """Use the exact approved type or its refusal base, chosen by identity."""
     if type(exc) in _NAMED_RESULT_REFUSALS:
         return type(exc).__name__
-    return caught_as.__name__
+    return LandscapeRecordError.__name__ if isinstance(exc, LandscapeRecordError) else ValueError.__name__
 
 
 class SinkEffectExecutionSeam(StrEnum):
@@ -144,7 +152,11 @@ class SinkEffectUnknownError(RuntimeError):
 
     def __init__(self, effect_id: str) -> None:
         self.effect_id = effect_id
-        super().__init__(f"sink effect {effect_id} reconciliation is UNKNOWN; refusing to commit")
+        super().__init__(
+            f"sink effect {effect_id} reconciliation is UNKNOWN: what the output holds does not show whether this write was applied. "
+            "Nothing more was written, and a resume of this run does not ask again. To finish the work, compare the output with the "
+            "run's rows and start a new run; it writes its rows again. See docs/runbooks/sink-effect-recovery.md."
+        )
 
 
 class SinkEffectPredecessorPending(RuntimeError):
@@ -198,6 +210,37 @@ class _SinkEffectLeaseHeartbeat:
     def stop(self) -> None:
         self._stop_event.set()
         self._thread.join()
+
+    def stop_at_the_end_of_its_work(self) -> None:
+        """Stop the renewal in the ``finally`` of the work it covered.
+
+        When an error ends that work, a finding that the renewal stored is on
+        no chain of it. The finding then leaves in the error's place, with the
+        error as its context. A Tier-1 error or an exit request stays as it is.
+
+        A finding that already has a context of its own, other than its cause,
+        keeps it: it leaves with its own links, and a note names the kind of
+        error that ended the work.
+        """
+        self.stop()
+        pending = sys.exception()
+        finding = self._error
+        if (
+            not isinstance(pending, Exception)
+            or isinstance(pending, contract_errors.TIER_1_ERRORS)
+            or not isinstance(finding, contract_errors.TIER_1_ERRORS)
+        ):
+            return
+        own_context = finding.__context__
+        if own_context is None or own_context is finding.__cause__ or own_context is pending:
+            raise finding
+        finding.add_note(f"The work that this lease renewal covered had ended with {type(pending).__name__}.")
+        raise_keeping_own_links(finding)
+
+    @property
+    def failure_event(self) -> threading.Event:
+        """Wake any queued member whose lease renewal failed."""
+        return self._failed_event
 
     def check_and_raise(self) -> None:
         if not self._failed_event.is_set():
@@ -293,12 +336,10 @@ class SinkEffectExecutionRequest:
     """Complete caller-owned input needed to execute and finalize one effect."""
 
     reservation: SinkEffectReservationRequest
-    effect_input: object
+    effect_input: SinkEffectPipelineMembersInput | SinkEffectAuditExportSnapshotInput
     finalization_members: Sequence[SinkEffectFinalizationMember]
 
     def __post_init__(self) -> None:
-        from elspeth.contracts.sink_effects import SinkEffectAuditExportSnapshotInput, SinkEffectPipelineMembersInput
-
         if type(self.reservation) is not SinkEffectReservationRequest:
             raise TypeError("reservation must be exact SinkEffectReservationRequest")
         if not isinstance(self.effect_input, (SinkEffectPipelineMembersInput, SinkEffectAuditExportSnapshotInput)):
@@ -339,6 +380,7 @@ class SinkEffectCoordinator:
         make_shutdown_error: Callable[[], BaseException] | None = None,
         http_post_factory: SinkEffectHTTPPostFactory | None = None,
         http_environment: SinkEffectHTTPEnvironment | None = None,
+        bind_original_headers: Callable[[SchemaContract], None] | None = None,
     ) -> None:
         if not isinstance(factory, RecorderFactory):
             raise TypeError("factory must be RecorderFactory")
@@ -378,6 +420,7 @@ class SinkEffectCoordinator:
             raise TypeError("http_environment must be exact SinkEffectHTTPEnvironment")
         self._http_post_factory = http_post_factory
         self._http_environment = http_environment
+        self._bind_original_headers = bind_original_headers
 
     def execute(
         self,
@@ -406,6 +449,11 @@ class SinkEffectCoordinator:
         if type(request) is not SinkEffectExecutionRequest:
             raise TypeError("request must be exact SinkEffectExecutionRequest")
 
+        if type(request.effect_input) is SinkEffectPipelineMembersInput:
+            proposed = {m.token_id: m.payload_hash for m in request.effect_input.members}
+            reserved = {m.token_id: m.payload_hash for m in request.reservation.members}
+            if len(proposed) != len(request.effect_input.members) or proposed != reserved:
+                raise LandscapeRecordError("sink effect input differs from the reserved member payloads")
         self._persist_pipeline_member_payloads(request.effect_input)
         self._fault(SinkEffectExecutionSeam.BEFORE_RESERVATION)
         reservation = self._effects.reserve(request.reservation, coordination_token=coordination_token)
@@ -496,8 +544,8 @@ class SinkEffectCoordinator:
             seen = {effect.effect_id}
             pending = False
             while predecessor_id is not None:
-                if predecessor_id in seen or len(seen) > 256:
-                    raise LandscapeRecordError("sink effect predecessor chain is cyclic or exceeds 256 effects")
+                if predecessor_id in seen:
+                    raise LandscapeRecordError("sink effect predecessor chain is cyclic")
                 seen.add(predecessor_id)
                 predecessor = self._effects.get_effect(predecessor_id)
                 if predecessor is None:
@@ -579,6 +627,10 @@ class SinkEffectCoordinator:
                 # One bounded poll interval permits the final authority check to
                 # cross an exact equality without introducing an open-ended wait.
                 deadline = monotonic_now + initial_budget + self._poll_interval
+                logger.warning(
+                    "The run waits for at most %d s for an output write that a worker which may have ended still holds.",
+                    math.ceil(deadline - monotonic_now),
+                )
             if monotonic_now >= deadline:
                 logger.warning(
                     "Bounded sink-effect lease wait exhausted for effect %s in state %s "
@@ -626,16 +678,27 @@ class SinkEffectCoordinator:
         return self._effects.lease_validity_seconds(effect.effect_id)
 
     def _check_wait_interruptions(self) -> None:
+        # Authority first: a caller that no longer holds the run raises the
+        # same signal as a stop, and its refusal is the answer then.
+        self._guard_external_effect()
         if self._shutdown_event is not None and self._shutdown_event.is_set():
             if self._make_shutdown_error is None:
                 raise InterruptedError("shutdown requested during sink-effect lease wait")
             raise self._make_shutdown_error()
-        self._guard_external_effect()
 
     def _guard_external_effect(self) -> None:
         """Poll caller authority immediately before an external-effect cohort."""
         if self._check_coordination_latch is not None:
             self._check_coordination_latch()
+
+    def _guard_export_result(self, input_kind: SinkEffectInputKind) -> None:
+        """A re-drive can lose renewal confirmation during an external call.
+
+        Leave the intent for a fresh export leader to reconcile. The durable
+        write itself still checks expiry and ownership under the seat lock.
+        """
+        if input_kind is SinkEffectInputKind.AUDIT_EXPORT_SNAPSHOT:
+            self._guard_external_effect()
 
     def _member_attempt_context(
         self,
@@ -643,12 +706,7 @@ class SinkEffectCoordinator:
         heartbeat: _SinkEffectLeaseHeartbeat,
         *,
         coordination_token: CoordinationToken,
-    ) -> tuple[RestrictedSinkEffectContext, Callable[[], None] | None]:
-        if self._http_post_factory is None:
-            return ctx, None
-        environment = self._http_environment
-        if environment is None:
-            raise FrameworkBugError("HTTP attempt is missing its executor environment")
+    ) -> tuple[RestrictedSinkEffectContext, Callable[[], None]]:
         active = threading.Event()
         active.set()
 
@@ -660,6 +718,11 @@ class SinkEffectCoordinator:
             self._guard_external_effect()
 
         try:
+            if self._http_post_factory is None:
+                return replace(ctx, before_send=before_send), active.clear
+            environment = self._http_environment
+            if environment is None:
+                raise FrameworkBugError("HTTP attempt is missing its executor environment")
             capability = self._require_attempt_http_post(
                 self._http_post_factory.bind(
                     SinkEffectHTTPBindContext(
@@ -673,7 +736,7 @@ class SinkEffectCoordinator:
                     )
                 )
             )
-            return replace(ctx, http_post=capability), active.clear
+            return replace(ctx, http_post=capability, before_send=before_send), active.clear
         except BaseException:
             active.clear()
             raise
@@ -693,13 +756,41 @@ class SinkEffectCoordinator:
         coordination_token: CoordinationToken,
     ) -> SinkEffectFinalizationResult:
         self._require_predecessor(effect)
+        if effect.predecessor_effect_id is not None and self._bind_original_headers is not None:
+            # A different worker may have reserved and finalized a predecessor
+            # after we bound our own batch's names but before our reservation.
+            _, contract = self._factory.data_flow.get_node_contracts(effect.run_id, effect.sink_node_id)
+            if contract is None:
+                raise LandscapeRecordError("original-header sink effect is missing its output contract")
+            self._bind_original_headers(contract)
         ctx = self._context(effect)
+        result = self._plan_and_execute(effect, request, sink, ctx, coordination_token=coordination_token)
+        if result is None:
+            # The target changed after it was inspected, and the write replaces
+            # it anyway. One new look is enough: it is taken now.
+            effect = self._require_effect(effect.effect_id)
+            result = self._plan_and_execute(effect, request, sink, ctx, coordination_token=coordination_token)
+        if result is None:
+            raise SinkEffectUnknownError(effect.effect_id)
+        return result
+
+    def _plan_and_execute(
+        self,
+        effect: SinkEffect,
+        request: SinkEffectExecutionRequest,
+        sink: _SinkEffectAdapter,
+        ctx: RestrictedSinkEffectContext,
+        *,
+        coordination_token: CoordinationToken,
+    ) -> SinkEffectFinalizationResult | None:
+        """Execute the effect, or reopen its plan and return None when the target must be inspected again."""
         plan = self._prepare(effect, request, sink, ctx, coordination_token=coordination_token)
+        self._require_plan_members(plan, len(request.finalization_members))
         effect = self._require_effect(effect.effect_id)
         if effect.state is SinkEffectState.FINALIZED:
             return self._load_finalized(effect.effect_id)
 
-        if plan.descriptor_mode is SinkEffectDescriptorMode.NO_PUBLICATION:
+        if plan.descriptor_mode is SinkEffectDescriptorMode.NO_PUBLICATION and not self._needs_new_plan(effect, plan, request, sink):
             result = self._finalize_no_publication(effect, plan, request, coordination_token=coordination_token)
             self._fault(SinkEffectExecutionSeam.AFTER_FINALIZE_BEFORE_RESPONSE)
             return result
@@ -713,7 +804,7 @@ class SinkEffectCoordinator:
         )
         heartbeat.start()
         try:
-            result = self._execute_effect_under_lease(
+            executed = self._execute_effect_under_lease(
                 effect=effect,
                 request=request,
                 sink=sink,
@@ -724,13 +815,13 @@ class SinkEffectCoordinator:
                 coordination_token=coordination_token,
             )
         finally:
-            heartbeat.stop()
+            heartbeat.stop_at_the_end_of_its_work()
         # A heartbeat failure captured after the last in-flight
         # refresh_and_check would otherwise ride out inside the stopped
         # thread: authority was in doubt during the window, so the outcome
         # must not be reported as a clean success.
         heartbeat.check_and_raise()
-        return result
+        return executed
 
     def _execute_effect_under_lease(
         self,
@@ -743,7 +834,7 @@ class SinkEffectCoordinator:
         lease: SinkEffectLease,
         heartbeat: _SinkEffectLeaseHeartbeat,
         coordination_token: CoordinationToken,
-    ) -> SinkEffectFinalizationResult:
+    ) -> SinkEffectFinalizationResult | None:
         self._close_abandoned_attempts(
             effect.effect_id,
             actions=(SinkEffectAttemptAction.COMMIT, SinkEffectAttemptAction.RECONCILE),
@@ -761,7 +852,7 @@ class SinkEffectCoordinator:
                 coordination_token=coordination_token,
             )
         returned_commit = self._returned_attempt(
-            effect.effect_id,
+            self._effects.get_attempts(effect.effect_id),
             action=SinkEffectAttemptAction.COMMIT,
             request_hash=self._commit_request_hash(plan),
         )
@@ -786,10 +877,14 @@ class SinkEffectCoordinator:
             return result
         member_ordinals = frozenset(member.ordinal for member in request.finalization_members)
         reconciliation, reconcile_attempt_id = self._reconcile(
-            plan, sink, ctx, lease, heartbeat, member_ordinals=member_ordinals, coordination_token=coordination_token
+            effect, plan, request, sink, ctx, lease, heartbeat, member_ordinals=member_ordinals, coordination_token=coordination_token
         )
         if reconciliation.kind is SinkEffectReconcileKind.UNKNOWN:
-            raise SinkEffectUnknownError(effect.effect_id)
+            if not self._needs_new_plan(effect, plan, request, sink):
+                raise SinkEffectUnknownError(effect.effect_id)
+            heartbeat.refresh_and_check(coordination_token=coordination_token)
+            self._effects.reopen_plan(effect.effect_id, lease=lease, coordination_token=coordination_token)
+            return None
         if reconciliation.kind is SinkEffectReconcileKind.APPLIED_WITH_EXACT_DESCRIPTOR:
             assert reconciliation.descriptor is not None
             if plan.descriptor_mode is SinkEffectDescriptorMode.RESULT_DERIVED:
@@ -859,6 +954,22 @@ class SinkEffectCoordinator:
         self._fault(SinkEffectExecutionSeam.AFTER_FINALIZE_BEFORE_RESPONSE)
         return result
 
+    def _needs_new_plan(
+        self, effect: SinkEffect, plan: SinkEffectPlan, request: SinkEffectExecutionRequest, sink: _SinkEffectAdapter
+    ) -> bool:
+        if (
+            type(request.effect_input) is not SinkEffectPipelineMembersInput
+            or not isinstance(sink, ReplanningSinkEffectCapability)
+            or self._predecessor_descriptor(effect) is not None
+        ):
+            return False
+        commit_hash = self._commit_request_hash(plan)
+        commit_started = any(
+            attempt.action is SinkEffectAttemptAction.COMMIT and attempt.request_hash == commit_hash
+            for attempt in self._effects.get_attempts(effect.effect_id)
+        )
+        return sink.effect_needs_new_plan(plan, commit_started=commit_started)
+
     @staticmethod
     def _is_restaging_adapter(sink: object, effect_input: object) -> bool:
         return type(effect_input) is SinkEffectPipelineMembersInput and isinstance(sink, RestagingSinkEffectCapability)
@@ -882,8 +993,17 @@ class SinkEffectCoordinator:
             raise TypeError("member effect execution requires pipeline members")
         effect_input = request.effect_input
         last_exact: tuple[SinkEffectCommitResult | SinkEffectReconcileResult, SinkEffectAttempt] | None = None
+        # Each ordinal is visited once under this lease. Work done for one
+        # member cannot change the recovery history of a later member.
+        durable_by_ordinal = {record.ordinal: record for record in self._effects.get_members(plan.effect_id)}
+        history_by_ordinal: defaultdict[int, list[SinkEffectAttempt]] = defaultdict(list)
+        for attempt in self._effects.get_attempts(plan.effect_id):
+            if attempt.member_ordinal is not None:
+                history_by_ordinal[attempt.member_ordinal].append(attempt)
         for member in effect_input.members:
-            durable = self._member_record(plan.effect_id, member.ordinal)
+            if member.ordinal not in durable_by_ordinal:
+                raise LandscapeRecordError(f"sink effect {plan.effect_id} is missing member ordinal {member.ordinal}")
+            durable = durable_by_ordinal[member.ordinal]
             if durable.member_state is SinkEffectState.FINALIZED:
                 continue
             if durable.prepared_disposition == "diverted":
@@ -893,7 +1013,7 @@ class SinkEffectCoordinator:
                 continue
 
             returned_commit = self._returned_attempt(
-                plan.effect_id,
+                history_by_ordinal[member.ordinal],
                 action=SinkEffectAttemptAction.COMMIT,
                 request_hash=self._member_commit_request_hash(plan, member),
                 member_ordinal=member.ordinal,
@@ -905,13 +1025,13 @@ class SinkEffectCoordinator:
                 continue
 
             latest_lost_commit = self._latest_attempt(
-                plan.effect_id,
+                history_by_ordinal[member.ordinal],
                 action=SinkEffectAttemptAction.COMMIT,
                 state=SinkEffectAttemptState.RESPONSE_LOST,
                 member_ordinal=member.ordinal,
             )
             returned_reconcile = self._returned_attempt(
-                plan.effect_id,
+                history_by_ordinal[member.ordinal],
                 action=SinkEffectAttemptAction.RECONCILE,
                 request_hash=self._member_reconcile_request_hash(plan, member),
                 started_after=None if latest_lost_commit is None else latest_lost_commit.started_at,
@@ -926,6 +1046,7 @@ class SinkEffectCoordinator:
                     ctx,
                     lease,
                     heartbeat,
+                    fresh=self._no_write_was_applied(sink, history_by_ordinal[member.ordinal]),
                     coordination_token=coordination_token,
                 )
             else:
@@ -1007,11 +1128,63 @@ class SinkEffectCoordinator:
         self._fault(SinkEffectExecutionSeam.AFTER_FINALIZE_BEFORE_RESPONSE)
         return finalized
 
-    def _member_record(self, effect_id: str, ordinal: int) -> SinkEffectMemberRecord:
-        record = next((item for item in self._effects.get_members(effect_id) if item.ordinal == ordinal), None)
-        if record is None:
-            raise LandscapeRecordError(f"sink effect {effect_id} is missing member ordinal {ordinal}")
-        return record
+    @contextmanager
+    def _member_dispatch(
+        self,
+        attempt: SinkEffectAttempt,
+        ctx: RestrictedSinkEffectContext,
+        heartbeat: _SinkEffectLeaseHeartbeat,
+        *,
+        coordination_token: CoordinationToken,
+        keeps_error_answers: bool = False,
+    ) -> Iterator[tuple[RestrictedSinkEffectContext, LimiterWaitClock, MemberCallMeasurements]]:
+        """Scope the member's authority and keep local admission out of its call duration.
+
+        ``keeps_error_answers`` is for a write whose adapter can say what its error answers prove.
+        Such a write also keeps its client's report that nothing was sent.
+        """
+        revoke: Callable[[], None] | None = None
+        with (
+            exclude_limiter_waits() as waits,
+            member_call_timing() as measurements,
+            cancel_limiter_waits_on(heartbeat.failure_event),
+        ):
+            try:
+                attempt_ctx, revoke = self._member_attempt_context(ctx, heartbeat, coordination_token=coordination_token)
+                yield attempt_ctx, waits, measurements
+                heartbeat.refresh_and_check(coordination_token=coordination_token)
+            except (InvalidHTTPHeaderValue, LimiterWaitExceeded, LimiterWaitInterrupted) as exc:
+                self._effects.record_attempt_result(
+                    SinkEffectAttemptRefusal(attempt.attempt_id, exc, measurements.total), coordination_token=coordination_token
+                )
+                raise
+            except BaseException:
+                cause = SinkEffectResponseLostCause.UNRECORDED
+                if keeps_error_answers and measurements.total.nothing_was_sent:
+                    cause = SinkEffectResponseLostCause.NOT_SENT
+                elif keeps_error_answers and are_error_answers(measurements.total.statuses):
+                    cause = SinkEffectResponseLostCause.ERROR_ANSWERS
+                self._effects.mark_response_lost(
+                    attempt.attempt_id,
+                    coordination_token=coordination_token,
+                    cause=cause,
+                    member_timing=measurements.total,
+                )
+                raise
+            finally:
+                if revoke is not None:
+                    revoke()
+
+    @staticmethod
+    def _no_write_was_applied(sink: object, history: Sequence[SinkEffectAttempt]) -> bool:
+        """Does the record prove for EVERY write attempt of a member that it applied nothing?
+
+        One attempt without an answer is enough for a no: it may have been applied.
+        """
+        if not isinstance(sink, FreshMemberReconcileCapability):
+            return False
+        answers = [error_answers(attempt) for attempt in history if attempt.action is SinkEffectAttemptAction.COMMIT]
+        return all(statuses is not None and (not statuses or sink.write_was_refused(statuses)) for statuses in answers)
 
     def _reconcile_member(
         self,
@@ -1023,6 +1196,7 @@ class SinkEffectCoordinator:
         lease: SinkEffectLease,
         heartbeat: _SinkEffectLeaseHeartbeat,
         *,
+        fresh: bool,
         coordination_token: CoordinationToken,
     ) -> tuple[SinkEffectReconcileResult, SinkEffectAttempt]:
         self._guard_external_effect()
@@ -1039,18 +1213,13 @@ class SinkEffectCoordinator:
         )
         self._guard_external_effect()
         started = time.monotonic()
-        revoke: Callable[[], None] | None = None
-        try:
-            attempt_ctx, revoke = self._member_attempt_context(ctx, heartbeat, coordination_token=coordination_token)
-            result = sink.reconcile_member_effect(plan, member, effect_input, attempt_ctx)
-            heartbeat.refresh_and_check(coordination_token=coordination_token)
-        except BaseException:
-            self._effects.mark_response_lost(attempt.attempt_id, coordination_token=coordination_token)
-            raise
-        finally:
-            if revoke is not None:
-                revoke()
-        latency_ms = (time.monotonic() - started) * 1_000
+        with self._member_dispatch(attempt, ctx, heartbeat, coordination_token=coordination_token) as (attempt_ctx, waits, measurements):
+            if fresh and isinstance(sink, FreshMemberReconcileCapability):
+                # No attempt of this run can have been applied, so a record that differs is not this run's doing.
+                result = sink.reconcile_fresh_member_effect(plan, member, effect_input, attempt_ctx)
+            else:
+                result = sink.reconcile_member_effect(plan, member, effect_input, attempt_ctx)
+        latency_ms = (waits.monotonic() - started) * 1_000
         attempt_result = self._build_returned_record(
             attempt.attempt_id,
             lambda: SinkEffectAttemptResult(
@@ -1058,11 +1227,13 @@ class SinkEffectCoordinator:
                 evidence=encode_sink_effect_returned_result(result),
                 latency_ms=latency_ms,
                 member_scoped=True,
+                member_timing=measurements.total,
             ),
             coordination_token=coordination_token,
+            member_timing=measurements.total,
         )
-        self._effects.record_attempt_result(attempt_result, coordination_token=coordination_token)
-        return result, self._attempt_by_id(plan.effect_id, attempt.attempt_id)
+        recorded = self._effects.record_attempt_result(attempt_result, coordination_token=coordination_token)
+        return result, recorded
 
     def _commit_member(
         self,
@@ -1091,19 +1262,17 @@ class SinkEffectCoordinator:
         self._fault(SinkEffectExecutionSeam.BEFORE_EFFECT)
         self._guard_external_effect()
         started = time.monotonic()
-        revoke: Callable[[], None] | None = None
-        try:
-            attempt_ctx, revoke = self._member_attempt_context(ctx, heartbeat, coordination_token=coordination_token)
+        with self._member_dispatch(
+            attempt,
+            ctx,
+            heartbeat,
+            coordination_token=coordination_token,
+            keeps_error_answers=isinstance(sink, FreshMemberReconcileCapability),
+        ) as (attempt_ctx, waits, measurements):
             result = sink.commit_member_effect(plan, member, effect_input, attempt_ctx)
+            refusal = result.member_limiter_refusal(member.ordinal) if type(result) is SinkEffectCommitResult else None
             self._fault(SinkEffectExecutionSeam.AFTER_EFFECT_BEFORE_RETURN)
-            heartbeat.refresh_and_check(coordination_token=coordination_token)
-        except BaseException:
-            self._effects.mark_response_lost(attempt.attempt_id, coordination_token=coordination_token)
-            raise
-        finally:
-            if revoke is not None:
-                revoke()
-        latency_ms = (time.monotonic() - started) * 1_000
+        latency_ms = (waits.monotonic() - started) * 1_000
         attempt_result = self._build_returned_record(
             attempt.attempt_id,
             lambda: SinkEffectAttemptResult(
@@ -1111,17 +1280,14 @@ class SinkEffectCoordinator:
                 evidence=encode_sink_effect_returned_result(result),
                 latency_ms=latency_ms,
                 member_scoped=True,
+                member_timing=measurements.total,
             ),
             coordination_token=coordination_token,
+            member_timing=measurements.total,
+            limiter_refusal=refusal,
         )
-        self._effects.record_attempt_result(attempt_result, coordination_token=coordination_token)
-        return result, self._attempt_by_id(plan.effect_id, attempt.attempt_id)
-
-    def _attempt_by_id(self, effect_id: str, attempt_id: str) -> SinkEffectAttempt:
-        attempt = next((item for item in self._effects.get_attempts(effect_id) if item.attempt_id == attempt_id), None)
-        if attempt is None:
-            raise LandscapeRecordError(f"sink effect attempt {attempt_id} disappeared")
-        return attempt
+        recorded = self._effects.record_attempt_result(attempt_result, coordination_token=coordination_token)
+        return result, recorded
 
     def _latest_exact_member_result(
         self,
@@ -1229,10 +1395,14 @@ class SinkEffectCoordinator:
     ) -> tuple[tuple[SinkEffectMember, ...], int]:
         chain: list[SinkEffect] = []
         predecessor_id = effect.predecessor_effect_id
+        # The walk ends at the stream's first effect or at a repeated effect.
+        # Its length is not limited: every resume and every late drain of
+        # another worker's rows legally adds an effect to the stream, so a
+        # count would stop a valid run. A repeat is the only real fault.
         seen = {effect.effect_id}
         while predecessor_id is not None:
-            if predecessor_id in seen or len(chain) >= 256:
-                raise LandscapeRecordError("sink effect predecessor chain is cyclic or exceeds 256 effects")
+            if predecessor_id in seen:
+                raise LandscapeRecordError("sink effect predecessor chain is cyclic")
             seen.add(predecessor_id)
             predecessor = self._require_effect(predecessor_id)
             if predecessor.state is not SinkEffectState.FINALIZED:
@@ -1319,6 +1489,7 @@ class SinkEffectCoordinator:
                     raise LandscapeRecordError("sink routing context has ambiguous completed outcomes")
                 completed[outcome.token_id] = outcome
         restored: list[SinkEffectMember] = []
+        primary_members: dict[str, defaultdict[str, list[SinkEffectMemberRecord]]] = {}
         for durable in durable_members:
             if (
                 durable.effect_id != effect.effect_id
@@ -1339,15 +1510,21 @@ class SinkEffectCoordinator:
                     raise LandscapeRecordError("sink routing context failsink disposition is divergent")
                 if durable.primary_effect_id is None:
                     raise LandscapeRecordError("sink routing context is missing its primary linkage")
-                primary = self._effects.get_effect(durable.primary_effect_id)
-                if (
-                    primary is None
-                    or primary.run_id != effect.run_id
-                    or primary.role is not SinkEffectRole.PRIMARY
-                    or primary.state is not SinkEffectState.FINALIZED
-                ):
-                    raise LandscapeRecordError("sink routing context primary effect is divergent")
-                linked = [member for member in self._effects.get_members(primary.effect_id) if member.token_id == durable.token_id]
+                if durable.primary_effect_id not in primary_members:
+                    primary = self._effects.get_effect(durable.primary_effect_id)
+                    if (
+                        primary is None
+                        or primary.effect_id != durable.primary_effect_id
+                        or primary.run_id != effect.run_id
+                        or primary.role is not SinkEffectRole.PRIMARY
+                        or primary.state is not SinkEffectState.FINALIZED
+                    ):
+                        raise LandscapeRecordError("sink routing context primary effect is divergent")
+                    by_token: defaultdict[str, list[SinkEffectMemberRecord]] = defaultdict(list)
+                    for member in self._effects.get_members(primary.effect_id):
+                        by_token[member.token_id].append(member)
+                    primary_members[primary.effect_id] = by_token
+                linked = primary_members[durable.primary_effect_id][durable.token_id]
                 if (
                     len(linked) != 1
                     or linked[0].row_id != durable.row_id
@@ -1371,6 +1548,7 @@ class SinkEffectCoordinator:
                     error_hash=terminal.error_hash,
                 )
             disposition_reason = None
+            hydrated = None
             if include_disposition_reason:
                 from elspeth.engine.executors.sink_disposition_reason import resolve_sink_disposition_reason
 
@@ -1398,7 +1576,10 @@ class SinkEffectCoordinator:
                 )
             except (TypeError, ValueError) as exc:
                 raise LandscapeRecordError("sink routing context completed evidence is invalid") from exc
-            restored.append(self._hydrate_member(durable, routing_context=routing))
+            if hydrated is None:
+                restored.append(self._hydrate_member(durable, routing_context=routing))
+            else:
+                restored.append(replace(hydrated, pending_identity_hash=routing.identity_hash, routing_context=routing))
         members = tuple(restored)
         if compute_pipeline_membership_hash(members) != effect.membership_or_manifest_hash:
             raise LandscapeRecordError("sink routing context does not bind the original effect membership")
@@ -1409,6 +1590,11 @@ class SinkEffectCoordinator:
             return
         store = self._factory.payload_store
         if store is None:
+            return
+        if isinstance(store, RunPayloadStore):
+            # Reservation distinguishes existing members from new ones before
+            # accepting bytes. A retry must preserve an existing member's seal.
+            self._guard_external_effect()
             return
         for member in effect_input.members:
             content = canonical_json(deep_thaw(member.row)).encode("utf-8")
@@ -1424,6 +1610,8 @@ class SinkEffectCoordinator:
         if store is None:
             raise LandscapeRecordError("replacing sink effect recovery requires the configured payload store")
         self._guard_external_effect()
+        if isinstance(store, RunPayloadStore):
+            hold_sink_member(store, durable)
         content = store.retrieve(durable.payload_hash)
         try:
             row = canonical_json_loads(content)
@@ -1509,8 +1697,12 @@ class SinkEffectCoordinator:
                     "target": effect.target_json,
                 }
             )
+            attempts = self._effects.get_attempts(effect.effect_id)
+            # A reconciliation in this state found the target changed and
+            # reopened the plan: inspections up to its generation are stale.
+            stale = max((attempt.generation for attempt in attempts if attempt.action is SinkEffectAttemptAction.RECONCILE), default=-1)
             returned_inspection = self._returned_attempt(
-                effect.effect_id,
+                [attempt for attempt in attempts if attempt.generation > stale],
                 action=SinkEffectAttemptAction.INSPECT,
                 request_hash=request_hash,
             )
@@ -1547,65 +1739,37 @@ class SinkEffectCoordinator:
                     ),
                     coordination_token=coordination_token,
                 )
+                self._guard_export_result(request.reservation.input_kind)
                 self._effects.record_attempt_result(attempt_result, coordination_token=coordination_token)
             self._fault(SinkEffectExecutionSeam.AFTER_INSPECTION)
             heartbeat.refresh_and_check(coordination_token=coordination_token)
             prepare_request = SinkEffectPrepareRequest(
                 effect_id=effect.effect_id,
-                effect_input=request.effect_input,  # type: ignore[arg-type]
+                effect_input=request.effect_input,
                 inspection=inspection,
             )
             self._guard_external_effect()
             plan = sink.prepare_effect(prepare_request, ctx)
             prepare_request.validate_plan(plan)
         finally:
-            heartbeat.stop()
+            heartbeat.stop_at_the_end_of_its_work()
         heartbeat.refresh_and_check(coordination_token=coordination_token)
+        self._guard_export_result(request.reservation.input_kind)
         self._effects.complete_plan(effect.effect_id, plan, claim=claim, coordination_token=coordination_token)
         self._fault(SinkEffectExecutionSeam.AFTER_PLAN_CAS)
         return plan
 
     @staticmethod
     def _load_plan(effect: SinkEffect) -> SinkEffectPlan:
-        if effect.plan_json is None:
-            raise LandscapeRecordError("prepared sink effect is missing its durable plan")
+        return decode_sink_effect_plan(effect.plan_json)
+
+    @staticmethod
+    def _require_plan_members(plan: SinkEffectPlan, member_count: int) -> None:
+        """Hold a durable plan's member lists to the check its writer made."""
         try:
-            payload = canonical_json_loads(effect.plan_json)
-        except (TypeError, json.JSONDecodeError) as exc:
-            raise LandscapeRecordError("prepared sink effect has invalid durable plan JSON") from exc
-        if type(payload) is not dict:
-            raise LandscapeRecordError("prepared sink effect durable plan must be an object")
-        try:
-            descriptor_payload = payload["expected_descriptor"]
-            descriptor: ArtifactDescriptor | None
-            if descriptor_payload is None:
-                descriptor = None
-            elif type(descriptor_payload) is dict:
-                descriptor = ArtifactDescriptor(
-                    artifact_type=descriptor_payload["artifact_type"],
-                    path_or_uri=descriptor_payload["path_or_uri"],
-                    content_hash=descriptor_payload["content_hash"],
-                    size_bytes=descriptor_payload["size_bytes"],
-                    metadata=descriptor_payload["metadata"],
-                )
-            else:
-                raise LandscapeRecordError("prepared sink effect durable descriptor is invalid")
-            return SinkEffectPlan(
-                effect_id=payload["effect_id"],
-                protocol_version=payload["protocol_version"],
-                input_kind=SinkEffectInputKind(payload["input_kind"]),
-                descriptor_mode=SinkEffectDescriptorMode(payload["descriptor_mode"]),
-                inspection_mode=SinkEffectInspectionMode(payload["inspection_mode"]),
-                target=payload["target"],
-                plan_hash=payload["plan_hash"],
-                payload_hash=payload["payload_hash"],
-                expected_descriptor=descriptor,
-                safe_evidence=payload["safe_evidence"],
-            )
-        except LandscapeRecordError:
-            raise
-        except (KeyError, TypeError, ValueError) as exc:
-            raise LandscapeRecordError("prepared sink effect durable plan is incomplete or divergent") from exc
+            plan.require_member_count(member_count)
+        except ValueError as exc:
+            raise LandscapeRecordError("durable sink effect plan does not name exactly the effect's members") from exc
 
     def _lease(self, effect: SinkEffect, *, coordination_token: CoordinationToken) -> SinkEffectLease:
         try:
@@ -1657,9 +1821,21 @@ class SinkEffectCoordinator:
                 ) from exc
             raise
 
+    @staticmethod
+    def _reconcile_verdict(attempt: SinkEffectAttempt) -> SinkEffectReconcileKind | None:
+        """What a reconciliation answered, or None for any other attempt."""
+        if attempt.action is not SinkEffectAttemptAction.RECONCILE or attempt.evidence_json is None:
+            return None
+        if attempt.state is not SinkEffectAttemptState.RETURNED:
+            return None
+        result = decode_sink_effect_returned_result(SinkEffectAttemptAction.RECONCILE, attempt.evidence_json)
+        return result.kind if type(result) is SinkEffectReconcileResult else None
+
     def _reconcile(
         self,
+        effect: SinkEffect,
         plan: SinkEffectPlan,
+        request: SinkEffectExecutionRequest,
         sink: _SinkEffectAdapter,
         ctx: RestrictedSinkEffectContext,
         lease: SinkEffectLease,
@@ -1669,13 +1845,24 @@ class SinkEffectCoordinator:
         coordination_token: CoordinationToken,
     ) -> tuple[SinkEffectReconcileResult, str]:
         request_hash = self._reconcile_request_hash(plan)
+        attempts = self._effects.get_attempts(plan.effect_id)
         latest_lost_commit = self._latest_attempt(
-            plan.effect_id,
+            attempts,
             action=SinkEffectAttemptAction.COMMIT,
             state=SinkEffectAttemptState.RESPONSE_LOST,
         )
+        # A target found untouched may differ by now, so that answer is never
+        # reused. A target that contradicted the plan keeps the write refused,
+        # except where the plan provably was not published and its sink may
+        # replace whatever the target holds.
+        verdicts = [(attempt, self._reconcile_verdict(attempt)) for attempt in attempts]
+        standing = {SinkEffectReconcileKind.APPLIED_WITH_EXACT_DESCRIPTOR, SinkEffectReconcileKind.UNKNOWN}
+        if any(verdict is SinkEffectReconcileKind.UNKNOWN for _attempt, verdict in verdicts) and self._needs_new_plan(
+            effect, plan, request, sink
+        ):
+            standing.remove(SinkEffectReconcileKind.UNKNOWN)
         returned = self._returned_attempt(
-            plan.effect_id,
+            [attempt for attempt, verdict in verdicts if verdict in standing],
             action=SinkEffectAttemptAction.RECONCILE,
             request_hash=request_hash,
             started_after=None if latest_lost_commit is None else latest_lost_commit.started_at,
@@ -1717,6 +1904,7 @@ class SinkEffectCoordinator:
             )
 
         attempt_result = self._build_returned_record(attempt.attempt_id, build, coordination_token=coordination_token)
+        self._guard_export_result(plan.input_kind)
         self._effects.record_attempt_result(attempt_result, coordination_token=coordination_token)
         return result, attempt.attempt_id
 
@@ -1766,6 +1954,7 @@ class SinkEffectCoordinator:
             ),
             coordination_token=coordination_token,
         )
+        self._guard_export_result(plan.input_kind)
         self._effects.record_attempt_result(attempt_result, coordination_token=coordination_token)
         return result, attempt.attempt_id
 
@@ -1795,6 +1984,8 @@ class SinkEffectCoordinator:
         build: Callable[[], SinkEffectAttemptResult],
         *,
         coordination_token: CoordinationToken,
+        member_timing: MemberCallTiming | None = None,
+        limiter_refusal: LimiterWaitExceeded | None = None,
     ) -> SinkEffectAttemptResult:
         """Validate a returned provider result into its attempt record.
 
@@ -1803,32 +1994,34 @@ class SinkEffectCoordinator:
         so the provider's answer is held here. A refusal of that answer's
         content, the external system's Tier 3 data (a ValueError or a
         LandscapeRecordError), is recorded as RESULT_REFUSED with its closed
-        type name from ``_refusal_type_name``. The two bases are disjoint
-        (neither subclasses the other; a test pins it), so the order of their
-        except clauses cannot misname one. Anything else (an
+        type name from ``_refusal_type_name``. A diverted local refusal
+        retains its own delivery evidence even if the envelope fails.
+        Anything else (an
         ELSPETH bug, including a plugin contract break, which is a bug in our
         plugin's code, or an interrupt) keeps the plain unrecorded
         classification, which asserts nothing, and re-raises.
         """
         try:
             return build()
-        except LandscapeRecordError as exc:
-            self._record_result_refused(attempt_id, _refusal_type_name(exc, LandscapeRecordError), coordination_token=coordination_token)
+        except BaseException as exc:
+            if limiter_refusal is not None:
+                if member_timing is None:
+                    raise FrameworkBugError("A member refusal requires transport measurements") from exc
+                # Losing the separate diversion envelope cannot change known delivery.
+                self._effects.record_attempt_result(
+                    SinkEffectAttemptRefusal(attempt_id, limiter_refusal, member_timing), coordination_token=coordination_token
+                )
+            elif isinstance(exc, LandscapeRecordError | ValueError):
+                self._effects.mark_response_lost(
+                    attempt_id,
+                    coordination_token=coordination_token,
+                    cause=SinkEffectResponseLostCause.RESULT_REFUSED,
+                    refusal_type=_refusal_type_name(exc),
+                    member_timing=member_timing,
+                )
+            else:
+                self._effects.mark_response_lost(attempt_id, coordination_token=coordination_token, member_timing=member_timing)
             raise
-        except ValueError as exc:
-            self._record_result_refused(attempt_id, _refusal_type_name(exc, ValueError), coordination_token=coordination_token)
-            raise
-        except BaseException:
-            self._effects.mark_response_lost(attempt_id, coordination_token=coordination_token)
-            raise
-
-    def _record_result_refused(self, attempt_id: str, refusal_type: str, *, coordination_token: CoordinationToken) -> None:
-        self._effects.mark_response_lost(
-            attempt_id,
-            coordination_token=coordination_token,
-            cause=SinkEffectResponseLostCause.RESULT_REFUSED,
-            refusal_type=refusal_type,
-        )
 
     # The decoder validates the durable envelope against the action it was
     # asked for — an INSPECT row whose evidence_json carries a commit envelope
@@ -1838,7 +2031,7 @@ class SinkEffectCoordinator:
     @overload
     def _returned_attempt(
         self,
-        effect_id: str,
+        history: Sequence[SinkEffectAttempt],
         *,
         action: Literal[SinkEffectAttemptAction.INSPECT],
         request_hash: str,
@@ -1849,7 +2042,7 @@ class SinkEffectCoordinator:
     @overload
     def _returned_attempt(
         self,
-        effect_id: str,
+        history: Sequence[SinkEffectAttempt],
         *,
         action: Literal[SinkEffectAttemptAction.COMMIT],
         request_hash: str,
@@ -1860,7 +2053,7 @@ class SinkEffectCoordinator:
     @overload
     def _returned_attempt(
         self,
-        effect_id: str,
+        history: Sequence[SinkEffectAttempt],
         *,
         action: Literal[SinkEffectAttemptAction.RECONCILE],
         request_hash: str,
@@ -1870,7 +2063,7 @@ class SinkEffectCoordinator:
 
     def _returned_attempt(
         self,
-        effect_id: str,
+        history: Sequence[SinkEffectAttempt],
         *,
         action: SinkEffectAttemptAction,
         request_hash: str,
@@ -1879,7 +2072,7 @@ class SinkEffectCoordinator:
     ) -> tuple[SinkEffectReturnedResult, SinkEffectAttempt] | None:
         winners = [
             attempt
-            for attempt in self._effects.get_attempts(effect_id)
+            for attempt in history
             if attempt.action is action
             and attempt.member_ordinal == member_ordinal
             and attempt.request_hash == request_hash
@@ -1899,7 +2092,7 @@ class SinkEffectCoordinator:
 
     def _latest_attempt(
         self,
-        effect_id: str,
+        history: Sequence[SinkEffectAttempt],
         *,
         action: SinkEffectAttemptAction,
         state: SinkEffectAttemptState,
@@ -1907,7 +2100,7 @@ class SinkEffectCoordinator:
     ) -> SinkEffectAttempt | None:
         attempts = [
             attempt
-            for attempt in self._effects.get_attempts(effect_id)
+            for attempt in history
             if attempt.action is action and attempt.state is state and attempt.member_ordinal == member_ordinal
         ]
         return attempts[-1] if attempts else None
@@ -1928,7 +2121,7 @@ class SinkEffectCoordinator:
         accepted_ordinals: tuple[int, ...],
         diverted_ordinals: tuple[int, ...],
         attempt_id: str,
-        evidence_kind: str,
+        evidence_kind: Literal["returned", "reconciled"],
         reconcile_kind: SinkEffectReconcileKind | None,
         coordination_token: CoordinationToken,
     ) -> SinkEffectFinalizationResult:
@@ -1944,6 +2137,7 @@ class SinkEffectCoordinator:
         # finalize rechecks owner, generation, and expiry under its row locks.
         heartbeat.stop()
         heartbeat.refresh_and_check(coordination_token=coordination_token)
+        self._guard_export_result(request.reservation.input_kind)
         return self._effects.finalize(
             SinkEffectFinalizeRequest(
                 effect_id=effect_id,
@@ -1951,7 +2145,7 @@ class SinkEffectCoordinator:
                 generation=lease.generation,
                 descriptor=descriptor,
                 publication_performed=True,
-                publication_evidence_kind=evidence_kind,  # type: ignore[arg-type]
+                publication_evidence_kind=evidence_kind,
                 accepted_ordinals=accepted_ordinals,
                 diverted_ordinals=diverted_ordinals,
                 evidence=evidence,
@@ -1988,6 +2182,7 @@ class SinkEffectCoordinator:
             raise LandscapeRecordError("no-publication effect requires inherited, virtual, or reaffirmed publication evidence")
         accepted, diverted = self._prepared_partition(effect.effect_id, request)
         by_ordinal = {member.ordinal: member for member in request.finalization_members}
+        self._guard_export_result(request.reservation.input_kind)
         return self._effects.finalize(
             SinkEffectFinalizeRequest(
                 effect_id=effect.effect_id,
@@ -2044,57 +2239,11 @@ class SinkEffectCoordinator:
             raise SinkEffectPredecessorPending(f"sink effect {effect.effect_id} is waiting for predecessor {effect.predecessor_effect_id}")
 
     def _predecessor_descriptor(self, effect: SinkEffect) -> ArtifactDescriptor | None:
-        if effect.predecessor_effect_id is None:
-            return None
-        artifacts_by_effect = {
-            item.sink_effect_id: item
-            for item in self._factory.execution.get_artifacts(effect.run_id, sink_node_id=effect.sink_node_id)
-            if item.sink_effect_id is not None
-        }
-        predecessor_id: str | None = effect.predecessor_effect_id
-        seen = {effect.effect_id}
-        while predecessor_id is not None:
-            if predecessor_id in seen or len(seen) > 256:
-                raise LandscapeRecordError("sink effect predecessor chain is cyclic or exceeds 256 effects")
-            seen.add(predecessor_id)
-            predecessor = self._effects.get_effect(predecessor_id)
-            if predecessor is None:
-                raise LandscapeRecordError("sink effect predecessor disappeared")
-            if predecessor.state is not SinkEffectState.FINALIZED:
-                raise SinkEffectPredecessorPending(f"sink effect {effect.effect_id} is waiting for predecessor {predecessor.effect_id}")
-            if predecessor.effect_id not in artifacts_by_effect:
-                raise LandscapeRecordError("finalized sink effect predecessor is missing its artifact")
-            artifact = artifacts_by_effect[predecessor.effect_id]
-            if not artifact.publication_performed:
-                plan = self._load_plan(predecessor)
-                # A finalized no-publication predecessor's plan carries
-                # publication_kind by contract (SinkEffectPlan.__post_init__
-                # rejects NO_PUBLICATION evidence without it, and
-                # _finalize_no_publication refused to finalize without it) —
-                # absence here is audit corruption, not "not reaffirmed".
-                try:
-                    publication_kind = plan.safe_evidence["publication_kind"]
-                except KeyError as exc:
-                    raise LandscapeRecordError("finalized no-publication sink effect predecessor is missing publication evidence") from exc
-                if publication_kind != "reaffirmed":
-                    # A virtual or inherited predecessor did not establish new
-                    # remote identity: walk back to the most recent real
-                    # publication in the stream (elspeth-fac5260c6a).
-                    predecessor_id = predecessor.predecessor_effect_id
-                    continue
-                # Reaffirmation performed no write, but its durable plan proved
-                # that these exact descriptor bytes already occupied the
-                # target. Preserve that verified descriptor as successor
-                # lineage; inspection will still fence against later tampering.
-            if artifact.artifact_type not in {"file", "database", "webhook"}:
-                raise LandscapeRecordError("finalized sink effect predecessor has an invalid artifact type")
-            return ArtifactDescriptor(
-                artifact_type=cast(Literal["file", "database", "webhook"], artifact.artifact_type),
-                path_or_uri=artifact.path_or_uri,
-                content_hash=artifact.content_hash,
-                size_bytes=artifact.size_bytes,
-            )
-        return None
+        """What an earlier effect of this output published last, or None if none of them did."""
+        try:
+            return self._effects.published_before(effect.effect_id, predecessor_effect_id=effect.predecessor_effect_id)
+        except SinkEffectPredecessorOpenError as exc:
+            raise SinkEffectPredecessorPending(str(exc)) from exc
 
     def _load_finalized(self, effect_id: str) -> SinkEffectFinalizationResult:
         effect = self._require_effect(effect_id)

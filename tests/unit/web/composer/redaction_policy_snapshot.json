@@ -1,6 +1,6 @@
 {
   "change_substring": {
-    "hash": "4d4959b636f249b3fb87dffb6232899d16c39f914a1117f30216ccb72b7ee569",
+    "hash": "1c4a4b72dd38a32ccebf393db5281afe385f6f3a1cea3eff19f2cd5655e235c3",
     "sensitive_path_count": 10,
     "shape": "type_driven"
   },
@@ -10,7 +10,7 @@
     "shape": "declarative"
   },
   "create_blob": {
-    "hash": "409bf771cf7229b0c910b84dae234d98710872c7d071f7a7d29bb4776ceb1287",
+    "hash": "832b244ba1bb5c2f561bbd7252940b21a1a9f25f2daf31b6fcad1f14f891fee7",
     "sensitive_path_count": 9,
     "shape": "type_driven"
   },
@@ -35,7 +35,7 @@
     "shape": "declarative"
   },
   "get_blob_content": {
-    "hash": "0369edf87f7e1be8f0a17f0c9f04ae01152323bb2fb5d58f21622797af7a727a",
+    "hash": "63fa1eab329c5e432e70d7f30fe91c2fceba2975b93142ed0352bc9f98eb6b15",
     "sensitive_path_count": 2,
     "shape": "type_driven"
   },
@@ -65,7 +65,7 @@
     "shape": "declarative"
   },
   "inspect_prompt_targets": {
-    "hash": "723ff6d3fe6ac0336f497f85e5178fc34a9f92abaec2429c66848c4c4bd9a22b",
+    "hash": "d9c18510f1824cf24955ddb525953f69f2cb8e33b1b6ca12cdd80eddbde0643e",
     "sensitive_path_count": 8,
     "shape": "type_driven"
   },
@@ -75,12 +75,12 @@
     "shape": "declarative"
   },
   "list_blobs": {
-    "hash": "29922708ff90433e0c82af00fe38e92f9eb3fc313304cc165701150568c1fc7c",
+    "hash": "8e4a17b042c66f7ba3c8c3faaefe74301b362580597ed38b395dc48217d4b0ea",
     "sensitive_path_count": 0,
     "shape": "declarative"
   },
   "list_composer_blobs": {
-    "hash": "b565c8bf2eac3aa743b8c95187ef0654300595906785aa53230ef1185a7b8591",
+    "hash": "7ce6a96c9484bae7a8e5d55158cf31349517df84e5c86be1299068a8493e1419",
     "sensitive_path_count": 0,
     "shape": "declarative"
   },
@@ -110,17 +110,17 @@
     "shape": "declarative"
   },
   "patch_node_options": {
-    "hash": "478fa3d7535c04a608f1862350ccf9e35fa2ef02cfeabc0cc9cb32d656e89ceb",
+    "hash": "011f438c78f899bd8d05674febc77815fd4711dfc67220c72846a1cd6334102b",
     "sensitive_path_count": 9,
     "shape": "type_driven"
   },
   "patch_output_options": {
-    "hash": "dcc5ceceafe17cab74c556974cbe0681a9c45145c4a6cbae771c7c22e68a6577",
+    "hash": "c5305e9cb047b55b4cb6826120ad58d6b6b07824d8674ac5ef66a5c6a16d6e5c",
     "sensitive_path_count": 9,
     "shape": "type_driven"
   },
   "patch_source_options": {
-    "hash": "67d96613d608d2f24e13bf2cd19541afd4451a1fd853d8236270a0c832a6f8a4",
+    "hash": "49bd12e11b6457edeb61074d5c16917d7ced260f02b808e5f123982082875e13",
     "sensitive_path_count": 9,
     "shape": "type_driven"
   },
@@ -130,7 +130,7 @@
     "shape": "declarative"
   },
   "read_attachment": {
-    "hash": "7d7b8d6f32f655c7476d93cae3e15be5b1cba4c83cebc360dc0dcbe970203a10",
+    "hash": "9facee052f103246662d5893b59b3e8500e5c803447ca81136cb0d2a45a63533",
     "sensitive_path_count": 2,
     "shape": "type_driven"
   },
@@ -150,7 +150,7 @@
     "shape": "declarative"
   },
   "report_composer_bug": {
-    "hash": "6e511c917631aef55b8eecfb548416f32615cf22595d86d45f4b08c3d100cb73",
+    "hash": "1ac689353a4cacf98785a5893cbed36fbedf237563bcaf2d4c605e8a8ebde772",
     "sensitive_path_count": 12,
     "shape": "type_driven"
   },
@@ -160,7 +160,7 @@
     "shape": "declarative"
   },
   "request_interpretation_review": {
-    "hash": "928ea38765795d15b0c28b750632cfa38a657b0440165a91f0f3577ff6380845",
+    "hash": "d32f7f59beb6b492b03a19078be8f4bd8ad04f1a1f1e4b9667665f8ff7d86166",
     "sensitive_path_count": 6,
     "shape": "type_driven"
   },
@@ -175,32 +175,32 @@
     "shape": "declarative"
   },
   "set_pipeline": {
-    "hash": "7cbfe0d9dcf98ccd86644d1786cb538559b35d78e9be9baabcde245c1c993556",
+    "hash": "fca653fdac914d58be607416ee4b7a0345260319139cdcc417443a64c232c827",
     "sensitive_path_count": 14,
     "shape": "type_driven"
   },
   "set_source": {
-    "hash": "a3824eaa729457f8c0adad1b0a03a4baa0da59e6b6dbaeb880c57d159abb91b8",
+    "hash": "ec4ac90280019871881b540e734594a967f282290bad1bacbcbc90dc20990496",
     "sensitive_path_count": 9,
     "shape": "type_driven"
   },
   "set_source_from_blob": {
-    "hash": "2ae35ca7c53efd0b4cd0ea01731e7a5d927a2e9213c3cd0cc78e54ddb82c40bc",
+    "hash": "95e334e874b12de02654ff495614464c52eb4499efdc22312f41cea44d8666b3",
     "sensitive_path_count": 9,
     "shape": "type_driven"
   },
   "set_source_from_blobs": {
-    "hash": "af34f743ddddcc47bb04d8a48824777792c77574f76ecc29f6a8a9e6582a4c8e",
+    "hash": "0c470df7e0def7c49d16aa7f24ea0d9c95c38f938c3c40aefa3e0fa07992935c",
     "sensitive_path_count": 9,
     "shape": "type_driven"
   },
   "splice_transform": {
-    "hash": "da96b3c47428bdc8d92f94bc26548c744caf72fca0066c2c390e6a1525745812",
+    "hash": "93a2e392b83831e8d885032fc270eaac79bed65ee9d89b07f00d66c619f0b3a5",
     "sensitive_path_count": 9,
     "shape": "type_driven"
   },
   "update_blob": {
-    "hash": "e09dc13650bc60549e59f95d98a4cf203348734b786ee08098d4a298b05b8dc9",
+    "hash": "9d28a3a1e895748b620e4665829122dea18c8402118254787b9d7c6c8328d28f",
     "sensitive_path_count": 9,
     "shape": "type_driven"
   },

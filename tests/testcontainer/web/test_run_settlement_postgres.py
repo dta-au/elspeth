@@ -11,6 +11,7 @@ import hashlib
 import json
 import multiprocessing
 import os
+import platform
 import shutil
 import signal
 import sys
@@ -45,6 +46,7 @@ from tests.unit.web.blobs.test_service_fencing import _insert_session
 from tests.unit.web.execution.test_recovery_close_projected_run import CLOSE_CASES, run_close_case
 
 import elspeth
+from elspeth.core.config import RateLimitSettings
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.run_start_admission import RunStartAdmissionRepository
 from elspeth.core.landscape.schema import (
@@ -57,6 +59,7 @@ from elspeth.core.landscape.schema import (
     token_work_items_table,
 )
 from elspeth.core.landscape.schema import runs_table as landscape_runs_table
+from elspeth.core.payload_ledger.provisioning import require_ready_payload_root
 from elspeth.engine.orchestrator.abandon import abandon_leaderless_run
 from elspeth.web.app import create_app
 from elspeth.web.auth.local import LocalAuthProvider
@@ -64,6 +67,7 @@ from elspeth.web.composer.state import CompositionState, OutputSpec, PipelineMet
 from elspeth.web.coordination.contracts import RecoveryRequiredReason, SessionOperationKind
 from elspeth.web.coordination.lifecycle import SessionOperationLease
 from elspeth.web.coordination.run_cancellation_authority import RepositoryRunCancellationAuthority
+from elspeth.web.execution.settlement import NOTHING_WRITTEN, WRITTEN_AGAIN
 from elspeth.web.schema_probe import SchemaState, init_landscape_schema, init_session_schema, probe_landscape_schema, probe_session_schema
 from elspeth.web.sessions.engine import create_session_engine
 from elspeth.web.sessions.models import (
@@ -84,17 +88,26 @@ _ROWS = 5_000
 _DEADLINE = 240.0
 # A saga wait fails once the run's recorded work has not changed for _STALL_SECONDS, and otherwise keeps
 # waiting up to _SAGA_CEILING_SECONDS. A fixed deadline cannot hold: the same quiet resume took 179.5 s and
-# 238.4 s in two runs, and on a loaded host it took 358 s while the work kept moving. The longest measured
-# stretch without a change in the recorded work, across every phase and under load, is about 45 s.
+# 238.4 s in two runs, and on a loaded host it took 358 s while the work kept moving.
 _STALL_SECONDS = 120.0
 _SAGA_CEILING_SECONDS = 900.0
-# Each poll reads the run row twice (for the condition and for the snapshot) and eight work counts; a 120 s
+# Each poll reads the run row twice (for the condition and for the snapshot) and nine work counts; a 120 s
 # stall limit needs no finer sampling, and the polls must not add load to the host whose speed they measure.
 _SAGA_POLL_SECONDS = 1.0
+# A starting server looks at the runs again 85 s after its first pass; 15 s for the pass itself.
+_NEXT_LOOK_SECONDS = 100.0
 # The engine's default scheduler item lease (300 s) plus slack.
 _ITEM_LEASE_DEADLINE = 360.0
-_MID_READ_MESSAGE = "This run was interrupted while reading its input; run it again."
+_MID_READ_MESSAGE = "This run was interrupted while reading its input. Its output is missing or incomplete. Run it again."
+_ENDED_IN_AUDIT_MESSAGE = "This run was interrupted and then ended, and it cannot be continued here; run it again."
 _BUILD_CHANGED_MESSAGE = "ELSPETH was updated while this run was in progress, and the run cannot continue on the new version; run it again."
+_PLUGINS_CHANGED_MESSAGE = (
+    "The plugins or rules of this server are not the ones that this run began with, and the run cannot continue; run it again."
+)
+_CREDENTIALS_CHANGED_MESSAGE = (
+    "The connections or credentials that are available to this run are not the same as when it began, and the run cannot "
+    "continue; run it again."
+)
 
 
 @pytest.fixture
@@ -256,11 +269,25 @@ def _owner_process(session_url: str, landscape_url: str, data_dir: str, sealed: 
         pipe.close()
 
 
-def _successor_process(session_url: str, landscape_url: str, data_dir: str, pipe: Connection) -> None:
+def _report_another_host() -> None:
+    """This process reads the kernel and host name of another machine."""
+    there = platform.uname()._replace(release="6.1.0-another-host", version="#1 another kernel build", node="another-host")
+    platform.uname = lambda: there
+    platform._platform_cache.clear()
+    assert platform.release() == "6.1.0-another-host" and "6.1.0-another-host" in platform.platform()
+
+
+def _successor_process(
+    session_url: str, landscape_url: str, data_dir: str, another_host: bool, other_settings: dict[str, object], pipe: Connection
+) -> None:
+    if another_host:
+        _report_another_host()
+
     async def run() -> None:
         stop = asyncio.Event()
         asyncio.get_running_loop().add_signal_handler(signal.SIGTERM, stop.set)
-        app = create_app(settings=_settings(session_url, landscape_url, Path(data_dir)), process_watchdog_factory=OwnedTestProcessWatchdog)
+        settings = _settings(session_url, landscape_url, Path(data_dir)).model_copy(update=other_settings)
+        app = create_app(settings=settings, process_watchdog_factory=OwnedTestProcessWatchdog)
         async with app.router.lifespan_context(app):
             token = await _login(app)
             pipe.send(("serving", elspeth.__file__))
@@ -312,12 +339,21 @@ class _Harness:
         self.sessions.dispose()
         self.landscape.dispose()
 
-    def spawn(self, target, *, sealed: bool = False, build: Path | None = None, hold_prepared: bool = False):
+    def spawn(
+        self,
+        target,
+        *,
+        sealed: bool = False,
+        build: Path | None = None,
+        hold_prepared: bool = False,
+        another_host: bool = False,
+        other_settings: dict[str, object] | None = None,
+    ):
         parent, child = multiprocessing.get_context("spawn").Pipe()
         args = (self.databases.session_runtime_url, self.databases.landscape_runtime_url, str(self.data_dir))
         process = multiprocessing.get_context("spawn").Process(
             target=target,
-            args=(*args, sealed, hold_prepared, child) if target is _owner_process else (*args, child),
+            args=(*args, sealed, hold_prepared, child) if target is _owner_process else (*args, another_host, other_settings or {}, child),
         )
         saved_path = list(sys.path)
         if build is not None:
@@ -380,6 +416,7 @@ class _Harness:
                 "cancellation_source": row.cancellation_source,
                 "recovery_required_reason": row.recovery_required_reason,
                 "landscape": self.landscape_view(run_id),
+                "work": self.work_progress(run_id),
             }
             return f"waiting for saga {saga_state!r}; reached {state}"
 
@@ -496,9 +533,22 @@ def _start_in_flight(harness: _Harness, *, sealed: bool, hard: bool) -> tuple[st
     return session_id, run_id
 
 
-def _successor(harness: _Harness, *, changed: bool):
+def _start_prepared(harness: _Harness) -> tuple[str, str]:
+    """A run whose owner is killed when the audit header exists and no effect has begun."""
+    owner, pipe = harness.spawn(_owner_process, sealed=False, hold_prepared=True)
+    session_id, run_id = harness.receive(pipe, "started")
+    assert harness.receive(pipe, "prepared") == run_id
+    assert harness.landscape_view(run_id)["rows"] == 0
+    harness.stop(owner, pipe, hard=True)
+    owner_id = harness.run(run_id).owner_instance_id
+    assert owner_id is not None
+    harness.wait(lambda: harness.dead_owner_expired(session_id, owner_id, run_id))
+    return session_id, run_id
+
+
+def _successor(harness: _Harness, *, changed: bool, another_host: bool = False, other_settings: dict[str, object] | None = None):
     build = harness.different_build() if changed else None
-    process, pipe = harness.spawn(_successor_process, build=build)
+    process, pipe = harness.spawn(_successor_process, build=build, another_host=another_host, other_settings=other_settings)
     loaded = harness.receive(pipe, "serving")
     if build is not None:
         assert loaded.startswith(str(build)), loaded
@@ -511,12 +561,20 @@ def _request(harness: _Harness, pipe: Connection, command: str, value: str) -> t
     return int(status), dict(body)
 
 
+def _told(harness: _Harness, message: str) -> str:
+    """What the page says of a run that ended here, with what the output files really hold."""
+    lines = [len(path.read_bytes().splitlines()) for path in (harness.data_dir / "outputs").rglob("output.csv")]
+    return f"{message} {WRITTEN_AGAIN if any(count > 1 for count in lines) else NOTHING_WRITTEN}"
+
+
 def _artifact_download_statuses(harness: _Harness, pipe: Connection, run_id: str) -> list[int]:
     """HTTP status of every artifact the Run outputs panel would offer for download."""
     status, body = _request(harness, pipe, "outputs", run_id)
     assert status == 200, body
     statuses = []
     for artifact in body["artifacts"]:
+        if not artifact["downloadable"]:
+            continue
         content_status, _ = _request(harness, pipe, "content", f"{run_id}/outputs/{artifact['artifact_id']}")
         statuses.append(content_status)
     return statuses
@@ -539,26 +597,47 @@ def test_hard_kill_after_upgrade_settles_and_frees_slot(
         "cancelled",
         "reconciler",
         reason,
-        message,
+        _told(harness, message),
     )
     assert harness.landscape_view(run_id)["status"] == "interrupted"
     if sealed:
         assert harness.landscape_view(run_id)["abandoned"] == 0
     status, body = _request(harness, pipe, "get", run_id)
-    assert status == 200 and body["settlement"] == settlement and body["error"] == message
+    assert status == 200 and body["settlement"] == settlement and body["error"] == _told(harness, message)
+    status, _ = _request(harness, pipe, "execute", session_id)
+    assert status == 202
+
+
+@pytest.mark.parametrize(
+    ("other_settings", "message"),
+    [
+        pytest.param({"plugin_allowlist": ("transform:passthrough",)}, _PLUGINS_CHANGED_MESSAGE, id="plugins"),
+        pytest.param(
+            {"secret_key": "another-deployment-secret-key-with-more-than-32-bytes"}, _CREDENTIALS_CHANGED_MESSAGE, id="credentials"
+        ),
+    ],
+)
+def test_hard_kill_before_a_settings_change_settles_and_frees_slot(
+    harness: _Harness, other_settings: dict[str, object], message: str
+) -> None:
+    session_id, run_id = _start_in_flight(harness, sealed=True, hard=True)
+    _process, pipe = _successor(harness, changed=False, other_settings=other_settings)
+    row = harness.wait_for_saga(run_id, "terminal")
+    assert (row.status, row.cancellation_source, row.recovery_required_reason, row.error) == (
+        "cancelled",
+        "reconciler",
+        "compatibility_mismatch",
+        _told(harness, message),
+    )
+    assert harness.landscape_view(run_id)["status"] == "interrupted"
+    status, body = _request(harness, pipe, "get", run_id)
+    assert status == 200 and body["settlement"] == "stopped_by_system" and body["error"] == _told(harness, message)
     status, _ = _request(harness, pipe, "execute", session_id)
     assert status == 202
 
 
 def test_prepared_admission_restarts_after_owner_kill(harness: _Harness) -> None:
-    owner, pipe = harness.spawn(_owner_process, sealed=False, hold_prepared=True)
-    session_id, run_id = harness.receive(pipe, "started")
-    assert harness.receive(pipe, "prepared") == run_id
-    assert harness.landscape_view(run_id)["rows"] == 0
-    harness.stop(owner, pipe, hard=True)
-    owner_id = harness.run(run_id).owner_instance_id
-    assert owner_id is not None
-    harness.wait(lambda: harness.dead_owner_expired(session_id, owner_id, run_id))
+    _session_id, run_id = _start_prepared(harness)
     _process, successor_pipe = _successor(harness, changed=False)
     row = harness.wait_for_saga(run_id, "terminal")
     assert row.status == "completed"
@@ -567,20 +646,102 @@ def test_prepared_admission_restarts_after_owner_kill(harness: _Harness) -> None
     assert status == 200 and body["settlement"] is None
 
 
+def _leaderships(harness: _Harness, run_id: str) -> int:
+    with harness.landscape.connect() as conn:
+        return conn.execute(
+            select(func.count())
+            .select_from(run_coordination_events_table)
+            .where(run_coordination_events_table.c.run_id == run_id, run_coordination_events_table.c.event_type == "leader_acquire")
+        ).scalar_one()
+
+
+def test_a_server_started_right_after_a_kill_takes_the_run_before_its_periodic_pass(harness: _Harness) -> None:
+    """The dead server still counts as alive when the next one starts, so the pass at start-up leaves its run."""
+    owner, pipe = harness.spawn(_owner_process, sealed=True)
+    session_id, run_id = harness.receive(pipe, "started")
+    harness.wait(lambda: harness.landscape_view(run_id)["complete"])
+    harness.stop(owner, pipe, hard=True)
+    _process, _pipe = _successor(harness, changed=False)
+    serving = time.monotonic()
+    owner_id = harness.run(run_id).owner_instance_id
+    assert owner_id is not None and not harness.dead_owner_expired(session_id, owner_id, run_id)
+    assert _leaderships(harness, run_id) == 1
+
+    harness.wait(lambda: _leaderships(harness, run_id) == 2, deadline=_NEXT_LOOK_SECONDS)
+
+    # The periodic pass comes 300 s after the start.
+    assert time.monotonic() - serving < _NEXT_LOOK_SECONDS
+
+
+def test_a_server_that_starts_beside_a_living_one_leaves_its_run(harness: _Harness) -> None:
+    owner, pipe = harness.spawn(_owner_process, sealed=False, hold_prepared=True)
+    _session_id, run_id = harness.receive(pipe, "started")
+    assert harness.receive(pipe, "prepared") == run_id
+    before = harness.run(run_id)
+    process, _pipe = _successor(harness, changed=False)
+
+    time.sleep(_NEXT_LOOK_SECONDS)
+
+    after = harness.run(run_id)
+    assert (after.status, after.owner_instance_id) == (before.status, before.owner_instance_id) == ("running", before.owner_instance_id)
+    assert _leaderships(harness, run_id) == 1
+    assert owner.is_alive() and process.is_alive()
+
+
+@pytest.mark.parametrize(
+    ("changed", "other_settings", "reason", "message"),
+    [
+        pytest.param(
+            False, {"plugin_allowlist": ("transform:passthrough",)}, "compatibility_mismatch", _PLUGINS_CHANGED_MESSAGE, id="plugins"
+        ),
+        pytest.param(True, None, "implementation_drift", _BUILD_CHANGED_MESSAGE, id="upgrade"),
+        pytest.param(
+            False,
+            {"execution_rate_limit": RateLimitSettings(default_requests_per_minute=7)},
+            "compatibility_mismatch",
+            "The rate limits for this run's external calls changed while it was in progress, and the run cannot continue under "
+            "other limits; run it again.",
+            id="rate-limits",
+        ),
+    ],
+)
+def test_prepared_admission_ends_after_a_change_and_frees_slot(
+    harness: _Harness, changed: bool, other_settings: dict[str, object] | None, reason: str, message: str
+) -> None:
+    session_id, run_id = _start_prepared(harness)
+    _process, pipe = _successor(harness, changed=changed, other_settings=other_settings)
+    row = harness.wait_for_saga(run_id, "terminal")
+    told = f"{message} {NOTHING_WRITTEN}"
+    assert (row.status, row.cancellation_source, row.recovery_required_reason, row.error) == ("cancelled", "reconciler", reason, told)
+    after = harness.landscape_view(run_id)
+    assert (after["status"], after["rows"]) == ("interrupted", 0)
+    status, body = _request(harness, pipe, "get", run_id)
+    assert status == 200 and body["settlement"] == "stopped_by_system" and body["error"] == told
+    status, _ = _request(harness, pipe, "execute", session_id)
+    assert status == 202
+
+
 @pytest.mark.parametrize("sealed", [True, False], ids=["sealed", "mid-read"])
-def test_abandoned_run_after_upgrade_keeps_base_outcome(harness: _Harness, sealed: bool) -> None:
-    """A run already abandoned in Landscape (the operator's ``elspeth abandon``) keeps base's plain cancel after an upgrade, whether or not its input was sealed."""
+def test_abandoned_run_after_upgrade_ends_with_the_neutral_message(harness: _Harness, sealed: bool) -> None:
+    """A run already abandoned in Landscape (the operator's ``elspeth abandon``) ends with the neutral message after an upgrade, whether or not its input was sealed."""
     session_id, run_id = _start_in_flight(harness, sealed=sealed, hard=True)
     with LandscapeDB.from_url(harness.databases.landscape_runtime_url, create_tables=False) as db:
-        abandon_leaderless_run(db, run_id)
+        # The killed writer may have claimed a payload without sealing it.
+        binding = require_ready_payload_root(db, harness.data_dir / "payloads")
+        abandon_leaderless_run(db, run_id, payload_binding=binding)
     assert harness.abandon_count(run_id) == 1
     assert harness.run(run_id).status == "running"
     _process, pipe = _successor(harness, changed=True)
     row = harness.wait_for_saga(run_id, "terminal")
-    assert (row.status, row.cancellation_source, row.recovery_required_reason, row.error) == ("cancelled", None, None, None)
+    assert (row.status, row.cancellation_source, row.recovery_required_reason, row.error) == (
+        "cancelled",
+        "reconciler",
+        "unknown",
+        _told(harness, _ENDED_IN_AUDIT_MESSAGE),
+    )
     assert harness.abandon_count(run_id) == 1
     status, body = _request(harness, pipe, "get", run_id)
-    assert status == 200 and body["settlement"] is None
+    assert status == 200 and body["settlement"] == "stopped_by_system" and body["error"] == _told(harness, _ENDED_IN_AUDIT_MESSAGE)
     status, _ = _request(harness, pipe, "execute", session_id)
     assert status == 202
 
@@ -592,13 +753,13 @@ def test_drain_mid_read_settles_and_frees_slot(harness: _Harness, changed: bool)
     row = harness.wait_for_saga(run_id, "terminal")
     assert (row.status, row.error, row.cancellation_source, row.recovery_required_reason) == (
         "cancelled",
-        _MID_READ_MESSAGE,
+        _told(harness, _MID_READ_MESSAGE),
         "reconciler",
         "incomplete_source",
     )
     assert harness.landscape_view(run_id)["status"] == "interrupted"
     status, body = _request(harness, pipe, "get", run_id)
-    assert status == 200 and body["settlement"] == "stopped_by_system" and body["error"] == _MID_READ_MESSAGE
+    assert status == 200 and body["settlement"] == "stopped_by_system" and body["error"] == _told(harness, _MID_READ_MESSAGE)
     status, _ = _request(harness, pipe, "execute", session_id)
     assert status == 202
     # The drained run's sink file stays downloadable after settlement (no output blob rows exist to finalize).
@@ -613,24 +774,32 @@ def test_hard_kill_same_build_mid_read_settles(harness: _Harness) -> None:
         "cancelled",
         "reconciler",
         "incomplete_source",
-        _MID_READ_MESSAGE,
+        _told(harness, _MID_READ_MESSAGE),
     )
     assert harness.landscape_view(run_id)["status"] == "interrupted"
     status, body = _request(harness, pipe, "get", run_id)
-    assert status == 200 and body["settlement"] == "stopped_by_system" and body["error"] == _MID_READ_MESSAGE
+    assert status == 200 and body["settlement"] == "stopped_by_system" and body["error"] == _told(harness, _MID_READ_MESSAGE)
     status, _ = _request(harness, pipe, "execute", session_id)
     assert status == 202
 
 
 @pytest.mark.parametrize("changed", [False, True])
-def test_drained_sealed_run_preserves_terminal_projection(harness: _Harness, changed: bool) -> None:
+def test_a_sealed_run_stopped_with_its_server_is_continued_or_says_why_not(harness: _Harness, changed: bool) -> None:
     session_id, run_id = _start_in_flight(harness, sealed=True, hard=False)
+    assert harness.landscape_view(run_id)["status"] == "interrupted"
+    assert harness.run(run_id).status == "running"
     _process, pipe = _successor(harness, changed=changed)
     row = harness.wait_for_saga(run_id, "terminal")
-    # Today's exact outcome (D1 drain routing stays un-built): silent cancel, no settlement.
-    assert (row.status, row.error, row.cancellation_source) == ("cancelled", None, None)
     status, body = _request(harness, pipe, "get", run_id)
-    assert status == 200 and body["settlement"] is None
+    if changed:
+        assert (row.status, row.error, row.cancellation_source) == ("cancelled", f"{_BUILD_CHANGED_MESSAGE} {WRITTEN_AGAIN}", "reconciler")
+        assert status == 200 and body["settlement"] == "stopped_by_system"
+    else:
+        assert (row.status, row.rows_failed, row.error, row.cancellation_source) == ("completed", 0, None, None)
+        (output,) = (harness.data_dir / "outputs").rglob("output.csv")
+        written = output.read_text().splitlines()[1:]
+        assert (len(written), len(set(written))) == (_ROWS, _ROWS)
+        assert status == 200 and body["settlement"] is None
     status, _ = _request(harness, pipe, "execute", session_id)
     assert status == 202
     assert _artifact_download_statuses(harness, pipe, run_id) == [200]
@@ -662,6 +831,9 @@ def test_item_lease_wait_separates_stranded_from_expired(items: list[tuple[str, 
 def test_hard_kill_same_build_sealed_run_resumes(harness: _Harness) -> None:
     """A same-build hard kill of a run whose sources are complete resumes; it is never settled.
 
+    The successor runs on a host with another kernel and another name, as a
+    replaced container does; the installation is the same.
+
     Resume does not yet reclaim an evicted worker's unexpired item lease
     (a resume inside that window fails the run), so this test waits the
     lease out before starting the successor; remove the wait when resume
@@ -669,7 +841,7 @@ def test_hard_kill_same_build_sealed_run_resumes(harness: _Harness) -> None:
     """
     session_id, run_id = _start_in_flight(harness, sealed=True, hard=True)
     harness.wait(lambda: harness.item_leases_expired(run_id), deadline=_ITEM_LEASE_DEADLINE)
-    _process, pipe = _successor(harness, changed=False)
+    _process, pipe = _successor(harness, changed=False, another_host=True)
     row = harness.wait_for_saga(run_id, "terminal")
     assert (row.status, row.rows_failed) == ("completed", 0)
     status, body = _request(harness, pipe, "get", run_id)

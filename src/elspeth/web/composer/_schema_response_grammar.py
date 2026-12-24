@@ -279,7 +279,7 @@ def readmit_json_schema(value: JSONSchemaSnapshot) -> JSONSchemaSnapshot:
     """Check the immutable representation before encoding keyword domains."""
     if type(value) is not JSONSchemaSnapshot:
         raise FrameworkBugError("Cached plugin JSON Schema has the wrong owned type")
-    frozen = parse_frozen_response_json(value.keywords)
+    frozen = parse_frozen_response_json(value.keywords, label="Cached plugin JSON Schema")
     if not isinstance(frozen, Mapping):
         raise FrameworkBugError("Cached plugin JSON Schema root must be an immutable object")
     try:
@@ -293,7 +293,7 @@ def readmit_knob_schema(value: KnobSchemaSnapshot) -> KnobSchemaSnapshot:
     """Check every owned field and nested literal before any wire conversion."""
     if type(value) is not KnobSchemaSnapshot:
         raise FrameworkBugError("Cached plugin knob schema has the wrong owned type")
-    frozen = parse_frozen_response_json(value.fields)
+    frozen = parse_frozen_response_json(value.fields, label="Cached plugin knob schema")
     if type(frozen) is not tuple:
         raise FrameworkBugError("Cached plugin knob fields must be an immutable sequence")
     admitted: list[Mapping[str, FrozenResponseJSON]] = []
@@ -309,7 +309,7 @@ def readmit_knob_schema(value: KnobSchemaSnapshot) -> KnobSchemaSnapshot:
 
 
 def parse_json_schema(value: object) -> JSONSchemaSnapshot:
-    frozen = parse_response_json(value)
+    frozen = parse_response_json(value, label="Plugin JSON Schema")
     try:
         _mapping(value)
         _schema_node(value)
@@ -321,7 +321,7 @@ def parse_json_schema(value: object) -> JSONSchemaSnapshot:
 
 
 def parse_knob_schema(value: object) -> KnobSchemaSnapshot:
-    frozen = parse_response_json(value)
+    frozen = parse_response_json(value, label="Plugin knob schema")
     try:
         _knob_node(value)
     except (SchemaKeywordInvalid, RecursionError):

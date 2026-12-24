@@ -18,7 +18,7 @@ from typer.testing import CliRunner
 
 from elspeth.cli import app
 from elspeth.core.landscape import LandscapeDB
-from elspeth.core.landscape.schema import call_verifications_table, node_states_table, runs_table
+from elspeth.core.landscape.schema import call_verifications_table, calls_table, node_states_table, runs_table
 from elspeth.plugins.sinks.json_sink import JSONSink
 from elspeth.plugins.sources.csv_source import CSVSource
 from elspeth.plugins.transforms.passthrough import PassThrough
@@ -253,7 +253,7 @@ def test_cli_http_replay_has_no_network_and_verify_persists_mismatch(tmp_path: P
     settings["replay_from"] = live_run_id
     with (
         patch("socket.getaddrinfo", side_effect=AssertionError("replay resolved DNS")),
-        patch("elspeth.plugins.infrastructure.clients.http.httpx.Client", side_effect=AssertionError("replay opened HTTP client")),
+        patch("elspeth.plugins.infrastructure.clients.deadline.GuardedClient", side_effect=AssertionError("replay opened HTTP client")),
         patch.object(JSONSink, "commit_effect", side_effect=AssertionError("replay published sink")),
     ):
         replay = invoke()
@@ -327,7 +327,9 @@ def test_cli_http_replay_has_no_network_and_verify_persists_mismatch(tmp_path: P
     settings["run_mode"] = "replay"
     with (
         patch("socket.getaddrinfo", side_effect=AssertionError("corrupt replay resolved DNS")),
-        patch("elspeth.plugins.infrastructure.clients.http.httpx.Client", side_effect=AssertionError("corrupt replay opened HTTP client")),
+        patch(
+            "elspeth.plugins.infrastructure.clients.deadline.GuardedClient", side_effect=AssertionError("corrupt replay opened HTTP client")
+        ),
         patch.object(JSONSink, "commit_effect", side_effect=AssertionError("corrupt replay published sink")),
     ):
         corrupt = invoke()
@@ -380,7 +382,7 @@ def test_cli_replay_refuses_sensitive_query_without_exact_transport(tmp_path: Pa
     settings["replay_from"] = json.loads(live.output.strip().splitlines()[-1])["run_id"]
     with (
         patch("socket.getaddrinfo", side_effect=AssertionError("replay resolved DNS")),
-        patch("elspeth.plugins.infrastructure.clients.http.httpx.Client", side_effect=AssertionError("replay opened HTTP client")),
+        patch("elspeth.plugins.infrastructure.clients.deadline.GuardedClient", side_effect=AssertionError("replay opened HTTP client")),
         patch.object(JSONSink, "commit_effect", side_effect=AssertionError("replay published sink")),
     ):
         replay = invoke()
@@ -442,7 +444,7 @@ def test_cli_openrouter_replay_and_verify_ignore_response_metadata(tmp_path: Pat
     settings["run_mode"] = "replay"
     settings["replay_from"] = source_run_id
     with (
-        patch("elspeth.plugins.infrastructure.clients.http.httpx.Client", side_effect=AssertionError("replay opened HTTP client")),
+        patch("elspeth.plugins.infrastructure.clients.deadline.GuardedClient", side_effect=AssertionError("replay opened HTTP client")),
         patch.object(JSONSink, "commit_effect", side_effect=AssertionError("replay published sink")),
     ):
         replay = invoke()
@@ -573,3 +575,20 @@ def test_cli_llm_replay_skips_sdk_and_verify_persists_mismatch(tmp_path: Path) -
             )
         ).all()
         assert any(is_match is False and source_call_id is not None for is_match, source_call_id in decisions)
+
+    # A malformed retained success must stop verification before an SDK call.
+    with LandscapeDB.from_url(f"sqlite:///{tmp_path / 'landscape.db'}", create_tables=False) as db, db.engine.begin() as connection:
+        source_states = select(node_states_table.c.state_id).where(node_states_table.c.run_id == live_run_id)
+        corrupted = connection.execute(
+            calls_table.update()
+            .where(calls_table.c.state_id.in_(source_states), calls_table.c.call_type == "llm", calls_table.c.status == "success")
+            .values(error_json="{")
+        )
+        assert corrupted.rowcount == 1
+    client.reset_mock()
+    with patch("openai.AzureOpenAI", return_value=client):
+        refused = invoke()
+    assert refused.exit_code != 0, refused.output
+    assert "error evidence is malformed" in refused.output
+    client.chat.completions.create.assert_not_called()
+    assert sink_path.read_bytes() == artifact

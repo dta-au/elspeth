@@ -34,12 +34,13 @@ from sqlalchemy import insert, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.pool import StaticPool
 
+from elspeth.contracts.composer_effect_receipts import EffectArgumentsDigest
 from elspeth.contracts.enums import CreationModality
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.web.catalog.policy_view import PolicyCatalogView
 from elspeth.web.composer.protocol import ToolArgumentError
 from elspeth.web.composer.state import CompositionState, PipelineMetadata
-from elspeth.web.composer.tools import _prepare_blob_create, execute_tool
+from elspeth.web.composer.tools import _prepare_blob_create
 from elspeth.web.coordination.sqlite_authority import SQLiteLocalSessionOperationAuthority
 from elspeth.web.dependencies import create_catalog_service
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
@@ -51,7 +52,9 @@ from elspeth.web.sessions.models import (
 )
 from elspeth.web.sessions.schema import initialize_session_schema
 from tests.fixtures.identities import ensure_test_identity
+from tests.helpers.composer_effect_origins import composer_origin, effect_binder
 from tests.helpers.session_fences import fenced_operation_context
+from tests.helpers.tool_calls import execute_tool
 
 # ─────────────────────────────────────────────────────────────────────────
 # Test fixtures
@@ -177,6 +180,7 @@ def test_verbatim_blob_records_creation_modality_and_message_id(tmp_path: Path) 
             session_id=session_id,
             user_message_id=user_message_id,
             user_message_content=_USER_MESSAGE_CONTENT,
+            effect_origin=effect_binder(engine, context, "set_pipeline", user_message_id),
             session_operation_context=context,
             session_operation_authority=SQLiteLocalSessionOperationAuthority(engine),
         )
@@ -222,6 +226,7 @@ def test_create_blob_persists_authored_filename_and_description(tmp_path: Path, 
             session_id=session_id,
             user_message_id=user_message_id,
             user_message_content=_USER_MESSAGE_CONTENT,
+            effect_origin=effect_binder(engine, context, "create_blob", user_message_id),
             session_operation_context=context,
             session_operation_authority=SQLiteLocalSessionOperationAuthority(engine),
         )
@@ -269,6 +274,13 @@ def test_llm_generated_blob_carries_llm_provenance(tmp_path: Path) -> None:
     with fenced_operation_context(engine, session_id) as context:
         quota_error = _persist_prepared_blob_create(
             prepared,
+            origin=composer_origin(engine, context, "create_blob", prepared.created_from_message_id),
+            effect_arguments=EffectArgumentsDigest.create_blob(
+                filename=prepared.filename,
+                mime_type=prepared.mime_type,
+                content=prepared.content_bytes.decode(),
+                description=prepared.description,
+            ),
             session_engine=engine,
             session_id=session_id,
             session_operation_context=context,
@@ -373,6 +385,13 @@ def test_cross_session_message_id_rejected(tmp_path: Path) -> None:
     with fenced_operation_context(engine, session_a_id) as context, pytest.raises(IntegrityError):
         _persist_prepared_blob_create(
             prepared,
+            origin=composer_origin(engine, context, "create_blob", prepared.created_from_message_id),
+            effect_arguments=EffectArgumentsDigest.create_blob(
+                filename=prepared.filename,
+                mime_type=prepared.mime_type,
+                content=prepared.content_bytes.decode(),
+                description=prepared.description,
+            ),
             session_engine=engine,
             session_id=session_a_id,
             session_operation_context=context,

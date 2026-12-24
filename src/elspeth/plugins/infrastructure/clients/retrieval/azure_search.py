@@ -5,17 +5,22 @@ from __future__ import annotations
 import math
 import re
 import urllib.parse
-from typing import TYPE_CHECKING, Any, Literal, Protocol, Self, cast
+from collections.abc import Mapping
+from typing import TYPE_CHECKING, Any, Literal, NamedTuple, Protocol, Self, TypedDict, cast
 
 import httpx
 from pydantic import BaseModel, Field, ValidationInfo, field_validator, model_validator
 
 from elspeth.contracts.call_data import HTTPCallRequest, RawCallPayload
-from elspeth.contracts.call_mode import CallModeSession, ReplaySSRFRequest
+from elspeth.contracts.call_mode import CallModeSession, ReplaySSRFRequest, SourceRequestNotSentError
 from elspeth.contracts.coordination import CoordinationToken, WorkerMembershipToken
 from elspeth.contracts.enums import CallType, RunMode
+from elspeth.contracts.hashing import canonical_json
+from elspeth.contracts.http_header_values import InvalidHTTPHeaderValue, require_bearer_token, require_http_header_value
+from elspeth.contracts.malformed_response import MalformedResponseError, MalformedResponseReason, ResponseRefusedError
 from elspeth.contracts.probes import CollectionReadinessResult
 from elspeth.contracts.scheduler import TokenWorkItem
+from elspeth.contracts.secret_scrub import REDACTED_SECRET_TEXT, scrub_text_for_audit
 from elspeth.contracts.trust_boundary import trust_boundary
 from elspeth.core.security.web import (
     NetworkError,
@@ -26,8 +31,10 @@ from elspeth.core.security.web import (
     validate_url_for_ssrf,
 )
 from elspeth.core.url_validation import parse_credential_url_components
-from elspeth.plugins.infrastructure.clients.fingerprinting import fingerprint_headers, fingerprint_url
-from elspeth.plugins.infrastructure.clients.retrieval.base import RetrievalError
+from elspeth.plugins.infrastructure.clients.fingerprinting import fingerprint_headers, fingerprint_url, safe_http_error_text
+from elspeth.plugins.infrastructure.clients.http import HTTPResponseBodyRefused, ResponseParse
+from elspeth.plugins.infrastructure.clients.response_text import ResponseAdmissionError, decode_response_text, parse_response_json
+from elspeth.plugins.infrastructure.clients.retrieval.base import RetrievalError, RetrievalNotSentError
 from elspeth.plugins.infrastructure.clients.retrieval.types import RetrievalChunk
 
 if TYPE_CHECKING:
@@ -39,8 +46,60 @@ if TYPE_CHECKING:
 _AZURE_SEARCH_MANAGED_IDENTITY_SUFFIX = ".search.windows.net"
 _AZURE_SEARCH_TOKEN_SCOPE = "https://search.azure.com/.default"
 _AZURE_FIELD_NAME = re.compile(r"^[A-Za-z][A-Za-z0-9_]*$")
+_SKIP_ID_MAX_BYTES = 256
 
 AzureSearchAuthMode = Literal["api_key", "managed_identity"]
+
+
+class _SearchAdmission(NamedTuple):
+    chunks: list[RetrievalChunk]
+    skipped_items: list[dict[str, Any]]
+
+
+class _RetainedSkipId(TypedDict):
+    id: str | int | None
+
+
+class _OmittedSkipId(TypedDict):
+    id_status: Literal["invalid", "oversize", "redacted"]
+
+
+def _skip_id(value: object) -> _RetainedSkipId | _OmittedSkipId:
+    """Keep a complete, safe identifier or explain its absence. Never persist a prefix."""
+    if value is None:
+        return {"id": None}
+    if type(value) is int and -(2**53) < value < 2**53:
+        return {"id": value}
+    if type(value) is not str or not value:
+        return {"id_status": "invalid"}
+    # Each code point costs at least one byte plus the enclosing quotes.
+    if len(value) > _SKIP_ID_MAX_BYTES - 2:
+        return {"id_status": "oversize"}
+    try:
+        size = len(canonical_json(value).encode("utf-8"))
+    except ValueError:
+        return {"id_status": "invalid"}
+    if size > _SKIP_ID_MAX_BYTES:
+        return {"id_status": "oversize"}
+    if scrub_text_for_audit(value) == REDACTED_SECRET_TEXT:
+        return {"id_status": "redacted"}
+    return {"id": value}
+
+
+def _search_results(response: Mapping[str, object]) -> list[object]:
+    if "value" not in response:
+        raise MalformedResponseError("Azure AI Search response missing 'value' array", reason=MalformedResponseReason.SEARCH_SHAPE)
+    results = response["value"]
+    if type(results) is not list:
+        raise MalformedResponseError(
+            f"Azure AI Search response 'value' must be an array, got {type(results).__name__}", reason=MalformedResponseReason.SEARCH_SHAPE
+        )
+    return results
+
+
+# azure-identity asks the managed identity endpoint up to six times, each with
+# 2 s to connect and azure-core's 300 s to read, and pauses 75 s in all.
+LONGEST_TOKEN_REQUEST_SECONDS = 6 * (2 + 300) + 75
 
 
 class _ManagedIdentityCredential(Protocol):
@@ -160,8 +219,7 @@ class AzureSearchProviderConfig(BaseModel):
     @classmethod
     def validate_api_key_format(cls, v: str | None) -> str | None:
         if v is not None:
-            if any(c in v for c in "\r\n\x00"):
-                raise ValueError("api_key must not contain newlines or null bytes")
+            require_http_header_value(v, "api-key", config_field="api_key")
             if len(v) > 256:
                 raise ValueError(f"api_key exceeds maximum length of 256, got {len(v)}")
         return v
@@ -300,11 +358,19 @@ class AzureSearchProvider:
 
                 token = credential.get_token(_AZURE_SEARCH_TOKEN_SCOPE)
             except AzureError as exc:
-                raise RetrievalError(
+                raise RetrievalNotSentError(
                     f"Azure managed identity token acquisition failed for {self._config.endpoint} index {self._config.index!r}: {exc}",
+                    cause="token_unavailable",
                     retryable=False,
                 ) from exc
-            return {"Authorization": f"Bearer {token.token}"}
+            bearer = token.token
+            if type(bearer) is not str or not bearer:
+                raise RetrievalNotSentError(InvalidHTTPHeaderValue.message, cause="token_unavailable", retryable=False)
+            try:
+                require_bearer_token(bearer)
+            except InvalidHTTPHeaderValue:
+                raise RetrievalNotSentError(InvalidHTTPHeaderValue.message, cause="token_unavailable", retryable=False) from None
+            return {"Authorization": f"Bearer {bearer}"}
         return {}
 
     def _get_managed_identity_credential(self) -> _ManagedIdentityCredential:
@@ -316,9 +382,10 @@ class AzureSearchProvider:
             try:
                 from azure.identity import ManagedIdentityCredential
             except ImportError as exc:
-                raise RetrievalError(
+                raise RetrievalNotSentError(
                     "Azure managed identity token acquisition failed: azure-identity is not installed. "
                     "Install elspeth with the 'azure' extra or use api_key authentication.",
+                    cause="token_unavailable",
                     retryable=False,
                 ) from exc
             client_id = self._config.client_id
@@ -329,15 +396,35 @@ class AzureSearchProvider:
     def _safe_request(self, url: str, *, state_id: str | None = None, operation_id: str | None = None) -> SSRFSafeRequest:
         """Validate a live URL or an exact archived DNS pin for replay."""
         session = self._call_mode_session
-        if session is not None and session.mode is RunMode.REPLAY:
-            archived = session.replay_ssrf_request(
-                original_url=url,
-                call_type=CallType.HTTP,
-                current_state_id=state_id,
-                current_operation_id=operation_id,
-            )
-            return validate_archived_ssrf_request(url, archived)
-        return validate_url_for_ssrf(url)
+        try:
+            if session is not None and session.mode is RunMode.REPLAY:
+                archived = session.replay_ssrf_request(
+                    original_url=url,
+                    call_type=CallType.HTTP,
+                    current_state_id=state_id,
+                    current_operation_id=operation_id,
+                )
+                return validate_archived_ssrf_request(url, archived)
+            return validate_url_for_ssrf(url)
+        except SSRFBlockedError as exc:
+            raise RetrievalNotSentError.from_refusal(f"Azure AI Search endpoint blocked by SSRF validation: {exc}", exc) from exc
+        except NetworkError as exc:
+            raise RetrievalNotSentError.from_refusal(f"Azure AI Search endpoint DNS validation failed: {exc}", exc) from exc
+
+    def _verify_not_sent(self, recorded: RetrievalNotSentError, *, session: CallModeSession, state_id: str) -> RetrievalError:
+        """Repeat the live steps up to the one which failed in the source row, and record a different outcome."""
+        try:
+            self._safe_request(self._search_url)
+            if recorded.cause == "token_unavailable":
+                self._auth_headers()
+        except RetrievalNotSentError as live:
+            if live.cause == recorded.cause:
+                return live
+            session.record_row_mismatch(current_state_id=state_id)
+            # The source row has another attempt only if it could retry its own failure.
+            return RetrievalNotSentError(str(live), cause=live.cause, retryable=live.retryable and recorded.retryable)
+        session.record_row_mismatch(current_state_id=state_id)
+        return RetrievalError("The search could be sent now, but the source run has no request for it", retryable=False)
 
     def _verify_preflight_request(
         self,
@@ -416,19 +503,10 @@ class AzureSearchProvider:
         member_token: WorkerMembershipToken,
         work_item: TokenWorkItem,
     ) -> list[RetrievalChunk]:
-        response_data = self._execute_search(
-            query, top_k, state_id=state_id, token_id=token_id, member_token=member_token, work_item=work_item
+        chunks, skipped_items = self._execute_search(
+            query, top_k, min_score=min_score, state_id=state_id, token_id=token_id, member_token=member_token, work_item=work_item
         )
-        chunks, skipped_items = self._parse_response(response_data, min_score)
-        # "Record what we didn't get" — skipped items are audit evidence.
-        # Store on instance so callers (AzureAISearchTransform) can include
-        # skip counts in their audit success_reason metadata, which flows
-        # into the Landscape audit trail.
-        # "Record what we didn't get" — skipped items are audit evidence.
-        # Stored on instance for the caller (AzureAISearchTransform) to include
-        # in the Landscape audit trail via success_reason metadata.
-        # No logger.debug — per logging policy, pipeline activity belongs
-        # in the Landscape, not in logs.
+        # The transform includes skipped-item evidence in its audited outcome.
         self.last_skipped_count = len(skipped_items)
         self.last_skipped_reasons = skipped_items
         return chunks
@@ -438,30 +516,35 @@ class AzureSearchProvider:
         query: str,
         top_k: int,
         *,
+        min_score: float,
         state_id: str,
         token_id: str | None,
         member_token: WorkerMembershipToken,
         work_item: TokenWorkItem,
-    ) -> dict[str, Any]:
+    ) -> _SearchAdmission:
         body = self._build_request_body(query, top_k)
+        parse = ResponseParse(lambda response: self._parse_search_response(response, min_score))
 
         # Update per-call audit scoping on the shared client.
         self._http_client.update_call_context(state_id, token_id, member_token=member_token, work_item=work_item)
 
         try:
-            verify_source_call_id = self._verify_preflight_request(
-                method="POST", url=self._search_url, json_body=RawCallPayload(body), state_id=state_id, operation_id=None
-            )
             try:
+                verify_source_call_id = self._verify_preflight_request(
+                    method="POST", url=self._search_url, json_body=RawCallPayload(body), state_id=state_id, operation_id=None
+                )
                 safe_request = self._safe_request(self._search_url, state_id=state_id)
-            except SSRFBlockedError as exc:
-                raise RetrievalError(f"Azure AI Search endpoint blocked by SSRF validation: {exc}", retryable=False) from exc
-            except NetworkError as exc:
-                raise RetrievalError(f"Azure AI Search endpoint DNS validation failed: {exc}", retryable=True) from exc
+            except SourceRequestNotSentError as unsent:
+                recorded = RetrievalNotSentError.from_source_row(unsent)
+                session = self._call_mode_session
+                if session is None or session.mode is RunMode.REPLAY:
+                    raise recorded from unsent
+                raise self._verify_not_sent(recorded, session=session, state_id=state_id) from unsent
 
             response, _final_hostname_url, _call = self._http_client.request_ssrf_safe(
                 "POST",
                 safe_request,
+                response_classifier=parse.classify,
                 headers=self._auth_headers(),
                 json=body,
                 verify_source_call_id=verify_source_call_id if self._config.use_managed_identity else None,
@@ -480,29 +563,34 @@ class AzureSearchProvider:
                 raise RetrievalError(f"Azure AI Search server error: HTTP {status_code}", retryable=True, status_code=status_code)
             if status_code >= 400:
                 raise RetrievalError(f"Azure AI Search client error: HTTP {status_code}", retryable=False, status_code=status_code)
+            if not 200 <= status_code < 300:
+                raise RetrievalError(f"Unexpected Azure AI Search status: HTTP {status_code}", retryable=False, status_code=status_code)
 
-            from elspeth.contracts.json_parser import parse_json_strict
-
-            parsed, error = parse_json_strict(response.text)
-            if error is not None:
-                raise RetrievalError(
-                    f"Malformed JSON response from Azure AI Search: {error}",
-                    retryable=False,
-                )
-            if not isinstance(parsed, dict):
-                raise RetrievalError(
-                    f"Azure AI Search response must be a JSON object, got {type(parsed).__name__}",
-                    retryable=False,
-                )
-            return parsed
-        except RetrievalError:
+            return parse(response)
+        except HTTPResponseBodyRefused as exc:
+            raise RetrievalError(str(exc), retryable=False, status_code=exc.response_payload.status_code) from exc
+        except (MalformedResponseError, ResponseRefusedError, ResponseAdmissionError) as exc:
+            raise RetrievalError(str(exc), retryable=False) from exc
+        except (RetrievalError, InterruptedError):
+            # Cancellation is an OSError subclass. Keep it visible to the engine's shutdown path.
             raise
+        except SSRFBlockedError as exc:
+            # The answer has a redirect target which the client refuses, although it does not follow it.
+            raise RetrievalError(f"Azure AI Search answer refused: {exc}", retryable=False) from exc
         except (httpx.TimeoutException, httpx.ConnectError, httpx.NetworkError) as exc:
-            raise RetrievalError(f"Search request failed: {exc}", retryable=True) from exc
+            raise RetrievalError(f"Search request failed: {safe_http_error_text(str(exc))}", retryable=True) from exc
         except httpx.HTTPError as exc:
-            raise RetrievalError(f"HTTP error during search: {exc}", retryable=True) from exc
+            raise RetrievalError(f"HTTP error during search: {safe_http_error_text(str(exc))}", retryable=True) from exc
         except (ConnectionError, TimeoutError, OSError) as exc:
             raise RetrievalError(f"Search request failed: {exc}", retryable=True) from exc
+
+    def _parse_search_response(self, response: httpx.Response, min_score: float) -> _SearchAdmission:
+        parsed = parse_response_json(decode_response_text(response, media="json"), check_depth=True)
+        if not isinstance(parsed, dict):
+            raise MalformedResponseError(
+                f"Azure AI Search response must be a JSON object, got {type(parsed).__name__}", reason=MalformedResponseReason.SEARCH_SHAPE
+            )
+        return self._parse_response(parsed, min_score)
 
     def _build_request_body(self, query: str, top_k: int) -> dict[str, Any]:
         body: dict[str, Any] = {"top": top_k}
@@ -536,24 +624,12 @@ class AzureSearchProvider:
         source="Azure AI Search /docs/search JSON response body (the result items and their per-item fields)",
         source_param="response_data",
         suppresses=("R1",),
-        invariant="raises RetrievalError when the top-level 'value' array is absent or not a list; per-item non-dict members and missing/invalid fields are coerced to a recorded skip (absence captured in skipped_items), never fabricated",
+        invariant="Raises MalformedResponseError for an invalid result array, non-finite score, or invalid chunk; retains the reason for each deliberately skipped item.",
         test_ref="tests/unit/plugins/infrastructure/clients/retrieval/test_azure_search.py::TestParseResponse::test_missing_value_key_raises",
-        test_fingerprint="af5342f173e6c43afedff0b28a3de9acf5a0fc990f0325f9dc5ff61aaa581d98",
+        test_fingerprint="742e52c939f1da7eeff441a52573f77601cb3f2427a79f670f9616d6ec66643e",
     )
-    def _parse_response(self, response_data: dict[str, Any], min_score: float) -> tuple[list[RetrievalChunk], list[dict[str, Any]]]:
-        if "value" not in response_data:
-            raise RetrievalError("Azure AI Search response missing 'value' array", retryable=False)
-
-        results = response_data["value"]
-        # Tier 3 boundary: 'value' may be present but not an array (object/string).
-        # Iterating a non-list would reach `item.get(...)` and raise raw
-        # AttributeError — a structural violation of the response, so raise
-        # RetrievalError here, parallel to the missing-'value' case above.
-        if not isinstance(results, list):
-            raise RetrievalError(
-                f"Azure AI Search response 'value' must be an array, got {type(results).__name__}",
-                retryable=False,
-            )
+    def _parse_response(self, response_data: Mapping[str, object], min_score: float) -> _SearchAdmission:
+        results = _search_results(response_data)
         chunks: list[RetrievalChunk] = []
         # Track items skipped at Tier 3 boundary — "record what we didn't get"
         skipped_items: list[dict[str, Any]] = []
@@ -575,14 +651,14 @@ class AzureSearchProvider:
             # not score is a recorded skip, never ranked on its BM25 score.
             raw_score = item.get(self._score_key)
             if raw_score is None:
-                skipped_items.append({"reason": "missing_score", "id": item_id})
+                skipped_items.append({"reason": "missing_score", **_skip_id(item_id)})
                 continue
 
             # Tier 3 boundary: validate score type before arithmetic.
             # Azure returns JSON — score could be string, bool, list, etc.
             # bool check required because isinstance(True, int) is True in Python.
             if isinstance(raw_score, bool) or not isinstance(raw_score, (int, float)):
-                skipped_items.append({"reason": "invalid_score_type", "id": item_id, "type": type(raw_score).__name__})
+                skipped_items.append({"reason": "invalid_score_type", **_skip_id(item_id), "type": type(raw_score).__name__})
                 continue
 
             normalized_score = self._normalize_score(raw_score)
@@ -591,13 +667,13 @@ class AzureSearchProvider:
 
             content = item.get(content_field)
             if content is None:
-                skipped_items.append({"reason": "missing_content", "id": item_id})
+                skipped_items.append({"reason": "missing_content", **_skip_id(item_id)})
                 continue
             if not isinstance(content, str):
-                skipped_items.append({"reason": "invalid_content_type", "id": item_id, "type": type(content).__name__})
+                skipped_items.append({"reason": "invalid_content_type", **_skip_id(item_id), "type": type(content).__name__})
                 continue
             if not content:
-                skipped_items.append({"reason": "empty_content", "id": item_id})
+                skipped_items.append({"reason": "empty_content", **_skip_id(item_id)})
                 continue
 
             source_id = item_id or item.get("@search.documentId")
@@ -605,7 +681,7 @@ class AzureSearchProvider:
                 # No identifier available — skip rather than fabricate "unknown".
                 # "record what we didn't get": absence is captured by the count
                 # gap between results returned and chunks emitted.
-                skipped_items.append({"reason": "missing_id", "keys": list(item.keys())})
+                skipped_items.append({"reason": "missing_id", "key_count": len(item)})
                 continue
 
             # The embedding (vector_field) and Azure's @search.* annotations are
@@ -634,18 +710,20 @@ class AzureSearchProvider:
                     )
                 )
             except ValueError as exc:
-                raise RetrievalError(f"Provider returned invalid data: {exc}", retryable=False) from exc
+                raise MalformedResponseError(
+                    "Azure AI Search returned an invalid chunk", reason=MalformedResponseReason.SEARCH_CHUNK
+                ) from exc
 
         chunks.sort(key=lambda c: c.score, reverse=True)
-        return chunks, skipped_items
+        return _SearchAdmission(chunks, skipped_items)
 
     def _normalize_score(self, raw_score: float) -> float:
-        if not math.isfinite(raw_score):
-            raise RetrievalError(
-                f"Azure AI Search returned non-finite score: {raw_score!r}. "
-                f"This indicates a malformed API response (Tier 3 boundary violation).",
-                retryable=False,
-            )
+        try:
+            finite = math.isfinite(raw_score)
+        except OverflowError as exc:
+            raise MalformedResponseError("Azure AI Search score exceeds float range", reason=MalformedResponseReason.SEARCH_SCORE) from exc
+        if not finite:
+            raise MalformedResponseError("Azure AI Search returned a non-finite score", reason=MalformedResponseReason.SEARCH_SCORE)
         min_val, max_val = self._score_range
         if max_val <= min_val:
             return 0.0
@@ -666,12 +744,7 @@ class AzureSearchProvider:
         verify_source_call_id = self._verify_preflight_request(
             method="GET", url=count_url, json_body=None, state_id=None, operation_id=operation_id
         )
-        try:
-            safe_request = self._safe_request(count_url, operation_id=operation_id)
-        except SSRFBlockedError as exc:
-            raise RetrievalError(f"Azure AI Search endpoint blocked by SSRF validation: {exc}", retryable=False) from exc
-        except NetworkError as exc:
-            raise RetrievalError(f"Azure AI Search endpoint DNS validation failed: {exc}", retryable=True) from exc
+        safe_request = self._safe_request(count_url, operation_id=operation_id)
 
         client = AuditedHTTPClient(
             execution=self._execution,
@@ -690,16 +763,37 @@ class AzureSearchProvider:
                 self._call_mode_session is not None and self._call_mode_session.mode is RunMode.VERIFY and self._config.use_managed_identity
             ),
         )
+
+        def admit(candidate: httpx.Response) -> CollectionReadinessResult:
+            try:
+                count = int(decode_response_text(candidate, media="text").strip())
+            except ValueError as exc:
+                raise MalformedResponseError("Non-integer count", reason=MalformedResponseReason.SEARCH_COUNT) from exc
+            if count < 0:
+                raise MalformedResponseError("Negative count", reason=MalformedResponseReason.SEARCH_COUNT)
+            return CollectionReadinessResult(
+                collection=index_name,
+                reachable=True,
+                count=count,
+                message=(f"Index '{index_name}' has {count} documents" if count > 0 else f"Index '{index_name}' is empty"),
+            )
+
+        parse = ResponseParse(admit)
         try:
             response, _final_url, _call = client.get_ssrf_safe(
                 safe_request,
+                response_classifier=parse.classify,
                 headers=self._auth_headers(),
                 verify_source_call_id=verify_source_call_id if self._config.use_managed_identity else None,
             )
+        except HTTPResponseBodyRefused as exc:
+            raise RetrievalError(str(exc), retryable=False, status_code=exc.response_payload.status_code) from exc
+        except SSRFBlockedError as exc:
+            raise RetrievalError(f"Azure AI Search readiness answer refused: {exc}", retryable=False) from exc
         except (httpx.TimeoutException, httpx.ConnectError, httpx.NetworkError) as exc:
-            raise RetrievalError(f"Readiness probe failed: {exc}", retryable=True) from exc
+            raise RetrievalError(f"Readiness probe failed: {safe_http_error_text(str(exc))}", retryable=True) from exc
         except httpx.HTTPError as exc:
-            raise RetrievalError(f"HTTP error during readiness probe: {exc}", retryable=True) from exc
+            raise RetrievalError(f"HTTP error during readiness probe: {safe_http_error_text(str(exc))}", retryable=True) from exc
         finally:
             client.close()
 
@@ -716,22 +810,18 @@ class AzureSearchProvider:
             raise RetrievalError(f"Azure AI Search readiness probe: HTTP {status_code}", retryable=True, status_code=status_code)
         if status_code >= 400:
             raise RetrievalError(f"Azure AI Search readiness probe: HTTP {status_code}", retryable=False, status_code=status_code)
-        try:
-            count = int(response.text.strip())
-        except ValueError:
-            # The body is not echoed: an HTML error page does not belong in an audit message.
-            return CollectionReadinessResult(
-                collection=index_name,
-                reachable=True,
-                count=None,
-                message=f"Index '{index_name}' returned a non-integer $count body",
+        if not 200 <= status_code < 300:
+            raise RetrievalError(
+                f"Unexpected Azure AI Search readiness probe status: HTTP {status_code}", retryable=False, status_code=status_code
             )
-        return CollectionReadinessResult(
-            collection=index_name,
-            reachable=True,
-            count=count,
-            message=(f"Index '{index_name}' has {count} documents" if count > 0 else f"Index '{index_name}' is empty"),
-        )
+        try:
+            return parse(response)
+        except (ResponseRefusedError, ResponseAdmissionError) as exc:
+            raise RetrievalError(str(exc), retryable=False) from exc
+        except MalformedResponseError:
+            return CollectionReadinessResult(
+                collection=index_name, reachable=True, count=None, message=f"Index '{index_name}' returned an invalid $count body"
+            )
 
     def close(self) -> None:
         """Release the shared HTTP client and its connection pool."""

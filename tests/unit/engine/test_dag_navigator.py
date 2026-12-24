@@ -301,6 +301,14 @@ class TestResolveJumpTargetSink:
         )
         assert nav.resolve_jump_target_sink(NodeID("branch-t1")) == "branch_sink"
 
+    def test_repeated_jump_observes_live_plugin_route(self) -> None:
+        node = NodeID("transform")
+        transform = _make_mock_transform(node_id="transform", on_success="first")
+        nav = _make_nav(node_to_plugin={node: transform}, node_to_next={node: None}, sink_names=frozenset({"first", "second"}))
+        assert nav.resolve_jump_target_sink(node) == "first"
+        transform.on_success = "second"
+        assert nav.resolve_jump_target_sink(node) == "second"
+
     def test_resolves_through_non_conforming_transform_on_success(self) -> None:
         """A transform-shaped plugin missing a protocol member still resolves its sink.
 

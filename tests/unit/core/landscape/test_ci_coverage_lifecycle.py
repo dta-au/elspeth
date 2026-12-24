@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -41,8 +42,10 @@ from elspeth.core.landscape.schema import (
     token_outcomes_table,
     tokens_table,
 )
+from elspeth.core.payload_ledger.permit import stage_for_permit
 from tests.fixtures.group_lineage import ensure_fork_group_record
 from tests.fixtures.landscape import RecorderSetup, make_recorder_with_run, register_test_node
+from tests.fixtures.run_payload_admission import reserve_run_payload
 from tests.unit.core.landscape.ci_coverage_lifecycle_node_faults import (
     node_fault_setup as node_fault_setup,
 )
@@ -254,17 +257,24 @@ def test_export_failure_requires_plain_error_string(setup: RecorderSetup) -> Non
 
 
 @pytest.mark.parametrize("case", ["legacy", "wrong-run", "attribution", "remove-policy", "add-policy", "corrupt-policy"])
-def test_permit_retry_refuses_changed_authority_or_baseline(setup: RecorderSetup, case: str) -> None:
+def test_permit_retry_refuses_changed_authority_or_baseline(setup: RecorderSetup, case: str, tmp_path: Path) -> None:
     from tests.unit.core.landscape.test_run_lifecycle_repository import _web_policy_evidence
 
     binding = RunStartPermitBinding("permit-run", "permit-1", 1, "a" * 64)
+    run_id = "different-run" if case == "wrong-run" else binding.run_id
+    payload = (
+        reserve_run_payload(setup.db, tmp_path / "payload", run_id)
+        if case in {"legacy", "wrong-run"}
+        else stage_for_permit(setup.db, root=tmp_path / "payload", permit=binding).admission
+    )
     policy = _web_policy_evidence()
-    values = {"config": {}, "canonical_version": "v1", "run_id": binding.run_id, "run_start_permit": binding}
+    values = {"config": {}, "canonical_version": "v1", "run_id": run_id, "run_start_permit": binding, "payload_admission": payload}
     if case == "legacy":
-        values.update(run_id=setup.run_id, run_start_permit=RunStartPermitBinding(setup.run_id, "legacy", 1, "b" * 64))
+        # Hold the run and payload identity fixed. Only the retry supplies a permit.
+        setup.run_lifecycle.begin_run({}, "v1", run_id=run_id, payload_admission=payload)
+        original = setup.run_lifecycle.get_run(run_id)
         message = "legacy run has no permit-bound baseline"
     elif case == "wrong-run":
-        values["run_id"] = "different-run"
         message = "exact run UUID"
     else:
         if case in {"remove-policy", "corrupt-policy"}:
@@ -286,7 +296,10 @@ def test_permit_retry_refuses_changed_authority_or_baseline(setup: RecorderSetup
             message = "corrupt admission evidence"
     with pytest.raises(AuditIntegrityError, match=message):
         setup.run_lifecycle.begin_run(**values)
-    if case not in {"legacy", "wrong-run"}:
+    if case == "wrong-run":
+        assert setup.run_lifecycle.get_run(run_id) is None
+        assert setup.run_lifecycle.get_run(binding.run_id) is None
+    else:
         assert setup.run_lifecycle.get_run(binding.run_id) == original
 
 
@@ -333,15 +346,25 @@ def test_aggregation_receipt_recovers_a_lost_commit_acknowledgement(setup: Recor
 
 
 def test_aggregation_receipt_reports_committed_but_unverifiable_readback(setup: RecorderSetup, monkeypatch: pytest.MonkeyPatch) -> None:
+    import elspeth.core.landscape.execution_repository as module
+
     values = _batch(setup)
+    real_transaction = module.fenced_leader_transaction
 
     @contextmanager
     def unavailable_read(_db: object) -> Iterator[Any]:
         raise OperationalError("SELECT", {}, RuntimeError("read transport unavailable"))
         yield
 
-    with monkeypatch.context() as patch:
+    @contextmanager
+    def commit_then_disable_readback(*args: Any, **kwargs: Any) -> Iterator[Any]:
+        with real_transaction(*args, **kwargs) as conn:
+            yield conn
+        # Payload preparation reads the run before the receipt transaction.
         patch.setattr(type(setup.db), "read_only_connection", unavailable_read)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(module, "fenced_leader_transaction", commit_then_disable_readback)
         with pytest.raises(LandscapePostCommitError, match="failed exact post-commit readback"):
             setup.execution.complete_aggregation_result(**values)
     assert setup.execution.get_batch("batch-1").status is BatchStatus.COMPLETED
@@ -391,7 +414,7 @@ def _batch(setup: RecorderSetup) -> dict[str, Any]:
         ),
         "expansion_parent_token_id": "tok-0",
         "duration_ms": 1.0,
-        "success_reason": None,
+        "success_reason_json": None,
         "context_after": AggregationFlushContext(
             trigger_type=TriggerType.END_OF_SOURCE.value,
             buffer_size=2,
@@ -577,7 +600,7 @@ def test_restore_refuses_corrupt_committed_aggregation_receipt(setup: RecorderSe
 )
 def test_coalesce_restore_refuses_damaged_commit_receipt(setup: RecorderSetup, case: str, message: str) -> None:
     register_test_node(setup.data_flow, setup.run_id, "merge-1", node_type=NodeType.COALESCE, plugin_name="coalesce")
-    row, _source = setup.data_flow.create_row_with_token(
+    row, opener = setup.data_flow.create_row_with_token(
         "source-0", 0, {"value": 1}, source_row_index=0, ingest_sequence=0, coordination_token=setup.coordination_token
     )
     parents = tuple(
@@ -588,7 +611,7 @@ def test_coalesce_restore_refuses_damaged_commit_receipt(setup: RecorderSetup, c
         )
         for branch in ("left", "right")
     )
-    ensure_fork_group_record(setup.factory, run_id=setup.run_id, group_id="fork-group", opener_token_id=parents[0].token_id)
+    ensure_fork_group_record(setup.factory, run_id=setup.run_id, group_id="fork-group", opener_token_id=opener.token_id)
     refs = tuple(TokenRef(token.token_id, setup.run_id) for token in parents)
     completions = tuple(
         CoalesceParentCompletion(

@@ -303,3 +303,5 @@ landscape:
   dump_to_jsonl: true
   dump_to_jsonl_path: audit.journal.jsonl
   dump_to_jsonl_include_payloads: true
+payload_store:
+  base_path: examples/openrouter_multi_query_assessment/runs/payloads/audit

@@ -1,19 +1,23 @@
 """Tests for database sink plugin."""
 
+import sqlite3
 from pathlib import Path
 from typing import Any
 
 import pytest
 from sqlalchemy import MetaData, Table, create_engine, select
 
-from elspeth.contracts import Determinism
+from elspeth.contracts import ArtifactDescriptor, Determinism
 from elspeth.contracts.plugin_context import PluginContext
 from elspeth.contracts.sink_effects import ResolvedSinkEffectMode, SinkEffectExecutionPurpose, SinkEffectInputKind
 from elspeth.engine.orchestrator.preflight import SinkEffectCapabilityError, validate_sink_effect_capability
 from elspeth.plugins.infrastructure.config_base import PluginConfigError
+from elspeth.plugins.sinks import database_sink
 from elspeth.plugins.sinks.database_sink import DatabaseSink, DatabaseSinkConfig
 from tests.fixtures.base_classes import inject_write_failure
 from tests.fixtures.factories import make_operation_context
+from tests.fixtures.sqlite_sync import PlantedSQLiteConnections, assert_planted
+from tests.fixtures.sqlite_sync import plant_sqlite_normal_sync as plant_sqlite_normal_sync
 
 # Strict schema config for tests - DataPluginConfig now requires schema
 # DatabaseSink requires fixed-column structure, so we use strict mode
@@ -26,7 +30,68 @@ EFFECT_LEDGER = {
 }
 
 
+def test_database_sink_artifact_location(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("ELSPETH_FINGERPRINT_KEY", "test-key")  # secret-scan: allow-this-line
+    url = "postgresql://role:prefix/SyntheticTailQ729@host/db"  # secret-scan: allow-this-line
+    sink = DatabaseSink({"url": url, "table": "output", "schema": STRICT_SCHEMA, "effect_ledger": EFFECT_LEDGER})
+    descriptor = ArtifactDescriptor.for_database(
+        url=sink._sanitized_url, table=sink._table_name, content_hash="a" * 64, payload_size=1, row_count=1
+    )
+    assert "SyntheticTailQ729" not in descriptor.path_or_uri
+    assert descriptor.path_or_uri == "db://output@postgresql://role@host/db"
+    assert "SyntheticTailQ729" not in sink._descriptor_json(descriptor)
+    assert sink._engine is None
+
+
 class TestDatabaseSinkEffectCapability:
+    @pytest.mark.parametrize("driver", ["sqlite", "sqlite+pysqlite"])
+    @pytest.mark.parametrize(
+        "query",
+        ["uri=true&cache=shared", "uri=true&cache=private", "uri=true&mode=ro", "uri=1&vfs=unix", "uri=true&timeout=3&other=sample"],
+    )
+    def test_sqlite_plain_filename_refuses_uri_suffix(self, driver: str, query: str, tmp_path: Path) -> None:
+        url = f"{driver}:///{tmp_path / 'out.db'}?{query}"
+        options = {"url": url, "table": "output", "schema": STRICT_SCHEMA, "effect_ledger": EFFECT_LEDGER}
+        with pytest.raises(PluginConfigError, match="file:") as caught:
+            DatabaseSink(options)
+        with pytest.raises(PluginConfigError, match="file:") as preflight:
+            DatabaseSink._resolve_sink_effect_mode(options, purpose=SinkEffectExecutionPurpose.FRESH)
+        for error in (caught.value, preflight.value):
+            assert error.field == "url"
+            assert "out.db" not in str(error)
+            assert query.split("&")[-1] not in str(error)
+        assert not any(tmp_path.iterdir())
+
+    @pytest.mark.parametrize("driver", ["sqlite", "sqlite+pysqlite"])
+    @pytest.mark.parametrize(
+        ("prefix", "query", "recorded"),
+        [
+            ("", "uri=true", "uri=true"),
+            ("", "uri=true&timeout=3", "timeout=3.0&uri=true"),
+            ("", "uri=false&cache=private", "uri=false"),
+            ("file:", "uri=true&cache=shared", "cache=shared&uri=true"),
+            ("file:", "uri=true&mode=ro", "mode=ro&uri=true"),
+        ],
+    )
+    def test_sqlite_sink_records_applied_options(self, driver: str, prefix: str, query: str, recorded: str, tmp_path: Path) -> None:
+        target = tmp_path / "out.db"
+        target.touch()
+        url = f"{driver}:///{prefix}{target}"
+        options = {"url": f"{url}?{query}", "table": "output", "schema": STRICT_SCHEMA, "effect_ledger": EFFECT_LEDGER}
+        assert DatabaseSink._resolve_sink_effect_mode(options, purpose=SinkEffectExecutionPurpose.FRESH) == ResolvedSinkEffectMode("append")
+        sink = DatabaseSink(options)
+        try:
+            sink._ensure_engine_and_metadata_initialized()
+            assert sink._engine is not None
+            with sink._engine.connect() as connection:
+                assert Path(connection.exec_driver_sql("PRAGMA database_list").one()[2]) == target
+            descriptor = ArtifactDescriptor.for_database(
+                url=sink._sanitized_url, table="output", content_hash="a" * 64, payload_size=1, row_count=1
+            )
+            assert descriptor.path_or_uri == f"db://output@{url}?{recorded}"
+        finally:
+            sink.close()
+
     def test_raw_mode_resolution_rejects_missing_ledger_without_construction(self, tmp_path: Path) -> None:
         with pytest.raises(SinkEffectCapabilityError, match="target-side effect ledger"):
             DatabaseSink._resolve_sink_effect_mode(
@@ -69,18 +134,28 @@ class TestDatabaseSinkEffectCapability:
             )
         assert not target_path.exists()
 
-    def test_effect_capability_rejects_unsupported_dialect_before_target_io(self) -> None:
-        sink = DatabaseSink(
-            {
-                "url": "mysql+pymysql://localhost/example",
-                "table": "output",
-                "schema": STRICT_SCHEMA,
-                "effect_ledger": EFFECT_LEDGER,
-            }
-        )
+    @pytest.mark.parametrize(
+        "driver", ["mssql", "mysql+pymysql", "oracle", "third_party", "sqlite+aiosqlite", "postgresql+asyncpg", "postgresql+pg8000"]
+    )
+    def test_effect_capability_rejects_unsupported_dialect_before_target_io(self, driver: str, monkeypatch: pytest.MonkeyPatch) -> None:
+        from elspeth.contracts.database_url import DatabaseURLRejection
+        from elspeth.contracts.url import SanitizedDatabaseUrl
 
-        with pytest.raises(SinkEffectCapabilityError, match=r"dialect.*mysql"):
-            validate_sink_effect_capability(sink, "append", SinkEffectInputKind.PIPELINE_MEMBERS)
+        created: list[str] = []
+        validate = SanitizedDatabaseUrl.__post_init__
+
+        def track_record(record: SanitizedDatabaseUrl) -> None:
+            created.append(record.sanitized_url)
+            validate(record)
+
+        monkeypatch.setattr(SanitizedDatabaseUrl, "__post_init__", track_record)
+        options = {"table": "output", "schema": STRICT_SCHEMA, "effect_ledger": EFFECT_LEDGER}
+        with pytest.raises(PluginConfigError) as caught:
+            DatabaseSink({**options, "url": f"{driver}://localhost/example"})
+        assert caught.value.cause == DatabaseURLRejection.UNSUPPORTED_DRIVER.value
+        assert created == []
+        DatabaseSink({**options, "url": "sqlite:///:memory:"})
+        assert created == ["sqlite:///:memory:"]
 
     def test_config_schema_advertises_target_ledger_contract(self) -> None:
         schema = DatabaseSink.get_config_schema()
@@ -108,6 +183,44 @@ class TestDatabaseSink:
     def db_url(self, tmp_path: Path) -> str:
         """Create a SQLite database URL."""
         return f"sqlite:///{tmp_path / 'test.db'}"
+
+    def test_sqlite_connection_has_full_sync(self, db_url: str, sqlite_starts_at_normal_sync: PlantedSQLiteConnections) -> None:
+        def assert_full_sync(connection: sqlite3.Connection) -> None:
+            assert connection.execute("PRAGMA synchronous").fetchone() == (2,)
+
+        sink = DatabaseSink({"url": db_url, "table": "output", "schema": STRICT_SCHEMA})
+        try:
+            sink._ensure_engine_and_metadata_initialized()
+            assert sink._engine is not None
+            with sink._engine.connect() as connection:
+                raw = connection.connection.driver_connection
+                assert isinstance(raw, sqlite3.Connection)
+                assert_planted(sqlite_starts_at_normal_sync, raw)
+                assert_full_sync(raw)
+                raw.execute("PRAGMA synchronous=NORMAL")
+                with pytest.raises(AssertionError):
+                    assert_full_sync(raw)
+        finally:
+            sink.close()
+
+    def test_postgresql_engine_has_no_sqlite_listener(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        pytest.importorskip("psycopg")
+        url = "postgresql+psycopg://unused.invalid/output"
+
+        def unexpected_connect() -> None:
+            pytest.fail("engine setup must not connect or issue SQL")
+
+        engine = create_engine(url, creator=unexpected_connect)
+        listeners = tuple(engine.pool.dispatch.connect)
+        monkeypatch.setattr(database_sink, "create_engine", lambda db_url: engine if db_url == engine.url else pytest.fail(str(db_url)))
+
+        sink = DatabaseSink({"url": url, "table": "output", "schema": STRICT_SCHEMA})
+        try:
+            sink._ensure_engine_and_metadata_initialized()
+            assert sink._engine is engine
+            assert tuple(engine.pool.dispatch.connect) == listeners
+        finally:
+            sink.close()
 
     @pytest.mark.parametrize("table_name", ["<OPERATOR_REQUIRED>", "operator required", "operator_required"])
     def test_config_rejects_placeholder_table_name(self, table_name: str) -> None:

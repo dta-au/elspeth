@@ -40,7 +40,7 @@ def _setup():
         node_type=NodeType.COALESCE,
         plugin_name="coalesce",
     )
-    row, _source_token = setup.data_flow.create_row_with_token(
+    row, opener = setup.data_flow.create_row_with_token(
         coordination_token=leader_coordination_token(setup.factory, setup.run_id),
         source_node_id=setup.source_node_id,
         row_index=0,
@@ -48,8 +48,8 @@ def _setup():
         ingest_sequence=0,
         data={"source": True},
     )
-    # The admitted source token remains separate from the crafted siblings;
-    # only coalesce writes contribute terminal evidence in this fixture.
+    # The admitted source token opens the fork. Only coalesce writes
+    # contribute terminal evidence in this fixture.
     # Crafted siblings sharing one FORK lineage frame (the shape a real
     # fork_token would have produced), via the create_token(..., lineage_path=)
     # seam — coalesce_tokens' durable strict pop requires an innermost shared
@@ -65,7 +65,7 @@ def _setup():
     ]
     # META-38: the crafted group gets the group_records row a real fork mints
     # (coalesce_tokens reads the written release fact for the frame it closes).
-    ensure_fork_group_record(setup.factory, run_id=setup.run_id, group_id="coalesce-effects-fork-grp", opener_token_id=parents[0].token_id)
+    ensure_fork_group_record(setup.factory, run_id=setup.run_id, group_id="coalesce-effects-fork-grp", opener_token_id=opener.token_id)
     refs = tuple(TokenRef(token_id=token.token_id, run_id=setup.run_id) for token in parents)
     completions: list[CoalesceParentCompletion] = []
     for ordinal, ref in enumerate(refs):
@@ -112,7 +112,8 @@ def _setup_sibling_group(setup, row, *, group_id: str, branches: tuple[str, str]
         )
         for branch in branches
     ]
-    ensure_fork_group_record(setup.factory, run_id=setup.run_id, group_id=group_id, opener_token_id=parents[0].token_id)
+    opener = setup.data_flow.create_token(row.row_id, coordination_token=leader_coordination_token(setup.factory, setup.run_id))
+    ensure_fork_group_record(setup.factory, run_id=setup.run_id, group_id=group_id, opener_token_id=opener.token_id)
     refs = tuple(TokenRef(token_id=token.token_id, run_id=setup.run_id) for token in parents)
     completions: list[CoalesceParentCompletion] = []
     for ordinal, ref in enumerate(refs):
@@ -411,7 +412,7 @@ def test_nested_fork_effect_records_the_closing_group_not_the_enclosing_one() ->
         node_type=NodeType.COALESCE,
         plugin_name="coalesce",
     )
-    row, _source_token = setup.data_flow.create_row_with_token(
+    row, source_token = setup.data_flow.create_row_with_token(
         coordination_token=leader_coordination_token(setup.factory, setup.run_id),
         source_node_id=setup.source_node_id,
         row_index=0,
@@ -420,6 +421,12 @@ def test_nested_fork_effect_records_the_closing_group_not_the_enclosing_one() ->
         data={"source": True},
     )
     enclosing = LineageFrame(kind=FrameKind.FORK, group_id="g-outer", member_key="outer-left")
+    ensure_fork_group_record(setup.factory, run_id=setup.run_id, group_id=enclosing.group_id, opener_token_id=source_token.token_id)
+    inner_opener = setup.data_flow.create_token(
+        row.row_id,
+        coordination_token=leader_coordination_token(setup.factory, setup.run_id),
+        lineage_path=(enclosing,),
+    )
     parents = [
         setup.data_flow.create_token(
             row.row_id,
@@ -428,7 +435,7 @@ def test_nested_fork_effect_records_the_closing_group_not_the_enclosing_one() ->
         )
         for branch in ("inner-a", "inner-b")
     ]
-    ensure_fork_group_record(setup.factory, run_id=setup.run_id, group_id="g-inner", opener_token_id=parents[0].token_id)
+    ensure_fork_group_record(setup.factory, run_id=setup.run_id, group_id="g-inner", opener_token_id=inner_opener.token_id)
     refs = tuple(TokenRef(token_id=token.token_id, run_id=setup.run_id) for token in parents)
     completions = []
     for ordinal, ref in enumerate(refs):

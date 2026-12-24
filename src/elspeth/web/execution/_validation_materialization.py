@@ -101,19 +101,15 @@ class _LLMPolicyComponent:
         freeze_fields(self, "options")
 
 
-def _source_policy_component_id(source_name: object) -> str:
-    """Return a stable, value-safe id for one possibly malformed source key."""
-    if type(source_name) is not str:
-        return "source:<invalid>"
+def _source_policy_component_id(source_name: str) -> str:
+    """Return the stable component id for one source name."""
     return "source" if source_name == "source" else f"source:{source_name}"
 
 
 def _llm_policy_components(state: CompositionState) -> tuple[_LLMPolicyComponent, ...]:
     """Return source-first, stable components for shared LLM egress gates."""
-    source_items = sorted(
-        cast("Mapping[object, Any]", state.sources).items(),
-        key=lambda item: (0, item[0]) if type(item[0]) is str else (1, ""),
-    )
+    # ``CompositionState`` admits only text source names, so a lexical sort is total.
+    source_items = sorted(state.sources.items(), key=lambda item: item[0])
     components = [
         _LLMPolicyComponent(
             component_id=_source_policy_component_id(source_name),
@@ -504,7 +500,7 @@ class FileInjectContentRefusal:
     def repair(self) -> str:
         """The path that works for the planner, naming this node and entry."""
         if self.cause == "default_content":
-            return "Use on_miss: null or on_miss: fail and handle the miss downstream."
+            return 'Use on_miss: "null" (that string) or on_miss: "fail" and handle the miss downstream.'
         if self.cause == "unaddressable_entry":
             return (
                 "Give the entry a name of that form, then attach the user's upload to it. In mode select the entry "
@@ -523,7 +519,7 @@ class FileInjectContentRefusal:
     def repair_for_person(self) -> str:
         """The same path, worded for a person reading a refused run or import."""
         if self.cause == "default_content":
-            return "Remove default_content and use on_miss: null or on_miss: fail."
+            return 'Remove default_content and use on_miss: "null" (that string) or on_miss: "fail".'
         if self.cause == "unaddressable_entry":
             return f"Rename the entry to a name of that form, then attach the uploaded file to it. {FILE_INJECT_ENTRY_RENAME_CONSEQUENCE}"
         return f"Save the text as a file, upload it in this session, then attach the upload at '{self._content_path}'."

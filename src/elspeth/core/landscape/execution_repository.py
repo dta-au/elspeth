@@ -23,7 +23,7 @@ from enum import Enum
 from hashlib import sha256
 from typing import TYPE_CHECKING, Any, Literal, overload
 
-from sqlalchemy import exists, select
+from sqlalchemy import select
 from sqlalchemy.engine import Connection
 from sqlalchemy.exc import SQLAlchemyError
 
@@ -57,11 +57,13 @@ from elspeth.contracts import (
     TerminalPath,
     TriggerType,
 )
-from elspeth.contracts.audit import CallVerification, TokenRef
+from elspeth.contracts.audit import FIRST_NODE_ATTEMPT, CallVerification, NodeAttempt, TokenRef
 from elspeth.contracts.call_data import CallPayload
 from elspeth.contracts.coordination import DEFAULT_RUN_LIVENESS_WINDOW_SECONDS, CoordinationToken, WorkerMembershipToken
 from elspeth.contracts.enums import CollectorGroupFailureReason
-from elspeth.contracts.errors import AuditIntegrityError, ExecutionError, TransformErrorReason
+from elspeth.contracts.errors import AuditIntegrityError, ExecutionError, RecordedReason, TransformErrorReason
+from elspeth.contracts.node_state_context import SerializedCompletionMetadata
+from elspeth.contracts.row_data import CallDataResult
 from elspeth.contracts.scheduler import TokenWorkItem
 from elspeth.contracts.schema_contract import PipelineRow
 from elspeth.contracts.token_usage import UNKNOWN_TOKEN_USAGE, TokenUsage
@@ -73,6 +75,7 @@ from elspeth.core.landscape.batch_lineage import batch_retry_lineage_ids_on
 from elspeth.core.landscape.bind_budget import bind_budget_chunks
 from elspeth.core.landscape.collector_group_failure_holds import COLLECTOR_GROUP_FAILURE_TYPE
 from elspeth.core.landscape.data_flow.errors import insert_batch_transform_errors_on
+from elspeth.core.landscape.data_flow.serialization import record_transform_reason
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.errors import LandscapePostCommitError, LandscapeRecordError
 from elspeth.core.landscape.execution import (
@@ -84,6 +87,9 @@ from elspeth.core.landscape.execution import (
     SinkEffectRepository,
     SourceCompletionReconciler,
 )
+from elspeth.core.landscape.execution.node_states import serialize_completion_metadata
+from elspeth.core.landscape.execution.result_payloads import prepare_aggregation
+from elspeth.core.landscape.lineage_frames import load_member_keys
 from elspeth.core.landscape.model_loaders import (
     ArtifactLoader,
     BatchLoader,
@@ -96,8 +102,8 @@ from elspeth.core.landscape.model_loaders import (
     SinkEffectMemberLoader,
     SinkEffectStreamLoader,
 )
-from elspeth.core.landscape.row_data import CallDataResult
 from elspeth.core.landscape.run_coordination_repository import fenced_leader_transaction
+from elspeth.core.landscape.scheduler.group_losses import group_member_candidates, group_member_witness_query
 from elspeth.core.landscape.schema import (
     aggregation_result_members_table,
     aggregation_result_outputs_table,
@@ -112,10 +118,11 @@ from elspeth.core.landscape.schema import (
     token_parents_table,
     tokens_table,
 )
+from elspeth.core.payload_ledger.publication import PayloadPublicationDiscrepancy, require_prior_publication_on
 
 if TYPE_CHECKING:
     from elspeth.contracts.errors import TransformSuccessReason
-    from elspeth.contracts.node_state_context import NodeStateContext, SerializedCompletionMetadata
+    from elspeth.contracts.node_state_context import NodeStateContext
     from elspeth.contracts.payload_store import PayloadStore
 
 __all__ = ["ExecutionRepository", "GroupRecord"]
@@ -196,6 +203,7 @@ class ExecutionRepository:
             effect_loader=sink_effect_loader,
             member_loader=sink_effect_member_loader,
             stream_loader=sink_effect_stream_loader,
+            payload_store=payload_store,
         )
 
     # ── Node state recording (NodeStateRepository) ─────────────────────
@@ -209,7 +217,7 @@ class ExecutionRepository:
         *,
         member_token: WorkerMembershipToken,
         state_id: str | None = None,
-        attempt: int = 0,
+        attempt: NodeAttempt = FIRST_NODE_ATTEMPT,
         quarantined: bool = False,
         resume_checkpoint_id: str | None = None,
     ) -> NodeStateOpen:
@@ -237,7 +245,7 @@ class ExecutionRepository:
         *,
         coordination_token: CoordinationToken,
         state_id: str | None = None,
-        attempt: int = 0,
+        attempt: NodeAttempt = FIRST_NODE_ATTEMPT,
         quarantined: bool = False,
         success_reason: TransformSuccessReason | None = None,
         context_after: NodeStateContext | None = None,
@@ -270,7 +278,7 @@ class ExecutionRepository:
         *,
         coordination_token: CoordinationToken,
         state_id: str | None = None,
-        attempt: int = 0,
+        attempt: NodeAttempt = FIRST_NODE_ATTEMPT,
         quarantined: bool = False,
         success_reason: TransformSuccessReason | None = None,
         context_after: NodeStateContext | None = None,
@@ -354,6 +362,7 @@ class ExecutionRepository:
         duration_ms: float | None = None,
         error: ExecutionError | TransformErrorReason | CoalesceFailureReason | RowUnionFailureReason | None = None,
         context_after: NodeStateContext | None = None,
+        recorded_reason: RecordedReason | None = None,
     ) -> NodeStateFailed: ...
 
     def complete_node_state(
@@ -368,6 +377,7 @@ class ExecutionRepository:
         success_reason: TransformSuccessReason | None = None,
         context_after: NodeStateContext | None = None,
         serialized_metadata: SerializedCompletionMetadata | None = None,
+        recorded_reason: RecordedReason | None = None,
     ) -> NodeStatePending | NodeStateCompleted | NodeStateFailed:
         """Complete a node state (PENDING, COMPLETED, or FAILED)."""
         return self.node_states.complete_node_state(
@@ -380,11 +390,20 @@ class ExecutionRepository:
             success_reason=success_reason,
             context_after=context_after,
             serialized_metadata=serialized_metadata,
+            recorded_reason=recorded_reason,
         )
 
     def get_node_state(self, state_id: str) -> NodeState | None:
         """Get a node state by ID."""
         return self.node_states.get_node_state(state_id)
+
+    def source_state_id_for_current_state(self, *, source_run_id: str, current_state_id: str) -> str:
+        """Read the exact source state for a replay row, including call-free followers."""
+        return self.calls.source_state_id_for_current_state(source_run_id=source_run_id, current_state_id=current_state_id)
+
+    def superseded_call_ids(self, *, run_id: str) -> frozenset[str]:
+        """The calls that a later start or claim of the run made again."""
+        return self.calls.superseded_call_ids(run_id=run_id)
 
     def get_max_node_state_attempts(self, run_id: str, token_ids: Sequence[str], *, step_index: int | None = None) -> dict[str, int]:
         """Max ``node_states.attempt`` per token (F1 resume attempt-offset derivation)."""
@@ -423,10 +442,10 @@ class ExecutionRepository:
 
         The honest identity for an ESCALATED group loss is the token that
         WAS the lost outer member — not whichever inner sibling's failure
-        happened to notice the loss first. Candidates are the tokens whose
-        OWN lineage path terminates at this frame: a descendant that forked
-        again carries this SAME frame too, but at a depth strictly less than
-        its own deepest frame, and the ``NOT EXISTS`` below excludes it.
+        happened to notice the loss first. A candidate's last non-release
+        frame must be this member. A collector's successor carries the
+        release group as provenance, while a descendant of an open fork
+        or expansion still belongs to that inner group.
 
         More than one token can legitimately terminate at a frame: every
         successful inner closer MINTS a successor whose lineage is the
@@ -450,21 +469,7 @@ class ExecutionRepository:
         `_first_bound_frame` resolved against the group-binding registry,
         which requires the frame to have actually been minted.
         """
-        deeper = token_lineage_frames_table.alias("deeper")
-        outer = token_lineage_frames_table.alias("outer")
-        query = select(outer.c.token_id).where(
-            outer.c.run_id == run_id,
-            outer.c.kind == kind.value,
-            outer.c.group_id == group_id,
-            outer.c.member_key == member_key,
-            ~exists(
-                select(1).where(
-                    deeper.c.token_id == outer.c.token_id,
-                    deeper.c.run_id == outer.c.run_id,
-                    deeper.c.depth > outer.c.depth,
-                )
-            ),
-        )
+        query = group_member_candidates(run_id=run_id, kind=kind, group_id=group_id, member_key=member_key)
         terminating = sorted(str(row.token_id) for row in self._ops.execute_fetchall(query))
         superseded = self._ancestors_among(run_id=run_id, token_ids=terminating) if len(terminating) > 1 else set()
         live = [token_id for token_id in terminating if token_id not in superseded]
@@ -533,15 +538,7 @@ class ExecutionRepository:
         nesting guarantees every member of a group shares the same
         enclosing prefix, so ONE witness token is sufficient — ``None``
         means the group minted no frames at all."""
-        query = (
-            select(token_lineage_frames_table.c.token_id)
-            .where(
-                token_lineage_frames_table.c.run_id == run_id,
-                token_lineage_frames_table.c.group_id == group_id,
-            )
-            .limit(1)
-        )
-        row = self._ops.execute_fetchone(query)
+        row = self._ops.execute_fetchone(group_member_witness_query(run_id=run_id, group_id=group_id))
         return None if row is None else str(row.token_id)
 
     def member_keys_for_group(self, *, run_id: str, group_id: str) -> tuple[str, ...]:
@@ -559,7 +556,7 @@ class ExecutionRepository:
             .distinct()
         )
         rows = self._ops.execute_fetchall(query)
-        return tuple(sorted({str(row.member_key) for row in rows}))
+        return tuple(sorted(load_member_keys(rows, run_id=run_id, group_id=group_id)))
 
     def record_routing_event(
         self,
@@ -573,6 +570,7 @@ class ExecutionRepository:
         routing_group_id: str | None = None,
         ordinal: int = 0,
         reason_ref: str | None = None,
+        recorded_reason: RecordedReason | None = None,
     ) -> RoutingEvent:
         """Record one complete one-route decision for a state.
 
@@ -591,6 +589,7 @@ class ExecutionRepository:
             routing_group_id=routing_group_id,
             ordinal=ordinal,
             reason_ref=reason_ref,
+            recorded_reason=recorded_reason,
         )
 
     def record_routing_events(
@@ -622,6 +621,7 @@ class ExecutionRepository:
         error: CallPayload | None = None,
         latency_ms: float | None = None,
         *,
+        limiter_wait_ms: float | None = None,
         member_token: WorkerMembershipToken,
         work_item: TokenWorkItem,
         request_ref: str | None = None,
@@ -641,7 +641,8 @@ class ExecutionRepository:
             request_data,
             response_data,
             error,
-            latency_ms,
+            latency_ms=latency_ms,
+            limiter_wait_ms=limiter_wait_ms,
             member_token=member_token,
             work_item=work_item,
             request_ref=request_ref,
@@ -707,6 +708,7 @@ class ExecutionRepository:
         error: CallPayload | None = None,
         latency_ms: float | None = None,
         *,
+        limiter_wait_ms: float | None = None,
         coordination_token: CoordinationToken,
         call_index: int | None = None,
         request_ref: str | None = None,
@@ -725,7 +727,8 @@ class ExecutionRepository:
             request_data,
             response_data,
             error,
-            latency_ms,
+            latency_ms=latency_ms,
+            limiter_wait_ms=limiter_wait_ms,
             coordination_token=coordination_token,
             call_index=call_index,
             request_ref=request_ref,
@@ -912,29 +915,32 @@ class ExecutionRepository:
         (a detected receipt divergence) propagates; it is never an outcome.
         """
         try:
-            with self._db.read_only_connection() as conn:
-                state = conn.execute(
-                    select(
-                        node_states_table.c.status,
-                        node_states_table.c.output_hash,
-                        node_states_table.c.duration_ms,
-                        node_states_table.c.success_reason_json,
-                        node_states_table.c.context_after_json,
-                    ).where(node_states_table.c.state_id == state_id)
-                ).one_or_none()
-                batch = conn.execute(
-                    select(
-                        batches_table.c.status,
-                        batches_table.c.aggregation_state_id,
-                        batches_table.c.trigger_type,
-                        batches_table.c.trigger_reason,
-                    ).where(batches_table.c.batch_id == batch_id)
-                ).one_or_none()
-                if state is not None and batch is not None and receipt_is_exact(conn, state=state, batch=batch):
-                    return _ReceiptProbeOutcome.MATCH
-                return _ReceiptProbeOutcome.NO_MATCH
+            exact = self._aggregation_receipt_is_recorded(state_id=state_id, batch_id=batch_id, receipt_is_exact=receipt_is_exact)
         except SQLAlchemyError:
             return _ReceiptProbeOutcome.PROBE_UNAVAILABLE
+        return _ReceiptProbeOutcome.MATCH if exact else _ReceiptProbeOutcome.NO_MATCH
+
+    def _aggregation_receipt_is_recorded(self, *, state_id: str, batch_id: str, receipt_is_exact: Callable[..., bool]) -> bool:
+        """Whether the store holds this exact receipt. A store that cannot be read raises its own error."""
+        with self._db.read_only_connection() as conn:
+            state = conn.execute(
+                select(
+                    node_states_table.c.status,
+                    node_states_table.c.output_hash,
+                    node_states_table.c.duration_ms,
+                    node_states_table.c.success_reason_json,
+                    node_states_table.c.context_after_json,
+                ).where(node_states_table.c.state_id == state_id)
+            ).one_or_none()
+            batch = conn.execute(
+                select(
+                    batches_table.c.status,
+                    batches_table.c.aggregation_state_id,
+                    batches_table.c.trigger_type,
+                    batches_table.c.trigger_reason,
+                ).where(batches_table.c.batch_id == batch_id)
+            ).one_or_none()
+            return state is not None and batch is not None and receipt_is_exact(conn, state=state, batch=batch)
 
     def complete_aggregation_result(
         self,
@@ -951,10 +957,13 @@ class ExecutionRepository:
         members: Sequence[AggregationResultMember],
         expansion_parent_token_id: str | None,
         duration_ms: float,
-        success_reason: TransformSuccessReason | None,
+        success_reason_json: str | None,
         context_after: NodeStateContext,
     ) -> AggregationResultReceipt:
-        """Atomically complete node, batch, and durable aggregation output."""
+        """Atomically complete node, batch, and durable aggregation output.
+
+        The caller has validated and serialised the success reason. It is stored as given.
+        """
         run_id = coordination_token.run_id
         if type(output_mode) is not OutputMode:
             raise AuditIntegrityError("aggregation result receipt requires a nominal OutputMode")
@@ -1027,17 +1036,29 @@ class ExecutionRepository:
             checkpoint_dumps({"data": row.to_dict(), "contract": row.contract.to_checkpoint_format()}).encode("utf-8") for row in rows
         )
         expected_refs = tuple(sha256(payload).hexdigest() for payload in payload_bytes)
-        stored_refs = tuple(self._payload_store.store(payload) for payload in payload_bytes) if self._payload_store is not None else ()
-        if stored_refs != expected_refs:
-            raise AuditIntegrityError("aggregation result payload store violated its SHA-256 content-address contract")
+        publications = prepare_aggregation(
+            self._db,
+            self._payload_store,
+            coordination_token,
+            batch_id=batch_id,
+            node_id=aggregation_node_id,
+            token_ids=member_token_ids if output_mode is OutputMode.PASSTHROUGH else (expansion_parent_token_id,) * len(rows),
+            batch_token_ids=() if output_mode is OutputMode.PASSTHROUGH else member_token_ids,
+            rows=rows,
+            payloads=payload_bytes,
+            refs=expected_refs,
+        )
 
         expected_member_rows = tuple(
             (ordinal, item.member_ref.token_id, item.action.value, item.error_hash) for ordinal, item in enumerate(receipt_members)
         )
-        expected_success_reason_json = canonical_json(success_reason) if success_reason is not None else None
-        expected_context_after_json = canonical_json(context_after.to_dict())
+        metadata = SerializedCompletionMetadata(
+            success_reason_json=success_reason_json, context_after_json=canonical_json(context_after.to_dict())
+        )
 
-        def existing_receipt_is_exact(conn: Connection, *, state: Any, batch: Any) -> bool:
+        wrote_publications = False
+
+        def existing_receipt_is_exact(conn: Connection, *, state: Any, batch: Any, locked: bool = False) -> bool:
             header = conn.execute(select(aggregation_results_table).where(aggregation_results_table.c.batch_id == batch_id)).one_or_none()
             if header is None:
                 return False
@@ -1053,8 +1074,8 @@ class ExecutionRepository:
                 state.status == NodeStateStatus.COMPLETED.value
                 and state.output_hash == output_hash
                 and state.duration_ms == duration_ms
-                and state.success_reason_json == expected_success_reason_json
-                and state.context_after_json == expected_context_after_json
+                and state.success_reason_json == metadata.success_reason_json
+                and state.context_after_json == metadata.context_after_json
                 and batch.status == BatchStatus.COMPLETED.value
                 and batch.aggregation_state_id == state_id
                 and batch.trigger_type == trigger_type.value
@@ -1080,6 +1101,15 @@ class ExecutionRepository:
                 exact_header and exact_completion and output_rows == tuple(enumerate(expected_refs)) and member_rows == expected_member_rows
             ):
                 raise AuditIntegrityError(f"aggregation result receipt retry diverges for batch_id={batch_id}")
+            if locked:
+                # The fenced caller validates each publication on its own transaction.
+                return True
+            for publication in publications:
+                if wrote_publications:
+                    if not publication.matches_on(conn):
+                        raise PayloadPublicationDiscrepancy("Unconfirmed aggregation result payload publication")
+                else:
+                    require_prior_publication_on(conn, publication.receipt)
             return True
 
         receipt = AggregationResultReceipt(
@@ -1142,7 +1172,11 @@ class ExecutionRepository:
                 member_ids = tuple(str(row.token_id) for row in batch_member_rows)
                 if member_ids != member_token_ids:
                     raise AuditIntegrityError("aggregation result receipt members do not match exact ordered batch membership")
-                if not existing_receipt_is_exact(conn, state=state, batch=batch):
+                exact = existing_receipt_is_exact(conn, state=state, batch=batch, locked=True)
+                if exact:
+                    for publication in publications:
+                        publication.require_prior_on(conn)
+                if not exact:
                     if (
                         state.status != NodeStateStatus.OPEN.value
                         or batch.status != BatchStatus.EXECUTING.value
@@ -1166,8 +1200,7 @@ class ExecutionRepository:
                         status=NodeStateStatus.COMPLETED,
                         output_data=output_data,
                         duration_ms=duration_ms,
-                        success_reason=success_reason,
-                        context_after=context_after,
+                        serialized_metadata=metadata,
                         conn=conn,
                     )
                     self.batches.complete_batch_on(
@@ -1213,6 +1246,19 @@ class ExecutionRepository:
                         )
                         if sorted(inserted_ordinals) != list(range(len(expected_refs))):
                             raise AuditIntegrityError("aggregation result output INSERT returned the wrong ordinals")
+                        stored = conn.execute(
+                            select(aggregation_result_outputs_table)
+                            .where(aggregation_result_outputs_table.c.batch_id == batch_id)
+                            .order_by(aggregation_result_outputs_table.c.ordinal)
+                            .limit(len(expected_refs) + 1)
+                        )
+                        if tuple((row.run_id, row.ordinal, row.token_data_ref) for row in stored) != tuple(
+                            (run_id, ordinal, digest) for ordinal, digest in enumerate(expected_refs)
+                        ):
+                            raise AuditIntegrityError("Stored aggregation result payload differs from its intended role")
+                        for publication in publications:
+                            publication.publish_on(conn)
+                        wrote_publications = True
                     if receipt_members:
                         inserted_ordinals = (
                             conn.execute(
@@ -1250,14 +1296,9 @@ class ExecutionRepository:
             error_type = LandscapePostCommitError if write_body_completed else LandscapeRecordError
             raise error_type(f"complete_aggregation_result failed for batch_id={batch_id}: {type(exc).__name__}") from exc
         try:
-            probe = self._probe_existing_aggregation_receipt(
-                state_id=state_id,
-                batch_id=batch_id,
-                receipt_is_exact=existing_receipt_is_exact,
-            )
-            if probe is not _ReceiptProbeOutcome.MATCH:
+            if not self._aggregation_receipt_is_recorded(state_id=state_id, batch_id=batch_id, receipt_is_exact=existing_receipt_is_exact):
                 raise AuditIntegrityError("aggregation result receipt could not be read after commit")
-        except (SQLAlchemyError, AuditIntegrityError) as exc:
+        except (SQLAlchemyError, AuditIntegrityError, PayloadPublicationDiscrepancy) as exc:
             raise LandscapePostCommitError(f"aggregation result receipt {batch_id!r} failed exact post-commit readback") from exc
         return receipt
 
@@ -1373,6 +1414,39 @@ class ExecutionRepository:
         if state is None or state.run_id != run_id or state.node_id != node_id:
             raise AuditIntegrityError(f"{subject} references a missing, foreign, or wrong-node state")
         return str(state.status), str(state.token_id)
+
+    def complete_coalesce_failure(
+        self,
+        *,
+        coordination_token: CoordinationToken,
+        node_id: str,
+        member_holds: Sequence[tuple[str, str, float]],
+        error: CoalesceFailureReason,
+        context_after: NodeStateContext | None,
+    ) -> None:
+        """Commit the group's failed holds together, preserving its original roster and cause for takeover."""
+        with fenced_leader_transaction(
+            self._db.engine,
+            token=coordination_token,
+            window_seconds=DEFAULT_RUN_LIVENESS_WINDOW_SECONDS,
+            verb="complete_coalesce_failure",
+        ) as conn:
+            if len({state_id for _, state_id, _ in member_holds}) != len(member_holds):
+                raise AuditIntegrityError("Coalesce failure verdict requires distinct member hold states")
+            failures = []
+            for token_id, state_id, duration_ms in sorted(member_holds, key=lambda hold: hold[1]):
+                status, owner = self._lock_verdict_state_on(
+                    conn, run_id=coordination_token.run_id, state_id=state_id, node_id=node_id, subject="coalesce failure verdict"
+                )
+                if owner != token_id or status != NodeStateStatus.OPEN.value:
+                    raise AuditIntegrityError("Coalesce failure verdict requires each member's own OPEN hold")
+                failures.append((state_id, duration_ms, error))
+            metadata = (
+                serialize_completion_metadata(success_reason=None, context_after=context_after) if context_after is not None else None
+            )
+            self.node_states.complete_node_states_failed_many(
+                failures, conn=conn, metadata_by_state={state_id: metadata for state_id, _, _ in failures} if metadata is not None else None
+            )
 
     def complete_collector_failure(
         self,
@@ -1526,14 +1600,14 @@ class ExecutionRepository:
         destination: str,
         divert_edge_id: str | None,
         duration_ms: float,
-    ) -> None:
+    ) -> RecordedReason:
         """Record a batch transform's FAILED verdict atomically: the batch's one durable failure.
 
         A batch transform that returns ``TransformResult.error`` fails the
         whole batch. Its verdict is recorded in ONE leader-fenced transaction:
 
         - one ``transform_errors`` row per member, in member order, with the
-          (already scrubbed) ``reason`` and ``destination`` = the aggregation's
+          scrubbed ``reason`` and ``destination`` = the aggregation's
           ``on_error`` (a sink name or ``"discard"``) — operator ruling B5;
         - for a named sink, the flush state's ONE DIVERT ``routing_event``
           along ``divert_edge_id``;
@@ -1548,7 +1622,7 @@ class ExecutionRepository:
         the one predicate for that fact; ``BatchRepository.get_incomplete_batches``
         excludes such a batch and
         ``BarrierRestoreReadModel.list_recorded_aggregation_failures`` reads it
-        back for resume.
+        back for resume. Return the committed rendering for live disposition.
 
         Raises:
             AuditIntegrityError: The members are empty, repeated or cross the
@@ -1566,13 +1640,16 @@ class ExecutionRepository:
                 f"aggregation failure verdict destination {destination!r} disagrees with its DIVERT edge {divert_edge_id!r}: "
                 "a named on_error sink routes along exactly one DIVERT edge, and discard along none"
             )
+        recorded_reason = record_transform_reason(reason)
         divert_event = (
             self.node_states.prepare_routing_event(
                 state_id,
                 divert_edge_id,
                 RoutingMode.DIVERT,
-                reason,
+                recorded_reason.reason,
                 owner="complete_aggregation_failure",
+                coordination_token=coordination_token,
+                recorded_reason=recorded_reason,
             )
             if divert_edge_id is not None
             else None
@@ -1628,8 +1705,9 @@ class ExecutionRepository:
                 run_id=coordination_token.run_id,
                 members=members,
                 transform_id=aggregation_node_id,
-                error_details=reason,
+                error_details=recorded_reason.reason,
                 destination=destination,
+                recorded_reason=recorded_reason,
             )
             if divert_event is not None:
                 self.node_states.record_routing_event_on(
@@ -1640,7 +1718,8 @@ class ExecutionRepository:
                 state_id=state_id,
                 status=NodeStateStatus.FAILED,
                 duration_ms=duration_ms,
-                error=reason,
+                error=recorded_reason.reason,
+                recorded_reason=recorded_reason,
                 conn=conn,
             )
             self.batches.complete_batch_on(
@@ -1651,6 +1730,7 @@ class ExecutionRepository:
                 state_id=state_id,
                 conn=conn,
             )
+        return recorded_reason
 
     def get_batch(self, batch_id: str) -> Batch | None:
         """Get a batch by ID."""

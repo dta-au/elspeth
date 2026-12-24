@@ -106,7 +106,11 @@ This is not optional. This is not best-effort. This is the reason ELSPETH exists
 
 **Promise:** Hashes survive payload deletion.
 
-When retention policies purge old payloads:
+[Manual purge](../runbooks/database-maintenance.md#payload-retention) requires
+an enrolled local deployment. Marking a run prevents resume, copying payloads
+for replay or verification, and restarting its audit export. Other holders
+can still protect the same bytes.
+When a payload is no longer in the payload store:
 - Metadata remains (who, what, when)
 - Hashes remain (integrity verification)
 - `explain()` reports "payload no longer available"
@@ -204,7 +208,8 @@ When a row forks to parallel paths:
 |----------|---------|
 | Request | Full payload, hash, timestamp |
 | Response | Full payload, hash, timestamp |
-| Latency | Milliseconds |
+| Latency | Provider time in milliseconds, null when unmeasured |
+| Limiter wait | Time acquiring capacity in milliseconds, null when unmeasured |
 | Status | HTTP status code or error type |
 | Provider | Service identifier |
 
@@ -214,6 +219,7 @@ When a row forks to parallel paths:
 
 LLM plugins include built-in rate limiting:
 - Configurable requests per minute (`rate_limit.default_requests_per_minute`, with per-service overrides under `rate_limit.services`)
+- Optional wait cap in seconds, with no cap by default. A refusal occurs before dispatch and follows the configured error route for transforms.
 - Automatic backoff on 429 responses
 - No silent failures from rate exhaustion
 
@@ -227,6 +233,8 @@ LLM plugins include built-in rate limiting:
 
 - Checkpoints created at processing boundaries
 - `elspeth resume` continues from last checkpoint
+- A web server continues the running runs that a web server started;
+  `elspeth resume` takes such a run only after it has ended
 - Already-processed rows not reprocessed
 - Aggregation state restored
 

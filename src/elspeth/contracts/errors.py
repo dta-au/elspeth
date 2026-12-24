@@ -5,15 +5,17 @@ in the audit trail.  These provide consistent shapes for executor error
 recording.
 """
 
+import math
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import InitVar, dataclass, field
+from hashlib import sha256
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, NotRequired, Required, TypedDict, cast
 
 from elspeth.contracts.audit_evidence import AuditEvidenceBase
 from elspeth.contracts.declaration_contracts import DeclarationContractViolation
 from elspeth.contracts.field_spelling import HEADER_SPELLING_RULE, HeaderSpelling, describe_header_spellings
 from elspeth.contracts.freeze import deep_freeze, freeze_fields
-from elspeth.contracts.secret_scrub import scrub_payload_for_audit, scrub_text_for_audit
+from elspeth.contracts.secret_scrub import render_exception_for_audit, scrub_payload_for_audit, scrub_text_for_audit
 
 # Re-export FrameworkBugError which lives in tier_registry to break the import
 # cycle between the registry primitive and the public exception module. Apply
@@ -172,8 +174,9 @@ class ExecutionError:
     traceback: str | None = None  # Optional full traceback
     phase: str | None = None  # Optional phase indicator (e.g., "flush" for sink flush errors)
     context: Mapping[str, Any] | None = None  # Structured per-exception audit payload (ADR-008)
+    recorded_reason: InitVar["RecordedReason | None"] = field(default=None, kw_only=True)
 
-    def __post_init__(self) -> None:
+    def __post_init__(self, recorded_reason: "RecordedReason | None") -> None:
         """Validate that required error fields are non-empty.
 
         These fields are recorded in the audit trail. Empty strings would
@@ -188,7 +191,13 @@ class ExecutionError:
             raise ValueError("ExecutionError.exception_type must not be empty")
         # Deep-freeze the structured context payload (ADR-008) so the Tier-1
         # audit-recording path cannot be mutated after construction.
-        if self.context is not None:
+        if recorded_reason is not None:
+            from elspeth.contracts.recorded_error import checked_verdict
+
+            if self.context is not None or self.exception_type != "TransformError":
+                raise AuditIntegrityError("A recorded context requires a transform error without a separate context")
+            object.__setattr__(self, "context", deep_freeze(checked_verdict(recorded_reason)))
+        elif self.context is not None:
             try:
                 context_keys = self.context.keys()
             except AttributeError as exc:
@@ -197,6 +206,17 @@ class ExecutionError:
                 raise TypeError("ExecutionError.context keys must be strings")
             object.__setattr__(self, "context", scrub_payload_for_audit(self.context))
             freeze_fields(self, "context")
+
+    @classmethod
+    def from_recorded(cls, carrier: "RecordedReason", *, exception: str, phase: str) -> "ExecutionError":
+        """Use the recorded verdict's own redaction and per-detail limits.
+
+        The exception label is ordinary text. Only the context is taken from
+        validated record bytes, never from an independent plugin mapping.
+        """
+        if carrier is None:
+            raise AuditIntegrityError("A recorded transform error requires its original verdict")
+        return cls(exception=exception, exception_type="TransformError", phase=phase, recorded_reason=carrier)
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize to audit-trail dict.
@@ -464,6 +484,7 @@ class BucketRegionVerificationEvidence(TypedDict):
     proof_source: Literal["response_field", "response_header", "error_header"]
     http_status: int
     cache_status: Literal["live", "cached"]
+    flight_id: str
     provider_code: NotRequired[str]
 
 
@@ -510,6 +531,7 @@ TransformErrorCategory = Literal[
     "api_error",
     "api_call_failed",
     "llm_call_failed",
+    "limiter_wait_exceeded",
     "network_error",
     "permanent_error",
     "retry_exhausted",  # Engine retry budget exhausted; final underlying error is preserved
@@ -556,6 +578,8 @@ TransformErrorCategory = Literal[
     "invalid_json_response",
     "invalid_json_type",
     "empty_choices",
+    "empty_completion",
+    "unexpected_tool_calls",
     "malformed_response",
     "missing_output_field",
     "response_truncated",
@@ -652,6 +676,35 @@ TransformErrorCategory = Literal[
 ]
 
 
+class RejectedAttempt(TypedDict):
+    """A rejected generation linked to the semantic call that produced it."""
+
+    call_id: str
+    reason: str
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class RecordedReason:
+    """The exact recorded text is the only stored fact about the verdict."""
+
+    text: str
+
+    @property
+    def digest(self) -> str:
+        return sha256(self.text.encode("utf-8")).hexdigest()
+
+    @property
+    def category(self) -> TransformErrorCategory:
+        return self.reason["reason"]
+
+    @property
+    def reason(self) -> "TransformErrorReason":
+        """Detached read-only view for consumers of a transform result."""
+        from elspeth.contracts.recorded_error import ReasonView
+
+        return cast(TransformErrorReason, ReasonView(self.text))
+
+
 class TransformErrorReason(TypedDict):
     """Reason for transform processing error.
 
@@ -723,6 +776,7 @@ class TransformErrorReason(TypedDict):
         operation: Computation step that failed within a batch transform
         queries_completed: Number of queries completed before failure
         row_errors: List of per-row error entries
+        row_errors_omitted: Number of additional per-row errors beyond the retained entries
 
     Example usage:
         # API error with exception details
@@ -753,13 +807,19 @@ class TransformErrorReason(TypedDict):
 
     # Common context
     error: NotRequired[str]
+    service: NotRequired[str]
+    refusal_category: NotRequired[Literal["rate_limiter"]]
+    wait_budget_seconds: NotRequired[float]
+    request_sent: NotRequired[bool]
     field: NotRequired[str]
     error_type: NotRequired[str]
+    refusal: NotRequired[Literal["link.not_allowed"]]
     message: NotRequired[str]
     code: NotRequired[str]
     configured_region: NotRequired[str]
     observed_region: NotRequired[str]
     bucket_region_verification: NotRequired[BucketRegionVerificationEvidence]
+    flight_id: NotRequired[str]
     # A bucket_region_unverified outcome inherited from a concurrent row's
     # single-flight HeadBucket call: this row made no call of its own.
     cache_status: NotRequired[Literal["shared_failure"]]
@@ -769,6 +829,7 @@ class TransformErrorReason(TypedDict):
 
     # Field collision context
     collisions: NotRequired[list[str]]  # Field names that would be overwritten
+    collisions_omitted: NotRequired[int]  # Additional colliding fields beyond the diagnostic sample
     fields: NotRequired[list[str]]
     canonical_fields: NotRequired[list[str]]  # Canonical names of header-spelled declarations, aligned with `fields`
 
@@ -787,7 +848,9 @@ class TransformErrorReason(TypedDict):
     total_count: NotRequired[int]  # Total number of queries attempted
 
     # LLM response context
-    available_fields: NotRequired[list[str]]  # Fields present in LLM JSON response (for missing_output_field)
+    available_fields: NotRequired[list[str]]  # Diagnostic labels for fields present in the JSON record or response
+    available_fields_count: NotRequired[int]  # Total available fields before diagnostic sampling
+    available_fields_omitted: NotRequired[int]  # Available field labels beyond the retained sample
     content_length: NotRequired[int]  # Length of LLM response content
     max_tokens: NotRequired[int]
     completion_tokens: NotRequired[int | None]
@@ -843,6 +906,7 @@ class TransformErrorReason(TypedDict):
     violations: NotRequired[list[dict[str, Any]]]
 
     # Rate limiting/timeout context
+    rejected_attempts: NotRequired[list[RejectedAttempt]]
     attempts: NotRequired[int]  # Total attempts made before the engine retry budget was exhausted
     elapsed_seconds: NotRequired[float]
     max_seconds: NotRequired[float]
@@ -877,11 +941,28 @@ class TransformErrorReason(TypedDict):
     valid_count: NotRequired[int]  # Rows that passed validation within batch
     queries_completed: NotRequired[int]
     row_errors: NotRequired[list[RowErrorEntry]]
+    row_errors_omitted: NotRequired[int]
     output_file_id: NotRequired[str]  # Batch output file reference
     malformed_count: NotRequired[int]  # Count of malformed batch lines
     errors: NotRequired[list[str | ErrorDetail]]  # Error messages or structured errors
     skipped_non_finite: NotRequired[int]  # Count of NaN/Inf values skipped
-    skipped_non_finite_indices: NotRequired[list[int]]  # Row indices with non-finite values
+    skipped_non_finite_indices: NotRequired[list[int]]  # Retained row indices with non-finite values
+    skipped_non_finite_indices_omitted: NotRequired[int]  # Additional indices beyond the diagnostic sample
+
+
+@dataclass(frozen=True, slots=True)
+class QuarantineSubstitution:
+    path: str
+    type: str
+    repr: str
+
+
+class QuarantineSubstitutionRecord(TypedDict):
+    """One storage substitution at a JSON Pointer in the rejected source row."""
+
+    path: str
+    type: str
+    repr: str
 
 
 class SourceQuarantineReason(TypedDict):
@@ -896,6 +977,14 @@ class SourceQuarantineReason(TypedDict):
     """
 
     quarantine_error: str
+    substitutions: NotRequired[list[QuarantineSubstitutionRecord]]
+
+
+def source_quarantine_reason(error: str, substitutions: tuple[QuarantineSubstitution, ...]) -> SourceQuarantineReason:
+    reason = SourceQuarantineReason(quarantine_error=error)
+    if substitutions:
+        reason["substitutions"] = [QuarantineSubstitutionRecord(path=item.path, type=item.type, repr=item.repr) for item in substitutions]
+    return reason
 
 
 class SinkDiversionReason(TypedDict):
@@ -941,7 +1030,11 @@ class MaxRetriesExceeded(Exception):
     def __init__(self, attempts: int, last_error: BaseException) -> None:
         self.attempts = attempts
         self.last_error = last_error
-        super().__init__(f"Max retries ({attempts}) exceeded: {last_error}")
+        message = render_exception_for_audit(last_error)
+        # Audit readers recognize the whole-message redaction sentinel.
+        if message != _REDACTED_SECRET:
+            message = f"Max retries ({attempts}) exceeded: {message}"
+        super().__init__(message)
 
 
 # TIER-2: Control-flow signal for interrupted runs (SIGINT/SIGTERM) — not a system corruption or framework bug.
@@ -1003,15 +1096,51 @@ class AuditIntegrityError(Exception):
 
     Recovery: These errors are NOT recoverable. The pipeline must stop
     and the database must be investigated for corruption or tampering.
+
+    ``damaged_session_state`` is set only where the damaged value belongs to
+    one Composer session: its stored composition, or the interpretation
+    events and drafts that the web reads with the same parsers. A server that
+    holds many sessions can then refuse that session alone. Leave it unset
+    when the damage could belong to anything else.
     """
 
     def __init__(
         self,
         *args: object,
         failed_turn: FailedTurnMetadata | None = None,
+        damaged_session_state: bool = False,
     ) -> None:
         super().__init__(*args)
         self.failed_turn = failed_turn
+        self.damaged_session_state = damaged_session_state
+
+
+def carries_audit_integrity_failure(error: BaseException) -> bool:
+    """Detect an audit fault directly or among group members without splitting the original failure."""
+    return isinstance(error, AuditIntegrityError) or (
+        isinstance(error, BaseExceptionGroup) and error.subgroup(AuditIntegrityError) is not None
+    )
+
+
+def is_confined_to_session_state(error: BaseException) -> bool:
+    """Report whether every audit fault in ``error`` is damage to one session's stored data."""
+    if isinstance(error, AuditIntegrityError):
+        return error.damaged_session_state
+    if not isinstance(error, BaseExceptionGroup):
+        return False
+    faults = [member for member in error.exceptions if carries_audit_integrity_failure(member)]
+    return bool(faults) and all(is_confined_to_session_state(member) for member in faults)
+
+
+# TIER-2: An earlier release could legitimately record this format. AuditIntegrityError still stops resume.
+class EarlierReleaseTransformVerdictError(AuditIntegrityError):
+    """An earlier release recorded a transform verdict in its fallback format.
+
+    This release refuses to reinterpret the verdict. The run cannot be
+    resumed and the pipeline must be rerun from its source.
+    """
+
+    code: ClassVar[str] = "earlier_release_transform_verdict"
 
 
 # TIER-2: Authoring-state lowering defect — the state is malformed, no audit mutation has begun, and the author can repair and retry.
@@ -1203,6 +1332,24 @@ class RunWorkerEvictedError(Exception):
             f"{summary} Worker identities are single-use; abandon "
             f"in-flight work and re-admit under a fresh identity if appropriate.{detail}"
         )
+
+
+# TIER-2: The database did not answer one heartbeat; it says nothing about the audit trail or this worker's authority.
+class HeartbeatUnansweredError(Exception):
+    """The Landscape database did not answer a heartbeat, for a reason that a later one can outlive.
+
+    Raised by ``worker_heartbeat`` for a lock wait, a time limit, a lost
+    connection or a session that the server refused to open. Whether the beat
+    was saved is not known. Liveness is then unknown too: this is never
+    evidence of eviction, and a store that is broken is never reported so.
+
+    Attributes:
+        reason: The wait, from the payload ledger's closed set of names.
+    """
+
+    def __init__(self, reason: str) -> None:
+        self.reason = reason
+        super().__init__(f"The Landscape database did not answer a heartbeat ({reason}).")
 
 
 # Joining this run is not currently admissible (run terminal, config-hash
@@ -1812,6 +1959,152 @@ class PluginRetryableError(Exception):
         self.retryable = retryable
         self.status_code = status_code
 
+    def to_transform_error_reason(self, reason: TransformErrorCategory) -> TransformErrorReason:
+        """Describe this attempt when the engine routes the row after a plugin exception.
+
+        A plugin can add its own response evidence to the returned reason.
+        The engine supplies the disposition and applies the shared audit scrub.
+        """
+        return {"reason": reason, "error": render_exception_for_audit(self)}
+
+
+# TIER-2: Shared storage has not shown a recorded file to this server yet. The row that needs it fails, never the run.
+class PayloadNotYetVisibleError(PluginRetryableError):
+    """A step read a file that the audit record names and storage does not show yet.
+
+    The lookup already waited as long as it may, so the engine does not repeat
+    the call. This is not a wrong reference: the same row can succeed later.
+    """
+
+    message: ClassVar[str] = (
+        "The storage has not shown this file yet, although the audit record says that it exists. Try again in a few minutes."
+    )
+
+    def __init__(self, sha256: str, *, fields: tuple[str, ...] = ()) -> None:
+        self.sha256 = sha256
+        self.fields = fields
+        named = f" Field: {', '.join(fields)}." if fields else ""
+        super().__init__(f"{self.message}{named} File: {sha256}.", retryable=False)
+
+
+# TIER-2: The caller stopped a local permit wait before dispatch.
+class LimiterWaitInterrupted(InterruptedError):
+    """Cancellation before acquiring a permit. Other interruptions may follow a send."""
+
+    message: ClassVar[str] = "Limiter wait interrupted before dispatch"
+
+    def __init__(self) -> None:
+        super().__init__(self.message)
+
+
+# TIER-2: An operator-configured local wait ended before provider dispatch.
+class LimiterWaitExceeded(PluginRetryableError, AuditEvidenceBase):
+    """A terminal, known no-send outcome, independent of the time actually waited."""
+
+    request_sent: ClassVar[Literal[False]] = False
+    refusal_category: ClassVar[Literal["rate_limiter"]] = "rate_limiter"
+
+    def __init__(self, service: str, wait_budget_seconds: float) -> None:
+        if type(service) is not str or not service.strip():
+            raise ValueError("A limiter refusal requires a service name")
+        if type(wait_budget_seconds) not in (float, int) or not math.isfinite(wait_budget_seconds) or wait_budget_seconds <= 0:
+            raise ValueError("A limiter refusal requires a finite positive operator cap")
+        self.service = service
+        self.wait_budget_seconds = float(wait_budget_seconds)
+        super().__init__(
+            f"Rate-limiter wait exceeded {self.wait_budget_seconds}s for {service}. No request was sent.",
+            retryable=False,
+        )
+
+    def to_transform_error_reason(self, reason: TransformErrorCategory = "limiter_wait_exceeded") -> TransformErrorReason:
+        return {
+            "reason": "limiter_wait_exceeded",
+            "error": str(self),
+            "service": self.service,
+            "request_sent": self.request_sent,
+            "refusal_category": self.refusal_category,
+            "wait_budget_seconds": self.wait_budget_seconds,
+        }
+
+    def to_audit_dict(self) -> Mapping[str, str | float | bool]:
+        return {
+            "type": type(self).__name__,
+            "message": str(self),
+            "service": self.service,
+            "request_sent": self.request_sent,
+            "refusal_category": self.refusal_category,
+            "wait_budget_seconds": self.wait_budget_seconds,
+        }
+
+    @classmethod
+    def from_audit_dict(cls, data: Mapping[str, object]) -> "LimiterWaitExceeded":
+        """Accept exactly an HTTP refusal or its uncharged semantic LLM record."""
+        message = "Invalid retained rate-limiter refusal"
+        try:
+            service = data["service"]
+            cap = data["wait_budget_seconds"]
+            if not isinstance(service, str) or not isinstance(cap, (int, float)) or data["request_sent"] is not False:
+                raise AuditIntegrityError(message)
+            refusal = cls(service, cap)
+        except (KeyError, TypeError, ValueError, OverflowError) as exc:
+            raise AuditIntegrityError(message) from exc
+        expected: dict[str, object] = dict(refusal.to_audit_dict())
+        if "retryable" in data:
+            if data["retryable"] is not False:
+                raise AuditIntegrityError(message)
+            expected.update(retryable=False, pricing_model=None, provider_cost=None, provider_cost_source="not_available")
+        if data != expected:
+            raise AuditIntegrityError(message)
+        return refusal
+
+
+# TIER-2: Delivery expiry remains a retryable row timeout after a verified worker success.
+class BatchDeliveryTimeout(TimeoutError, AuditEvidenceBase):
+    """The worker completed but the waiting attempt missed its delivery deadline."""
+
+    MESSAGE = "Batch result delivery timed out after worker completion"
+
+    def __init__(self, *, token_id: str, state_id: str, flight_id: str) -> None:
+        super().__init__(self.MESSAGE)
+        self.token_id = token_id
+        self.state_id = state_id
+        self.flight_id = flight_id
+
+    def to_audit_dict(self) -> Mapping[str, str]:
+        return {
+            "token_id": self.token_id,
+            "state_id": self.state_id,
+            "flight_id": self.flight_id,
+            "role": "leader" if self.state_id == self.flight_id else "follower",
+            "worker_status": "success",
+            "decision": "batch_delivery_timeout",
+        }
+
+
+# TIER-2: Transient S3 proof failure stays row-retryable while carrying its audited flight identity.
+class BucketRegionRetryableError(PluginRetryableError, AuditEvidenceBase):
+    """HeadBucket retry signal with a durable source-flight binding."""
+
+    def __init__(self, *, code: str, flight_id: str, inherited: bool) -> None:
+        super().__init__(f"Amazon S3 HeadBucket could not verify the bucket region (transient): {code}", retryable=True)
+        self.flight_id = flight_id
+        self.inherited = inherited
+
+    def to_audit_dict(self) -> Mapping[str, str | bool]:
+        return {"flight_id": self.flight_id, "inherited": self.inherited}
+
+
+# TIER-2: A verified S3 flight remains attributable when later Textract work needs a row retry.
+class VerifiedDocumentRetryableError(PluginRetryableError, AuditEvidenceBase):
+    """Preserve the producing HeadBucket flight across a Textract retry."""
+
+    def __init__(self, message: str, *, flight_id: str, status_code: int | None = None) -> None:
+        super().__init__(message, retryable=True, status_code=status_code)
+        self.flight_id = flight_id
+
+    def to_audit_dict(self) -> Mapping[str, str]:
+        return {"flight_id": self.flight_id}
+
 
 # TIER-2: Runtime provider readiness failed before row processing; the failure is auditable plugin/runtime evidence, not Tier-1 framework corruption.
 class RuntimePreflightFailedError(AuditEvidenceBase, Exception):
@@ -1829,6 +2122,7 @@ class RuntimePreflightFailedError(AuditEvidenceBase, Exception):
         self.plugin_name = plugin_name
         self.provider = provider
         self.cause_type = type(cause).__name__
+        self.cause = cause
         retryable_cause = cast(PluginRetryableError, cause) if issubclass(type(cause), PluginRetryableError) else None
         self.retryable = retryable_cause.retryable if retryable_cause is not None else False
         message = (
@@ -1896,7 +2190,7 @@ class PluginContractViolation(AuditEvidenceBase, RuntimeError):
         surface structured fields. Return value must be JSON-serializable —
         the Landscape records it through canonical JSON serialization.
         """
-        return {"exception_type": type(self).__name__, "message": scrub_text_for_audit(str(self))}
+        return {"exception_type": type(self).__name__, "message": render_exception_for_audit(self)}
 
     def to_transform_error_reason(self) -> TransformErrorReason:
         """The reason a routed violation carries to ``on_error``.
@@ -1904,7 +2198,12 @@ class PluginContractViolation(AuditEvidenceBase, RuntimeError):
         Secret-scrubbed; value discipline is the raise site's (the engine's own
         schema checks render ``contracts.safe_validation_errors``).
         """
-        return {"reason": "contract_violation", "error": scrub_text_for_audit(str(self))}
+        return {"reason": "contract_violation", "error": render_exception_for_audit(self)}
+
+
+@tier_1_error(reason="A plugin supplied an invalid transform evidence type or ambiguous structure", caller_module=__name__)
+class TransformEvidenceViolation(PluginContractViolation):
+    """A malformed plugin verdict cannot itself be routed as an ordinary row failure."""
 
 
 # TIER-2: Pipeline configuration fault seen on the arriving row — a declaration spelled by the header of a field the row carries; routed via on_error like the field-collision preflight, never audit corruption.
@@ -1945,7 +2244,7 @@ class HeaderSpelledDeclarationViolation(PluginContractViolation):
             "reason": "target_is_header_spelling"
             if any(spelling.kind == "create" for spelling in self.spellings)
             else "declared_field_is_header_spelling",
-            "error": scrub_text_for_audit(str(self)),
+            "error": render_exception_for_audit(self),
             "fields": [spelling.literal for spelling in self.spellings],
             "canonical_fields": [spelling.canonical for spelling in self.spellings],
         }
@@ -2008,7 +2307,7 @@ class DeclaredInputFieldAbsentViolation(PluginContractViolation):
         """The routed reason: ``missing_field`` with the config field names only."""
         return {
             "reason": "missing_field",
-            "error": scrub_text_for_audit(str(self)),
+            "error": render_exception_for_audit(self),
             "fields": list(self.fields),
         }
 
@@ -2110,7 +2409,7 @@ class ZeroEmissionSuccessContractViolation(PluginContractViolation):
     def to_audit_dict(self) -> dict[str, Any]:
         return {
             "exception_type": "ZeroEmissionSuccessContractViolation",
-            "message": scrub_text_for_audit(str(self)),
+            "message": render_exception_for_audit(self),
             "transform": self.transform,
             "transform_node_id": self.transform_node_id,
             "run_id": self.run_id,
@@ -2193,7 +2492,7 @@ class DeclaredOutputTypeViolation(PluginContractViolation):
     def to_audit_dict(self) -> dict[str, Any]:
         return {
             "exception_type": "DeclaredOutputTypeViolation",
-            "message": scrub_text_for_audit(str(self)),
+            "message": render_exception_for_audit(self),
             "transform": self.transform,
             "field": self.field,
             "expected_type": self.expected_type,
@@ -2207,7 +2506,7 @@ class DeclaredOutputTypeViolation(PluginContractViolation):
         """The routed reason: the field, both type names, the index and the two bits — never the value."""
         return {
             "reason": "contract_violation",
-            "error": scrub_text_for_audit(str(self)),
+            "error": render_exception_for_audit(self),
             "field": self.field,
             "expected": self.expected_type,
             "actual": self.actual_type,
@@ -2341,12 +2640,19 @@ class PassThroughContractViolation(DeclarationContractViolation):
         self.runtime_observed = runtime_observed
         self.divergence_set = divergence_set
 
+    def _audit_details(self) -> dict[str, list[str]]:
+        # This projection writes all three field lists in full, including
+        # names beyond the generic payload scrubber's width limit.
+        return {key: list(names) for key, names in self.payload.items()}
+
     def to_audit_dict(self) -> dict[str, Any]:
-        """Return 9-key structured payload for ExecutionError.context.
+        """Return the pass-through details or the shared unavailable projection.
 
         frozenset fields are sorted into lists for canonical JSON
         determinism — the Landscape serializer requires stable ordering.
         """
+        if self._payload_unavailable:
+            return dict(super().to_audit_dict())
         return {
             "exception_type": "PassThroughContractViolation",
             "message": scrub_text_for_audit(str(self)),
@@ -2355,9 +2661,7 @@ class PassThroughContractViolation(DeclarationContractViolation):
             "run_id": self.run_id,
             "row_id": self.row_id,
             "token_id": self.token_id,
-            "static_contract": sorted(self.static_contract),
-            "runtime_observed": sorted(self.runtime_observed),
-            "divergence_set": sorted(self.divergence_set),
+            **self._audit_details(),
         }
 
 

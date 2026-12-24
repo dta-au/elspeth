@@ -23,6 +23,8 @@ from tests.helpers.postgres_target import postgres_test_target
 
 from elspeth.contracts import NodeType
 from elspeth.contracts.enums import TerminalOutcome, TerminalPath
+from elspeth.contracts.error_hash import compute_error_hash
+from elspeth.contracts.pending_decision import PendingDecisionKind, PendingDecisionRef
 from elspeth.contracts.scheduler import BarrierEmission, BarrierTerminalOutcomeSpec, SchedulerEventType, TokenWorkStatus
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.factory import RecorderFactory
@@ -93,8 +95,9 @@ def test_chunked_barrier_release_on_postgres(postgres_db: LandscapeDB, monkeypat
             sink_name=f"failed-{index}",
             outcome=TerminalOutcome.FAILURE.value,
             path=TerminalPath.ON_ERROR_ROUTED.value,
-            error_hash=f"{index:016x}",
+            error_hash=compute_error_hash(f"error {index}"),
             error_message=f"error {index}",
+            pending_decision=PendingDecisionRef(PendingDecisionKind.TRANSFORM_ERROR, f"error-{index}", f"state-{index}"),
         )
         if index % 2
         else BarrierEmission(
@@ -160,12 +163,18 @@ def test_chunked_barrier_release_on_postgres(postgres_db: LandscapeDB, monkeypat
             row["pending_path"],
             row["pending_error_hash"],
             row["pending_error_message"],
+            row["pending_decision_kind"],
+            row["pending_decision_ref"],
+            row["pending_decision_state_id"],
         ) == (
             emission.sink_name,
             emission.outcome,
             emission.path,
             emission.error_hash,
             emission.error_message,
+            emission.pending_decision.kind.value if emission.pending_decision else None,
+            emission.pending_decision.reference_id if emission.pending_decision else None,
+            emission.pending_decision.state_id if emission.pending_decision else None,
         )
     assert handoff_events == [token_id for token_id, _work_item_id, _payload in handed_off]
     assert {rows[token_id]["status"] for token_id in consumed_ids} == {TokenWorkStatus.TERMINAL.value}

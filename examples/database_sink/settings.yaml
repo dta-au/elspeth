@@ -73,3 +73,6 @@ sinks:
 
 landscape:
   url: sqlite:///examples/database_sink/runs/audit.db
+
+payload_store:
+  base_path: examples/database_sink/runs/payloads

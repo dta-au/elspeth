@@ -25,6 +25,7 @@ import ast
 from pathlib import Path
 
 import pytest
+
 from tests.helpers.tree_gate import iter_gate_sources
 
 _ROOT = Path(__file__).resolve().parents[3] / "src" / "elspeth"
@@ -166,7 +167,7 @@ _EXCEPTIONS: dict[tuple[str, str, str], str] = {
     ): "Routes a just-forked child, whose innermost frame is its own fork.",
     (
         "engine/token_traversal.py",
-        "TokenTraversalEngine.handle_transform_node",
+        "TokenTraversalEngine._mint_expansion",
         _KIND_ACCESSOR,
     ): "Keeps the parent's own cursor on the children of an expansion; asks only whether they are on a branch.",
     (
@@ -358,7 +359,7 @@ _CURSOR_EXCEPTIONS: dict[tuple[str, str], str] = {
     ): "Routes a just-forked child, whose innermost frame is its own fork.",
     (
         "engine/token_traversal.py",
-        "TokenTraversalEngine.handle_transform_node",
+        "TokenTraversalEngine._mint_expansion",
     ): "Children of an expansion keep the parent's cursor, or take the collector bound to the scope just opened.",
     (
         "engine/processor.py",
@@ -371,7 +372,7 @@ _CURSOR_EXCEPTIONS: dict[tuple[str, str], str] = {
     (
         "engine/processor.py",
         "RowProcessor._complete_committed_aggregation_residual",
-    ): "Rebuilds the work items of a committed aggregation flush with the cursor that flush recorded.",
+    ): "Rebuilds the work items of a committed aggregation flush with that flush's cursor; an aggregation is refused inside every bound region.",
     (
         "engine/processor.py",
         "RowProcessor.released_row_union_items",

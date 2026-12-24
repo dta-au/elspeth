@@ -16,9 +16,10 @@ the flat delegators.
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from typing import TYPE_CHECKING, Any
 
+from sqlalchemy import select, tuple_
 from sqlalchemy.engine import Connection
 from sqlalchemy.engine import Row as SQLAlchemyRow
 
@@ -41,8 +42,8 @@ from elspeth.contracts.coordination import CoordinationToken, WorkerMembershipTo
 from elspeth.contracts.engine import CoalesceParentCompletion, CommittedCollect
 from elspeth.contracts.enums import TerminalOutcome, TerminalPath
 from elspeth.contracts.identity import LineageFrame
-from elspeth.contracts.scheduler import TokenWorkItem
-from elspeth.contracts.schema_contract import SchemaContract
+from elspeth.contracts.scheduler import GroupLossSpec, SourceIngestSpec, TokenWorkItem
+from elspeth.contracts.schema_contract import PipelineRow, SchemaContract
 from elspeth.core.landscape._database_ops import DatabaseOps
 from elspeth.core.landscape.data_flow import (
     ErrorAuditRepository,
@@ -57,6 +58,7 @@ from elspeth.core.landscape.data_flow.serialization import (
     canonical_or_recorded_json,
     canonical_or_recorded_repr_payload,
 )
+from elspeth.core.landscape.data_flow.tokens import PreparedSourceRow
 from elspeth.core.landscape.model_loaders import (
     EdgeLoader,
     NodeLoader,
@@ -65,15 +67,19 @@ from elspeth.core.landscape.model_loaders import (
     ValidationErrorLoader,
 )
 from elspeth.core.landscape.ports import LandscapeConnectionProvider
+from elspeth.core.landscape.schema import token_lineage_frames_table
 
 if TYPE_CHECKING:
-    from elspeth.contracts.errors import ContractViolation
+    from elspeth.contracts.engine import CollectorSuccessVerdict
+    from elspeth.contracts.errors import ContractViolation, RecordedReason
     from elspeth.contracts.payload_store import PayloadStore
     from elspeth.contracts.schema import SchemaConfig
     from elspeth.contracts.schema_contract import PipelineRow
     from elspeth.core.landscape.execution.node_states import NodeStateRepository
 
 __all__ = ["DataFlowRepository"]
+
+_GROUP_LINEAGE_PAGE_SIZE = 500
 
 
 class DataFlowRepository:
@@ -136,7 +142,7 @@ class DataFlowRepository:
         """Serialize external row data, recording a non-canonical fallback on failure."""
         return canonical_or_recorded_json(data)
 
-    def _canonical_or_recorded_error_details_json(self, error_details: Any) -> str:
+    def _canonical_or_recorded_error_details_json(self, error_details: TransformErrorReason) -> str:
         """Serialize transform error_details, recording a non-canonical fallback."""
         return canonical_or_recorded_error_details_json(error_details)
 
@@ -168,29 +174,20 @@ class DataFlowRepository:
 
     # ── Token recording (RowTokenRepository) ───────────────────────────────
 
-    def _prepare_source_row_record(
-        self,
-        run_id: str,
-        source_node_id: str,
-        row_index: int,
-        data: Mapping[str, object],
-        *,
-        source_row_index: int | None,
-        ingest_sequence: int | None,
-        row_id: str | None,
-        quarantined: bool,
-        source_contract_json: str | None = None,
-    ) -> Row:
-        return self.tokens._prepare_source_row_record(
-            run_id=run_id,
-            source_node_id=source_node_id,
-            row_index=row_index,
-            data=data,
-            source_row_index=source_row_index,
-            ingest_sequence=ingest_sequence,
-            row_id=row_id,
+    def prepare_source_row(
+        self, *, coordination_token: CoordinationToken, source: SourceIngestSpec, quarantined: bool = False
+    ) -> PreparedSourceRow:
+        return self.tokens.prepare_source_row(
+            coordination_token=coordination_token,
+            source_node_id=source.source_node_id,
+            row_index=source.row_index,
+            data=source.data,
+            source_row_index=source.source_row_index,
+            ingest_sequence=source.ingest_sequence,
+            row_id=source.row_id,
+            token_id=source.token_id,
             quarantined=quarantined,
-            source_contract_json=source_contract_json,
+            source_contract_json=source.source_contract_json,
         )
 
     @staticmethod
@@ -230,30 +227,10 @@ class DataFlowRepository:
         conn: Connection,
         *,
         coordination_token: CoordinationToken,
-        source_node_id: str,
-        row_index: int,
-        data: Mapping[str, object],
-        source_row_index: int | None = None,
-        ingest_sequence: int | None = None,
-        row_id: str | None = None,
-        token_id: str | None = None,
-        quarantined: bool = False,
-        source_contract_json: str | None = None,
+        prepared: PreparedSourceRow,
     ) -> tuple[Row, Token]:
         """Connection-accepting rows+tokens insert: composes into the caller's transaction."""
-        return self.tokens.insert_row_with_token_on(
-            conn,
-            coordination_token=coordination_token,
-            source_node_id=source_node_id,
-            row_index=row_index,
-            data=data,
-            source_row_index=source_row_index,
-            ingest_sequence=ingest_sequence,
-            row_id=row_id,
-            token_id=token_id,
-            quarantined=quarantined,
-            source_contract_json=source_contract_json,
-        )
+        return self.tokens.insert_row_with_token_on(conn, coordination_token=coordination_token, prepared=prepared)
 
     def create_token(
         self,
@@ -281,6 +258,8 @@ class DataFlowRepository:
         *,
         member_token: WorkerMembershipToken,
         work_item: TokenWorkItem,
+        node_id: str | None = None,
+        row_data: PipelineRow | None = None,
         step_in_pipeline: int | None = None,
         parent_lineage_path: tuple[LineageFrame, ...] | None = None,
     ) -> tuple[list[Token], str]:
@@ -291,6 +270,8 @@ class DataFlowRepository:
             branches,
             member_token=member_token,
             work_item=work_item,
+            node_id=node_id,
+            row_data=row_data,
             step_in_pipeline=step_in_pipeline,
             parent_lineage_path=parent_lineage_path,
         )
@@ -298,6 +279,28 @@ class DataFlowRepository:
     def load_lineage_paths(self, run_id: str, token_ids: Sequence[str]) -> dict[str, tuple[LineageFrame, ...]]:
         """Batch-load durable lineage paths for many tokens in one query."""
         return self.tokens.load_lineage_paths(run_id, token_ids)
+
+    def group_lineage_token_pages(self, *, run_id: str, group_id: str) -> Iterator[tuple[str, ...]]:
+        """Page through the tokens whose lineage carries the group.
+
+        Every descendant of a member carries the group's frame, so the full
+        list grows with the data. Pages follow the group's frame index. A
+        token that carries the group twice appears once for each frame.
+        """
+        frames = token_lineage_frames_table.c
+        position = tuple_(frames.member_key, frames.token_id)
+        query = (
+            select(frames.member_key, frames.token_id)
+            .where(frames.run_id == run_id, frames.group_id == group_id)
+            .order_by(frames.member_key, frames.token_id)
+            .limit(_GROUP_LINEAGE_PAGE_SIZE)
+        )
+        page = self._ops.execute_fetchall(query)
+        while page:
+            yield tuple(dict.fromkeys(row.token_id for row in page))
+            if len(page) < _GROUP_LINEAGE_PAGE_SIZE:
+                return
+            page = self._ops.execute_fetchall(query.where(position > (page[-1].member_key, page[-1].token_id)))
 
     def coalesce_tokens(
         self,
@@ -343,6 +346,8 @@ class DataFlowRepository:
         *,
         member_token: WorkerMembershipToken,
         output_contract: SchemaContract,
+        work_item: TokenWorkItem | None = None,
+        node_id: str | None = None,
         step_in_pipeline: int | None = None,
         parent_path: TerminalPath = TerminalPath.EXPAND_PARENT,
         parent_batch_id: str | None = None,
@@ -355,7 +360,9 @@ class DataFlowRepository:
             row_id,
             child_payloads,
             member_token=member_token,
+            work_item=work_item,
             output_contract=output_contract,
+            node_id=node_id,
             step_in_pipeline=step_in_pipeline,
             parent_path=parent_path,
             parent_batch_id=parent_batch_id,
@@ -374,6 +381,7 @@ class DataFlowRepository:
         coordination_token: CoordinationToken,
         step_in_pipeline: int | None = None,
         member_lineage_paths: Mapping[str, tuple[LineageFrame, ...]] | None = None,
+        verdict: CollectorSuccessVerdict | None = None,
     ) -> CommittedCollect:
         """Close a bound EXPAND group: strict-pop the closer's frame, mint the release."""
         return self.tokens.collect_tokens(
@@ -385,7 +393,14 @@ class DataFlowRepository:
             coordination_token=coordination_token,
             step_in_pipeline=step_in_pipeline,
             member_lineage_paths=member_lineage_paths,
+            verdict=verdict,
         )
+
+    def read_committed_expansion(
+        self, parent_ref: TokenRef, *, member_token: WorkerMembershipToken, work_item: TokenWorkItem
+    ) -> tuple[list[PipelineRow], int]:
+        """The rows and the step of an expansion that a lost claim committed."""
+        return self.tokens.read_committed_expansion(parent_ref, member_token=member_token, work_item=work_item)
 
     def record_empty_expansion(self, parent_ref: TokenRef, *, member_token: WorkerMembershipToken) -> str:
         """Mint the durable member_count=0 group record for a zero-row expansion."""
@@ -461,8 +476,9 @@ class DataFlowRepository:
         batch_id: str | None = None,
         error_hash: str | None = None,
         context: Mapping[str, object] | None = None,
+        group_losses: tuple[GroupLossSpec, ...] = (),
     ) -> str:
-        """Record a token's (outcome, path) audit terminal in the audit trail."""
+        """Record a token's (outcome, path) audit terminal, with the member losses it causes, in the audit trail."""
         return self.outcomes.record_token_outcome(
             ref,
             outcome,
@@ -475,6 +491,7 @@ class DataFlowRepository:
             batch_id=batch_id,
             error_hash=error_hash,
             context=context,
+            group_losses=group_losses,
         )
 
     def record_token_outcome_leader(
@@ -610,9 +627,10 @@ class DataFlowRepository:
         contract: SchemaContract,
         *,
         member_token: WorkerMembershipToken,
-    ) -> None:
+        rendered_headers: Mapping[str, str] | None = None,
+    ) -> SchemaContract:
         """Update a node's output_contract after first-row inference or schema evolution."""
-        self.graph.update_node_output_contract(node_id, contract, member_token=member_token)
+        return self.graph.update_node_output_contract(node_id, contract, member_token=member_token, rendered_headers=rendered_headers)
 
     # ── Error recording (ErrorAuditRepository) ─────────────────────────────
 
@@ -648,12 +666,20 @@ class DataFlowRepository:
         error_details: TransformErrorReason,
         destination: str,
         *,
+        recorded_reason: RecordedReason | None = None,
         member_token: WorkerMembershipToken,
         work_item: TokenWorkItem,
     ) -> str:
         """Record a transform processing error in the audit trail."""
         return self.errors.record_transform_error(
-            ref, transform_id, row_data, error_details, destination, member_token=member_token, work_item=work_item
+            ref,
+            transform_id,
+            row_data,
+            error_details,
+            destination,
+            recorded_reason=recorded_reason,
+            member_token=member_token,
+            work_item=work_item,
         )
 
     def get_validation_errors_for_row(

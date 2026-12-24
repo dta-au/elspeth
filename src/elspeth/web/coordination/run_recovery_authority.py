@@ -2,19 +2,25 @@
 
 from __future__ import annotations
 
-from contextlib import ExitStack
+from collections.abc import Iterator
+from contextlib import ExitStack, contextmanager
 from datetime import UTC, datetime, timedelta
-from typing import Any, cast, final
+from typing import Any, NamedTuple, cast, final
 from uuid import UUID
 
-from sqlalchemy import ColumnElement, Connection, Engine, select, update
+from sqlalchemy import ColumnElement, Connection, Engine, LargeBinary, Row, select, update
+from sqlalchemy import cast as sa_cast
+from sqlalchemy.exc import OperationalError, SQLAlchemyError
 
 from elspeth.contracts.advisory_locks import ELSPETH_SESSIONS_LOCK_CLASSID
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.web.coordination.contracts import CancellationSource, RecoveryRequiredReason, RunSagaState
 from elspeth.web.coordination.database_clock import database_now as sessions_database_now
+from elspeth.web.coordination.lifecycle import store_gave_no_answer
+from elspeth.web.coordination.run_start_permit_authority import RepositoryRunStartPermitAuthority
 from elspeth.web.sessions.locking import locked_session_transaction, process_session_lock
 from elspeth.web.sessions.models import (
+    run_start_permits_table,
     runs_table,
     session_operation_fences_table,
     sessions_table,
@@ -25,9 +31,29 @@ from elspeth.web.sessions.protocol import (
     LANDSCAPE_RECONCILIATION_COMPLETE_SUFFIX,
     LANDSCAPE_RECONCILIATION_PENDING_SUFFIX,
     SESSION_TERMINAL_RUN_STATUS_VALUES,
+    DamagedRunRecordError,
     RunRecord,
     SessionRunStatus,
+    UnnamedRunRowError,
 )
+
+
+class _Candidate(NamedTuple):
+    """The stored ids of one run row that recovery must look at."""
+
+    id: str
+    session_id: str
+
+
+def _candidate(run_id: object, session_id: object) -> _Candidate | None:
+    """The row's ids, or ``None`` when one of them is no id, so that the row names no run."""
+    if type(run_id) is not str or type(session_id) is not str:
+        return None
+    try:
+        UUID(run_id), UUID(session_id)
+    except ValueError:
+        return None
+    return _Candidate(run_id, session_id)
 
 
 def _ensure_utc(value: datetime) -> datetime:
@@ -113,17 +139,22 @@ class RepositoryGlobalRunRecoveryAuthority:
         if type(reason) not in {str, type(None)}:
             raise TypeError("reason must be an exact string or None")
 
-    def _session_allows_recovery(self, conn: Connection, *, session_id: str, database_now: datetime) -> bool:
+    @staticmethod
+    def _open_session_fence(conn: Connection, session_id: str) -> Row[Any] | None:
+        """Lock and read the session's own rows; ``None`` when the session is gone or archived."""
         session = conn.execute(
             select(sessions_table.c.archived_at).where(sessions_table.c.id == session_id).with_for_update()
         ).one_or_none()
         if session is None or session.archived_at is not None:
-            return False
+            return None
         fence = conn.execute(
             select(session_operation_fences_table).where(session_operation_fences_table.c.session_id == session_id).with_for_update()
         ).one_or_none()
         if fence is None:
             raise AuditIntegrityError("Active run has no durable session-operation fence")
+        return fence
+
+    def _fence_allows_recovery(self, conn: Connection, fence: Row[Any], *, database_now: datetime) -> bool:
         if fence.released_at is not None:
             return True
         if type(fence.lease_expires_at) is not datetime:
@@ -144,23 +175,93 @@ class RepositoryGlobalRunRecoveryAuthority:
             raise AuditIntegrityError("Web-instance membership has an invalid lease expiry")
         return _ensure_utc(owner.lease_expires_at) <= database_now
 
-    def list_recoverable_run_records(self) -> tuple[RunRecord, ...]:
+    def _session_allows_recovery(self, conn: Connection, *, session_id: str, database_now: datetime) -> bool:
+        fence = self._open_session_fence(conn, session_id)
+        return fence is not None and self._fence_allows_recovery(conn, fence, database_now=database_now)
+
+    @contextmanager
+    def _record_of(self, run_id: str) -> Iterator[None]:
+        """Name a failure to read this one run's rows as damage to its record; a store that gives no answer stays its own error.
+
+        The database's error counts as well as the parser's: SQLite reports a
+        stored text that is not valid UTF-8 as an ``OperationalError``. A
+        number stored where a time belongs is a ``TypeError``.
+        """
+        try:
+            yield
+        except (AuditIntegrityError, ValueError, TypeError, SQLAlchemyError) as failure:
+            if store_gave_no_answer(failure, self._engine):
+                raise
+            raise DamagedRunRecordError(run_id, error_type=type(failure).__name__) from failure
+
+    def _candidates(self) -> list[_Candidate | None]:
+        """The ids of every row that recovery must look at; ``None`` for a row with a malformed id.
+
+        SQLite can hold an id that is no UTF-8, and its driver then refuses the
+        whole list. Only then are the ids read as bytes, each row by itself.
+        """
+        ids = (runs_table.c.id, runs_table.c.session_id)
+        with self._engine.connect() as conn:
+            try:
+                return [_candidate(*row) for row in conn.execute(select(*ids).where(_recoverable_run_predicate()))]
+            except OperationalError:
+                if self._engine.dialect.name != "sqlite":
+                    raise
+            as_bytes = select(*(sa_cast(column, LargeBinary) for column in ids)).where(_recoverable_run_predicate())
+            return [_candidate(*(stored.decode(errors="replace") for stored in row)) for row in conn.execute(as_bytes)]
+
+    def list_recoverable_run_records(self) -> tuple[RunRecord | DamagedRunRecordError | UnnamedRunRowError, ...]:
         """Discover candidates without cancelling or claiming them.
 
         A caller must acquire fresh EXECUTE authority before projecting anything.
-        Every candidate is rechecked under the ordinary session lock.
+        Every candidate is rechecked under the ordinary session lock. A run whose
+        own row, whose session's fence, or whose owner's membership row cannot be
+        read takes its place in the result as the error that names it, so that
+        one damaged row does not hide every other candidate. Only a store that
+        gives no answer ends the discovery.
+        A row whose run or session id is itself malformed belongs to no run. It
+        takes its place as the error that says so, for the caller to count.
         """
-        with self._engine.connect() as conn:
-            candidates = conn.execute(select(runs_table.c.id, runs_table.c.session_id).where(_recoverable_run_predicate())).all()
-        result: list[RunRecord] = []
-        for candidate in candidates:
+        result: list[RunRecord | DamagedRunRecordError | UnnamedRunRowError] = []
+        for candidate in self._candidates():
+            if candidate is None:
+                result.append(UnnamedRunRowError())
+                continue
             with locked_session_transaction(self._engine, candidate.session_id) as conn:
-                if not self._session_allows_recovery(conn, session_id=candidate.session_id, database_now=sessions_database_now(conn)):
-                    continue
-                row = conn.execute(select(runs_table).where(runs_table.c.id == candidate.id, _recoverable_run_predicate())).one_or_none()
-                if row is not None:
-                    result.append(_run_record_from_row(row))
+                database_now = sessions_database_now(conn)
+                try:
+                    with self._record_of(candidate.id):
+                        if not self._session_allows_recovery(conn, session_id=candidate.session_id, database_now=database_now):
+                            continue
+                        row = conn.execute(
+                            select(runs_table).where(runs_table.c.id == candidate.id, _recoverable_run_predicate())
+                        ).one_or_none()
+                        if row is not None:
+                            result.append(_run_record_from_row(row))
+                except DamagedRunRecordError as damage:
+                    # Under the run's id in its one form.
+                    result.append(DamagedRunRecordError(str(UUID(candidate.id)), error_type=damage.error_type))
         return tuple(result)
+
+    def read_recoverable_run_record(self, run_id: UUID) -> RunRecord | None:
+        """Read one run as discovery would, whoever holds its session now; ``None`` once it is no candidate.
+
+        Takes no lock and no lease and writes nothing. A row that cannot be read
+        raises the error that names the run.
+        """
+        with self._engine.connect() as conn, self._record_of(str(run_id)):
+            row = conn.execute(
+                select(runs_table)
+                .join(sessions_table, sessions_table.c.id == runs_table.c.session_id)
+                .where(runs_table.c.id == str(run_id), sessions_table.c.archived_at.is_(None), _recoverable_run_predicate())
+            ).one_or_none()
+            return None if row is None else _run_record_from_row(row)
+
+    def verify_recoverable_start_permit(self, run: RunRecord) -> None:
+        """Read the start permit of a run as its visit would, without a lease; a damaged one raises the error that names the run."""
+        with self._engine.connect() as conn, self._record_of(str(run.id)):
+            row = conn.execute(select(run_start_permits_table).where(run_start_permits_table.c.run_id == str(run.id))).one_or_none()
+            RepositoryRunStartPermitAuthority.verify_row(row, cancel_requested=run.cancel_requested_at is not None)
 
     def _cancel_candidate(
         self,

@@ -11,7 +11,9 @@ from enum import StrEnum
 
 from elspeth.contracts.audit import Checkpoint
 from elspeth.contracts.barrier_scalars import BarrierScalars
+from elspeth.contracts.enums import RunMode
 from elspeth.contracts.freeze import require_int
+from elspeth.contracts.rate_limit import RateLimitPolicy
 
 
 @dataclass(frozen=True, slots=True)
@@ -53,21 +55,30 @@ class ResumeRefusalCause(StrEnum):
     RUN_NOT_FOUND = "run_not_found"
     RUN_TERMINAL = "run_terminal"
     RUN_NOT_RUNNING = "run_not_running"
+    NON_LIVE_RUN = "non_live_run"
     LEADER_LIVE = "leader_live"
     RUN_NOT_FINALIZED = "run_not_finalized"
+    PAYLOADS_PURGED = "payloads_purged"
     CHECKPOINT_MISSING = "checkpoint_missing"
     CHECKPOINT_NOT_LATEST = "checkpoint_not_latest"
     CHECKPOINT_FORMAT_MISSING = "checkpoint_format_missing"
     CHECKPOINT_FORMAT_INCOMPATIBLE = "checkpoint_format_incompatible"
     CHECKPOINT_TOPOLOGY_CHANGED = "checkpoint_topology_changed"
     CANONICAL_VERSION_CHANGED = "canonical_version_changed"
+    RATE_LIMIT_POLICY_CHANGED = "rate_limit_policy_changed"
+    RUN_SETTINGS_CHANGED = "run_settings_changed"
+    ENGINE_VERSION_CHANGED = "engine_version_changed"
+    RUNTIME_VAL_MANIFEST_CHANGED = "runtime_val_manifest_changed"
     PLUGIN_IMPLEMENTATION_CHANGED = "plugin_implementation_changed"
     FIRST_EFFECT_BOUNDARY_CROSSED = "first_effect_boundary_crossed"
     TERMINAL_STATUS_CHANGED = "terminal_status_changed"
+    NO_RECORDED_WORK = "no_recorded_work"
     SOURCE_NOT_EXHAUSTED = "source_not_exhausted"
     UNCERTAIN_REMOTE_EFFECT = "uncertain_remote_effect"
     GROUP_UNSATISFIABLE = "group_unsatisfiable"
     EXPORT_ALREADY_COMPLETED = "export_already_completed"
+    RUN_OWNED_BY_ADMITTING_SERVICE = "run_owned_by_admitting_service"
+    RUN_RECORD_DAMAGED = "run_record_damaged"
 
 
 @dataclass(frozen=True, slots=True)
@@ -91,6 +102,30 @@ class ResumeCheck:
             raise ValueError("can_resume=True must not have a cause")
         if not self.can_resume and not isinstance(self.cause, ResumeRefusalCause):
             raise ValueError("can_resume=False must have a ResumeRefusalCause")
+
+
+def check_stored_rate_limit_policy(recorded_json: str, policy: RateLimitPolicy) -> ResumeCheck:
+    """Resume and follower admission must preserve the run's injected operator policy."""
+    if recorded_json == policy.to_json():
+        return ResumeCheck(can_resume=True)
+    # The admission transaction reads a raw column. Corruption is distinct from operator drift.
+    RateLimitPolicy.from_json(recorded_json)
+    return ResumeCheck(
+        can_resume=False,
+        reason="The rate limit policy differs from the run header. Restore the original rate limits before continuing.",
+        cause=ResumeRefusalCause.RATE_LIMIT_POLICY_CHANGED,
+    )
+
+
+def check_stored_run_mode_resumable(run_id: str, mode: RunMode) -> ResumeCheck:
+    """A prior replay or verify attempt cannot resume as live work."""
+    if mode is RunMode.LIVE:
+        return ResumeCheck(can_resume=True)
+    return ResumeCheck(
+        can_resume=False,
+        reason=f"Cannot resume {mode.value} run {run_id!r}: mode-aware resume is not implemented",
+        cause=ResumeRefusalCause.NON_LIVE_RUN,
+    )
 
 
 @dataclass(frozen=True, slots=True)

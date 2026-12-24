@@ -30,6 +30,7 @@ import pytest
 # place.
 import elspeth.engine.executors.declaration_contract_bootstrap  # noqa: F401
 from elspeth.contracts.hashing import CANONICAL_VERSION
+from elspeth.contracts.rate_limit import NO_RATE_LIMIT_REGISTRY
 from tests.fixtures.audit_hashing import fake_sha256
 
 
@@ -422,6 +423,9 @@ def test_resume_calls_prepare_for_run() -> None:
     from typing import Never
 
     from elspeth.contracts import Checkpoint, ResumePoint
+    from elspeth.contracts.coordination import StoreUnansweredPolicy
+    from elspeth.contracts.payload_policy import RunPayloadPolicy
+    from elspeth.core.payload_ledger.dependencies import PayloadDependencyPlan
     from elspeth.engine.orchestrator import PipelineConfig
     from elspeth.engine.orchestrator import resume as resume_module
     from elspeth.engine.orchestrator.core import Orchestrator
@@ -430,6 +434,7 @@ def test_resume_calls_prepare_for_run() -> None:
     from tests.fixtures.landscape import make_landscape_db
     from tests.fixtures.plugins import CollectSink, ListSource
     from tests.fixtures.stores import MockPayloadStore
+    from tests.helpers.checkpoint import current_run_manifest_json
 
     calls: list[str] = []
 
@@ -445,8 +450,13 @@ def test_resume_calls_prepare_for_run() -> None:
         payload_store: MockPayloadStore,
         *,
         worker_id: str | None = None,
+        payload_dependencies: PayloadDependencyPlan | None = None,
+        payload_policy: RunPayloadPolicy | None = None,
         pre_effect_guard: Callable[[], None] | None = None,
         on_resume_point_refreshed: Callable[[ResumePoint], None] | None = None,
+        resumed_by_admitting_service: bool = False,
+        check_coordination_latch: Callable[[], None] | None,
+        store_unanswered: StoreUnansweredPolicy = StoreUnansweredPolicy.FAIL,
     ) -> Never:
         assert calls == ["prepare_for_run"], (
             "Orchestrator.resume() must invoke prepare_for_run() before reconstructing resume state (ADR-010 §Decision 3)"
@@ -485,7 +495,9 @@ def test_resume_calls_prepare_for_run() -> None:
                     started_at=datetime.now(UTC),
                     config_hash=fake_sha256("cfg"),
                     settings_json="{}",
+                    rate_limit_policy_json=NO_RATE_LIMIT_REGISTRY.to_json(),
                     canonical_version=CANONICAL_VERSION,
+                    runtime_val_manifest_json=current_run_manifest_json(),
                     status=RunStatus.FAILED,
                     openrouter_catalog_sha256="0" * 64,
                     openrouter_catalog_source="bundled",

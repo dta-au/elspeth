@@ -61,6 +61,9 @@ class _BoundRegionMockSink:
         # SinkProtocol spelling surface: this fake declares no schema field names beyond its required fields.
         return frozenset(self.declared_required_fields)
 
+    def write_target(self) -> None:
+        return None
+
     input_schema = None
     config: ClassVar[dict[str, Any]] = {}
     _on_write_failure = "discard"
@@ -185,6 +188,8 @@ class _BoundRegionCollectorPlugin:
     on_success: str | None = None
     creates_tokens = False
     is_batch_aware = True
+    flush_emits_one_row_per_buffered_row = False
+    flush_may_emit_multiple_rows = False
     declared_output_fields: ClassVar[frozenset[str]] = frozenset()
     declared_input_fields: ClassVar[frozenset[str]] = frozenset()
     declared_string_input_fields: ClassVar[frozenset[str]] = frozenset()

@@ -6,13 +6,18 @@ can execute. It performs no plugin construction, resource discovery or preflight
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from collections import Counter
+from collections.abc import Iterable
+from dataclasses import MISSING, dataclass, fields
 from types import MappingProxyType
 from typing import Literal
 
 from pydantic import TypeAdapter, ValidationError
 
+from elspeth.contracts.composer_state import CompositionNodePayload
+from elspeth.contracts.declaration_contracts import resolve_payload_schema_key_sets
 from elspeth.contracts.hashing import canonical_json
+from elspeth.contracts.literal_values import literal_values
 from elspeth.web.composer.state import (
     CompositionState,
     EdgeSpec,
@@ -29,11 +34,12 @@ from elspeth.web.composer.state import (
 from elspeth.web.resource_identity import canonical_resource_uuid
 
 GraphRecoveryAction = Literal["park", "reset_to_turn_start", "reset_to_safe_checkpoint", "restore_parked_graph"]
+_GRAPH_RECOVERY_ACTIONS = frozenset(literal_values(GraphRecoveryAction))
 
 
 def _require_recovery_action(value: object) -> None:
     """Check the runtime constructor boundary independently of Literal typing."""
-    if type(value) is not str or value not in ("park", "reset_to_turn_start", "reset_to_safe_checkpoint", "restore_parked_graph"):
+    if type(value) is not str or value not in _GRAPH_RECOVERY_ACTIONS:
         raise ValueError("Graph recovery action is invalid")
 
 
@@ -78,7 +84,6 @@ class GraphRecoveryContext:
     turn_start_version: int
     current_state_id: str | None
     current_version: int
-    malformed_head: bool
     parked_graphs: tuple[GraphRecoveryPark, ...] = ()
 
 
@@ -95,6 +100,14 @@ _NODE_SHAPE = TypeAdapter(NodeSpec)
 _EDGE_SHAPE = TypeAdapter(EdgeSpec)
 _OUTPUT_SHAPE = TypeAdapter(OutputSpec)
 _METADATA_SHAPE = TypeAdapter(PipelineMetadata)
+
+# Storage omits absent optionals, but NodeSpec's constructor requires some of them.
+_, _OPTIONAL_NODE_STORAGE_FIELDS = resolve_payload_schema_key_sets(CompositionNodePayload)
+_ABSENT_NODE_CONSTRUCTOR_FIELDS = tuple(
+    field.name
+    for field in fields(NodeSpec)
+    if field.name in _OPTIONAL_NODE_STORAGE_FIELDS and field.init and field.default is MISSING and field.default_factory is MISSING
+)
 
 
 def _checkpoint_has_owned_sections(state: CompositionState) -> bool:
@@ -133,13 +146,11 @@ def _reconstruct_checkpoint_shapes(state: CompositionState) -> CompositionState:
     for output in state.outputs:
         canonical_json(output.options)
     payload = state.to_dict()
-    # These six NodeSpec fields are required by its Python constructor but
-    # represented by omission when absent on the canonical persistence wire.
-    absent_node_fields = {"condition": None, "routes": None, "fork_to": None, "branches": None, "policy": None, "merge": None}
+    absent_node_fields = dict.fromkeys(_ABSENT_NODE_CONSTRUCTOR_FIELDS)
     reconstructed = CompositionState(
         version=state.version,
         metadata=_METADATA_SHAPE.validate_python(payload["metadata"]),
-        sources={name: _SOURCE_SHAPE.validate_python(source) for name, source in payload["sources"].items()},
+        sources={name: _SOURCE_SHAPE.validate_python(payload["sources"][name]) for name in state.sources},
         nodes=tuple(_NODE_SHAPE.validate_python(absent_node_fields | node) for node in payload["nodes"]),
         edges=tuple(_EDGE_SHAPE.validate_python(edge) for edge in payload["edges"]),
         outputs=tuple(_OUTPUT_SHAPE.validate_python(output) for output in payload["outputs"]),
@@ -149,28 +160,72 @@ def _reconstruct_checkpoint_shapes(state: CompositionState) -> CompositionState:
     return reconstructed
 
 
+def dangling_edge_ids(state: CompositionState) -> tuple[str, ...]:
+    """Identify each edge needing repair once, in candidate order."""
+    # The default source slot stays addressable in an unfinished draft.
+    node_ids = {node.id for node in state.nodes}
+    valid_from = node_ids | set(state.sources) | {"source"}
+    valid_to = node_ids | {output.name for output in state.outputs}
+    return tuple(edge.id for edge in state.edges if edge.from_node not in valid_from or edge.to_node not in valid_to)
+
+
+@dataclass(frozen=True, slots=True)
+class ComponentNameClash:
+    """One name or ID that a candidate gives to more than one component."""
+
+    reason: Literal["duplicate_node_id", "duplicate_output_name", "duplicate_edge_id", "graph_namespace_collision"]
+    name: str
+    source: bool = False
+    node_type: str | None = None
+    output: bool = False
+
+    def describe_users(self) -> str:
+        """Name the kinds of component that share this name."""
+        users = ["a source"] if self.source else []
+        if self.node_type is not None:
+            users.append(f"a node of type {self.node_type}")
+        if self.output:
+            users.append("an output")
+        return " and ".join(users)
+
+
+def component_name_clashes(state: CompositionState) -> tuple[ComponentNameClash, ...]:
+    """Identify each repeated or shared name once, in candidate order within its reason."""
+    clashes = [ComponentNameClash("duplicate_node_id", name) for name in _repeated(node.id for node in state.nodes)]
+    clashes += [ComponentNameClash("duplicate_output_name", name) for name in _repeated(output.name for output in state.outputs)]
+    clashes += [ComponentNameClash("duplicate_edge_id", name) for name in _repeated(edge.id for edge in state.edges)]
+    node_types = {node.id: node.node_type for node in state.nodes}
+    output_names = {output.name for output in state.outputs}
+    for name in dict.fromkeys((*state.sources, *node_types)):
+        is_source, is_node, is_output = name in state.sources, name in node_types, name in output_names
+        if is_source + is_node + is_output > 1:
+            clashes.append(
+                ComponentNameClash(
+                    "graph_namespace_collision",
+                    name,
+                    source=is_source,
+                    node_type=node_types[name] if is_node else None,
+                    output=is_output,
+                )
+            )
+    return tuple(clashes)
+
+
+def _repeated(names: Iterable[str]) -> tuple[str, ...]:
+    return tuple(name for name, count in Counter(names).items() if count > 1)
+
+
 def _checkpoint_identity_failures(state: CompositionState) -> tuple[str, ...]:
     """Check intrinsic identities and editor references, allowing partial drafts."""
-    failures: set[str] = set()
-    source_names = set(state.sources)
-    node_ids = {node.id for node in state.nodes}
-    output_names = {output.name for output in state.outputs}
-    if len(node_ids) != len(state.nodes):
-        failures.add("duplicate_node_id")
-    if len(output_names) != len(state.outputs):
-        failures.add("duplicate_output_name")
-    if len({edge.id for edge in state.edges}) != len(state.edges):
-        failures.add("duplicate_edge_id")
-    if source_names & node_ids or source_names & output_names or node_ids & output_names:
-        failures.add("graph_namespace_collision")
-    for source_name in source_names:
+    failures: set[str] = {clash.reason for clash in component_name_clashes(state)}
+    for source_name in state.sources:
         try:
             validate_composer_source_name(source_name)
         except ValueError:
             failures.add("source_name_invalid")
-    for output_name in output_names:
+    for output in state.outputs:
         try:
-            validate_composer_output_name(output_name)
+            validate_composer_output_name(output.name)
         except ValueError:
             failures.add("output_name_invalid")
     for node in state.nodes:
@@ -182,11 +237,10 @@ def _checkpoint_identity_failures(state: CompositionState) -> tuple[str, ...]:
             failures.add("structural_node_plugin_forbidden")
         if queue_node_contract_error(node) is not None:
             failures.add("queue_shape_invalid")
-    for edge in state.edges:
-        if not edge.id or not edge.id.strip():
-            failures.add("edge_id_invalid")
-        if edge.from_node not in source_names | node_ids or edge.to_node not in node_ids | output_names:
-            failures.add("edge_unknown_node")
+    if any(not edge.id.strip() for edge in state.edges):
+        failures.add("edge_id_invalid")
+    if dangling_edge_ids(state):
+        failures.add("edge_unknown_node")
     return tuple(sorted(failures))
 
 

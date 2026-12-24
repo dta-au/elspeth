@@ -59,7 +59,7 @@ def counter(monkeypatch: pytest.MonkeyPatch) -> _Counter:
     ],
 )
 def test_each_traversal_limit_names_its_bound(value: object, policy: CredentialTraversalPolicy, bound: str) -> None:
-    finding = find_credential_material(value, policy, purpose="admission")
+    finding = find_credential_material(value, policy)
 
     assert finding == CredentialMaterialFinding("traversal_limit", "traversal_boundary", bound=cast(Any, bound))
 

@@ -73,62 +73,39 @@ elspeth run --settings examples/<name>/settings.yaml --execute
 ### Canonical scripts: worktree cleanup, branch safety, full-suite gate, examples gate
 
 Four scripts under `scripts/` are the canonical way to do the tasks agents
-otherwise improvise by hand. Their headers explain the safety rules and the
-reasons behind them. All four are
-**dry-run by default** and print the exact commands they would run; nothing
-changes without `--execute`. Prefer them over retyping the underlying git and
-pytest incantations, and fix the script when a rule is wrong rather than
-working around it.
+otherwise improvise by hand. All four are **dry-run by default**, print the
+exact commands they would run and change nothing without `--execute`. Each
+script's header documents its flags, classifications, exit codes and the
+reasons behind its safety rules: read it before the first use. Prefer them over
+retyping the underlying git and pytest incantations, and fix the script when a
+rule is wrong rather than working around it.
 
-- `scripts/worktree-cleanup.sh [--execute] [--base REF] [--path GLOB] [--delete-branches] [--discard-ignored] [--link-venv]`
-  classifies every registered worktree as MAIN, MISSING, LOCKED, IN-USE,
-  DIRTY, UNKNOWN, UNMERGED, IGNORED or REMOVABLE; drops MISSING
-  registrations and removes only clean worktrees whose HEAD is an ancestor
-  of `--base` (default: the main checkout's branch). Never forces a present
-  tree, never a branch with unlanded commits, never a tree whose `git status`
-  failed (UNKNOWN); gitignored content beyond caches (lane notes, a local
-  `.elspeth/`, `data/`) holds a tree as IGNORED until `--discard-ignored`.
-  IN-USE comes from `/proc/<pid>/cwd`, not a pgrep pattern; the dry run
-  writes nothing (measured: a worktree's index inode is unchanged across it).
-  Note `--no-optional-locks` only silences `git status`; `git diff` still
-  rewrites the stat cache, so none of these scripts diff a working tree they
-  do not own. `--link-venv` repairs
-  the missing `.venv` symlink that makes subprocess tests fail as ordinary
-  assertion errors.
-- `scripts/branch-safety-check.sh [--intent commit|rebase|merge|push] [--base REF] [--fetch]`
-  is a read-only pre-flight that prints one `[PASS|WARN|FAIL]` line per check
-  with the instrument that produced it: unfinished merge/rebase, protected
-  branch, staged artefact paths and user-home paths, the secret scanner,
-  whether HEAD is already published, ahead/behind against a **named two-dot**
-  base range, rerere, the HMAC key in the environment, and that
-  `elspeth.__file__` resolves inside this tree. Exit 1 on any FAIL. `--fetch`
-  is its only write.
-- `scripts/full-suite-gate.sh [--execute [--detach]] [--stages ruff,mypy,contracts,lints,pytest,timing,testcontainer] [--root DIR] [--log-dir DIR]`
-  runs the pre-merge gate as CI runs it: one log per stage, every exit code
-  written to `summary.txt`, the tree state hashed before and after
-  (`frozen=NO` means the run is not evidence), provenance proved with both
-  `-o pythonpath` and an exported `PYTHONPATH`, workers capped when sibling
-  suites are on the box. From an agent shell use `--execute --detach` and poll
-  the printed `.done` path. The suite is never piped through `tail`.
-- `scripts/examples-gate.sh [--execute] [--root DIR] [--only IDS] [--tmp-root DIR] [--log-dir DIR]`
-  runs every offline shipped example the way its documentation says and checks
-  its documented result, each in a fresh copy of an exported tree and, with
-  `--execute`, inside a bubblewrap (`bwrap`) private network the gate
-  self-tests first; it refuses to run without one. Case copies
-  go under `--tmp-root` (default `${XDG_CACHE_HOME:-$HOME/.cache}/elspeth-examples-gate`;
-  never `/tmp`, never inside the checkout). `summary.txt` records one PASS, FAIL,
-  NOTRUN or SKIP line per case, and a tree that changed during the run makes the
-  run fail (`frozen=NO`).
+- `scripts/worktree-cleanup.sh` removes only clean worktrees whose HEAD has
+  landed (plus verified SUPERSEDED ones) and never forces a present tree.
+  `--link-venv` only repairs a missing `.venv` symlink and removes nothing;
+  `--link-node-modules` links the frontend's `node_modules` from the main
+  checkout and refuses when the `package-lock.json` files differ.
+- `scripts/branch-safety-check.sh` is the read-only pre-flight before a commit,
+  rebase, merge or push; ahead/behind uses a **named two-dot** base range.
+  Exit 1 on any FAIL.
+- `scripts/full-suite-gate.sh` runs the release gate as CI runs it. The default
+  stages are only `ruff,pytest`; name the rest with `--stages`. Logs go under
+  `~/.pt/gates` by default, never `/tmp`. From an agent shell run it with
+  `--execute` as a background task (`--detach` only when it must outlive the
+  session). Read its `summary.txt`; `frozen=NO` means the run is not evidence.
+  The suite is never piped through `tail`.
+- `scripts/examples-gate.sh` runs every offline example against its documented
+  result inside a bubblewrap (`bwrap`) private network and refuses to run
+  without one. `summary.txt` records one PASS, FAIL, NOTRUN or SKIP line per
+  case.
 
 ## Gotchas
 
 - **STOP — read [CONTRIBUTING.md § Whole-tree gates](CONTRIBUTING.md#whole-tree-gates-and-conventions-you-will-hit)
   BEFORE writing code. This is not optional.** Whole-tree AST gates pin the
   EXACT set of dynamic-attribute sites, masquerade sites (tests included),
-  wire-shape templates, and output bytes; a locally green scoped run does not
-  cover them, and one careless `getattr` turns the branch red for
-  every sibling (this has happened — 7201beeb7). Dated incident log:
-  [docs/agents/recent-code-hints.md](docs/agents/recent-code-hints.md).
+  wire-shape templates, and output bytes. Even a single new `getattr` can
+  change the expected set, so run the relevant whole-tree gate.
 - Choose tests by the reach of the change. Run affected tests and every
   whole-tree gate whose scanned inputs could change. Run the full
   `pytest tests/` before merging changes whose effects cannot be bounded by
@@ -225,8 +202,10 @@ working around it.
   to a false positive. Bypassing hooks with `--no-verify` needs the
   maintainer's explicit permission for that commit; without it, fix the
   cause or report the commit as blocked.
-- Do not use `git stash` — use a worktree or a commit instead. This is a
-  convention, not an enforced gate: nothing blocks it. (A `.git/hooks/pre-stash`
+- Do not use `git stash` — use a worktree or a commit instead. The agents'
+  Bash guard refuses it (except `list` and `show`) in the main checkout;
+  elsewhere, and for commands typed by hand, it is a convention that no git
+  hook enforces. (A `.git/hooks/pre-stash`
   once claimed to, but git has no such hook, so it never ran; it was removed
   2026-09-02 along with the claim that it worked. Blocking a stash would need a
   `reference-transaction` hook rejecting `refs/stash`, which is deliberately not
@@ -251,17 +230,22 @@ working around it.
   unique, lane-private log path, not a shared generic filename.
 - Do not claim "zero failures", "suite green", or "passes in isolation" until
   the process has exited and you have read its exit code.
-- `scripts/full-suite-gate.sh --execute --detach` does all of the above for
-  you (per-stage logs, recorded exit codes, a frozen-tree check); read its
+- `scripts/full-suite-gate.sh --execute` does all of the above for you
+  (per-stage logs, recorded exit codes, a frozen-tree check); read its
   `summary.txt`, not its terminal output.
 
 ## Validation evidence
 
-- Ready reports must cite gate, mutation, death-matrix
-  (`tests/e2e/recovery/*_process_death_matrix*.py`), depth-5 resume
-  (`tests/e2e/recovery/test_depth5_resume_post_settlement.py`) and PostgreSQL
-  (`-m testcontainer`) results from the MERGED tree, not the pre-merge branch.
-- After a merge, rerun the full suite on the merged tree.
+- Evidence comes from the MERGED tree, not the pre-merge branch. Stack, then
+  gate: each landing runs the integrator's landing gates on the merged tree,
+  and the full suite, the PostgreSQL (`-m testcontainer`) and
+  timing-sensitive selections, the death matrix
+  (`tests/e2e/recovery/*_process_death_matrix*.py`) and the WS5 depth-5
+  resume test (`tests/e2e/recovery/test_depth5_resume_post_settlement.py`)
+  run once, on the stacked release branch, before it is pushed for release.
+  Do not rerun the full suite after every merge.
+- Ready reports cite gate, mutation and those suite results from the tree
+  they ran on.
 - Re-check any cited `file:line` references, since the merge may have moved
   them.
 
@@ -270,14 +254,16 @@ working around it.
 - Brief every subagent to write its findings to a file and return only the
   path plus a short summary. The message channel truncates long reports, and
   a truncated report is indistinguishable from a complete short one.
-- Coordination and lane state go under `.claude/lanes/<run>/` — the
-  `lane-manager` convention, already gitignored and already named in Commit
-  Hygiene as never-stage.
-- A durable deliverable (a review, an inventory, a design note, an evidence
-  bundle) goes to a tracked path under `docs/`. Confirm it with
-  `git check-ignore -v <path>` before writing: no output means the path is
-  safe. `scratch/` and `.scratch/` are ignored and have swallowed a finished
-  report before.
+- Coordination and lane state go under `.claude/lanes/<run>/` — the lane
+  folder convention (integration book, section 5), already gitignored and
+  already named in Commit Hygiene as never-stage.
+- A review, an inventory, a design note or an evidence bundle is a local
+  file: it goes to the lane folder. The planning and review paths under
+  `docs/` (`docs/development/`, `docs/plans/`, `docs/design/`,
+  `docs/reviews/` and others) are gitignored. A deliverable meant to be
+  tracked goes only to a path that `git check-ignore -v <path>` shows is not
+  ignored (no output). `scratch/` and `.scratch/` are ignored too and have
+  swallowed a finished report before.
 - Dispatch to an agent type that can write. A read-only type must answer
   inline, so either scope its brief narrow enough to survive the channel or
   pick a different type.
@@ -299,16 +285,33 @@ working around it.
 
 ## Process rules (standing)
 
-These bind every contributor and agent, including one that inherits work
-started by another.
+These bind every session, including multi-session agents that inherit work
+from another session.
 
-- Never add `timeout` wrappers to runner scripts.
-- Never edit a runner script while a run is live.
-- Before killing any process, test or non-test, have someone other than the
-  one doing the kill confirm that it is safe to stop.
-- Briefs for external review tools must be read-only. No write or test steps.
+- Never add `timeout` wrappers to lane runners. To bound a wait, use
+  `scripts/wait-for --max-wait`, which reports and leaves
+  the run alone.
+- Change a runner script by writing the new version to a file in the same
+  directory and `mv`-ing it over the old one; never edit a running script in
+  place.
+- Justify and concur: a destructive action on something you do not own or
+  cannot cheaply undo (killing another session's processes, deleting its
+  worktrees or branches, changing shared state) needs a stated case (the
+  exact command; why it is required, correct and proportionate, with the
+  evidence for each fact) and a second agent's independent re-check and
+  concurrence before it runs. Your own cheaply reversible actions, such as
+  stopping your own run with `scripts/stop-run`, need
+  neither. It never unlocks an action the harness classifier refuses, and it
+  does not replace the operator go-ahead that destructive shared-state
+  actions need (see Project delivery posture). The full exchange and a
+  template are in
+  [docs/maintainer/integration-book.md](docs/maintainer/integration-book.md)
+  section 8.
+- Briefs for external review agents (e.g. Codex) must be read-only. No write
+  or test steps.
 - Pin cleanup is 'clean as you go', not a separate removal project.
-- Before writing a memory rule, check it is not already recorded.
+- Before writing a memory rule, check whether another session already
+  recorded it.
 
 ## Commit Hygiene
 
@@ -320,9 +323,9 @@ started by another.
 - Run the lint gate (ruff) locally before pushing; do not rely on CI to
   surface unused imports or formatting.
 
-## Shared CI capacity
+## Shared CI runners
 
-CI capacity is shared and limited. Do not push a release branch (e.g.
+There are only two shared CI runners. Do not push a release branch (e.g.
 `release/0.8.N+1`) until its predecessor (`release/0.8.N`) has landed. Push
 only when the branch can actually merge, and say why the push is needed before
 doing it.
@@ -427,14 +430,19 @@ fix (see elspeth-63cf3803e6), never a reason to route around the provider.
 
 ## Operator signature verification (tier-model allowlist signing)
 
-CI does not run the signed trust-tier check or the historical blanket ratchet.
-Its green result covers the checks that actually run, not operator signature
-clearance. Fix tier-model defects as you find them and do not add drift; compare
-keyless finding sets before and after a change. The operator verifies and signs
-the reviewed package in a trusted context after churn has settled. Keep the
-operator-held key out of CI and agent environments.
-
-The `trust_tier.tier_model` lint allowlist seals each judge-gated suppression with an operator-held HMAC signature. Acquiring, repairing, or rotating those signatures runs across a two-actor seam: an agent **stages** a worklist key-free via the `elspeth-judge` MCP server (`mcp__elspeth-judge__*`: `stage_scan` / `stage_status` / `stage_annotate` / `verify_signatures` / `stage_preview` / `stage_rekey`), and the **operator** fires it with the key via the `elspeth-lints` CLI (`sign-bundle` / `rekey`). **Staging asserts; firing verifies** — the operator step re-derives every binding from the live tree and aborts before any write on staleness. An agent must NEVER hold `ELSPETH_JUDGE_METADATA_HMAC_KEY` (the [O1] custody rule) and signing never runs in CI. Do not hand-edit a `judge_metadata_signature` or resurrect the old per-release signing runbooks — stage a bundle and have the operator fire it. Stage a worklist only when the maintainer asks for one, then once, on the final tree; until then record tier-model signature churn in each HANDOFF as an operator obligation and stage nothing. An xfailed signature test is not a defect to fix; leave it as it is. All judging — including the final signature verdict — runs with read-only judge tool access (`--judge-tools readonly`) on whichever `--judge-transport` the operator selects: the judge explores the tree before ruling, and its rationale is secret-scrubbed before persist. The full workflow lives in the `judge-signature-workflow` skill and [docs/judge-signature-handoff.md](docs/judge-signature-handoff.md).
+CI does not run the signed trust-tier check or the historical blanket ratchet;
+its green covers only the checks that run, not operator signature clearance.
+Fix tier-model defects as you find them, do not add drift, and compare keyless
+finding sets before and after a change. An agent must NEVER hold
+`ELSPETH_JUDGE_METADATA_HMAC_KEY` (the [O1] custody rule), signing never runs
+in CI, and nobody hand-edits a `judge_metadata_signature`: agents stage
+key-free through the `elspeth-judge` MCP server and the operator signs with
+`elspeth-lints sign-bundle` / `rekey`. Stage a worklist only when the
+maintainer asks for one, then once, on the final tree; until then record
+tier-model signature churn in each HANDOFF as an operator obligation and stage
+nothing. An xfailed signature test is not a defect to fix; leave it as it is.
+The full workflow is the
+[judge-signature workflow](.agents/skills/judge-signature-workflow/SKILL.md).
 
 ## Shared issue tracking
 

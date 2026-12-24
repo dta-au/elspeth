@@ -39,6 +39,8 @@ from sqlalchemy.engine import Engine
 from sqlalchemy.exc import OperationalError
 
 from elspeth.contracts import NodeType
+from elspeth.contracts.errors import AuditIntegrityError
+from elspeth.contracts.rate_limit import NO_RATE_LIMIT_REGISTRY
 from elspeth.contracts.schema_contract import PipelineRow, SchemaContract
 from elspeth.core.landscape.database import (
     WRITE_INTENT_OPTION,
@@ -47,6 +49,7 @@ from elspeth.core.landscape.database import (
     verify_sqlite_tier1_pragmas,
 )
 from elspeth.core.landscape.run_coordination_repository import RunCoordinationRepository
+from elspeth.core.landscape.scheduler.group_losses import GroupLoss
 from elspeth.core.landscape.scheduler_repository import TokenSchedulerRepository
 from elspeth.core.landscape.schema import (
     SQLITE_SCHEMA_EPOCH,
@@ -110,6 +113,7 @@ def _run_values(run_id: str = RUN_ID) -> dict[str, Any]:
         "started_at": BASE,
         "config_hash": fake_sha256("config"),
         "settings_json": "{}",
+        "rate_limit_policy_json": NO_RATE_LIMIT_REGISTRY.to_json(),
         "canonical_version": "v1",
         "status": "running",
         "openrouter_catalog_sha256": "0" * 64,
@@ -128,6 +132,83 @@ def _begin_statements(trace: list[str]) -> list[str]:
 # ---------------------------------------------------------------------------
 # (a) Begin-mode proofs at the SQLite boundary
 # ---------------------------------------------------------------------------
+
+
+class TestBoundedWrite:
+    def test_timeout_applies_before_begin_and_resets_after_rollback(self, tmp_path: Path) -> None:
+        with _open_file_db(tmp_path) as db:
+            with db.engine.connect() as idle:
+                raw = idle.connection.driver_connection
+                assert isinstance(raw, sqlite3.Connection)
+                raw.execute("PRAGMA busy_timeout=1273")
+            trace = _attach_trace(db.engine)
+            with pytest.raises(RuntimeError, match="body failure"), db.write_connection(sqlite_busy_timeout_ms=lambda: 29) as conn:
+                assert conn.connection.driver_connection is raw
+                assert conn.get_execution_options()[WRITE_INTENT_OPTION] is True
+                assert raw.execute("PRAGMA busy_timeout").fetchone() == (29,)
+                raise RuntimeError("body failure")
+            assert _begin_statements(trace) == ["BEGIN IMMEDIATE"]
+            assert trace.index("PRAGMA busy_timeout=29") < trace.index("BEGIN IMMEDIATE")
+            assert trace.index("ROLLBACK") < trace.index("PRAGMA busy_timeout=1273")
+            with db.engine.connect() as after:
+                assert after.connection.driver_connection is raw
+                assert WRITE_INTENT_OPTION not in after.get_execution_options()
+                assert raw.execute("PRAGMA busy_timeout").fetchone() == (1273,)
+            with db.write_connection() as ordinary:
+                assert ordinary.connection.driver_connection is raw
+                assert raw.execute("PRAGMA busy_timeout").fetchone() == (1273,)
+
+    def test_failed_checkout_does_not_consume_budget_or_reenter_pool(self, tmp_path: Path) -> None:
+        with _open_file_db(tmp_path) as db:
+            events: list[str] = []
+            error = sqlite3.OperationalError("database is locked")
+
+            def failed_checkout(*args: object) -> None:
+                events.append("checkout")
+                raise error
+
+            def budget() -> int:
+                events.append("budget")
+                return 39
+
+            event.listen(db.engine, "checkout", failed_checkout)
+            try:
+                with pytest.raises(OperationalError) as raised, db.write_connection(sqlite_busy_timeout_ms=budget):
+                    pytest.fail("failed checkout admitted a write")
+                assert raised.value.orig is error
+                assert events == ["checkout"]
+            finally:
+                event.remove(db.engine, "checkout", failed_checkout)
+            with db.write_connection(sqlite_busy_timeout_ms=budget) as conn:
+                assert events == ["checkout", "budget"]
+                assert conn.exec_driver_sql("PRAGMA busy_timeout").scalar_one() == 39
+
+    def test_reset_failure_discards_the_driver(self, tmp_path: Path) -> None:
+        def deny_reset(action: int, name: str | None, value: str | None, database: str | None, source: str | None) -> int:
+            if action == sqlite3.SQLITE_PRAGMA and name == "busy_timeout" and value == "5000":
+                return sqlite3.SQLITE_DENY
+            return sqlite3.SQLITE_OK
+
+        with _open_file_db(tmp_path) as db:
+            with (
+                pytest.raises(sqlite3.DatabaseError, match="not authorized"),
+                db.write_connection(sqlite_busy_timeout_ms=lambda: 31) as conn,
+            ):
+                raw = conn.connection.driver_connection
+                assert isinstance(raw, sqlite3.Connection)
+                assert raw.execute("PRAGMA busy_timeout").fetchone() == (31,)
+                raw.set_authorizer(deny_reset)
+            with db.engine.connect() as after:
+                assert after.connection.driver_connection is not raw
+                assert after.exec_driver_sql("PRAGMA busy_timeout").scalar_one() == 5000
+
+    @pytest.mark.parametrize("wait", [0, -1, True, 2**31])
+    def test_invalid_budget_never_begins(self, tmp_path: Path, wait: int) -> None:
+        with _open_file_db(tmp_path) as db:
+            trace = _attach_trace(db.engine)
+            with pytest.raises(ValueError, match="busy_timeout"), begin_write(db.engine, sqlite_busy_timeout_ms=lambda: wait):
+                pytest.fail("invalid wait admitted a write")
+            assert _begin_statements(trace) == []
 
 
 class TestBeginMode:
@@ -503,12 +584,18 @@ def _scheduler(db: LandscapeDB) -> TokenSchedulerRepository:
     return TokenSchedulerRepository(db.engine)
 
 
+def _find_no_seat(repository: RunCoordinationRepository) -> None:
+    with pytest.raises(AuditIntegrityError, match="no coordination seat"):
+        repository.require_seat(run_id=RUN_ID)
+
+
 # Every plain read the coordination and scheduler repositories open with
 # ``engine.connect()``: (id, bind) where bind builds the repository and returns
 # the zero-argument read. Inputs are chosen so no read returns before it
 # connects (``count_ready_in_set`` short-circuits an empty id set).
 _PLAIN_REPOSITORY_READS: tuple[tuple[str, Callable[[LandscapeDB], Callable[[], object]]], ...] = (
     ("seat_holder", lambda db: partial(RunCoordinationRepository(db.engine).seat_holder, run_id=RUN_ID)),
+    ("require_seat", lambda db: partial(_find_no_seat, RunCoordinationRepository(db.engine))),
     (
         "dead_non_leader_workers",
         lambda db: partial(
@@ -516,6 +603,14 @@ _PLAIN_REPOSITORY_READS: tuple[tuple[str, Callable[[LandscapeDB], Callable[[], o
         ),
     ),
     ("barrier_database_now", lambda db: _scheduler(db).barriers.database_now),
+    (
+        "has_pending_coalesce_sibling",
+        lambda db: partial(
+            _scheduler(db).group_losses.has_pending_coalesce_sibling,
+            GroupLoss("loss", RUN_ID, "closer", "group", "branch", "token", "quarantined", "worker", BASE, None),
+            node_id="closer",
+        ),
+    ),
     ("list_blocked_barrier_items", lambda db: partial(_scheduler(db).barriers.list_blocked_barrier_items, run_id=RUN_ID)),
     ("count_blocked_barrier_items", lambda db: partial(_scheduler(db).barriers.count_blocked_barrier_items, run_id=RUN_ID)),
     (
@@ -523,9 +618,18 @@ _PLAIN_REPOSITORY_READS: tuple[tuple[str, Callable[[LandscapeDB], Callable[[], o
         lambda db: partial(_scheduler(db).barriers.list_pending_blocked_barrier_items, run_id=RUN_ID),
     ),
     ("count_ready_in_set", lambda db: partial(_scheduler(db).reads.count_ready_in_set, run_id=RUN_ID, work_item_ids=("item",))),
+    ("follower_results", lambda db: partial(tuple, _scheduler(db).reads.follower_results(run_id=RUN_ID))),
+    ("peer_producer_owners", lambda db: partial(_scheduler(db).reads.peer_producer_owners, run_id=RUN_ID, caller_owner="worker")),
+    (
+        "can_relinquish_pending",
+        lambda db: partial(
+            _scheduler(db).reads.can_relinquish_pending, run_id=RUN_ID, caller_owner="worker", pending={"item": ("token", "row", None)}
+        ),
+    ),
     ("count_failed_in_set", lambda db: partial(_scheduler(db).reads.count_failed_in_set, run_id=RUN_ID, work_item_ids=("item",))),
     ("has_peer_owned_work", lambda db: partial(_scheduler(db).reads.has_peer_owned_work, run_id=RUN_ID, caller_owner="worker")),
     ("count_active_work", lambda db: partial(_scheduler(db).reads.count_active_work, run_id=RUN_ID)),
+    ("count_work_awaiting_resume", lambda db: partial(_scheduler(db).reads.count_work_awaiting_resume, run_id=RUN_ID)),
     ("count_unquiesced_work", lambda db: partial(_scheduler(db).reads.count_unquiesced_work, run_id=RUN_ID)),
     ("summarize_unquiesced_work", lambda db: partial(_scheduler(db).reads.summarize_unquiesced_work, run_id=RUN_ID)),
     ("count_unresolved_work", lambda db: partial(_scheduler(db).reads.count_unresolved_work, run_id=RUN_ID)),

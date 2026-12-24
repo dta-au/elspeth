@@ -20,7 +20,7 @@ from elspeth.contracts import Determinism, PluginSchema, SourceRow
 from elspeth.contracts.contexts import SourceContext
 from elspeth.contracts.contract_builder import ContractBuilder, ContractRowRejected
 from elspeth.contracts.emitted_option import EmittedToOutput
-from elspeth.contracts.plugin_assistance import PluginAssistance
+from elspeth.contracts.plugin_assistance import ComposerHint, PluginAssistance
 from elspeth.contracts.safe_validation_errors import safe_validation_error_text
 from elspeth.contracts.schema_contract_factory import create_contract_from_config
 from elspeth.plugins.infrastructure.base import BaseSource
@@ -63,7 +63,7 @@ class TextSource(BaseSource):
     name = "text"
     determinism = Determinism.IO_READ
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:402e57cc0f580824"
+    source_file_hash: str | None = "sha256:29747adbea57496e"
     config_model = TextSourceConfig
     _on_validation_failure: str
 
@@ -226,14 +226,35 @@ class TextSource(BaseSource):
                 issue_code=None,
                 summary="Reads a plain-text file and emits one row per line into the configured column.",
                 composer_hints=(
-                    "Use text for line-oriented files; it does not parse CSV headers, delimiters, or JSON structures.",
-                    "Set column to the exact downstream field name; every emitted row has that one field.",
-                    "With skip_blank_lines=True, blank lines are discarded and audited instead of emitted as rows.",
-                    "Use strip_whitespace=False when leading or trailing whitespace is meaningful data.",
-                    "Set on_validation_failure to a quarantine sink unless deliberate discard is acceptable.",
-                    "If you have been asked to generate text rows yourself (the invented_source path): emit one record per line with no blank padding between rows, and choose a `column` value that names what each line contains (e.g. `url`, `prompt`, `line_text`).",
-                    "The chosen `column` must be a valid Python identifier and must not be a Python keyword. Declare that column in `schema.fields` or `schema.guaranteed_fields` so downstream nodes can resolve it by name.",
-                    "Do not insert a header line — `text` source treats every non-blank line as a data row.",
+                    ComposerHint(
+                        "Use text for line-oriented files; it does not parse CSV headers, delimiters, or JSON structures.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        "Set column to the exact downstream field name; every emitted row has that one field.", requires_tools=frozenset()
+                    ),
+                    ComposerHint(
+                        "With skip_blank_lines=True, blank lines are discarded and audited instead of emitted as rows.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        "Use strip_whitespace=False when leading or trailing whitespace is meaningful data.", requires_tools=frozenset()
+                    ),
+                    ComposerHint(
+                        "Set on_validation_failure to a quarantine sink unless deliberate discard is acceptable.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        "If you have been asked to generate text rows yourself (the invented_source path): emit one record per line with no blank padding between rows, and choose a `column` value that names what each line contains (e.g. `url`, `prompt`, `line_text`).",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        "The chosen `column` must be a valid Python identifier and must not be a Python keyword. Declare that column in `schema.fields` or `schema.guaranteed_fields` so downstream nodes can resolve it by name.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        "Do not insert a header line — `text` source treats every non-blank line as a data row.", requires_tools=frozenset()
+                    ),
                 ),
             )
         return None

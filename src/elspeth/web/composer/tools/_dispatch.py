@@ -2,14 +2,14 @@
 
 Tool registration is aggregated in ``_registry.py`` (the single site that
 imports every plane's ``TOOLS_IN_MODULE`` tuple and derives the per-kind
-handler maps and name sets). This module hosts the dispatcher
+declaration maps and name sets). This module hosts the dispatcher
 (``execute_tool``), the LLM-facing tool-definitions emitter
 (``get_tool_definitions``), and the import-time invariants on async / sync
 registry separation, trailing-tool cache pin, and MANIFEST<->registry
 set-equality.
 
 Imports from ``_registry`` and ``discovery`` are for internal use inside
-this module. Consumers needing the per-kind handler maps or name sets
+this module. Consumers needing the per-kind declaration maps or name sets
 should reach for ``_registry`` directly — ``_dispatch.__all__`` lists
 only what this module defines (``execute_tool``, ``get_tool_definitions``,
 ``_inject_prior_validation``).
@@ -18,37 +18,35 @@ only what this module defines (``execute_tool``, ``get_tool_definitions``,
 from __future__ import annotations
 
 import inspect
-from collections.abc import Mapping
-from dataclasses import replace
+from collections.abc import Callable, Collection, Mapping
+from dataclasses import dataclass, field, replace
 from typing import Any, Final, Literal, cast
 
 from jsonschema import Draft202012Validator
 from jsonschema.exceptions import ValidationError
+from pydantic import JsonValue
+from pydantic import ValidationError as PydanticValidationError
 from sqlalchemy import Engine
 
-from elspeth.contracts.composer_audit import ToolArgumentErrorCategory
+from elspeth.contracts.composer_audit import SCHEMA_VIOLATION_MAX_LOC_DEPTH, SchemaViolation, SchemaViolationCode, ToolArgumentErrorCategory
+from elspeth.contracts.composer_effect_receipts import ComposerToolCall, ProposalAcceptance
 from elspeth.contracts.composer_paths import McpConfiguredRootAuthority
+from elspeth.contracts.errors import FrameworkBugError
 from elspeth.contracts.freeze import deep_freeze, deep_thaw
 from elspeth.contracts.secrets import WebSecretResolver
 from elspeth.contracts.session_operation import SessionOperationContext
 from elspeth.web.catalog.policy_view import PolicyCatalogView
 from elspeth.web.composer.inline_prompt_limit import inline_prompt_refusal_message, new_long_inline_prompt
-from elspeth.web.composer.protocol import (
-    REQUEST_INTERPRETATION_REVIEW_KIND_VALUES,
-    SCHEMA_VIOLATION_MAX_LOC_DEPTH,
-    SchemaViolation,
-    SchemaViolationCode,
-    ToolArgumentError,
-)
+from elspeth.web.composer.protocol import REQUEST_INTERPRETATION_REVIEW_KIND_VALUES, ToolArgumentError
 from elspeth.web.composer.state import (
     CompositionState,
     ValidationSummary,
 )
+from elspeth.web.composer.tool_admission import AdmissionCapture
 from elspeth.web.composer.tools._common import (
     ReviewedSourceAuthority,
     RuntimePreflight,
     ToolContext,
-    ToolHandler,
     ToolResult,
     _composition_canonical_interpretation_requirement_error,
     _failure_result,
@@ -60,6 +58,7 @@ from elspeth.web.composer.tools._registry import (
     _BLOB_DISCOVERY_TOOLS,
     _BLOB_MUTATION_TOOL_NAMES,
     _BLOB_MUTATION_TOOLS,
+    _DECLARATIONS_BY_NAME,
     _DISCOVERY_TOOLS,
     _MUTATION_TOOL_NAMES,
     _MUTATION_TOOLS,
@@ -69,12 +68,13 @@ from elspeth.web.composer.tools._registry import (
     _SECRET_MUTATION_TOOLS,
     _TOOL_DEFS_BY_NAME,
     ASYNC_TOOL_EFFECTS,
-    resolve_tool_effects,
     should_augment_with_plugin_schemas,
 )
-from elspeth.web.composer.tools.declarations import EffectDomain, ToolEffects
+from elspeth.web.composer.tools.binding import BoundToolCall, ReceivedToolArguments
+from elspeth.web.composer.tools.declarations import EffectDomain, ToolDeclaration, ToolEffects
 from elspeth.web.composer.tools.discovery import _SESSION_AWARE_TOOL_NAMES
 from elspeth.web.composer.tools.generation import build_validation_guidance
+from elspeth.web.composer.tools.mutation_responses import MutationResponseContract
 from elspeth.web.composer.tools.sessions import (
     _SESSION_AWARE_TOOL_HANDLERS,
     ADVISOR_TRIGGER_VALUES,
@@ -102,8 +102,7 @@ __all__ = [
 #
 # - ``request_advisor_hint`` — intercepted in ``service.py`` before dispatch.
 # - ``request_interpretation_review`` — session-aware async handler in
-#   ``sessions._SESSION_AWARE_TOOL_HANDLERS``; widening the declaration's
-#   handler typing to admit async is deferred to ``elspeth-f5da936747``.
+#   ``sessions._SESSION_AWARE_TOOL_HANDLERS``.
 #
 # These two definitions are emitted inline below.  ``wire_secret_ref`` is
 # placed last so the Anthropic prompt-cache marker (pinned by
@@ -315,9 +314,6 @@ _REQUEST_INTERPRETATION_REVIEW_DEFINITION: Final[Mapping[str, Any]] = _validate_
 def get_tool_definitions() -> list[dict[str, Any]]:
     """Return JSON Schema tool definitions for the LLM.
 
-    Returns 42 tools: 12 discovery + 14 mutation + 11 blob tools (5 discovery,
-    6 mutation) + 3 secret tools (2 discovery, 1 mutation) + 1 advisor tool +
-    1 session-aware interpretation-review tool.
     ``request_advisor_hint`` is always part of the LLM-visible list —
     advisor is mandatory — see ``service.composer_loop_tool_definitions``.
 
@@ -611,17 +607,43 @@ def _schema_violations(schema: Mapping[str, Any], errors: list[ValidationError])
     return tuple(violations)
 
 
+def _can_remove_root_extras(tool_name: str, errors: list[ValidationError]) -> bool:
+    """Offer only a repair the receiving tool can apply to this argument shape."""
+    if tool_name not in _TOOL_SCHEMA_BY_NAME:
+        return False
+    if len(errors) != 1 or errors[0].validator != "additionalProperties" or errors[0].absolute_path:
+        return False
+    names = declared_argument_names(tool_name)
+    if not names:
+        return True
+    # Most operations also depend on graph targets, policy or other context
+    # that schema admission cannot check. Only promise a parameterized retry
+    # when the remaining arguments suffice, including the nonblank name rule.
+    if tool_name not in {"set_metadata", "list_models"}:
+        return False
+    proposed = cast(Mapping[str, Any], errors[0].instance)
+    remaining = {name: proposed[name] for name in names if name in proposed}
+    try:
+        _DECLARATIONS_BY_NAME[tool_name].binding.model.model_validate(remaining)
+    except PydanticValidationError:
+        return False
+    return True
+
+
 def _schema_tool_argument_error(tool_name: str, errors: list[ValidationError], schema: Mapping[str, Any]) -> ToolArgumentError:
     # The reported error sets the text and the shape/bound category; the
     # violations (the compose loop's repair signal) come from every error.
     error = _reported_schema_error(errors)
+    violations = _schema_violations(schema, errors)
+    if _can_remove_root_extras(tool_name, errors):
+        violations = (replace(violations[0], remove_root_extras=True),)
     return ToolArgumentError(
         argument=f"{tool_name} arguments",
         expected=f"object conforming to {_schema_argument_model_name(tool_name)} ({_schema_error_summary(error)})",
         actual_type="invalid_schema",
-        code="SCHEMA_VALIDATION",
+        code="schema_validation",
         category=_schema_error_category(error),
-        schema_violations=_schema_violations(schema, errors),
+        schema_violations=violations,
     )
 
 
@@ -671,13 +693,18 @@ def _validate_tool_arguments(
     *,
     raise_on_error: bool = False,
 ) -> ToolResult | None:
-    if raise_on_error:
+    try:
         require_schema_valid_arguments(tool_name, arguments)
-        return None
-    errors = _schema_errors(tool_name, arguments)
-    if not errors:
-        return None
-    return _failure_result(state, f"Invalid arguments for tool '{tool_name}': {_schema_error_summary(errors[0])}.")
+    except ToolArgumentError as exc:
+        if raise_on_error:
+            raise
+        # The renderer reads the declared names and bounds from this module.
+        from elspeth.web.composer.tool_error_payloads import arg_error_payload
+
+        payload = arg_error_payload(exc, tool_name)
+        refusal = _failure_result(state, payload["error"], error_code=exc.code, with_state_validation=False)
+        return replace(refusal, data=payload, argument_error_category=exc.category)
+    return None
 
 
 def _requires_secret_context(tool_name: str) -> bool:
@@ -763,6 +790,10 @@ def finalize_tool_result(
 ) -> ToolResult:
     """Apply canonical prior-validation, repair-schema, and profile enrichment."""
     if tool_name in _ALL_MUTATION_TOOL_NAMES:
+        contract = _DECLARATIONS_BY_NAME[tool_name].response_contract
+        if not isinstance(contract, MutationResponseContract):
+            raise FrameworkBugError(f"Missing mutation response contract for {tool_name}")
+        contract.admit(success=result.success, data=result.data)
         result = _inject_prior_validation(result, prior_validation)
     result = _augment_with_plugin_schemas(result, tool_name, catalog, context)
     result = normalize_tool_result_validation(result, catalog)
@@ -801,6 +832,44 @@ def _enforce_composition_interpretation_gate(
     return result
 
 
+def _lookup_tool_declaration(tool_name: str, *, discovery_only: bool = False) -> ToolDeclaration | None:
+    declarations = {**_DISCOVERY_TOOLS, **_BLOB_DISCOVERY_TOOLS, **_SECRET_DISCOVERY_TOOLS}
+    if not discovery_only:
+        declarations.update(_MUTATION_TOOLS)
+        declarations.update(_BLOB_MUTATION_TOOLS)
+        declarations.update(_SECRET_MUTATION_TOOLS)
+    if tool_name not in declarations:
+        return None
+    return declarations[tool_name]
+
+
+@dataclass(frozen=True, slots=True)
+class PreparedDiscovery:
+    """One catalogue lookup. A miss must execute the same model that selected the key."""
+
+    bound: BoundToolCall = field(repr=False)
+    received: ReceivedToolArguments = field(repr=False)
+    state: CompositionState = field(repr=False)
+    catalog: PolicyCatalogView = field(repr=False)
+    admission: AdmissionCapture
+
+
+def prepare_cacheable_discovery(
+    tool_name: str, arguments: dict[str, JsonValue], state: CompositionState, catalog: PolicyCatalogView, admission: AdmissionCapture
+) -> PreparedDiscovery:
+    """Run the schema, credential and model checks even for a cache hit."""
+    decl = _lookup_tool_declaration(tool_name, discovery_only=True)
+    if decl is None or not decl.cacheable:
+        raise FrameworkBugError("Only declared cacheable discovery can be prepared")
+    require_no_credential_material_for_tool(tool_name, arguments, surface="composer_tool_arguments", credential_state=state)
+    require_schema_valid_arguments(tool_name, arguments)
+    context = ToolContext(catalog=catalog, plugin_snapshot=catalog.snapshot)
+    received = ReceivedToolArguments(arguments)
+    bound = decl.binding.admit(tool_name, received, state, context, default_effects=decl.default_effects())
+    admission.record(bound, state, context.plugin_snapshot)
+    return PreparedDiscovery(bound, received, state, catalog, admission)
+
+
 def execute_tool(
     tool_name: str,
     arguments: dict[str, Any],
@@ -831,21 +900,24 @@ def execute_tool(
     composer_skill_hash: str | None = None,
     tool_arguments_hash: str | None = None,
     reviewed_source_authority: ReviewedSourceAuthority | None = None,
-    executing_proposal_id: str | None = None,
+    effect_origin: ProposalAcceptance | Callable[[], ComposerToolCall] | None = None,
     validate_arguments: bool = False,
     require_data_dir_for_paths: bool = False,
+    require_explicit_file_sink_policy: bool = False,
     mcp_root_authority: McpConfiguredRootAuthority | None = None,
     raise_schema_argument_errors: bool = False,
     _interpretation_requirements_are_internal: bool = False,
+    admission: AdmissionCapture,
+    prepared_discovery: PreparedDiscovery | None = None,
 ) -> ToolResult:
     """Execute a composition tool by name.
 
     Dispatches via a single registry lookup against the union of all six
     sync registries (``_DISCOVERY_TOOLS``, ``_MUTATION_TOOLS``,
     ``_BLOB_DISCOVERY_TOOLS``, ``_BLOB_MUTATION_TOOLS``,
-    ``_SECRET_DISCOVERY_TOOLS``, ``_SECRET_MUTATION_TOOLS``). Every handler
-    accepts the uniform ``(arguments, state, context)`` signature; the
-    per-tool extended kwargs (``runtime_preflight`` for preview,
+    ``_SECRET_DISCOVERY_TOOLS``, ``_SECRET_MUTATION_TOOLS``). Each binding
+    admits the received arguments for its typed handler. The per-tool
+    extended kwargs (``runtime_preflight`` for preview,
     ``baseline`` for diff, ``session_engine`` / ``user_message_id`` for
     blob tools, ``secret_service`` for secret tools) are threaded through
     the ``ToolContext`` constructed below from the caller's kwargs.
@@ -905,15 +977,20 @@ def execute_tool(
         tool_arguments_hash: Canonical audited arguments hash for this tool
             call. This is optional audit evidence only; its presence never
             controls argument admission or path-policy enforcement.
-        validate_arguments: Enforce the declared closed JSON Schema before
-            handler dispatch. Public LLM/MCP entry points must enable this.
+        admission: The open attempt this call is recorded as. The dispatcher
+            fills it between binding the arguments and running the handler.
+        effect_origin: Exact proposal acceptance or a binding callback for
+            an admitted Composer blob mutation.
+        validate_arguments: Select the failed-result schema validation path
+            for callers that handle a refusal as a result. Every path enforces
+            the same closed schema before model admission.
         require_data_dir_for_paths: Fail closed when source-local paths are
             supplied without a dispatcher data directory. Public LLM/MCP
             entry points must enable this.
-        raise_schema_argument_errors: When true, audited declaration-schema
-            failures raise ``ToolArgumentError`` for compose-loop ARG_ERROR
-            routing. Direct callers keep the historical failed-``ToolResult``
-            contract by leaving this false.
+        require_explicit_file_sink_policy: Require explicit file write controls
+            on runnable candidates independently of path authority.
+        raise_schema_argument_errors: Raise a typed refusal even when
+            validate_arguments is set. Direct calls raise by default.
         _interpretation_requirements_are_internal: Private server-owned
             proposal revalidation seam. It is not a declared tool argument
             and must remain false for public LLM/MCP dispatch.
@@ -923,30 +1000,24 @@ def execute_tool(
         raise ValueError("plugin_snapshot_catalog_mismatch")
 
     try:
-        all_handlers: dict[str, ToolHandler] = {
-            **_DISCOVERY_TOOLS,
-            **_MUTATION_TOOLS,
-            **_BLOB_DISCOVERY_TOOLS,
-            **_BLOB_MUTATION_TOOLS,
-            **_SECRET_DISCOVERY_TOOLS,
-            **_SECRET_MUTATION_TOOLS,
-        }
-        if tool_name not in all_handlers:
+        decl = _lookup_tool_declaration(tool_name)
+        if decl is None:
+            admission.refuse()
             return normalize_tool_result_validation(_failure_result(state, f"Unknown tool: {tool_name}"), catalog)
-        handler = all_handlers[tool_name]
         current_validation = prior_validation or catalog.validate_composition_state(state).validation
 
-        if validate_arguments or raise_schema_argument_errors:
-            argument_error = _validate_tool_arguments(
-                tool_name,
-                arguments,
-                state,
-                raise_on_error=raise_schema_argument_errors,
-            )
-            if argument_error is not None:
-                return normalize_tool_result_validation(argument_error, catalog)
+        argument_error = _validate_tool_arguments(
+            tool_name,
+            arguments,
+            state,
+            raise_on_error=raise_schema_argument_errors or not validate_arguments,
+        )
+        if argument_error is not None:
+            admission.refuse()
+            return normalize_tool_result_validation(argument_error, catalog)
 
         if _requires_secret_context(tool_name) and (secret_service is None or user_id is None):
+            admission.refuse()
             result = normalize_tool_result_validation(
                 _saved_graph_rejection_result(
                     state,
@@ -969,6 +1040,7 @@ def execute_tool(
             data_dir=data_dir,
             mcp_root_authority=mcp_root_authority,
             require_data_dir_for_paths=require_data_dir_for_paths,
+            require_explicit_file_sink_policy=require_explicit_file_sink_policy,
             session_engine=session_engine,
             session_id=session_id,
             current_state_id=current_state_id,
@@ -991,20 +1063,37 @@ def execute_tool(
             composer_skill_hash=composer_skill_hash,
             tool_arguments_hash=tool_arguments_hash,
             reviewed_source_authority=reviewed_source_authority,
-            executing_proposal_id=executing_proposal_id,
+            effect_origin=effect_origin if type(effect_origin) is ProposalAcceptance else None,
             _interpretation_requirements_are_internal=_interpretation_requirements_are_internal,
         )
 
-        effects = resolve_tool_effects(tool_name, arguments)
-        result = handler(arguments, state, context)
+        received = ReceivedToolArguments(arguments)
+        if prepared_discovery is None:
+            bound = decl.binding.admit(tool_name, received, state, context, default_effects=decl.default_effects())
+            admission.record(bound, state, context.plugin_snapshot, baseline=context.baseline, baseline_kind=context.baseline_kind)
+        else:
+            if (
+                type(prepared_discovery) is not PreparedDiscovery
+                or not decl.cacheable
+                or prepared_discovery.bound.tool_name != tool_name
+                or prepared_discovery.received != received
+                or prepared_discovery.state is not state
+                or prepared_discovery.catalog is not catalog
+                or prepared_discovery.admission is not admission
+            ):
+                raise FrameworkBugError("Prepared discovery does not belong to this dispatch")
+            bound = prepared_discovery.bound
+        if EffectDomain.BLOB_STORE in bound.effects.domains and callable(effect_origin):
+            context = replace(context, effect_origin=effect_origin())
+        result = bound.run(state, context)
         result = _enforce_composition_interpretation_gate(
             result,
             tool_name=tool_name,
-            effects=effects,
+            effects=bound.effects,
             prior_state=state,
         )
 
-        if session_id is not None and executing_proposal_id is None and result.success:
+        if session_id is not None and context.executing_proposal_id is None and result.success:
             long_prompt = new_long_inline_prompt(state, result.updated_state)
             if long_prompt is not None:
                 node_id, field, words, characters = long_prompt
@@ -1036,6 +1125,8 @@ def execute_discovery_tool_with_context(
     arguments: Mapping[str, Any],
     state: CompositionState,
     context: ToolContext,
+    *,
+    admission: AdmissionCapture,
 ) -> ToolResult:
     """Execute one declared read-only tool through a frozen request context.
 
@@ -1046,22 +1137,18 @@ def execute_discovery_tool_with_context(
     """
     if context.catalog.snapshot is not context.plugin_snapshot:
         raise ValueError("plugin_snapshot_catalog_mismatch")
-    discovery_handlers: dict[str, ToolHandler] = {
-        **_DISCOVERY_TOOLS,
-        **_BLOB_DISCOVERY_TOOLS,
-        **_SECRET_DISCOVERY_TOOLS,
-    }
-    if tool_name not in discovery_handlers:
+    decl = _lookup_tool_declaration(tool_name, discovery_only=True)
+    if decl is None:
         raise ToolArgumentError(
             argument="tool_name",
             expected="a declared read-only discovery tool",
             actual_type="mutation_or_unknown",
-            code="DISCOVERY_ONLY",
+            code=ToolArgumentErrorCategory.DISCOVERY_ONLY.value,
         )
-    handler = discovery_handlers[tool_name]
     argument_error = _validate_tool_arguments(tool_name, arguments, state, raise_on_error=True)
     assert argument_error is None
     if _requires_secret_context(tool_name) and (context.secret_service is None or context.user_id is None):
+        admission.refuse()
         return normalize_tool_result_validation(
             _saved_graph_rejection_result(
                 state,
@@ -1072,7 +1159,15 @@ def execute_discovery_tool_with_context(
             context.catalog,
         )
     prior_validation = context.current_validation or context.catalog.validate_composition_state(state).validation
-    result = handler(dict(arguments), state, context)
+    # The closed-root schema admits dicts (including subclasses), not arbitrary mappings.
+    match arguments:
+        case dict() as raw:
+            received = ReceivedToolArguments(raw)
+        case _:
+            raise AssertionError("Discovery argument schema admitted a non-dict object.")
+    bound = decl.binding.admit(tool_name, received, state, context, default_effects=decl.default_effects())
+    admission.record(bound, state, context.plugin_snapshot, baseline=context.baseline, baseline_kind=context.baseline_kind)
+    result = bound.run(state, context)
     return finalize_tool_result(
         result,
         tool_name=tool_name,
@@ -1085,16 +1180,14 @@ def execute_discovery_tool_with_context(
 # ---------------------------------------------------------------------------
 # Module-level invariants — F-18 dual-registry invariant enforcement.
 #
-# These execute at module import, so a regression (e.g., copy-pasting an async
-# handler into a sync registry, or registering one tool name in two registries)
-# fails the build before any compose() call could trigger silent
-# "coroutine was never awaited" warnings or first-registry-wins overrides.
+# These execute at module import so a session-aware registry with a wrong
+# callable or a name collision fails before any compose() call.
 #
 # The six sync per-kind registries are derived in ``_registry`` from
 # ``_REGISTERED_TOOLS``; ``derive_handler_map_for`` partitions by kind so
 # within-kind overlap is impossible by construction. The cross-kind overlap
 # (a name appearing under two kinds) is prevented by ``assert_unique_names``
-# in ``_registry``. The session-aware-vs-sync overlap below catches the
+# in ``_registry``. ``_require_tool_parity`` below catches the
 # remaining gap: a tool name shared between ``_SESSION_AWARE_TOOL_HANDLERS``
 # (hand-maintained in ``sessions.py``) and any declared sync handler.
 # ---------------------------------------------------------------------------
@@ -1111,16 +1204,6 @@ if set(_SESSION_AWARE_TOOL_HANDLERS) != _SESSION_AWARE_TOOL_NAMES:
         f"-{_SESSION_AWARE_TOOL_NAMES - set(_SESSION_AWARE_TOOL_HANDLERS)}"
     )
 
-# No tool name may be both a declared sync handler and a session-aware
-# async handler. Detects the regression of a sync handler being given the
-# same name as an existing session-aware async one.
-_sync_declared_names: frozenset[str] = frozenset(decl.name for decl in _REGISTERED_TOOLS)
-if _sync_declared_names & set(_SESSION_AWARE_TOOL_HANDLERS):
-    raise RuntimeError(
-        "Tool name appears in both _REGISTERED_TOOLS and _SESSION_AWARE_TOOL_HANDLERS: "
-        f"{_sync_declared_names & set(_SESSION_AWARE_TOOL_HANDLERS)}"
-    )
-
 # Every session-aware handler must be a coroutine function. A sync function
 # accidentally registered here would silently return a non-Awaitable; the
 # compose-loop ``await`` would crash with TypeError at the worst time.
@@ -1130,18 +1213,7 @@ for _name, _handler in _SESSION_AWARE_TOOL_HANDLERS.items():
             f"_SESSION_AWARE_TOOL_HANDLERS[{_name!r}] is not async; sync handlers belong in _MUTATION_TOOLS / _DISCOVERY_TOOLS instead."
         )
 
-# Every declared (non-session-aware) handler must NOT be a coroutine.
-# Catches the reverse regression: an async handler dropped into a
-# ``ToolDeclaration`` with a sync kind that would return a coroutine
-# object as if it were a ToolResult.
-for _decl in _REGISTERED_TOOLS:
-    if inspect.iscoroutinefunction(_decl.handler):
-        raise RuntimeError(
-            f"ToolDeclaration({_decl.name!r}).handler is async but kind={_decl.kind.value!r} is a sync kind. "
-            "Async handlers belong in _SESSION_AWARE_TOOL_HANDLERS instead."
-        )
-
-del _decl, _name, _handler  # keep module namespace clean
+del _name, _handler  # keep module namespace clean
 
 
 # ---------------------------------------------------------------------------
@@ -1165,27 +1237,45 @@ del _decl, _name, _handler  # keep module namespace clean
 # the point ``_dispatch.py``'s module body executes, both ``redaction.MANIFEST``
 # and the registry have fully loaded, so the import is safe here.
 #
-# ``request_advisor_hint`` lives in MANIFEST but not in any handler dict —
+# ``request_advisor_hint`` lives in MANIFEST but not in a dispatch registry —
 # it is intercepted in ``service.py`` before ``execute_tool``. Including
 # it in the expected set keeps the equality precise.
 # ---------------------------------------------------------------------------
 
 from elspeth.web.composer.redaction import MANIFEST as _MANIFEST  # noqa: E402  (after-registry by design)
 
-_expected_manifest_names: frozenset[str] = (
-    frozenset(decl.name for decl in _REGISTERED_TOOLS) | frozenset(_SESSION_AWARE_TOOL_HANDLERS) | frozenset({"request_advisor_hint"})
+
+def _require_tool_parity(
+    *,
+    declared: Collection[str],
+    session_aware: Collection[str],
+    async_effects: Collection[str],
+    manifest: Collection[str],
+    defined: Collection[str],
+) -> None:
+    """Refuse a tool that one of the hand-maintained name sets does not know."""
+    overlap = set(declared) & set(session_aware)
+    if overlap:
+        raise RuntimeError(f"Tool name appears in both _REGISTERED_TOOLS and _SESSION_AWARE_TOOL_HANDLERS: {overlap}")
+    if set(async_effects) != {*session_aware, "request_advisor_hint"}:
+        raise RuntimeError("Async tool effects diverge from async dispatch authority.")
+    dispatchable = {*declared, *async_effects}
+    if dispatchable != set(defined):
+        raise RuntimeError("Tool effects diverge from shipped tool definitions.")
+    if dispatchable != set(manifest):
+        raise RuntimeError(
+            "redaction.MANIFEST diverges from the composer tool registry — every "
+            "dispatchable tool MUST have a MANIFEST entry or its response will be "
+            "persisted without redaction. "
+            f"+{dispatchable - set(manifest)} (registered but no MANIFEST entry) "
+            f"-{set(manifest) - dispatchable} (MANIFEST entry without a registered tool)"
+        )
+
+
+_require_tool_parity(
+    declared=[declaration.name for declaration in _REGISTERED_TOOLS],
+    session_aware=_SESSION_AWARE_TOOL_HANDLERS,
+    async_effects=ASYNC_TOOL_EFFECTS,
+    manifest=_MANIFEST,
+    defined=[definition["name"] for definition in get_tool_definitions()],
 )
-if frozenset(ASYNC_TOOL_EFFECTS) != frozenset(_SESSION_AWARE_TOOL_HANDLERS) | {"request_advisor_hint"}:
-    raise RuntimeError("Async tool effects diverge from async dispatch authority.")
-if _sync_declared_names | frozenset(ASYNC_TOOL_EFFECTS) != frozenset(definition["name"] for definition in get_tool_definitions()):
-    raise RuntimeError("Tool effects diverge from shipped tool definitions.")
-_manifest_names: frozenset[str] = frozenset(_MANIFEST.keys())
-if _expected_manifest_names != _manifest_names:
-    raise RuntimeError(
-        "redaction.MANIFEST diverges from the composer tool registry — every "
-        "dispatchable tool MUST have a MANIFEST entry or its response will be "
-        "persisted without redaction. "
-        f"+{_expected_manifest_names - _manifest_names} (registered but no MANIFEST entry) "
-        f"-{_manifest_names - _expected_manifest_names} (MANIFEST entry without a registered tool)"
-    )
-del _expected_manifest_names, _manifest_names

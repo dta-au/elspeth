@@ -318,6 +318,7 @@ def _registered_content_resolver(
     snapshot: AuditExportSnapshot,
     chunks: tuple[AuditExportSnapshotChunk, ...],
     content_store_resolver: AuditExportContentStoreResolver,
+    check_export_authority: Callable[[], None] | None,
 ) -> Callable[[str], bytes]:
     store = content_store_resolver.resolve(snapshot.content_store_id)
     descriptors = {
@@ -347,7 +348,13 @@ def _registered_content_resolver(
             namespace=store.namespace,
             descriptor=descriptor,
         )
-        content = store.open_registered(registration).read()
+        if check_export_authority is not None:
+            check_export_authority()
+        reader = store.open_registered(registration)
+        # A bound reader may defer all storage I/O until read().
+        if check_export_authority is not None:
+            check_export_authority()
+        content = reader.read()
         if type(content) is not bytes:
             raise TypeError("bound audit-export content reader must return exact bytes")
         return content
@@ -639,10 +646,11 @@ class AuditExportSnapshotRepository:
         limits: AuditExportSnapshotReadLimits,
         signed_manifest_verifier: Callable[[bytes, AuditExportSignedManifestInput], None],
         record_signature_verifier: Callable[[bytes, str], None] | None = None,
+        check_export_authority: Callable[[], None] | None = None,
     ) -> VerifiedAuditExportCandidate:
         """Recompute the candidate's cryptographic graph from registered bytes.
 
-        Connection-free by design: callers run this expensive content
+        Outside the registry transaction: callers run this expensive content
         reread/hash/parse pass *before* opening the short write/CAS
         transaction, then hand the returned proof carrier to
         :meth:`register_verified_candidate`.
@@ -656,7 +664,9 @@ class AuditExportSnapshotRepository:
         if not callable(signed_manifest_verifier):
             raise TypeError("signed_manifest_verifier must be callable")
         _validate_snapshot_limits(candidate.snapshot, candidate.chunks, limits)
-        candidate_resolver = _registered_content_resolver(candidate.snapshot, candidate.chunks, content_store_resolver)
+        candidate_resolver = _registered_content_resolver(
+            candidate.snapshot, candidate.chunks, content_store_resolver, check_export_authority
+        )
         _verify_snapshot_graph(
             candidate.snapshot,
             candidate.chunks,
@@ -817,6 +827,7 @@ class AuditExportSnapshotRepository:
         limits: AuditExportSnapshotReadLimits,
         signed_manifest_verifier: Callable[[bytes, AuditExportSignedManifestInput], None],
         record_signature_verifier: Callable[[bytes, str], None] | None = None,
+        check_export_authority: Callable[[], None] | None = None,
     ) -> SinkEffectAuditExportSnapshotInput:
         """Build the sink-effect input for the run the token leads.
 
@@ -864,7 +875,7 @@ class AuditExportSnapshotRepository:
             final_hash=snapshot.final_hash,
             signature=snapshot.signature_hex,
         )
-        resolve_registered = _registered_content_resolver(snapshot, winner.chunks, content_store_resolver)
+        resolve_registered = _registered_content_resolver(snapshot, winner.chunks, content_store_resolver, check_export_authority)
 
         _verify_snapshot_graph(
             snapshot,

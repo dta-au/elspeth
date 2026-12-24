@@ -8,6 +8,7 @@ from typing import Any
 import pytest
 from sqlalchemy import insert
 
+from elspeth.contracts.rate_limit import NO_RATE_LIMIT_REGISTRY
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.schema import auth_events_table, run_attributions_table, runs_table
 from elspeth.web.auth.middleware import get_current_user
@@ -82,6 +83,7 @@ def app(closed_local_app: Any) -> Any:
                     completed_at=now,
                     config_hash="0" * 64,
                     settings_json="{}",
+                    rate_limit_policy_json=NO_RATE_LIMIT_REGISTRY.to_json(),
                     canonical_version="v1",
                     status="completed",
                     openrouter_catalog_sha256="0" * 64,

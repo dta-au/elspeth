@@ -24,12 +24,16 @@ Each test verifies:
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+import json
+from collections.abc import Callable, Iterator
+from contextlib import closing
+from dataclasses import dataclass
 from typing import Any
-from unittest.mock import create_autospec, patch
+from unittest.mock import create_autospec
 
 import httpx
 import pytest
+from openai import OpenAI
 
 from elspeth.contracts import (
     CallStatus,
@@ -38,13 +42,21 @@ from elspeth.contracts import (
 )
 from elspeth.contracts.audit_protocols import CallRecorder
 from elspeth.contracts.chat_parts import ChatMessage
+from elspeth.contracts.config.runtime import RuntimeRateLimitConfig
 from elspeth.contracts.enums import RunStatus, TelemetryGranularity
-from elspeth.contracts.events import ExternalCallCompleted
+from elspeth.contracts.events import ExternalCallCompleted, RateLimitSummary, RunStarted
+from elspeth.contracts.token_usage import TokenUsage
+from elspeth.core.canonical import stable_hash
+from elspeth.core.config import RateLimitSettings, ServiceRateLimit
+from elspeth.core.events import EventBus
 from elspeth.core.landscape import LandscapeDB
+from elspeth.core.rate_limit import RateLimitRegistry
 from elspeth.engine.orchestrator import Orchestrator, PipelineConfig
+from elspeth.plugins.infrastructure.clients.http import AuditedHTTPClient
 from elspeth.telemetry import TelemetryManager
 from tests.fixtures.base_classes import as_sink, as_source, as_transform
-from tests.fixtures.landscape import make_landscape_db
+from tests.fixtures.factories import accept_http_response, make_streaming_response, mock_http_stream
+from tests.fixtures.landscape import make_factory, make_landscape_db
 from tests.fixtures.mock_audit import mock_item_audit_authority
 from tests.fixtures.pipeline import build_production_graph
 from tests.fixtures.plugins import CollectSink, ListSource, PassTransform
@@ -57,62 +69,26 @@ from tests.fixtures.telemetry import MockTelemetryConfig, TelemetryTestExporter
 
 @dataclass(frozen=True)
 class _RecordedCall:
+    call_id: str = "call-1"
     request_hash: str = "req_hash_123"
     response_hash: str = "resp_hash_456"
 
 
-@dataclass(frozen=True)
-class _OpenAIMessage:
-    content: str
-
-
-@dataclass(frozen=True)
-class _OpenAIChoice:
-    message: _OpenAIMessage
-    finish_reason: str = "stop"
-
-
-@dataclass(frozen=True)
-class _OpenAIUsage:
-    prompt_tokens: int = 10
-    completion_tokens: int = 5
-    total_tokens: int | None = None
-
-
-@dataclass(frozen=True)
-class _OpenAIResponse:
-    choices: list[_OpenAIChoice]
-    model: str
-    usage: _OpenAIUsage = field(default_factory=_OpenAIUsage)
-    raw_response: dict[str, Any] = field(default_factory=lambda: {"id": "resp_123"})
-
-    def model_dump(self) -> dict[str, Any]:
-        return dict(self.raw_response)
-
-
-class _OpenAICompletions:
-    def __init__(self, *, response: _OpenAIResponse | None = None, error: Exception | None = None) -> None:
-        self._response = response
-        self._error = error
-        self.calls: list[dict[str, Any]] = []
-
-    def create(self, **kwargs: Any) -> _OpenAIResponse:
-        self.calls.append(kwargs)
-        if self._error is not None:
-            raise self._error
-        if self._response is None:
-            raise RuntimeError("OpenAI fake requires a response or error")
-        return self._response
-
-
-class _OpenAIChat:
-    def __init__(self, completions: _OpenAICompletions) -> None:
-        self.completions = completions
-
-
-class _OpenAIClient:
-    def __init__(self, *, response: _OpenAIResponse | None = None, error: Exception | None = None) -> None:
-        self.chat = _OpenAIChat(_OpenAICompletions(response=response, error=error))
+def _assert_audited_event(execution: Any, event: ExternalCallCompleted) -> None:
+    """Telemetry must describe the exact request and response that reached Landscape."""
+    execution.record_call.assert_called_once()
+    recorded = execution.record_call.call_args.kwargs
+    assert event.call_type is recorded["call_type"]
+    assert event.status is recorded["status"]
+    assert event.latency_ms == recorded["latency_ms"]
+    assert event.limiter_wait_ms == recorded["limiter_wait_ms"]
+    assert event.request_payload == recorded["request_data"]
+    assert event.response_payload == recorded["response_data"]
+    assert event.request_hash == stable_hash(recorded["request_data"].to_dict())
+    response = recorded["response_data"]
+    assert event.response_hash == (None if response is None else stable_hash(response.to_dict()))
+    usage = recorded["token_usage"]
+    assert event.token_usage == (usage if usage.has_data else None)
 
 
 def _make_execution_recorder(
@@ -127,25 +103,58 @@ def _make_execution_recorder(
     return execution
 
 
-def _make_openai_response(*, content: str = "Hello!", model: str = "gpt-4") -> _OpenAIResponse:
-    return _OpenAIResponse(
-        choices=[_OpenAIChoice(message=_OpenAIMessage(content=content))],
-        model=model,
+def _make_openai_client(*, reject: bool = False) -> OpenAI:
+    """Use the installed SDK with a local HTTP transport and a single attempt."""
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        assert request.method == "POST"
+        assert request.url.path == "/v1/chat/completions"
+        payload = json.loads(request.content)
+        assert payload["model"] == "gpt-4"
+        assert payload["messages"] == [{"role": "user", "content": "Hello"}]
+        if reject:
+            return httpx.Response(400, json={"error": {"message": "API error", "type": "invalid_request_error"}})
+        return httpx.Response(
+            200,
+            json={
+                "id": "resp_123",
+                "object": "chat.completion",
+                "created": 1,
+                "model": "gpt-4",
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "Hello!"}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
+            },
+        )
+
+    return OpenAI(
+        api_key="test-key",
+        base_url="https://sdk.invalid/v1",
+        max_retries=0,
+        http_client=httpx.Client(transport=httpx.MockTransport(respond)),
     )
 
 
-def _make_openai_client(
-    *,
-    content: str = "Hello!",
-    model: str = "gpt-4",
-    error: Exception | None = None,
-) -> _OpenAIClient:
-    response = None if error is not None else _make_openai_response(content=content, model=model)
-    return _OpenAIClient(response=response, error=error)
+@pytest.fixture
+def openai_client() -> Iterator[OpenAI]:
+    with _make_openai_client() as client:
+        yield client
 
 
 def _json_response(status_code: int, body: dict[str, Any]) -> httpx.Response:
-    return httpx.Response(status_code, json=body, headers={"content-type": "application/json"})
+    return make_streaming_response(status_code, body=json.dumps(body).encode(), headers={"content-type": "application/json"})
+
+
+def _http_client(
+    execution: CallRecorder, telemetry_emit: Callable[[ExternalCallCompleted], None], *, run_id: str = "run-1", state_id: str = "state-1"
+) -> AuditedHTTPClient:
+    return AuditedHTTPClient(
+        **mock_item_audit_authority(run_id),
+        execution=execution,
+        state_id=state_id,
+        base_url="https://api.example.com",
+        run_id=run_id,
+        telemetry_emit=telemetry_emit,
+    )
 
 
 class TestAuditedLLMClientTelemetryContract:
@@ -159,20 +168,11 @@ class TestAuditedLLMClientTelemetryContract:
         """Create an autospecced call recorder."""
         return _make_execution_recorder()
 
-    def _create_openai_client(
-        self,
-        content: str = "Hello!",
-        model: str = "gpt-4",
-    ) -> _OpenAIClient:
-        """Create an OpenAI-compatible fake client."""
-        return _make_openai_client(content=content, model=model)
-
-    def test_llm_client_emits_external_call_completed_on_success(self) -> None:
+    def test_llm_client_emits_external_call_completed_on_success(self, openai_client: OpenAI) -> None:
         """AuditedLLMClient emits ExternalCallCompleted on successful call."""
         from elspeth.plugins.infrastructure.clients.llm import AuditedLLMClient
 
         execution = self._create_execution_recorder()
-        openai_client = self._create_openai_client()
 
         emitted_events: list[ExternalCallCompleted] = []
 
@@ -189,14 +189,18 @@ class TestAuditedLLMClientTelemetryContract:
             telemetry_emit=telemetry_emit,
         )
 
-        client.chat_completion(
+        result = client.chat_completion(
             model="gpt-4",
             messages=[ChatMessage(role="user", content="Hello")],
         )
+        assert result.call_id == execution.record_call.return_value.call_id
+        assert result.content == "Hello!"
 
         # CONTRACT: Must emit exactly one ExternalCallCompleted
         assert len(emitted_events) == 1
         event = emitted_events[0]
+        _assert_audited_event(execution, event)
+        assert event.token_usage == TokenUsage(prompt_tokens=10, completion_tokens=5, reported_total=15)
 
         # CONTRACT: Must have correct call_type
         assert event.call_type == CallType.LLM
@@ -211,7 +215,7 @@ class TestAuditedLLMClientTelemetryContract:
         assert event.state_id == "state_123"
 
         # CONTRACT: Must have latency
-        assert event.latency_ms > 0
+        assert event.latency_ms is not None and event.latency_ms > 0
 
         # CONTRACT: Must have hashes
         assert event.request_hash is not None
@@ -222,32 +226,37 @@ class TestAuditedLLMClientTelemetryContract:
         from elspeth.plugins.infrastructure.clients.llm import AuditedLLMClient, LLMClientError
 
         execution = self._create_execution_recorder()
-        openai_client = _make_openai_client(error=Exception("API error"))
 
         emitted_events: list[ExternalCallCompleted] = []
 
         def telemetry_emit(event: ExternalCallCompleted) -> None:
             emitted_events.append(event)
 
-        client = AuditedLLMClient(
-            **mock_item_audit_authority("run_abc"),
-            execution=execution,
-            state_id="state_123",
-            underlying_client=openai_client,
-            provider="openai",
-            run_id="run_abc",
-            telemetry_emit=telemetry_emit,
-        )
-
-        with pytest.raises(LLMClientError):
-            client.chat_completion(
-                model="gpt-4",
-                messages=[ChatMessage(role="user", content="Hello")],
+        with _make_openai_client(reject=True) as sdk:
+            client = AuditedLLMClient(
+                **mock_item_audit_authority("run_abc"),
+                execution=execution,
+                state_id="state_123",
+                underlying_client=sdk,
+                provider="openai",
+                run_id="run_abc",
+                telemetry_emit=telemetry_emit,
             )
+            with pytest.raises(LLMClientError) as caught:
+                client.chat_completion(
+                    model="gpt-4",
+                    messages=[ChatMessage(role="user", content="Hello")],
+                )
+        assert caught.value.call_id == execution.record_call.return_value.call_id
+        assert not caught.value.retryable
+        assert execution.record_call.call_args.kwargs["error"].type == "BadRequestError"
 
         # CONTRACT: Must emit ExternalCallCompleted even on error
         assert len(emitted_events) == 1
         event = emitted_events[0]
+        _assert_audited_event(execution, event)
+        assert event.response_payload is None
+        assert event.token_usage is None
 
         # CONTRACT: Must have ERROR status
         assert event.status == CallStatus.ERROR
@@ -268,121 +277,70 @@ class TestAuditedHTTPClientTelemetryContract:
     ExternalCallCompleted with call_type=HTTP on every call.
     """
 
-    def _create_execution_recorder(self) -> Any:
-        """Create an autospecced call recorder."""
-        return _make_execution_recorder()
-
     def test_http_client_emits_external_call_completed_on_success(self) -> None:
         """AuditedHTTPClient emits ExternalCallCompleted on successful POST."""
-        from elspeth.plugins.infrastructure.clients.http import AuditedHTTPClient
+        execution = _make_execution_recorder()
+        events: list[ExternalCallCompleted] = []
+        with (
+            mock_http_stream(_json_response(200, {"result": "success"})) as requests,
+            closing(_http_client(execution, events.append, run_id="run_abc", state_id="state_123")) as client,
+        ):
+            response = client.post("/endpoint", response_classifier=accept_http_response, json={"input": "test"})
 
-        execution = self._create_execution_recorder()
-
-        emitted_events: list[ExternalCallCompleted] = []
-
-        def telemetry_emit(event: ExternalCallCompleted) -> None:
-            emitted_events.append(event)
-
-        http_response = _json_response(200, {"result": "success"})
-
-        with patch("httpx.Client", autospec=True) as mock_client_class:
-            client = AuditedHTTPClient(
-                **mock_item_audit_authority("run_abc"),
-                execution=execution,
-                state_id="state_123",
-                base_url="https://api.example.com",
-                run_id="run_abc",
-                telemetry_emit=telemetry_emit,
-            )
-            mock_client_instance = mock_client_class.return_value
-            mock_client_instance.post.return_value = http_response
-
-            client.post("/endpoint", json={"input": "test"})
-
-        # CONTRACT: Must emit exactly one ExternalCallCompleted
-        assert len(emitted_events) == 1
-        event = emitted_events[0]
-
-        # CONTRACT: Must have correct call_type
-        assert event.call_type == CallType.HTTP
-
-        # CONTRACT: Must have correct status
-        assert event.status == CallStatus.SUCCESS
-
-        # CONTRACT: Must have run_id
+        [request] = requests
+        assert request.method == "POST"
+        assert str(request.url) == "https://api.example.com/endpoint"
+        assert json.loads(request.content) == {"input": "test"}
+        assert response.json() == {"result": "success"}
+        [event] = events
+        _assert_audited_event(execution, event)
+        assert event.call_type is CallType.HTTP
+        assert event.status is CallStatus.SUCCESS
         assert event.run_id == "run_abc"
-
-        # CONTRACT: Must have state_id
         assert event.state_id == "state_123"
+        assert event.provider == "api.example.com"
+        assert event.response_payload is not None
+        assert event.response_payload.to_dict()["body"] == response.json()
 
     def test_http_client_emits_external_call_completed_on_error(self) -> None:
         """AuditedHTTPClient emits ExternalCallCompleted on network error."""
-        from elspeth.plugins.infrastructure.clients.http import AuditedHTTPClient
+        execution = _make_execution_recorder()
+        events: list[ExternalCallCompleted] = []
+        with (
+            mock_http_stream(httpx.ConnectError("Connection failed")) as requests,
+            closing(_http_client(execution, events.append, run_id="run_abc", state_id="state_123")) as client,
+            pytest.raises(httpx.ConnectError),
+        ):
+            client.post("/endpoint", response_classifier=accept_http_response, json={"input": "test"})
 
-        execution = self._create_execution_recorder()
-
-        emitted_events: list[ExternalCallCompleted] = []
-
-        def telemetry_emit(event: ExternalCallCompleted) -> None:
-            emitted_events.append(event)
-
-        with patch("httpx.Client", autospec=True) as mock_client_class:
-            client = AuditedHTTPClient(
-                **mock_item_audit_authority("run_abc"),
-                execution=execution,
-                state_id="state_123",
-                base_url="https://api.example.com",
-                run_id="run_abc",
-                telemetry_emit=telemetry_emit,
-            )
-            mock_client_instance = mock_client_class.return_value
-            mock_client_instance.post.side_effect = httpx.ConnectError("Connection failed")
-
-            with pytest.raises(httpx.ConnectError):
-                client.post("/endpoint", json={"input": "test"})
-
-        # CONTRACT: Must emit ExternalCallCompleted even on error
-        assert len(emitted_events) == 1
-        event = emitted_events[0]
-
-        # CONTRACT: Must have ERROR status
-        assert event.status == CallStatus.ERROR
-
-        # CONTRACT: Must still have call_type=HTTP
-        assert event.call_type == CallType.HTTP
+        [request] = requests
+        assert request.method == "POST"
+        [event] = events
+        _assert_audited_event(execution, event)
+        assert event.call_type is CallType.HTTP
+        assert event.status is CallStatus.ERROR
+        assert event.response_payload is None
+        assert execution.record_call.call_args.kwargs["error"].type == "ConnectError"
 
     def test_http_client_emits_external_call_completed_on_get(self) -> None:
         """AuditedHTTPClient emits ExternalCallCompleted on GET request."""
-        from elspeth.plugins.infrastructure.clients.http import AuditedHTTPClient
+        execution = _make_execution_recorder()
+        events: list[ExternalCallCompleted] = []
+        with (
+            mock_http_stream(_json_response(200, {"data": "value"})) as requests,
+            closing(_http_client(execution, events.append, run_id="run_abc", state_id="state_123")) as client,
+        ):
+            response = client.get("/endpoint", response_classifier=accept_http_response)
 
-        execution = self._create_execution_recorder()
-
-        emitted_events: list[ExternalCallCompleted] = []
-
-        def telemetry_emit(event: ExternalCallCompleted) -> None:
-            emitted_events.append(event)
-
-        http_response = _json_response(200, {"data": "value"})
-
-        with patch("httpx.Client", autospec=True) as mock_client_class:
-            client = AuditedHTTPClient(
-                **mock_item_audit_authority("run_abc"),
-                execution=execution,
-                state_id="state_123",
-                base_url="https://api.example.com",
-                run_id="run_abc",
-                telemetry_emit=telemetry_emit,
-            )
-            mock_client_instance = mock_client_class.return_value
-            mock_client_instance.get.return_value = http_response
-
-            client.get("/endpoint")
-
-        # CONTRACT: Must emit ExternalCallCompleted for GET
-        assert len(emitted_events) == 1
-        event = emitted_events[0]
-        assert event.call_type == CallType.HTTP
-        assert event.status == CallStatus.SUCCESS
+        [request] = requests
+        assert request.method == "GET"
+        assert response.json() == {"data": "value"}
+        [event] = events
+        _assert_audited_event(execution, event)
+        assert event.call_type is CallType.HTTP
+        assert event.status is CallStatus.SUCCESS
+        assert event.response_payload is not None
+        assert event.response_payload.to_dict()["body"] == response.json()
 
 
 # =============================================================================
@@ -514,7 +472,22 @@ class TestOrchestratorTelemetryWiringContract:
             sinks={"output": as_sink(sink)},
         )
 
-        orchestrator = Orchestrator(landscape_db, telemetry_manager=telemetry_manager)
+        registry = RateLimitRegistry(
+            RuntimeRateLimitConfig.from_settings(
+                RateLimitSettings(default_requests_per_minute=177, services={"api": ServiceRateLimit(limiter_wait_seconds=2.75)})
+            )
+        )
+        bus = EventBus()
+        starts: list[RunStarted] = []
+
+        def observe_start(event: RunStarted) -> None:
+            stored = make_factory(landscape_db).run_lifecycle.get_run(event.run_id)
+            assert stored is not None
+            assert stored.rate_limit_policy_json == registry.policy().to_json()
+            starts.append(event)
+
+        bus.subscribe(RunStarted, observe_start)
+        orchestrator = Orchestrator(landscape_db, telemetry_manager=telemetry_manager, rate_limit_registry=registry, event_bus=bus)
         result = orchestrator.run(
             pipeline_config,
             graph=build_production_graph(pipeline_config),
@@ -532,6 +505,10 @@ class TestOrchestratorTelemetryWiringContract:
 
         # CONTRACT: Events must have matching run_id
         run_started = exporter.get_events_of_type("RunStarted")[0]
+        assert isinstance(run_started, RunStarted)
+        assert starts == [run_started]
+        assert run_started.rate_limit_policy == RateLimitSummary.from_policy(registry.policy())
+        assert run_started.rate_limit_policy.services[0].requests_per_minute == 177
         run_finished = exporter.get_events_of_type("RunFinished")[0]
         assert run_started.run_id == result.run_id
         assert run_finished.run_id == result.run_id
@@ -553,7 +530,7 @@ class TestPluginTelemetryThroughAuditedClients:
     tests verify the underlying client contracts that those plugins depend on.
     """
 
-    def test_audited_llm_client_telemetry_flows_through_callback(self) -> None:
+    def test_audited_llm_client_telemetry_flows_through_callback(self, openai_client: OpenAI) -> None:
         """Telemetry emitted by AuditedLLMClient flows through the callback.
 
         This verifies that when a plugin creates an AuditedLLMClient with
@@ -575,7 +552,7 @@ class TestPluginTelemetryThroughAuditedClients:
             state_id="state-1",
             run_id="run-1",
             telemetry_emit=telemetry_emit,
-            underlying_client=_make_openai_client(),
+            underlying_client=openai_client,
             provider="azure",
         )
 
@@ -597,8 +574,6 @@ class TestPluginTelemetryThroughAuditedClients:
         This verifies that when a plugin creates an AuditedHTTPClient with
         the telemetry_emit callback from PluginContext, events are emitted.
         """
-        from elspeth.plugins.infrastructure.clients.http import AuditedHTTPClient
-
         execution = _make_execution_recorder(request_hash="hash1", response_hash="hash2")
 
         # Simulate the telemetry callback that would come from Orchestrator
@@ -609,19 +584,8 @@ class TestPluginTelemetryThroughAuditedClients:
 
         http_response = _json_response(200, {"success": True})
 
-        with patch("httpx.Client", autospec=True) as mock_client_class:
-            client = AuditedHTTPClient(
-                **mock_item_audit_authority("run-1"),
-                execution=execution,
-                state_id="state-1",
-                run_id="run-1",
-                telemetry_emit=telemetry_emit,
-                base_url="https://api.example.com",
-            )
-            mock_instance = mock_client_class.return_value
-            mock_instance.post.return_value = http_response
-
-            client.post("/endpoint", json={"data": "test"})
+        with mock_http_stream(http_response), closing(_http_client(execution, telemetry_emit)) as client:
+            client.post("/endpoint", response_classifier=accept_http_response, json={"data": "test"})
 
         # CONTRACT: ExternalCallCompleted must be emitted
         exporter.assert_event_emitted(
@@ -644,7 +608,7 @@ class TestTelemetryEmissionOrderContract:
     if Landscape recording fails.
     """
 
-    def test_llm_client_emits_telemetry_after_landscape(self) -> None:
+    def test_llm_client_emits_telemetry_after_landscape(self, openai_client: OpenAI) -> None:
         """AuditedLLMClient emits telemetry AFTER Landscape recording."""
         from elspeth.plugins.infrastructure.clients.llm import AuditedLLMClient
 
@@ -667,7 +631,7 @@ class TestTelemetryEmissionOrderContract:
             state_id="state-1",
             run_id="run-1",
             telemetry_emit=telemetry_emit,
-            underlying_client=_make_openai_client(),
+            underlying_client=openai_client,
             provider="azure",
         )
 
@@ -681,8 +645,6 @@ class TestTelemetryEmissionOrderContract:
 
     def test_http_client_emits_telemetry_after_landscape(self) -> None:
         """AuditedHTTPClient emits telemetry AFTER Landscape recording."""
-        from elspeth.plugins.infrastructure.clients.http import AuditedHTTPClient
-
         call_order: list[str] = []
 
         execution = _make_execution_recorder()
@@ -698,24 +660,13 @@ class TestTelemetryEmissionOrderContract:
 
         http_response = _json_response(200, {"success": True})
 
-        with patch("httpx.Client", autospec=True) as mock_client_class:
-            client = AuditedHTTPClient(
-                **mock_item_audit_authority("run-1"),
-                execution=execution,
-                state_id="state-1",
-                run_id="run-1",
-                telemetry_emit=telemetry_emit,
-                base_url="https://api.example.com",
-            )
-            mock_instance = mock_client_class.return_value
-            mock_instance.post.return_value = http_response
-
-            client.post("/endpoint", json={"data": "test"})
+        with mock_http_stream(http_response), closing(_http_client(execution, telemetry_emit)) as client:
+            client.post("/endpoint", response_classifier=accept_http_response, json={"data": "test"})
 
         # CONTRACT: Landscape must be recorded BEFORE telemetry is emitted
         assert call_order == ["landscape", "telemetry"]
 
-    def test_no_telemetry_when_landscape_recording_fails(self) -> None:
+    def test_no_telemetry_when_landscape_recording_fails(self, openai_client: OpenAI) -> None:
         """Telemetry is NOT emitted if Landscape recording fails.
 
         This is critical: If Landscape fails, the event wasn't properly
@@ -737,7 +688,7 @@ class TestTelemetryEmissionOrderContract:
             state_id="state-1",
             run_id="run-1",
             telemetry_emit=telemetry_emit,
-            underlying_client=_make_openai_client(),
+            underlying_client=openai_client,
             provider="azure",
         )
 
@@ -766,7 +717,7 @@ class TestTelemetryFailureIsolationContract:
     3. Trigger retry logic
     """
 
-    def test_llm_client_isolates_telemetry_failure(self) -> None:
+    def test_llm_client_isolates_telemetry_failure(self, openai_client: OpenAI) -> None:
         """AuditedLLMClient isolates telemetry failure from call result."""
         from elspeth.plugins.infrastructure.clients.llm import AuditedLLMClient
 
@@ -781,7 +732,7 @@ class TestTelemetryFailureIsolationContract:
             state_id="state-1",
             run_id="run-1",
             telemetry_emit=failing_telemetry_emit,
-            underlying_client=_make_openai_client(),
+            underlying_client=openai_client,
             provider="azure",
         )
 
@@ -802,8 +753,6 @@ class TestTelemetryFailureIsolationContract:
 
     def test_http_client_isolates_telemetry_failure(self) -> None:
         """AuditedHTTPClient isolates telemetry failure from call result."""
-        from elspeth.plugins.infrastructure.clients.http import AuditedHTTPClient
-
         execution = _make_execution_recorder(request_hash="hash1", response_hash="hash2")
 
         def failing_telemetry_emit(event: Any) -> None:
@@ -811,20 +760,9 @@ class TestTelemetryFailureIsolationContract:
 
         http_response = _json_response(200, {"success": True})
 
-        with patch("httpx.Client", autospec=True) as mock_client_class:
-            client = AuditedHTTPClient(
-                **mock_item_audit_authority("run-1"),
-                execution=execution,
-                state_id="state-1",
-                run_id="run-1",
-                telemetry_emit=failing_telemetry_emit,
-                base_url="https://api.example.com",
-            )
-            mock_instance = mock_client_class.return_value
-            mock_instance.post.return_value = http_response
-
+        with mock_http_stream(http_response), closing(_http_client(execution, failing_telemetry_emit)) as client:
             # CONTRACT: Call should succeed despite telemetry failure
-            response = client.post("/endpoint", json={"data": "test"})
+            response = client.post("/endpoint", response_classifier=accept_http_response, json={"data": "test"})
 
         assert response.status_code == 200
 

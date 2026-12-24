@@ -7,6 +7,7 @@ import os
 import shlex
 import shutil
 import sqlite3
+import stat
 import subprocess
 import sys
 import sysconfig
@@ -122,6 +123,52 @@ def test_validate_refuses_unlisted_config_or_launcher(tmp_path: Path, capsys: py
     (tree / "examples" / "demo" / name).write_text(content)
     assert _validate(tree, cases) == 2
     assert name in capsys.readouterr().out
+
+
+def _git_checkout(tree: Path, tmp_path: Path) -> dict[str, str]:
+    """Turn the fixture tree into a committed checkout, isolated from the user's git config."""
+    env = {**os.environ, "GIT_CONFIG_GLOBAL": str(tmp_path / "gitconfig"), "GIT_CONFIG_SYSTEM": str(tmp_path / "gitconfig")}
+    (tmp_path / "gitconfig").write_text("")
+    for args in (
+        ["init", "--quiet"],
+        ["config", "user.name", "Gate Test"],
+        ["config", "user.email", "gate@example.invalid"],
+        ["config", "commit.gpgsign", "false"],
+        ["config", "core.hooksPath", str(tmp_path / "no-hooks")],
+        ["add", "."],
+        ["commit", "--quiet", "-m", "tree"],
+    ):
+        subprocess.run(["git", "-C", str(tree), *args], check=True, capture_output=True, env=env)
+    return env
+
+
+def test_checkout_dry_run_ignores_untracked_leftovers(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The dry run validates what --execute would export: tracked files only."""
+    tree, cases = _fixture(tmp_path)
+    env = _git_checkout(tree, tmp_path)
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", env["GIT_CONFIG_GLOBAL"])
+    monkeypatch.setenv("GIT_CONFIG_SYSTEM", env["GIT_CONFIG_SYSTEM"])
+    leftover = tree / "examples" / "removed_example" / "output"
+    leftover.mkdir(parents=True)
+    (leftover / "result.csv").write_text("x\n")
+    (tree / "examples" / "demo" / "scratch.yaml").write_text("source: {plugin: csv}\nsinks: []\n")
+    (tree / "examples" / "demo" / "scratch.sh").write_text("#!/bin/sh\n")
+    assert _validate(tree, cases) == 0, capsys.readouterr().out
+    # Negative control: the same files, once tracked, are refused as unclassified.
+    subprocess.run(["git", "-C", str(tree), "add", "examples"], check=True, capture_output=True, env=env)
+    assert _validate(tree, cases) == 2
+    out = capsys.readouterr().out
+    for needle in ("removed_example", "scratch.yaml", "scratch.sh"):
+        assert needle in out
+
+
+def test_checkout_with_broken_git_raises_instead_of_walking(tmp_path: Path) -> None:
+    tree, cases = _fixture(tmp_path)
+    (tree / ".git").write_text("gitdir: /nonexistent\n")  # a worktree pointer that resolves nowhere
+    with pytest.raises(subprocess.CalledProcessError):
+        _validate(tree, cases)
 
 
 @pytest.mark.parametrize("host", ["127.0.0.1", "localhost", "[::1]"])
@@ -1333,18 +1380,26 @@ def test_socket_walk_refuses_a_source_outside_the_allowed_roots(source: str, rea
     assert capsys.readouterr().out.splitlines() == [f"REFUSE bind {source}: {reason}"]
 
 
-def test_a_mount_point_beneath_a_source_is_a_finding_and_is_not_entered() -> None:
-    mounts = []
-    for line in Path("/proc/self/mountinfo").read_text().splitlines():
-        point = line.split()[4]
-        if point.startswith("/dev/") and point.count("/") == 2:
-            mounts.append(point)
-    if not mounts:
-        pytest.skip("no mount point directly under /dev here")
-    findings, _ = examples_gate.sockets_under(Path("/dev"))
-    for point in mounts:
-        assert f"mount point {point}" in findings
-    assert not [finding for finding in findings if any(finding.startswith(f"socket {point}/") for point in mounts)]
+def test_a_mount_point_beneath_a_source_is_a_finding_and_is_not_entered(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    source = tmp_path.resolve()
+    child = source / "mounted"
+    planted = _plant_socket(child)
+    assert examples_gate.sockets_under(source) == ([f"socket {planted}"], 0)
+
+    # The walk uses visible device numbers. A mount table can also contain
+    # covered entries and same-device binds, checked separately below.
+    lstat = Path.lstat
+
+    def separate_source_device(path: Path) -> os.stat_result:
+        info = lstat(path)
+        if path != source:
+            return info
+        fields = list(info)
+        fields[stat.ST_DEV] = info.st_dev + 1
+        return os.stat_result(fields)
+
+    monkeypatch.setattr(Path, "lstat", separate_source_device)
+    assert examples_gate.sockets_under(source) == ([f"mount point {child}"], 0)
 
 
 def _marking_bwrap(tmp_path: Path) -> tuple[dict[str, str], Path]:

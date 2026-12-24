@@ -23,6 +23,8 @@ from sqlalchemy import (
     Boolean,
     CheckConstraint,
     Column,
+    ColumnElement,
+    Computed,
     DateTime,
     ForeignKey,
     ForeignKeyConstraint,
@@ -38,6 +40,8 @@ from sqlalchemy import (
     event,
     text,
 )
+from sqlalchemy.ext.compiler import compiles
+from sqlalchemy.sql.compiler import SQLCompiler
 from sqlalchemy.sql.expression import false as sa_false
 from sqlalchemy.types import JSON
 
@@ -70,7 +74,15 @@ from elspeth.web.sessions.composer_operations import COMPOSER_OPERATION_REQUEST_
 # reserves local run output storage before writing physical bytes.
 # Epoch 79 adds file-prompt review snapshots and approval evidence. Earlier
 # rows remain valid with no snapshot; older databases are preserved/refused.
-SESSION_SCHEMA_EPOCH = 79
+# Epoch 80 adds Composer tool effect receipts and their provider-attempt custody.
+# Epoch 81 indexes both copies of a private diagnostic's replay identity.
+# Epoch 82 retains independent share import custody and acceptance outcomes.
+# Epoch 83 records post-call hint requirements in retained Composer results.
+# Source and sink inventory rows no longer carry composer_hints.
+# Epoch 84 binds admitted Composer operations to tool calls and private evidence.
+# Epoch 85 records credential findings with detector version 3 and advisor
+# checkpoint passes without a count of removed e-mail addresses.
+SESSION_SCHEMA_EPOCH = 85
 
 _SQLITE_ASCII_WHITESPACE = "char(9) || char(10) || char(11) || char(12) || char(13) || char(32)"
 _POSTGRESQL_ASCII_WHITESPACE = "chr(9) || chr(10) || chr(11) || chr(12) || chr(13) || chr(32)"
@@ -103,6 +115,21 @@ def _non_blank_text_constraints(
     )
 
 
+def _rate_cap_call_nonblank_check(*, dialect: Literal["sqlite", "postgresql"]) -> CheckConstraint:
+    # Match the rate-cap writer's Python str.strip(), including Unicode spaces.
+    whitespace = (*range(9, 14), *range(28, 33), 133, 160, 5760, *range(8192, 8203), 8232, 8233, 8239, 8287, 12288)
+    if dialect == "sqlite":
+        characters = ", ".join(str(codepoint) for codepoint in whitespace)
+        trimmed = f"trim(tool_call_id, char({characters}))"
+    else:
+        characters = " || ".join(f"chr({codepoint})" for codepoint in whitespace)
+        trimmed = f"btrim(tool_call_id, {characters})"
+    return CheckConstraint(
+        f"interpretation_source != 'auto_interpreted_no_surfaces' OR length({trimmed}) > 0",
+        name="ck_interpretation_events_rate_cap_call_nonblank",
+    ).ddl_if(dialect=dialect)
+
+
 def _lower_sha256_check(column_name: str, *, dialect: Literal["sqlite", "postgresql"]) -> str:
     base = f"length({column_name}) = 64"
     if dialect == "sqlite":
@@ -123,6 +150,52 @@ def _lower_sha256_constraints(
     return (
         CheckConstraint(expression("sqlite"), name=name).ddl_if(dialect="sqlite"),
         CheckConstraint(expression("postgresql"), name=name).ddl_if(dialect="postgresql"),
+    )
+
+
+def _effect_settlement_check(*, dialect: Literal["sqlite", "postgresql"]) -> str:
+    invocation_prefix = (
+        "substr(settlement_evidence_id, 1, 15) = 'tool-authoring:'"
+        if dialect == "sqlite"
+        else "settlement_evidence_id ~ '^tool-authoring:'"
+    )
+    return (
+        "(settled_at IS NULL AND settlement_kind IS NULL AND settlement_evidence_id IS NULL AND settlement_message_id IS NULL)"
+        " OR (settled_at IS NOT NULL AND settlement_kind IS NOT NULL AND settlement_evidence_id IS NOT NULL AND ("
+        "(settlement_kind = 'proposal' AND proposal_locator IS NOT NULL AND settlement_message_id IS NULL)"
+        " OR (settlement_kind = 'planner_candidate' AND candidate_evidence_id IS NOT NULL"
+        " AND settlement_evidence_id = candidate_evidence_id AND settlement_message_id IS NOT NULL)"
+        " OR (settlement_kind = 'invocation' AND candidate_evidence_id IS NULL AND proposal_locator IS NULL"
+        f" AND {invocation_prefix} AND settlement_message_id IS NOT NULL)))"
+    )
+
+
+def _effect_snapshot_content_hash_check(*, dialect: Literal["sqlite", "postgresql"]) -> str:
+    if dialect == "sqlite":
+        hash_type = "json_type(result_snapshot, '$.content_hash')"
+        digest = "json_extract(result_snapshot, '$.content_hash')"
+        digest_type = "'text'"
+        null_type = "'null'"
+        deleted = "'deleted'"
+        digest_content = f"instr({digest}, char(0)) = 0 AND {_lower_sha256_check(digest, dialect=dialect)}"
+        zero_size = "json_type(result_snapshot, '$.size_bytes') = 'integer' AND json_extract(result_snapshot, '$.size_bytes') = 0"
+        status = "json_extract(result_snapshot, '$.status')"
+    else:
+        hash_path = "VARIADIC ARRAY['content_hash'::text]"
+        hash_type = f"json_typeof(json_extract_path(result_snapshot, {hash_path}))"
+        digest = f"json_extract_path_text(result_snapshot, {hash_path})"
+        digest_type = "'string'::text"
+        null_type = "'null'::text"
+        deleted = "'deleted'::text"
+        digest_content = f"{_lower_sha256_check(digest, dialect=dialect)}::text"
+        # JSON (rather than JSONB) preserves the number's spelling, so this
+        # accepts integer zero while rejecting a quoted zero or a float.
+        zero_size = "(json_extract_path(result_snapshot, VARIADIC ARRAY['size_bytes'::text]))::text = '0'::text"
+        status = "json_extract_path_text(result_snapshot, VARIADIC ARRAY['status'::text])"
+    # A missing field yields SQL NULL rather than the JSON null type.
+    return (
+        f"COALESCE(({hash_type} = {null_type} AND {zero_size} AND {status} = {deleted}) OR "
+        f"({hash_type} = {digest_type} AND {digest_content}), FALSE)"
     )
 
 
@@ -295,6 +368,79 @@ sessions_table = Table(
     ),
 )
 
+# A transfer is owned by the recipient independently of the source session.
+# Published identifiers are historical evidence. They must survive a recipient
+# deleting that session so retry cannot create another copy of the same import.
+shared_imports_table = Table(
+    "shared_imports",
+    metadata,
+    Column("import_id", String(64), primary_key=True),
+    Column("destination_id", String(36), nullable=False, unique=True),
+    Column("user_id", String, ForeignKey("identities.identity_id", ondelete="RESTRICT"), nullable=False),
+    Column("auth_provider_type", String, nullable=False),
+    Column("request_id", String(36), nullable=False),
+    Column("keyed", Boolean, nullable=False),
+    Column("token_hash", String(64), nullable=False),
+    Column("namespace", String(64), nullable=False),
+    Column("grant_id", String(64), nullable=False),
+    Column("generation", BigInteger, nullable=False),
+    Column("grant_hash", String(64), nullable=False),
+    Column("grant_expires_at", DateTime(timezone=True), nullable=False),
+    Column("source_session_id", String(36), nullable=False),
+    Column("source_state_id", String(36), nullable=False),
+    Column("manifest_hash", String(64), nullable=False),
+    Column("file_count", Integer, nullable=False),
+    Column("size_bytes", BigInteger, nullable=False),
+    Column("snapshot", LargeBinary, nullable=True),
+    Column("prepared_at", DateTime(timezone=True), nullable=False),
+    Column("accepted_at", DateTime(timezone=True), nullable=True),
+    Column("status", String(16), nullable=False),
+    Column("session_id", String(36), nullable=True, unique=True),
+    Column("state_id", String(36), nullable=True, unique=True),
+    Column("settled_at", DateTime(timezone=True), nullable=True),
+    UniqueConstraint("user_id", "auth_provider_type", "request_id", name="uq_shared_imports_recipient_request"),
+    CheckConstraint(_AUTH_PROVIDER_TYPE_CHECK, name="ck_shared_imports_provider"),
+    CheckConstraint("generation > 0 AND file_count >= 0 AND size_bytes > 0", name="ck_shared_imports_counts"),
+    *_lower_sha256_constraints("token_hash", name="ck_shared_imports_token_hash"),
+    *_lower_sha256_constraints("grant_hash", name="ck_shared_imports_grant_hash"),
+    *_lower_sha256_constraints("manifest_hash", name="ck_shared_imports_manifest_hash"),
+    CheckConstraint(
+        "(status IN ('PREPARED', 'ACCEPTED') AND snapshot IS NOT NULL AND settled_at IS NULL"
+        " AND session_id IS NULL AND state_id IS NULL"
+        " AND ((status = 'PREPARED' AND accepted_at IS NULL) OR (status = 'ACCEPTED' AND accepted_at IS NOT NULL))) OR "
+        "(status = 'PUBLISHED' AND snapshot IS NULL AND accepted_at IS NOT NULL AND settled_at IS NOT NULL"
+        " AND session_id IS NOT NULL AND state_id IS NOT NULL) OR "
+        "(status = 'DISCARDED' AND snapshot IS NULL AND settled_at IS NOT NULL AND session_id IS NULL AND state_id IS NULL)",
+        name="ck_shared_imports_custody",
+    ),
+    Index("ix_shared_imports_cleanup", "status", "prepared_at", "import_id"),
+    Index("ix_shared_imports_outstanding", "user_id", "status", "import_id"),
+    Index("ix_shared_imports_unclaimed", "status", "keyed", "prepared_at", "import_id"),
+)
+
+shared_import_files_table = Table(
+    "shared_import_files",
+    metadata,
+    Column("import_id", String(64), ForeignKey("shared_imports.import_id"), primary_key=True),
+    Column("sha256", String(64), primary_key=True),
+    Column("content", LargeBinary, nullable=False),
+    *_lower_sha256_constraints("sha256", name="ck_shared_import_files_digest"),
+)
+
+# Each provisional session remains private while its normal quota and seed
+# checks run. Publishing removes its marker in the state transaction. Archiving
+# an unsuccessful attempt removes only that attempt's marker.
+shared_import_attempts_table = Table(
+    "shared_import_attempts",
+    metadata,
+    Column("session_id", String(36), ForeignKey("sessions.id", ondelete="CASCADE"), primary_key=True),
+    Column("import_id", String(64), ForeignKey("shared_imports.import_id"), nullable=False),
+    Column("created_at", DateTime(timezone=True), nullable=False),
+    Column("abandoned_at", DateTime(timezone=True), nullable=True),
+    Index("ix_shared_import_attempts_import", "import_id"),
+    Index("ix_shared_import_attempts_cleanup", "created_at", "session_id"),
+)
+
 # One membership row per live web process. SQLite deployments do not use this
 # distributed membership surface, but the table remains part of the recreated
 # schema so both supported database modes share one exact metadata contract.
@@ -397,6 +543,33 @@ session_read_admissions_table = Table(
     CheckConstraint("expires_at > admitted_at", name="ck_session_read_admissions_expiry_after_admission"),
 )
 
+
+class _PrivateReplayKey(ColumnElement[str]):
+    """Derive each replay key from its own JSON copy, independent of the call locator."""
+
+    inherit_cache = False  # DDL only. The nested path changes the SQL.
+
+    def __init__(self, *, nested: bool) -> None:
+        super().__init__()
+        self.nested = nested
+
+
+@compiles(_PrivateReplayKey, "sqlite")
+def _sqlite_private_replay_key(element: _PrivateReplayKey, _compiler: SQLCompiler, **_kw: object) -> str:
+    path = "$[0].evidence" if element.nested else "$[0]"
+    return f"json_extract(tool_calls, '{path}.operation_id') || ':' || json_extract(tool_calls, '{path}.evidence_id')"
+
+
+@compiles(_PrivateReplayKey, "postgresql")
+def _postgresql_private_replay_key(element: _PrivateReplayKey, _compiler: SQLCompiler, **_kw: object) -> str:
+    # Extract each field in one pass. Keep the parentheses and casts that
+    # PostgreSQL reflects so admission can compare the expression exactly.
+    path = "0,evidence" if element.nested else "0"
+    operation = f"(tool_calls #>> '{{{path},operation_id}}'::text[])"
+    evidence = f"(tool_calls #>> '{{{path},evidence_id}}'::text[])"
+    return f"(({operation} || ':'::text) || {evidence})"
+
+
 chat_messages_table = Table(
     "chat_messages",
     metadata,
@@ -412,6 +585,12 @@ chat_messages_table = Table(
     Column("content", Text, nullable=False),
     Column("raw_content", Text, nullable=True),
     Column("tool_calls", JSON, nullable=True),
+    # The typed evidence writer supplies this locator in the envelope's INSERT.
+    Column("private_call_operation_id", String, nullable=True),
+    Column("private_call_operation_epoch", Integer, nullable=True),
+    Column("private_call_tool_call_id", String, nullable=True),
+    Column("private_envelope_replay_key", Text, Computed(_PrivateReplayKey(nested=False), persisted=True)),
+    Column("private_payload_replay_key", Text, Computed(_PrivateReplayKey(nested=True), persisted=True)),
     Column("tool_call_id", String, nullable=True),
     Column("sequence_no", Integer, nullable=False),
     Column("writer_principal", String, nullable=False),
@@ -462,6 +641,12 @@ chat_messages_table = Table(
         "writer_principal IN ('compose_loop', 'route_user_message', 'route_system_message', 'admin_tool', 'session_fork', 'run_diagnostics')",
         name="ck_chat_messages_writer_principal",
     ),
+    CheckConstraint(
+        "(private_call_operation_id IS NULL AND private_call_operation_epoch IS NULL AND private_call_tool_call_id IS NULL) OR "
+        "(private_call_operation_id IS NOT NULL AND private_call_operation_epoch IS NOT NULL AND private_call_tool_call_id IS NOT NULL "
+        "AND role = 'audit' AND writer_principal = 'compose_loop')",
+        name="ck_chat_messages_private_call_custody",
+    ),
     Index(
         "ix_chat_messages_session_sequence",
         "session_id",
@@ -474,6 +659,27 @@ chat_messages_table = Table(
         "tool_call_id",
     ),
 )
+
+_has_private_call = chat_messages_table.c.private_call_operation_id.is_not(None)
+Index(
+    "ix_chat_messages_private_call",
+    chat_messages_table.c.session_id,
+    chat_messages_table.c.private_call_operation_id,
+    chat_messages_table.c.private_call_operation_epoch,
+    chat_messages_table.c.private_call_tool_call_id,
+    sqlite_where=_has_private_call,
+    postgresql_where=_has_private_call,
+)
+
+for _copy in ("envelope", "payload"):
+    _replay_key = chat_messages_table.c[f"private_{_copy}_replay_key"]
+    Index(
+        f"ix_chat_messages_private_{_copy}_replay",
+        _replay_key,
+        chat_messages_table.c.session_id,
+        sqlite_where=_replay_key.is_not(None),
+        postgresql_where=_replay_key.is_not(None),
+    )
 
 message_ingress_receipts_table = Table(
     "message_ingress_receipts",
@@ -928,25 +1134,47 @@ session_operation_receipt_events_table = Table(
 #
 # Payload contract for event_type="proposal.created":
 #   Generic tool proposals use the closed current
-#   {schema="tool_proposal_created.v1", tool_call_id, tool_name,
-#   status="pending"} shape. The old schema-less three-field payload is
-#   invalid and is never inferred or upgraded by readers.
+#   {schema="tool_proposal_created.v2", tool_call_id, tool_name,
+#   status="pending", base_state_id, private_arguments_hash, admission}
+#   shape. Earlier shapes are refused, never inferred or upgraded.
 #   Canonical set_pipeline rows use the distinct closed
-#   schema="pipeline_proposal_created.v2" metadata. It binds the exact
+#   schema="pipeline_proposal_created.v4" metadata. It binds the exact
 #   private arguments, manifest-redacted audit projection, provenance,
-#   tagged base, draft/skill hashes, repair count, and custody result.
+#   tagged base, draft/skill hashes, repair count, custody result, composer
+#   operation (or null) and admission_reference. candidate_evidence_id names
+#   the private candidate when the planner made the call and is null otherwise.
+#   admission is {reference, canonical, hash}: the operation the proposing
+#   call was admitted as, beside the arguments the same proposal row stores.
+#   A pipeline row stores prepared arguments, so its event holds only
+#   admission_reference, which names the admission in the private evidence of
+#   the call. Both are omitted from the HTTP projection of these events.
 #   Readers must never reinterpret malformed metadata as another schema.
 #
 # Payload contract for event_type="proposal.accepted":
 #   Canonical pipeline rows use schema="pipeline_proposal_accepted.v1" and
 #   bind the draft, committed state id/content, final composer metadata, and
 #   the exact durable redacted dispatch envelope (including its canonical
-#   executor-content hash).
+#   executor-content hash and admission hash).
+#   Generic tool proposals use {committed_state_id, admission}: the operation
+#   the acceptance ran, or null when an earlier attempt had already applied
+#   the file change and nothing ran.
 #
 # Payload contract for event_type="proposal.rejected":
 #   Canonical pipeline rows use schema="pipeline_proposal_rejected.v1" with a
 #   closed reason_code and an optional durable dispatch binding; free-form
 #   request/provider/exception text is never persisted in the terminal event.
+#   Generic tool proposals use exactly one of two closed shapes, both written
+#   by ``protocol.ordinary_proposal_rejected_payload``:
+#   - {status="rejected"}: an ordinary rejection (user or system). This
+#     default shape carries no schema tag; it is read by exact equality only.
+#     It also carries admission when an acceptance ran and was then refused.
+#   - {schema="tool_proposal_rejected.v1", status="rejected",
+#     operation_status="failed", error_code="proposal_tool_not_eligible"}:
+#     the accept itself failed and no tool ran, because the stored tool cannot
+#     be accepted from a proposal. operation_status vocabulary: 'failed';
+#     error_code vocabulary: 'proposal_tool_not_eligible' (a registered
+#     composer error code). Readers dispatch on the tag; an untagged payload
+#     carrying these fields is refused, never inferred.
 proposal_events_table = Table(
     "proposal_events",
     metadata,
@@ -1030,6 +1258,104 @@ proposal_blob_effect_receipts_table = Table(
         _lower_sha256_check("result_blob_snapshot_hash", dialect="postgresql"),
         name="ck_proposal_blob_effect_receipts_result_hash",
     ).ddl_if(dialect="postgresql"),
+)
+
+# The resource stays addressable after deletion. The prospective proposal may
+# never commit, so neither the blob ID nor the locator has a foreign key.
+composer_tool_effect_receipts_table = Table(
+    "composer_tool_effect_receipts",
+    metadata,
+    Column("session_id", String, primary_key=True),
+    Column("tool_call_id", String, primary_key=True),
+    Column("blob_id", String, primary_key=True),
+    Column("operation_id", String, nullable=False),
+    Column("operation_epoch", Integer, nullable=False),
+    Column("user_message_id", String, nullable=False),
+    Column("provider_attempt_id", String, nullable=False),
+    Column("tool_name", String, nullable=False),
+    Column("effect_kind", String, nullable=False),
+    Column("arguments_hash", String, nullable=False),
+    Column("admission_reference", String, nullable=False),
+    Column("result_snapshot", JSON, nullable=False),
+    Column("result_hash", String, nullable=False),
+    Column("candidate_evidence_id", String),
+    Column("proposal_locator", String),
+    Column("created_at", DateTime(timezone=True), nullable=False),
+    Column("settled_at", DateTime(timezone=True)),
+    Column("settlement_kind", String),
+    Column("settlement_evidence_id", String),
+    Column("settlement_message_id", String),
+    ForeignKeyConstraint(
+        ["user_message_id", "session_id"],
+        ["chat_messages.id", "chat_messages.session_id"],
+        name="fk_composer_effect_receipts_user_session",
+        ondelete="RESTRICT",
+    ),
+    ForeignKeyConstraint(
+        ["provider_attempt_id", "session_id"],
+        ["quota_provider_attempts.attempt_id", "quota_provider_attempts.session_id"],
+        name="fk_composer_effect_receipts_attempt_session",
+        ondelete="RESTRICT",
+    ),
+    ForeignKeyConstraint(
+        ["settlement_message_id", "session_id"],
+        ["chat_messages.id", "chat_messages.session_id"],
+        name="fk_composer_effect_receipts_settlement_message_session",
+        ondelete="RESTRICT",
+    ),
+    *_non_blank_text_constraints("tool_call_id", name="ck_composer_effect_receipts_call_nonblank"),
+    *_non_blank_text_constraints("blob_id", name="ck_composer_effect_receipts_blob_nonblank"),
+    *_non_blank_text_constraints("operation_id", name="ck_composer_effect_receipts_operation_nonblank"),
+    *_non_blank_text_constraints("admission_reference", name="ck_composer_effect_receipts_admission_nonblank"),
+    CheckConstraint("operation_epoch > 0", name="ck_composer_effect_receipts_epoch"),
+    CheckConstraint(
+        "(tool_name IN ('create_blob', 'report_composer_bug') AND effect_kind = 'create') OR "
+        "(tool_name = 'update_blob' AND effect_kind = 'replace') OR "
+        "(tool_name = 'delete_blob' AND effect_kind = 'delete') OR "
+        "(tool_name = 'set_pipeline' AND effect_kind IN ('custody', 'approval_custody')) OR "
+        "(tool_name = 'emit_pipeline_proposal' AND effect_kind = 'custody')",
+        name="ck_composer_effect_receipts_tool_kind",
+    ),
+    CheckConstraint(
+        "(candidate_evidence_id IS NOT NULL) = (tool_name = 'emit_pipeline_proposal')",
+        name="ck_composer_effect_receipts_candidate",
+    ),
+    CheckConstraint(
+        "(proposal_locator IS NOT NULL) = (effect_kind = 'approval_custody')",
+        name="ck_composer_effect_receipts_proposal_locator",
+    ),
+    CheckConstraint(_effect_settlement_check(dialect="sqlite"), name="ck_composer_effect_receipts_settlement").ddl_if(dialect="sqlite"),
+    CheckConstraint(_effect_settlement_check(dialect="postgresql"), name="ck_composer_effect_receipts_settlement").ddl_if(
+        dialect="postgresql"
+    ),
+    CheckConstraint(_lower_sha256_check("arguments_hash", dialect="sqlite"), name="ck_composer_effect_receipts_arguments_hash").ddl_if(
+        dialect="sqlite"
+    ),
+    CheckConstraint(_lower_sha256_check("arguments_hash", dialect="postgresql"), name="ck_composer_effect_receipts_arguments_hash").ddl_if(
+        dialect="postgresql"
+    ),
+    CheckConstraint(_lower_sha256_check("result_hash", dialect="sqlite"), name="ck_composer_effect_receipts_result_hash").ddl_if(
+        dialect="sqlite"
+    ),
+    CheckConstraint(_lower_sha256_check("result_hash", dialect="postgresql"), name="ck_composer_effect_receipts_result_hash").ddl_if(
+        dialect="postgresql"
+    ),
+    CheckConstraint(_effect_snapshot_content_hash_check(dialect="sqlite"), name="ck_composer_effect_receipts_snapshot_content_hash").ddl_if(
+        dialect="sqlite"
+    ),
+    CheckConstraint(
+        _effect_snapshot_content_hash_check(dialect="postgresql"), name="ck_composer_effect_receipts_snapshot_content_hash"
+    ).ddl_if(dialect="postgresql"),
+)
+
+Index(
+    "ix_composer_effect_receipts_unsettled",
+    composer_tool_effect_receipts_table.c.session_id,
+    composer_tool_effect_receipts_table.c.created_at,
+    composer_tool_effect_receipts_table.c.tool_call_id,
+    composer_tool_effect_receipts_table.c.blob_id,
+    sqlite_where=composer_tool_effect_receipts_table.c.settled_at.is_(None),
+    postgresql_where=composer_tool_effect_receipts_table.c.settled_at.is_(None),
 )
 
 interpretation_events_table = Table(
@@ -1221,21 +1547,23 @@ interpretation_events_table = Table(
         " surface_origin IS NOT NULL)",
         name="ck_interpretation_events_user_approved_required",
     ),
-    # auto_interpreted_no_surfaces rows: the five surface fields
-    # (composition_state_id, affected_node_id, tool_call_id, user_term,
-    # llm_draft) and surface_origin must be NULL (no surfacing occurred); kind
+    # auto_interpreted_no_surfaces rows: the four surface fields
+    # (composition_state_id, affected_node_id, user_term, llm_draft) and
+    # surface_origin must be NULL. The rejected call's ID, kind,
     # and the four LLM provenance fields must be NOT NULL (the LLM was
     # consulted for the rate-cap fallback auto-interpretation). This is the
     # middle shape between session opt-out marker rows and user_approved rows.
     CheckConstraint(
         "(interpretation_source != 'auto_interpreted_no_surfaces') OR "
         "(composition_state_id IS NULL AND affected_node_id IS NULL AND "
-        " tool_call_id IS NULL AND user_term IS NULL AND kind IS NOT NULL AND llm_draft IS NULL AND "
+        " tool_call_id IS NOT NULL AND user_term IS NULL AND kind IS NOT NULL AND llm_draft IS NULL AND "
         " surface_origin IS NULL AND "
         " model_identifier IS NOT NULL AND model_version IS NOT NULL AND "
         " provider IS NOT NULL AND composer_skill_hash IS NOT NULL)",
         name="ck_interpretation_events_no_surfaces_shape",
     ),
+    _rate_cap_call_nonblank_check(dialect="sqlite"),
+    _rate_cap_call_nonblank_check(dialect="postgresql"),
     # If choice is anything other than 'pending', resolved_at MUST be
     # populated. For opted_out rows resolved_at records the opt-out
     # timestamp.
@@ -1356,7 +1684,10 @@ Index(
 # ``chat_messages.raw_content`` (B2): the session store is the private
 # audit-attribution surface; redaction governs the public projections, not
 # this table. ``error_code`` / ``message`` are extracted columns for
-# queryability (first coded validation entry, else the failure class).
+# queryability. For an argument error or plugin crash they hold the failure
+# class and its error message. For a failed tool result they hold the leading ``rejected_mutation``
+# entry as its producer stamped it (its code may be NULL); with no leading
+# refusal, the first coded validation entry, else the first entry.
 #
 # ``composition_state_id`` is the state that was CURRENT when the tool was
 # refused — a rejection commits no state of its own, so the linkage names the
@@ -3701,6 +4032,7 @@ quota_provider_attempts_table = Table(
         ondelete="RESTRICT",
     ),
     UniqueConstraint("ledger_entry_id", name="uq_quota_provider_attempts_ledger_entry"),
+    UniqueConstraint("attempt_id", "session_id", name="uq_quota_provider_attempts_attempt_session"),
     CheckConstraint(
         "(settled_at IS NULL AND ledger_entry_id IS NULL) OR (settled_at IS NOT NULL AND ledger_entry_id IS NOT NULL)",
         name="ck_quota_provider_attempts_settlement",

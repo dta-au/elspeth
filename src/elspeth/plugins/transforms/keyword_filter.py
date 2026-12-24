@@ -8,7 +8,7 @@ from pydantic import Field, field_validator
 from elspeth.contracts import Determinism
 from elspeth.contracts.contexts import TransformContext
 from elspeth.contracts.errors import TransformSuccessReason
-from elspeth.contracts.plugin_assistance import PluginAssistance
+from elspeth.contracts.plugin_assistance import ComposerHint, PluginAssistance
 from elspeth.contracts.schema_contract import PipelineRow
 from elspeth.plugins.infrastructure.base import BaseTransform
 from elspeth.plugins.infrastructure.config_base import TransformDataConfig
@@ -222,7 +222,7 @@ class KeywordFilter(BaseTransform):
     name = "keyword_filter"
     determinism = Determinism.DETERMINISTIC
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:9522bc1e48633130"
+    source_file_hash: str | None = "sha256:39874b3665a1552f"
     config_model = KeywordFilterConfig
     usage_when_to_use: str = (
         "Use for regex content screening when a pattern match must return an error for the node's "
@@ -255,10 +255,22 @@ class KeywordFilter(BaseTransform):
                 issue_code=None,
                 summary="Blocks rows whose configured string fields match regex patterns.",
                 composer_hints=(
-                    "Set fields to explicit string field names when possible; fields='all' scans only string values.",
-                    "blocked_patterns are regular expressions, so escape literal punctuation and anchors deliberately.",
-                    "Explicit fields fail closed when missing or non-string; route on_error to quarantine or review.",
-                    "Rows without matches pass through unchanged; matched rows return blocked_content errors.",
+                    ComposerHint(
+                        "Set fields to explicit string field names when possible; fields='all' scans only string values.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        "blocked_patterns are regular expressions, so escape literal punctuation and anchors deliberately.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        "Explicit fields fail closed when missing or non-string; route on_error to quarantine or review.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        "Rows without matches pass through unchanged; matched rows return blocked_content errors.",
+                        requires_tools=frozenset(),
+                    ),
                 ),
             )
         return None

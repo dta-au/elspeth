@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
-from typing import Any, ClassVar, Literal
+from typing import Annotated, Any, ClassVar, Literal
 
 from pydantic import Field, field_validator, model_validator
 
+from elspeth.contracts.emitted_option import EmittedToOutput
+from elspeth.contracts.http_header_values import require_bearer_token, require_http_header_value
 from elspeth.contracts.identifiers import validate_field_name
 from elspeth.contracts.value_source import ValueSource
 from elspeth.core.templates import (
@@ -48,7 +50,6 @@ from elspeth.plugins.llm.config_validation import (
     derive_azure_model,
     validate_azure_api_version,
     validate_azure_endpoint,
-    validate_bedrock_credential_fields,
     validate_bedrock_model,
     validate_gateway_capabilities,
     validate_gateway_contract_major,
@@ -58,6 +59,8 @@ from elspeth.plugins.llm.config_validation import (
 )
 from elspeth.plugins.transforms.llm import LLM_GUARANTEED_SUFFIXES, build_llm_source_output_schema_config
 from elspeth.plugins.transforms.llm.multi_query import OutputFieldConfig, ResponseFormat
+from elspeth.plugins.transforms.llm.providers.azure import require_azure_sdk_environment
+from elspeth.plugins.transforms.llm.providers.bedrock import BedrockCredentials
 from elspeth.plugins.transforms.llm.templates import PromptTemplate
 
 _SOURCE_PROMPT_CONTEXT_NAMES = frozenset({"lookup"})
@@ -114,7 +117,13 @@ class LLMSourceConfig(DataPluginConfig):
         description="Sink name for non-conformant output, or 'discard' for explicit drop",
     )
 
-    lookup: dict[str, Any] | None = Field(default=None, description="Lookup data loaded from YAML file")
+    lookup: Annotated[
+        dict[str, Any] | None,
+        EmittedToOutput(
+            "the llm source renders lookup values into the prompt it sends to the provider, which is recorded with the response",
+            reject_at_validation=False,
+        ),
+    ] = Field(default=None, description="Lookup data loaded from YAML file")
     prompt_template_source: str | None = Field(default=None, description="Prompt template file path for audit")
     lookup_source: str | None = Field(default=None, description="Lookup file path for audit")
     system_prompt_source: str | None = Field(default=None, description="System prompt file path for audit")
@@ -216,6 +225,13 @@ class AzureOpenAILLMSourceConfig(LLMSourceConfig):
     api_version: str = Field(default="2024-10-21", description="Azure API version")
     tracing: dict[str, Any] | None = Field(default=None, description="Tier 2 tracing configuration", repr=False)
 
+    @field_validator("api_key")
+    @classmethod
+    def _validate_api_key(cls, value: str) -> str:
+        require_http_header_value(value, config_field="api_key")
+        require_azure_sdk_environment(has_api_key=bool(value))
+        return value
+
     @field_validator("endpoint")
     @classmethod
     def _validate_endpoint_url(cls, value: str) -> str:
@@ -244,9 +260,19 @@ class OpenRouterLLMSourceConfig(LLMSourceConfig):
     timeout_seconds: float = Field(
         default=60.0,
         gt=0,
-        description="Total wall-clock seconds from dispatch for each provider HTTP request, including DNS, connect, TLS, send, headers, body, and every redirect hop. Rate-limiter waits are bounded separately by the same number of seconds.",
+        description=(
+            "Total seconds per provider HTTP request, including DNS lookup, connection, TLS, sending the request "
+            "and reading the response. Local rate-limiter waits are excluded. "
+            "These waits have no time limit unless the operator sets a default or per-service cap."
+        ),
     )
     tracing: dict[str, Any] | None = Field(default=None, description="Tier 2 tracing configuration", repr=False)
+
+    @field_validator("api_key")
+    @classmethod
+    def _validate_api_key(cls, value: str) -> str:
+        require_bearer_token(value, config_field="api_key")
+        return value
 
     @field_validator("base_url")
     @classmethod
@@ -310,12 +336,12 @@ class BedrockLLMSourceConfig(LLMSourceConfig):
 
     @model_validator(mode="after")
     def _validate_credentials(self) -> BedrockLLMSourceConfig:
-        validate_bedrock_credential_fields(
+        BedrockCredentials(
             api_key=self.api_key,
             aws_access_key_id=self.aws_access_key_id,
             aws_secret_access_key=self.aws_secret_access_key,
             aws_session_token=self.aws_session_token,
-        )
+        ).check_environment()
         return self
 
     VALUE_SOURCES: ClassVar[tuple[ValueSource, ...]] = BEDROCK_VALUE_SOURCES
@@ -339,7 +365,11 @@ class GatewayLLMSourceConfig(LLMSourceConfig):
         default=60.0,
         gt=GATEWAY_TIMEOUT_MIN_EXCLUSIVE,
         le=GATEWAY_TIMEOUT_MAX_SECONDS,
-        description="Total wall-clock seconds from dispatch for each provider HTTP request, including DNS, connect, TLS, send, headers, body, and every redirect hop. Rate-limiter waits are bounded separately by the same number of seconds.",
+        description=(
+            "Total seconds per provider HTTP request, including DNS lookup, connection, TLS, sending the request "
+            "and reading the response. Local rate-limiter waits are excluded. "
+            "These waits have no time limit unless the operator sets a default or per-service cap."
+        ),
     )
     max_tokens: int | None = Field(
         default=None,
@@ -348,6 +378,12 @@ class GatewayLLMSourceConfig(LLMSourceConfig):
         description="Maximum tokens in response",
     )
     tracing: dict[str, Any] | None = Field(default=None, description="Tier 2 tracing configuration", repr=False)
+
+    @field_validator("api_key")
+    @classmethod
+    def _validate_api_key(cls, value: str) -> str:
+        require_bearer_token(value, config_field="api_key")
+        return value
 
     @field_validator("endpoint")
     @classmethod

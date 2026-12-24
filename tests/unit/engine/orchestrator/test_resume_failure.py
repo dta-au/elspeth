@@ -21,9 +21,10 @@ import pytest
 from pydantic import BaseModel
 from sqlalchemy.exc import OperationalError
 
-from elspeth.contracts import Checkpoint, NodeID, ResumePoint, RoutingMode, RunStatus
+from elspeth.contracts import Checkpoint, NodeID, ResumePoint, RoutingMode, RunStatus, SourceRow
 from elspeth.contracts.audit import DISCARD_SINK_NAME, TokenOutcome
 from elspeth.contracts.checkpoint import ResumeCheck, ResumeRefusalCause
+from elspeth.contracts.config.runtime import RuntimeRateLimitConfig
 from elspeth.contracts.coordination import CoordinationSnapshot, CoordinationToken
 from elspeth.contracts.enums import NodeType, RunMode, TerminalOutcome, TerminalPath
 from elspeth.contracts.errors import AuditIntegrityError, OrchestrationInvariantError
@@ -32,6 +33,7 @@ from elspeth.contracts.hashing import CANONICAL_VERSION
 from elspeth.contracts.payload_store import PayloadStore
 from elspeth.contracts.plugin_context import PluginContext
 from elspeth.contracts.plugin_protocols import SinkProtocol, SourceProtocol, TransformProtocol
+from elspeth.contracts.rate_limit import NO_RATE_LIMIT_REGISTRY
 from elspeth.contracts.run_result import RunResult
 from elspeth.contracts.runtime_val_manifest import build_runtime_val_manifest
 from elspeth.contracts.schema_contract import FieldContract, SchemaContract
@@ -39,18 +41,22 @@ from elspeth.contracts.types import CoalesceName, SinkName
 from elspeth.core.canonical import canonical_json
 from elspeth.core.checkpoint.manager import CheckpointManager
 from elspeth.core.checkpoint.recovery import NonResumableRunError, RecoveryManager
-from elspeth.core.config import AggregationSettings, ElspethSettings
+from elspeth.core.config import AggregationSettings, ElspethSettings, RetrySettings
 from elspeth.core.dag import ExecutionGraph
 from elspeth.core.dag.group_bindings import GroupBindingRegistry
 from elspeth.core.landscape.data_flow_repository import DataFlowRepository
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.factory import RecorderFactory
+from elspeth.core.landscape.rejected_rows import RefusedRejectedRows
 from elspeth.core.landscape.run_lifecycle_repository import RunLifecycleRepository
+from elspeth.core.rate_limit.registry import RateLimitRegistry, RunRateLimitRegistry
 from elspeth.engine.admission import OwedWork, WorkPrevented, work_was_prevented
 from elspeth.engine.coalesce_executor import CoalesceExecutor
 from elspeth.engine.orchestrator import PipelineConfig, prepare_for_run
+from elspeth.engine.orchestrator.aggregation import check_aggregation_timeouts, flush_remaining_aggregation_buffers
 from elspeth.engine.orchestrator.cleanup import cleanup_plugins
 from elspeth.engine.orchestrator.core import Orchestrator
+from elspeth.engine.orchestrator.leader_drain import run_end_of_input_barrier_flush
 from elspeth.engine.orchestrator.resume import _ResumeAuditSnapshot, run_resume_processing_loop, setup_resume_context
 from elspeth.engine.orchestrator.run_state import LoopContext, LoopResult, ResumeState, _RunFailedWithPartialResultError
 from elspeth.engine.orchestrator.types import ExecutionCounters
@@ -60,6 +66,7 @@ from elspeth.testing import make_row_result, make_source_row
 from tests.fixtures.audit_hashing import fake_error_hash, fake_sha256
 from tests.fixtures.landscape import leader_coordination_token, make_landscape_db, make_recorder_with_run
 from tests.fixtures.stores import MockPayloadStore
+from tests.helpers.checkpoint import current_run_manifest_json
 
 
 def _registered_context(run_id: str) -> PluginContext:
@@ -115,6 +122,13 @@ def _mock_processor() -> MagicMock:
     processor.collector_executor = None
     processor.work_prevented = WorkPrevented()
     processor.owed_barrier_work.return_value = _owed()
+    # No row of another worker to wait for or to take back. A bare mock is
+    # neither None nor empty, and both waits would never end.
+    processor.seconds_until_open_write_rows_are_free.return_value = None
+    processor.peers_that_left_failed_work.return_value = {}
+    # A bare mock's owes_escalation() is truthy, which the end-of-input loop
+    # reads as a group failure still owed to its enclosing closer.
+    processor.owes_escalation.return_value = False
     return processor
 
 
@@ -126,6 +140,8 @@ def _owed(**counts: int) -> OwedWork:
         buffered_aggregation_rows=counts.get("buffered_aggregation_rows", 0),
         unsettled_group_losses=counts.get("unsettled_group_losses", 0),
         pending_empty_groups=counts.get("pending_empty_groups", 0),
+        parked_group_failures=counts.get("parked_group_failures", 0),
+        workers_that_left_failed_rows=counts.get("workers_that_left_failed_rows", 0),
     )
 
 
@@ -137,6 +153,7 @@ def _insert_failed_run(db: LandscapeDB, run_id: str) -> None:
     tests must persist the run they resume — a missing or non-resumable run
     is now refused at entry with NonResumableRunError.
     """
+    from elspeth.contracts.payload_identity import PayloadRunMode
     from elspeth.core.landscape.schema import runs_table
 
     with db.write_connection() as conn:
@@ -146,8 +163,11 @@ def _insert_failed_run(db: LandscapeDB, run_id: str) -> None:
                 started_at=datetime.now(UTC),
                 config_hash=fake_sha256("cfg"),
                 settings_json="{}",
+                rate_limit_policy_json=NO_RATE_LIMIT_REGISTRY.to_json(),
                 canonical_version=CANONICAL_VERSION,
+                runtime_val_manifest_json=current_run_manifest_json(),
                 status=RunStatus.FAILED,
+                payload_mode=PayloadRunMode.AUDIT_ONLY,
                 openrouter_catalog_sha256="0" * 64,
                 openrouter_catalog_source="bundled",
             )
@@ -243,7 +263,8 @@ def _admit_resume_point(orch: Orchestrator, resume_point: ResumePoint) -> Any:
         pytest.param("heartbeat-constructor", RuntimeError("heartbeat construction failed"), id="heartbeat-constructor"),
     ],
 )
-def test_post_acquisition_resume_failure_finalizes_and_releases(failure_stage: str, error: BaseException) -> None:
+@pytest.mark.parametrize("summary_fails", [False, True])
+def test_post_acquisition_resume_failure_finalizes_and_releases(failure_stage: str, error: BaseException, summary_fails: bool) -> None:
     """A failed restore must relinquish the real seat immediately, before expiry."""
     from sqlalchemy import select
 
@@ -283,6 +304,7 @@ def test_post_acquisition_resume_failure_finalizes_and_releases(failure_stage: s
             side_effect=error if failure_stage == "batches" else None,
         ),
         patch("elspeth.engine.orchestrator.resume.RunHeartbeatThread") as heartbeat,
+        patch.object(orch._ceremony, "emit_run_summary", side_effect=RuntimeError("summary failed") if summary_fails else None),
         patch.object(orch._ceremony, "safe_flush_telemetry") as flush,
     ):
         if failure_stage == "heartbeat":
@@ -370,7 +392,9 @@ def test_checkpoint_race_refusal_preserves_cause_and_releases_seat(damage: str, 
         patch.object(orch._ceremony, "safe_flush_telemetry"),
         pytest.raises(NonResumableRunError) as exc_info,
     ):
-        orch._resume_coordinator.reconstruct_resume_state(ResumePoint(checkpoint=checkpoint, sequence_number=1), store)
+        orch._resume_coordinator.reconstruct_resume_state(
+            ResumePoint(checkpoint=checkpoint, sequence_number=1), store, check_coordination_latch=None
+        )
     assert exc_info.value.cause is expected_cause
     run = factory.run_lifecycle.get_run(run_id)
     assert run is not None
@@ -487,7 +511,7 @@ class TestResumeFinalizesAsFailed:
             patch("elspeth.engine.orchestrator.resume.RecorderFactory") as recorder_factory,
             pytest.raises(NonResumableRunError, match="missing format_version") as exc_info,
         ):
-            orch._resume_coordinator.reconstruct_resume_state(resume_point, MagicMock(spec=PayloadStore))
+            orch._resume_coordinator.reconstruct_resume_state(resume_point, MagicMock(spec=PayloadStore), check_coordination_latch=None)
 
         assert exc_info.value.cause is ResumeRefusalCause.CHECKPOINT_FORMAT_MISSING
         recorder_factory.assert_not_called()
@@ -514,8 +538,8 @@ class TestResumeFinalizesAsFailed:
         # Create mock config and graph
         config = MagicMock(spec=PipelineConfig)
         graph = MagicMock(spec=ExecutionGraph)
-        payload_store = MagicMock(spec=PayloadStore)
-        settings = MagicMock(spec=ElspethSettings, run_mode=RunMode.LIVE, replay_from=None)
+        payload_store = MockPayloadStore()
+        settings = MagicMock(spec=ElspethSettings, run_mode=RunMode.LIVE, replay_from=None, retry=RetrySettings())
 
         # Mock factory to capture finalize_run calls
         mock_factory = MagicMock(spec=RecorderFactory)
@@ -544,6 +568,7 @@ class TestResumeFinalizesAsFailed:
         mock_factory.run_status_projection.count_distinct_source_rows_with_terminal_outcome.return_value = 0
         mock_factory.run_status_projection.count_failed_coalesce_barrier_rows.return_value = 0
         mock_factory.run_status_projection.count_failed_collector_groups.return_value = 0
+        mock_factory.run_status_projection.count_refused_rejected_rows.return_value = RefusedRejectedRows(on_fallback=0, discarded=0)
         prepare_for_run()
         mock_factory.run_lifecycle.get_runtime_val_manifest.return_value = canonical_json(build_runtime_val_manifest())
 
@@ -585,7 +610,7 @@ class TestResumeFinalizesAsFailed:
             f"Run should be finalized as FAILED when resume fails with non-shutdown exception. finalize_run calls: {finalize_calls}"
         )
 
-    @pytest.mark.parametrize("work_source", ["restored-barrier", "scheduler-only"])
+    @pytest.mark.parametrize("work_source", ["restored-barrier", "scheduler-only", "barrier-and-snapshot"])
     def test_resume_partial_failure_ceremony_reports_cumulative_audit_counters(self, work_source: str) -> None:
         """Partial-result resume failures must not emit resume-local-only counters."""
         db = make_landscape_db()
@@ -612,9 +637,13 @@ class TestResumeFinalizesAsFailed:
             run_id=run_id,
             source_names_by_source={NodeID("source"): "source"},
             source_lifecycle_by_source={NodeID("source"): "exhausted"},
-            has_restored_barrier_work=work_source == "restored-barrier",
+            has_restored_barrier_work=work_source != "scheduler-only",
             coordination_token=coordination_token,
         )
+        suffix = ()
+        if work_source == "barrier-and-snapshot":
+            row = SourceRow.valid({"x": 1}, contract=_observed_contract("x", int), source_row_index=0)
+            suffix = (("source", NodeID("source"), 0, row),)
         mock_factory.scheduler.count_active_work.return_value = int(work_source == "scheduler-only")
         resume_only_result = RunResult(
             run_id=run_id,
@@ -636,6 +665,8 @@ class TestResumeFinalizesAsFailed:
         )
         baseline_counters.routed_destinations.update({"default": 2, "failsink": 1})
         failure = RuntimeError("resume sweep failed")
+        cause = ValueError("underlying sweep failure")
+        failure.__cause__ = cause
         # The post-stamp summary derive runs for real over these audit records.
         # Its counts differ from the resume-start baseline (routed default 2)
         # and from the merged live result (succeeded 3), so the assertions
@@ -663,6 +694,7 @@ class TestResumeFinalizesAsFailed:
         mock_factory.run_status_projection.count_distinct_source_rows_with_terminal_outcome.return_value = 3
         mock_factory.run_status_projection.count_failed_coalesce_barrier_rows.return_value = 0
         mock_factory.run_status_projection.count_failed_collector_groups.return_value = 0
+        mock_factory.run_status_projection.count_refused_rejected_rows.return_value = RefusedRejectedRows(on_fallback=0, discarded=0)
 
         admit_guard = _admit_resume_point(orch, resume_point)
         with (
@@ -673,11 +705,12 @@ class TestResumeFinalizesAsFailed:
                 "process_resumed_rows",
                 side_effect=_RunFailedWithPartialResultError(failure, resume_only_result),
             ),
+            patch("elspeth.engine.orchestrator.resume.pending_source_snapshot_rows", return_value=(suffix, 0)),
             patch(
                 "elspeth.engine.orchestrator.resume.derive_resume_terminal_status_from_audit",
                 return_value=(RunStatus.COMPLETED_WITH_FAILURES, baseline_counters),
-            ),
-            pytest.raises(RuntimeError, match="resume sweep failed"),
+            ) as derive_baseline,
+            pytest.raises(RuntimeError, match="resume sweep failed") as raised,
         ):
             orch.resume(
                 resume_point,
@@ -686,6 +719,9 @@ class TestResumeFinalizesAsFailed:
                 payload_store=MockPayloadStore(),
             )
 
+        assert raised.value is failure
+        assert raised.value.__cause__ is cause
+        derive_baseline.assert_called_once_with(mock_factory, run_id)
         summaries = [event for event in emitted_events if isinstance(event, RunSummary)]
         assert len(summaries) == 1
         summary = summaries[0]
@@ -770,6 +806,7 @@ class TestResumeFinalizesAsFailed:
         mock_factory.run_status_projection.count_distinct_source_rows_with_terminal_outcome.side_effect = count_source_rows
         mock_factory.run_status_projection.count_failed_coalesce_barrier_rows.return_value = 0
         mock_factory.run_status_projection.count_failed_collector_groups.return_value = 0
+        mock_factory.run_status_projection.count_refused_rejected_rows.return_value = RefusedRejectedRows(on_fallback=0, discarded=0)
 
         admit_guard = _admit_resume_point(orch, resume_point)
         with (
@@ -830,7 +867,7 @@ class TestResumeFinalizesAsFailed:
             coalesce_node_map={},
         )
 
-        interrupted = run_resume_processing_loop(loop_ctx)
+        interrupted = run_resume_processing_loop(loop_ctx, check_coordination_latch=None)
 
         assert interrupted is False
         processor.drain_scheduled_work.assert_called_once_with(loop_ctx.ctx)
@@ -883,7 +920,7 @@ class TestResumeFinalizesAsFailed:
             coalesce_node_map={},
         )
 
-        run_resume_processing_loop(loop_ctx)
+        run_resume_processing_loop(loop_ctx, check_coordination_latch=None)
 
         assert call_order, "neither the sweep nor the drain ran"
         assert call_order[0] == "sweep", call_order
@@ -921,7 +958,7 @@ class TestResumeFinalizesAsFailed:
             coalesce_node_map={},
         )
 
-        interrupted = run_resume_processing_loop(loop_ctx, shutdown_event=event)
+        interrupted = run_resume_processing_loop(loop_ctx, shutdown_event=event, check_coordination_latch=None)
 
         processor.drain_scheduled_work.assert_called_once()
         assert interrupted is True
@@ -944,9 +981,64 @@ class TestResumeFinalizesAsFailed:
             coalesce_node_map={},
         )
 
-        interrupted = run_resume_processing_loop(loop_ctx, shutdown_event=event, flush_end_of_input=False)
+        interrupted = run_resume_processing_loop(loop_ctx, shutdown_event=event, flush_end_of_input=False, check_coordination_latch=None)
 
         assert interrupted is False
+        assert work_was_prevented(processor.work_prevented) is False
+
+    @pytest.mark.parametrize("loop", ["resume", "end_of_input", "aggregation_timeouts", "aggregation_end_of_input"])
+    def test_a_lost_authority_leaves_the_loop_and_no_prevented_work_is_recorded(self, loop: str) -> None:
+        """The stop is set because the caller lost the run. Its refusal leaves the loop, and nothing says that a user stopped it."""
+
+        class LeaseLost(Exception):
+            pass
+
+        def refuse() -> None:
+            raise LeaseLost
+
+        processor = _mock_processor()
+        processor.has_scheduled_work.return_value = False
+        processor.owed_barrier_work.return_value = _owed(blocked_holds=1)
+        event = threading.Event()
+        event.set()
+        ctx = _registered_context(f"run-lost-{loop}")
+        ctx.shutdown_event = event
+        config = PipelineConfig(
+            sources={"primary": _specced_source()},
+            transforms=(),
+            sinks={"default": _specced_sink()},
+            aggregation_settings={"agg-node": MagicMock(spec=AggregationSettings)},
+        )
+        pending: dict[str, list[Any]] = {"default": []}
+
+        with pytest.raises(LeaseLost):
+            if loop == "resume":
+                loop_ctx = LoopContext(
+                    counters=ExecutionCounters(),
+                    pending_tokens=pending,
+                    processor=processor,
+                    ctx=ctx,
+                    config=config,
+                    agg_transform_lookup={},
+                    coalesce_executor=None,
+                    coalesce_node_map={},
+                )
+                run_resume_processing_loop(loop_ctx, shutdown_event=event, check_coordination_latch=refuse)
+            elif loop == "end_of_input":
+                run_end_of_input_barrier_flush(
+                    config=config,
+                    processor=processor,
+                    ctx=ctx,
+                    counters=ExecutionCounters(),
+                    pending_tokens=pending,
+                    coalesce_executor=None,
+                    coalesce_node_map={},
+                    check_coordination_latch=refuse,
+                )
+            else:
+                check = check_aggregation_timeouts if loop == "aggregation_timeouts" else flush_remaining_aggregation_buffers
+                check(config=config, processor=processor, ctx=ctx, pending_tokens=pending, check_coordination_latch=refuse)
+
         assert work_was_prevented(processor.work_prevented) is False
 
     @pytest.mark.parametrize("flush_end_of_input", [True, False])
@@ -995,7 +1087,7 @@ class TestResumeFinalizesAsFailed:
             coalesce_node_map={CoalesceName("merge"): NodeID("coalesce-node")},
         )
 
-        run_resume_processing_loop(loop_ctx, flush_end_of_input=flush_end_of_input)
+        run_resume_processing_loop(loop_ctx, flush_end_of_input=flush_end_of_input, check_coordination_latch=None)
 
         assert call_order, "neither the sweep nor the drain ran"
         assert call_order[0] == "sweep", call_order
@@ -1009,6 +1101,7 @@ class TestResumeFinalizesAsFailed:
         processor = _mock_processor()
         processor.run_id = "run-with-blocked-work"
         processor.has_scheduled_work.return_value = True
+        processor.count_unquiesced_scheduler_work.return_value = 0  # BLOCKED only, no READY or leased producers.
         processor.has_unresolved_scheduler_work.return_value = True
         processor.drain_scheduled_work.return_value = []
         processor.summarize_unresolved_scheduler_work.return_value = ("BLOCKED count=1 node=join-results",)
@@ -1029,6 +1122,7 @@ class TestResumeFinalizesAsFailed:
             agg_transform_lookup={},
             coalesce_executor=None,
             coalesce_node_map={},
+            transforms=config.transforms,
         )
 
         with (
@@ -1045,7 +1139,10 @@ class TestResumeFinalizesAsFailed:
                 MagicMock(spec=ExecutionGraph),
                 barrier_restore=None,
                 payload_store=MagicMock(spec=PayloadStore),
+                shutdown_event=threading.Event(),
                 coordination_token=CoordinationToken(run_id="run-with-blocked-work", worker_id="worker:test", leader_epoch=1),
+                check_coordination_latch=None,
+                stop_cause=None,
             )
 
         assert isinstance(exc_info.value.__cause__, OrchestrationInvariantError)
@@ -1078,6 +1175,7 @@ class TestResumeFinalizesAsFailed:
             agg_transform_lookup={},
             coalesce_executor=None,
             coalesce_node_map={},
+            transforms=config.transforms,
         )
         graph = MagicMock(spec=ExecutionGraph)
         preflight_error = RuntimeError("resume runtime preflight exploded")
@@ -1100,7 +1198,10 @@ class TestResumeFinalizesAsFailed:
                 graph,
                 barrier_restore=None,
                 payload_store=MagicMock(spec=PayloadStore),
+                shutdown_event=threading.Event(),
                 coordination_token=CoordinationToken(run_id="run-resume-runtime-preflight-fails", worker_id="worker:test", leader_epoch=1),
+                check_coordination_latch=None,
+                stop_cause=None,
             )
 
         source.on_complete.assert_not_called()
@@ -1128,6 +1229,8 @@ class TestResumeFinalizesAsFailed:
         )
         processor = _mock_processor()
         processor.run_id = "run-resume-clean-boundary"
+        processor.has_peer_active_leases.return_value = False
+        processor.has_scheduled_work.return_value = False
         artifacts = SimpleNamespace(
             source_id_map={"source": NodeID("source")},
             edge_map={},
@@ -1140,6 +1243,7 @@ class TestResumeFinalizesAsFailed:
             agg_transform_lookup={},
             coalesce_executor=None,
             coalesce_node_map={},
+            transforms=config.transforms,
         )
 
         with (
@@ -1160,7 +1264,10 @@ class TestResumeFinalizesAsFailed:
                         MagicMock(spec=ExecutionGraph),
                         barrier_restore=None,
                         payload_store=MagicMock(spec=PayloadStore),
+                        shutdown_event=threading.Event(),
                         coordination_token=CoordinationToken(run_id="run-resume-clean-boundary", worker_id="worker:test", leader_epoch=1),
+                        check_coordination_latch=None,
+                        stop_cause=None,
                     )
 
         source.on_complete.assert_not_called()
@@ -1194,6 +1301,7 @@ class TestResumeFinalizesAsFailed:
             agg_transform_lookup={},
             coalesce_executor=None,
             coalesce_node_map={},
+            transforms=config.transforms,
         )
         preflight_error = KeyboardInterrupt("fresh preflight interrupted")
 
@@ -1213,7 +1321,9 @@ class TestResumeFinalizesAsFailed:
                 config,
                 MagicMock(spec=ExecutionGraph),
                 payload_store=MagicMock(spec=PayloadStore),
+                shutdown_event=threading.Event(),
                 coordination_token=CoordinationToken(run_id="run-fresh-preflight-interrupt", worker_id="worker:test", leader_epoch=1),
+                check_coordination_latch=None,
             )
 
         assert exc_info.value is preflight_error
@@ -1221,6 +1331,7 @@ class TestResumeFinalizesAsFailed:
         assert spy_cleanup.call_args.kwargs["include_source"] is True
         assert spy_cleanup.call_args.kwargs["pending_exc"] is preflight_error
         sink.close.assert_called_once_with()
+        assert orch._checkpoints._active_graph is None
 
     def test_setup_resume_context_uses_all_source_roots(self) -> None:
         """Multi-source resume must build a full source map instead of calling graph.get_sources()[0]."""
@@ -1335,6 +1446,7 @@ class TestResumeFinalizesAsFailed:
                 active_source=source,
                 flush_end_of_input=True,
                 coordination_token=CoordinationToken(run_id="run-1", worker_id="worker:test", leader_epoch=1),
+                check_coordination_latch=None,
             )
 
         assert events == ["record:loading", "load", "process"]
@@ -1400,6 +1512,7 @@ class TestResumeFinalizesAsFailed:
                 active_source=source,
                 shutdown_event=shutdown,
                 coordination_token=CoordinationToken(run_id="run-row-union-boundary", worker_id="worker:test", leader_epoch=1),
+                check_coordination_latch=None,
             )
 
         assert shutdown.is_set()
@@ -1481,6 +1594,7 @@ class TestResumeFinalizesAsFailed:
                 active_source=source,
                 shutdown_event=shutdown,
                 coordination_token=authority_ctx.require_coordination_token(),
+                check_coordination_latch=None,
             )
 
         assert idle_sweep_seen.is_set()
@@ -1567,6 +1681,7 @@ class TestResumeFinalizesAsFailed:
                 active_source=source,
                 flush_end_of_input=True,
                 coordination_token=CoordinationToken(run_id="run-1", worker_id="worker:test", leader_epoch=1),
+                check_coordination_latch=None,
             )
 
         assert events == ["record:loading", "load", "process", "record:exhausted", "eof_flush"]
@@ -1637,6 +1752,7 @@ class TestResumeFinalizesAsFailed:
                 active_source=source,
                 flush_end_of_input=True,
                 coordination_token=CoordinationToken(run_id="run-1", worker_id="worker:test", leader_epoch=1),
+                check_coordination_latch=None,
             )
 
         assert events == ["source_contract", "node_contract", "process"]
@@ -1656,7 +1772,6 @@ class TestResumeFinalizesAsFailed:
         processor = _mock_processor()
         processor.run_id = "run-stuck-scheduler"
         processor.has_peer_active_leases.return_value = False
-        processor.peer_lease_wait_budget_seconds.return_value = 0.0
         processor.has_unresolved_scheduler_work.return_value = True
         processor.summarize_unresolved_scheduler_work.return_value = ("READY count=1 node=transform-normalize",)
         run_ctx = SimpleNamespace(
@@ -1665,6 +1780,7 @@ class TestResumeFinalizesAsFailed:
             agg_transform_lookup={},
             coalesce_executor=None,
             coalesce_node_map={},
+            transforms=config.transforms,
         )
         artifacts = SimpleNamespace(
             source_id_map={"orders": NodeID("source-orders")},
@@ -1691,7 +1807,9 @@ class TestResumeFinalizesAsFailed:
                 config,
                 MagicMock(spec=ExecutionGraph),
                 payload_store=MagicMock(spec=PayloadStore),
+                shutdown_event=threading.Event(),
                 coordination_token=CoordinationToken(run_id="run-stuck-scheduler", worker_id="worker:test", leader_epoch=1),
+                check_coordination_latch=None,
             )
 
         assert isinstance(exc_info.value.__cause__, OrchestrationInvariantError)
@@ -1747,7 +1865,7 @@ class TestResumeFinalizesAsFailed:
             patch("elspeth.engine.orchestrator.resume.RecorderFactory", return_value=mock_factory),
             patch("elspeth.core.checkpoint.RecoveryManager", return_value=mock_recovery),
         ):
-            state = orch._resume_coordinator.reconstruct_resume_state(resume_point, MockPayloadStore())
+            state = orch._resume_coordinator.reconstruct_resume_state(resume_point, MockPayloadStore(), check_coordination_latch=None)
 
         assert state.source_names_by_source == {
             NodeID("source-orders"): "orders",
@@ -1801,7 +1919,7 @@ class TestResumeFinalizesAsFailed:
             patch("elspeth.engine.orchestrator.resume.RecorderFactory", return_value=mock_factory),
             patch("elspeth.core.checkpoint.RecoveryManager", return_value=mock_recovery),
         ):
-            state = orch._resume_coordinator.reconstruct_resume_state(resume_point, MockPayloadStore())
+            state = orch._resume_coordinator.reconstruct_resume_state(resume_point, MockPayloadStore(), check_coordination_latch=None)
 
         assert state.source_lifecycle_by_source == {NodeID("source-primary"): "exhausted"}
         mock_recovery.count_blocked_barrier_items.assert_called_once_with(run_id)
@@ -1907,6 +2025,7 @@ class TestResumeFinalizesAsFailed:
         mock_factory.run_status_projection.count_distinct_source_rows_with_terminal_outcome.return_value = 0
         mock_factory.run_status_projection.count_failed_coalesce_barrier_rows.return_value = 0
         mock_factory.run_status_projection.count_failed_collector_groups.return_value = 0
+        mock_factory.run_status_projection.count_refused_rejected_rows.return_value = RefusedRejectedRows(on_fallback=0, discarded=0)
         # ADR-030 §A.3 (slice 4): provide a valid token + healthy heartbeat snapshot.
         coordination_token = _make_heartbeat_safe_token(run_id, mock_factory)
         scalars = BarrierScalars(
@@ -2001,6 +2120,7 @@ class TestResumeFinalizesAsFailed:
         # failed-barrier pairs over node_states); no coalesce failures here.
         mock_factory.run_status_projection.count_failed_coalesce_barrier_rows.return_value = 0
         mock_factory.run_status_projection.count_failed_collector_groups.return_value = 0
+        mock_factory.run_status_projection.count_refused_rejected_rows.return_value = RefusedRejectedRows(on_fallback=0, discarded=0)
         # ADR-030 §A.3 (slice 4): provide a valid token + healthy heartbeat snapshot.
         coordination_token = _make_heartbeat_safe_token(run_id, mock_factory)
         mock_factory.query.get_all_token_outcomes_for_run.return_value = [
@@ -2117,6 +2237,7 @@ class TestResumeFinalizesAsFailed:
         mock_factory.run_status_projection.count_distinct_source_rows_with_terminal_outcome.return_value = 0
         mock_factory.run_status_projection.count_failed_coalesce_barrier_rows.return_value = 0
         mock_factory.run_status_projection.count_failed_collector_groups.return_value = 0
+        mock_factory.run_status_projection.count_refused_rejected_rows.return_value = RefusedRejectedRows(on_fallback=0, discarded=0)
         # ADR-030 §A.3 (slice 4): provide a valid token + healthy heartbeat snapshot.
         coordination_token = _make_heartbeat_safe_token(run_id, mock_factory)
 
@@ -2235,7 +2356,7 @@ class TestBuildProcessorCallsCleanupOnFailure:
 
         graph = MagicMock(spec=ExecutionGraph)
         graph.get_route_resolution_map.return_value = {}
-        settings = MagicMock(spec=ElspethSettings, run_mode=RunMode.LIVE, replay_from=None)
+        settings = MagicMock(spec=ElspethSettings, run_mode=RunMode.LIVE, replay_from=None, retry=RetrySettings())
         payload_store = MagicMock(spec=PayloadStore)
         mock_factory = MagicMock(spec=RecorderFactory, audited_sources=None)
 
@@ -2267,7 +2388,10 @@ class TestBuildProcessorCallsCleanupOnFailure:
                 settings,
                 artifacts,
                 payload_store,
+                shutdown_event=threading.Event(),
                 include_source_on_start=True,
+                check_coordination_latch=None,
+                stop_cause=None,
             )
 
         # Verify _cleanup_plugins was called with include_source=True.
@@ -2322,10 +2446,13 @@ class TestBuildProcessorCallsCleanupOnFailure:
                 "test-run",
                 config,
                 graph,
-                MagicMock(spec=ElspethSettings, run_mode=RunMode.LIVE, replay_from=None),
+                MagicMock(spec=ElspethSettings, run_mode=RunMode.LIVE, replay_from=None, retry=RetrySettings()),
                 artifacts,
                 MagicMock(spec=PayloadStore),
+                shutdown_event=threading.Event(),
                 include_source_on_start=True,
+                check_coordination_latch=None,
+                stop_cause=None,
             )
 
         build_processor.assert_not_called()
@@ -2378,10 +2505,13 @@ class TestBuildProcessorCallsCleanupOnFailure:
                 "test-run",
                 config,
                 graph,
-                MagicMock(spec=ElspethSettings, run_mode=RunMode.LIVE, replay_from=None),
+                MagicMock(spec=ElspethSettings, run_mode=RunMode.LIVE, replay_from=None, retry=RetrySettings()),
                 artifacts,
                 MagicMock(spec=PayloadStore),
+                shutdown_event=threading.Event(),
                 include_source_on_start=True,
+                check_coordination_latch=None,
+                stop_cause=None,
             )
 
         build_processor.assert_not_called()
@@ -2434,10 +2564,13 @@ class TestBuildProcessorCallsCleanupOnFailure:
                 "test-run",
                 config,
                 graph,
-                MagicMock(spec=ElspethSettings, run_mode=RunMode.LIVE, replay_from=None),
+                MagicMock(spec=ElspethSettings, run_mode=RunMode.LIVE, replay_from=None, retry=RetrySettings()),
                 artifacts,
                 MagicMock(spec=PayloadStore),
+                shutdown_event=threading.Event(),
                 include_source_on_start=True,
+                check_coordination_latch=None,
+                stop_cause=None,
             )
 
         build_processor.assert_not_called()
@@ -2455,7 +2588,11 @@ class TestBuildProcessorCallsCleanupOnFailure:
         from elspeth.engine.orchestrator.run_state import GraphArtifacts
 
         db = make_landscape_db()
-        orch = _make_orchestrator(db)
+        registry = RateLimitRegistry(
+            RuntimeRateLimitConfig(enabled=True, default_requests_per_minute=1, persistence_path=None, services={})
+        )
+        shutdown = threading.Event()
+        orch = Orchestrator(db, rate_limit_registry=registry)
         observed: list[tuple[str, str | None]] = []
 
         config = MagicMock(spec=PipelineConfig)
@@ -2491,12 +2628,20 @@ class TestBuildProcessorCallsCleanupOnFailure:
                 "test-run",
                 config,
                 graph,
-                MagicMock(spec=ElspethSettings, run_mode=RunMode.LIVE, replay_from=None),
+                MagicMock(spec=ElspethSettings, run_mode=RunMode.LIVE, replay_from=None, retry=RetrySettings()),
                 artifacts,
                 MagicMock(spec=PayloadStore),
+                shutdown_event=shutdown,
                 include_source_on_start=True,
+                check_coordination_latch=None,
+                stop_cause=None,
             )
 
+        assert run_ctx.ctx.shutdown_event is shutdown
+        bound = run_ctx.ctx.rate_limit_registry
+        assert isinstance(bound, RunRateLimitRegistry)
+        assert bound.registry is registry
+        assert bound.shutdown_event is shutdown
         assert observed == [
             ("source", "source-1"),
             ("transform", "transform-1"),

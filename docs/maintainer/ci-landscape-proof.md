@@ -10,13 +10,17 @@ separate from these source checks. See the
 
 This CI package is independent of release activation. It does not change the
 package version, schemas, production behavior, runner access or required-check
-settings. A green result must come from the native checks on the candidate's
-actual PR merge commit; evidence from another release head is not qualification.
+settings. Qualification uses native checks on the candidate's exact commit.
+Pull request evidence binds to the PR head. Push evidence binds to the pushed
+commit identified by the event.
+Start full CI on a release PR using the
+[branch protection runbook](../runbooks/ci-branch-protection.md#qualify-a-release-pull-request).
 
 ## Selection and evidence
 
-Each ordinary job uses two pytest workers; at most two ordinary matrix jobs run
-concurrently. Each proof job runs one of these existing cases serially:
+Each ordinary job uses four pytest workers (`PYTEST_WORKERS`); the matrix runs
+at most four ordinary jobs concurrently (`max-parallel: 4`), bounded in
+practice by the runner pool. Each proof job runs one of these existing cases serially:
 
 | Case | Test in `test_web_landscape_mutation_fencing.py` |
 | --- | --- |
@@ -26,24 +30,27 @@ concurrently. Each proof job runs one of these existing cases serially:
 
 All producers first collect `tests/` using normal marker selection. The
 [partition helper](../../scripts/ci_test_shards.py) requires exactly these
-three marked cases. Ordinary shards exclude them; each proof producer selects
-exactly one. Local unsharded selection remains unchanged. CI runs one
-interpreter lane, Python 3.14, which is also the coverage lane.
+three marked cases. Ordinary shards exclude them and each proof producer
+selects exactly one. The ordinary shards and the local default selection
+include the engine sweeps. The Integration job deselects those sweeps by
+function anchor. CI collects and measures coverage on Python 3.14.
 
 Ordinary assignment uses deterministic longest-estimated-first scheduling from
 the [duration profile](../../config/cicd/pytest-duration-profile.json). Ties
 use node ID and then shard index. Native collection order is preserved inside
 each bucket. Only collected IDs are assigned; absent profile entries use a
 positive default, and obsolete entries add no tests. The profile records its
-earlier uncovered Python 3.13.15 JUnit source and digest. Some source IDs came
-from release-side test extractions that are not prerequisites of this CI port.
+earlier uncovered Python 3.13.15 JUnit source and digest, and separately records
+the measured Integration worker intervals used for the engine sweeps. Some source
+IDs came from release-side test extractions that are not prerequisites of this CI port.
 These are scheduling estimates, not measured balance or wall-clock predictions
 for main. Refresh exact ID mappings when moving tests; do not rewrite provenance
 to imply a measurement that was not performed.
 
-Schema-4 manifests bind checked-out HEAD, expected `GITHUB_SHA`, native run and
-attempt, interpreter, producer role, partition, shard, assignment algorithm and
-profile digest. All producers must agree on the complete marker-selected
+Schema-4 manifests bind checked-out HEAD, native run and attempt, interpreter,
+producer role, partition, shard, assignment algorithm and profile digest.
+The expected HEAD is `CI_CHECKOUT_SHA` (the PR head SHA) for pull requests and
+`GITHUB_SHA` for pushes. All producers must agree on the complete marker-selected
 collection. Each proof must record a successful singleton call; pytest exit
 zero alone is insufficient. Coverage databases must match finalized hashes
 and contain executed source lines.

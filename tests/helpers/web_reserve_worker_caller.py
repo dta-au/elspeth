@@ -13,6 +13,8 @@ import inspect
 import json
 import types
 
+from tests.helpers.web_reserve_reviewed_outlines import reviewed_outline_failures
+
 APP = "src/elspeth/web/app.py"
 WORKER = "src/elspeth/web/sessions/composer_async_worker.py"
 TURN = "src/elspeth/web/sessions/composer_turn.py"
@@ -21,12 +23,14 @@ TURN = "src/elspeth/web/sessions/composer_turn.py"
 # Application grammar is the actual header and entire executable prefix through
 # the direct constructor statement. No tail or source coordinates authorize it.
 REVIEWED_GRAMMARS = {
-    "ComposerAsyncWorker.__init__": "f8ed684df4246dcca92a117aa0be13419bac368a73b5440a24356ac0fb87df3b",
-    "ComposerAsyncWorker._job": "4c85b90fa2ff8974753ae8359226a9fba7648eca3b53b800437f31cb69814da1",
+    "ComposerAsyncWorker.__init__": "1e0eda5bd4296aba49bb22d3168a9affb11aae07c894fee8cc76249762fc5694",
+    "ComposerAsyncWorker._job": "0b6543ca0bbd391d45d731408c79490a0ae3c64a611456f0708fdd3e40b0d835",
     "ComposerAsyncWorker._run_started": "3bac6518c02e38c7556a14d4b2db4d98d07fe26f623486fd93d158f8af13804f",
     "ComposerAsyncWorker._run_started_under_lease": "daf38d630a65beb59e65af3a81a44ee074492814371c532a285113ad897c2b68",
     # 0.8.18: the body-size middleware takes max_upload_bytes from settings.
-    "_create_app": "53d880107258c84d60ac57fe2be683ad9c4cabceda26ae762e501fbec1bffdd6",
+    # 0.8.21 reports the database URL rejection category during external session engine setup.
+    # The audit integrity handler names a damaged run record in its answer.
+    "_create_app": "ae1845737afe63dc51a1fa1a58cdd5bb463b297da4887b1eac9c31a528db59c2",
     "run_composer_turn": "3076e583c646de8005d6b1e20cd0df431c22384cd0ada0e9a96bf79b0aaae07a",
 }
 SELECTED = (
@@ -258,6 +262,9 @@ def worker_caller_local_contracts(units):
             continue
         if digest != REVIEWED_GRAMMARS.get(qualified):
             failures.append("worker caller: complete finite executed grammar changed " + qualified)
+    if not failures:
+        reviewed = {name: selected[name] for name in ("ComposerAsyncWorker._job", "run_composer_turn")}
+        failures.extend(reviewed_outline_failures("worker caller", {name.split(".")[-1]: node for name, node in reviewed.items()}))
     if failures:
         return failures, receipt
     app = selected["_create_app"]

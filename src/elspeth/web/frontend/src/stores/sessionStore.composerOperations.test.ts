@@ -59,6 +59,196 @@ afterEach(() => { detachComposerObservers(); vi.useRealTimers(); purgeComposerCu
 describe("authenticated retained operation outcomes", () => {
   const outcome: ComposerOperationFailureOutcome = { session_id: sid, operation_id: userId, kind: "compose_message", user_message_id: userId, settled_at: "2026-10-14T08:00:00Z", failure_code: "worker_lost", error_type: "composer_operation_worker_lost", diagnostic_id: null, request_id: "request-reference", saved_revisions: { attribution: "fenced", count: 2, latest_state_id: stateId, latest_version: 7 } };
 
+  describe("outcome history on resume", () => {
+    const emptyPage: ComposerOperationFailurePage = { session_id: sid, items: [], next_cursor: null };
+    let loadingChanges: boolean[];
+
+    beforeEach(() => {
+      loadingChanges = [];
+      return useSessionStore.subscribe((state, previous) => {
+        if (state.composerFailureHistoryLoading !== previous.composerFailureHistoryLoading) {
+          loadingChanges.push(state.composerFailureHistoryLoading);
+        }
+      });
+    });
+
+    function deferPage() {
+      let resolve!: (page: ComposerOperationFailurePage) => void;
+      let reject!: (error: Error) => void;
+      vi.mocked(api.fetchComposerOperationFailures).mockReturnValueOnce(new Promise((done, fail) => {
+        resolve = done;
+        reject = fail;
+      }));
+      return { resolve, reject };
+    }
+
+    function expectHistory(fetches: number, loading: boolean, refreshing: boolean) {
+      expect(api.fetchComposerOperationFailures).toHaveBeenCalledTimes(fetches);
+      expect(useSessionStore.getState().composerFailureHistoryLoading).toBe(loading);
+      expect(useSessionStore.getState().composerFailureHistoryRefreshing).toBe(refreshing);
+    }
+
+    it("keeps one loading interval when resume replaces a pending opening read", async () => {
+      const opening = deferPage();
+      const resume = deferPage();
+      const selecting = useSessionStore.getState().selectSession(sid);
+      expectHistory(1, true, true);
+      await selecting;
+      expectHistory(2, true, true);
+      expect(api.fetchComposerOperationFailures).toHaveBeenLastCalledWith(sid, { signal: expect.any(AbortSignal) });
+
+      opening.reject(new Error("Opening read failed"));
+      resume.resolve({ ...emptyPage, items: [outcome] });
+      await vi.waitFor(() => expect(useSessionStore.getState().composerFailureOutcomes).toEqual([outcome]));
+      expectHistory(2, false, false);
+      expect(useSessionStore.getState().composerFailureHistoryError).toBeNull();
+      expect(loadingChanges).toEqual([true, false]);
+    });
+
+    it("shows the strip again when the automatic resume retries a failed opening read", async () => {
+      let finishTranscript!: (messages: ChatMessage[]) => void;
+      vi.mocked(api.fetchMessages).mockReturnValueOnce(new Promise((resolve) => { finishTranscript = resolve; }));
+      const opening = deferPage();
+      const selecting = useSessionStore.getState().selectSession(sid);
+      expectHistory(1, true, true);
+
+      opening.reject(new Error("Opening read failed"));
+      await vi.waitFor(() => expectHistory(1, false, false));
+      expect(useSessionStore.getState().composerFailureHistoryError).toBe("Could not load saved operation outcomes.");
+      expect(useSessionStore.getState().composerFailureOutcomes).toEqual([]);
+
+      const retry = deferPage();
+      finishTranscript([]);
+      await selecting;
+      expectHistory(2, true, true);
+      expect(useSessionStore.getState().composerFailureHistoryError).toBeNull();
+      retry.resolve({ ...emptyPage, items: [outcome] });
+      await vi.waitFor(() => expectHistory(2, false, false));
+      expect(useSessionStore.getState().composerFailureOutcomes).toEqual([outcome]);
+
+      const refresh = deferPage();
+      await useSessionStore.getState().resumeComposerOperation(sid);
+      expectHistory(3, false, true);
+      refresh.resolve(emptyPage);
+      await vi.waitFor(() => expectHistory(3, false, false));
+      expect(loadingChanges).toEqual([true, false, true, false]);
+    });
+
+    it("quietly confirms a local failure with a fresh page even when an earlier refresh is pending", async () => {
+      await useSessionStore.getState().loadComposerFailureOutcomes();
+      const stale = deferPage();
+      await useSessionStore.getState().resumeComposerOperation(sid);
+      expectHistory(2, false, true);
+
+      vi.mocked(api.apiErrorFromBody).mockReturnValue({ status: 503, detail: "Server stopped", request_id: "request-reference" });
+      vi.mocked(api.fetchComposerOperation).mockImplementation(async (_sid, operationId) => ({
+        ...snapshot(operationId), status: "failed", result: null,
+        error: { http_status: 503, failure_code: "worker_lost", error_type: "composer_operation_worker_lost", diagnostic_id: null, body: {} },
+      }));
+      vi.mocked(api.fetchComposerOperationFailures).mockRejectedValueOnce(new Error("Enrichment unavailable"));
+      await useSessionStore.getState().sendMessage("Synthetic request");
+      const [observed] = useSessionStore.getState().composerFailureOutcomes;
+      expect(observed).toMatchObject({ settled_at: null, saved_revisions: { attribution: "unavailable" } });
+      expect(api.fetchComposerOperationFailures).toHaveBeenLastCalledWith(sid, { operationId: observed.operation_id, signal: expect.any(AbortSignal) });
+      expectHistory(3, false, true);
+
+      const fresh = deferPage();
+      await useSessionStore.getState().resumeComposerOperation(sid);
+      expectHistory(4, false, true);
+      expect(api.fetchComposerOperationFailures).toHaveBeenLastCalledWith(sid, { signal: expect.any(AbortSignal) });
+      const confirmed = { ...outcome, operation_id: observed.operation_id };
+      stale.resolve(emptyPage);
+      fresh.resolve({ ...emptyPage, items: [confirmed] });
+      await vi.waitFor(() => expect(useSessionStore.getState().composerFailureOutcomes).toEqual([confirmed]));
+      expectHistory(4, false, false);
+      expect(loadingChanges).toEqual([true, false]);
+    });
+
+    it("shows the error without remounting the strip when a quiet refresh fails", async () => {
+      await useSessionStore.getState().loadComposerFailureOutcomes();
+      const refresh = deferPage();
+      await useSessionStore.getState().resumeComposerOperation(sid);
+      expectHistory(2, false, true);
+      refresh.reject(new Error("Refresh unavailable"));
+      await vi.waitFor(() => expectHistory(2, false, false));
+      expect(useSessionStore.getState().composerFailureHistoryError).toBe("Could not load saved operation outcomes.");
+      expect(loadingChanges).toEqual([true, false]);
+
+      const retry = useSessionStore.getState().loadComposerFailureOutcomes();
+      expectHistory(3, true, true);
+      expect(useSessionStore.getState().composerFailureHistoryError).toBeNull();
+      await retry;
+      expectHistory(3, false, false);
+    });
+
+    it("restores pagination when resume supersedes an earlier page across an auth change", async () => {
+      const first = { session_id: sid, items: [outcome], next_cursor: "old-page" };
+      vi.mocked(api.fetchComposerOperationFailures).mockResolvedValueOnce(first);
+      await useSessionStore.getState().loadComposerFailureOutcomes();
+      const older = deferPage();
+      const pending = useSessionStore.getState().loadComposerFailureOutcomes(true);
+      expectHistory(2, true, true);
+      expect(api.fetchComposerOperationFailures).toHaveBeenLastCalledWith(sid, { cursor: "old-page", signal: expect.any(AbortSignal) });
+
+      advanceAuthGeneration();
+      const replacement = deferPage();
+      await useSessionStore.getState().resumeComposerOperation(sid);
+      expectHistory(3, true, true);
+      expect(api.fetchComposerOperationFailures).toHaveBeenLastCalledWith(sid, { signal: expect.any(AbortSignal) });
+      older.resolve(emptyPage);
+      await pending;
+      expectHistory(3, true, true);
+      replacement.resolve({ ...first, next_cursor: "fresh-page" });
+      await vi.waitFor(() => expectHistory(3, false, false));
+
+      const earlier = { ...outcome, operation_id: stateId, user_message_id: null, settled_at: "2026-10-13T08:00:00Z" };
+      vi.mocked(api.fetchComposerOperationFailures).mockResolvedValueOnce({ ...emptyPage, items: [earlier] });
+      const retry = useSessionStore.getState().loadComposerFailureOutcomes(true);
+      expectHistory(4, true, true);
+      expect(api.fetchComposerOperationFailures).toHaveBeenLastCalledWith(sid, { cursor: "fresh-page", signal: expect.any(AbortSignal) });
+      await retry;
+      expectHistory(4, false, false);
+      expect(useSessionStore.getState().composerFailureOutcomes).toEqual([outcome, earlier]);
+    });
+
+    it("shows one loading interval when reopening after reset and publishing before resume", async () => {
+      await useSessionStore.getState().loadComposerFailureOutcomes();
+      useSessionStore.getState().reset();
+      let finishTranscript!: (messages: ChatMessage[]) => void;
+      vi.mocked(api.fetchMessages).mockReturnValueOnce(new Promise((resolve) => { finishTranscript = resolve; }));
+      const selecting = useSessionStore.getState().selectSession(sid);
+      expectHistory(2, true, true);
+      await vi.waitFor(() => expectHistory(2, false, false));
+
+      const refresh = deferPage();
+      finishTranscript([]);
+      await selecting;
+      expectHistory(3, false, true);
+      refresh.resolve(emptyPage);
+      await vi.waitFor(() => expectHistory(3, false, false));
+      expect(loadingChanges).toEqual([true, false, true, false]);
+    });
+
+    it("shows the strip again on the first resume after reset", async () => {
+      await useSessionStore.getState().loadComposerFailureOutcomes();
+      const abandoned = deferPage();
+      await useSessionStore.getState().resumeComposerOperation(sid);
+      expectHistory(2, false, true);
+      useSessionStore.getState().reset();
+      expectHistory(2, false, false);
+
+      useSessionStore.setState({ activeSessionId: sid });
+      const reopened = deferPage();
+      await useSessionStore.getState().resumeComposerOperation(sid);
+      expectHistory(3, true, true);
+      abandoned.resolve({ ...emptyPage, items: [outcome] });
+      reopened.resolve(emptyPage);
+      await vi.waitFor(() => expectHistory(3, false, false));
+      expect(useSessionStore.getState().composerFailureOutcomes).toEqual([]);
+      expect(loadingChanges).toEqual([true, false, true, false]);
+    });
+  });
+
   it("restores history with no browser custody, merges older pages, and retains a failure after a successful turn", async () => {
     vi.mocked(api.fetchComposerOperationFailures)
       .mockResolvedValueOnce({ session_id: sid, items: [outcome], next_cursor: "opaque-page" })
@@ -240,6 +430,32 @@ describe("terminal publication before optional reads", () => {
     } finally { for (const finish of release) finish(); await sending; }
   });
 
+  it("publishes an earlier-release refusal from the attached operation's failed terminal", async () => {
+    const winnerId = "66666666-6666-4666-8666-666666666666";
+    const refusal = { status: 409, error_type: "composer_operation_active", operation_id: winnerId, kind: "compose_message" };
+    vi.mocked(api.submitComposerOperation).mockRejectedValueOnce(refusal);
+    vi.mocked(api.composerActiveOperation).mockImplementation((error) => error === refusal ? { operation_id: winnerId, kind: "compose_message" } : null);
+    const code = "session_conversation_earlier_release";
+    const message = "This session was recorded by an earlier release. Start a new session to continue in this release.";
+    const body = { detail: { code, message } };
+    vi.mocked(api.apiErrorFromBody).mockReturnValue({ status: 409, detail: message, error_type: code, earlier_release_conversation: message });
+    vi.mocked(api.fetchComposerOperation).mockResolvedValue({
+      ...snapshot(winnerId), status: "failed", result: null,
+      error: { http_status: 409, failure_code: "http_error", error_type: code, diagnostic_id: null, body },
+    });
+
+    await useSessionStore.getState().sendMessage("my unsent draft");
+
+    expect(api.fetchComposerOperation).toHaveBeenCalledWith(sid, winnerId);
+    expect(api.apiErrorFromBody).toHaveBeenCalledWith(409, body);
+    expect(useSessionStore.getState()).toMatchObject({
+      earlierReleaseConversation: message,
+      messages: expect.arrayContaining([
+        expect.objectContaining({ content: "my unsent draft", local_status: "failed", local_failure_code: code }),
+      ]),
+    });
+  });
+
   it.each([false, true])("keeps fresh same-ID tool projections; genuine intervening update=%s", async (intervening) => {
     const tool = { id: userId, type: "function", function: { name: "set_metadata", arguments: "{}" } };
     const old = { ...assistant, content: "older assistant", tool_calls: [tool] };
@@ -314,21 +530,142 @@ describe("terminal publication before optional reads", () => {
 });
 
 describe("unavailable graph recovery admission", () => {
-  const unavailable = { status: 409, error_type: "composition_state_unavailable", detail: "Saved graph unavailable", unavailable_state_head: { state_id: stateId, version: 7 } };
+  const target = { state_id: "55555555-5555-4555-8555-555555555555", version: 4 };
+  const unavailable = { status: 409, error_type: "composition_state_unavailable", detail: "Saved graph unavailable", unavailable_state_head: { state_id: stateId, version: 7, revert_target: target } };
 
-  it("allows a fresh browser to request recovery against the exact unreadable head", async () => {
+  it("offers recovery after an audit refusal only from the refreshed unavailable head", async () => {
+    vi.mocked(api.fetchCompositionState).mockRejectedValueOnce(unavailable);
+    vi.mocked(api.apiErrorFromBody).mockReturnValue({
+      status: 500, error_type: "audit_integrity_error", request_id: "request-reference",
+      reason: "stored_graph_unavailable", detail: "Localized graph refusal",
+    });
+    vi.mocked(api.fetchComposerOperation).mockImplementationOnce(async (_sid, operationId) => ({
+      ...snapshot(operationId), status: "failed", result: null,
+      error: { http_status: 500, failure_code: "http_error", error_type: "audit_integrity_error", diagnostic_id: null, body: {} },
+    }));
+    const notices: string[] = [];
+    const unsubscribe = useSessionStore.subscribe(({ error }) => {
+      if (error) notices.push(error);
+    });
+    try {
+      await useSessionStore.getState().sendMessage("Update the draft");
+    } finally {
+      unsubscribe();
+    }
+    // The malformed graph stops this turn before the server writes the user
+    // message. The terminal arrives before the recovery target is available.
+    expect(notices[0]).toMatch(/cannot be opened/i);
+    expect(notices[0]).not.toMatch(/recover draft/i);
+    expect(notices.join(" ")).not.toMatch(/your message was saved/i);
+    expect(useSessionStore.getState().error).toMatch(/recover draft/i);
+    expect(useSessionStore.getState().error).toContain("request-reference");
+    expect(useSessionStore.getState().unavailableCompositionHead?.revert_target).toEqual(target);
+    expect(api.revertToVersion).not.toHaveBeenCalled();
+    const [unsent] = useSessionStore.getState().messages;
+    expect(unsent).toMatchObject({ content: "Update the draft", local_status: "failed", local_failure_code: "stored_graph_unavailable" });
+    await useSessionStore.getState().retryMessage(unsent.id);
+    expect(api.submitComposerOperation).toHaveBeenCalledOnce();
+    const restored = { ...composition(8), id: assistantId };
+    const notice: ChatMessage = { ...assistant, role: "system", content: "Draft restored" };
+    vi.mocked(api.fetchMessages).mockResolvedValueOnce([notice]);
+    vi.mocked(api.revertToVersion).mockResolvedValueOnce(restored);
+    await useSessionStore.getState().revertToVersion(target.state_id, stateId);
+    expect(useSessionStore.getState().messages).toEqual([notice, unsent]);
+    expect(api.submitComposerOperation).toHaveBeenCalledOnce();
+    await useSessionStore.getState().retryMessage(unsent.id);
+    expect(api.submitComposerOperation).toHaveBeenCalledTimes(2);
+    expect(vi.mocked(api.submitComposerOperation).mock.calls[1][0]).toMatchObject({
+      kind: "compose_message", body: { content: unsent.content, state_id: restored.id, operation_id: expect.any(String) },
+    });
+    expect(vi.mocked(api.submitComposerOperation).mock.calls[1][0].operationId).not.toBe(unsent.operation_id);
+  });
+
+  it("keeps an ordinary saved audit refusal distinct even with identical public copy", async () => {
+    vi.mocked(api.apiErrorFromBody).mockReturnValue({
+      status: 500, error_type: "audit_integrity_error", reason: "other",
+      detail: "This saved graph cannot be opened. Revert to a usable checkpoint or start an empty draft. Your session history will be kept.",
+    });
+    vi.mocked(api.fetchComposerOperation).mockImplementationOnce(async (_sid, operationId) => {
+      vi.mocked(api.fetchMessages).mockResolvedValueOnce([{ ...assistant, role: "user", id: userId, content: "Saved", operation_id: operationId }]);
+      return { ...snapshot(operationId), status: "failed", result: null,
+        error: { http_status: 500, failure_code: "http_error", error_type: "audit_integrity_error", diagnostic_id: null, body: {} } };
+    });
+    await useSessionStore.getState().sendMessage("Saved");
+    expect(useSessionStore.getState().error).toContain("Your message was saved.");
+    expect(useSessionStore.getState().messages.map((row) => [row.id, row.local_status])).toEqual([[userId, undefined]]);
+  });
+
+  it.each([target.state_id, "empty"])("recovers %s without a turn and refreshes the transcript", async (chosen) => {
+    const head = { ...unavailable.unavailable_state_head, revert_target: chosen === "empty" ? "empty" : target };
+    vi.mocked(api.fetchCompositionState).mockRejectedValueOnce({ ...unavailable, unavailable_state_head: head });
+    await useSessionStore.getState().selectSession(sid);
+    vi.mocked(api.fetchMessages).mockResolvedValue([assistant]);
+    vi.mocked(api.revertToVersion).mockRejectedValueOnce(new TypeError("request interrupted")).mockResolvedValueOnce(composition(8));
+    await useSessionStore.getState().revertToVersion(chosen, stateId);
+    expect(useSessionStore.getState().unavailableCompositionHead).not.toBeNull();
+    await useSessionStore.getState().revertToVersion(chosen, stateId);
+    const [first, second] = vi.mocked(api.revertToVersion).mock.calls;
+    expect(first).toEqual([sid, chosen, expect.any(String), stateId]);
+    expect(second).toEqual(first);
+    expect(useSessionStore.getState()).toMatchObject({
+      compositionState: composition(8), compositionStateLoaded: true, unavailableCompositionHead: null,
+      messages: [assistant], error: null, selectedNodeId: null,
+    });
+    expect(api.submitComposerOperation).not.toHaveBeenCalled();
+  });
+
+  it("prevents stale, duplicate and unoffered recoveries and ignores a superseded result", async () => {
+    vi.mocked(api.fetchCompositionState).mockRejectedValueOnce(unavailable);
+    await useSessionStore.getState().selectSession(sid);
+    await useSessionStore.getState().revertToVersion("empty", stateId);
+    await useSessionStore.getState().revertToVersion(target.state_id, userId);
+    expect(api.revertToVersion).not.toHaveBeenCalled();
+    let release!: (state: CompositionState) => void;
+    vi.mocked(api.revertToVersion).mockReturnValue(new Promise((resolve) => { release = resolve; }));
+    const pending = useSessionStore.getState().revertToVersion(target.state_id, stateId);
+    await vi.waitFor(() => expect(api.revertToVersion).toHaveBeenCalledOnce());
+    const duplicate = useSessionStore.getState().revertToVersion(target.state_id, stateId);
+    const newer = { ...unavailable.unavailable_state_head, sessionId: sid, version: 9, state_id: assistantId };
+    useSessionStore.setState({ unavailableCompositionHead: newer });
+    release(composition(8));
+    await Promise.all([pending, duplicate]);
+    expect(api.revertToVersion).toHaveBeenCalledOnce();
+    expect(useSessionStore.getState()).toMatchObject({ compositionState: null, unavailableCompositionHead: newer });
+  });
+
+  it("keeps an earlier-release refusal ahead of the recovery choice", async () => {
+    vi.mocked(api.fetchCompositionState).mockRejectedValueOnce(unavailable);
+    await useSessionStore.getState().selectSession(sid);
+    const message = "This conversation was saved by an earlier release.";
+    vi.mocked(api.revertToVersion).mockRejectedValueOnce({ status: 409, earlier_release_conversation: message });
+    await useSessionStore.getState().revertToVersion(target.state_id, stateId);
+    await useSessionStore.getState().revertToVersion(target.state_id, stateId);
+    expect(api.revertToVersion).toHaveBeenCalledOnce();
+    expect(useSessionStore.getState()).toMatchObject({ earlierReleaseConversation: message, error: null });
+  });
+
+  it("reloads a stale head without retrying a rollback automatically", async () => {
+    vi.mocked(api.fetchCompositionState).mockRejectedValueOnce(unavailable).mockResolvedValueOnce(composition(9));
+    await useSessionStore.getState().selectSession(sid);
+    vi.mocked(api.revertToVersion).mockRejectedValueOnce({ status: 409, error_type: "stale_compose_state" });
+    await useSessionStore.getState().revertToVersion(target.state_id, stateId);
+    expect(api.revertToVersion).toHaveBeenCalledOnce();
+    expect(useSessionStore.getState()).toMatchObject({ unavailableCompositionHead: null, compositionState: composition(9) });
+  });
+
+  it("blocks send and recompose while the unreadable head awaits confirmation", async () => {
+    vi.mocked(api.fetchMessages).mockResolvedValueOnce([{ ...assistant, id: userId, role: "user" }]);
     vi.mocked(api.fetchCompositionState).mockRejectedValueOnce(unavailable);
     await useSessionStore.getState().selectSession(sid);
     expect(useSessionStore.getState().compositionState).toBeNull();
     expect(useSessionStore.getState().compositionStateLoaded).toBe(true);
     expect(useSessionStore.getState().error).toContain("saved graph is unavailable");
     expect(useSessionStore.getState().unavailableCompositionHead).toEqual({ sessionId: sid, ...unavailable.unavailable_state_head });
-    vi.mocked(api.fetchComposerOperation).mockImplementation(async (_session, operationId) => ({ ...snapshot(operationId), result: { message: assistant, state: composition(8), proposals: [] } }));
-    vi.mocked(api.fetchCompositionState).mockResolvedValue(composition(8));
+    await useSessionStore.getState().retryMessage(userId);
     await useSessionStore.getState().sendMessage("Restore a safe draft and explain what happened");
-    expect(api.submitComposerOperation).toHaveBeenCalledWith(expect.objectContaining({ body: expect.objectContaining({ state_id: stateId }) }));
-    expect(useSessionStore.getState().compositionState?.version).toBe(8);
-    expect(useSessionStore.getState().unavailableCompositionHead).toBeNull();
+    expect(api.submitComposerOperation).not.toHaveBeenCalled();
+    expect(useSessionStore.getState().compositionState).toBeNull();
+    expect(useSessionStore.getState().unavailableCompositionHead?.state_id).toBe(stateId);
     expect(useSessionStore.getState().isComposing).toBe(false);
   });
 

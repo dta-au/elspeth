@@ -32,6 +32,8 @@ from elspeth.contracts.types import (
     NodeID,
     RowUnionName,
 )
+from elspeth.core.checkpoint.recovery import group_binding_view_from_graph
+from elspeth.core.config import RetrySettings
 from elspeth.core.landscape.factory import RecorderFactory
 from elspeth.engine.barrier_coordination import BarrierJournalRestoreContext
 from elspeth.engine.orchestrator.graph_wiring import build_dag_traversal_context
@@ -40,9 +42,11 @@ from elspeth.engine.retry import RetryManager
 from elspeth.engine.scheduler_drain import ProcessorMode
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from elspeth.contracts import RouteDestination
     from elspeth.contracts.config.runtime import RuntimeConcurrencyConfig
-    from elspeth.contracts.coordination import CoordinationToken, WorkerMembershipToken
+    from elspeth.contracts.coordination import CoordinationToken, StopCause, WorkerMembershipToken
     from elspeth.contracts.payload_store import PayloadStore
     from elspeth.contracts.types import (
         BranchName,
@@ -101,6 +105,8 @@ class ProcessorFactory:
         payload_store: PayloadStore,
         barrier_restore: BarrierJournalRestoreContext | None = None,
         coordination_token: CoordinationToken | None = None,
+        check_coordination_latch: Callable[[], None] | None,
+        stop_cause: Callable[[], StopCause] | None,
     ) -> tuple[RowProcessor, dict[CoalesceName, NodeID], CoalesceExecutor | None]:
         """Build a leader-mode RowProcessor with all supporting infrastructure.
 
@@ -132,6 +138,8 @@ class ProcessorFactory:
             coalesce_completed_keys_limit=self._coalesce_completed_keys_limit,
             barrier_restore=barrier_restore,
             coordination_token=coordination_token,
+            check_coordination_latch=check_coordination_latch,
+            stop_cause=stop_cause,
         )
 
 
@@ -163,6 +171,8 @@ def build_row_processor(
     coordination_token: CoordinationToken | None = None,
     member_token: WorkerMembershipToken | None = None,
     follower_retry_config: RuntimeRetryConfig | None = None,
+    check_coordination_latch: Callable[[], None] | None,
+    stop_cause: Callable[[], StopCause] | None,
 ) -> tuple[RowProcessor, dict[CoalesceName, NodeID], CoalesceExecutor | None]:
     """Build a RowProcessor with all supporting infrastructure.
 
@@ -183,7 +193,8 @@ def build_row_processor(
     - coalesce executor: FOLLOWER gets ``coalesce_executor=None`` even on a
       coalesce graph, WITHOUT the settings.coalesce raise — the barrier/
       coalesce plane is leader-only (ADR-030 §B.2).
-    - coalesce_on_success_map: FOLLOWER gets ``{}`` (no local merges).
+    - coalesce_on_success_map, collector_on_success_map: the same in every
+      mode, from the graph's terminal sinks.
     - aggregation_settings: FOLLOWER gets ``{}`` (no trigger evaluation);
       instead ``follower_barrier_node_ids`` carries the aggregation node ID
       set so batch-aware transforms are intercepted and mark_blocked (§B).
@@ -212,7 +223,6 @@ def build_row_processor(
     # admitted config_hash guarantees equals the leader's. The authority is
     # enforced both ways: a follower without it, or a leader/resume processor
     # handed a second one beside its settings, is a wiring bug.
-    retry_manager: RetryManager | None = None
     if mode is ProcessorMode.FOLLOWER:
         if follower_retry_config is None:
             raise OrchestrationInvariantError("A follower row processor requires the run's retry config")
@@ -223,8 +233,9 @@ def build_row_processor(
                 f"follower_retry_config was passed to a {mode.value!r}-mode row processor; only a follower takes it "
                 "(the leader and resume paths read the run's settings.retry)"
             )
-        if settings is not None:
-            retry_manager = RetryManager(RuntimeRetryConfig.from_settings(settings.retry))
+        # Direct orchestrator runs can omit settings. Match the default
+        # used by live and resumed preflight on those same runs.
+        retry_manager = RetryManager(RuntimeRetryConfig.from_settings(settings.retry if settings is not None else RetrySettings()))
 
     # Derive coalesce routing from graph topology unconditionally.
     # If the graph has coalesce nodes, the processor needs branch_to_coalesce
@@ -233,6 +244,25 @@ def build_row_processor(
     coalesce_node_map: dict[CoalesceName, NodeID] = graph.get_coalesce_id_map()
     branch_to_row_union: dict[BranchName, RowUnionName] = graph.get_branch_to_row_union_map()
     row_union_node_map: dict[RowUnionName, NodeID] = graph.get_row_union_id_map()
+    collector_node_map: dict[CollectorName, NodeID] = graph.get_collector_id_map()
+    if coalesce_id_map != coalesce_node_map:
+        raise OrchestrationInvariantError("Registered coalesce node IDs differ from the execution graph")
+    if mode is not ProcessorMode.FOLLOWER and settings is not None:
+        configured_coalesces = {CoalesceName(entry.name) for entry in settings.coalesce}
+        if configured_coalesces != coalesce_node_map.keys():
+            raise OrchestrationInvariantError(
+                f"Coalesce names differ between settings {sorted(configured_coalesces)} and graph {sorted(coalesce_node_map)}"
+            )
+        configured_unions = {RowUnionName(entry.name) for entry in settings.row_unions}
+        if configured_unions != row_union_node_map.keys():
+            raise OrchestrationInvariantError(
+                f"Row-union names differ between settings {sorted(configured_unions)} and graph {sorted(row_union_node_map)}"
+            )
+        configured_collectors = {CollectorName(entry.name) for entry in settings.collectors}
+        if configured_collectors != collector_node_map.keys():
+            raise OrchestrationInvariantError(
+                f"Collector names differ between settings {sorted(configured_collectors)} and graph {sorted(collector_node_map)}"
+            )
     # THE settle-member walk's frame resolver (spec §6.1) — stored by
     # reference on the graph (graph.py:877's docstring), never copied, so
     # this same instance is also threaded to the processor's own
@@ -276,7 +306,7 @@ def build_row_processor(
         )
 
         for coalesce_settings_entry in settings.coalesce:
-            coalesce_node_id = coalesce_id_map[CoalesceName(coalesce_settings_entry.name)]
+            coalesce_node_id = coalesce_node_map[CoalesceName(coalesce_settings_entry.name)]
             # Extract guaranteed fields from branch schemas for lost-branch audit trail.
             # Returns dict[branch_name, SchemaConfig]; we extract guaranteed fields.
             branch_schema_configs = graph.get_coalesce_branch_schemas(CoalesceName(coalesce_settings_entry.name))
@@ -338,11 +368,10 @@ def build_row_processor(
     # ElspethSettings — never a PipelineConfig field (META-29). The transform
     # instance rides the graph's own accessor beside the id map.
     collector_executor: CollectorExecutor | None = None
-    collector_node_map: dict[CollectorName, NodeID] = graph.get_collector_id_map()
     if collector_node_map and mode is not ProcessorMode.FOLLOWER:
         from elspeth.engine.executors.collector import CollectorExecutor
 
-        if settings is None or not settings.collectors:
+        if settings is None:
             raise OrchestrationInvariantError(
                 "Graph contains collector nodes but settings.collectors is missing. "
                 "Collector settings are required when a scope's members close through a collector barrier."
@@ -353,6 +382,7 @@ def build_row_processor(
         # mint is durable, in data_flow), so the executor's own TokenManager
         # needs no group_bindings — same as the coalesce executor's above.
         collector_executor = CollectorExecutor(
+            nested_closer_ids=frozenset(region.binding.closer_node_id for region in graph.get_bound_regions() if region.depth > 1),
             execution=factory.execution,
             span_factory=span_factory,
             token_manager=TokenManager(factory.data_flow, step_resolver=step_resolver),
@@ -364,13 +394,9 @@ def build_row_processor(
             barrier_restore_reads=factory.barrier_restore,
             declared_input_proof=traversal.declared_input_proof,
         )
+        bindings_by_closer = group_bindings.by_closer_node()
         for collector_settings_entry in settings.collectors:
             collector_name = CollectorName(collector_settings_entry.name)
-            if collector_name not in collector_node_map:
-                raise OrchestrationInvariantError(
-                    f"settings.collectors names {collector_settings_entry.name!r} but the graph has no such collector node "
-                    f"(graph collectors: {sorted(str(name) for name in collector_node_map)})."
-                )
             if collector_settings_entry.name not in scopes_by_closer:
                 raise OrchestrationInvariantError(
                     f"Collector {collector_settings_entry.name!r} has no scopes: entry naming it as closer; "
@@ -390,43 +416,19 @@ def build_row_processor(
                 # same narrowing _process_batch_aggregation_node applies to an
                 # aggregation transform after its own is_batch_aware check.
                 cast(BatchTransformProtocol, collector_transform_map[collector_name]),
-            )
-        # The row_union precedent stops at "settings present". The per-entry
-        # raise above already guarantees registered ⊆ graph; this equality
-        # covers the OTHER direction — a settings list naming only SOME of
-        # the graph's collectors would register that subset and silently
-        # strand every group bound to the rest. Both guards are load-bearing.
-        registered = {CollectorName(name) for name in collector_executor.get_registered_names()}
-        if registered != set(collector_node_map):
-            raise OrchestrationInvariantError(
-                f"settings.collectors registered {sorted(str(name) for name in registered)} but the graph's collector "
-                f"nodes are {sorted(str(name) for name in collector_node_map)}; every graph collector needs exactly "
-                "one settings entry."
+                opener_node_id=bindings_by_closer[collector_node_map[collector_name]].opener_node_id,
             )
 
-    # Derive coalesce on_success from graph's terminal sink map (graph-authoritative),
-    # falling back to settings for non-terminal coalesce nodes. Followers never
-    # complete a coalesce merge locally, so their map is empty (§B.2).
-    coalesce_on_success_map: dict[CoalesceName, str] = {}
-    if mode is not ProcessorMode.FOLLOWER:
-        terminal_sink_map = graph.get_terminal_sink_map()
-        for cname, cnode_id in coalesce_node_map.items():
-            if cnode_id in terminal_sink_map:
-                coalesce_on_success_map[cname] = terminal_sink_map[cnode_id]
-            elif settings is not None and settings.coalesce:
-                for coalesce_settings_entry in settings.coalesce:
-                    if CoalesceName(coalesce_settings_entry.name) == cname and coalesce_settings_entry.on_success is not None:
-                        coalesce_on_success_map[cname] = coalesce_settings_entry.on_success
-
-    # A terminal collector (on_success names a sink) releases straight to that
-    # sink; graph-authoritative like coalesce_on_success_map above. Followers
-    # never complete a collector flush locally, so their map is empty.
-    collector_on_success_map: dict[CollectorName, str] = {}
-    if mode is not ProcessorMode.FOLLOWER:
-        terminal_sink_map = graph.get_terminal_sink_map()
-        for collector_name, collector_node_id in collector_node_map.items():
-            if collector_node_id in terminal_sink_map:
-                collector_on_success_map[collector_name] = terminal_sink_map[collector_node_id]
+    # The sink behind each last closer, read from the graph in every mode. A
+    # follower merges nothing, but it claims branch rows that arrive at a last
+    # coalesce and evaluates gates whose route leads to a last closer.
+    terminal_sink_map = graph.get_terminal_sink_map()
+    coalesce_on_success_map: dict[CoalesceName, str] = {
+        coalesce_name: terminal_sink_map[node_id] for coalesce_name, node_id in coalesce_node_map.items() if node_id in terminal_sink_map
+    }
+    collector_on_success_map: dict[CollectorName, str] = {
+        collector_name: terminal_sink_map[node_id] for collector_name, node_id in collector_node_map.items() if node_id in terminal_sink_map
+    }
 
     branch_to_sink = graph.get_branch_to_sink_map()
     unbound_branch_first_node = graph.get_unbound_branch_first_nodes()
@@ -484,14 +486,14 @@ def build_row_processor(
         collector_executor=collector_executor,
         collector_on_success_map=collector_on_success_map,
         group_bindings=group_bindings,
+        settlement_bindings=group_binding_view_from_graph(graph) if barrier_restore is not None else None,
         branch_to_sink=branch_to_sink,
         unbound_branch_first_node=unbound_branch_first_node,
         sink_names=frozenset(config.sinks),
+        sink_ids={str(name): str(node_id) for name, node_id in graph.get_sink_id_map().items()},
         coalesce_on_success_map=coalesce_on_success_map,
-        # The expand-width fence (elspeth-258bd49d81). settings is None only on
-        # repository-level direct constructions; the width stays unfenced there
-        # exactly like the other settings-derived maps above.
-        max_expand_group_width=settings.max_expand_group_width if settings is not None else None,
+        # The expand-width fence (elspeth-258bd49d81), the same in every mode.
+        max_expand_group_width=config.max_expand_group_width,
         barrier_restore=barrier_restore,
         barrier_restore_reads=factory.barrier_restore,
         payload_store=payload_store,
@@ -504,6 +506,8 @@ def build_row_processor(
         scheduler_heartbeat_seconds=scheduler_heartbeat_seconds,
         coordination_token=coordination_token,
         member_token=member_token,
+        check_coordination_latch=check_coordination_latch,
+        stop_cause=stop_cause,
         # §C.2 path 1 (slice 4): leader housekeeping sweep — evict dead
         # non-leader members then reap their expired item leases. None for a
         # follower or tokenless direct construction; absence never selects

@@ -21,12 +21,14 @@ from pydantic import Field, JsonValue, ValidationError, field_validator, model_v
 
 import elspeth.contracts.errors as contract_errors
 from elspeth.contracts import Call, CallStatus, CallType, Determinism, PluginSchema, SourceRow
+from elspeth.contracts.call_data import HTTPCallError
 from elspeth.contracts.contexts import LifecycleContext, LimiterProtocol, SourceContext
 from elspeth.contracts.contract_builder import ContractBuilder, ContractFieldLimitExceeded, ContractRowRejected
 from elspeth.contracts.enums import RunMode
-from elspeth.contracts.errors import AuditIntegrityError, FrameworkBugError
+from elspeth.contracts.errors import AuditIntegrityError, FrameworkBugError, LimiterWaitExceeded
 from elspeth.contracts.events import DataverseLoadStatistics
-from elspeth.contracts.plugin_assistance import PluginAssistance
+from elspeth.contracts.freeze import deep_thaw
+from elspeth.contracts.plugin_assistance import ComposerHint, PluginAssistance
 from elspeth.contracts.safe_validation_errors import safe_validation_error_text
 from elspeth.contracts.schema_contract_factory import create_contract_from_config
 from elspeth.contracts.wire_visible_identity import (
@@ -39,7 +41,10 @@ from elspeth.plugins.infrastructure.clients.dataverse import (
     DataverseAuthConfig,
     DataverseClient,
     DataverseClientError,
+    DataverseHeaderRefusal,
+    DataverseLimiterRefusal,
     DataversePageResponse,
+    dataverse_request_headers,
     validate_additional_domain,
 )
 from elspeth.plugins.infrastructure.clients.fingerprinting import fingerprint_url
@@ -48,6 +53,7 @@ from elspeth.plugins.infrastructure.config_base import (
     NormalizedFieldMappingOption,
     declared_source_schema_field_names,
 )
+from elspeth.plugins.infrastructure.sample_connection_options import require_deployment_connection_value
 from elspeth.plugins.infrastructure.schema_factory import create_schema_from_config
 from elspeth.plugins.sources._schema_admission import admit_source_row
 from elspeth.plugins.sources.field_normalization import (
@@ -75,6 +81,8 @@ _FORMATTED_VALUE_ANNOTATION = "OData.Community.Display.V1.FormattedValue"
 _FORMATTED_VALUE_SUFFIX = f"@{_FORMATTED_VALUE_ANNOTATION}"
 _DATAVERSE_LOGICAL_NAME_PATTERN = re.compile(r"^[a-z_][a-z0-9_]*$")
 _DATAVERSE_ENTITY_SET_NAME_PATTERN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_EXAMPLE_ENVIRONMENT_URL = "https://tenant.crm.dynamics.com"
+SAMPLE_CONNECTION_VALUES = frozenset({_EXAMPLE_ENVIRONMENT_URL})
 
 
 def _validate_dataverse_logical_name(value: object, *, field_name: str) -> str:
@@ -114,7 +122,7 @@ class DataverseSourceConfig(DataPluginConfig):
 
     environment_url: str = Field(
         ...,
-        description="Dataverse environment URL (e.g., https://myorg.crm.dynamics.com)",
+        description="Dataverse environment URL supplied by the user for this deployment.",
         repr=False,
     )
     auth: DataverseAuthConfig = Field(
@@ -184,6 +192,11 @@ class DataverseSourceConfig(DataPluginConfig):
     def validate_environment_url_https(cls, v: str) -> str:
         """HTTPS required. Bearer tokens sent over plain HTTP would be unencrypted."""
         return validate_credential_safe_https_url(v, field_name="environment_url")
+
+    @field_validator("environment_url")
+    @classmethod
+    def require_deployment_environment_url(cls, value: str) -> str:
+        return require_deployment_connection_value(value, field_name="environment_url", samples=SAMPLE_CONNECTION_VALUES)
 
     @field_validator("additional_domains")
     @classmethod
@@ -304,7 +317,7 @@ class DataverseSource(BaseSource):
     _normalizes_external_names = True
     name = "dataverse"
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:b121d0bc15ac2db4"
+    source_file_hash: str | None = "sha256:71aed896a06f61cd"
     determinism = Determinism.EXTERNAL_CALL  # Live REST API, not static file read
     config_model = DataverseSourceConfig
 
@@ -316,12 +329,15 @@ class DataverseSource(BaseSource):
         "Do not use for Dataverse writes, webhooks, change streams, local files, or when the environment URL, entity, query, "
         "or authentication facts would have to be invented."
     )
-    example_use: str = """sources:
+    example_use: str = (
+        """sources:
   contacts:
     plugin: dataverse
     on_success: output
     options:
-      environment_url: https://tenant.crm.dynamics.com
+      environment_url: """
+        + _EXAMPLE_ENVIRONMENT_URL
+        + """
       auth:
         method: managed_identity
       entity: contact
@@ -332,6 +348,7 @@ class DataverseSource(BaseSource):
         mode: observed
       on_validation_failure: discard
 """
+    )
     capability_tags: tuple[str, ...] = ("microsoft", "dataverse", "odata", "fetchxml", "batch")
 
     def __init__(self, config: dict[str, Any]) -> None:
@@ -460,12 +477,7 @@ class DataverseSource(BaseSource):
         return {
             "method": "GET",
             "url": fingerprint_url(url),
-            "headers": {
-                "Accept": "application/json",
-                "OData-MaxVersion": "4.0",
-                "OData-Version": "4.0",
-                **extra_headers,
-            },
+            "headers": {**dataverse_request_headers(), **extra_headers},
         }
 
     def _preflight_verify_request(self, ctx: SourceContext, url: str, extra_headers: Mapping[str, str]) -> None:
@@ -487,7 +499,7 @@ class DataverseSource(BaseSource):
             raise RuntimeError("on_start() must be called before _resolve_entity_set_name() — this is a bug")
         metadata_url = self._metadata_url(logical_name)
         try:
-            page = self._client.get_page(metadata_url)
+            page = self._client.get_page(metadata_url).for_source_read()
         except DataverseClientError as e:
             if e.status_code == 404:
                 not_found = DataverseClientError(
@@ -495,6 +507,7 @@ class DataverseSource(BaseSource):
                     retryable=False,
                     status_code=404,
                     latency_ms=e.latency_ms,
+                    limiter_wait_ms=e.limiter_wait_ms,
                     error_category=e.error_category,
                     request_url=e.request_url,
                     request_headers=e.request_headers,
@@ -521,6 +534,7 @@ class DataverseSource(BaseSource):
                     retryable=False,
                     status_code=403,
                     latency_ms=e.latency_ms,
+                    limiter_wait_ms=e.limiter_wait_ms,
                     error_category="metadata_access_forbidden",
                     request_url=e.request_url,
                     request_headers=e.request_headers,
@@ -611,6 +625,7 @@ class DataverseSource(BaseSource):
                 retryable=False,
                 status_code=page.status_code,
                 latency_ms=page.latency_ms,
+                limiter_wait_ms=page.limiter_wait_ms,
                 error_category=metadata_error_category,
                 request_url=page.request_url,
                 request_headers=page.request_headers,
@@ -773,7 +788,8 @@ class DataverseSource(BaseSource):
         request_data: Mapping[str, str | dict[str, str] | None],
         status: CallStatus,
         response_data: Mapping[str, int | bool | str | dict[str, str] | None] | None = None,
-        error_data: Mapping[str, int | str | None] | None = None,
+        error_data: Mapping[str, int | float | str | None] | None = None,
+        refusal: LimiterWaitExceeded | HTTPCallError | None = None,
     ) -> None:
         session = ctx.call_mode_session
         if session is None or session.mode is not RunMode.VERIFY:
@@ -787,6 +803,7 @@ class DataverseSource(BaseSource):
             current_operation_id=operation_id,
             current_call_index=call.call_index,
             source_call_id=source_call_id,
+            refusal=refusal,
         )
         if admitted_call_id != source_call_id:
             raise AuditIntegrityError("Dataverse source call changed after pre-token admission")
@@ -837,14 +854,18 @@ class DataverseSource(BaseSource):
                 "url": safe_url,
                 "headers": page.request_headers,  # Already fingerprinted by client
             }
-            response_data: dict[str, int | bool | str | dict[str, str] | None] = {
-                "status_code": page.status_code,
-                "row_count": len(page.rows),
-                "headers": page.headers,
-                "next_link": fingerprint_url(page.next_link) if page.next_link is not None else None,
-                "paging_cookie": page.paging_cookie,
-                "more_records": page.more_records,
-            }
+            # No partial response may be hashed as a complete replay archive.
+            # Recording and verification must see the same unavailable response.
+            response_data: dict[str, int | bool | str | dict[str, str] | None] | None = None
+            if not page.omitted_terminal_cookie:
+                response_data = {
+                    "status_code": page.status_code,
+                    "row_count": len(page.rows),
+                    "headers": page.headers,
+                    "next_link": fingerprint_url(page.next_link) if page.next_link is not None else None,
+                    "paging_cookie": page.paging_cookie,
+                    "more_records": page.more_records,
+                }
             try:
                 recorded_call = ctx.record_call(
                     call_type=CallType.HTTP,
@@ -852,6 +873,7 @@ class DataverseSource(BaseSource):
                     request_data=request_data,
                     response_data=response_data,
                     latency_ms=page.latency_ms,
+                    limiter_wait_ms=page.limiter_wait_ms,
                     provider="dataverse",
                 )
                 self._verify_recorded_page_call(
@@ -875,14 +897,21 @@ class DataverseSource(BaseSource):
                 "url": safe_url,
                 "headers": error.request_headers,  # Fingerprinted by client; mirrors the success path
             }
-            error_data: dict[str, int | str | None] = {
-                "error_type": type(error).__name__,
-                "message": str(error),
-                "status_code": error.status_code,
-                "reason": error_reason,
-            }
-            if retry_wait_ms is not None:
-                error_data["retry_wait_ms"] = retry_wait_ms
+            refusal = error.refusal if isinstance(error, (DataverseLimiterRefusal, DataverseHeaderRefusal)) else None
+            error_data: dict[str, int | float | str | None]
+            if isinstance(refusal, HTTPCallError):
+                error_data = refusal.to_dict()
+            elif refusal is not None:
+                error_data = dict(refusal.to_audit_dict())
+            else:
+                error_data = {
+                    "error_type": type(error).__name__,
+                    "message": str(error),
+                    "status_code": error.status_code,
+                    "reason": error_reason,
+                }
+                if retry_wait_ms is not None:
+                    error_data["retry_wait_ms"] = retry_wait_ms
             try:
                 recorded_call = ctx.record_call(
                     call_type=CallType.HTTP,
@@ -890,6 +919,7 @@ class DataverseSource(BaseSource):
                     request_data=request_data,
                     error=error_data,
                     latency_ms=error.latency_ms,
+                    limiter_wait_ms=error.limiter_wait_ms,
                     provider="dataverse",
                 )
                 self._verify_recorded_page_call(
@@ -898,6 +928,7 @@ class DataverseSource(BaseSource):
                     request_data=request_data,
                     status=CallStatus.ERROR,
                     error_data=error_data,
+                    refusal=refusal,
                 )
             except contract_errors.TIER_1_ERRORS:
                 raise
@@ -913,6 +944,10 @@ class DataverseSource(BaseSource):
         self._load_state = "partial"
         try:
             yield from self._load_rows(ctx)
+        except DataverseLimiterRefusal as exc:
+            # Metadata and page fetches have recorded the attempt by this point.
+            self._load_state = "failed"
+            raise exc.refusal from None
         except GeneratorExit:
             raise
         except BaseException:
@@ -976,15 +1011,18 @@ class DataverseSource(BaseSource):
                 assert self._fetch_xml is not None
                 page_iterator = self._client.paginate_fetchxml(entity_set_name, self._fetch_xml, annotations=annotations)
 
-            for page in page_iterator:
+            for received_page in page_iterator:
+                page = received_page.for_source_read()
                 # Record successful page fetch — use the actual URL from the
                 # response DTO, not the rebuilt initial URL. For pages 2+, the
                 # actual URL is the nextLink from the previous page.
                 self._record_page_call(ctx, url=page.request_url, page=page)
                 self._pages_fetched += 1
 
-                # Process rows
-                for raw_row in page.rows:
+                for frozen_row in page.rows:
+                    # Restore the page's JSON containers before any rejection path.
+                    # Quarantine storage cannot preserve nested mapping proxies.
+                    raw_row = deep_thaw(frozen_row)
                     current_source_row_index = source_row_index
                     source_row_index += 1
                     # Strip OData metadata
@@ -1054,6 +1092,7 @@ class DataverseSource(BaseSource):
                         if self._on_validation_failure != "discard":
                             yield SourceRow.quarantined(
                                 row=normalized_row,
+                                header_contract=prospective_resolution.quarantine_headers(normalized_row),
                                 error=error_text,
                                 destination=self._on_validation_failure,
                                 source_row_index=current_source_row_index,
@@ -1082,6 +1121,7 @@ class DataverseSource(BaseSource):
                         if self._on_validation_failure != "discard":
                             yield SourceRow.quarantined(
                                 row=validated_row,
+                                header_contract=prospective_resolution.quarantine_headers(validated_row),
                                 error=str(e),
                                 destination=self._on_validation_failure,
                                 source_row_index=current_source_row_index,
@@ -1153,12 +1193,38 @@ class DataverseSource(BaseSource):
                 issue_code=None,
                 summary="Load rows from a Microsoft Dataverse entity via OData. Paginated, credential-scoped, with audit-recorded query.",
                 composer_hints=(
-                    "Tier-3 boundary: record what Dataverse provided. Don't infer absent fields from siblings — record None and let consumers decide.",
-                    "Authentication is per-environment via DataverseAuthConfig — credentials wire through the secrets store, never inline in YAML.",
-                    "Choose exactly one of entity (structured OData) or fetch_xml (FetchXML); select/filter/orderby/top require entity and cannot accompany fetch_xml.",
-                    "The audit trail records the exact OData/FetchXML query, page count, and quarantine count — verify these are visible before declaring success.",
-                    "If you have been asked to generate source rows yourself, do not pick `dataverse` — this source queries a live Microsoft Dataverse environment. Switch to a local-blob source (`csv`, `json`, or `text`) via `create_blob` plus `set_source_from_blob`.",
-                    "Never synthesise an `environment_url`, entity name, OData filter, or FetchXML for content you authored — Dataverse is the source of truth for the queried entity and the audit row must point at a real environment, not invented identifiers.",
+                    ComposerHint(
+                        "Tier-3 boundary: record what Dataverse provided. Don't infer absent fields from siblings — record None and let consumers decide.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "Authentication is per-environment via DataverseAuthConfig — credentials wire through the secrets store, never inline in YAML.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "Choose exactly one of entity (structured OData) or fetch_xml (FetchXML); select/filter/orderby/top require entity and cannot accompany fetch_xml.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "The audit trail records the exact OData/FetchXML query, page count, and quarantine count — verify these are visible before declaring success.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "If you have been asked to generate source rows yourself, do not pick `dataverse` — this source queries a live Microsoft Dataverse environment.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "Choose a local-blob source (`csv`, `json`, or `text`) instead.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "Bind a generated blob to it via `create_blob` plus `set_source_from_blob`.",
+                        frozenset({"create_blob", "set_source_from_blob"}),
+                    ),
+                    ComposerHint(
+                        "Never synthesise an `environment_url`, entity name, OData filter, or FetchXML for content you authored — Dataverse is the source of truth for the queried entity and the audit row must point at a real environment, not invented identifiers.",
+                        frozenset(),
+                    ),
                 ),
             )
         return None

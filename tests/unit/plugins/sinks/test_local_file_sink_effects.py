@@ -526,6 +526,45 @@ def test_disjoint_effects_publish_predecessor_then_successor_without_loss(tmp_pa
     assert target.read_text() == "id\n1\n2\n"
 
 
+@pytest.mark.parametrize(
+    ("change", "message"),
+    [("removed", "predecessor target is absent"), ("rewritten", "predecessor bytes do not match")],
+)
+def test_the_next_write_refuses_a_missing_or_changed_own_file(tmp_path: Path, change: str, message: str) -> None:
+    target = tmp_path / "out.csv"
+    sink = CSVSink({"path": str(target), "schema": _SCHEMA})
+    first = sink.commit_effect(_prepare(sink, effect_id="c" * 64, rows=[{"id": 1}]), _CTX)
+    if change == "removed":
+        target.unlink()
+    else:
+        target.write_text("id\n7\n", encoding="utf-8")
+
+    with pytest.raises(local_effects.LocalFilePreconditionError, match=message):
+        _prepare(sink, effect_id="d" * 64, rows=[{"id": 2}], predecessor=first.descriptor, predecessor_rows=[{"id": 1}])
+
+
+@pytest.mark.parametrize("change", ["removed", "rewritten", "exchanged"])
+def test_the_swap_refuses_a_file_that_is_no_longer_the_inspected_one(tmp_path: Path, change: str) -> None:
+    target = tmp_path / "out.csv"
+    target.write_text("id\n0\n", encoding="utf-8")
+    sink = CSVSink({"path": str(target), "schema": _SCHEMA, "mode": "append"})
+    plan = _prepare(sink, effect_id="e" * 64, rows=[{"id": 1}])
+    if change == "removed":
+        target.unlink()
+    elif change == "rewritten":
+        target.write_text("id\n7\n", encoding="utf-8")
+    else:
+        copy = tmp_path / "copy"
+        copy.write_bytes(target.read_bytes())
+        copy.replace(target)
+    found = target.read_bytes() if target.exists() else None
+
+    with pytest.raises(local_effects.LocalFilePreconditionError, match="pre-image no longer matches"):
+        sink.commit_effect(plan, _CTX)
+
+    assert (target.read_bytes() if target.exists() else None) == found
+
+
 def test_append_effect_includes_validated_initial_baseline(tmp_path: Path) -> None:
     target = tmp_path / "append.csv"
     target.write_text("id\n0\n")

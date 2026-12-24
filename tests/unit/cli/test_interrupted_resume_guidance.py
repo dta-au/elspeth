@@ -9,20 +9,26 @@ the interrupted exit contract (exit 3) survives any check failure.
 
 from __future__ import annotations
 
+import json
 from datetime import UTC, datetime
+from typing import Literal
 
 import pytest
 from sqlalchemy import Connection
 
-from elspeth.cli import _emit_interrupted_resume_guidance, _emit_interrupted_resume_guidance_from_url
+from elspeth.cli import _emit_interrupted, _emit_interrupted_from_url, _emit_interrupted_resume_guidance
 from elspeth.contracts import Determinism, NodeType, RunStatus
+from elspeth.contracts.enums import RunMode
+from elspeth.contracts.errors import EmptyResumeStateError, GracefulShutdownError
+from elspeth.contracts.hashing import CANONICAL_VERSION
+from elspeth.contracts.rate_limit import NO_RATE_LIMIT_REGISTRY
 from elspeth.core.checkpoint import CheckpointManager
 from elspeth.core.dag import ExecutionGraph
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.schema import nodes_table, run_sources_table, runs_table
 from tests.fixtures.audit_hashing import fake_sha256
 from tests.fixtures.landscape import insert_crashed_leader_seat, leader_token_for, make_landscape_db
-from tests.helpers.checkpoint import checkpoint_draft
+from tests.helpers.checkpoint import checkpoint_draft, current_run_manifest_json, remove_recorded_engine_version
 
 
 @pytest.fixture
@@ -30,14 +36,16 @@ def db() -> LandscapeDB:
     return make_landscape_db()
 
 
-def _insert_interrupted_run(conn: Connection, run_id: str, *, lifecycle_state: str) -> None:
+def _insert_interrupted_run(conn: Connection, run_id: str, *, lifecycle_state: str | None) -> None:
     conn.execute(
         runs_table.insert().values(
             run_id=run_id,
             started_at=datetime.now(UTC),
             config_hash=fake_sha256("cfg"),
             settings_json="{}",
-            canonical_version="sha256-rfc8785-v1",
+            rate_limit_policy_json=NO_RATE_LIMIT_REGISTRY.to_json(),
+            canonical_version=CANONICAL_VERSION,
+            runtime_val_manifest_json=current_run_manifest_json(),
             status=RunStatus.INTERRUPTED,
             openrouter_catalog_sha256="0" * 64,
             openrouter_catalog_source="bundled",
@@ -46,6 +54,8 @@ def _insert_interrupted_run(conn: Connection, run_id: str, *, lifecycle_state: s
     # A run written by raw SQL has no seat; the checkpoint below is written
     # under the lapsed seat the interrupted leader left (ADR-048 §5 read-back).
     insert_crashed_leader_seat(conn, run_id=run_id)
+    if lifecycle_state is None:
+        return  # Interrupted before graph registration.
     for node_id, node_type in (("source-node", NodeType.SOURCE), ("checkpoint-node", NodeType.TRANSFORM)):
         conn.execute(
             nodes_table.insert().values(
@@ -77,13 +87,26 @@ def _insert_interrupted_run(conn: Connection, run_id: str, *, lifecycle_state: s
     )
 
 
-def _create_checkpoint(db: LandscapeDB, run_id: str) -> None:
+def _create_checkpoint(db: LandscapeDB, run_id: str, *, sequence_number: int = 1) -> None:
     graph = ExecutionGraph()
     graph.add_node("checkpoint-node", node_type=NodeType.TRANSFORM, plugin_name="test", config={})
     CheckpointManager(db).create_checkpoint(
-        draft=checkpoint_draft(run_id=run_id, sequence_number=1, graph=graph),
+        draft=checkpoint_draft(run_id=run_id, sequence_number=sequence_number, graph=graph),
         coordination_token=leader_token_for(db, run_id),
     )
+
+
+def test_baseline_without_recorded_sources_prints_refusal(db: LandscapeDB, capsys: pytest.CaptureFixture[str]) -> None:
+    run_id = "run-guidance-no-sources"
+    with db.write_connection() as conn:
+        _insert_interrupted_run(conn, run_id, lifecycle_state=None)
+    _create_checkpoint(db, run_id, sequence_number=0)
+
+    _emit_interrupted_resume_guidance(db, run_id)
+
+    out = capsys.readouterr().out
+    assert "--execute" not in out
+    assert f"This run cannot be resumed: {EmptyResumeStateError(run_id=run_id)}" in out
 
 
 def test_incomplete_source_prints_refusal_not_execute_suggestion(db: LandscapeDB, capsys: pytest.CaptureFixture[str]) -> None:
@@ -111,6 +134,37 @@ def test_complete_source_with_baseline_suggests_execute(db: LandscapeDB, capsys:
     assert f"Resume with: elspeth resume {run_id} --execute" in capsys.readouterr().out
 
 
+def test_canonical_version_change_prints_refusal_instead_of_execute(db: LandscapeDB, capsys: pytest.CaptureFixture[str]) -> None:
+    run_id = "run-guidance-canonical"
+    previous_version = "sha256-rfc8785-previous"
+    with db.write_connection() as conn:
+        _insert_interrupted_run(conn, run_id, lifecycle_state="exhausted")
+        conn.execute(runs_table.update().where(runs_table.c.run_id == run_id).values(canonical_version=previous_version))
+    _create_checkpoint(db, run_id)
+
+    _emit_interrupted_resume_guidance(db, run_id)
+
+    out = capsys.readouterr().out
+    assert "--execute" not in out
+    assert f"This run cannot be resumed: canonical version changed from {previous_version!r} to {CANONICAL_VERSION!r}" in out
+
+
+def test_earlier_release_prints_restart_instead_of_execute(db: LandscapeDB, capsys: pytest.CaptureFixture[str]) -> None:
+    run_id = "run-guidance-earlier"
+    with db.write_connection() as conn:
+        _insert_interrupted_run(conn, run_id, lifecycle_state="exhausted")
+    _create_checkpoint(db, run_id)
+    remove_recorded_engine_version(db, run_id)
+
+    _emit_interrupted_resume_guidance(db, run_id)
+
+    out = capsys.readouterr().out
+    assert "This run cannot be resumed:" in out
+    assert "an earlier release" in out
+    assert "Restart the pipeline from the beginning." in out
+    assert "--execute" not in out
+
+
 def test_missing_baseline_prints_refusal(db: LandscapeDB, capsys: pytest.CaptureFixture[str]) -> None:
     run_id = "run-guidance-no-baseline"
     with db.write_connection() as conn:
@@ -120,6 +174,39 @@ def test_missing_baseline_prints_refusal(db: LandscapeDB, capsys: pytest.Capture
 
     out = capsys.readouterr().out
     assert "no resume baseline exists" in out
+    assert "--execute" not in out
+
+
+@pytest.mark.parametrize("mode", [RunMode.REPLAY, RunMode.VERIFY])
+def test_nonlive_run_with_complete_source_never_suggests_execute(
+    db: LandscapeDB, capsys: pytest.CaptureFixture[str], mode: RunMode
+) -> None:
+    with db.write_connection() as conn:
+        _insert_interrupted_run(conn, "original", lifecycle_state="exhausted")
+        _insert_interrupted_run(conn, "attempt", lifecycle_state="exhausted")
+        conn.execute(runs_table.update().where(runs_table.c.run_id == "attempt").values(run_mode=mode.value, replay_from_run_id="original"))
+    _create_checkpoint(db, "attempt")
+
+    _emit_interrupted_resume_guidance(db, "attempt")
+    out = capsys.readouterr().out
+    assert f"Cannot resume {mode.value} run" in out
+    assert "--execute" not in out
+
+
+def test_nonlive_run_refusal_precedes_incomplete_source(db: LandscapeDB, capsys: pytest.CaptureFixture[str]) -> None:
+    with db.write_connection() as conn:
+        _insert_interrupted_run(conn, "original", lifecycle_state="exhausted")
+        _insert_interrupted_run(conn, "attempt", lifecycle_state="interrupted")
+        conn.execute(
+            runs_table.update().where(runs_table.c.run_id == "attempt").values(run_mode=RunMode.REPLAY.value, replay_from_run_id="original")
+        )
+    _create_checkpoint(db, "attempt")
+
+    _emit_interrupted_resume_guidance(db, "attempt")
+
+    out = capsys.readouterr().out
+    assert "Cannot resume replay run" in out
+    assert "primary=interrupted" not in out
     assert "--execute" not in out
 
 
@@ -142,10 +229,53 @@ def test_gate_failure_degrades_to_probe_suggestion(
     assert "--execute" not in out
 
 
-def test_from_url_wrapper_degrades_on_unopenable_db(capsys: pytest.CaptureFixture[str]) -> None:
-    _emit_interrupted_resume_guidance_from_url("not-a-valid-url", None, "run-guidance-bad-url")
+@pytest.mark.parametrize("output_format", ["console", "json"])
+def test_interrupted_report_survives_an_unopenable_audit_database(
+    capsys: pytest.CaptureFixture[str], output_format: Literal["console", "json"]
+) -> None:
+    stopped = GracefulShutdownError(rows_processed=3, run_id="run-guidance-bad-url")
+    _emit_interrupted_from_url("not-a-valid-url", None, stopped, output_format)
 
     out = capsys.readouterr().out
+    unreadable = "The failure report could not be read from the audit database."
+    if output_format == "json":
+        event = json.loads(out)
+        assert (event["event"], event["run_id"], event["rows_processed"]) == ("interrupted", stopped.run_id, 3)
+        assert event["rows_not_completed_error"]["message"] == unreadable
+        assert "rows_not_completed_total" not in event
+        return
+    assert "Pipeline interrupted after 3 rows." in out
+    assert unreadable in out
     assert "Resumability check failed" in out
     assert "probe with: elspeth resume run-guidance-bad-url" in out
     assert "--execute" not in out
+
+
+@pytest.mark.parametrize("unreadable", ["the_count", "the_failure_list"])
+def test_one_part_of_the_interrupted_report_that_cannot_be_read_does_not_take_the_other_with_it(
+    db: LandscapeDB, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch, unreadable: str
+) -> None:
+    import elspeth.cli as cli_module
+    from elspeth.core.landscape.scheduler import SchedulerReadModel
+
+    with db.write_connection() as conn:
+        _insert_interrupted_run(conn, "run-report-parts", lifecycle_state="exhausted")
+
+    def no_answer(*_arguments: object, **_named: object) -> None:
+        raise RuntimeError("the store gave no answer")
+
+    if unreadable == "the_count":
+        monkeypatch.setattr(SchedulerReadModel, "count_work_awaiting_resume", no_answer)
+    else:
+        monkeypatch.setattr(cli_module, "_completion_failures", no_answer)
+
+    _emit_interrupted(db, GracefulShutdownError(rows_processed=3, run_id="run-report-parts"), "json", command="Pipeline")
+
+    event = json.loads(capsys.readouterr().out)
+    assert (event["event"], event["rows_processed"]) == ("interrupted", 3)
+    if unreadable == "the_count":
+        assert "rows_waiting_for_resume" not in event
+        assert (event["rows_not_completed_total"], "rows_not_completed_error" in event) == (0, False)
+    else:
+        assert event["rows_waiting_for_resume"] == 0
+        assert event["rows_not_completed_error"]["error_type"] == "RuntimeError"

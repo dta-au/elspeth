@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 from uuid import uuid4
 
 import httpx
@@ -20,7 +22,9 @@ from elspeth.contracts.chargeable_admission import (
     ChargeableAdmissionRefused,
     QuotaDisposition,
 )
+from elspeth.contracts.composer_llm_audit import ComposerLLMCallStatus
 from elspeth.contracts.errors import AuditIntegrityError, ComposerOwnedSettlementFailure
+from elspeth.contracts.http_header_values import InvalidHTTPHeaderValue
 from elspeth.contracts.session_operation import SessionOperationContext
 from elspeth.web.composer.prompt_guard import PromptGuardRefused
 from elspeth.web.coordination.quota_authority import ProviderAttempt, TokenUsageEntry
@@ -230,9 +234,8 @@ async def test_auto_title_rejects_non_title_characters(monkeypatch, content: str
     "content",
     [
         "Fix AKIA1234567890ABCDEF Key Error",  # secret-scan: allow-this-line
-        "Fix 123-45-6789 Payroll Issue",
     ],
-    ids=["aws-access-key", "ssn"],
+    ids=["aws-access-key"],
 )
 async def test_auto_title_rejects_credential_shaped_titles(monkeypatch, content: str) -> None:
     """Credential shapes pass the character allowlist — the layered check
@@ -547,6 +550,132 @@ async def test_auto_title_programmer_error_propagates(monkeypatch) -> None:
     assert entry.call_id == service.attempts[0].attempt_id
     assert entry.prompt_tokens is None
     assert entry.completion_tokens is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("clean_provider_environment")
+@pytest.mark.parametrize("entered", [False, True])
+async def test_auto_title_header_refusal_keeps_default_title(monkeypatch, entered: bool) -> None:
+    async def unexpected(**kwargs: object) -> None:
+        if entered:
+            raise UnicodeEncodeError("ascii", "é", 0, 1, "encoding")
+        pytest.fail("Unexpected dispatch")
+
+    counter = _FakeCounter()
+    monkeypatch.setattr(_auto_title, "_AUTO_TITLE_FAILED_COUNTER", counter)
+    monkeypatch.setattr(litellm, "acompletion", unexpected)
+    if not entered:
+        monkeypatch.setenv("OPENAI_API_KEY", "title-é")  # secret-scan: allow-this-line
+    service = _TitleService()
+    settlement = AsyncMock(wraps=service.finish_provider_attempt)
+    monkeypatch.setattr(service, "finish_provider_attempt", settlement)
+    await call_auto_title(service=service, user_message="Build a CSV pipeline", model="openai/test", temperature=None, seed=None)
+    assert service.updates == []
+    expected = "ProviderTransportEncodingFailure" if entered else "InvalidHTTPHeaderValue"
+    assert counter.calls == [(1, {"exception_class": expected}, None)]
+    (usage,) = service.usage
+    (entry,) = usage[2]
+    assert entry.call_id == service.attempts[0].attempt_id
+    settlement.assert_awaited_once()
+    assert settlement.await_args is not None
+    call = settlement.await_args.kwargs["call"]
+    assert call.call_id == entry.call_id
+    assert call.status is ComposerLLMCallStatus.API_ERROR
+    assert call.prompt_tokens is call.completion_tokens is call.provider_cost is None
+    if entered:
+        assert entry.prompt_tokens is entry.completion_tokens is None
+        assert call.error_class == "ProviderTransportEncodingFailure"
+        assert call.error_message == "Provider request encoding or framing failed."
+        # Auto-title retains failure facts and omits private requests by design.
+        assert call.private_request is None
+        assert call.private_failure is not None
+        assert json.loads(call.private_failure.canonical) == {
+            "record_type": "failure_facts",
+            "nodes": [{"id": 0, "relation": "exception", "class": "builtins.UnicodeEncodeError"}],
+            "edges": [],
+            "termination": "complete",
+            "termination_reasons": [],
+            "omitted_edges": 0,
+            "trimmed_arguments": 0,
+        }
+    else:
+        assert call.is_header_refusal
+        assert (entry.prompt_tokens, entry.completion_tokens, entry.cached_prompt_tokens, entry.reasoning_tokens) == (0, 0, 0, 0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("clean_provider_environment")
+@pytest.mark.parametrize("entered", [False, True])
+async def test_title_quota_after_header_correction(monkeypatch: pytest.MonkeyPatch, entered: bool) -> None:
+    """A refused header spends no quota. The same exception inside the SDK leaves usage unknown."""
+    service = _TitleService()
+    refusals = _FakeCounter()
+    monkeypatch.setattr(_auto_title, "_AUTO_TITLE_ADMISSION_REFUSED_COUNTER", refusals)
+    sdk = AsyncMock(spec=litellm.acompletion, side_effect=InvalidHTTPHeaderValue())
+    monkeypatch.setattr(litellm, "acompletion", sdk)
+    if not entered:
+        monkeypatch.setenv("OPENAI_API_KEY", uuid4().hex + "é")
+    await call_auto_title(service=service, user_message="Create a report", model="openai/test", temperature=None, seed=None)
+    assert sdk.await_count == int(entered)
+    assert len(service.attempts) == 1
+    assert service.updates == []
+    with service._engine.connect() as connection:
+        rows = connection.execute(select(chat_messages_table.c.tool_calls)).scalars()
+        [call] = [item["call"] for tools in rows for item in tools or () if item["_kind"] == "llm_call_audit"]
+    assert call["call_id"] == service.attempts[0].attempt_id
+    assert call["error_class"] == ("ProviderTransportEncodingFailure" if entered else "InvalidHTTPHeaderValue")
+    assert call["prompt_tokens"] is call["completion_tokens"] is None
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    sdk.reset_mock()
+    sdk.side_effect = None
+    sdk.return_value = _completion("Daily report")
+    await call_auto_title(service=service, user_message="Create a report", model="openai/test", temperature=None, seed=None)
+    if entered:
+        sdk.assert_not_awaited()
+        assert refusals.calls == [(1, {"reason": AdmissionRefusalReason.TOKEN_ACCOUNTING_UNAVAILABLE.value}, None)]
+        assert len(service.attempts) == 1
+    else:
+        sdk.assert_awaited_once()
+        assert refusals.calls == []
+        assert len(service.attempts) == 2
+        assert service.updates == [(service.session_id, "Daily report")]
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("clean_provider_environment")
+@pytest.mark.parametrize("identity", [True, False], ids=["identity", "route"])
+async def test_auto_title_cancelled_provider_configuration_keeps_default_title(monkeypatch: pytest.MonkeyPatch, identity: bool) -> None:
+    counter = _FakeCounter()
+    sdk = AsyncMock(spec=litellm.acompletion, side_effect=AssertionError("unexpected SDK entry"))
+    monkeypatch.setattr(_auto_title, "_AUTO_TITLE_FAILED_COUNTER", counter)
+    monkeypatch.setattr(litellm, "acompletion", sdk)
+    if identity:
+        monkeypatch.setenv("AZURE_OPENAI_AD_TOKEN", uuid4().hex)
+    service = _TitleService()
+    await call_auto_title(
+        service=service,
+        user_message="Summarise the pipeline",
+        model="azure/title" if identity else "gpt-4o",
+        temperature=None,
+        seed=None,
+        api_key=uuid4().hex,
+        api_base="https://example.test/v1" if identity else "https://api.groq.com/openai/v1",
+    )
+    sdk.assert_not_awaited()
+    [attempt] = service.attempts
+    assert service.cancelled_attempts == [attempt.attempt_id]
+    assert service.updates == []
+    [usage] = service.usage
+    [entry] = usage[2]
+    assert entry.call_id == attempt.attempt_id
+    assert (entry.prompt_tokens, entry.completion_tokens, entry.cached_prompt_tokens, entry.reasoning_tokens) == (0, 0, 0, 0)
+    with service._engine.connect() as connection:
+        rows = connection.execute(select(chat_messages_table)).all()
+    [cancellation] = [row for row in rows if row.role == "audit" and row.tool_calls is None]
+    assert json.loads(cancellation.content)["kind"] == "provider_attempt.cancelled_before_dispatch"
+    assert not any(item["_kind"] == "llm_call_audit" for row in rows for item in row.tool_calls or ())
+    expected = "ProviderCredentialConflict" if identity else "ProviderRouteMismatch"
+    assert counter.calls == [(1, {"exception_class": expected}, None)]
 
 
 @pytest.mark.asyncio

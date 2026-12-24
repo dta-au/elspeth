@@ -43,6 +43,7 @@ cleanup() {
 trap cleanup EXIT
 
 rm -f examples/document_review_panel/runs/*.db examples/document_review_panel/runs/*.db-wal examples/document_review_panel/runs/*.db-shm
+rm -rf examples/document_review_panel/runs/payloads/clean examples/document_review_panel/runs/payloads/incomplete examples/document_review_panel/runs/payloads/run_as_row  # each belongs to a database
 rm -f examples/document_review_panel/output/*.jsonl
 
 echo "=== Document Review Panel: token -> page -> document -> run ==="

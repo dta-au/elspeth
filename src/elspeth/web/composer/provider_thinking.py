@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import json
 from collections.abc import Mapping
-from typing import Any, cast
+from dataclasses import replace
+from typing import cast
 
+from elspeth.contracts.composer_messages import AssistantMessage, ProviderThinking
 from elspeth.contracts.prompt_guard import (
-    PROMPT_GUARD_THINKING_PARTS_KEY,
     PromptGuardContentPart,
     PromptGuardThinkingParts,
 )
@@ -58,7 +59,7 @@ def native_thinking_blocks(value: object) -> list[dict[str, str]]:
     return blocks
 
 
-def attach_provider_thinking(message: dict[str, Any], value: object) -> dict[str, Any]:
+def attach_provider_thinking(message: AssistantMessage, value: object) -> AssistantMessage:
     """Attach exact blocks and owned untrusted inspection evidence to a tool turn."""
     if value is None:
         return message
@@ -80,4 +81,4 @@ def attach_provider_thinking(message: dict[str, Any], value: object) -> dict[str
                 for start in range(0, len(text), _INSPECTION_UNIT_CHARACTERS)
             )
     parts = json_content_parts(serialized, ensure_ascii=False, sort_keys=True, separators=(",", ":"), string_parts=string_parts)
-    return {**message, "thinking_blocks": blocks, PROMPT_GUARD_THINKING_PARTS_KEY: PromptGuardThinkingParts(parts)}
+    return replace(message, thinking=ProviderThinking.from_blocks(blocks, PromptGuardThinkingParts(parts)))

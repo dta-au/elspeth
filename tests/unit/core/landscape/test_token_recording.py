@@ -628,6 +628,39 @@ class TestCoalesceTokens:
         assert merged.token_id is not None
         assert merged.row_id == row.row_id
 
+    @pytest.mark.parametrize(
+        ("change", "diagnostic"),
+        [
+            pytest.param({"depth": 1}, "non-dense depths", id="gap"),
+            pytest.param({"depth": 0.5}, "invalid depth", id="fractional"),
+            pytest.param({"member_key": ""}, "invalid member_key", id="empty-member"),
+        ],
+    )
+    def test_rejects_corrupt_parent_lineage(self, change: dict[str, object], diagnostic: str) -> None:
+        db, factory = _setup()
+        with db:
+            row, _root = _make_row(factory)
+            parents = _make_coalesce_parents(factory, row.row_id, ["a", "b"])
+            damaged = parents[1].token_id
+            with db.engine.begin() as conn:
+                updated = conn.execute(
+                    update(token_lineage_frames_table)
+                    .where(token_lineage_frames_table.c.token_id == damaged, token_lineage_frames_table.c.depth == 0)
+                    .values(change)
+                )
+                assert updated.rowcount == 1
+
+            with pytest.raises(AuditIntegrityError, match=diagnostic) as failure:
+                factory.data_flow.coalesce_tokens(
+                    parent_refs=[TokenRef(token_id=parent.token_id, run_id="run-1") for parent in parents],
+                    row_id=row.row_id,
+                    merged_payload={"merged": True},
+                    merged_contract=_MINIMAL_CONTRACT,
+                    coordination_token=leader_coordination_token(factory, "run-1"),
+                )
+            assert repr(damaged) in str(failure.value)
+            assert repr("run-1") in str(failure.value)
+
     def test_merged_token_has_join_group_id(self):
         _db, factory = _setup()
         row, _root = _make_row(factory, row_index=0)
@@ -3048,6 +3081,7 @@ class TestTokenRunIdConsistency:
                     node_id="source-0",
                     step_index=0,
                     attempt=1,
+                    claim_first_attempt=0,
                     status="open",
                     input_hash=fake_sha256("fake-hash"),
                     started_at=now(),

@@ -1,45 +1,14 @@
 """``ShareableReviewService`` — business logic for the "Save for review" verb.
 
-Responsibilities:
+Validate the pipeline and freeze every consented file in memory. A fenced
+session completion event records the owner's request. Its UUID identifies a
+dedicated SHARE grant. Publish that grant's snapshot and file dependencies
+durably before signing. An interrupted attempt without an active grant has
+an audit row but cannot issue a link.
 
-* Validate the composition before marking (validation + readiness gates).
-* Freeze a complete snapshot of the composition at mark-time — including
-  the readiness panel — into a content-addressable blob in the payload
-  store.
-* When the owner opts in to import, freeze every uploaded file the
-  composition uses into the same content-addressed payload store and list
-  them in the snapshot's private ``files`` manifest.
-* Record the audit event in ``composer_completion_events_table`` BEFORE
-  writing the blob (audit-first ordering).
-* Mint a signed capability token that encodes the content-address.
-* Resolve an inbound token to a public view derived from the authenticated
-  frozen snapshot.
-
-Audit-first ordering (load-bearing):
-
-1. When import is allowed, read and verify every referenced file (refuse
-   the whole share if any file is not shareable — nothing is stored).
-2. Build snapshot dict in memory.
-3. Canonical-JSON-serialize → compute ``payload_digest``.
-4. Store the verified file bytes (content-addressed; the snapshot's
-   ``files`` manifest names them by sha256).
-5. INSERT ``composer_completion_events`` row (sync, crash-on-failure).
-6. Write the snapshot blob to the payload store.
-7. Sign token.
-8. Return.
-
-No token is minted unless every file is frozen. If the audit insert fails,
-no snapshot blob is ever written (frozen file bytes may remain: they are
-content-addressed copies of the owner's own uploads, reachable only through
-a snapshot that names them). If the snapshot write fails after the audit
-insert, the audit row stands as honest evidence of the attempt; no token is
-returned.
-
-Snapshot shapes: this release writes ten keys (the seven ``_BlobShape``
-keys plus ``import_allowed``, ``files`` and ``sink_paths``). The reader also
-accepts the nine-key shape written earlier in this release (read with no sink
-paths) and the previous release's exact seven-key shape (read as view-only).
-Those are the only three shapes; any other key set is refused.
+Readers accept the current ten-key snapshot only. Each inspect or import
+holds the exact grant under a bounded pin until its work settles. A new
+token for the same decision retains the grant's original expiry ceiling.
 
 Sink paths: when import is allowed, each sink path option that lies inside the
 sharer's own session folders (``outputs/<session_id>/`` or
@@ -74,16 +43,18 @@ Layer: L3 (web application).
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import hmac
 import json
 import re
 import secrets
-from collections.abc import Sequence
+from collections.abc import AsyncIterator, Callable, Sequence
+from contextlib import ExitStack, asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any, Final, Protocol, TypedDict, cast
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from sqlalchemy import desc, select
 from sqlalchemy.engine import Engine
@@ -98,10 +69,13 @@ from elspeth.contracts.blobs import (
 from elspeth.contracts.enums import CreationModality
 from elspeth.contracts.freeze import freeze_fields
 from elspeth.contracts.hashing import canonical_json_loads
+from elspeth.contracts.payload_identity import PayloadPinError, ShareGrant
 from elspeth.contracts.payload_store import PayloadNotFoundError
 from elspeth.contracts.session_operation import SessionOperationContext
 from elspeth.core.canonical import canonical_json
-from elspeth.core.payload_store import FilesystemPayloadStore
+from elspeth.core.payload_ledger.files import MissingPayloadError
+from elspeth.core.payload_ledger.grants import HeldShare, ShareGrants
+from elspeth.core.payload_ledger.provisioning import SHARE_NAMESPACE
 from elspeth.web.async_workers import run_sync_in_worker
 from elspeth.web.audit_readiness.models import AuditReadinessSnapshot
 from elspeth.web.compartments import is_compartment_id
@@ -118,7 +92,8 @@ from elspeth.web.composer.yaml_generator import (
 from elspeth.web.config import WebSettings
 from elspeth.web.coordination.repository import SessionDerivedCustodyError
 from elspeth.web.execution.completion_gates import CompletionGateFacts, parse_completion_gates
-from elspeth.web.sessions.converters import state_from_record
+from elspeth.web.interpretation_state import refuse_unregistered_stored_decision_reviews
+from elspeth.web.sessions.converters import state_from_committed_record
 from elspeth.web.sessions.models import composer_completion_events_table
 from elspeth.web.sessions.protocol import SessionOperationAuthority
 from elspeth.web.shareable_reviews.file_manifest import (
@@ -143,6 +118,7 @@ from elspeth.web.shareable_reviews.models import (
     SharedInspectResponse,
 )
 from elspeth.web.shareable_reviews.signer import (
+    SHARE_TOKEN_VERSION,
     InvalidToken,
     ShareTokenPayload,
     ShareTokenSigner,
@@ -160,7 +136,7 @@ _SHARE_URL_PREFIX = "/#/shared/"
 # hash algorithm is self-describing. The payload store accepts only the raw
 # hex; the prefix is added/stripped at the service boundary.
 _DIGEST_PREFIX = "sha256:"
-_NOT_MARKED_READY_DETAIL = "current composition state has not been marked ready for review"
+_NOT_MARKED_READY_DETAIL = "This review is unavailable. Share for review again to create a new link."
 
 
 class CompositionNotRunnableError(Exception):
@@ -253,11 +229,7 @@ class _ReadinessServiceLike(Protocol):
 
 
 class _BlobShape(TypedDict):
-    """The seven snapshot keys every readable share snapshot carries.
-
-    This is the whole of the previous release's (view-only) snapshot and the
-    common core of the current one; ``_SnapshotShape`` adds the import keys.
-    """
+    """Attribution, readiness and composition fields shared by inspection and import."""
 
     pipeline_metadata: Any  # CompositionObject (dict[str, JsonValue])
     composition_snapshot: Any  # CompositionObject
@@ -299,12 +271,8 @@ class _SnapshotShape(_BlobShape):
 # bytes round-trip cleanly through the digest). The producer guard in
 # ``_build_snapshot`` catches that class of drift at the producer so the bug
 # surfaces in the owner's request instead of several frames away in the
-# reviewer's Pydantic construction. The reader accepts exactly these three
-# closed sets — the previous release's seven keys (read as view-only), the
-# nine keys written earlier in this release before sink paths were recorded
-# (read with no sink paths), and the current ten — and nothing in between.
-# Update the TypedDicts and these sets together.
-_LEGACY_BLOB_KEYS: Final[frozenset[str]] = frozenset(
+# reviewer's Pydantic construction. Update the TypedDicts and sets together.
+_COMPOSITION_KEYS: Final[frozenset[str]] = frozenset(
     {
         "pipeline_metadata",
         "composition_snapshot",
@@ -315,8 +283,7 @@ _LEGACY_BLOB_KEYS: Final[frozenset[str]] = frozenset(
         "compartment_id",
     }
 )
-_IMPORT_BLOB_KEYS: Final[frozenset[str]] = _LEGACY_BLOB_KEYS | {"import_allowed", "files"}
-_BLOB_KEYS: Final[frozenset[str]] = _IMPORT_BLOB_KEYS | {"sink_paths"}
+_BLOB_KEYS: Final[frozenset[str]] = _COMPOSITION_KEYS | {"import_allowed", "files", "sink_paths"}
 _FILE_ENTRY_KEYS: Final[frozenset[str]] = frozenset({"sha256", "size_bytes", "filename", "mime_type", "bindings"})
 _SHA256_HEX: Final = re.compile(r"[0-9a-f]{64}")
 
@@ -325,13 +292,12 @@ _SHA256_HEX: Final = re.compile(r"[0-9a-f]{64}")
 class ParsedSnapshot:
     """A verified share snapshot, as the resolve and import paths read it.
 
-    ``blob`` carries the seven keys every readable snapshot has. A legacy
-    seven-key snapshot reads as ``import_allowed=False`` with no files; a
-    nine-key snapshot reads with no sink paths. ``sink_paths`` is private to
-    the import path: no recipient-facing response carries it.
+    Import retains the original bytes for independent custody. The public
+    inspection response omits the private sink paths and original bytes.
     """
 
     blob: _BlobShape
+    canonical_bytes: bytes
     import_allowed: bool
     files: tuple[ShareFileEntry, ...]
     sink_paths: tuple[SinkPathEntry, ...]
@@ -612,7 +578,7 @@ def _build_snapshot(
     point-in-time copy on purpose — a later rename must not silently
     restate who signed this snapshot.
     """
-    composition_state = state_from_record(state_record)
+    composition_state = state_from_committed_record(state_record)
     yaml_text = generate_public_yaml(composition_state)
     composition_dict = generate_public_composition_dict(composition_state)
     # ``metadata`` is normalised to ``{"name", "description"}`` by
@@ -687,6 +653,25 @@ def _build_snapshot(
 # ── Service ──────────────────────────────────────────────────────────────
 
 
+async def run_pinned_worker[**P, T](func: Callable[P, T], *args: P.args, **kwargs: P.kwargs) -> T:
+    """Join the worker before propagating cancellation and releasing its read pin."""
+    work = run_sync_in_worker(func, *args, **kwargs)
+    try:
+        worker = asyncio.create_task(work)
+    except BaseException:
+        work.close()
+        raise
+    cancelled = None
+    while not worker.done():
+        try:
+            await asyncio.wait({worker})
+        except asyncio.CancelledError as exc:
+            cancelled = exc
+    if cancelled is not None:
+        raise cancelled from worker.exception()
+    return worker.result()
+
+
 class ShareableReviewService:
     """Orchestrator for the shareable-reviews capability.
 
@@ -704,8 +689,7 @@ class ShareableReviewService:
         settings: WebSettings,
         sessions_db_engine: Engine,
         session_operation_authority: SessionOperationAuthority,
-        payload_store: FilesystemPayloadStore,
-        legacy_payload_store: FilesystemPayloadStore | None,
+        grants: ShareGrants,
         telemetry: SessionsTelemetry,
         blob_service: BlobServiceProtocol,
     ) -> None:
@@ -716,8 +700,7 @@ class ShareableReviewService:
         self._settings = settings
         self._sessions_db_engine = sessions_db_engine
         self._session_operation_authority = session_operation_authority
-        self._payload_store = payload_store
-        self._legacy_payload_store = legacy_payload_store
+        self.grants = grants
         # Phase 8 Sub-task 7c — composer.session.completed_total counter.
         # Mirrors the sessions/service.py pattern at line 48/2446 (the
         # cohort b1 interpretation-opt-out emit). The container is owned
@@ -770,16 +753,9 @@ class ShareableReviewService:
            (``file_not_shareable``) before anything is stored, and so does
            a file set that differs from the one the owner previewed
            (``share_files_changed``).
-        4. Build the canonical-JSON snapshot bytes; compute payload_digest.
-        5. Store the verified file bytes.
-        6. INSERT the audit row into ``composer_completion_events_table``.
-        7. Write the snapshot blob to the payload store.
-        8. Sign the token; return.
-
-        No token is minted unless every file is frozen. If step (6) fails
-        the request fails before the snapshot blob is written. If step (7)
-        fails the audit row stands as honest evidence of the attempt; no
-        token is returned.
+        4. Compute the snapshot digest and commit the fenced audit row.
+        5. Commit the grant and all dependencies under that event ID.
+        6. Sign and return the token.
         """
         if allow_import and confirmed_file_manifest is None:
             raise ValueError("allow_import requires confirmed_file_manifest, the fingerprint from the file preview")
@@ -799,7 +775,11 @@ class ShareableReviewService:
                 reason="state_missing",
                 detail="No composition state exists for this session",
             )
-        composition_state = state_from_record(state_record)
+        composition_state = state_from_committed_record(state_record)
+        # The mark attests the stored head; a head holding a decision review
+        # this release does not register is an earlier release's session and
+        # is refused before validation or any write.
+        refuse_unregistered_stored_decision_reviews(composition_state)
         # session_id scopes the sink path allowlist (blobs/<session_id>/) and
         # inline-blob metadata lookups; omitting it fails closed to outputs-only
         # and rejects states that /validate and /execute accept. Persisted
@@ -897,24 +877,15 @@ class ShareableReviewService:
         # Re-mints retain this recorded expiry, subject to a lowered cap.
         expires_at = snapshot.created_at + timedelta(seconds=lifetime_seconds)
 
-        # Files before the audit row: the row's digest commits to a manifest
-        # whose bytes are already frozen, so no audited share can name a
-        # file the payload store never received.
-        # Storing hashes (and, for a file already stored, re-reads) the
-        # whole file: a worker thread keeps that off the event loop.
-        for frozen in frozen_files:
-            stored_file_hex = await run_sync_in_worker(self._payload_store.store, frozen.content)
-            if stored_file_hex != frozen.entry["sha256"]:
-                raise RuntimeError(
-                    f"payload store returned digest {stored_file_hex} for a frozen share file whose verified sha256 is {frozen.entry['sha256']}"
-                )
+        # The grant ID comes from the committed session event. A lost
+        # response can only re-mint through a matching active grant.
 
         # AUDIT FIRST under the exact COMPOSE authority already spanning
         # validation and readiness (a completion event is a write, so the
         # route holds writer authority). The facet re-proves that this is
         # still the current state in the same transaction as the insert.
         try:
-            await run_sync_in_worker(
+            event_id = await run_sync_in_worker(
                 self._session_operation_authority.mutate,
                 session_operation_context,
                 lambda transaction: transaction.composer_completion.mark_ready_for_review(
@@ -939,19 +910,30 @@ class ShareableReviewService:
         # is structurally enforced by the placement.
         record_session_completed(self._telemetry, completion_verb="mark_ready_for_review")
 
-        # Then blob.
-        stored_hex = await run_sync_in_worker(self._payload_store.store, snapshot.canonical_bytes)
-        # Defense in depth: the payload store recomputes the digest;
-        # a mismatch here is a Tier-1 corruption event.
-        if stored_hex != snapshot.digest_hex:
-            raise RuntimeError(
-                f"payload store returned digest {stored_hex} but we computed {snapshot.digest_hex} — possible canonicalisation drift"
-            )
+        scope = "import" if allow_import else "inspect"
+        grant = await run_sync_in_worker(
+            self.grants.create,
+            grant_id=str(event_id),
+            scope=scope,
+            expires_at=expires_at,
+            snapshot=snapshot.canonical_bytes,
+            files=tuple(frozen.content for frozen in frozen_files),
+        )
+        if (
+            grant.holder.holder_id != str(event_id)
+            or grant.scope != scope
+            or grant.grant_hash != snapshot.digest_hex
+            or grant.expires_at != expires_at
+        ):
+            raise RuntimeError("Published share grant disagrees with the audited snapshot")
 
+        # Service a bounded page as new grants arrive, including expirations
+        # accumulated since startup. This never deletes payload bytes.
+        await run_sync_in_worker(self.grants.cleanup, limit=10)
         token = self._sign_token(
+            grant=grant,
             session_id=session_id,
             state_id=snapshot.state_id,
-            payload_digest=snapshot.payload_digest,
             created_by_user_id=user_id,
             created_at=snapshot.created_at,
             expires_at=expires_at,
@@ -972,11 +954,9 @@ class ShareableReviewService:
         even though the token strings differ (the nonce in each token's
         envelope ensures the byte sequence varies).
 
-        No audit row or blob is written here: this path is only allowed
-        when a prior ``mark_ready_for_review`` row exists for the current
-        ``(session, state)`` and the row's snapshot blob still exists. If
-        the state drifts, the owner must mark ready again so the gate and
-        audit row run on the new share decision.
+        Reuse the current state's completion event and exact active grant.
+        A temporary read pin protects the snapshot during verification.
+        If the state drifts, the owner must mark ready again.
         """
         state_record = await self._session_service.get_current_state(session_id)
         if state_record is None:
@@ -1006,19 +986,30 @@ class ShareableReviewService:
                 reason="share_link_expired",
                 detail="This share link has expired. Share for review again to create a new link.",
             )
-        payload_digest = str(event.payload_digest)
-        digest_hex = payload_digest.removeprefix(_DIGEST_PREFIX)
+        payload_digest = event.payload_digest
+        if not payload_digest.startswith(_DIGEST_PREFIX):
+            raise RuntimeError("Unexpected share digest in review audit event")
         try:
-            await run_sync_in_worker(self.retrieve_share_payload, digest_hex)
-        except PayloadNotFoundError:
-            raise CompositionNotRunnableError(
-                reason="not_marked_ready",
-                detail=_NOT_MARKED_READY_DETAIL,
-            ) from None
+            grant = await run_sync_in_worker(
+                self.grants.remint,
+                grant_id=event.id,
+                snapshot_sha256=payload_digest.removeprefix(_DIGEST_PREFIX),
+                expires_at=recorded_expires_at,
+            )
+        except (PayloadPinError, MissingPayloadError):
+            # An interrupted mark can leave an audit event without a grant.
+            # Never substitute an older grant, even for the same digest.
+            raise CompositionNotRunnableError(reason="not_marked_ready", detail=_NOT_MARKED_READY_DETAIL) from None
+        if (
+            grant.holder.holder_id != event.id
+            or _DIGEST_PREFIX + grant.grant_hash != payload_digest
+            or grant.expires_at != recorded_expires_at
+        ):
+            raise RuntimeError("Recovered share grant disagrees with the audited snapshot")
         token = self._sign_token(
+            grant=grant,
             session_id=session_id,
             state_id=state_record.id,
-            payload_digest=payload_digest,
             created_by_user_id=user_id,
             created_at=created_at,
             expires_at=expires_at,
@@ -1046,12 +1037,19 @@ class ShareableReviewService:
         Raises:
             InvalidToken: signature mismatch, malformed envelope, or
                 expired (per ``ShareTokenSigner.verify``).
-            PayloadNotFoundError: token verifies but the payload-store
-                blob has been reaped under the retention policy. The route
-                layer maps this to HTTP 404 with a "ask the sender for a
-                fresh link" message.
+            PayloadNotFoundError: the active grant's snapshot is missing.
+                The route asks the reviewer to request a fresh link (HTTP 404).
         """
-        payload, snapshot = await self.load_snapshot(token=token)
+        return await run_pinned_worker(self._inspect, self._signer.verify(token))
+
+    def _inspect(self, payload: ShareTokenPayload) -> SharedInspectResponse:
+        """Read, project and release in one worker, even if the caller disconnects."""
+        with ExitStack() as stack:
+            snapshot, _held = self._open_snapshot(stack, payload)
+            return self._public_response(payload, snapshot)
+
+    @staticmethod
+    def _public_response(payload: ShareTokenPayload, snapshot: ParsedSnapshot) -> SharedInspectResponse:
         blob_dict = snapshot.blob
         # A valid digest authenticates the immutable evidence blob. Reconstruct
         # the frozen state and project it without rewriting those bytes.
@@ -1081,37 +1079,35 @@ class ShareableReviewService:
             files=[SharedFileSummary(filename=entry["filename"], size_bytes=entry["size_bytes"]) for entry in snapshot.files],
         )
 
-    async def load_snapshot(self, *, token: str) -> tuple[ShareTokenPayload, ParsedSnapshot]:
-        """Verify ``token`` and return its payload with the parsed frozen snapshot.
-
-        The one loader for every reader of a share (inspect and import).
-
-        Raises:
-            InvalidToken: signature mismatch, malformed envelope, expired,
-                or a snapshot whose shape this release does not read.
-            PayloadNotFoundError: the snapshot blob is no longer stored.
-        """
-        payload = self._signer.verify(token)
-        digest_hex = payload.payload_digest.removeprefix(_DIGEST_PREFIX)
-        blob_bytes = await run_sync_in_worker(self.retrieve_share_payload, digest_hex)
-        # The payload store has already verified the digest matches —
-        # any tampering on the filesystem path raises IntegrityError
-        # before we get here.
-        return payload, self._parse_blob(blob_bytes)
-
-    def retrieve_share_payload(self, digest_hex: str) -> bytes:
-        """Read share bytes, including pre-namespace links stored beside run payloads.
-
-        Legacy objects remain purge-exposed; only new writes enter the shares
-        namespace. Corruption in the share store must never be hidden by a
-        healthy legacy copy.
-        """
+    def _open_snapshot(self, stack: ExitStack, payload: ShareTokenPayload) -> tuple[ParsedSnapshot, HeldShare]:
+        grant = payload.grant
         try:
-            return self._payload_store.retrieve(digest_hex)
-        except PayloadNotFoundError:
-            if self._legacy_payload_store is None:
-                raise
-            return self._legacy_payload_store.retrieve(digest_hex)
+            held = stack.enter_context(self.grants.hold(grant, owner_id=uuid4().hex))
+            if held.grant != grant or held.snapshot_sha256 != grant.grant_hash or payload.expires_at <= datetime.now(UTC):
+                raise InvalidToken("unavailable share grant")
+            snapshot = self.parse_snapshot(held.retrieve(held.snapshot_sha256))
+        except PayloadPinError as exc:
+            raise InvalidToken("unavailable share grant") from exc
+        except MissingPayloadError as exc:
+            raise PayloadNotFoundError(grant.grant_hash) from exc
+        if (
+            snapshot.import_allowed != (grant.scope == "import")
+            or snapshot.blob["created_by_user_id"] != payload.created_by_user_id
+            or tuple(entry["sha256"] for entry in snapshot.files) != held.file_sha256s
+        ):
+            raise InvalidToken("share snapshot does not match grant")
+        return snapshot, held
+
+    @asynccontextmanager
+    async def hold_snapshot(self, *, token: str) -> AsyncIterator[tuple[ShareTokenPayload, ParsedSnapshot, HeldShare]]:
+        """Keep the exact grant pinned across inspection or import acceptance."""
+        payload = self._signer.verify(token)
+        stack = ExitStack()
+        try:
+            snapshot, held = await run_pinned_worker(self._open_snapshot, stack, payload)
+            yield payload, snapshot, held
+        finally:
+            await run_pinned_worker(stack.close)
 
     # ── private helpers ─────────────────────────────────────────────
 
@@ -1200,7 +1196,7 @@ class ShareableReviewService:
                 manifest_fingerprint=None,
             )
         inspected, collect_refusal = await self._inspect_bound_files(
-            state_from_record(state_record), session_operation_context=session_operation_context, read_content=False
+            state_from_committed_record(state_record), session_operation_context=session_operation_context, read_content=False
         )
         reason = collect_refusal
         views: dict[str, ShareableFileView] = {}
@@ -1281,67 +1277,55 @@ class ShareableReviewService:
     def _sign_token(
         self,
         *,
+        grant: ShareGrant,
         session_id: UUID,
         state_id: UUID,
-        payload_digest: str,
         created_by_user_id: str,
         created_at: datetime,
         expires_at: datetime,
     ) -> str:
+        if grant.namespace != SHARE_NAMESPACE or grant.scope not in ("inspect", "import") or expires_at > grant.expires_at:
+            raise RuntimeError("Invalid authority for dedicated review link")
+        if expires_at <= datetime.now(UTC):
+            raise CompositionNotRunnableError(
+                reason="share_link_expired", detail="This share link has expired. Share for review again to create a new link."
+            )
         return self._signer.sign(
             ShareTokenPayload(
-                version=1,
+                version=SHARE_TOKEN_VERSION,
+                grant=grant,
                 session_id=session_id,
                 state_id=state_id,
                 created_at=created_at,
                 expires_at=expires_at,
                 nonce_hex=secrets.token_hex(16),
-                payload_digest=payload_digest,
+                payload_digest=_DIGEST_PREFIX + grant.grant_hash,
                 created_by_user_id=created_by_user_id,
             )
         )
 
     @staticmethod
-    def _parse_blob(blob_bytes: bytes) -> ParsedSnapshot:
-        """Decode the canonical-JSON blob back to the typed snapshot.
-
-        Tier-1 input: the blob came out of OUR payload store, integrity
-        verified by digest. Any decode failure here is a corruption event.
-        Exactly three closed key sets are read: the current ten-key shape;
-        the nine-key shape written earlier in this release, which predates
-        sink-path recording and so reads with no sink paths; and the
-        previous release's seven-key shape, which predates the import opt-in
-        and so reads as view-only with no files. Any other key set —
-        including a partial or half-upgraded shape — is refused.
-        """
+    def parse_snapshot(blob_bytes: bytes) -> ParsedSnapshot:
+        """Read the current closed shape from verified share or accepted copy bytes."""
         try:
             parsed = canonical_json_loads(blob_bytes.decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError) as exc:
             raise InvalidToken("share snapshot decode failed") from exc
-        if type(parsed) is not dict:
+        if type(parsed) is not dict or frozenset(parsed) != _BLOB_KEYS:
             raise InvalidToken("unsupported share snapshot shape")
-        keys = frozenset(parsed)
-        sink_paths: tuple[SinkPathEntry, ...] = ()
-        if keys == _LEGACY_BLOB_KEYS:
-            import_allowed = False
-            files: tuple[ShareFileEntry, ...] = ()
-        elif keys in (_IMPORT_BLOB_KEYS, _BLOB_KEYS):
-            import_allowed = parsed["import_allowed"]
-            if type(import_allowed) is not bool:
-                raise InvalidToken("share snapshot import flag is invalid")
-            files = _parse_file_manifest(parsed["files"])
-            if not import_allowed and files:
-                raise InvalidToken("view-only share snapshot carries a file manifest")
-            if keys == _BLOB_KEYS:
-                sink_paths = _parse_sink_path_manifest(parsed["sink_paths"])
-                if not import_allowed and sink_paths:
-                    raise InvalidToken("view-only share snapshot carries a sink path manifest")
-        else:
-            raise InvalidToken("unsupported share snapshot shape")
+        import_allowed = parsed["import_allowed"]
+        if type(import_allowed) is not bool:
+            raise InvalidToken("share snapshot import flag is invalid")
+        files = _parse_file_manifest(parsed["files"])
+        sink_paths = _parse_sink_path_manifest(parsed["sink_paths"])
+        if not import_allowed and files:
+            raise InvalidToken("view-only share snapshot carries a file manifest")
+        if not import_allowed and sink_paths:
+            raise InvalidToken("view-only share snapshot carries a sink path manifest")
         if type(parsed["created_by_username"]) is not str or not parsed["created_by_username"].strip():
             raise InvalidToken("share snapshot username is invalid")
         compartment_id = parsed["compartment_id"]
         if compartment_id is not None and not is_compartment_id(compartment_id):
             raise InvalidToken("share snapshot compartment is invalid")
-        blob = cast(_BlobShape, {key: parsed[key] for key in _LEGACY_BLOB_KEYS})
-        return ParsedSnapshot(blob=blob, import_allowed=import_allowed, files=files, sink_paths=sink_paths)
+        blob = cast(_BlobShape, {key: parsed[key] for key in _COMPOSITION_KEYS})
+        return ParsedSnapshot(blob=blob, canonical_bytes=blob_bytes, import_allowed=import_allowed, files=files, sink_paths=sink_paths)

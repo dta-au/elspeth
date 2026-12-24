@@ -3,7 +3,7 @@
 The token scheduler (``TokenSchedulerRepository``) persists its work queue in
 ``token_work_items`` / ``scheduler_events`` and depends on four SQLite PRAGMA
 invariants for correctness: ``journal_mode=WAL`` (writer/reader concurrency),
-``synchronous=NORMAL`` (crash-safe WAL pairing), ``foreign_keys=ON``
+``synchronous=FULL`` (power-loss durability), ``foreign_keys=ON``
 (composite-FK run ownership actually enforced), and ``busy_timeout=5000``
 (claim races wait instead of failing fast).  ``LandscapeDB._configure_sqlite``
 applies them per-connection and ``_verify_sqlite_pragmas`` probe-and-asserts
@@ -40,8 +40,10 @@ from sqlalchemy.exc import IntegrityError, OperationalError
 
 from elspeth.contracts import NodeType
 from elspeth.contracts.coordination import WorkerMembershipToken
+from elspeth.contracts.rate_limit import NO_RATE_LIMIT_REGISTRY
 from elspeth.contracts.scheduler import SchedulerEventType, TokenWorkItem, TokenWorkStatus
 from elspeth.contracts.schema_contract import PipelineRow, SchemaContract
+from elspeth.core.landscape import database
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.scheduler import SchedulerEventStore, SchedulerLeaseRepository, SchedulerQueueRepository
 from elspeth.core.landscape.scheduler_repository import TokenSchedulerRepository
@@ -56,6 +58,8 @@ from elspeth.core.landscape.schema import (
 )
 from tests.fixtures.audit_hashing import fake_sha256
 from tests.fixtures.landscape import landscape_database_now
+from tests.fixtures.sqlite_sync import PlantedSQLiteConnections, assert_planted
+from tests.fixtures.sqlite_sync import plant_sqlite_normal_sync as plant_sqlite_normal_sync
 
 RUN_ID = "run-pragma"
 SCHEDULER_TABLES = ("token_work_items", "scheduler_events")
@@ -81,6 +85,7 @@ def _insert_run_node_row_token(db: LandscapeDB, *, now: datetime) -> None:
                 started_at=now,
                 config_hash=fake_sha256("config"),
                 settings_json="{}",
+                rate_limit_policy_json=NO_RATE_LIMIT_REGISTRY.to_json(),
                 canonical_version="v1",
                 status="running",
                 openrouter_catalog_sha256="0" * 64,
@@ -149,9 +154,10 @@ def _enqueue_one_ready(repo: TokenSchedulerRepository, *, now: datetime) -> Toke
     )
 
 
-def _assert_pragma_contract(conn: Connection) -> None:
+def _assert_pragma_contract(conn: Connection, planted: PlantedSQLiteConnections) -> None:
     assert conn.execute(text("PRAGMA journal_mode")).scalar_one() == "wal"
-    assert conn.execute(text("PRAGMA synchronous")).scalar_one() == 1
+    assert_planted(planted, conn.connection.driver_connection)
+    assert conn.execute(text("PRAGMA synchronous")).scalar_one() == 2
     assert conn.execute(text("PRAGMA foreign_keys")).scalar_one() == 1
     assert conn.execute(text("PRAGMA busy_timeout")).scalar_one() == 5000
 
@@ -159,32 +165,37 @@ def _assert_pragma_contract(conn: Connection) -> None:
 class TestSchedulerConnectionPragmaDiscipline:
     """The PRAGMA contract holds on every connection shape the scheduler uses."""
 
-    def test_every_pooled_connection_carries_the_pragma_contract(self, landscape_db: LandscapeDB) -> None:
+    def test_every_pooled_connection_carries_the_pragma_contract(
+        self, tmp_path: Path, sqlite_starts_at_normal_sync: PlantedSQLiteConnections
+    ) -> None:
         """Three simultaneously open connections each honour all four PRAGMAs.
 
         Holding the connections open concurrently forces the pool to mint
         distinct DBAPI connections, proving the ``connect`` listener fires per
         connection — not just on the probe connection at engine open.
         """
-        conns = [landscape_db.engine.connect() for _ in range(3)]
-        try:
-            distinct = {id(conn.connection.dbapi_connection) for conn in conns}
-            assert len(distinct) == 3
-            for conn in conns:
-                _assert_pragma_contract(conn)
-        finally:
-            for conn in conns:
-                conn.close()
+        with LandscapeDB.from_url(f"sqlite:///{tmp_path / 'audit.db'}") as landscape_db:
+            conns = [landscape_db.engine.connect() for _ in range(3)]
+            try:
+                distinct = {id(conn.connection.dbapi_connection) for conn in conns}
+                assert len(distinct) == 3
+                for conn in conns:
+                    _assert_pragma_contract(conn, sqlite_starts_at_normal_sync)
+            finally:
+                for conn in conns:
+                    conn.close()
 
-    def test_write_transaction_connection_carries_the_pragma_contract(self, landscape_db: LandscapeDB) -> None:
+    def test_write_transaction_connection_carries_the_pragma_contract(
+        self, tmp_path: Path, sqlite_starts_at_normal_sync: PlantedSQLiteConnections
+    ) -> None:
         """The ``engine.begin()`` shape — the repository's only write path — is covered.
 
         Every mutating method on ``TokenSchedulerRepository`` opens
         ``self._engine.begin()``; this pins that the transaction-scoped
         connection carries the same contract as a bare ``connect()``.
         """
-        with landscape_db.engine.begin() as conn:
-            _assert_pragma_contract(conn)
+        with LandscapeDB.from_url(f"sqlite:///{tmp_path / 'audit.db'}") as landscape_db, landscape_db.engine.begin() as conn:
+            _assert_pragma_contract(conn, sqlite_starts_at_normal_sync)
 
     def test_foreign_key_enforcement_is_immediate_not_deferred(self, landscape_db: LandscapeDB) -> None:
         """Scheduler-table FKs enforce at statement time, not at COMMIT.
@@ -267,6 +278,7 @@ class _RivalInterposingLeases(SchedulerLeaseRepository):
         lease_seconds: int,
         membership_fenced: bool = False,
         strict_membership_fenced: bool = False,
+        names_earlier_claims: bool = False,
     ) -> RowMapping | None:
         try:
             self.rival_outcome = self._rival.claim_ready(
@@ -284,6 +296,7 @@ class _RivalInterposingLeases(SchedulerLeaseRepository):
             lease_seconds=lease_seconds,
             membership_fenced=membership_fenced,
             strict_membership_fenced=strict_membership_fenced,
+            names_earlier_claims=names_earlier_claims,
         )
 
 
@@ -357,7 +370,7 @@ class TestClaimReadyUnderSecondWriterConnection:
         finally:
             db_a.close()
 
-    def test_rival_claim_between_select_and_cas_update_is_lock_excluded(self, tmp_path: Path) -> None:
+    def test_rival_claim_between_select_and_cas_update_is_lock_excluded(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         """A rival claim inside the SELECT→UPDATE window is excluded at BEGIN — never a double lease.
 
         Write-intent discipline (option-c slice 1): ``claim_ready`` begins
@@ -380,8 +393,10 @@ class TestClaimReadyUnderSecondWriterConnection:
                 repo_a = _RivalInterposingRepository(db_a.engine, rival)
                 _enqueue_one_ready(repo_a, now=now)
 
-                # Shrink the rival's busy_timeout so its lock exclusion fails
-                # fast instead of polling the production 5000 ms window.
+                # Shrink the rival's busy_timeout and the window for which it
+                # asks again, so its lock exclusion fails fast instead of
+                # waiting out the production 5000 ms and 80 s.
+                monkeypatch.setattr(database, "DEFAULT_RUN_LIVENESS_WINDOW_SECONDS", 0.1)
                 raw = db_b.engine.raw_connection()
                 try:
                     driver = raw.driver_connection

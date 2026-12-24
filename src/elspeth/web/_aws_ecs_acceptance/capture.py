@@ -17,10 +17,11 @@ import httpx
 import yaml
 
 from elspeth.contracts.hashing import canonical_json
+from elspeth.contracts.payload_policy import RunPayloadPolicy
 from elspeth.contracts.trust_boundary import trust_boundary
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.factory import RecorderFactory
-from elspeth.core.payload_store import FilesystemPayloadStore
+from elspeth.core.payload_ledger.inspection import DiagnosticPayloadStore
 from elspeth.web._acceptance_common.schema_facts import _require_supported_deployment_scenario
 from elspeth.web.composer.state import CompositionState
 from elspeth.web.composer.yaml_generator import generate_public_yaml
@@ -149,11 +150,13 @@ def _canonical_tutorial_policy_state(*, profile_alias: str) -> CompositionState:
 
     return CompositionState.from_dict(
         {
-            "source": {
-                "plugin": "csv",
-                "on_success": "rows",
-                "options": {"schema": {"mode": "observed"}},
-                "on_validation_failure": "discard",
+            "sources": {
+                "source": {
+                    "plugin": "csv",
+                    "on_success": "rows",
+                    "options": {"schema": {"mode": "observed"}},
+                    "on_validation_failure": "discard",
+                },
             },
             "nodes": [
                 {
@@ -854,7 +857,7 @@ def provision_storage() -> dict[str, object]:
 
 
 def verify_payloads(landscape_run_id: str) -> dict[str, object]:
-    """Retrieve every source-row payload for one run through the production store."""
+    """Verify each source-row reference against the selected run's live publications."""
 
     canonical_run_id = _canonical_uuid(landscape_run_id, label="landscape run identity")
     try:
@@ -874,21 +877,25 @@ def verify_payloads(landscape_run_id: str) -> dict[str, object]:
         ) as database:
             rows = RecorderFactory.read_only(database).query.get_rows(canonical_run_id)
             refs = [row.source_data_ref for row in rows if row.source_data_ref is not None]
+            if not refs:
+                raise AcceptanceCheckError("payload_refs")
+            if payload_root.is_symlink() or not payload_root.is_dir():
+                raise AcceptanceCheckError("payload_root")
+            try:
+                store = DiagnosticPayloadStore(
+                    database, payload_root, run_id=canonical_run_id, policy=RunPayloadPolicy.for_storage(shared=True)
+                )
+            except Exception as exc:
+                raise check_error_with_cause("payload_store", exc) from None
+            try:
+                for ref in refs:
+                    store.retrieve(ref)
+            except Exception as exc:
+                raise check_error_with_cause("payload_retrieval", exc) from None
+    except AcceptanceCheckError:
+        raise
     except Exception as exc:
         raise check_error_with_cause("landscape_payload_query", exc) from None
-    if not refs:
-        raise AcceptanceCheckError("payload_refs")
-    if payload_root.is_symlink() or not payload_root.is_dir():
-        raise AcceptanceCheckError("payload_root")
-    try:
-        store = FilesystemPayloadStore(payload_root)
-    except Exception as exc:
-        raise check_error_with_cause("payload_store", exc) from None
-    try:
-        for ref in refs:
-            store.retrieve(ref)
-    except Exception as exc:
-        raise check_error_with_cause("payload_retrieval", exc) from None
     return {
         "check": "verify-payloads",
         "ok": True,

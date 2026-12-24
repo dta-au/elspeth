@@ -293,7 +293,6 @@ async def test_only_exact_admitted_clean_model_receipt_can_clear_transient_block
                 step_ids_kept=0,
                 note_present=False,
                 url_redactions=0,
-                email_redactions=0,
                 publication_verdict="WITHHOLD" if receipt == "withheld" else "ADMIT",
                 publication_binding="d" * 64 if receipt == "other_binding" else fact.identity.binding,
             ),
@@ -738,15 +737,15 @@ async def test_interpretation_resolution_preserves_effective_blocker_on_new_auth
 @pytest.mark.parametrize("review_kind", ["negative", "negative_absent", "positive", "damaged_legacy", "malformed_fact"])
 async def test_selected_recovery_retains_only_negative_effective_review(operation_store, review_kind):
     from elspeth.web.composer.graph_recovery import GraphRecoveryIntent
+    from tests.unit.web.sessions.test_composer_recovery_security import _park
 
     store = operation_store
-    base = None if review_kind == "negative_absent" else await seed(store)
     if review_kind == "damaged_legacy":
         context = store[1].acquire(
             session_id=store[4], operation_kind=SessionOperationKind.COMPOSE, owner_instance_id="test-owner", lease_seconds=30
         )
         try:
-            base = await store[3].save_composition_state(
+            damaged = await store[3].save_composition_state(
                 store[4],
                 CompositionStateData(
                     metadata_={"name": "Damaged legacy gate", "description": ""},
@@ -757,6 +756,8 @@ async def test_selected_recovery_retains_only_negative_effective_review(operatio
             )
         finally:
             store[1].release(context)
+        park_id = _park(store[0], store[4], damaged.id)
+    base = None if review_kind == "negative_absent" else await seed(store)
     prior = None
     if review_kind in {"negative", "negative_absent", "positive"}:
         _record, running = await begin(store, base)
@@ -781,7 +782,6 @@ async def test_selected_recovery_retains_only_negative_effective_review(operatio
                     step_ids_kept=0,
                     note_present=False,
                     url_redactions=0,
-                    email_redactions=0,
                     publication_verdict="ADMIT",
                     publication_binding=prior.identity.binding,
                 ),
@@ -794,9 +794,11 @@ async def test_selected_recovery_retains_only_negative_effective_review(operatio
         turn_start_state_id=base.id if base is not None else None,
         session_operation_context=running.session_operation_context,
     )
-    if review_kind == "damaged_legacy":
-        assert admission.context.malformed_head and admission.record is None
     intent = GraphRecoveryIntent("reset_to_turn_start", "I restored the draft; review is still needed.", None, "recovery-control")
+    if review_kind == "damaged_legacy":
+        assert admission.record.id == base.id
+        assert [park.park_id for park in admission.context.parked_graphs] == [park_id]
+        intent = GraphRecoveryIntent("restore_parked_graph", intent.message, park_id, "recovery-control")
     if review_kind == "malformed_fact":
         malformed = {"_kind": ADVISOR_GRAPH_REVIEW_AUDIT_KIND, "review": {"schema_version": 999}}
         await store[3].add_message(
@@ -829,6 +831,9 @@ async def test_selected_recovery_retains_only_negative_effective_review(operatio
     )
     assert recovery.failure_reason is None and recovery.data is not None
     assert not recovery.data.is_valid
+    if review_kind == "damaged_legacy":
+        assert recovery.target_state_id == damaged.id
+        assert recovery.data.metadata_["name"] == "Damaged legacy gate"
     if review_kind in {"negative", "negative_absent"}:
         assert parse_completion_gates(recovery.data.composer_meta) == prior.gates
     else:
@@ -886,7 +891,6 @@ async def test_both_read_qualification_owners_reject_unadmitted_lower_fact(opera
                 step_ids_kept=0,
                 note_present=False,
                 url_redactions=0,
-                email_redactions=0,
                 publication_verdict="WITHHOLD" if receipt_kind == "withheld" else "ADMIT",
                 publication_binding="b" * 64 if receipt_kind == "wrong_binding" else first.identity.binding,
             ),
@@ -933,13 +937,13 @@ async def test_graph_review_read_rebuilds_the_stored_state_once_and_only_when_a_
     store = operation_store
     base = await seed(store)
     rebuilt = []
-    real_state_from_record = session_service.state_from_record
+    real_state_from_committed_record = session_service.state_from_committed_record
 
-    def counting_state_from_record(record):
+    def counting_state_from_committed_record(record):
         rebuilt.append(record.id)
-        return real_state_from_record(record)
+        return real_state_from_committed_record(record)
 
-    monkeypatch.setattr(session_service, "state_from_record", counting_state_from_record)
+    monkeypatch.setattr(session_service, "state_from_committed_record", counting_state_from_committed_record)
     with store[0].connect() as conn:
         assert store[3]._graph_review_on_connection(conn, session_id=store[4], stored=base) is None
     assert rebuilt == []

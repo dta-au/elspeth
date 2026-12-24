@@ -8,7 +8,7 @@ from dataclasses import dataclass, replace
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, Literal, NotRequired, TypedDict
 
-from pydantic import ValidationError
+from pydantic import JsonValue, ValidationError
 
 from elspeth.contracts.composer_llm_audit import ReasoningWithhold
 from elspeth.contracts.credential_material import (
@@ -34,6 +34,7 @@ from elspeth.web.credential_scan import CredentialScanSurface, scan_best_effort
 from elspeth.web.secrets.ref_policy import allowed_secret_ref_fields
 
 if TYPE_CHECKING:
+    from elspeth.contracts.composer_state import CompositionJsonObject
     from elspeth.web.composer._compose_loop_carriers import _AdmittedLLMProviderMetadata
     from elspeth.web.composer.state import CompositionState
 
@@ -129,12 +130,9 @@ def require_no_credential_material_in_native_thinking(blocks: Sequence[Mapping[s
         if block["type"] == "redacted_thinking":
             continue
         text = block["thinking"]
-        # Conservative: the same finding either withholds the block or, when
-        # replay needs it whole, refuses the turn; withholding stays as broad as
-        # the other reasoning withholds.
-        finding = find_credential_material(
-            text, CredentialTraversalPolicy(max_string_bytes=len(text.encode("utf-8"))), purpose="conservative"
-        )
+        # The same finding either withholds the block or, when replay needs it
+        # whole, refuses the turn.
+        finding = find_credential_material(text, CredentialTraversalPolicy(max_string_bytes=len(text.encode("utf-8"))))
         if finding is not None:
             raise CurrentToolLoopThinkingRefused(finding=finding)
 
@@ -234,11 +232,11 @@ def require_no_credential_material_in_llm_metadata(
         },
         surface=surface,
     )
-    content_finding = find_credential_material(reasoning_content, purpose="conservative")
+    content_finding = find_credential_material(reasoning_content)
     if content_finding is not None:
         reasoning_content = None
         withholds.append(ReasoningWithhold(surface, content_finding.category, content_finding.detector_version, "reasoning_content"))
-    details_finding = find_credential_material(_readable_reasoning_details(reasoning_details), purpose="conservative")
+    details_finding = find_credential_material(_readable_reasoning_details(reasoning_details))
     if details_finding is not None:
         reasoning_details = None
         withholds.append(ReasoningWithhold(surface, details_finding.category, details_finding.detector_version, "reasoning_details"))
@@ -267,7 +265,7 @@ def field_mapper_credential_options_projection(options: Any) -> Any:
     if any(type(key) is not str or type(value) is not str for key, value in mapping.items()):
         return options
     projected = dict(options) | {"mapping": [[key, value] for key, value in mapping.items()]}
-    if find_credential_material(projected, purpose="admission") is not None:
+    if find_credential_material(projected) is not None:
         return options
     from elspeth.plugins.transforms.field_mapper import FieldMapperConfig
     from elspeth.web.interpretation_state import strip_authoring_options
@@ -362,7 +360,9 @@ def credential_material_tool_arguments_projection(
         if len(matches) != 1 or matches[0].node_type != "transform" or matches[0].plugin != "field_mapper":
             return projected
         serialized_nodes = credential_state.to_dict()["nodes"]
-        stored = next(node["options"] for node in serialized_nodes if node["id"] == node_id)
+        # ``to_dict`` writes options only through the JSON-object projection,
+        # which refuses anything that is not a text-keyed object.
+        stored: CompositionJsonObject = next(node["options"] for node in serialized_nodes if node["id"] == node_id)
         merged = dict(stored)
         for key, value in patch.items():
             if value is None:
@@ -379,19 +379,6 @@ def credential_material_tool_arguments_projection(
         return projected
     if tool_name in {"create_blob", "update_blob"} and "content" in projected:
         projected["content"] = _OUT_OF_SCOPE_DATA_PLANE_CONTENT
-        return projected
-    if (
-        tool_name == "change_substring"
-        and type(projected.get("target")) is dict
-        and projected["target"].get("kind") == "blob"
-        and type(projected.get("edits")) is list
-    ):
-        projected["edits"] = [
-            {key: (_OUT_OF_SCOPE_DATA_PLANE_CONTENT if key in {"old", "replacement"} else value) for key, value in edit.items()}
-            if type(edit) is dict
-            else edit
-            for edit in projected["edits"]
-        ]
         return projected
     if tool_name not in {"set_pipeline", "emit_pipeline_proposal"}:
         return projected
@@ -468,7 +455,8 @@ def require_no_credential_material_in_tool_wire(
     raw_size = len(raw_arguments.encode("utf-8", errors="replace"))
     if raw_size > JSON_MAX_TOTAL_UTF8_BYTES:
         return
-    decoded = _decode_bounded_tool_wire(raw_arguments)
+    repeated: list[JsonValue] = []
+    decoded = _decode_bounded_tool_wire(raw_arguments, repeated)
     if decoded is _MALFORMED_TOOL_WIRE:
         require_no_credential_material(
             raw_arguments,
@@ -477,12 +465,27 @@ def require_no_credential_material_in_tool_wire(
         )
         return
     require_no_credential_material_for_tool(tool_name, decoded, surface=surface, credential_state=credential_state)
+    for member in repeated:
+        require_no_credential_material(member, surface=surface)
 
 
-def _decode_bounded_tool_wire(raw_arguments: str) -> Any:
-    """Return a decoded value or an explicit malformed-wire sentinel."""
+def _decode_bounded_tool_wire(raw_arguments: str, repeated: list[JsonValue]) -> Any:
+    """Return a decoded value or an explicit malformed-wire sentinel.
+
+    An object that repeats a member name keeps the last of them; each earlier
+    one is added to ``repeated`` as an object of its own.
+    """
+
+    def last_members(pairs: list[tuple[str, JsonValue]]) -> dict[str, JsonValue]:
+        members: dict[str, JsonValue] = {}
+        for name, value in pairs:
+            if name in members:
+                repeated.append({name: members[name]})
+            members[name] = value
+        return members
+
     try:
-        return bounded_json_loads(raw_arguments, label="composer tool arguments")
+        return bounded_json_loads(raw_arguments, label="composer tool arguments", object_pairs_hook=last_members)
     except (json.JSONDecodeError, JsonBoundaryError, TypeError, ValueError):
         return _MALFORMED_TOOL_WIRE
 

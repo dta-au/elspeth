@@ -13,7 +13,7 @@ import hashlib
 from collections.abc import Mapping
 from datetime import UTC, datetime
 
-from sqlalchemy import select
+from sqlalchemy import ColumnElement, exists, select
 from sqlalchemy.dialects.postgresql import insert as postgresql_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.engine import Connection, RowMapping
@@ -21,13 +21,15 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.identity import LineageFrame, lineage_path_from_json, lineage_path_to_json
+from elspeth.contracts.pending_decision import PendingParkContext, pending_decision_columns, read_pending_decision
 from elspeth.contracts.scheduler import BarrierEmission, SchedulerEventType, TokenWorkItem, TokenWorkStatus
+from elspeth.contracts.types import CollectorName
+from elspeth.core.config import validate_runtime_node_name
+from elspeth.core.landscape._helpers import mismatch_diagnostic_value
 from elspeth.core.landscape.bind_budget import bind_budget_chunks
 from elspeth.core.landscape.errors import LandscapeRecordError
 from elspeth.core.landscape.scheduler.events import SchedulerEventRecord
 from elspeth.core.landscape.schema import nodes_table, rows_table, token_work_items_table, tokens_table
-
-_SENSITIVE_MISMATCH_FIELDS = frozenset({"row_payload_json", "pending_error_message"})
 
 
 def work_item_id(run_id: str, token_id: str, node_id: str | None, attempt: int) -> str:
@@ -54,6 +56,23 @@ def collector_barrier_key(collector_name: str, group_id: str) -> str:
     return f"collector:{collector_name}:{group_id}"
 
 
+def parse_collector_barrier_key(key: str) -> tuple[CollectorName, str]:
+    """Read the exact collector address without interpreting the opaque group ID."""
+    if type(key) is not str:
+        raise AuditIntegrityError("Expected a collector barrier key")
+    _, _, body = key.partition(":")
+    name, _, group_id = body.partition(":")
+    if not group_id:
+        raise AuditIntegrityError("Incomplete collector barrier key")
+    try:
+        name = validate_runtime_node_name(name, field_label="Collector name")
+    except ValueError as exc:
+        raise AuditIntegrityError("Invalid collector barrier name") from exc
+    if key != collector_barrier_key(name, group_id):
+        raise AuditIntegrityError("Collector barrier key does not match its canonical address")
+    return CollectorName(name), group_id
+
+
 def work_item_identity(values: dict[str, object]) -> str:
     return (
         f"run_id={values['run_id']!r} token_id={values['token_id']!r} row_id={values['row_id']!r} "
@@ -61,16 +80,37 @@ def work_item_identity(values: dict[str, object]) -> str:
     )
 
 
-def mismatch_diagnostic_value(field_name: str, value: object) -> object:
-    if field_name not in _SENSITIVE_MISMATCH_FIELDS:
-        return value
-    if value is None:
-        return "<redacted none>"
-    encoded = str(value).encode("utf-8", errors="replace")
-    return f"<redacted bytes={len(encoded)} sha256={hashlib.sha256(encoded).hexdigest()}>"
+EARLIER_CLAIM_LOST_COLUMN = "_earlier_claim_lost"
 
 
-def item_from_mapping(row: RowMapping) -> TokenWorkItem:
+def earlier_claim_lost_clause() -> ColumnElement[bool]:
+    """Another work item of the selected item's token was claimed more than once.
+
+    A returned item keeps the attempt it was returned with, and no work item
+    is ever deleted, so the answer cannot change once the selected item
+    exists: the token's earlier items are finished by then. The lookup is
+    bound by ``UNIQUE(run_id, token_id, node_id, attempt)``.
+    """
+    earlier = token_work_items_table.alias("earlier_work")
+    return exists().where(
+        earlier.c.run_id == token_work_items_table.c.run_id,
+        earlier.c.token_id == token_work_items_table.c.token_id,
+        earlier.c.work_item_id != token_work_items_table.c.work_item_id,
+        earlier.c.attempt > 1,
+    )
+
+
+# Built once: a claim reads it inside the write transaction, and building it
+# takes far longer there than running it.
+_EARLIER_CLAIM_COLUMNS = (earlier_claim_lost_clause().label(EARLIER_CLAIM_LOST_COLUMN),)
+
+
+def earlier_claim_columns(named: bool) -> tuple[ColumnElement[bool], ...]:
+    """The one column a claim adds to its own row; its name is no column of the table."""
+    return _EARLIER_CLAIM_COLUMNS if named else ()
+
+
+def item_from_mapping(row: RowMapping, *, earlier_claim_lost: bool = False) -> TokenWorkItem:
     data = dict(row)
     for key in ("available_at", "created_at", "updated_at", "lease_expires_at", "barrier_blocked_at"):
         value = data[key]
@@ -98,6 +138,9 @@ def item_from_mapping(row: RowMapping) -> TokenWorkItem:
         pending_path=data["pending_path"],
         pending_error_hash=data["pending_error_hash"],
         pending_error_message=data["pending_error_message"],
+        pending_decision=read_pending_decision(
+            data["pending_decision_kind"], data["pending_decision_ref"], data["pending_decision_state_id"]
+        ),
         join_group_id=data["join_group_id"],
         lineage_path=lineage_path,
         coalesce_node_id=data["coalesce_node_id"],
@@ -112,6 +155,7 @@ def item_from_mapping(row: RowMapping) -> TokenWorkItem:
         updated_at=data["updated_at"],
         barrier_blocked_at=data["barrier_blocked_at"],
         barrier_adopted_epoch=data["barrier_adopted_epoch"],
+        earlier_claim_lost=earlier_claim_lost,
     )
 
 
@@ -154,6 +198,9 @@ def ready_work_item_values(
         "pending_path": None,
         "pending_error_hash": None,
         "pending_error_message": None,
+        "pending_decision_kind": None,
+        "pending_decision_ref": None,
+        "pending_decision_state_id": None,
         "join_group_id": join_group_id,
         "lineage_path_json": lineage_path_to_json(lineage_path),
         "coalesce_node_id": coalesce_node_id,
@@ -172,10 +219,10 @@ def ready_work_item_values(
 def validate_node_cursor(conn: Connection, *, run_id: str, node_id: str | None, label: str) -> None:
     if node_id is None:
         return
-    exists = conn.execute(
+    owned_node = conn.execute(
         select(nodes_table.c.node_id).where(nodes_table.c.run_id == run_id, nodes_table.c.node_id == node_id)
     ).scalar_one_or_none()
-    if exists is None:
+    if owned_node is None:
         raise AuditIntegrityError(
             f"Scheduler work item references {label}={node_id!r} outside run_id={run_id!r}; "
             "node cursors must be owned by the scheduled run."
@@ -244,6 +291,9 @@ def _validate_replay(values: dict[str, object], existing: Mapping[str, object], 
         "pending_path",
         "pending_error_hash",
         "pending_error_message",
+        "pending_decision_kind",
+        "pending_decision_ref",
+        "pending_decision_state_id",
         "join_group_id",
         "lineage_path_json",
         "coalesce_node_id",
@@ -344,7 +394,7 @@ def prepare_fresh_pending_sink_item(
     *,
     run_id: str,
     emission: BarrierEmission,
-    context: Mapping[str, object],
+    context: PendingParkContext,
     database_now: datetime,
     parked_lease_owner: str | None,
     refusal_prefix: str,
@@ -380,6 +430,7 @@ def prepare_fresh_pending_sink_item(
         coalesce_node_id=emission.coalesce_node_id,
     )
     item_id = work_item_id(run_id, emission.token_id, None, emission.attempt)
+    decision = pending_decision_columns(emission.pending_decision)
     values: dict[str, object] = {
         "work_item_id": item_id,
         "run_id": run_id,
@@ -398,6 +449,9 @@ def prepare_fresh_pending_sink_item(
         "pending_path": emission.path,
         "pending_error_hash": emission.error_hash,
         "pending_error_message": emission.error_message,
+        "pending_decision_kind": decision["pending_decision_kind"],
+        "pending_decision_ref": decision["pending_decision_ref"],
+        "pending_decision_state_id": decision["pending_decision_state_id"],
         "join_group_id": emission.join_group_id,
         "lineage_path_json": lineage_path_to_json(emission.lineage_path),
         "coalesce_node_id": emission.coalesce_node_id,
@@ -424,6 +478,6 @@ def prepare_fresh_pending_sink_item(
         from_attempt=None,
         to_attempt=emission.attempt,
         recorded_at=database_now,
-        context=context,
+        context=emission.pending_event_context(context),
     )
     return values, event

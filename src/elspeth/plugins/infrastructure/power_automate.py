@@ -7,6 +7,7 @@ source applies its ordinary row validation policy.
 
 from __future__ import annotations
 
+import json
 import math
 import re
 from collections.abc import Mapping
@@ -29,14 +30,19 @@ from pydantic import (
 
 from elspeth.contracts.freeze import deep_freeze
 from elspeth.contracts.identifiers import validate_field_names
-from elspeth.contracts.json_parser import check_json_depth, parse_json_strict
+from elspeth.contracts.json_parser import DuplicateJSONKeyError, _reject_duplicate_keys, check_json_depth
 from elspeth.contracts.source_read_verification import MAX_JSON_DEPTH
 from elspeth.core.canonical import canonical_json, stable_hash
+from elspeth.core.secrets import is_deferred_secret_value
 from elspeth.plugins.infrastructure.clients.fingerprinting import is_sensitive_query_param
 from elspeth.plugins.infrastructure.clients.json_utils import contains_non_finite
 from elspeth.plugins.infrastructure.config_base import DataPluginConfig, NormalizedFieldMappingOption, declared_source_schema_field_names
+from elspeth.plugins.infrastructure.sample_connection_options import require_deployment_connection_value
 
 PROTOCOL = "elspeth.power-automate.v1"
+EXAMPLE_READ_TRIGGER_URL = "https://flows.example.org/read"
+EXAMPLE_WRITE_TRIGGER_URL = "https://flow-endpoint.example.org/workflows/example/triggers/manual/paths/invoke"
+SAMPLE_CONNECTION_VALUES = frozenset({EXAMPLE_READ_TRIGGER_URL, EXAMPLE_WRITE_TRIGGER_URL})
 POWER_AUTOMATE_AUDIENCE = "https://service.flow.microsoft.com/"
 POWER_AUTOMATE_SCOPE = "https://service.flow.microsoft.com/.default"
 MAX_URL_BYTES = 16384
@@ -89,6 +95,10 @@ class PowerAutomateProtocolError(ValueError):
     def __init__(self, code: PowerAutomateErrorCode) -> None:
         super().__init__(code)
         self.code = code
+
+
+class PowerAutomateJSONLimitError(PowerAutomateProtocolError):
+    """A local JSON limit with the flow's existing diagnostic code."""
 
 
 def _bounded_identifier(value: object, limit: int) -> str:
@@ -228,7 +238,11 @@ class _PowerAutomateOptions(DataPluginConfig):
         gt=0,
         le=110,
         allow_inf_nan=False,
-        description="Total wall-clock seconds from dispatch for each HTTP exchange, including DNS, connect, TLS, send, headers, body, and every redirect hop; maximum 110 seconds. Rate-limiter waits are bounded separately by the same number of seconds.",
+        description=(
+            "Total seconds per HTTP exchange from dispatch through response decoding (maximum 110). "
+            "DNS lookup and credential acquisition precede dispatch. Local rate-limiter waits are excluded. "
+            "These waits have no time limit unless the operator sets a default or per-service cap."
+        ),
     )
     max_request_body_bytes: PositiveInt = Field(
         default=1048576, description="Maximum UTF-8 byte size of a serialized read, status or write request before dispatch."
@@ -259,11 +273,11 @@ class _PowerAutomateOptions(DataPluginConfig):
 
 
 def _check_json_depth(text: str) -> None:
-    """Resource bound before decoding; JSON grammar remains the shared parser's job."""
+    """Bound nesting before the JSON decoder validates the grammar."""
     try:
         check_json_depth(text, max_depth=MAX_JSON_DEPTH)
     except ValueError:
-        raise PowerAutomateProtocolError("depth_exceeded") from None
+        raise PowerAutomateJSONLimitError("depth_exceeded") from None
 
 
 def _query_has_credentials(value: JsonValue) -> bool:
@@ -392,11 +406,14 @@ def _validate_live_endpoint(auth: PowerAutomateAuth, trigger_url: str | None, al
     if isinstance(auth, PowerAutomateSASAuth):
         if trigger_url is not None:
             raise ValueError("mixed_trigger_url")
-        validate_trigger_url(auth.trigger_url_secret.get_secret_value(), allowed_origin=allowed_origin, sas=True)
+        secret_value = auth.trigger_url_secret.get_secret_value()
+        if not is_deferred_secret_value(secret_value):
+            validate_trigger_url(secret_value, allowed_origin=allowed_origin, sas=True)
     else:
         if trigger_url is None:
             raise ValueError("trigger_url_required")
         validate_trigger_url(trigger_url, allowed_origin=allowed_origin, sas=False)
+        require_deployment_connection_value(trigger_url, field_name="trigger_url", samples=SAMPLE_CONNECTION_VALUES)
 
 
 class PowerAutomateSourceConfig(PowerAutomateSourceOptions[PowerAutomateAuth]):
@@ -465,21 +482,30 @@ class PowerAutomateRejected:
 PowerAutomateEffectResponse = PowerAutomateApplied | PowerAutomateNotApplied | PowerAutomateUnknown | PowerAutomateRejected
 
 
+def _reject_json_constant(_constant: str) -> None:
+    raise PowerAutomateProtocolError("non_finite")
+
+
 def _parse_envelope(body: bytes) -> dict[str, JsonValue]:
     try:
         text = body.decode("utf-8")
     except UnicodeDecodeError:
         raise PowerAutomateProtocolError("invalid_encoding") from None
     _check_json_depth(text)
-    parsed, error = parse_json_strict(text)
-    if error is not None:
-        if error.startswith("Duplicate JSON key:"):
-            raise PowerAutomateProtocolError("duplicate_key")
-        if error.startswith("JSON contains non-finite value:"):
-            raise PowerAutomateProtocolError("non_finite")
-        raise PowerAutomateProtocolError("invalid_json")
+    try:
+        parsed = json.loads(text, object_pairs_hook=_reject_duplicate_keys, parse_constant=_reject_json_constant)
+    except PowerAutomateProtocolError:
+        raise
+    except DuplicateJSONKeyError:
+        raise PowerAutomateJSONLimitError("duplicate_key") from None
+    except json.JSONDecodeError:
+        raise PowerAutomateProtocolError("invalid_json") from None
+    except (ValueError, RecursionError):
+        # The decoder's integer-digit and recursion limits are local policy.
+        raise PowerAutomateJSONLimitError("invalid_json") from None
     if contains_non_finite(parsed):
-        raise PowerAutomateProtocolError("non_finite")
+        # Non-JSON constants were rejected above. This is a numeric overflow.
+        raise PowerAutomateJSONLimitError("non_finite")
     if not isinstance(parsed, dict):
         raise PowerAutomateProtocolError("invalid_envelope")
     if "protocol" not in parsed or parsed["protocol"] != PROTOCOL:

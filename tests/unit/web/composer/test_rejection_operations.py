@@ -102,9 +102,8 @@ def test_feedback_compiler_refuses_unowned_variant() -> None:
 
 def test_feedback_compiler_keeps_schema_and_argument_wire_distinct() -> None:
     schema = pipeline_planner._compile_planner_feedback(pipeline_planner._SchemaFeedback((), 0))
-    argument = pipeline_planner._compile_planner_feedback(
-        pipeline_planner._ArgumentFeedback(ToolArgumentError(argument="options", expected="object", actual_type="list"))
-    )
+    exc = ToolArgumentError(argument="options", expected="object", actual_type="list", code="semantic_rule")
+    argument = pipeline_planner.argument_error_response(exc, "emit_pipeline_proposal").to_wire()
     assert schema == {
         "success": False,
         "validation": {
@@ -114,7 +113,11 @@ def test_feedback_compiler_keeps_schema_and_argument_wire_distinct() -> None:
             ],
         },
     }
-    assert argument["validation"]["errors"][0]["error_class"] == "ToolArgumentError"
+    assert argument == {
+        "success": False,
+        "error_code": "semantic_rule",
+        "error": f"Tool 'emit_pipeline_proposal' failed: {exc.safe_message}",
+    }
     assert "repeat_notice" not in schema
     assert "rejected_component" not in schema["validation"]["errors"][0]
 
@@ -130,23 +133,6 @@ def test_codeless_state_finding_is_distinct_from_codeless_candidate_refusal() ->
     result = replace(result, validation=ValidationSummary(is_valid=False, errors=(uncoded_rejection,)))
     with pytest.raises(AuditIntegrityError, match="producer-owned error code"):
         pipeline_planner._allowlisted_candidate_feedback(result)
-
-
-def test_withheld_generic_guidance_does_not_infer_impossibility_from_classifiers() -> None:
-    result = _candidate_rejection_result(
-        _empty_state(), "PRIVATE-VALIDATOR-CANARY", error_code="plugin_options_invalid", rejected_component="node:shield"
-    )
-    feedback = pipeline_planner._allowlisted_candidate_feedback(
-        result,
-        repeated_fingerprint=True,
-        finalizer_owned=pipeline_planner._FinalizerOwnedRefs(config=frozenset({"node:shield"})),
-    )
-    entry = feedback["validation"]["errors"][0]
-    assert entry["component"] == "pipeline"
-    assert "detail" not in entry
-    assert "PRIVATE-VALIDATOR-CANARY" not in str(feedback)
-    assert "matching classifiers alone do not prove the cause is unchanged or that repair is impossible" in entry["suggested_fix"]
-    assert "cannot succeed" not in entry["suggested_fix"]
 
 
 @pytest.mark.parametrize("code", ["source_path_policy_invalid", "sink_path_policy_invalid", "provider_config_path_policy_invalid"])

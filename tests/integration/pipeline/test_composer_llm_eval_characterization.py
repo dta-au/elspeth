@@ -30,9 +30,9 @@ from sqlalchemy.pool import StaticPool
 from elspeth.contracts.composer_llm_audit import ComposerLLMCallStatus
 from elspeth.contracts.composer_progress import ComposerProgressEvent
 from elspeth.contracts.errors import AuditIntegrityError
-from elspeth.contracts.prompt_guard import PromptGuardContentPart, PromptGuardToolArgumentParts
+from elspeth.contracts.prompt_guard import DetachedPromptGuardEvidence
 from elspeth.contracts.schema_contract import SchemaContract
-from elspeth.contracts.secrets import SecretInventoryItem
+from elspeth.contracts.secrets import AdmittedSecretSite, AdmittedSecretSites, SecretInventoryItem
 from elspeth.core.secrets import SecretResolutionError, resolve_secret_refs
 from elspeth.core.security.secret_loader import EnvSecretLoader
 from elspeth.plugins.transforms.batch_stats import BatchStats
@@ -60,7 +60,7 @@ from elspeth.web.composer.state import (
     SourceSpec,
     ValidationSummary,
 )
-from elspeth.web.composer.tools import ToolResult, execute_tool
+from elspeth.web.composer.tools import ToolResult
 from elspeth.web.config import WebSettings
 from elspeth.web.execution.schemas import ValidationResult
 from elspeth.web.execution.validation import validate_pipeline_for_trained_operator
@@ -77,6 +77,7 @@ from elspeth.web.sessions.telemetry import build_sessions_telemetry, observed_va
 from tests.fixtures.factories import make_context
 from tests.fixtures.identities import grant_test_pipeline_user
 from tests.helpers.session_fences import acquire_compose_context, seed_session_operation_fence
+from tests.helpers.tool_calls import admit_stand_in, execute_tool
 from tests.integration.web.conftest import _make_session
 
 pytestmark = pytest.mark.composer_llm_eval
@@ -145,10 +146,11 @@ class _ReplayLLM:
         *,
         provider_custody: object | None = None,
         credential_state: object | None = None,
-        prompt_guard_trusted_message_indexes: frozenset[int] = frozenset(),
-        prompt_guard_content_parts: tuple[tuple[PromptGuardContentPart, ...] | None, ...] | None = None,
-        prompt_guard_tool_argument_parts: tuple[tuple[PromptGuardToolArgumentParts, ...] | None, ...] | None = None,
+        prompt_guard_evidence: DetachedPromptGuardEvidence,
     ) -> _AdmittedLLMCompletion:
+        return self.next_response()
+
+    def next_response(self) -> _AdmittedLLMCompletion:
         if not self._responses:
             return _make_llm_response(content="Done.")
         return self._responses.pop(0)
@@ -374,7 +376,8 @@ async def _run_owned_replay_for_characterization(
         assert kwargs["model"] == service._model
         primary_calls += 1
         assert primary_calls <= 2, "No extra primary completion is supplied"
-        response = await llm(kwargs["messages"], kwargs["tools"])
+        assert "prompt_guard_evidence" not in kwargs
+        response = llm.next_response()
         calls = [
             {"id": call.id, "type": "function", "function": {"name": call.function.name, "arguments": call.function.arguments}}
             for call in response.tool_batch.calls
@@ -967,9 +970,8 @@ async def test_cl_pp_13_unknown_response_key_redacted_in_persisted_tool_row(
     redaction_telemetry = NoopRedactionTelemetry()
     service._redaction_telemetry = redaction_telemetry  # type: ignore[attr-defined]
 
-    def _return_stray_result(
-        tool_name: str, _arguments: dict[str, Any], state: CompositionState, *_args: Any, **_kwargs: Any
-    ) -> ToolResult:
+    def _return_stray_result(tool_name: str, _arguments: dict[str, Any], state: CompositionState, *_args: Any, **kwargs: Any) -> ToolResult:
+        admit_stand_in(kwargs["admission"])
         if tool_name != "set_metadata":
             raise AssertionError(f"unexpected tool {tool_name!r}")
         return _StrayToolResult(
@@ -1224,7 +1226,7 @@ def test_known_secret_env_marker_cannot_bypass_unavailable_web_secret_contract(
             {"api_key": f"${{{secret_name}}}"},
             resolver,
             EVAL_USER_ID,
-            env_ref_names=frozenset({secret_name}),
+            sites=AdmittedSecretSites((AdmittedSecretSite(("api_key",), secret_name, None, "env", "authored"),)),
         )
 
     assert exc_info.value.missing == [secret_name]

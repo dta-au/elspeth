@@ -213,6 +213,36 @@ def _make_basic_transform_options() -> dict[str, Any]:
     }
 
 
+@respx.mock
+@pytest.mark.parametrize("work_limit", [None, 8])
+def test_web_scrape_markdown_deep_page(mock_ctx: PluginContext, monkeypatch: pytest.MonkeyPatch, work_limit: int | None) -> None:
+    html = "<div>" * 300 + "deep page" + "</div>" * 300
+    respx.get(f"https://{_TEST_IP}:443/deep").respond(200, text=html, headers={"content-type": "text/html"})
+    options = _make_basic_transform_options()
+    options["format"] = "markdown"
+    if work_limit is not None:
+        monkeypatch.setattr("elspeth.plugins.transforms.web_scrape_markdown.MAX_MARKDOWN_WORK", work_limit)
+    transform = WebScrapeTransform(options)
+    transform.on_start(mock_ctx)
+    try:
+        with patch("socket.getaddrinfo", _mock_getaddrinfo()):
+            result = transform.process(make_pipeline_row({"url": "https://example.com/deep"}), mock_ctx)
+    finally:
+        transform.close()
+
+    if work_limit is None:
+        assert result.status == "success" and result.row["response_text"].strip() == "deep page"
+    else:
+        assert result.status == "error" and result.reason is not None
+        assert not result.retryable
+        assert result.reason["reason"] == "content_extraction_failed"
+        assert result.reason["error_type"] == "ValueError"
+        assert (
+            result.reason["error"]
+            == f"Markdown conversion exceeds work limit of {work_limit} characters. Request a smaller page or use text output."
+        )
+
+
 def _make_post_transform(*, format: str = "raw", max_request_body_bytes: int = 1024) -> WebScrapeTransform:
     options = _make_basic_transform_options()
     options["format"] = format
@@ -278,6 +308,7 @@ def test_web_scrape_auth_secret_ref_preflight_and_literal_policy() -> None:
         collect_disallowed_secret_ref_markers,
         redact_secret_refs_for_validation,
     )
+    from elspeth.web.secrets.ref_policy import emitted_option_values_for_secret_placement
 
     options = _make_basic_transform_options()
     options["auth"] = {
@@ -287,7 +318,13 @@ def test_web_scrape_auth_secret_ref_preflight_and_literal_policy() -> None:
     }
     options["http"]["allowed_origins"] = ["https://example.com"]
     assert collect_credential_field_violations(options) == []
-    assert collect_disallowed_secret_ref_markers(options) == []
+    assert (
+        collect_disallowed_secret_ref_markers(
+            options,
+            emitted_option_values=emitted_option_values_for_secret_placement("transform", "web_scrape", options),
+        )
+        == []
+    )
     redacted = redact_secret_refs_for_validation({"options": options})["options"]
     # The redacted secret ref passes the origin binding and reaches the
     # reservation refusal, not a credential or binding diagnostic.
@@ -1467,14 +1504,14 @@ def test_web_scrape_extract_content_exception_returns_error(mock_ctx):
         patch("socket.getaddrinfo", _mock_getaddrinfo()),
         patch(
             "elspeth.plugins.transforms.web_scrape.extract_content",
-            side_effect=RuntimeError("html2text internal error"),
+            side_effect=RuntimeError("markdownify internal error"),
         ),
     ):
         result = transform.process(make_pipeline_row({"url": "https://example.com/bad"}), mock_ctx)
 
     assert result.status == "error"
     assert result.reason["reason"] == "content_extraction_failed"
-    assert "html2text internal error" in result.reason["error"]
+    assert "markdownify internal error" in result.reason["error"]
     assert result.reason["error_type"] == "RuntimeError"
     # The URL is row data: the reason never names it (C3).
     assert "url" not in result.reason
@@ -1485,7 +1522,7 @@ def test_web_scrape_extract_content_exception_returns_error(mock_ctx):
 def test_web_scrape_extract_content_tier3_valueerror_returns_error(mock_ctx):
     """Tier 3 boundary: ValueError from extract_content (wrapping library exceptions) returns error.
 
-    extract_content() catches AttributeError/TypeError from BeautifulSoup/html2text
+    extract_content() catches AttributeError/TypeError from BeautifulSoup/markdownify
     on malformed HTML and re-raises as ValueError. The caller catches ValueError
     and returns TransformResult.error() — pipeline continues, row is quarantined.
     """
@@ -1644,27 +1681,18 @@ def test_http_config_rejects_operator_required_placeholders(field_name: str, val
 
 @pytest.mark.parametrize("field_name", ["abuse_contact", "scraping_reason"])
 def test_http_config_rejects_non_ascii_header_values(field_name: str) -> None:
-    """Wire-visible HTTP identity fields must be ASCII-encodable.
-
-    ``abuse_contact`` and ``scraping_reason`` are sent verbatim as the
-    ``X-Abuse-Contact`` / ``X-Scraping-Reason`` request headers. HTTP header
-    values must be ASCII-encodable; a typographic em dash (U+2014) — exactly
-    what the guided LLM composer routinely emits — otherwise raises
-    ``UnicodeEncodeError`` deep inside the HTTP client mid-request, escaping
-    ``on_error`` row handling and aborting the entire run. Reject it at config
-    validation so it surfaces as a PluginConfigError before any fetch starts.
-    """
     http = {
         "abuse_contact": "ops@somecompany.gov.au",
         "scraping_reason": "User-authorised page colour lookup",
     }
     http[field_name] = "Demo pipeline — fetching own demo pages"
 
-    with pytest.raises(PluginConfigError) as exc_info:
+    with pytest.raises(PluginConfigError, match=field_name) as exc_info:
         WebScrapeTransform(_base_config(http=http))
-    message = str(exc_info.value)
-    assert field_name in message
-    assert "ASCII" in message
+    assert exc_info.value.field == f"http.{field_name}"
+    assert "visible ASCII only, no leading or trailing space" in str(exc_info.value)
+    assert exc_info.value.__cause__ is exc_info.value.__context__ is None
+    assert "Demo pipeline" not in repr(exc_info.value)
 
 
 def test_http_config_extra_field_raises() -> None:
@@ -3033,7 +3061,7 @@ class TestWebScrapeAssistance:
         assert result.composer_hints  # non-empty
         # web_scrape's discovery-time hints document the SSRF guard and the
         # audit recording — those are the load-bearing properties.
-        joined = "\n".join(result.composer_hints)
+        joined = "\n".join(hint.text for hint in result.composer_hints)
         assert "audit" in joined.lower()
 
     def test_assistance_does_not_leak_secret_options(self):
@@ -3101,7 +3129,7 @@ class TestWebScrapeAssistance:
         for fix in result.suggested_fixes:
             _scan(fix)
         for hint in result.composer_hints:
-            _scan(hint)
+            _scan(hint.text)
         for example in result.examples:
             assert isinstance(example, PluginAssistanceExample)
             _scan(example.title)
@@ -3538,7 +3566,9 @@ def test_b3_10_web_scrape_wires_max_body_bytes_into_audited_http_client(mock_ctx
         client = _AuditedHTTPClientFake((response, "https://example.com/ok", mock_ctx.landscape.record_call.return_value))
         client_cls.return_value = client
 
-        transform._fetch_url(safe_request, mock_ctx)
+        from elspeth.plugins.infrastructure.clients.http import ResponseParse
+
+        transform._fetch_url(safe_request, mock_ctx, parse=ResponseParse(transform._admit_content))
 
     assert client_cls.call_args.kwargs["max_response_body_bytes"] == 1234
     assert client.get_ssrf_safe_call_count == 1
@@ -3620,3 +3650,37 @@ def test_b3_10_text_html_passes_content_type_guard(mock_ctx):
 
     assert result.status == "success", f"text/html should succeed, got {result.status!r}: {result.reason}"
     assert result.row["page_fingerprint"] is not None
+
+
+@pytest.mark.parametrize("request_kind", ["get", "query", "post"])
+@pytest.mark.parametrize("usable", [False, True], ids=["refused", "admitted"])
+def test_first_page_audits_media_before_extraction(usable: bool, request_kind: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    import json
+
+    from tests.unit.plugins.clients.test_http import recorded_row
+
+    with recorded_row() as (ctx, factory), patch("socket.getaddrinfo", _mock_getaddrinfo()), respx.mock:
+        monkeypatch.setattr(ctx, "payload_store", _PayloadStoreFake("processed-ref"))
+        monkeypatch.setattr(ctx, "rate_limit_registry", _RateLimitRegistryFake())
+        options = _make_basic_transform_options()
+        if request_kind == "query":
+            options["query"] = {"page": "1"}
+        transform = _make_post_transform() if request_kind == "post" else WebScrapeTransform(options)
+        route = respx.post if request_kind == "post" else respx.get
+        route(host=_TEST_IP, path="/page").respond(
+            200, content=b"<main>Example page</main>", headers={"content-type": "text/html" if usable else "application/octet-stream"}
+        )
+        transform.on_start(ctx)
+        try:
+            result = transform.process(make_pipeline_row({"url": "https://example.com/page", "query_body": {"a": 1}}), ctx)
+        finally:
+            transform.close()
+        [call] = factory.execution.get_all_calls_for_run(ctx.run_id)
+        if usable:
+            assert call.status is CallStatus.SUCCESS
+            assert result.row is not None and result.row["response_text"] == "<main>Example page</main>"
+        else:
+            assert result.status == "error" and result.row is None
+            assert call.status is CallStatus.ERROR and call.error_json is not None
+            error = json.loads(call.error_json)
+            assert (error["type"], error["reason"]) == ("ResponseRefusedError", "content_type_not_allowed")

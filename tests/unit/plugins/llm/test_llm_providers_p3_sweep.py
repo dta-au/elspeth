@@ -11,7 +11,8 @@ import httpx
 import pytest
 
 from elspeth.contracts.chat_parts import ChatMessage
-from elspeth.plugins.infrastructure.clients.llm import ContentPolicyError, LLMClientError, NetworkError, UnsupportedResponseError
+from elspeth.contracts.malformed_response import MalformedResponseError, MalformedResponseReason
+from elspeth.plugins.infrastructure.clients.llm import ContentPolicyError, LLMClientError, MalformedGenerationError, NetworkError
 from elspeth.plugins.llm.config_validation import normalize_openrouter_base_url, validate_openrouter_base_url
 from elspeth.plugins.sources.llm.config import (
     AzureOpenAILLMSourceConfig,
@@ -73,7 +74,7 @@ class TestGatewayRequiredUsageFailsClosed:
         response = _gateway_response(_completion_with_usage(usage))
         raised = _raised_by(lambda: _validate_gateway_success_response(response, usage_required=True))
         assert isinstance(raised, LLMClientError), f"malformed usage {usage!r} was accepted: {raised!r}"
-        assert raised.retryable is False
+        assert isinstance(raised, MalformedGenerationError) and raised.retryable
         assert "usage" in str(raised)
 
     def test_well_formed_usage_is_accepted_when_required(self) -> None:
@@ -116,8 +117,8 @@ class TestReadyzPayloadTyping:
     )
     def test_non_str_capability_element_raises_typed_error(self, capabilities: list[object]) -> None:
         raised = _raised_by(lambda: _validate_readyz(_readyz_response(capabilities=capabilities)))
-        assert isinstance(raised, LLMClientError), f"capabilities {capabilities!r} produced {raised!r}"
-        assert raised.retryable is False
+        assert isinstance(raised, MalformedResponseError), f"capabilities {capabilities!r} produced {raised!r}"
+        assert raised.reason is MalformedResponseReason.READINESS_DOCUMENT
 
     @pytest.mark.parametrize(
         "contract_major",
@@ -129,8 +130,8 @@ class TestReadyzPayloadTyping:
     )
     def test_non_int_contract_major_is_rejected(self, contract_major: object) -> None:
         raised = _raised_by(lambda: _validate_readyz(_readyz_response(contract_major=contract_major)))
-        assert isinstance(raised, LLMClientError), f"contract_major {contract_major!r} produced {raised!r}"
-        assert raised.retryable is False
+        assert isinstance(raised, MalformedResponseError), f"contract_major {contract_major!r} produced {raised!r}"
+        assert raised.reason is MalformedResponseReason.READINESS_DOCUMENT
 
     def test_well_formed_readyz_document_is_accepted(self) -> None:
         identity = _validate_readyz(_readyz_response())
@@ -213,7 +214,7 @@ class TestBedrockPreflightRequiresUsableCompletion:
                 )
             )
         assert isinstance(raised, LLMClientError), f"preflight accepted content={content!r} finish_reason={finish_reason!r}"
-        assert raised.retryable is False
+        assert raised.retryable is (finish_reason in ("stop", "tool_calls"))
         assert content.strip() == "" or content not in str(raised)
 
     def test_usable_preflight_completion_is_readiness(self) -> None:
@@ -263,8 +264,8 @@ class TestAzureEmptyContentClassification:
         raised = _azure_empty_completion_error(content, finish_reason)
         assert isinstance(raised, LLMClientError), f"expected an LLMClientError, got {raised!r}"
         assert not isinstance(raised, ContentPolicyError), f"finish_reason={finish_reason!r} was labelled content_policy"
-        assert raised.category == "client"
-        assert raised.retryable is False
+        assert raised.category == ("client" if finish_reason == "length" else "response_processing")
+        assert raised.retryable is (finish_reason != "length")
 
     def test_budget_exhaustion_names_the_output_token_budget(self) -> None:
         raised = _azure_empty_completion_error("", "length")
@@ -277,7 +278,7 @@ class TestAzureEmptyContentClassification:
 
     def test_tool_calls_stays_unsupported_response(self) -> None:
         raised = _azure_empty_completion_error("", "tool_calls")
-        assert type(raised) is UnsupportedResponseError
+        assert type(raised) is MalformedGenerationError
         assert "tool_calls" in str(raised)
 
 

@@ -299,3 +299,5 @@ sinks:
         mode: observed
 landscape:
   url: sqlite:///examples/schema_contracts_llm_assessment/runs/audit.db
+payload_store:
+  base_path: examples/schema_contracts_llm_assessment/runs/payloads

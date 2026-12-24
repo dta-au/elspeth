@@ -1,19 +1,29 @@
 from __future__ import annotations
 
+from collections.abc import Callable, Iterator
+from contextlib import closing
+from functools import partial
+from pathlib import Path
+
 import pytest
 from sqlalchemy import select
 
-from elspeth.contracts import CallStatus, CallType, FrameworkBugError, NodeType
-from elspeth.contracts.call_data import RawCallPayload
+from elspeth.contracts import Call, CallStatus, CallType, FrameworkBugError, NodeStateOpen, NodeType
+from elspeth.contracts.call_data import HTTPCallError, LLMCallError, RawCallPayload
 from elspeth.contracts.coordination import WorkerMembershipToken
-from elspeth.contracts.errors import AuditIntegrityError, SchedulerLeaseLostError
+from elspeth.contracts.errors import AuditIntegrityError, LimiterWaitExceeded, SchedulerLeaseLostError
+from elspeth.contracts.http_header_values import InvalidHTTPHeaderValue
+from elspeth.contracts.payload_store import EphemeralPayloadStore
 from elspeth.contracts.payload_store import IntegrityError as PayloadIntegrityError
+from elspeth.contracts.row_data import CallDataResult, CallDataState
 from elspeth.contracts.scheduler import TokenWorkItem
-from elspeth.core.canonical import stable_hash
+from elspeth.contracts.sink_effect_timing import MemberCallTiming
+from elspeth.contracts.token_usage import TokenUsage
+from elspeth.core.canonical import canonical_json, stable_hash
 from elspeth.core.landscape import LandscapeDB
 from elspeth.core.landscape.factory import RecorderFactory
-from elspeth.core.landscape.row_data import CallDataResult, CallDataState
 from elspeth.core.landscape.schema import calls_table, operations_table, run_workers_table, token_work_items_table
+from elspeth.core.payload_ledger.runtime import RunPayloadStore
 from tests.fixtures.landscape import (
     claim_test_work_item,
     leader_coordination_token,
@@ -22,6 +32,7 @@ from tests.fixtures.landscape import (
     make_recorder_with_run,
     register_test_node,
 )
+from tests.fixtures.run_payload_admission import active_run_payload
 from tests.fixtures.stores import MockPayloadStore
 from tests.helpers.state_engine import StateEngineImage, capture_state_engine_image
 
@@ -38,7 +49,7 @@ def _claim_state(factory: RecorderFactory, state_id: str, *, member_token: Worke
     )
 
 
-class _IntegrityFailingPayloadStore:
+class _IntegrityFailingPayloadStore(EphemeralPayloadStore):
     def __init__(self, content_ref: str, retrieve_error: Exception) -> None:
         self.content_ref = content_ref
         self.retrieve_error = retrieve_error
@@ -115,6 +126,269 @@ def _setup_with_operation(
     db, factory, state_id = _setup(run_id=run_id)
     op = factory.execution.begin_operation("source-0", "source_load", coordination_token=leader_coordination_token(factory, run_id))
     return db, factory, state_id, op.operation_id
+
+
+type _CallAccess = tuple[LandscapeDB, Callable[..., Call], Callable[[], list[Call]]]
+
+
+@pytest.fixture(params=["state", "operation"])
+def limiter_calls(request: pytest.FixtureRequest) -> Iterator[_CallAccess]:
+    """Use the real writers, claims and loaders for both parent types."""
+    db, factory, state_id, operation_id = _setup_with_operation()
+    with closing(db):
+        leader = leader_coordination_token(factory, "run-1")
+        if request.param == "state":
+            record = partial(
+                factory.execution.record_call,
+                state_id=state_id,
+                call_index=0,
+                member_token=leader.membership,
+                work_item=_claim_state(factory, state_id, member_token=leader.membership),
+            )
+            read = partial(factory.query.get_calls, state_id)
+        else:
+            record = partial(factory.execution.record_operation_call, operation_id=operation_id, coordination_token=leader)
+            read = partial(factory.execution.get_operation_calls, operation_id)
+        yield db, partial(record, request_data=RawCallPayload({"model": "test"}), status=CallStatus.ERROR), read
+
+
+@pytest.mark.parametrize("call_type", [CallType.HTTP, CallType.HTTP_REDIRECT, CallType.LLM])
+@pytest.mark.parametrize("wait", [None, 125.0])
+def test_header_refusal_retains_only_measured_wait(limiter_calls: _CallAccess, call_type: CallType, wait: float | None) -> None:
+    db, record, read = limiter_calls
+    error = (
+        LLMCallError.invalid_header()
+        if call_type is CallType.LLM
+        else HTTPCallError(type=InvalidHTTPHeaderValue.code, message=InvalidHTTPHeaderValue.message, request_sent=False)
+    )
+    call = record(call_type=call_type, error=error, limiter_wait_ms=wait)
+    [loaded] = read()
+    assert loaded.latency_ms is None
+    assert loaded.limiter_wait_ms == wait
+    assert loaded.error_json == canonical_json(error.to_dict())
+    with db.write_connection() as conn:
+        conn.execute(calls_table.update().where(calls_table.c.call_id == call.call_id).values(latency_ms=0.0))
+    with pytest.raises(AuditIntegrityError, match="header refusal"):
+        read()
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"latency_ms": 0.0},
+        {"response_ref": "response"},
+        {"response_data": RawCallPayload({})},
+        {"token_usage": TokenUsage(prompt_tokens=0)},
+        {"call_type": CallType.HTTP},
+        {"status": CallStatus.SUCCESS},
+        {"error": RawCallPayload({**LLMCallError.invalid_header().to_dict(), "request_sent": 0})},
+        {"error": RawCallPayload({**LLMCallError.invalid_header().to_dict(), "retryable": 0})},
+    ],
+)
+def test_inconsistent_header_refusal_never_inserted(limiter_calls: _CallAccess, change: dict[str, object]) -> None:
+    db, record, _ = limiter_calls
+    kwargs = {"call_type": CallType.LLM, "error": LLMCallError.invalid_header(), **change}
+    with pytest.raises(AuditIntegrityError, match="header refusal"):
+        record(**kwargs)
+    with db.read_only_connection() as conn:
+        assert conn.execute(select(calls_table.c.call_id)).all() == []
+
+
+@pytest.mark.parametrize("defect", [None, "no_latency", "usage", "response", "wrong_type", "wrong_leaf", "no_prior_attempt"])
+def test_header_refusal_after_throttling_requires_prior_provider_evidence(limiter_calls: _CallAccess, defect: str | None) -> None:
+    db, record, read = limiter_calls
+    error = {
+        "type": "HeaderRetryNotSent",
+        "request_sent": True,
+        "prior_statuses": [] if defect == "no_prior_attempt" else [429, 503],
+        "retry": HTTPCallError.interrupted_before_send().to_dict() if defect == "wrong_leaf" else HTTPCallError.invalid_header().to_dict(),
+    }
+    write = partial(
+        record,
+        call_type=CallType.LLM if defect in ("usage", "wrong_type") else CallType.HTTP,
+        error=RawCallPayload(error),
+        latency_ms=None if defect == "no_latency" else 75.0,
+        limiter_wait_ms=None,
+        response_ref="response" if defect == "response" else None,
+        token_usage=TokenUsage(prompt_tokens=1) if defect == "usage" else TokenUsage(),
+    )
+    if defect is None:
+        write()
+        [loaded] = read()
+        assert (loaded.latency_ms, loaded.limiter_wait_ms) == (75.0, None)
+        assert loaded.error_json == canonical_json(error)
+    else:
+        with pytest.raises(AuditIntegrityError):
+            write()
+        with db.read_only_connection() as conn:
+            assert conn.execute(select(calls_table.c.call_id)).all() == []
+
+
+class TestCallLimiterOutcome:
+    @pytest.mark.parametrize(
+        "defect",
+        [
+            "missing_wait",
+            "zero_latency",
+            "reported_zero",
+            "aggregate_usage",
+            "response_data",
+            "response_ref",
+            "success",
+            "http_shape",
+            "wrong_type",
+            "interrupted_wait",
+            "interrupted_usage",
+            "interrupted_flag",
+            "interrupted_sent_flag",
+        ],
+    )
+    def test_inconsistent_outcome_rejected_before_insert(self, limiter_calls: _CallAccess, defect: str) -> None:
+        db, record, _ = limiter_calls
+        refusal = LimiterWaitExceeded("provider", 0.125)
+        error = LLMCallError.from_limiter_refusal(refusal)
+        changes: dict[str, object] = {
+            "missing_wait": {"limiter_wait_ms": None},
+            "zero_latency": {"latency_ms": 0.0},
+            "reported_zero": {"token_usage": TokenUsage(prompt_tokens=0)},
+            "aggregate_usage": {"token_usage": TokenUsage(reported_total=1)},
+            "response_data": {"response_data": RawCallPayload({"choices": []})},
+            "response_ref": {"response_ref": "response"},
+            "success": {"status": CallStatus.SUCCESS},
+            "http_shape": {"error": HTTPCallError.from_limiter_refusal(refusal)},
+            "wrong_type": {"call_type": CallType.SQL, "error": HTTPCallError.from_limiter_refusal(refusal)},
+            "interrupted_wait": {"error": LLMCallError.interrupted_before_send(), "limiter_wait_ms": None},
+            "interrupted_usage": {"error": LLMCallError.interrupted_before_send(), "token_usage": TokenUsage(reasoning_tokens=0)},
+            "interrupted_flag": {"error": RawCallPayload({**LLMCallError.interrupted_before_send().to_dict(), "retryable": 0})},
+            "interrupted_sent_flag": {"error": RawCallPayload({**LLMCallError.interrupted_before_send().to_dict(), "request_sent": 0})},
+        }[defect]
+        kwargs = {"call_type": CallType.LLM, "error": error, "limiter_wait_ms": 0.0, **changes}
+        with pytest.raises(AuditIntegrityError, match="limiter"):
+            record(**kwargs)
+        # Read SQL directly to distinguish rejection before insert from a
+        # returned Call enforcing its invariant after the transaction committed.
+        with db.read_only_connection() as conn:
+            assert conn.execute(select(calls_table.c.call_id)).all() == []
+
+    @pytest.mark.parametrize(
+        ("field", "value"),
+        [
+            ("limiter_wait_ms", None),
+            ("latency_ms", 0.0),
+            ("prompt_tokens", 0),
+            ("completion_tokens", 0),
+            ("reasoning_tokens", 0),
+            ("cached_prompt_tokens", 0),
+            ("returned_model", "observed"),
+            ("response_ref", "response"),
+            ("response_hash", "a" * 64),
+            ("status", CallStatus.SUCCESS),
+            ("error_json", canonical_json(HTTPCallError.from_limiter_refusal(LimiterWaitExceeded("provider", 0.125)).to_dict())),
+        ],
+    )
+    def test_corrupt_stored_refusal_rejected_on_load(self, limiter_calls: _CallAccess, field: str, value: object) -> None:
+        db, record, read = limiter_calls
+        call = record(
+            call_type=CallType.LLM,
+            error=LLMCallError.from_limiter_refusal(LimiterWaitExceeded("provider", 0.125)),
+            limiter_wait_ms=0.0,
+        )
+        [loaded] = read()
+        assert (loaded.limiter_wait_ms, loaded.latency_ms) == (0.0, None)
+        with db.write_connection() as conn:
+            conn.execute(calls_table.update().where(calls_table.c.call_id == call.call_id).values({field: value}))
+        with pytest.raises(AuditIntegrityError, match="limiter"):
+            read()
+
+    @pytest.mark.parametrize("error_json", ['{"type":"LimiterWaitExceeded","type":"other"}', "[]", "{"])
+    def test_malformed_stored_error_cannot_hide_refusal(self, limiter_calls: _CallAccess, error_json: str) -> None:
+        db, record, read = limiter_calls
+        call = record(
+            call_type=CallType.HTTP,
+            error=HTTPCallError.from_limiter_refusal(LimiterWaitExceeded("provider", 0.125)),
+            limiter_wait_ms=0.0,
+        )
+        with db.write_connection() as conn:
+            conn.execute(calls_table.update().where(calls_table.c.call_id == call.call_id).values(error_json=error_json))
+        with pytest.raises(AuditIntegrityError, match="Stored call error evidence"):
+            read()
+
+    @pytest.mark.parametrize(
+        ("call_type", "error"),
+        [
+            (CallType.HTTP, HTTPCallError.interrupted_before_send()),
+            (CallType.HTTP_REDIRECT, HTTPCallError.interrupted_before_send()),
+            (CallType.HTTP_REDIRECT, HTTPCallError.from_limiter_refusal(LimiterWaitExceeded("provider", 0.125))),
+        ],
+    )
+    def test_unsent_http_cannot_retain_response(self, limiter_calls: _CallAccess, call_type: CallType, error: HTTPCallError) -> None:
+        db, record, read = limiter_calls
+        write = partial(record, call_type=call_type, error=error, limiter_wait_ms=0.0)
+        with pytest.raises(AuditIntegrityError, match="limiter"):
+            write(response_data=RawCallPayload({"status_code": 200}))
+        with db.read_only_connection() as conn:
+            assert conn.execute(select(calls_table.c.call_id)).all() == []
+        call = write()
+        with db.write_connection() as conn:
+            conn.execute(calls_table.update().where(calls_table.c.call_id == call.call_id).values(response_ref="response"))
+        with pytest.raises(AuditIntegrityError, match="limiter"):
+            read()
+
+    @pytest.mark.parametrize("call_type", [CallType.LLM, CallType.HTTP, CallType.HTTP_REDIRECT])
+    @pytest.mark.parametrize("interrupted", [False, True])
+    def test_zero_wait_no_send_round_trip(self, limiter_calls: _CallAccess, call_type: CallType, interrupted: bool) -> None:
+        _, record, read = limiter_calls
+        error_type = LLMCallError if call_type is CallType.LLM else HTTPCallError
+        error = (
+            error_type.interrupted_before_send() if interrupted else error_type.from_limiter_refusal(LimiterWaitExceeded("provider", 0.125))
+        )
+        call = record(call_type=call_type, error=error, limiter_wait_ms=0.0)
+        [loaded] = read()
+        assert loaded.error_json == call.error_json == canonical_json(error.to_dict())
+        assert (loaded.limiter_wait_ms, loaded.latency_ms) == (0.0, None)
+
+    def test_textract_local_zero_attempt_metadata_is_retained(self, limiter_calls: _CallAccess) -> None:
+        _, record, read = limiter_calls
+        metadata = RawCallPayload({"operation": "start_document_analysis", "status": "rate_limiter_refusal", "attempts": 0})
+        record(
+            call_type=CallType.HTTP,
+            error=HTTPCallError.from_limiter_refusal(LimiterWaitExceeded("textract", 0.125)),
+            limiter_wait_ms=125.0,
+            response_data=metadata,
+        )
+        [loaded] = read()
+        assert loaded.response_hash == stable_hash(metadata.to_dict())
+        assert (loaded.limiter_wait_ms, loaded.latency_ms) == (125.0, None)
+
+    def test_interrupted_send_is_a_provider_attempt(self, limiter_calls: _CallAccess) -> None:
+        _, record, read = limiter_calls
+        error = HTTPCallError(type="InterruptedError", message="Redirect interrupted", status_code=302, request_sent=True)
+        record(call_type=CallType.HTTP, error=error, latency_ms=32.0)
+        [loaded] = read()
+        assert (loaded.limiter_wait_ms, loaded.latency_ms) == (None, 32.0)
+
+    @pytest.mark.parametrize("defect", [None, "latency", "wait", "statuses"])
+    def test_prior_provider_attempts_require_both_measurements(self, limiter_calls: _CallAccess, defect: str | None) -> None:
+        _, record, read = limiter_calls
+        measured = MemberCallTiming(latency_ms=75.0, limiter_wait_ms=125.0, statuses=(429,))
+        error = measured.admission_failure(LimiterWaitExceeded("dataverse", 0.125))
+        if defect == "statuses":
+            error["prior_statuses"] = []
+        write = partial(
+            record,
+            call_type=CallType.HTTP,
+            error=RawCallPayload(error),
+            latency_ms=None if defect == "latency" else measured.latency_ms,
+            limiter_wait_ms=None if defect == "wait" else measured.limiter_wait_ms,
+        )
+        if defect is None:
+            write()
+            [loaded] = read()
+            assert (loaded.limiter_wait_ms, loaded.latency_ms) == (125.0, 75.0)
+        else:
+            with pytest.raises(AuditIntegrityError):
+                write()
+            assert read() == []
 
 
 class TestAllocateCallIndex:
@@ -755,9 +1029,9 @@ class TestCompleteOperation:
     def test_raises_framework_bug_error_for_nonexistent_operation(self):
         _db, factory, _state_id = _setup()
 
-        with pytest.raises(FrameworkBugError):
+        with pytest.raises(FrameworkBugError, match="non-existent"):
             factory.execution.complete_operation(
-                "nonexistent-op-id", "completed", coordination_token=leader_coordination_token(factory, "run-1")
+                "nonexistent-op-id", "completed", duration_ms=10, coordination_token=leader_coordination_token(factory, "run-1")
             )
 
     def test_raises_framework_bug_error_for_double_complete(self):
@@ -771,14 +1045,11 @@ class TestCompleteOperation:
                 op_id, "completed", duration_ms=20, coordination_token=leader_coordination_token(factory, "run-1")
             )
 
-    def test_no_orphaned_payload_on_double_complete(self, tmp_path):
+    def test_no_orphaned_payload_on_double_complete(self, tmp_path: Path) -> None:
         """Payload must not be stored when operation is already completed."""
-        from elspeth.core.payload_store import FilesystemPayloadStore
-
         db = make_landscape_db()
-        store = FilesystemPayloadStore(tmp_path / "payloads")
+        store = active_run_payload(db, tmp_path / "payloads", "run-1")
         factory = RecorderFactory(db, payload_store=store)
-        factory.run_lifecycle.begin_run(config={}, canonical_version="v1", run_id="run-1")
         register_test_node(factory.data_flow, "run-1", "source-0", node_type=NodeType.SOURCE, plugin_name="csv")
         op = factory.execution.begin_operation("source-0", "source_load", coordination_token=leader_coordination_token(factory, "run-1"))
 
@@ -787,12 +1058,10 @@ class TestCompleteOperation:
             op.operation_id, "completed", duration_ms=10, coordination_token=leader_coordination_token(factory, "run-1")
         )
 
-        # Count payload files before the duplicate attempt
-        blobs_before = list(tmp_path.joinpath("payloads").rglob("*"))
-        blobs_before = [p for p in blobs_before if p.is_file()]
+        blobs_before = {p for p in (tmp_path / "payloads").rglob("*") if p.is_file()}
 
         # Second completion with output_data must fail without storing a blob
-        with pytest.raises(FrameworkBugError):
+        with pytest.raises(FrameworkBugError, match="already-completed"):
             factory.execution.complete_operation(
                 op.operation_id,
                 "completed",
@@ -801,39 +1070,31 @@ class TestCompleteOperation:
                 coordination_token=leader_coordination_token(factory, "run-1"),
             )
 
-        blobs_after = list(tmp_path.joinpath("payloads").rglob("*"))
-        blobs_after = [p for p in blobs_after if p.is_file()]
+        assert {p for p in (tmp_path / "payloads").rglob("*") if p.is_file()} == blobs_before
 
-        assert len(blobs_after) == len(blobs_before), (
-            f"Orphaned payload blob created on duplicate completion: {len(blobs_after) - len(blobs_before)} new blob(s)"
-        )
-
-    def test_no_orphaned_payload_on_nonexistent_operation(self, tmp_path):
+    def test_no_orphaned_payload_on_nonexistent_operation(self, tmp_path: Path) -> None:
         """Payload must not be stored when operation_id is invalid."""
-        from elspeth.core.payload_store import FilesystemPayloadStore
-
         db = make_landscape_db()
-        store = FilesystemPayloadStore(tmp_path / "payloads")
+        store = active_run_payload(db, tmp_path / "payloads", "run-1")
         factory = RecorderFactory(db, payload_store=store)
-        factory.run_lifecycle.begin_run(config={}, canonical_version="v1", run_id="run-1")
+        blobs_before = {p for p in (tmp_path / "payloads").rglob("*") if p.is_file()}
 
-        with pytest.raises(FrameworkBugError):
+        with pytest.raises(FrameworkBugError, match="non-existent"):
             factory.execution.complete_operation(
-                "nonexistent-op", "completed", output_data={"leaked": True}, coordination_token=leader_coordination_token(factory, "run-1")
+                "nonexistent-op",
+                "completed",
+                output_data={"leaked": True},
+                duration_ms=10,
+                coordination_token=leader_coordination_token(factory, "run-1"),
             )
 
-        blobs = list(tmp_path.joinpath("payloads").rglob("*"))
-        blobs = [p for p in blobs if p.is_file()]
-        assert len(blobs) == 0, f"Orphaned payload blob created for nonexistent operation: {len(blobs)} blob(s)"
+        assert {p for p in (tmp_path / "payloads").rglob("*") if p.is_file()} == blobs_before
 
-    def test_output_data_ref_set_with_payload_store(self, tmp_path):
+    def test_output_data_ref_set_with_payload_store(self, tmp_path: Path) -> None:
         """When payload store is configured, output_data_ref must be set on success."""
-        from elspeth.core.payload_store import FilesystemPayloadStore
-
         db = make_landscape_db()
-        store = FilesystemPayloadStore(tmp_path / "payloads")
+        store = active_run_payload(db, tmp_path / "payloads", "run-1")
         factory = RecorderFactory(db, payload_store=store)
-        factory.run_lifecycle.begin_run(config={}, canonical_version="v1", run_id="run-1")
         register_test_node(factory.data_flow, "run-1", "source-0", node_type=NodeType.SOURCE, plugin_name="csv")
         op = factory.execution.begin_operation("source-0", "source_load", coordination_token=leader_coordination_token(factory, "run-1"))
 
@@ -850,13 +1111,10 @@ class TestCompleteOperation:
         assert completed.output_data_ref is not None, "output_data_ref should be set when payload store is configured"
         assert completed.output_data_hash == stable_hash({"rows_loaded": 42}), "output_data_hash should be set alongside ref"
 
-    def test_empty_output_data_ref_set_with_payload_store(self, tmp_path):
-        from elspeth.core.payload_store import FilesystemPayloadStore
-
+    def test_empty_output_data_ref_set_with_payload_store(self, tmp_path: Path) -> None:
         db = make_landscape_db()
-        store = FilesystemPayloadStore(tmp_path / "payloads")
+        store = active_run_payload(db, tmp_path / "payloads", "run-1")
         factory = RecorderFactory(db, payload_store=store)
-        factory.run_lifecycle.begin_run(config={}, canonical_version="v1", run_id="run-1")
         register_test_node(factory.data_flow, "run-1", "source-0", node_type=NodeType.SOURCE, plugin_name="csv")
         op = factory.execution.begin_operation("source-0", "source_load", coordination_token=leader_coordination_token(factory, "run-1"))
 
@@ -1271,6 +1529,53 @@ class TestFindCallByRequestHash:
         assert found_0.call_id != found_1.call_id
 
 
+@pytest.fixture
+def stored_call_parent(tmp_path: Path) -> Iterator[tuple[RecorderFactory, RunPayloadStore, NodeStateOpen]]:
+    """Use the real RUN holder for payloads written and read by the call repository."""
+    from elspeth.contracts.schema_contract import PipelineRow, SchemaContract
+    from elspeth.core.dag import ExecutionGraph
+    from elspeth.core.landscape.scheduler.payload_codec import serialize_row_payload
+    from elspeth.core.payload_ledger.dependencies import PayloadDependencyPlan
+
+    graph = ExecutionGraph()
+    graph.add_node("source-0", node_type=NodeType.SOURCE, plugin_name="csv")
+    graph.add_node("transform-1", node_type=NodeType.TRANSFORM, plugin_name="transform")
+    graph.add_edge("source-0", "transform-1", label="continue")
+    with LandscapeDB.from_url(f"sqlite:///{tmp_path / 'calls.db'}") as db:
+        initial = active_run_payload(db, tmp_path / "payloads", "run-1")
+        token = initial.authority.token
+        assert token is not None
+        store = RunPayloadStore.resume(db, binding=initial.binding, token=token, dependencies=PayloadDependencyPlan.from_graph(graph))
+        setup = RecorderFactory(db, payload_store=store)
+        register_test_node(setup.data_flow, "run-1", "source-0", node_type=NodeType.SOURCE, plugin_name="csv")
+        register_test_node(setup.data_flow, "run-1", "transform-1", plugin_name="transform")
+        setup.data_flow.create_row_with_token(
+            "source-0",
+            0,
+            {"name": "test"},
+            row_id="row-1",
+            source_row_index=0,
+            ingest_sequence=0,
+            coordination_token=token,
+            token_id="tok-1",
+        )
+        setup.scheduler.enqueue_ready_claimed(
+            member_token=token.membership,
+            token_id="tok-1",
+            row_id="row-1",
+            node_id="transform-1",
+            step_index=0,
+            ingest_sequence=0,
+            row_payload_json=serialize_row_payload(PipelineRow({"name": "test"}, SchemaContract(mode="OBSERVED", fields=(), locked=True))),
+            lease_owner=token.worker_id,
+            lease_seconds=300,
+        )
+        state = setup.execution.begin_node_state(
+            "tok-1", "transform-1", 0, {"name": "test"}, state_id="state-1", member_token=token.membership
+        )
+        yield setup, store, state
+
+
 class TestGetCallResponseData:
     """Tests for retrieving response data from the payload store."""
 
@@ -1420,37 +1725,11 @@ class TestGetCallResponseData:
         assert result.state == CallDataState.NEVER_STORED
         assert result.data is None
 
-    def test_raises_on_non_dict_response_payload(self, tmp_path):
+    def test_raises_on_non_dict_response_payload(self, stored_call_parent):
         """Bug gxan: non-dict JSON must raise AuditIntegrityError."""
         import json
 
-        from elspeth.contracts.errors import AuditIntegrityError
-        from elspeth.core.payload_store import FilesystemPayloadStore
-
-        db = make_landscape_db()
-        store = FilesystemPayloadStore(tmp_path / "payloads")
-        factory = RecorderFactory(db, payload_store=store)
-        factory.run_lifecycle.begin_run(config={}, canonical_version="v1", run_id="run-1")
-        register_test_node(factory.data_flow, "run-1", "source-0", node_type=NodeType.SOURCE, plugin_name="csv")
-        register_test_node(factory.data_flow, "run-1", "transform-1", plugin_name="transform")
-        factory.data_flow.create_row_with_token(
-            "source-0",
-            0,
-            {"name": "test"},
-            row_id="row-1",
-            source_row_index=0,
-            ingest_sequence=0,
-            coordination_token=leader_coordination_token(factory, "run-1"),
-            token_id="tok-1",
-        )
-        state = factory.execution.begin_node_state(
-            "tok-1",
-            "transform-1",
-            0,
-            {"name": "test"},
-            state_id="state-1",
-            member_token=leader_coordination_token(factory, "run-1").membership,
-        )
+        factory, store, state = stored_call_parent
 
         # Store a JSON array (not a dict) as the response payload
         list_payload = json.dumps([1, 2, 3]).encode("utf-8")
@@ -1476,33 +1755,8 @@ class TestGetCallResponseData:
         with pytest.raises(AuditIntegrityError, match="expected JSON object"):
             factory.execution.get_call_response_data(call.call_id)
 
-    def test_raises_when_response_payload_ref_hash_mismatches_audit_row(self, tmp_path):
-        from elspeth.core.payload_store import FilesystemPayloadStore
-
-        db = make_landscape_db()
-        store = FilesystemPayloadStore(tmp_path / "payloads")
-        factory = RecorderFactory(db, payload_store=store)
-        factory.run_lifecycle.begin_run(config={}, canonical_version="v1", run_id="run-1")
-        register_test_node(factory.data_flow, "run-1", "source-0", node_type=NodeType.SOURCE, plugin_name="csv")
-        register_test_node(factory.data_flow, "run-1", "transform-1", plugin_name="transform")
-        factory.data_flow.create_row_with_token(
-            "source-0",
-            0,
-            {"name": "test"},
-            row_id="row-1",
-            source_row_index=0,
-            ingest_sequence=0,
-            coordination_token=leader_coordination_token(factory, "run-1"),
-            token_id="tok-1",
-        )
-        state = factory.execution.begin_node_state(
-            "tok-1",
-            "transform-1",
-            0,
-            {"name": "test"},
-            state_id="state-1",
-            member_token=leader_coordination_token(factory, "run-1").membership,
-        )
+    def test_raises_when_response_payload_ref_hash_mismatches_audit_row(self, stored_call_parent):
+        factory, store, state = stored_call_parent
 
         forged_response_ref = store.store(b'{"text":"forged"}')
 
@@ -1527,33 +1781,8 @@ class TestGetCallResponseData:
         with pytest.raises(AuditIntegrityError, match="response payload hash mismatch"):
             factory.execution.get_call_response_data(call.call_id)
 
-    def test_raises_audit_integrity_for_non_finite_response_payload(self, tmp_path):
-        from elspeth.core.payload_store import FilesystemPayloadStore
-
-        db = make_landscape_db()
-        store = FilesystemPayloadStore(tmp_path / "payloads")
-        factory = RecorderFactory(db, payload_store=store)
-        factory.run_lifecycle.begin_run(config={}, canonical_version="v1", run_id="run-1")
-        register_test_node(factory.data_flow, "run-1", "source-0", node_type=NodeType.SOURCE, plugin_name="csv")
-        register_test_node(factory.data_flow, "run-1", "transform-1", plugin_name="transform")
-        factory.data_flow.create_row_with_token(
-            "source-0",
-            0,
-            {"name": "test"},
-            row_id="row-1",
-            source_row_index=0,
-            ingest_sequence=0,
-            coordination_token=leader_coordination_token(factory, "run-1"),
-            token_id="tok-1",
-        )
-        state = factory.execution.begin_node_state(
-            "tok-1",
-            "transform-1",
-            0,
-            {"name": "test"},
-            state_id="state-1",
-            member_token=leader_coordination_token(factory, "run-1").membership,
-        )
+    def test_raises_audit_integrity_for_non_finite_response_payload(self, stored_call_parent):
+        factory, store, state = stored_call_parent
 
         non_finite_response_ref = store.store(b'{"text": NaN}')
 
@@ -1577,33 +1806,8 @@ class TestGetCallResponseData:
         with pytest.raises(AuditIntegrityError, match="Corrupt call response payload"):
             factory.execution.get_call_response_data(call.call_id)
 
-    def test_raises_when_available_response_payload_has_no_audit_hash(self, tmp_path):
-        from elspeth.core.payload_store import FilesystemPayloadStore
-
-        db = make_landscape_db()
-        store = FilesystemPayloadStore(tmp_path / "payloads")
-        factory = RecorderFactory(db, payload_store=store)
-        factory.run_lifecycle.begin_run(config={}, canonical_version="v1", run_id="run-1")
-        register_test_node(factory.data_flow, "run-1", "source-0", node_type=NodeType.SOURCE, plugin_name="csv")
-        register_test_node(factory.data_flow, "run-1", "transform-1", plugin_name="transform")
-        factory.data_flow.create_row_with_token(
-            "source-0",
-            0,
-            {"name": "test"},
-            row_id="row-1",
-            source_row_index=0,
-            ingest_sequence=0,
-            coordination_token=leader_coordination_token(factory, "run-1"),
-            token_id="tok-1",
-        )
-        state = factory.execution.begin_node_state(
-            "tok-1",
-            "transform-1",
-            0,
-            {"name": "test"},
-            state_id="state-1",
-            member_token=leader_coordination_token(factory, "run-1").membership,
-        )
+    def test_raises_when_available_response_payload_has_no_audit_hash(self, stored_call_parent):
+        factory, store, state = stored_call_parent
 
         ref_without_audit_hash = store.store(b'{"text":"orphaned"}')
 
@@ -1627,33 +1831,8 @@ class TestGetCallResponseData:
         with pytest.raises(AuditIntegrityError, match="without response hash"):
             factory.execution.get_call_response_data(call.call_id)
 
-    def test_returns_response_payload_with_bytes_canonical_hash_domain(self, tmp_path):
-        from elspeth.core.payload_store import FilesystemPayloadStore
-
-        db = make_landscape_db()
-        store = FilesystemPayloadStore(tmp_path / "payloads")
-        factory = RecorderFactory(db, payload_store=store)
-        factory.run_lifecycle.begin_run(config={}, canonical_version="v1", run_id="run-1")
-        register_test_node(factory.data_flow, "run-1", "source-0", node_type=NodeType.SOURCE, plugin_name="csv")
-        register_test_node(factory.data_flow, "run-1", "transform-1", plugin_name="transform")
-        factory.data_flow.create_row_with_token(
-            "source-0",
-            0,
-            {"name": "test"},
-            row_id="row-1",
-            source_row_index=0,
-            ingest_sequence=0,
-            coordination_token=leader_coordination_token(factory, "run-1"),
-            token_id="tok-1",
-        )
-        state = factory.execution.begin_node_state(
-            "tok-1",
-            "transform-1",
-            0,
-            {"name": "test"},
-            state_id="state-1",
-            member_token=leader_coordination_token(factory, "run-1").membership,
-        )
+    def test_returns_response_payload_with_bytes_canonical_hash_domain(self, stored_call_parent):
+        factory, _, state = stored_call_parent
 
         idx = factory.execution.allocate_call_index(
             state.state_id,
@@ -1677,34 +1856,9 @@ class TestGetCallResponseData:
         assert result.state == CallDataState.AVAILABLE
         assert result.data == {"blob": "YWJj"}
 
-    def test_returns_dict_response_payload_successfully(self, tmp_path):
+    def test_returns_dict_response_payload_successfully(self, stored_call_parent):
         """Bug gxan: valid dict payload should return correctly."""
-        from elspeth.core.payload_store import FilesystemPayloadStore
-
-        db = make_landscape_db()
-        store = FilesystemPayloadStore(tmp_path / "payloads")
-        factory = RecorderFactory(db, payload_store=store)
-        factory.run_lifecycle.begin_run(config={}, canonical_version="v1", run_id="run-1")
-        register_test_node(factory.data_flow, "run-1", "source-0", node_type=NodeType.SOURCE, plugin_name="csv")
-        register_test_node(factory.data_flow, "run-1", "transform-1", plugin_name="transform")
-        factory.data_flow.create_row_with_token(
-            "source-0",
-            0,
-            {"name": "test"},
-            row_id="row-1",
-            source_row_index=0,
-            ingest_sequence=0,
-            coordination_token=leader_coordination_token(factory, "run-1"),
-            token_id="tok-1",
-        )
-        state = factory.execution.begin_node_state(
-            "tok-1",
-            "transform-1",
-            0,
-            {"name": "test"},
-            state_id="state-1",
-            member_token=leader_coordination_token(factory, "run-1").membership,
-        )
+        factory, _, state = stored_call_parent
 
         idx = factory.execution.allocate_call_index(
             state.state_id,
@@ -1844,34 +1998,11 @@ class TestGetCallResponseData:
         assert result.state == CallDataState.CALL_NOT_FOUND
         assert result.data is None
 
-    def test_purged_when_payload_removed(self, tmp_path):
+    def test_purged_when_payload_removed(self, stored_call_parent, tmp_path):
         """When the payload store no longer has the file, state is PURGED."""
         from elspeth.core.payload_store import FilesystemPayloadStore
 
-        db = make_landscape_db()
-        store = FilesystemPayloadStore(tmp_path / "payloads")
-        factory = RecorderFactory(db, payload_store=store)
-        factory.run_lifecycle.begin_run(config={}, canonical_version="v1", run_id="run-1")
-        register_test_node(factory.data_flow, "run-1", "source-0", node_type=NodeType.SOURCE, plugin_name="csv")
-        register_test_node(factory.data_flow, "run-1", "transform-1", plugin_name="transform")
-        factory.data_flow.create_row_with_token(
-            "source-0",
-            0,
-            {"name": "test"},
-            row_id="row-1",
-            source_row_index=0,
-            ingest_sequence=0,
-            coordination_token=leader_coordination_token(factory, "run-1"),
-            token_id="tok-1",
-        )
-        state = factory.execution.begin_node_state(
-            "tok-1",
-            "transform-1",
-            0,
-            {"name": "test"},
-            state_id="state-1",
-            member_token=leader_coordination_token(factory, "run-1").membership,
-        )
+        factory, store, state = stored_call_parent
 
         idx = factory.execution.allocate_call_index(
             state.state_id,
@@ -1889,19 +2020,23 @@ class TestGetCallResponseData:
             work_item=_claim_state(factory, state.state_id, member_token=leader_coordination_token(factory, "run-1").membership),
         )
 
-        # Verify it's AVAILABLE first
-        result = factory.execution.get_call_response_data(call.call_id)
+        # The inspection archive has an independent lifetime. Withdraw only
+        # its copy, leaving the active RUN's protected canonical bytes intact.
+        assert call.response_ref is not None
+        archive = FilesystemPayloadStore(tmp_path / "archive")
+        # The item writer and this reader hold independent proof of the same bytes.
+        assert factory.execution.get_call_response_data(call.call_id).data == {"text": "world"}
+        assert archive.store(store.retrieve(call.response_ref)) == call.response_ref
+        reader = RecorderFactory.read_only(store.db, payload_store=archive)
+        result = reader.execution.get_call_response_data(call.call_id)
         assert result.state == CallDataState.AVAILABLE
 
-        # Simulate retention policy purge by deleting the payload file
-        import shutil
+        (archive.base_path / call.response_ref[:2] / call.response_ref).unlink()
 
-        shutil.rmtree(tmp_path / "payloads")
-        (tmp_path / "payloads").mkdir(mode=0o700)
-
-        result = factory.execution.get_call_response_data(call.call_id)
+        result = reader.execution.get_call_response_data(call.call_id)
         assert result.state == CallDataState.PURGED
         assert result.data is None
+        assert factory.execution.get_call_response_data(call.call_id).state == CallDataState.AVAILABLE
 
 
 def test_f10_call_payload_refs_refuse_reclaimed_item() -> None:

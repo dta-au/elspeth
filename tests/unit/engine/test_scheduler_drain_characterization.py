@@ -42,17 +42,20 @@ leave delegates behind.
 from __future__ import annotations
 
 import ast
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from threading import Event
 from typing import Any, NoReturn, cast
 from unittest.mock import patch
 
 import pytest
-from sqlalchemy import delete, insert, select
+from sqlalchemy import delete, event, insert, select, update
 
 from elspeth.contracts import RowResult, TokenInfo
-from elspeth.contracts.audit import TokenRef
-from elspeth.contracts.enums import FrameKind, TerminalOutcome, TerminalPath
+from elspeth.contracts.audit import FIRST_NODE_ATTEMPT, TokenRef
+from elspeth.contracts.batch_runtime import TimeBoundedCall
+from elspeth.contracts.enums import FrameKind, NodeType, RoutingMode, TerminalOutcome, TerminalPath
 from elspeth.contracts.errors import (
     AuditIntegrityError,
     OrchestrationInvariantError,
@@ -64,22 +67,28 @@ from elspeth.contracts.errors import (
 from elspeth.contracts.events import EngineSpanCompleted, EngineSpanName, EngineSpanStatus
 from elspeth.contracts.identity import LineageFrame
 from elspeth.contracts.plugin_context import PluginContext
+from elspeth.contracts.rate_limit import NO_RATE_LIMIT_REGISTRY
 from elspeth.contracts.results import FailureInfo
 from elspeth.contracts.scheduler import GroupLossSpec, SchedulerEventType, TokenWorkStatus
 from elspeth.contracts.schema_contract import PipelineRow, SchemaContract
 from elspeth.contracts.types import CollectorName, NodeID, RowUnionName
+from elspeth.core.dag.group_bindings import GroupBindingRegistry
+from elspeth.core.landscape.lease_deadlines import LeaseDeadlineExpiredError
+from elspeth.core.landscape.scheduler.read_model import SchedulerReadModel
 from elspeth.core.landscape.scheduler_repository import TokenSchedulerRepository
 from elspeth.core.landscape.schema import (
     run_coordination_events_table,
     run_workers_table,
     runs_table,
     scheduler_events_table,
+    token_outcomes_table,
     token_parents_table,
     token_work_items_table,
 )
 from elspeth.engine.clock import MockClock
 from elspeth.engine.processor import SCHEDULER_MAINTENANCE_INTERVAL, DAGTraversalContext, RowProcessor
-from elspeth.engine.scheduler_drain import ProcessorMode
+from elspeth.engine.retry import RetryManager
+from elspeth.engine.scheduler_drain import PENDING_SINK_SWEEP_SECONDS, ProcessorMode
 from elspeth.engine.spans import SpanFactory
 from elspeth.engine.work_items import WorkItem
 from tests.fixtures.audit_hashing import fake_sha256
@@ -88,11 +97,13 @@ from tests.fixtures.landscape import (
     RecorderSetup,
     expire_leader_seat,
     expire_lease,
+    expire_worker,
     leader_coordination_token,
     make_recorder_with_run,
     member_token_for,
     register_test_node,
 )
+from tests.fixtures.plugins import PassTransform
 from tests.helpers.tree_gate import iter_gate_sources
 
 NODE_ID = "normalize"
@@ -213,6 +224,13 @@ class _RecordingScheduler:
     def list_blocked_barrier_items(self, *args: Any, **kwargs: Any) -> Any:
         return self._inner.list_blocked_barrier_items(*args, **kwargs)
 
+    def count_blocked_barrier_items(self, *, run_id: str) -> int:
+        return self._inner.count_blocked_barrier_items(run_id=run_id)
+
+    @property
+    def reads(self) -> SchedulerReadModel:
+        return self._inner.reads
+
     def list_unadopted_group_losses(self, *args: Any, **kwargs: Any) -> Any:
         return self._inner.list_unadopted_group_losses(*args, **kwargs)
 
@@ -242,6 +260,8 @@ def _build(
     mode: ProcessorMode = ProcessorMode.LEADER,
     span_factory: SpanFactory | None = None,
     setup: RecorderSetup | None = None,
+    transform: PassTransform | None = None,
+    retry_manager: RetryManager | None = None,
 ) -> tuple[RowProcessor, _RecordingScheduler, RecorderSetup, MockClock]:
     """Real RowProcessor over a real scheduler DB behind the recording wrapper."""
     if setup is None:
@@ -253,6 +273,14 @@ def _build(
         register_test_node(setup.data_flow, setup.run_id, NODE_ID)
     if mode is ProcessorMode.FOLLOWER and lease_owner is not None:
         _register_worker(setup, lease_owner)
+    edge_map = {}
+    if transform is not None and transform.on_error is not None and transform.on_error != "discard":
+        destination = transform.on_error
+        register_test_node(setup.data_flow, setup.run_id, destination, node_type=NodeType.SINK)
+        edge = setup.data_flow.register_edge(
+            NODE_ID, destination, "__error_0__", RoutingMode.DIVERT, coordination_token=setup.coordination_token
+        )
+        edge_map[(NodeID(NODE_ID), edge.label)] = edge.edge_id
     clock = MockClock(start=1_750_000_000.0)
     spy = _RecordingScheduler(setup.factory.scheduler)
     processor = RowProcessor(
@@ -262,15 +290,18 @@ def _build(
         run_id=setup.run_id,
         source_node_id=NodeID(setup.source_node_id),
         source_on_success="default",
+        group_bindings=GroupBindingRegistry(bindings=()),
         traversal=DAGTraversalContext(
             # A real step for NODE_ID so resolve_sink_step() (used by the
             # pending-sink reconstruction) resolves to max(steps) + 1.
             node_step_map={NodeID(setup.source_node_id): 0, NodeID(NODE_ID): 1},
-            node_to_plugin={},
-            node_to_next={},
+            node_to_plugin={NodeID(NODE_ID): transform} if transform is not None else {},
+            node_to_next={NodeID(NODE_ID): None} if transform is not None else {},
             coalesce_node_map={},
         ),
         scheduler=cast(TokenSchedulerRepository, spy),
+        edge_map=edge_map,
+        retry_manager=retry_manager,
         scheduler_lease_owner=lease_owner,
         scheduler_heartbeat_seconds=heartbeat_seconds,
         coordination_token=(
@@ -289,6 +320,8 @@ def _build(
         run_coordination=(setup.factory.run_coordination if bind_run_coordination else None),
         clock=clock,
         mode=mode,
+        check_coordination_latch=None,
+        stop_cause=None,
     )
     return processor, spy, setup, clock
 
@@ -382,7 +415,8 @@ def _unscheduled_work_item(setup: RecorderSetup, *, sequence: int, collector_nam
     if collector_name is not None:
         # A real expansion mints its group record with its frames; the
         # barrier key reads that record for the member's frame.
-        ensure_expand_group_record(setup.factory, run_id=setup.run_id, group_id=f"eg-{sequence}", opener_token_id=token.token_id)
+        opener = setup.data_flow.create_token(row.row_id, coordination_token=leader_coordination_token(setup.factory, setup.run_id))
+        ensure_expand_group_record(setup.factory, run_id=setup.run_id, group_id=f"eg-{sequence}", opener_token_id=opener.token_id)
     return WorkItem(
         token=TokenInfo(
             row_id=row.row_id, token_id=token.token_id, row_data=PipelineRow({"id": sequence}, _CONTRACT), lineage_path=lineage_path
@@ -420,6 +454,25 @@ def _park_pending_sink(
         expected_lease_owner=owner,
     )
     return work_item_id, token
+
+
+def _lease_a_parked_row(setup: RecorderSetup, work_item_id: str, token: TokenInfo) -> None:
+    """Give a parked row to CRASHED_OWNER for its sink write, under a lease that still runs."""
+    setup.execution.record_completed_node_state(
+        token_id=token.token_id,
+        node_id=setup.source_node_id,
+        step_index=0,
+        input_data=token.row_data.to_dict(),
+        output_data=token.row_data.to_dict(),
+        duration_ms=0.0,
+        coordination_token=setup.coordination_token,
+    )
+    with setup.db.engine.begin() as conn:
+        conn.execute(
+            update(token_work_items_table)
+            .where(token_work_items_table.c.work_item_id == work_item_id)
+            .values(status=TokenWorkStatus.LEASED.value, lease_owner=CRASHED_OWNER, lease_expires_at=datetime.now(UTC) + timedelta(hours=1))
+        )
 
 
 def _row_status(setup: RecorderSetup, work_item_id: str) -> tuple[str, str | None]:
@@ -469,14 +522,35 @@ def _sink_bound_result(token: TokenInfo) -> RowResult:
     )
 
 
-def _error_sink_bound_result(token: TokenInfo) -> RowResult:
+def _error_sink_bound_result(setup: RecorderSetup, token: TokenInfo, ctx: PluginContext, edge_id: str) -> RowResult:
+    from elspeth.engine.executors.transform import TransformExecutor
+    from tests.fixtures.plugins import FailTransform
+
+    # Let the actual claim own the failed attempt, error and DIVERT. Keep the
+    # executor's transform span separate from the row-span observer.
+    transform = FailTransform("handled transform failure", name="transform", on_error="errors")
+    transform.node_id = NODE_ID
+    transform.on_start(ctx)
+    executor = TransformExecutor(
+        execution=setup.execution,
+        data_flow=setup.data_flow,
+        span_factory=SpanFactory(),
+        step_resolver=lambda _: ctx.require_work_item().step_index,
+        error_edge_ids={NodeID(NODE_ID): edge_id},
+        check_coordination_latch=None,
+        stop_cause=None,
+    )
+    result, token, sink = executor.execute_transform(transform, token, ctx, attempt=FIRST_NODE_ATTEMPT)
+    assert sink == "errors"
+    assert result.recorded_reason is not None and result.pending_decision is not None
     return RowResult(
         token=token,
         final_data=token.row_data,
         outcome=TerminalOutcome.FAILURE,
         path=TerminalPath.ON_ERROR_ROUTED,
-        sink_name="errors",
-        error=FailureInfo(exception_type="TransformResultError", message="handled transform failure"),
+        sink_name=sink,
+        error=FailureInfo.from_recorded(result.recorded_reason),
+        pending_decision=result.pending_decision,
     )
 
 
@@ -531,6 +605,301 @@ def test_recovery_drain_recovers_parked_pending_sinks_before_claiming_ready() ->
     assert by_token[ready_token.token_id].path is TerminalPath.FILTER_DROPPED
     status, _owner = _row_status(setup, ready_item_id)
     assert status == TokenWorkStatus.TERMINAL.value
+
+
+@pytest.mark.parametrize("waiting", [2, 6])
+def test_recovery_repairs_waiting_sink_rows_once_whatever_their_number(waiting: int) -> None:
+    """The repair reads every waiting row, so it must not run again for each claim."""
+    processor, spy, setup, clock = _build(lease_owner=LEADER_OWNER, bind_leader_token=True)
+    _register_worker(setup, CRASHED_OWNER)
+    parked = [_park_pending_sink(setup, spy, clock, sequence=i)[1] for i in range(waiting)]
+
+    spy.calls.clear()
+    results = processor.drain_scheduled_work(_ctx(setup))
+
+    assert [result.token.token_id for result in results] == [token.token_id for token in parked]
+    # The last claim finds nothing, and the last sweep frees nothing, so no claim follows it.
+    assert len(spy.calls_for("claim_pending_sink")) == waiting + 1
+    assert len(spy.calls_for("terminalize_pending_sinks_with_terminal_outcomes")) == 1
+
+
+def test_recovery_repairs_a_written_row_whose_dead_worker_loses_its_lease_during_the_drain() -> None:
+    """The sink wrote the row and its worker died before the handoff mark. Its
+    lease expires after the first repair: the row is repaired, never written again."""
+    processor, spy, setup, clock = _build(lease_owner=LEADER_OWNER, bind_leader_token=True)
+    _register_worker(setup, CRASHED_OWNER)
+    _waiting_id, waiting = _park_pending_sink(setup, spy, clock, sequence=0)
+    written_id, written = _park_pending_sink(setup, spy, clock, sequence=1)
+    _lease_a_parked_row(setup, written_id, written)
+    items = token_work_items_table.c
+    with setup.db.engine.begin() as conn:
+        conn.execute(
+            insert(token_outcomes_table).values(
+                outcome_id="outcome-written",
+                run_id=setup.run_id,
+                token_id=written.token_id,
+                outcome=TerminalOutcome.SUCCESS.value,
+                path=TerminalPath.DEFAULT_FLOW.value,
+                completed=1,
+                recorded_at=datetime.now(UTC),
+                sink_name="default",
+            )
+        )
+    claim = spy.claim_pending_sink
+
+    def claim_then_lose_the_worker(**kwargs: Any) -> Any:
+        claimed = claim(**kwargs)
+        long_ago = datetime.now(UTC) - timedelta(days=1)
+        with setup.db.engine.begin() as conn:
+            conn.execute(
+                update(token_work_items_table)
+                .where(items.work_item_id == written_id, items.status == TokenWorkStatus.LEASED.value)
+                .values(lease_expires_at=long_ago)
+            )
+            conn.execute(
+                update(run_workers_table).where(run_workers_table.c.worker_id == CRASHED_OWNER).values(heartbeat_expires_at=long_ago)
+            )
+        return claimed
+
+    with patch.object(spy, "claim_pending_sink", new=claim_then_lose_the_worker):
+        results = processor.drain_scheduled_work(_ctx(setup))
+
+    assert [result.token.token_id for result in results] == [waiting.token_id]
+    assert _row_status(setup, written_id)[0] == TokenWorkStatus.TERMINAL.value
+
+
+def test_recovery_takes_the_row_of_a_dead_worker_whose_lease_expires_during_the_last_repair() -> None:
+    """A pass that only repairs written rows claims nothing, and still sweeps once more before it ends."""
+    processor, spy, setup, clock = _build(lease_owner=LEADER_OWNER, bind_leader_token=True)
+    _register_worker(setup, CRASHED_OWNER)
+    written_id, written = _park_pending_sink(setup, spy, clock, sequence=0)
+    held_id, held = _park_pending_sink(setup, spy, clock, sequence=1)
+    _lease_a_parked_row(setup, held_id, held)
+    with setup.db.engine.begin() as conn:
+        conn.execute(
+            insert(token_outcomes_table).values(
+                outcome_id="outcome-written",
+                run_id=setup.run_id,
+                token_id=written.token_id,
+                outcome=TerminalOutcome.SUCCESS.value,
+                path=TerminalPath.DEFAULT_FLOW.value,
+                completed=1,
+                recorded_at=datetime.now(UTC),
+                sink_name="default",
+            )
+        )
+    repair = spy.terminalize_pending_sinks_with_terminal_outcomes
+    repairs: list[Any] = []
+
+    def repair_then_lose_the_worker(**kwargs: Any) -> Any:
+        repairs.append(repair(**kwargs))
+        if len(repairs) == 1:
+            assert repairs[0]
+            expire_lease(setup.db.engine, held_id, seconds_ago=86_400)
+            expire_worker(setup.db.engine, CRASHED_OWNER, seconds_ago=86_400)
+        return repairs[-1]
+
+    with patch.object(spy, "terminalize_pending_sinks_with_terminal_outcomes", new=repair_then_lose_the_worker):
+        results = processor.drain_scheduled_work(_ctx(setup))
+
+    assert [result.token.token_id for result in results] == [held.token_id]
+    assert _row_status(setup, written_id)[0] == TokenWorkStatus.TERMINAL.value
+
+
+@pytest.mark.parametrize("stopped", [False, True], ids=["running", "stopped-meanwhile"])
+@pytest.mark.parametrize("waiting", [1, 3])
+def test_recovery_takes_the_row_of_a_dead_worker_whose_lease_expires_during_the_last_claim(waiting: int, stopped: bool) -> None:
+    """After a stop nothing else sweeps, so the pass that claims the waiting rows must take this one too."""
+    processor, spy, setup, clock = _build(lease_owner=LEADER_OWNER, bind_leader_token=True)
+    _register_worker(setup, CRASHED_OWNER)
+    rows = [_park_pending_sink(setup, spy, clock, sequence=i) for i in range(waiting + 1)]
+    held_id, held = rows[-1]
+    _lease_a_parked_row(setup, held_id, held)
+    ctx = _ctx(setup)
+    ctx.shutdown_event = Event()
+    claim = spy.claim_pending_sink
+    claims = 0
+
+    def claim_then_lose_the_worker(**kwargs: Any) -> Any:
+        nonlocal claims
+        claimed = claim(**kwargs)
+        claims += 1
+        if claims == waiting:
+            expire_lease(setup.db.engine, held_id, seconds_ago=86_400)
+            expire_worker(setup.db.engine, CRASHED_OWNER, seconds_ago=86_400)
+            if stopped:
+                ctx.shutdown_event.set()
+        return claimed
+
+    with patch.object(spy, "claim_pending_sink", new=claim_then_lose_the_worker):
+        results = processor.drain_scheduled_work(ctx)
+
+    assert [result.token.token_id for result in results] == [token.token_id for _id, token in rows]
+
+
+@pytest.mark.parametrize(
+    ("waiting", "seconds_per_claim", "sweeps"),
+    [
+        (0, 0.0, 1),
+        (1, 0.0, 2),
+        (6, 0.0, 2),
+        (6, 1.0, 3),  # Before the first claim, after five seconds, and after the last claim.
+        (3, PENDING_SINK_SWEEP_SECONDS, 4),  # Never more than one before each look for a row.
+    ],
+)
+def test_recovery_sweeps_expired_leases_by_time_and_once_at_the_end(waiting: int, seconds_per_claim: float, sweeps: int) -> None:
+    processor, spy, setup, clock = _build(lease_owner=LEADER_OWNER, bind_leader_token=True)
+    _register_worker(setup, CRASHED_OWNER)
+    for i in range(waiting):
+        _park_pending_sink(setup, spy, clock, sequence=i)
+    claim = spy.claim_pending_sink
+
+    def slow_claim(**kwargs: Any) -> Any:
+        clock.advance(seconds_per_claim)
+        return claim(**kwargs)
+
+    spy.calls.clear()
+    results: list[RowResult] = []
+    with patch.object(spy, "claim_pending_sink", new=slow_claim):
+        processor._scheduler_drain._drain_preexisting_pending_sinks(results)
+
+    assert len(results) == waiting
+    assert len(spy.calls_for("recover_expired_leases")) == sweeps <= waiting + 1
+
+
+def test_recovery_statements_per_waiting_row() -> None:
+    """A quick waiting row costs its claim and its restore, and no sweep."""
+    counts = {}
+    for waiting in (2, 4, 6):
+        processor, spy, setup, clock = _build(lease_owner=LEADER_OWNER, bind_leader_token=True)
+        _register_worker(setup, CRASHED_OWNER)
+        for i in range(waiting):
+            _park_pending_sink(setup, spy, clock, sequence=i)
+        statements: list[str] = []
+
+        def note(_conn: Any, _cursor: Any, statement: str, *_rest: Any, into: list[str] = statements) -> None:
+            into.append(statement)
+
+        event.listen(setup.db.engine, "before_cursor_execute", note)
+        processor._scheduler_drain._drain_preexisting_pending_sinks([])
+        event.remove(setup.db.engine, "before_cursor_execute", note)
+        counts[waiting] = len(statements)
+
+    assert counts[6] - counts[4] == counts[4] - counts[2] == 2 * 20, counts
+
+
+def test_recovery_notices_a_lost_leadership_at_the_next_claim() -> None:
+    """No sweep runs between two quick claims, so the claim itself refuses a leader that was replaced."""
+    processor, spy, setup, clock = _build(lease_owner=LEADER_OWNER, bind_leader_token=True)
+    _register_worker(setup, CRASHED_OWNER)
+    for i in range(3):
+        _park_pending_sink(setup, spy, clock, sequence=i)
+    claim = spy.claim_pending_sink
+
+    def claim_then_lose_the_seat(**kwargs: Any) -> Any:
+        claimed = claim(**kwargs)
+        expire_leader_seat(setup.db, setup.run_id)
+        setup.factory.run_coordination.acquire_run_leadership(
+            run_id=setup.run_id, worker_id="successor", window_seconds=300, entry_point="resume"
+        )
+        return claimed
+
+    spy.calls.clear()
+    results: list[RowResult] = []
+    with patch.object(spy, "claim_pending_sink", new=claim_then_lose_the_seat), pytest.raises(RunLeadershipLostError):
+        processor._scheduler_drain._drain_preexisting_pending_sinks(results)
+
+    assert len(results) == 1
+    assert len(spy.calls_for("claim_pending_sink")) == 2
+    assert len(spy.calls_for("recover_expired_leases")) == 1
+
+
+def _end_leases_after_claim(
+    setup: RecorderSetup, spy: _RecordingScheduler, number: int, *owners: str, then: Callable[[], None] = lambda: None
+) -> Any:
+    """A claim verb that ends every lease of ``owners`` once ``number`` rows are claimed, and their membership if not the leader's."""
+    claim, claimed_ids = spy.claim_pending_sink, []
+
+    def claim_then_end(**kwargs: Any) -> Any:
+        claimed = claim(**kwargs)
+        claimed_ids.append(claimed)
+        if len(claimed_ids) == number:
+            long_ago = datetime.now(UTC) - timedelta(days=1)
+            items, workers = token_work_items_table.c, run_workers_table.c
+            with setup.db.engine.begin() as conn:
+                ended = conn.execute(
+                    update(token_work_items_table)
+                    .where(items.status == TokenWorkStatus.LEASED.value, items.lease_owner.in_(owners))
+                    .values(lease_expires_at=long_ago)
+                )
+                assert ended.rowcount
+                conn.execute(
+                    update(run_workers_table)
+                    .where(workers.worker_id.in_(owners), workers.worker_id != LEADER_OWNER)
+                    .values(heartbeat_expires_at=long_ago)
+                )
+            then()
+        return claimed
+
+    return patch.object(spy, "claim_pending_sink", new=claim_then_end)
+
+
+@pytest.mark.parametrize("dead_worker", ["a-dead-worker", "z-dead-worker"], ids=["name-below-the-leader", "name-above-the-leader"])
+def test_recovery_finds_a_row_whose_worker_dies_between_two_sweeps(dead_worker: str) -> None:
+    assert sorted(["a-dead-worker", LEADER_OWNER, "z-dead-worker"]) == ["a-dead-worker", LEADER_OWNER, "z-dead-worker"]
+    processor, spy, setup, clock = _build(lease_owner=LEADER_OWNER, bind_leader_token=True)
+    _register_worker(setup, CRASHED_OWNER)
+    _register_worker(setup, dead_worker)
+    parked = [_park_pending_sink(setup, spy, clock, sequence=i) for i in range(4)]
+    held_id, held = parked[1]
+    with setup.db.engine.begin() as conn:
+        conn.execute(
+            update(token_work_items_table)
+            .where(token_work_items_table.c.work_item_id == held_id)
+            .values(status=TokenWorkStatus.LEASED.value, lease_owner=dead_worker, lease_expires_at=datetime.now(UTC) + timedelta(hours=1))
+        )
+
+    results: list[RowResult] = []
+    with _end_leases_after_claim(setup, spy, 1, dead_worker):
+        processor._scheduler_drain._drain_preexisting_pending_sinks(results)
+
+    others = [token.token_id for work_item_id, token in parked if work_item_id != held_id]
+    assert [result.token.token_id for result in results] == [*others, held.token_id]
+
+
+def test_recovery_claims_a_row_once_when_its_own_lease_ends_during_the_drain() -> None:
+    """The rows stay with this worker until it writes them, however long the drain takes."""
+    processor, spy, setup, clock = _build(lease_owner=LEADER_OWNER, bind_leader_token=True)
+    _register_worker(setup, CRASHED_OWNER)
+    parked = [_park_pending_sink(setup, spy, clock, sequence=i) for i in range(8)]
+    spy.calls.clear()
+
+    # The next sweep is due at once, so it meets the ended leases while rows still wait.
+    with _end_leases_after_claim(setup, spy, 5, LEADER_OWNER, then=lambda: clock.advance(PENDING_SINK_SWEEP_SECONDS)):
+        results = processor.drain_scheduled_work(_ctx(setup))
+
+    assert len(spy.calls_for("recover_expired_leases")) >= 3
+    assert [result.token.token_id for result in results] == [token.token_id for _work_item_id, token in parked]
+    held = (TokenWorkStatus.LEASED.value, LEADER_OWNER)
+    assert {tuple(_row_status(setup, work_item_id)) for work_item_id, _token in parked} == {held}
+
+
+def test_eof_claims_all_ready_continuations_without_recovering_pending_sinks() -> None:
+    processor, spy, setup, clock = _build(lease_owner=LEADER_OWNER, bind_leader_token=True)
+    _register_worker(setup, CRASHED_OWNER)
+    parked, _ = _park_pending_sink(setup, spy, clock, sequence=0)
+    ready = [_enqueue_ready(setup, spy, clock, sequence=i) for i in (1, 2)]
+
+    def fake_process(**kwargs: Any) -> tuple[RowResult, list[Any]]:
+        return _dropped_result(kwargs["token"]), []
+
+    spy.calls.clear()
+    with patch.object(processor, "_process_single_token", new=fake_process):
+        results = processor.drain_ready_continuations(_ctx(setup))
+
+    assert [result.token.token_id for result in results] == [token.token_id for _, token in ready]
+    assert "claim_pending_sink" not in spy.verbs()
+    assert _row_status(setup, parked)[0] == TokenWorkStatus.PENDING_SINK.value
 
 
 def test_recovery_drain_requires_token_before_lease_recovery() -> None:
@@ -633,13 +1002,25 @@ def test_claimed_token_failure_marks_failed_with_fence() -> None:
 
 def test_error_sink_pending_disposition_marks_row_span_error() -> None:
     """A handled failure is an ERROR row even when durably routed to an error sink."""
+    from elspeth.contracts.enums import error_edge_label
+
     events: list[EngineSpanCompleted] = []
     spans = SpanFactory(telemetry_emit=events.append)
     processor, spy, setup, clock = _build(lease_owner=LEADER_OWNER, span_factory=spans)
-    work_item_id, _token = _enqueue_ready(setup, spy, clock, sequence=0)
+    sink = register_test_node(setup.data_flow, setup.run_id, "errors", node_type=NodeType.SINK, plugin_name="csv")
+    edge = setup.data_flow.register_edge(
+        NODE_ID, sink, error_edge_label("transform"), RoutingMode.DIVERT, coordination_token=setup.coordination_token
+    )
+    ctx = PluginContext(
+        run_id=setup.run_id,
+        config={},
+        coordination_token=setup.coordination_token,
+        landscape=setup.factory.plugin_audit_writer(),
+    )
+    work_item_id, _token = _enqueue_ready(setup, spy, clock, sequence=1)
 
     def handled_failure(**kwargs: Any) -> tuple[RowResult, list[Any]]:
-        return _error_sink_bound_result(kwargs["token"]), []
+        return _error_sink_bound_result(setup, kwargs["token"], kwargs["ctx"], edge.edge_id), []
 
     with (
         spans.trace_scope(setup.run_id, datetime.now(UTC)),
@@ -649,10 +1030,16 @@ def test_error_sink_pending_disposition_marks_row_span_error() -> None:
             new=handled_failure,
         ),
     ):
-        processor._drain_scheduler_claims(ctx=_ctx(setup), pending_items={}, recover_pending_sinks=False)
+        processor._drain_scheduler_claims(ctx=ctx, pending_items={}, recover_pending_sinks=False)
 
     status, _owner = _row_status(setup, work_item_id)
     assert status == TokenWorkStatus.PENDING_SINK.value
+    parked, _, _ = _durable_claim_image(setup, work_item_id)
+    (error,) = setup.data_flow.get_transform_errors_for_run(setup.run_id)
+    (route,) = setup.query.get_all_routing_events_for_run(setup.run_id)
+    assert route.mode is RoutingMode.DIVERT and route.edge_id == edge.edge_id
+    assert parked["pending_decision_ref"] == error.error_id
+    assert parked["pending_decision_state_id"] == route.state_id
     assert len(events) == 1
     assert events[0].name is EngineSpanName.ROW
     assert events[0].status is EngineSpanStatus.ERROR
@@ -917,6 +1304,7 @@ def test_expansion_restart_reuses_children_and_delivers_each_once() -> None:
         payloads = ({"item": 1}, {"item": 2})
         children, _expand_group_id = setup.data_flow.expand_token(
             member_token=kwargs["ctx"].require_member_token(),
+            work_item=kwargs["ctx"].require_work_item(),
             parent_ref=TokenRef(token_id=token.token_id, run_id=setup.run_id),
             row_id=token.row_id,
             child_payloads=payloads,
@@ -1090,6 +1478,8 @@ def test_handled_scheduler_lease_loss_marks_row_span_error() -> None:
 
 
 def _coordination_signal(kind: str, *, work_item_id: str, run_id: str) -> Exception:
+    if kind == "deadline":
+        return LeaseDeadlineExpiredError("item lease has insufficient completion reserve")
     if kind == "lease":
         return SchedulerLeaseLostError(work_item_id=work_item_id, lease_owner=LEADER_OWNER, run_id=run_id)
     if kind == "eviction":
@@ -1138,12 +1528,12 @@ def _stage_group_loss(processor: RowProcessor, token: TokenInfo) -> None:
 
 @pytest.mark.parametrize("link", ["cause", "context", "from-none"])
 @pytest.mark.parametrize("arrives", ["post-error-heartbeat", "inside-processing"])
-@pytest.mark.parametrize("kind", ["lease", "eviction", "membership", "leadership"])
+@pytest.mark.parametrize("kind", ["lease", "eviction", "membership", "leadership", "deadline"])
 def test_tier_1_processing_error_leaves_the_drain_as_itself_after_a_coordination_signal(kind: str, arrives: str, link: str) -> None:
     """A Tier-1 error raised while processing a claimed token leaves the drain as itself.
 
-    It does so when the claim's lease, the worker's membership or the run's
-    leadership is found lost while that error is propagating, whether the
+    It does so when a completion deadline expires or the claim's lease, the worker's
+    membership or the run's leadership is found lost during propagation, whether the
     post-error claim heartbeat or a check inside processing finds it. The
     error keeps its own cause, context and suppression flag, the coordination
     signal is noted on it, no mark_* disposition is written for the claim, the
@@ -1175,7 +1565,7 @@ def test_tier_1_processing_error_leaves_the_drain_as_itself_after_a_coordination
     with (
         patch.object(processor, "_process_single_token", new=fail_with_tier_1),
         patch.object(processor._scheduler_drain, "heartbeat_active_claim", new=post_error_heartbeat),
-        pytest.raises(AuditIntegrityError) as exc_info,
+        pytest.raises((AuditIntegrityError, type(signal))) as exc_info,
     ):
         processor._drain_scheduler_claims(ctx=_ctx(setup), pending_items={}, recover_pending_sinks=False)
 
@@ -1228,8 +1618,8 @@ def test_failure_bookkeeping_refused_by_the_membership_fence(kind: str, processi
     """A membership refusal of the failure bookkeeping supersedes an ordinary processing error, never a Tier-1 one.
 
     Either way the claim row and its scheduler events are unchanged, and a
-    group loss staged for the claim's own lineage is taken into the refused
-    bookkeeping call and no longer staged.
+    group loss staged for the claim's own lineage is dropped: the bookkeeping
+    call names none and none stays staged.
     """
     processor, spy, setup, clock = _build(lease_owner=LEADER_OWNER)
     work_item_id, token = _enqueue_ready(
@@ -1281,8 +1671,7 @@ def test_failure_bookkeeping_refused_by_the_membership_fence(kind: str, processi
         assert refusal.__context__ is processing_error
     assert len(claim_images) == 1
     assert _durable_claim_image(setup, work_item_id)[:2] == claim_images[0][:2]
-    assert len(delivered_losses) == 1
-    assert [(loss.group_id, loss.member_key, loss.token_id) for loss in delivered_losses[0]] == [("fg-merge", "left", token.token_id)]
+    assert delivered_losses == [()]
     assert processor._pending_group_losses == []
 
 
@@ -1426,8 +1815,24 @@ def test_non_recovery_drains_run_maintenance_every_interval() -> None:
     processor._drain_scheduler_claims(ctx=ctx, pending_items={}, recover_pending_sinks=False)
     recoveries = spy.calls_for("recover_expired_leases")
     assert len(recoveries) == 1
-    assert set(recoveries[0]) == {"coordination_token"}
+    assert set(recoveries[0]) == {"coordination_token", "stall_budget_seconds"}
     assert recoveries[0]["coordination_token"].worker_id == LEADER_OWNER
+
+
+def test_every_reclaim_of_the_leader_spares_the_longest_stated_call() -> None:
+    """Maintenance and pending-sink recovery both pass the limit derived from the transforms."""
+
+    class _LongCall(PassTransform, TimeBoundedCall):
+        determinism = PassTransform.determinism
+        longest_call_seconds = 3600.0
+
+    processor, spy, setup, _clock = _build(lease_owner=LEADER_OWNER, bind_leader_token=True, transform=_LongCall())
+    spy.calls.clear()
+    processor.reap_expired_peer_leases()
+    processor.drain_scheduled_work(_ctx(setup))
+    recoveries = spy.calls_for("recover_expired_leases")
+    assert len(recoveries) >= 3
+    assert {call["stall_budget_seconds"] for call in recoveries} == {4200.0}
 
 
 def test_production_maintenance_evicts_only_stale_same_run_follower() -> None:
@@ -1448,6 +1853,7 @@ def test_production_maintenance_evicts_only_stale_same_run_follower() -> None:
                 started_at=now,
                 config_hash=fake_sha256("config"),
                 settings_json="{}",
+                rate_limit_policy_json=NO_RATE_LIMIT_REGISTRY.to_json(),
                 canonical_version="v1",
                 status="running",
                 openrouter_catalog_sha256="0" * 64,

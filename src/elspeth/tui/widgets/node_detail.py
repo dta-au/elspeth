@@ -1,11 +1,14 @@
 """Node detail panel widget for displaying node state information."""
 
 import json
-from typing import Any, cast
+from typing import Any, TypeGuard, cast
 
 import structlog
 
+from elspeth.contracts.enums import NodeType
+from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.hashing import canonical_json_loads
+from elspeth.core.landscape.data_flow.serialization import read_node_error
 from elspeth.tui.types import (
     ArtifactDisplay,
     CoalesceErrorDisplay,
@@ -57,6 +60,10 @@ def _validate_transform_error(data: dict[str, Any]) -> TransformErrorDisplay:
     return result
 
 
+def _is_branch_list(value: object) -> TypeGuard[list[str]]:
+    return isinstance(value, list) and all(isinstance(branch, str) for branch in value)
+
+
 def _validate_coalesce_error(data: dict[str, Any]) -> CoalesceErrorDisplay:
     """Validate and cast a dict to CoalesceErrorDisplay.
 
@@ -66,16 +73,10 @@ def _validate_coalesce_error(data: dict[str, Any]) -> CoalesceErrorDisplay:
     Raises AuditIntegrityError if required fields are missing (Tier 1 — crash
     on corruption with diagnostic context, not a bare KeyError).
     """
-    from elspeth.contracts.errors import AuditIntegrityError
-
     required = ("failure_reason", "expected_branches", "branches_arrived", "merge_policy")
     missing = [k for k in required if k not in data]
     if missing:
-        raise AuditIntegrityError(
-            f"Corrupt coalesce error record: missing required fields {missing}. "
-            f"Available keys: {sorted(data.keys())}. "
-            f"This indicates database corruption (Tier 1 violation)."
-        )
+        raise AuditIntegrityError(f"Corrupt coalesce error record: missing required fields {missing}")
     result: CoalesceErrorDisplay = {
         "failure_reason": data["failure_reason"],
         "expected_branches": data["expected_branches"],
@@ -203,33 +204,44 @@ class NodeDetailPanel:
         if "error_json" in self._state and self._state["error_json"] is not None:
             error_json = self._state["error_json"]
             lines.append("Error:")
-            error = _parse_json_object("error_json", error_json, audit_context)
+            error = read_node_error(error_json)
 
             # Discriminated union: determine error variant by field presence
             # ExecutionError has "type" + "exception"
-            # CoalesceFailureReason has "failure_reason"
+            # RowUnionFailureReason and CoalesceFailureReason both have "failure_reason"
             # TransformErrorReason has "reason"
             if "type" in error and "exception" in error:
                 # ExecutionError variant
-                validated = _validate_execution_error(cast(dict[str, Any], error))
+                validated = _validate_execution_error(error)
                 lines.append(f"  Type:    {validated['type']}")
                 lines.append(f"  Message: {validated['exception']}")
                 if "phase" in validated and validated["phase"]:
                     lines.append(f"  Phase:   {validated['phase']}")
             elif "failure_reason" in error:
-                # CoalesceFailureReason variant
-                validated_coalesce = _validate_coalesce_error(cast(dict[str, Any], error))
-                lines.append(f"  Failure: {validated_coalesce['failure_reason']}")
-                lines.append(f"  Policy:  {validated_coalesce['merge_policy']}")
-                lines.append(f"  Expected branches: {', '.join(validated_coalesce['expected_branches'])}")
-                lines.append(f"  Arrived branches:  {', '.join(validated_coalesce['branches_arrived']) or '(none)'}")
-                if "timeout_ms" in validated_coalesce and validated_coalesce["timeout_ms"] is not None:
-                    lines.append(f"  Timeout: {validated_coalesce['timeout_ms']} ms")
-                if "select_branch" in validated_coalesce and validated_coalesce["select_branch"]:
-                    lines.append(f"  Select branch: {validated_coalesce['select_branch']}")
+                lines.append(f"  Failure: {error['failure_reason']}")
+                if node_type == NodeType.ROW_UNION.value:
+                    if "merge_policy" in error or "select_branch" in error:
+                        raise AuditIntegrityError("Unexpected coalesce fields on a row union failure")
+                    if "expected_branches" not in error or "branches_arrived" not in error:
+                        raise AuditIntegrityError("Missing row union failure branches")
+                else:
+                    validated_coalesce = _validate_coalesce_error(error)
+                    lines.append(f"  Policy:  {validated_coalesce['merge_policy']}")
+                expected = error["expected_branches"]
+                arrived = error["branches_arrived"]
+                if not _is_branch_list(expected) or not expected:
+                    raise AuditIntegrityError("expected_branches must be a nonempty list of strings")
+                if not _is_branch_list(arrived):
+                    raise AuditIntegrityError("branches_arrived must be a list of strings")
+                lines.append(f"  Expected branches: {', '.join(expected)}")
+                lines.append(f"  Arrived branches:  {', '.join(arrived) or '(none)'}")
+                if "timeout_ms" in error and error["timeout_ms"] is not None:
+                    lines.append(f"  Timeout: {error['timeout_ms']} ms")
+                if "select_branch" in error and error["select_branch"]:
+                    lines.append(f"  Select branch: {error['select_branch']}")
             elif "reason" in error:
                 # TransformErrorReason variant
-                validated_transform = _validate_transform_error(cast(dict[str, Any], error))
+                validated_transform = _validate_transform_error(error)
                 lines.append(f"  Reason:  {validated_transform['reason']}")
                 # Display message from either 'error' or 'message' field
                 error_message = validated_transform["error"] if "error" in validated_transform else None
@@ -240,12 +252,7 @@ class NodeDetailPanel:
                 if "field" in validated_transform and validated_transform["field"]:
                     lines.append(f"  Field:   {validated_transform['field']}")
             else:
-                # Unknown error format - this is a bug in our recording code
-                raise ValueError(
-                    f"error_json has unknown format (no 'type'+'exception' or 'reason') - "
-                    f"audit integrity violation in state {audit_context}: "
-                    f"keys={list(error.keys())}"
-                )
+                raise AuditIntegrityError("Unknown recorded node error shape")
             lines.append("")
 
         # Success reason (if present) - optional field

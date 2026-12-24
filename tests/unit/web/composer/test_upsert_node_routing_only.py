@@ -38,15 +38,12 @@ from elspeth.web.composer.proposals import build_tool_proposal_summary
 from elspeth.web.composer.protocol import ToolArgumentError
 from elspeth.web.composer.redaction import redact_tool_call_response
 from elspeth.web.composer.redaction_telemetry import NoopRedactionTelemetry
-from elspeth.web.composer.required_controls import wire_required_controls_state
 from elspeth.web.composer.service import ComposerServiceImpl
 from elspeth.web.composer.skills import load_skill
-from elspeth.web.composer.state import CompositionState, EdgeSpec, NodeSpec, OutputSpec, PipelineMetadata, SourceSpec
+from elspeth.web.composer.state import CompositionState, EdgeSpec, NodeSpec, OutputSpec
 from elspeth.web.composer.tools import ToolResult, get_tool_definitions, transforms
-from elspeth.web.composer.tools import execute_tool as production_execute_tool
 from elspeth.web.composer.tools._common import (
     _DUPLICATE_CONSUMER_REASON,
-    _options_with_default_prompt_template_review,
     _serialize_set_pipeline_node,
 )
 from elspeth.web.composer.tools.transforms import _UpsertNodeArgumentsModel
@@ -54,7 +51,6 @@ from elspeth.web.interpretation_state import (
     AUTHORING_METADATA_OPTION_KEYS,
     INTERPRETATION_REQUIREMENTS_KEY,
     PROMPT_SHIELD_USER_TERM,
-    REQUIRED_CONTROL_AUTO_WIRED_USER_TERM,
     InterpretationReviewSite,
     approved_prompt_artifact_hash_from_options,
     pending_execution_interpretation_sites,
@@ -64,11 +60,13 @@ from elspeth.web.interpretation_state import (
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
 from elspeth.web.sessions.converters import state_from_record
 from elspeth.web.sessions.protocol import CompositionStateData
-from elspeth.web.sessions.routes.composer import proposals as proposal_routes
+from tests.fixtures.composer_fakes import StaticPluginSnapshotFactory
 from tests.helpers.prompt_review import reviewed_anchor_kwargs
+from tests.helpers.proposal_admission import admitted
 from tests.helpers.session_fences import acquire_compose_context
+from tests.helpers.tool_calls import execute_tool as production_execute_tool
 from tests.unit.web.composer import _fork_facts_graph as fork_graph
-from tests.unit.web.composer.test_planner_authoring_aids import _guardrail_profile_view
+from tests.unit.web.composer._helpers import with_loop_offer
 from tests.unit.web.composer.test_prompt_patch_reviews import _approved_state
 from tests.unit.web.composer.test_service import _make_llm_response, _make_settings
 from tests.unit.web.composer.test_tools import _mock_catalog, execute_tool
@@ -611,121 +609,6 @@ def test_on_a_step_above_the_echo_cap_the_receipt_is_still_the_whole_report() ->
 # ── T7: the S1 repair over auto-wired shields (either outcome is measured) ───
 
 
-def _s1_state(tmp_path: Path) -> tuple[CompositionState, PolicyCatalogView, PluginAvailabilitySnapshot]:
-    (tmp_path / "outputs").mkdir()
-    view, snapshot = _guardrail_profile_view(tmp_path)
-    state = CompositionState(source=None, nodes=(), edges=(), outputs=(), metadata=PipelineMetadata(name="s1"), version=1).with_source(
-        SourceSpec(
-            plugin="csv",
-            on_success="rows",
-            on_validation_failure="discard",
-            options={
-                "path": "/data/in.csv",
-                "schema": {"mode": "flexible", "fields": ["ticket_id: str", "body: str"], "guaranteed_fields": ["ticket_id", "body"]},
-            },
-        )
-    )
-
-    def node(node_id: str, **fields: Any) -> NodeSpec:
-        defaults: dict[str, Any] = {"condition": None, "routes": None, "fork_to": None, "branches": None, "policy": None, "merge": None}
-        return NodeSpec(id=node_id, node_type="transform", on_error="discard", **{**defaults, **fields})
-
-    state = state.with_node(
-        node("prep", plugin="passthrough", input="rows", on_success="prepped", options={"schema": {"mode": "observed"}})
-    )
-    for llm_id in ("llm_1", "llm_2", "llm_3"):
-        options = {
-            "profile": "sonnet",
-            "system_prompt": "You assess.",
-            "prompt_template": "Assess {{ row.ticket_id }}: {{ row.body }}.",
-            "required_input_fields": ["ticket_id", "body"],
-            "response_field": f"a_{llm_id}",
-            "schema": {"mode": "observed"},
-        }
-        # The open prompt card an upsert of an LLM step stages, so the user can approve it as the card does.
-        carded = _options_with_default_prompt_template_review(node_id=llm_id, plugin="llm", options=options)
-        state = state.with_node(node(llm_id, plugin="llm", input="prepped", on_success=f"out_{llm_id}", options=carded))
-        state = state.with_output(
-            OutputSpec(name=f"out_{llm_id}", plugin="csv", options={"path": f"outputs/{llm_id}.csv"}, on_write_failure="discard")
-        )
-    state = wire_required_controls_state(state, snapshot, view)
-    for wired in list(state.nodes):
-        options = deep_thaw(wired.options)
-        rows = [
-            row for row in options.get(INTERPRETATION_REQUIREMENTS_KEY, []) if row["user_term"] == REQUIRED_CONTROL_AUTO_WIRED_USER_TERM
-        ]
-        for row in rows:
-            artifact_hash = pipeline_decision_artifact_hash(wired, state.nodes, user_term=REQUIRED_CONTROL_AUTO_WIRED_USER_TERM)
-            row.update(
-                {
-                    "status": "resolved",
-                    "event_id": f"ack-{wired.id}",
-                    "accepted_value": row["draft"],
-                    "accepted_artifact_hash": artifact_hash,
-                }
-            )
-        if rows:
-            state = state.with_node(replace(wired, options=options))
-    return state, view, snapshot
-
-
-def _disclosures(state: CompositionState) -> dict[str, str]:
-    return {
-        node.id: row["status"]
-        for node in state.nodes
-        for row in deep_thaw(node.options).get(INTERPRETATION_REQUIREMENTS_KEY, [])
-        if row["user_term"] == REQUIRED_CONTROL_AUTO_WIRED_USER_TERM
-    }
-
-
-def _s1_fork_repair(
-    state: CompositionState, view: PolicyCatalogView, snapshot: PluginAvailabilitySnapshot, *, routing_only: bool
-) -> tuple[CompositionState, list[str]]:
-    """Put a fork gate in front of the S1 prompt shields and re-point each shield at its branch."""
-    shields = sorted(node.id for node in state.nodes if node.plugin == "aws_bedrock_prompt_shield")
-    fan = production_execute_tool(
-        "upsert_node",
-        {
-            "id": "fan",
-            "node_type": "gate",
-            "input": _node(state, shields[0]).input,
-            "condition": "True",
-            "routes": {"true": "fork", "false": "fork"},
-            "fork_to": [f"br_{shield}" for shield in shields],
-        },
-        state,
-        view,
-        plugin_snapshot=snapshot,
-    )
-    assert fan.success
-    state = fan.updated_state
-    for shield in shields:
-        if routing_only:
-            arguments: dict[str, Any] = {"id": shield, "node_type": "transform", "input": f"br_{shield}", "routing_only": True}
-        else:
-            arguments = {**_serialize_set_pipeline_node(_node(state, shield)), "input": f"br_{shield}"}
-        result = production_execute_tool("upsert_node", arguments, state, view, plugin_snapshot=snapshot)
-        assert result.success, [entry.to_dict() for entry in result.validation.errors]
-        if routing_only:
-            assert _data(result)["reopened_reviews"] == [
-                {"component_id": shield, "kind": "pipeline_decision", "user_term": REQUIRED_CONTROL_AUTO_WIRED_USER_TERM}
-            ]
-        state = result.updated_state
-    return state, shields
-
-
-@pytest.mark.parametrize("routing_only", [True, False], ids=["routing_only", "whole_step_control"])
-def test_s1_fork_repair_reopens_each_repointed_disclosure_and_ends_valid(tmp_path: Path, routing_only: bool) -> None:
-    state, view, snapshot = _s1_state(tmp_path)
-    assert set(_disclosures(state).values()) == {"resolved"} and len(_disclosures(state)) == 6
-    state, shields = _s1_fork_repair(state, view, snapshot, routing_only=routing_only)
-
-    assert _disclosures(state) == {node_id: ("pending" if node_id in shields else "resolved") for node_id in _disclosures(state)}, (
-        "each re-pointed shield's disclosure re-opens; the content-safety controls downstream keep theirs"
-    )
-    assert state.validate().errors == (), [entry.to_dict() for entry in state.validate().errors]
-
-
 @pytest.fixture
 def operation_store(tmp_path: Path) -> Any:
     yield from _operation_store_fixture.__wrapped__(tmp_path)
@@ -794,26 +677,6 @@ async def _approve_through_service(
         repository.release(running.session_operation_context)
     assert final_record is not None
     return state_from_record(final_record)
-
-
-@pytest.mark.asyncio
-async def test_s1_each_reopened_disclosure_is_approved_through_the_session_service_and_the_run_gate_clears(
-    tmp_path: Path, operation_store: Any
-) -> None:
-    state, view, snapshot = _s1_state(tmp_path)
-    prompt_cards = _pending(state)
-    assert [kind for _, kind, _ in prompt_cards] == ["llm_prompt_template"] * 3, "S1 starts with only its three prompt cards open"
-    state, shields = _s1_fork_repair(state, view, snapshot, routing_only=True)
-    reopened = [(shield, "pipeline_decision", REQUIRED_CONTROL_AUTO_WIRED_USER_TERM) for shield in shields]
-    assert _pending(state) == sorted(prompt_cards + reopened), "the rewire re-opened exactly the named disclosures"
-
-    final = await _approve_through_service(operation_store, state, (*reopened, *prompt_cards))
-
-    assert set(_disclosures(final).values()) == {"resolved"} and len(_disclosures(final)) == 6
-    assert pending_execution_interpretation_sites(final) == (), _pending(final)
-    assert final.validate().errors == (), [entry.to_dict() for entry in final.validate().errors]
-    for shield in shields:
-        assert _node(final, shield).input == f"br_{shield}", "approval kept the rewire"
 
 
 @pytest.mark.asyncio
@@ -887,7 +750,9 @@ async def _stage_proposal(
     async with acquire_compose_context(sessions, session_id) as operation_context:
         outcome, _ = await composer._dispatch_tool_batch(
             call_model=_CallModelOutcome(
-                completion=_make_llm_response(tool_calls=[{"id": "rewire-1", "name": "upsert_node", "arguments": arguments}])
+                completion=with_loop_offer(
+                    _make_llm_response(tool_calls=[{"id": "rewire-1", "name": "upsert_node", "arguments": arguments}])
+                )
             ),
             state=state,
             last_validation=None,
@@ -907,7 +772,7 @@ async def _stage_proposal(
             initial_version=state.version,
             deadline=asyncio.get_running_loop().time() + 60,
             progress=None,
-            session_scope="routing-only-approval-test",
+            session_scope=f"session:{session_id}",
             advisor_calls_used=0,
             composition_turns_used=0,
             discovery_turns_used=0,
@@ -933,10 +798,8 @@ async def test_a_staged_rewire_accepted_through_the_route_commits_the_previewed_
         catalog=catalog, settings=_make_settings(data_dir=tmp_path), sessions_service=service, session_engine=service._engine
     )
 
-    def trained_dispatch(name: str, arguments: dict[str, Any], state: Any, _route_catalog: Any, **kwargs: Any) -> Any:
-        return production_execute_tool(name, arguments, state, policy_catalog, **{**kwargs, "plugin_snapshot": snapshot})
-
-    monkeypatch.setattr(proposal_routes, "execute_tool", trained_dispatch)
+    app.state.catalog_service = catalog
+    app.state.plugin_snapshot_factory = StaticPluginSnapshotFactory(snapshot)
     session = await service.create_session("alice", "Routing-only approval", "local")
     await service.update_composer_preferences(session.id, trust_mode="explicit_approve", density_default="high", actor="user:alice")
     document = _with_sinks(_approved_state(), "errors").to_dict()
@@ -1017,7 +880,9 @@ def test_every_teaching_surface_says_a_rewire_can_reopen_a_review_and_none_says_
     composer = " ".join(load_skill("pipeline_composer").split())
     capabilities = " ".join(load_skill("pipeline_capabilities").split())
     for text in (upsert["description"], composer):
-        assert "(prompt shield)" in text and "of a gate's routes" in text and _REOPEN_CLAUSE in text
+        assert "(prompt shield)" in text and _REOPEN_CLAUSE in text
+    # A gate review reads only the gate itself, so no rewire of another step re-opens it.
+    assert "A review of a gate's routes re-opens only when you edit that gate." in composer
     assert "routing_only" in upsert["parameters"]["properties"]
     for key in ("routing_update", "options_preserved", "reopened_reviews", "reopened_review_count", "component_id", "user_term"):
         assert f"`{key}`" in upsert["description"], key
@@ -1036,7 +901,7 @@ def test_no_text_offers_routing_only_to_an_aggregation() -> None:
         paragraph = " ".join(raw.split())
         if "routing_only" in paragraph and "aggregation" in paragraph:
             assert "aggregation through `input`" in paragraph and "re-sent whole" in paragraph, paragraph
-    assert "keeps a transform's options" in _DUPLICATE_CONSUMER_REASON
+    assert "routing_only rewire preserves a transform's options" in _DUPLICATE_CONSUMER_REASON
     assert "upsert_node" not in _DUPLICATE_CONSUMER_REASON, "the facts name no call (form B)"
 
 
@@ -1076,22 +941,24 @@ def test_the_persisted_tool_row_never_carries_a_reopened_reviews_user_term(monke
     # The chat-storage projection (chat_messages.tool_calls) built from the same row.
     arguments_canonical = canonical_json(arguments)
     result_canonical = canonical_json(response)
-    invocation = ComposerToolInvocation(
-        tool_call_id="call-r1",
-        tool_name="upsert_node",
-        arguments_canonical=arguments_canonical,
-        arguments_hash=hashlib.sha256(arguments_canonical.encode("utf-8")).hexdigest(),
-        result_canonical=result_canonical,
-        result_hash=hashlib.sha256(result_canonical.encode("utf-8")).hexdigest(),
-        status=ComposerToolStatus.SUCCESS,
-        error_class=None,
-        error_message=None,
-        version_before=1,
-        version_after=2,
-        started_at=datetime(2026, 11, 21, tzinfo=UTC),
-        finished_at=datetime(2026, 11, 21, tzinfo=UTC),
-        latency_ms=3,
-        actor="composer-web:user-test",
+    invocation = admitted(
+        ComposerToolInvocation(
+            tool_call_id="call-r1",
+            tool_name="upsert_node",
+            arguments_canonical=arguments_canonical,
+            arguments_hash=hashlib.sha256(arguments_canonical.encode("utf-8")).hexdigest(),
+            result_canonical=result_canonical,
+            result_hash=hashlib.sha256(result_canonical.encode("utf-8")).hexdigest(),
+            status=ComposerToolStatus.SUCCESS,
+            error_class=None,
+            error_message=None,
+            version_before=1,
+            version_after=2,
+            started_at=datetime(2026, 11, 21, tzinfo=UTC),
+            finished_at=datetime(2026, 11, 21, tzinfo=UTC),
+            latency_ms=3,
+            actor="composer-web:user-test",
+        )
     )
     content, envelope = redacted_tool_invocation_content_and_envelope(invocation)
     assert _R1_SENTINEL not in content

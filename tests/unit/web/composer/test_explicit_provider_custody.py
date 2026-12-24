@@ -7,6 +7,7 @@ from uuid import uuid4
 import httpx
 import pytest
 
+from elspeth.contracts.composer_messages import UserMessage, lower_for_provider
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.session_operation import SessionOperationKind
 from elspeth.web.composer import prompt_guard_clients
@@ -24,6 +25,7 @@ from elspeth.web.required_work import (
     RequiredWorkSource,
 )
 from tests.helpers.prompt_guard_audit import assert_prompt_guard_wire_payload
+from tests.unit.web.composer._advisor_request_builders import advisor_request
 from tests.unit.web.composer.test_llm_sampling_config import _settings
 from tests.unit.web.composer.test_prompt_guard_admission import _checks
 from tests.unit.web.sessions.test_token_usage_adapters import _ledger, _quota_service
@@ -111,9 +113,7 @@ async def test_required_gateway_without_recorder_retains_and_settles_actual_audi
     monkeypatch.setattr(litellm, "acompletion", completion)
     gateway = ProviderGateway(model="test/model", settings=settings, endpoint_base_url=None, endpoint_api_key=None)
     with prompt_guard_user_scope(user_prompt):
-        result = await gateway._call_llm_with_audit(
-            [{"role": "user", "content": user_prompt}], [], timeout=5, recorder=None, provider_custody=custody
-        )
+        result = await gateway._call_llm_with_audit([UserMessage(user_prompt)], [], timeout=5, recorder=None, provider_custody=custody)
     assert result.message.content == "An ordinary provider reply."
     assert len(physical_calls) == 1
     assert len(_ledger(engine)) == 1
@@ -200,9 +200,7 @@ async def test_sdk_and_audit_construction_failure_retain_originals_and_unknown_a
     monkeypatch.setattr(provider_gateway, "build_llm_call_record", broken_audit)
     gateway = ProviderGateway(model="test/model", settings=settings, endpoint_base_url=None, endpoint_api_key=None)
     with prompt_guard_user_scope(user_prompt), pytest.raises(BaseExceptionGroup) as caught:
-        await gateway._call_llm_with_audit(
-            [{"role": "user", "content": user_prompt}], [], timeout=5, recorder=None, provider_custody=custody
-        )
+        await gateway._call_llm_with_audit([UserMessage(user_prompt)], [], timeout=5, recorder=None, provider_custody=custody)
 
     def leaves(error):
         if isinstance(error, BaseExceptionGroup):
@@ -254,7 +252,7 @@ async def test_actual_title_producer_settles_provider_then_owned_title_sql(tmp_p
         )
 
     monkeypatch.setattr(litellm, "acompletion", completion)
-    audit_messages = [{"role": "user", "content": user_prompt}]
+    audit_messages = [UserMessage(user_prompt)]
     with prompt_guard_user_scope(user_prompt):
         await _maybe_auto_title_session_required(
             service=service,
@@ -341,7 +339,7 @@ async def test_actual_advisor_producer_retains_complete_audit_without_recorder(t
     with prompt_guard_user_scope(user_prompt):
         task = asyncio.create_task(
             advisor._call_advisor_with_audit(
-                {"trigger": "reactive", "problem_summary": "Review source fields", "recent_errors": [], "attempted_actions": []},
+                advisor_request(problem_summary="Review source fields"),
                 recorder=None,
                 timeout=5,
                 provider_owner=owner,
@@ -453,7 +451,7 @@ async def test_actual_planner_producer_uses_physical_sdk_and_settles_failed_call
             ),
             lifecycle=_lifecycle(),
             recorder=recorder,
-            candidate_finalizer=lambda candidate: candidate,
+            candidate_finalizer=lambda _before, _candidate: None,
             provider_service=service,
             provider_owner=owner,
         )
@@ -508,6 +506,7 @@ async def test_callback_failure_is_actual_undispatched_disposition_and_never_sdk
     sdk_entries.clear()
     with prompt_guard_user_scope(user_prompt), pytest.raises(ValueError) as caught:
         async with provider_call_scope(custody):
+            projection = lower_for_provider([UserMessage(user_prompt)])
             await _litellm_acompletion(
                 provider_custody=custody,
                 on_provider_dispatch=callback,
@@ -516,7 +515,8 @@ async def test_callback_failure_is_actual_undispatched_disposition_and_never_sdk
                 prompt_guard_role="composer",
                 prompt_guard_user_prompt=user_prompt,
                 model="test/model",
-                messages=[{"role": "user", "content": user_prompt}],
+                messages=projection.messages,
+                prompt_guard_evidence=projection.evidence,
             )
     assert caught.value is callback_error
     assert sdk_entries == []

@@ -15,13 +15,16 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from types import CodeType, FunctionType
+from unittest.mock import Mock
 from uuid import UUID
 
 import pytest
 import pytest_asyncio
 import structlog
 from fastapi import FastAPI
+from sqlalchemy.exc import OperationalError
 from starlette.requests import Request
+from structlog.testing import capture_logs
 
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.session_operation import SessionOperationKind
@@ -34,6 +37,8 @@ from elspeth.web.composer.tutorial_service import _run_live_tutorial
 from elspeth.web.coordination.contracts import RecoveryRequiredReason
 from elspeth.web.coordination.lifecycle import SessionOperationLease
 from elspeth.web.coordination.sqlite_authority import SQLiteLocalSessionOperationAuthority
+from elspeth.web.execution import recovery as recovery_module
+from elspeth.web.execution.errors import NoCompositionStateError
 from elspeth.web.execution.progress import ProgressBroadcaster
 from elspeth.web.execution.recovery import RunRecoveryCoordinator
 from elspeth.web.execution.routes import create_execution_router
@@ -42,6 +47,7 @@ from elspeth.web.execution_lease_cleanup import ExecutionAcquisitionObligation, 
 from elspeth.web.process_recovery import ProcessRecovery
 from elspeth.web.required_executor import RequiredGenerationUnavailable
 from elspeth.web.sessions.engine import create_session_engine
+from elspeth.web.sessions.protocol import DamagedRunRecordError
 from elspeth.web.sessions.schema import initialize_session_schema
 from elspeth.web.sessions.service import SessionServiceImpl
 from elspeth.web.sessions.telemetry import build_sessions_telemetry
@@ -63,7 +69,7 @@ async def test_tutorial_uses_application_execution_obligation_before_state_refus
     app.state.execution_service = actual.service
     app.state.execution_lease_release_registry = actual.registry
     request = Request({"type": "http", "app": app})
-    with pytest.raises(ValueError, match=r"state|State"):
+    with pytest.raises(NoCompositionStateError, match="No composition state exists"):
         await _run_live_tutorial(
             request=request,
             user=UserIdentity(user_id="tutorial-user", username="tutorial-user"),
@@ -652,6 +658,86 @@ async def test_actual_recovery_preadmits_and_closes_missing_baseline_or_late_aut
         assert obligation.pipeline is None, "recovery early return submitted a pipeline"
 
 
+async def _pass_over_a_damaged_run(actual, monkeypatch, tmp_path, at_the_close) -> tuple[RunRecoveryCoordinator, UUID]:
+    """A coordinator whose visit to the one seeded run finds damage once it holds the lease.
+
+    ``at_the_close`` runs in the first authority transaction after that, which
+    is the release of the lease; the real release has committed before it.
+    """
+    run_id = await actual.seed_run(_insert_session(actual.sessions._engine))
+    found = threading.Event()
+
+    def find_damage(*_args, **_kwargs):
+        found.set()
+        raise DamagedRunRecordError(str(run_id), error_type="AuditIntegrityError")
+
+    monkeypatch.setattr(recovery_module, "observe_run", Mock(spec=recovery_module.observe_run, side_effect=find_damage))
+    authority = actual.sessions.session_operation_authority
+    original = SQLiteLocalSessionOperationAuthority._locked_transaction
+
+    @contextmanager
+    def transaction(self, session_id):
+        with original(self, session_id) as connection:
+            yield connection
+        if self is authority and found.is_set():
+            at_the_close()
+
+    monkeypatch.setattr(SQLiteLocalSessionOperationAuthority, "_locked_transaction", transaction)
+    coordinator = RunRecoveryCoordinator(
+        actual.sessions,
+        actual.service,
+        BlobServiceImpl(actual.sessions._engine, tmp_path / "blobs"),
+        landscape_url=f"sqlite:///{tmp_path / 'landscape.db'}",
+        create_tables=True,
+    )
+    return coordinator, run_id
+
+
+@pytest.mark.asyncio
+async def test_actual_cancel_while_a_damaged_runs_lease_closes_leaves_alone(actual, monkeypatch, tmp_path):
+    entered, allowed = threading.Event(), threading.Event()
+    actual.gates.append(allowed)
+
+    def hold():
+        entered.set()
+        assert allowed.wait(5), "control release gate was not opened"
+
+    coordinator, run_id = await _pass_over_a_damaged_run(actual, monkeypatch, tmp_path, hold)
+    recovery = asyncio.create_task(coordinator.recover())
+    actual.tasks.append(recovery)
+    await _until(entered.is_set)
+    recovery.cancel()
+    await asyncio.sleep(0.05)
+    assert not recovery.done()
+    allowed.set()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(recovery, 5)
+    assert actual.service.get_damaged_run_ids() == {str(run_id)}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("answer_lost", [True, False])
+async def test_actual_failure_while_a_damaged_runs_lease_closes_is_logged_for_that_run(actual, monkeypatch, tmp_path, answer_lost):
+    """A lost answer to the release is none: the store shows the lease released when it is asked again."""
+    failure = (
+        OperationalError("UPDATE session_operation_fences", {}, Exception("the store did not answer"))
+        if answer_lost
+        else RuntimeError("a fault of this process")
+    )
+
+    def fail():
+        raise failure
+
+    actual.witnessed_cleanup_errors.append(failure)
+    coordinator, run_id = await _pass_over_a_damaged_run(actual, monkeypatch, tmp_path, fail)
+    with capture_logs() as logs:
+        await asyncio.wait_for(coordinator.recover(), 5)
+    assert [(event["run_id"], event["error_type"]) for event in logs if event["event"] == "run_recovery_candidate_failed"] == (
+        [] if answer_lost else [(str(run_id), "RuntimeError")]
+    )
+    assert actual.service.get_damaged_run_ids() == {str(run_id)}
+
+
 @pytest.mark.asyncio
 async def test_actual_pipeline_decision_refuses_copied_or_wrong_kind_context_without_submission(actual):
     obligation, lease = await actual.lease(_insert_session(actual.sessions._engine))
@@ -749,7 +835,7 @@ def _hold_actual_run_read(monkeypatch, actual, fault=None):
     engine = actual.sessions._engine
     original = engine.begin
     original_run_sync = SessionServiceImpl._run_sync
-    read_codes = [code for code in SessionServiceImpl.get_run.__code__.co_consts if isinstance(code, CodeType) and code.co_name == "_sync"]
+    read_codes = [code for code in SessionServiceImpl.find_run.__code__.co_consts if isinstance(code, CodeType) and code.co_name == "_sync"]
     assert len(read_codes) == 1
     read_code = read_codes[0]
     in_run_read = ContextVar("execute_control_actual_run_read", default=False)

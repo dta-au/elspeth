@@ -99,6 +99,12 @@ def test_a_failed_collector_state_without_a_typed_error_is_corruption(error_json
         parse_collector_group_failure_hold("t-1", "collector-1", error_json)
 
 
+def test_duplicate_hold_type_cannot_hide_the_group_failure() -> None:
+    damaged = _written()[:-1] + ',"type":"QuarantinedMember"}'
+    with pytest.raises(AuditIntegrityError, match="malformed error_json"):
+        parse_collector_group_failure_hold("t-1", "collector-1", damaged)
+
+
 def _empty_group_run(run_id: str) -> tuple[Any, str]:
     """A run with a collector node and one recorded zero-member group, through the real writers."""
     from elspeth.contracts import NodeType

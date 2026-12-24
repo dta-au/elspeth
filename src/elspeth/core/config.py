@@ -36,6 +36,7 @@ from elspeth.contracts.audit_export import (
     validate_content_namespace,
     validate_credential_free_identifier,
 )
+from elspeth.contracts.config.runtime import ResolvedServiceRateLimit
 from elspeth.contracts.emitted_option import ENV_VAR_REFERENCE_PATTERN
 from elspeth.contracts.enums import UNIQUE_NODE_NAMES_RULE, OutputMode, RunMode
 from elspeth.contracts.freeze import deep_thaw
@@ -1580,10 +1581,11 @@ class TransformSettings(BaseModel):
 class SinkSettings(BaseModel):
     """Sink plugin configuration per architecture."""
 
-    model_config = {"frozen": True, "extra": "forbid"}
+    model_config = {"frozen": True, "extra": "forbid", "hide_input_in_errors": True}
 
     plugin: str = Field(description="Plugin name (csv, json, database, webhook, etc.)")
     options: dict[str, Any] = Field(
+        repr=False,
         default_factory=dict,
         description="Plugin-specific configuration options",
     )
@@ -1662,7 +1664,7 @@ class LandscapeExportSettings(BaseModel):
     exporter_version: Literal["landscape-exporter-auth-v2"] = "landscape-exporter-auth-v2"
     auth_events: Literal["omitted", "deployment_snapshot"] = "omitted"
     compartment_id: str | None = None
-    serialization_version: Literal["audit-export-v3"] = "audit-export-v3"
+    serialization_version: Literal["audit-export-v4"] = "audit-export-v4"
     chunking_algorithm_version: str = Field(default="record-framing-v1", min_length=1, max_length=64)
     include_raw_error_rows: bool = False
     total_record_limit: int | None = Field(default=None, gt=0, le=AUDIT_EXPORT_MAX_TOTAL_RECORDS)
@@ -1795,7 +1797,7 @@ class LandscapeExportSettings(BaseModel):
 class LandscapeSettings(BaseModel):
     """Landscape audit system configuration per architecture."""
 
-    model_config = {"frozen": True, "extra": "forbid"}
+    model_config = {"frozen": True, "extra": "forbid", "hide_input_in_errors": True}
 
     enabled: bool = Field(default=True, description="Reserved — Landscape recording is always active (audit trail is mandatory)")
 
@@ -1822,6 +1824,7 @@ class LandscapeSettings(BaseModel):
     # explicit deployments override this in their own settings.yaml.
     url: str = Field(
         default="sqlite:///./data/audit.db",
+        repr=False,
         description="Full SQLAlchemy database URL",
     )
     encryption_key_env: str = Field(
@@ -1873,23 +1876,15 @@ class LandscapeSettings(BaseModel):
         type while the URL opens another. SQLCipher uses sqlite:// URLs
         with a passphrase — the scheme is 'sqlite' for both backends.
         """
-        from sqlalchemy.engine.url import make_url
+        from elspeth.contracts.database_dialect import DATABASE_DRIVERS
+        from elspeth.contracts.database_url import parse_database_url
 
-        # Valid URL scheme prefixes for each backend
-        backend_to_schemes: dict[str, tuple[str, ...]] = {
-            "sqlite": ("sqlite",),
-            "sqlcipher": ("sqlite",),  # same scheme, different runtime
-            "postgresql": ("postgresql",),
-        }
-        parsed = make_url(self.url)
-        # drivername can be "postgresql+psycopg2" etc. — check the base
-        base_scheme = parsed.drivername.split("+")[0]
-        allowed = backend_to_schemes[self.backend]
+        parsed = parse_database_url(self.url)
+        base_scheme = DATABASE_DRIVERS[parsed.drivername]
+        allowed = ("sqlite" if self.backend == "sqlcipher" else self.backend,)
         if base_scheme not in allowed:
             raise ValueError(
-                f"backend={self.backend!r} requires URL scheme "
-                f"{' or '.join(repr(s) for s in allowed)}, "
-                f"got {parsed.drivername!r} from url={self.url!r}"
+                f"backend={self.backend!r} requires URL scheme {' or '.join(repr(s) for s in allowed)}, got {parsed.drivername!r}"
             )
         return self
 
@@ -1909,9 +1904,9 @@ class ConcurrencySettings(BaseModel):
 class DatabaseSettings(BaseModel):
     """Database connection configuration."""
 
-    model_config = {"frozen": True, "extra": "forbid"}
+    model_config = {"frozen": True, "extra": "forbid", "hide_input_in_errors": True}
 
-    url: str = Field(description="SQLAlchemy database URL")
+    url: str = Field(description="SQLAlchemy database URL", repr=False)
     pool_size: int = Field(default=5, gt=0, description="Connection pool size")
     echo: bool = Field(default=False, description="Echo SQL statements")
 
@@ -1921,7 +1916,10 @@ class ServiceRateLimit(BaseModel):
 
     model_config = {"frozen": True, "extra": "forbid"}
 
-    requests_per_minute: int = Field(default=60, gt=0, description="Maximum requests per minute")
+    requests_per_minute: int | None = Field(default=None, gt=0, description="Override the default requests per minute")
+    limiter_wait_seconds: float | None = Field(
+        default=None, strict=True, gt=0, allow_inf_nan=False, description="Override the default limiter wait cap"
+    )
 
 
 class RateLimitSettings(BaseModel):
@@ -1942,26 +1940,34 @@ class RateLimitSettings(BaseModel):
     model_config = {"frozen": True, "extra": "forbid"}
 
     enabled: bool = Field(default=True, description="Enable rate limiting for external calls")
-    default_requests_per_minute: int = Field(default=60, gt=0, description="Default per-minute rate limit for unconfigured services")
+    default_requests_per_minute: int = Field(default=60, gt=0, description="Requests per minute unless overridden for a service")
+    default_limiter_wait_seconds: float | None = Field(
+        default=None,
+        strict=True,
+        gt=0,
+        allow_inf_nan=False,
+        description="Maximum limiter wait in seconds unless overridden, null for no cap",
+    )
     persistence_path: str | None = Field(default=None, description="SQLite path for cross-process limits")
     services: dict[str, ServiceRateLimit] = Field(default_factory=dict, description="Per-service rate limit configurations")
 
-    def get_service_config(self, service_name: str) -> ServiceRateLimit:
-        """Get rate limit config for a service, with fallback to defaults."""
-        if service_name in self.services:
-            return self.services[service_name]
-        return ServiceRateLimit(
-            requests_per_minute=self.default_requests_per_minute,
+    def get_service_config(self, service_name: str) -> ResolvedServiceRateLimit:
+        """Resolve rate and wait cap independently."""
+        return ResolvedServiceRateLimit.from_overrides(
+            self.services.get(service_name), self.default_requests_per_minute, self.default_limiter_wait_seconds
         )
 
 
 class CheckpointSettings(BaseModel):
     """Configuration for crash recovery checkpointing.
 
-    Checkpoint frequency trade-offs:
-    - every_row: Safest, can resume from any row. Higher I/O overhead.
-    - every_n: Balance safety and performance. Lose up to N-1 rows on crash.
-    - aggregation_only: Fastest, checkpoint only at aggregation flushes.
+    A checkpoint is made after an output write is durable, at most one per
+    write however many rows it holds. It keeps the trigger times of open
+    batches; finished rows are recorded with the write itself, so no frequency
+    loses them.
+    - every_row: at the first row of every write.
+    - every_n: at the first row of a write that completes a multiple of N rows.
+    - aggregation_only: the same as every_row today.
     """
 
     model_config = {"frozen": True, "extra": "forbid"}
@@ -1998,7 +2004,17 @@ class PayloadStoreSettings(BaseModel):
         default=Path(".elspeth/payloads"),
         description="Base path for filesystem backend",
     )
-    retention_days: int = Field(default=90, gt=0, description="Payload retention in days")
+    shared: bool = Field(
+        default=False,
+        strict=True,
+        description="Use bounded shared-filesystem retries for CLI payload reads and treat unresolved visibility as transient.",
+    )
+    retention_days: int = Field(
+        default=90,
+        gt=0,
+        strict=True,
+        description="Default age in days for explicit managed payload purge. No automatic cleanup is scheduled.",
+    )
 
 
 class ExporterSettings(BaseModel):
@@ -2103,7 +2119,7 @@ class ElspethSettings(BaseModel):
     layer; deep-freezing Settings would break the deepcopy loading pipeline).
     """
 
-    model_config = {"frozen": True, "extra": "forbid"}
+    model_config = {"frozen": True, "extra": "forbid", "hide_input_in_errors": True}
 
     # Required - core pipeline definition
     sources: dict[str, SourceSettings] = Field(
@@ -2924,6 +2940,7 @@ def _sanitize_dsn(
     url: str,
     *,
     fail_if_no_key: bool = True,
+    sqlcipher: bool = False,
 ) -> tuple[str, str | None, bool]:
     """Sanitize a database connection URL by removing/fingerprinting the password.
 
@@ -2934,9 +2951,14 @@ def _sanitize_dsn(
 
     Returns:
         Tuple of (sanitized_url, password_fingerprint or None, had_password)
-        The third element indicates whether the original URL had a password.
+        The third element indicates whether a credential field was removed.
+        Rejected URLs other than bad ports, including URLs the driver cannot
+        compile, yield a category marker, None and False.
 
     Raises:
+        InvalidDatabaseURL: If the port is invalid.
+        ValueError: If sqlcipher=True and a SQLCipher connect option is repeated or
+                    cannot be converted.
         SecretFingerprintError: If password found, no key available,
                                 and fail_if_no_key=True
 
@@ -2944,113 +2966,40 @@ def _sanitize_dsn(
         >>> _sanitize_dsn("postgresql://user:secret@host/db")  # secret-scan: allow-this-line
         ("postgresql://user@host/db", "abc123...", True)
     """
-    from sqlalchemy.engine import URL
-    from sqlalchemy.engine.url import make_url
-    from sqlalchemy.exc import ArgumentError
-
-    from elspeth.contracts.url import _scrub_odbc_connect_value
+    from elspeth.contracts.database_url import DatabaseURLRejection, InvalidDatabaseURL, parse_database_url
+    from elspeth.contracts.url import SanitizedDatabaseUrl
+    from elspeth.core.security import secret_fingerprint
 
     try:
-        parsed = make_url(url)
-    except ArgumentError as parse_err:
-        # Not a valid SQLAlchemy URL — but it might still contain credentials.
-        # A typo in the scheme (e.g. "postgreql://user:secret@host/db") bypasses
-        # make_url() parsing, so we must check for credential patterns before
-        # passing the raw URL through.  The RFC 3986 userinfo pattern is
-        # "://<user>:<password>@<host>".
-        import re
+        parsed = parse_database_url(url)
+    except InvalidDatabaseURL as parse_err:
+        if parse_err.reason is DatabaseURLRejection.BAD_PORT:
+            raise
+        return parse_err.reason.marker, None, False
 
-        if re.search(r"://[^/@]+:[^/@]+@", url):
-            raise SecretFingerprintError(
-                "Unparsable database URL appears to contain credentials "
-                "(detected '://<user>:<password>@<host>' pattern). "
-                "Fix the URL so SQLAlchemy can parse it, or remove the "
-                "embedded password. Raw URL will NOT be passed through to "
-                "prevent credential leaks into the audit trail."
-            ) from parse_err
-        return url, None, False
-
-    # Check for credentials in query parameters (case-insensitive).
-    # Database drivers accept passwords via ?password=, ?pwd=, ?passwd=,
-    # and ODBC embeds them in ?odbc_connect=...PWD=...
-    _SENSITIVE_KEYS = frozenset({"password", "pwd", "passwd", "pass"})
-    scrubbed_query: dict[str, str | tuple[str, ...]] = {}
-    query_had_password = False
-    query_password_value: str | None = None
-
-    for key, value in parsed.query.items():
-        if key.lower() in _SENSITIVE_KEYS:
-            query_had_password = True
-            if query_password_value is None:
-                query_password_value = value if isinstance(value, str) else value[0]
-        elif key.lower() == "odbc_connect":
-            # SQLAlchemy's URL parser already percent-decodes query values, so
-            # each value is a plain connection string. Operate on it directly
-            # and store the scrubbed result decoded, so URL.create() below
-            # encodes it exactly once. Repeated query params arrive as a tuple.
-            values = value if isinstance(value, tuple) else (value,)
-            scrubbed_values: list[str] = []
-            embedded_password_found = False
-            for connect_value in values:
-                scrubbed_connect, embedded_passwords = _scrub_odbc_connect_value(connect_value)
-                scrubbed_values.append(scrubbed_connect)
-                if embedded_passwords:
-                    embedded_password_found = True
-                    if query_password_value is None:
-                        query_password_value = embedded_passwords[0]
-
-            if embedded_password_found:
-                query_had_password = True
-                scrubbed_query[key] = tuple(scrubbed_values) if isinstance(value, tuple) else scrubbed_values[0]
-            else:
-                scrubbed_query[key] = value
-        else:
-            scrubbed_query[key] = value
-
-    has_password = parsed.password is not None or query_had_password
-    # Use userinfo password for fingerprinting if present, else query-param password
-    fingerprint_source = parsed.password if parsed.password is not None else query_password_value
-
-    if not has_password:
-        return url, None, False
-
-    # Check if we have a fingerprint key
-    from elspeth.core.security import get_fingerprint_key
-
+    cipher = None
     try:
-        get_fingerprint_key()
-        have_key = True
-    except ValueError:
-        have_key = False
+        if sqlcipher:
+            from elspeth.core.landscape.database import LandscapeDB
 
-    # Compute fingerprint if we have a key
-    password_fingerprint = None
-    if have_key and fingerprint_source is not None:
-        from elspeth.core.security import secret_fingerprint
+            cipher = LandscapeDB.sqlcipher_arguments(parsed)
+        sanitized, fingerprint, removed = SanitizedDatabaseUrl.record_fields(parsed, fail_if_no_key=fail_if_no_key, cipher=cipher)
+    except InvalidDatabaseURL as record_err:
+        # A URL the driver cannot use is recorded like a parse refusal.
+        return record_err.reason.marker, None, False
 
-        password_fingerprint = secret_fingerprint(fingerprint_source)
-    elif fail_if_no_key:
-        raise SecretFingerprintError(
-            "Database URL contains a password but ELSPETH_FINGERPRINT_KEY "
-            "is not set. Either set the environment variable or use "
-            "ELSPETH_ALLOW_RAW_SECRETS=true for development "
-            "(not recommended for production)."
-        )
-    # else: dev mode - just remove password without fingerprint
-
-    # Reconstruct URL without password using URL.create()
-    # NOTE: Do NOT use parsed.set(password=None) - it replaces with '***' not removal
-    sanitized = URL.create(
-        drivername=parsed.drivername,
-        username=parsed.username,
-        password=None,
-        host=parsed.host,
-        port=parsed.port,
-        database=parsed.database,
-        query=scrubbed_query,
-    )
-
-    return str(sanitized), password_fingerprint, True
+    # Audit config identifies the primary password. Artifacts fingerprint
+    # the full set of sensitive values. Both use the same public target.
+    if fingerprint is not None:
+        primary = parsed.normalized_query["password"][0] if "password" in parsed.query else parsed.password
+        if primary is None:
+            for key, values in parsed.normalized_query.items():
+                if key.lower() in {"password", "pwd", "passwd", "pass"}:
+                    primary = values[0]
+                    break
+        if primary is not None:
+            fingerprint = secret_fingerprint(primary)
+    return sanitized, fingerprint, removed
 
 
 def _expand_config_templates(
@@ -3093,9 +3042,9 @@ def _reject_file_backed_template_options_for_in_memory_loader(raw_config: Mappin
     source_param="options",
     suppresses=("R5",),
     invariant=(
-        "raises SecretFingerprintError (via _sanitize_dsn) when the DSN carries a password but no "
-        "fingerprint key is available and fail_if_no_key is set; absent or non-string option values are "
-        "left for plugin config validation to classify, never coerced"
+        "stores a sanitized DSN or a category marker and propagates invalid port errors. "
+        "Raises SecretFingerprintError for a parsed password when fail_if_no_key is set and the key "
+        "is unavailable. Plugin validation classifies absent or non-string options."
     ),
     test_ref="tests/unit/core/test_config.py::TestSanitizeDsnOptionBoundary::test_dsn_password_without_key_raises",
     test_fingerprint="5ba780c9d34f540eb1e42cbd8acdecc4d41e1894e216f1dfa4dcb9ef0b6c6f4f",
@@ -3107,6 +3056,7 @@ def _sanitize_dsn_option_for_audit(
     fingerprint_name: str,
     redacted_name: str,
     fail_if_no_key: bool,
+    sqlcipher: bool = False,
 ) -> None:
     """Sanitize a DSN-bearing option in-place for audit persistence.
 
@@ -3123,6 +3073,7 @@ def _sanitize_dsn_option_for_audit(
 
     sanitized_url, password_fp, had_password = _sanitize_dsn(
         value,
+        sqlcipher=sqlcipher,
         fail_if_no_key=fail_if_no_key,
     )
     options[option_name] = sanitized_url
@@ -3228,6 +3179,7 @@ def _fingerprint_config_for_audit(
         _sanitize_dsn_option_for_audit(
             config["landscape"],
             option_name="url",
+            sqlcipher="backend" in config["landscape"] and config["landscape"]["backend"] == "sqlcipher",
             fingerprint_name="url_password_fingerprint",
             redacted_name="url_password_redacted",
             fail_if_no_key=fail_if_no_key,

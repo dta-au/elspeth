@@ -21,7 +21,7 @@ Tests for explain_token that hit this path are marked xfail.
 from __future__ import annotations
 
 import json
-from typing import Any, cast
+from typing import Any, cast, get_args
 
 import pytest
 from sqlalchemy import select
@@ -36,18 +36,19 @@ from elspeth.contracts import (
     TerminalOutcome,
     TerminalPath,
 )
-from elspeth.contracts.audit import TokenRef
-from elspeth.contracts.call_data import RawCallPayload
+from elspeth.contracts.audit import FIRST_NODE_ATTEMPT, NodeAttempt, TokenRef
+from elspeth.contracts.call_data import LLMCallError, RawCallPayload
 from elspeth.contracts.enums import CollectorGroupFailureReason, FrameKind
-from elspeth.contracts.errors import AuditIntegrityError, ExecutionError, TransformErrorReason
+from elspeth.contracts.errors import AuditIntegrityError, ExecutionError, LimiterWaitExceeded, TransformErrorReason
 from elspeth.contracts.hashing import stable_hash
 from elspeth.contracts.identity import LineageFrame
 from elspeth.contracts.sink_effects import SinkEffectAttemptAction, SinkEffectAttemptRequest
 from elspeth.core.canonical import canonical_json
 from elspeth.core.landscape.collector_group_failure_holds import collector_group_failure_hold_error
+from elspeth.core.landscape.data_flow.serialization import record_transform_reason
 from elspeth.core.landscape.lineage import explain
 from elspeth.core.landscape.run_coordination_repository import fenced_leader_transaction
-from elspeth.core.landscape.schema import transform_errors_table
+from elspeth.core.landscape.schema import calls_table, node_states_table, transform_errors_table
 from elspeth.mcp.analyzer import LandscapeAnalyzer
 from elspeth.mcp.analyzers.diagnostics import get_failure_context
 from elspeth.mcp.analyzers.queries import (
@@ -61,9 +62,10 @@ from elspeth.mcp.analyzers.queries import (
     list_runs,
     list_tokens,
 )
-from elspeth.mcp.analyzers.reports import get_error_analysis, get_run_summary
-from elspeth.mcp.types import ErrorResult
+from elspeth.mcp.analyzers.reports import get_error_analysis, get_llm_usage_report, get_run_summary
+from elspeth.mcp.types import CallStatusValue, CallTypeValue, ErrorResult
 from tests.fixtures.landscape import (
+    RecorderSetup,
     claim_test_work_item,
     leader_coordination_token,
     leader_member_token,
@@ -207,6 +209,136 @@ def _build_linear_pipeline(
 
 class TestListOperations:
     """Tests for operation filters exposed through the MCP analyzer."""
+
+    def test_operation_call_wire_literals_cover_the_loaded_enums(self) -> None:
+        assert set(get_args(CallTypeValue)) == {kind.value for kind in CallType}
+        assert set(get_args(CallStatusValue)) == {status.value for status in CallStatus}
+
+    def test_operation_calls_keep_unmeasured_provider_latency_distinct_from_zero_wait(self) -> None:
+        p = _build_linear_pipeline(complete_run=False)
+        factory = p["factory"]
+        leader = leader_coordination_token(factory, p["run_id"])
+        operation = factory.execution.begin_operation(p["source_node_id"], "source_load", coordination_token=leader)
+        factory.execution.record_operation_call(
+            operation.operation_id,
+            CallType.LLM,
+            CallStatus.ERROR,
+            RawCallPayload({"prompt": "test"}),
+            error=LLMCallError.from_limiter_refusal(LimiterWaitExceeded("documents", 0.001)),
+            latency_ms=None,
+            limiter_wait_ms=0.0,
+            coordination_token=leader,
+        )
+        [call] = get_operation_calls(p["db"], factory, operation.operation_id)
+        assert (call["latency_ms"], call["limiter_wait_ms"]) == (None, 0.0)
+        assert type(call["call_type"]) is str and call["call_type"] == "llm"
+        assert type(call["status"]) is str and call["status"] == "error"
+        assert "error_json" not in call and "request_ref" not in call and "response_ref" not in call
+
+        report = get_llm_usage_report(p["db"], factory, p["run_id"])
+        assert "llm_summary" in report
+        [plugin] = report["by_plugin"].values()
+        assert plugin["failed"] == 1
+        for stats in (plugin, report["llm_summary"]):
+            assert stats["total_calls"] == 1
+            assert stats["total_latency_ms"] is None
+            assert stats["avg_latency_ms"] is None
+            assert stats["total_limiter_wait_ms"] == 0.0
+            assert stats["avg_limiter_wait_ms"] == 0.0
+
+    def test_llm_averages_use_each_measured_population_across_call_parents(self) -> None:
+        p = _build_linear_pipeline(complete_run=False)
+        factory, run_id, state = p["factory"], p["run_id"], p["node_state"]
+        member = leader_member_token(factory, run_id)
+        item = claim_test_work_item(
+            factory, member_token=member, token_id=p["token"].token_id, node_id=state.node_id, step_index=state.step_index
+        )
+        for latency, wait in ((8.0, None), (0.0, 10.0)):
+            index = factory.execution.allocate_call_index(state.state_id, member_token=member, work_item=item)
+            factory.execution.record_call(
+                state.state_id,
+                index,
+                CallType.LLM,
+                CallStatus.SUCCESS,
+                RawCallPayload({"prompt": "test"}),
+                RawCallPayload({"response": "ok"}),
+                latency_ms=latency,
+                limiter_wait_ms=wait,
+                member_token=member,
+                work_item=item,
+            )
+        leader = leader_coordination_token(factory, run_id)
+        operation = factory.execution.begin_operation(p["source_node_id"], "source_load", coordination_token=leader)
+        factory.execution.record_operation_call(
+            operation.operation_id,
+            CallType.LLM,
+            CallStatus.ERROR,
+            RawCallPayload({"prompt": "test"}),
+            error=LLMCallError.from_limiter_refusal(LimiterWaitExceeded("documents", 0.03)),
+            limiter_wait_ms=30.0,
+            coordination_token=leader,
+        )
+        report = get_llm_usage_report(p["db"], factory, run_id)
+        assert "llm_summary" in report
+        summary = report["llm_summary"]
+        assert summary["total_calls"] == 3
+        assert (summary["total_latency_ms"], summary["avg_latency_ms"]) == (8.0, 4.0)
+        transform = report["by_plugin"]["field_mapper"]
+        assert transform["successful"] == 2
+        assert transform["avg_latency_ms"] == 4.0
+        assert transform["avg_limiter_wait_ms"] == 10.0
+        assert (summary["total_limiter_wait_ms"], summary["avg_limiter_wait_ms"]) == (40.0, 20.0)
+
+    @pytest.mark.parametrize("parent", ["state", "operation"])
+    @pytest.mark.parametrize("report", [False, True], ids=["details", "usage"])
+    @pytest.mark.parametrize("invalid_wait", [float("inf"), "invalid-duration"])
+    def test_call_readers_reject_invalid_stored_wait(self, parent: str, report: bool, invalid_wait: float | str) -> None:
+        p = _build_linear_pipeline(complete_run=False)
+        db, factory, run_id = p["db"], p["factory"], p["run_id"]
+        operation = factory.execution.begin_operation(
+            p["source_node_id"], "source_load", coordination_token=leader_coordination_token(factory, run_id)
+        )
+        state = p["node_state"]
+        insert_call = calls_table.insert().values(
+            operation_id=operation.operation_id if parent == "operation" else None,
+            state_id=state.state_id if parent == "state" else None,
+            call_type="llm",
+            status="success",
+            request_hash="a" * 64,
+            created_at=state.started_at,
+            latency_ms=2.0,
+        )
+        with db.write_connection() as conn:
+            conn.execute(insert_call.values(call_id="positive", call_index=0, limiter_wait_ms=10.0))
+            conn.execute(insert_call.values(call_id="zero", call_index=1, limiter_wait_ms=0.0))
+        control = get_llm_usage_report(db, factory, run_id)
+        assert "llm_summary" in control and control["llm_summary"]["avg_limiter_wait_ms"] == 5.0
+
+        # SQLite accepts positive infinity and can silently count text as zero in SUM.
+        with db.write_connection() as conn:
+            conn.exec_driver_sql("UPDATE calls SET limiter_wait_ms = ? WHERE call_id = ?", (invalid_wait, "zero"))
+        with pytest.raises(AuditIntegrityError, match="limiter_wait_ms"):
+            if report:
+                get_llm_usage_report(db, factory, run_id)
+            elif parent == "state":
+                get_calls(db, factory, state.state_id)
+            else:
+                get_operation_calls(db, factory, operation.operation_id)
+
+    def test_usage_rejects_nonfinite_sum_of_finite_waits(self) -> None:
+        setup = make_recorder_with_run()
+        operation = setup.execution.begin_operation(setup.source_node_id, "source_load", coordination_token=setup.coordination_token)
+        for status in (CallStatus.SUCCESS, CallStatus.ERROR):
+            setup.execution.record_operation_call(
+                operation.operation_id,
+                CallType.LLM,
+                status,
+                RawCallPayload({"prompt": "test"}),
+                limiter_wait_ms=1e308,
+                coordination_token=setup.coordination_token,
+            )
+        with pytest.raises(AuditIntegrityError, match="limiter_wait_ms"):
+            get_llm_usage_report(setup.db, setup.factory, setup.run_id)
 
     def test_runtime_preflight_filter_returns_runtime_preflight_operations(self) -> None:
         """Runtime-written operation types must remain queryable through MCP."""
@@ -425,6 +557,7 @@ class TestExplainTokenLineage:
             RawCallPayload({"prompt": "test"}),
             RawCallPayload({"response": "ok"}),
             latency_ms=100.0,
+            limiter_wait_ms=17.5,
             member_token=audit_member,
             work_item=audit_item,
         )
@@ -441,6 +574,9 @@ class TestExplainTokenLineage:
         assert len(result.calls) == 1
         assert result.calls[0].call_type == CallType.LLM
         assert result.calls[0].latency_ms == 100.0
+        assert result.calls[0].limiter_wait_ms == 17.5
+        [call] = get_calls(p["db"], p["factory"], state_id)
+        assert (call["latency_ms"], call["limiter_wait_ms"]) == (100.0, 17.5)
 
     def test_explain_includes_transform_errors(self) -> None:
         """explain() includes transform errors for the token."""
@@ -708,7 +844,7 @@ class TestGetFailureContext:
             "xform",
             step_index=1,
             input_data={"x": 1},
-            attempt=0,
+            attempt=FIRST_NODE_ATTEMPT,
             member_token=leader_coordination_token(factory, "retry-run").membership,
         )
         factory.execution.complete_node_state(
@@ -725,7 +861,7 @@ class TestGetFailureContext:
             "xform",
             step_index=1,
             input_data={"x": 1},
-            attempt=1,
+            attempt=NodeAttempt(number=1, claim_first=0),
             member_token=leader_coordination_token(factory, "retry-run").membership,
         )
         factory.execution.complete_node_state(
@@ -742,7 +878,7 @@ class TestGetFailureContext:
             "xform",
             step_index=1,
             input_data={"x": 1},
-            attempt=2,
+            attempt=NodeAttempt(number=2, claim_first=0),
             member_token=leader_coordination_token(factory, "retry-run").membership,
         )
         factory.execution.complete_node_state(
@@ -791,7 +927,7 @@ class TestGetFailureContext:
             "xform",
             step_index=1,
             input_data={"x": 1},
-            attempt=0,
+            attempt=FIRST_NODE_ATTEMPT,
             member_token=leader_coordination_token(factory, "first-retry-run").membership,
         )
         factory.execution.complete_node_state(
@@ -808,7 +944,7 @@ class TestGetFailureContext:
             "xform",
             step_index=1,
             input_data={"x": 1},
-            attempt=1,
+            attempt=NodeAttempt(number=1, claim_first=0),
             member_token=leader_coordination_token(factory, "first-retry-run").membership,
         )
         factory.execution.complete_node_state(
@@ -2070,6 +2206,143 @@ class TestQueryResultLimit:
 # ===========================================================================
 # get_node_states include_context tests
 # ===========================================================================
+
+
+def _record_non_canonical_transform_failure() -> tuple[RecorderSetup, dict[str, object]]:
+    setup = make_recorder_with_run()
+    transform_id = register_test_node(setup.data_flow, setup.run_id, "batch")
+    leader = setup.coordination_token
+    member = leader.membership
+    data = {"x": 1}
+    _, token = setup.data_flow.create_row_with_token(
+        setup.source_node_id, 0, data, source_row_index=0, ingest_sequence=0, coordination_token=leader
+    )
+    item = claim_test_work_item(setup.factory, member_token=member, token_id=token.token_id, node_id=transform_id, step_index=1)
+    state = setup.execution.begin_node_state(token.token_id, transform_id, 1, data, member_token=member)
+    recorded = record_transform_reason({"reason": "batch_failed", "elapsed_seconds": float("nan")})
+    envelope = json.loads(recorded.text)
+    assert set(envelope) == {"__non_canonical__", "representation", "serialization_error", "reason"}
+    assert envelope["reason"] == "batch_failed"
+
+    setup.execution.complete_node_state(
+        state.state_id, NodeStateStatus.FAILED, duration_ms=1.0, error=recorded.reason, recorded_reason=recorded, member_token=member
+    )
+    ref = TokenRef(token_id=token.token_id, run_id=setup.run_id)
+    setup.data_flow.record_transform_error(
+        ref=ref,
+        transform_id=transform_id,
+        row_data=data,
+        error_details=recorded.reason,
+        recorded_reason=recorded,
+        destination="discard",
+        member_token=member,
+        work_item=item,
+    )
+    setup.factory.scheduler.mark_terminal(member_token=member, work_item_id=item.work_item_id, expected_lease_owner=member.worker_id)
+    setup.data_flow.record_token_outcome_leader(
+        ref=ref,
+        outcome=TerminalOutcome.FAILURE,
+        path=TerminalPath.QUARANTINED_AT_SOURCE,
+        error_hash=recorded.digest[:16],
+        coordination_token=leader,
+    )
+    setup.run_lifecycle.complete_run(RunStatus.FAILED, coordination_token=leader)
+    return setup, envelope
+
+
+class TestNonCanonicalTransformFailure:
+    @pytest.mark.parametrize("reader", ["errors", "failure_context", "analysis", "node_states"])
+    @pytest.mark.parametrize(
+        "damaged",
+        [
+            '{"reason":"batch_failed","__non_canonical__":true,"representation":"private evidence"}',
+            '{"reason":"batch_failed","detail":{"__evidence_redacted__":"depth","path":"$.other"}}',
+            '{"reason":"batch_failed","reason":"api_error"}',
+            '{"reason":"unknown_verdict"}',
+            '{"reason":"batch_failed","elapsed_seconds":1.0}',
+            "",
+            None,
+        ],
+        ids=["envelope", "marker-path", "duplicate", "category", "number", "empty", "null"],
+    )
+    def test_refuses_corrupt_recorded_failure(self, reader: str, damaged: str | None) -> None:
+        from elspeth.mcp.analyzers.queries import get_errors, get_node_states
+
+        setup, _ = _record_non_canonical_transform_failure()
+        if reader == "node_states":
+            update = node_states_table.update().where(node_states_table.c.run_id == setup.run_id).values(error_json=damaged)
+        else:
+            update = (
+                transform_errors_table.update().where(transform_errors_table.c.run_id == setup.run_id).values(error_details_json=damaged)
+            )
+        with setup.db.write_connection() as conn:
+            assert conn.execute(update).rowcount == 1
+
+        with pytest.raises(AuditIntegrityError) as refused:
+            if reader == "node_states":
+                get_node_states(setup.db, setup.factory, setup.run_id, include_context=True)
+            elif reader == "errors":
+                get_errors(setup.db, setup.factory, setup.run_id, error_type="transform")
+            elif reader == "failure_context":
+                get_failure_context(setup.db, setup.factory, setup.run_id)
+            else:
+                get_error_analysis(setup.db, setup.factory, setup.run_id)
+        assert "private evidence" not in str(refused.value)
+
+    def test_execution_error_context_is_not_a_transform_verdict(self) -> None:
+        from elspeth.mcp.analyzers.queries import get_node_states
+
+        setup, _ = _record_non_canonical_transform_failure()
+        error = ExecutionError("failed", "ValueError", context={"reason": "unexpected", "__evidence_redacted__": "user value"}).to_dict()
+        with setup.db.write_connection() as conn:
+            update = node_states_table.update().where(node_states_table.c.run_id == setup.run_id).values(error_json=canonical_json(error))
+            assert conn.execute(update).rowcount == 1
+        (state,) = get_node_states(setup.db, setup.factory, setup.run_id, include_context=True)
+        assert state["error"] == error
+
+    def test_completed_node_cannot_supply_a_failure(self) -> None:
+        from elspeth.mcp.analyzers.queries import get_node_states
+
+        pipeline = _build_linear_pipeline(run_id="ctx-contradiction")
+        db, factory = pipeline["db"], pipeline["factory"]
+        before = get_node_states(db, factory, "ctx-contradiction", include_context=True)
+        assert before and all(state["error"] is None for state in before)
+        with db.write_connection() as conn:
+            conn.execute(
+                node_states_table.update()
+                .where(node_states_table.c.state_id == before[0]["state_id"])
+                .values(error_json='{"reason":"api_error"}')
+            )
+        with pytest.raises(AuditIntegrityError, match="error_json"):
+            get_node_states(db, factory, "ctx-contradiction", include_context=True)
+
+    def test_get_errors_preserves_envelope(self) -> None:
+        from elspeth.mcp.analyzers.queries import get_errors
+
+        setup, envelope = _record_non_canonical_transform_failure()
+        result = get_errors(setup.db, setup.factory, setup.run_id, error_type="transform")
+        (error,) = result["transform_errors"]
+        assert error["error_details"] == envelope
+
+    def test_get_node_states_preserves_envelope_with_context(self) -> None:
+        from elspeth.mcp.analyzers.queries import get_node_states
+
+        setup, envelope = _record_non_canonical_transform_failure()
+        (state,) = get_node_states(setup.db, setup.factory, setup.run_id, include_context=True)
+        assert state["error"] == envelope
+
+    def test_get_failure_context_preserves_envelope(self) -> None:
+        setup, envelope = _record_non_canonical_transform_failure()
+        result = get_failure_context(setup.db, setup.factory, setup.run_id)
+        assert "error" not in result
+        (error,) = result["transform_errors"]
+        assert error["details"] == envelope
+
+    def test_get_error_analysis_preserves_sample_envelope(self) -> None:
+        setup, envelope = _record_non_canonical_transform_failure()
+        result = get_error_analysis(setup.db, setup.factory, setup.run_id)
+        assert "error" not in result
+        assert result["transform_errors"]["sample_details"] == [envelope]
 
 
 class TestGetNodeStatesIncludeContext:

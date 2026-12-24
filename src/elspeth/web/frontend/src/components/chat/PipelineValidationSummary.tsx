@@ -24,6 +24,7 @@
 
 import { type JSX, useMemo } from "react";
 
+import { Icon, type IconName } from "@/components/ui";
 import { useExecutionStore } from "@/stores/executionStore";
 import { useSessionStore } from "@/stores/sessionStore";
 import { stepLabelForNodeId } from "./interpretationStepLabel";
@@ -84,7 +85,7 @@ export function PipelineValidationSummary({
   const warnings = validationResult.warnings ?? [];
 
   let tone: "ok" | "warning" | "error";
-  let glyph: string;
+  let icon: IconName;
   let body: string;
   let suggestion: string | null = null;
   let suggestionCode: string | null = null;
@@ -93,15 +94,7 @@ export function PipelineValidationSummary({
   if (errors.length > 0) {
     const first = errors[0];
     tone = "error";
-    // U+2717 BALLOT X, not U+2715 MULTIPLICATION X (elspeth-8c1d49dcf0). The
-    // status-glyph vocabulary is documented in audit.css ("Row status accents
-    // are a 3px left-edge stripe whose colour reinforces the glyph (✓ ⚠ ✗ —).
-    // The glyph stays the primary status channel") and is rendered from that
-    // vocabulary by AuditReadinessPanel and SharedAuditReadinessPanel. This
-    // surface already agreed on ✓ and ⚠; the error mark was the one outlier,
-    // so the single status a user most needs to recognise instantly was drawn
-    // at a heavier, more geometric weight here than everywhere else.
-    glyph = "✗";
+    icon = "status-error";
     const label = errors.length === 1 ? "problem to fix" : "problems to fix";
     const finding = humaniseExecutionError(first, phraseFor, stepLabelFor);
     rawDetail = finding.raw;
@@ -111,7 +104,7 @@ export function PipelineValidationSummary({
   } else if (warnings.length > 0) {
     const first = warnings[0];
     tone = "warning";
-    glyph = "⚠";
+    icon = "status-warning";
     const label = warnings.length === 1 ? "warning" : "warnings";
     const finding = humaniseValidationWarning(first);
     rawDetail = finding.raw;
@@ -122,7 +115,7 @@ export function PipelineValidationSummary({
     // fabricated_secret), so a warning can never want the note.
   } else {
     tone = "ok";
-    glyph = "✓";
+    icon = "status-ready";
     body = "Looks good — no problems found.";
   }
 
@@ -150,9 +143,7 @@ export function PipelineValidationSummary({
       data-testid="pipeline-validation-summary"
     >
       <p className="pipeline-validation-summary-status" role="status">
-        <span className="pipeline-validation-summary-glyph" aria-hidden="true">
-          {glyph}
-        </span>{" "}
+        <Icon className="pipeline-validation-summary-glyph" name={icon} width="1em" height="1em" />{" "}
         {body}
       </p>
       {suggestion !== null && (

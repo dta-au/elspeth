@@ -267,6 +267,32 @@ def test_mutation_options_wrong_type_is_corruption(tool: str, value: object) -> 
 
 
 class TestLegacySetPipelineShapes:
+    @pytest.mark.parametrize(
+        "options",
+        [
+            pytest.param({"prompt_template": {"blob_ref": BLOB_UUID, "mode": "inline_content", "sha256": _sha()}}, id="prompt_template"),
+            pytest.param({"system_prompt": {"blob_ref": BLOB_UUID, "mode": "inline_content", "sha256": _sha()}}, id="system_prompt"),
+            pytest.param(
+                {"queries": [{"name": "extract", "template": {"blob_ref": BLOB_UUID, "mode": "inline_content", "sha256": _sha()}}]},
+                id="query_list",
+            ),
+            pytest.param(
+                {"queries": {"extract": {"template": {"blob_ref": BLOB_UUID, "mode": "inline_content", "sha256": _sha()}}}},
+                id="query_mapping",
+            ),
+        ],
+    )
+    def test_prompt_file_retained_without_source_blob(self, options: dict) -> None:
+        arguments = {
+            "source": {"plugin": "csv", "options": {"path": "/data/rows.csv"}},
+            "nodes": [{"id": "enrich", "node_type": "transform", "plugin": "llm", "options": options}],
+        }
+        assert proposal_blob_reference_ids("set_pipeline", arguments) == (BLOB_UUID,)
+
+    def test_output_file_retained_when_source_is_absent(self) -> None:
+        arguments = {"outputs": [{"name": "result", "plugin": "json", "options": {"file": f"blob:{BLOB_UUID}"}}]}
+        assert proposal_blob_reference_ids("set_pipeline", arguments) == (BLOB_UUID,)
+
     def test_source_blob_id_is_extracted(self) -> None:
         blob_id = str(uuid4())
         arguments = {"source": {"plugin": "csv", "blob_id": blob_id, "options": {"schema": {"mode": "observed"}}}}
@@ -387,6 +413,18 @@ class TestOwnedAuthorityShapes:
             "metadata": {"name": "owned", "description": ""},
         }
 
+    def test_ordinary_and_owned_pipeline_retain_the_same_files(self) -> None:
+        source_id, prompt_id, output_id = str(uuid4()), str(uuid4()), str(uuid4())
+        source = {"plugin": "csv", "options": {"path": f"blob:{source_id}"}}
+        prompt = {"blob_ref": prompt_id, "mode": "inline_content", "sha256": _sha()}
+        nodes = [{"id": "enrich", "node_type": "transform", "plugin": "llm", "options": {"prompt_template": prompt}}]
+        outputs = [{"name": "result", "plugin": "json", "options": {"template": {"blob_ref": output_id}}}]
+        ordinary = {"source": source, "nodes": nodes, "outputs": outputs}
+        owned = self._owned(sources={"source": source}, nodes=nodes, outputs=outputs)
+        expected = {source_id, prompt_id, output_id}
+        assert set(proposal_blob_reference_ids("set_pipeline", ordinary)) == expected
+        assert set(proposal_blob_reference_ids("set_pipeline", owned)) == expected
+
     def test_owned_blob_rows_entries_are_extracted(self) -> None:
         """An owned set_pipeline proposal persisting a blob_rows source must
         retain every blobs[].blob_id while pending (elspeth-0c6a343921)."""
@@ -450,3 +488,46 @@ class TestOwnedAuthorityShapes:
         blob_id = str(uuid4())
         arguments = self._owned(sources={"source": {"plugin": "csv", "options": {"blob_ref": blob_id, "path": "/raw.csv"}}})
         assert proposal_blob_reference_ids("set_pipeline", arguments) == (blob_id,)
+
+
+def _schema_positions(schema, path=()):
+    """Every place in a declared argument schema where a stored file can be named."""
+    for name, child in schema.get("properties", {}).items():
+        if name in {"options", "patch", "blob_id", "blob_ids"}:
+            yield (*path, name)
+        yield from _schema_positions(child, (*path, name))
+    for keyword, step in (("items", 0), ("additionalProperties", "main")):
+        if type(schema.get(keyword)) is dict:
+            yield from _schema_positions(schema[keyword], (*path, step))
+    for keyword in ("anyOf", "oneOf", "allOf"):
+        for child in schema.get(keyword, []):
+            yield from _schema_positions(child, path)
+
+
+def _registered_positions():
+    from elspeth.web.composer.tools._dispatch import get_tool_definitions
+    from elspeth.web.composer.tools.discovery import is_mutation_tool
+
+    found = {
+        (definition["name"], position)
+        for definition in get_tool_definitions()
+        if is_mutation_tool(definition["name"])
+        for position in _schema_positions(definition["parameters"])
+    }
+    # The metadata patch holds a name and a description, never plugin options.
+    return sorted(found - {("set_metadata", ("patch",))}, key=repr)
+
+
+def test_registered_position_census_sees_nested_and_listed_positions():
+    found = _registered_positions()
+    assert ("splice_transform", ("node", "options")) in found
+    assert ("set_pipeline", ("nodes", 0, "options")) in found
+    assert ("delete_blob", ("blob_id",)) in found
+
+
+@pytest.mark.parametrize(("tool", "position"), _registered_positions())
+def test_every_declared_file_position_of_a_change_tool_is_retained(tool, position):
+    value = {"blob_id": BLOB_UUID, "blob_ids": [BLOB_UUID]}.get(position[-1], {"prompt_file": {"blob_ref": BLOB_UUID}})
+    for step in reversed(position):
+        value = [value] if step == 0 else {step: value}
+    assert proposal_blob_reference_ids(tool, value) == (BLOB_UUID,)

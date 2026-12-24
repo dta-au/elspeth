@@ -20,7 +20,7 @@ via ``_make_app``.
 from __future__ import annotations
 
 from pathlib import Path
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, create_autospec, patch
 from uuid import UUID
 
 import pytest
@@ -29,6 +29,7 @@ from fastapi import FastAPI
 from sqlalchemy import select
 from sqlalchemy.pool import StaticPool
 
+from elspeth.contracts.secrets import DeferredSecretValueValidation
 from elspeth.contracts.session_operation import SessionOperationKind
 from elspeth.web.auth.middleware import get_current_user
 from elspeth.web.auth.models import UserIdentity
@@ -39,6 +40,7 @@ from elspeth.web.execution.schemas import ValidationError, ValidationReadiness, 
 from elspeth.web.middleware.rate_limit import ComposerRateLimiter
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
 from elspeth.web.plugin_policy.profiles import OperatorProfileRegistry
+from elspeth.web.secrets.service import ScopedSecretResolver, WebSecretService
 from elspeth.web.sessions.engine import create_session_engine
 from elspeth.web.sessions.models import composer_completion_events_table
 from elspeth.web.sessions.protocol import (
@@ -61,6 +63,17 @@ def _ready_readiness() -> ValidationReadiness:
 
 def _blocked_readiness() -> ValidationReadiness:
     return ValidationReadiness(authoring_valid=False, execution_ready=False, completion_ready=False, blockers=[])
+
+
+def _assert_one_deferred_scope(received: list[object]) -> None:
+    """YAML export runs its preflight once, with a resolver-free deferral scope.
+
+    The stubs record what they receive and the test body checks it after the
+    response, because a stub that raises inside the route would surface only
+    as a 500 the authority-failure tests already expect.
+    """
+    assert len(received) == 1
+    assert isinstance(received[0], DeferredSecretValueValidation)
 
 
 def _make_app_with_telemetry(tmp_path: Path) -> tuple[FastAPI, SessionServiceImpl]:
@@ -114,7 +127,10 @@ def _make_app_with_telemetry(tmp_path: Path) -> tuple[FastAPI, SessionServiceImp
     app.state.composer_service = None
     app.state.rate_limiter = ComposerRateLimiter(limit=100)
     app.state.composer_progress_registry = None
-    app.state.scoped_secret_resolver = None
+    # A user without secrets. The export reads the names of the user's secrets.
+    empty_secret_service = create_autospec(WebSecretService, instance=True)
+    empty_secret_service.list_refs.return_value = []
+    app.state.scoped_secret_resolver = ScopedSecretResolver(empty_secret_service, auth_provider_type=app.state.settings.auth_provider)
     app.state.execution_service = None
     catalog = create_catalog_service()
     snapshot = PluginAvailabilitySnapshot.for_trained_operator(catalog)
@@ -181,10 +197,23 @@ async def test_export_yaml_authority_failure_returns_no_yaml_and_emits_no_counte
     session = await service.create_session("alice", "Pipeline", "local")
     await _save_composition_state(service, session.id, _csv_state(), provenance="session_seed")
 
+    deferred_scopes: list[object] = []
+
     async def _pass_preflight(  # type: ignore[no-untyped-def]
-        state, *, settings, secret_service, user_id, session_id, plugin_snapshot, profile_registry, catalog, blob_get_content=None
+        state,
+        *,
+        settings,
+        secret_service,
+        user_id,
+        session_id,
+        plugin_snapshot,
+        profile_registry,
+        catalog,
+        deferred_secret_values,
+        blob_get_content=None,
     ):
         del state, settings, secret_service, user_id, session_id, plugin_snapshot, profile_registry, catalog, blob_get_content
+        deferred_scopes.append(deferred_secret_values)
         return ValidationResult(is_valid=True, checks=[], errors=[], readiness=_ready_readiness())
 
     with (
@@ -193,6 +222,7 @@ async def test_export_yaml_authority_failure_returns_no_yaml_and_emits_no_counte
     ):
         response = client.get(f"/api/sessions/{session.id}/state/yaml")
 
+    _assert_one_deferred_scope(deferred_scopes)
     assert response.status_code == 500
     assert "yaml" not in response.text
     assert observed_value(telemetry.session_completed_total) == 0
@@ -209,10 +239,23 @@ async def test_export_yaml_taken_over_authority_returns_no_yaml_and_emits_no_cou
     session = await service.create_session("alice", "Pipeline", "local")
     await _save_composition_state(service, session.id, _csv_state(), provenance="session_seed")
 
+    deferred_scopes: list[object] = []
+
     async def _pass_preflight(  # type: ignore[no-untyped-def]
-        state, *, settings, secret_service, user_id, session_id, plugin_snapshot, profile_registry, catalog, blob_get_content=None
+        state,
+        *,
+        settings,
+        secret_service,
+        user_id,
+        session_id,
+        plugin_snapshot,
+        profile_registry,
+        catalog,
+        deferred_secret_values,
+        blob_get_content=None,
     ):
         del state, settings, secret_service, user_id, session_id, plugin_snapshot, profile_registry, catalog, blob_get_content
+        deferred_scopes.append(deferred_secret_values)
         return ValidationResult(is_valid=True, checks=[], errors=[], readiness=_ready_readiness())
 
     authority = service.session_operation_authority
@@ -238,6 +281,7 @@ async def test_export_yaml_taken_over_authority_returns_no_yaml_and_emits_no_cou
     ):
         response = client.get(f"/api/sessions/{session.id}/state/yaml")
 
+    _assert_one_deferred_scope(deferred_scopes)
     assert response.status_code == 500
     assert "yaml" not in response.text
     assert observed_value(telemetry.session_completed_total) == 0
@@ -256,12 +300,24 @@ async def test_export_yaml_records_authored_state_while_newer_state_waits_for_le
 
     contender_queued = False
     superseding_state = None
+    deferred_scopes: list[object] = []
 
     async def _queue_contender_after_preflight(  # type: ignore[no-untyped-def]
-        state, *, settings, secret_service, user_id, session_id, plugin_snapshot, profile_registry, catalog, blob_get_content=None
+        state,
+        *,
+        settings,
+        secret_service,
+        user_id,
+        session_id,
+        plugin_snapshot,
+        profile_registry,
+        catalog,
+        deferred_secret_values,
+        blob_get_content=None,
     ):
         nonlocal contender_queued
         del state, settings, secret_service, user_id, session_id, plugin_snapshot, profile_registry, catalog, blob_get_content
+        deferred_scopes.append(deferred_secret_values)
         contender_queued = True
         return ValidationResult(is_valid=True, checks=[], errors=[], readiness=_ready_readiness())
 
@@ -287,6 +343,7 @@ async def test_export_yaml_records_authored_state_while_newer_state_waits_for_le
     ):
         response = client.get(f"/api/sessions/{session.id}/state/yaml")
 
+    _assert_one_deferred_scope(deferred_scopes)
     assert response.status_code == 200, response.text
     assert superseding_state is not None
     current = await service.get_current_state(session.id)
@@ -317,10 +374,23 @@ async def test_export_yaml_route_emits_completion_counter(tmp_path: Path) -> Non
         provenance="session_seed",
     )
 
+    deferred_scopes: list[object] = []
+
     async def _pass_preflight(  # type: ignore[no-untyped-def]
-        state, *, settings, secret_service, user_id, session_id, plugin_snapshot, profile_registry, catalog, blob_get_content=None
+        state,
+        *,
+        settings,
+        secret_service,
+        user_id,
+        session_id,
+        plugin_snapshot,
+        profile_registry,
+        catalog,
+        deferred_secret_values,
+        blob_get_content=None,
     ):
         del state, settings, secret_service, user_id, session_id, plugin_snapshot, profile_registry, catalog, blob_get_content
+        deferred_scopes.append(deferred_secret_values)
         return ValidationResult(is_valid=True, checks=[], errors=[], readiness=_ready_readiness())
 
     # Baseline.
@@ -329,6 +399,7 @@ async def test_export_yaml_route_emits_completion_counter(tmp_path: Path) -> Non
     with patch("elspeth.web.sessions.routes.composer.state._runtime_preflight_for_state", side_effect=_pass_preflight):
         resp = client.get(f"/api/sessions/{session.id}/state/yaml")
 
+    _assert_one_deferred_scope(deferred_scopes)
     assert resp.status_code == 200, resp.text
 
     # Counter incremented exactly once with the DB-vocabulary verb.
@@ -373,10 +444,23 @@ async def test_export_yaml_route_runtime_preflight_failure_does_not_emit(tmp_pat
         provenance="session_seed",
     )
 
+    deferred_scopes: list[object] = []
+
     async def _fail_preflight(  # type: ignore[no-untyped-def]
-        state, *, settings, secret_service, user_id, session_id, plugin_snapshot, profile_registry, catalog, blob_get_content=None
+        state,
+        *,
+        settings,
+        secret_service,
+        user_id,
+        session_id,
+        plugin_snapshot,
+        profile_registry,
+        catalog,
+        deferred_secret_values,
+        blob_get_content=None,
     ):
         del state, settings, secret_service, user_id, session_id, plugin_snapshot, profile_registry, catalog, blob_get_content
+        deferred_scopes.append(deferred_secret_values)
         return ValidationResult(
             is_valid=False,
             checks=[],
@@ -395,6 +479,7 @@ async def test_export_yaml_route_runtime_preflight_failure_does_not_emit(tmp_pat
     with patch("elspeth.web.sessions.routes.composer.state._runtime_preflight_for_state", side_effect=_fail_preflight):
         resp = client.get(f"/api/sessions/{session.id}/state/yaml")
 
+    _assert_one_deferred_scope(deferred_scopes)
     assert resp.status_code == 409, resp.text
 
     # No audit row → no counter increment.

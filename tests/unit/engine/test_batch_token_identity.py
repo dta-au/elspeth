@@ -22,6 +22,7 @@ from elspeth.contracts.enums import TerminalOutcome, TerminalPath
 from elspeth.contracts.schema_contract import PipelineRow, SchemaContract
 from elspeth.contracts.types import NodeID
 from elspeth.core.config import AggregationSettings, TriggerConfig
+from elspeth.core.dag.group_bindings import GroupBindingRegistry
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.engine.processor import DAGTraversalContext, RowProcessor
 from elspeth.engine.spans import SpanFactory
@@ -160,12 +161,15 @@ class TestBatchTokenIdentity:
             run_id=run_id,
             source_node_id=NodeID(source_node_id),
             source_on_success="default",
+            group_bindings=GroupBindingRegistry(bindings=()),
             traversal=_single_node_traversal(NodeID(source_node_id), NodeID(agg_node_id), transform),
             aggregation_settings=aggregation_settings,
             scheduler=setup.factory.scheduler,
             # Slice 3 (ADR-030 §E.2): journal-first barrier intake — the
             # fenced adoption verbs require the run's leader token.
             coordination_token=leader_coordination_token(setup.factory, run_id),
+            check_coordination_latch=None,
+            stop_cause=None,
         )
         ctx = make_context(
             coordination_token=leader_coordination_token(factory, run_id), run_id=run_id, landscape=factory.plugin_audit_writer()
@@ -251,12 +255,15 @@ class TestBatchTokenIdentity:
             run_id=run_id,
             source_node_id=NodeID(source_node_id),
             source_on_success="default",
+            group_bindings=GroupBindingRegistry(bindings=()),
             traversal=_single_node_traversal(NodeID(source_node_id), NodeID(agg_node_id), transform),
             aggregation_settings=aggregation_settings,
             scheduler=setup.factory.scheduler,
             # Slice 3 (ADR-030 §E.2): journal-first barrier intake — the
             # fenced adoption verbs require the run's leader token.
             coordination_token=leader_coordination_token(setup.factory, run_id),
+            check_coordination_latch=None,
+            stop_cause=None,
         )
         ctx = make_context(
             coordination_token=leader_coordination_token(factory, run_id), run_id=run_id, landscape=factory.plugin_audit_writer()
@@ -345,12 +352,15 @@ class TestBatchTokenIdentity:
             run_id=run_id,
             source_node_id=NodeID(source_node_id),
             source_on_success="default",
+            group_bindings=GroupBindingRegistry(bindings=()),
             traversal=_single_node_traversal(NodeID(source_node_id), NodeID(agg_node_id), transform),
             aggregation_settings=aggregation_settings,
             scheduler=setup.factory.scheduler,
             # Slice 3 (ADR-030 §E.2): journal-first barrier intake — the
             # fenced adoption verbs require the run's leader token.
             coordination_token=leader_coordination_token(setup.factory, run_id),
+            check_coordination_latch=None,
+            stop_cause=None,
         )
         ctx = make_context(
             coordination_token=leader_coordination_token(factory, run_id), run_id=run_id, landscape=factory.plugin_audit_writer()

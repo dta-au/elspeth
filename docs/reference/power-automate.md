@@ -38,6 +38,12 @@ Credentials cannot select a different destination.
 Choose exactly one authentication variant. Unlisted fields, arbitrary
 headers, authored scopes and authority overrides are refused.
 
+The examples below use LIVE mode. For REPLAY and VERIFY, enter the recorded
+`allowed_origin` and, for OAuth, the recorded `trigger_url` as literal values.
+ELSPETH compares these fields with the archive before expanding environment
+variables. Keep the environment variable reference for `client_secret` or
+`trigger_url_secret` when your authentication method uses one.
+
 ### Signed URL
 
 ```yaml
@@ -61,8 +67,8 @@ auth:
   tenant_id: YOUR_TENANT_ID
   client_id: YOUR_APPLICATION_CLIENT_ID
   client_secret: "${POWER_AUTOMATE_CLIENT_SECRET}"
-trigger_url: https://flows.example.test/read
-allowed_origin: https://flows.example.test
+trigger_url: "${POWER_AUTOMATE_OAUTH_TRIGGER_URL}"
+allowed_origin: "${POWER_AUTOMATE_ALLOWED_ORIGIN}"
 ```
 
 Install the `azure` extra. Configure the trigger for **Specific users in my
@@ -78,8 +84,8 @@ admits the tenant rather than the intended principal. ELSPETH uses
 auth:
   method: managed_identity
   client_id: YOUR_USER_ASSIGNED_IDENTITY_CLIENT_ID
-trigger_url: https://flows.example.test/read
-allowed_origin: https://flows.example.test
+trigger_url: "${POWER_AUTOMATE_OAUTH_TRIGGER_URL}"
+allowed_origin: "${POWER_AUTOMATE_ALLOWED_ORIGIN}"
 ```
 
 Install the `azure` extra and assign this identity to the execution host.
@@ -354,7 +360,10 @@ any row; a codec failure is a page failure rather than a row quarantine.
 
 The timeout is one absolute dispatch-to-decode budget covering connect,
 TLS, write and streamed reads. Credential acquisition, DNS and rate-limiter
-waits precede it and have their existing lifecycle limits. No automatic POST
+waits precede it. By default the wait for capacity has no cap. Configure
+[rate limits](configuration.md#rate-limit-settings) to bound each wait.
+The `limiter_wait_exceeded` failure code means this request was never sent.
+The status of any earlier write still requires reconciliation. No automatic POST
 retry is performed. A timeout cannot cancel a packet already dispatched;
 remote deduplication remains necessary. Power Automate allows a 120-second
 inbound response window and can continue actions after Response. The lower

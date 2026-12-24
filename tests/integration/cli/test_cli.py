@@ -2,15 +2,20 @@
 """Integration tests for CLI end-to-end workflow."""
 
 import json
+import logging
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Any
 
 import pytest
 import yaml
 from sqlalchemy import insert
 from typer.testing import CliRunner
 
+from elspeth.contracts.config.runtime import RuntimeRateLimitConfig
 from elspeth.contracts.hashing import CANONICAL_VERSION
+from elspeth.core.config import RateLimitSettings
+from elspeth.core.rate_limit import RateLimitRegistry
 from tests.fixtures.audit_hashing import fake_sha256
 
 # Note: In Click 8.0+, mix_stderr is no longer a CliRunner parameter.
@@ -25,18 +30,18 @@ _JOIN_WINDOW = 80.0
 
 
 class _CallRecorder:
-    def __init__(self, return_value=None, side_effect=None):
+    def __init__(self, return_value: Any = None, side_effect: BaseException | None = None) -> None:
         self.return_value = return_value
         self.side_effect = side_effect
-        self.calls = []
+        self.calls: list[tuple[tuple[object, ...], dict[str, object]]] = []
 
-    def __call__(self, *args, **kwargs):
+    def __call__(self, *args: object, **kwargs: object) -> Any:
         self.calls.append((args, kwargs))
         if self.side_effect is not None:
             raise self.side_effect
         return self.return_value
 
-    def assert_called_once(self):
+    def assert_called_once(self) -> None:
         assert len(self.calls) == 1
 
 
@@ -101,6 +106,7 @@ class TestCLIIntegration:
         result = runner.invoke(app, ["run", "-s", str(pipeline_config), "--execute"])
         assert result.exit_code == 0
         assert "completed" in result.stdout.lower()
+        assert result.stdout.splitlines().count("Rate limits: 60/min default, no wait cap; 0 services configured") == 1
 
         # Step 3: Check output exists and is valid
         output_file = tmp_path / "output.json"
@@ -109,6 +115,60 @@ class TestCLIIntegration:
         data = json.loads(output_file.read_text())
         assert len(data) == 3
         assert data[0]["name"] == "alice"
+
+    @pytest.mark.parametrize(
+        ("mode", "options"),
+        [
+            ("json", {"format": "pretty"}),
+            ("json", {"format": "json", "output": "stdout"}),
+            ("console", {"format": "pretty"}),
+        ],
+    )
+    def test_verbose_run_keeps_console_telemetry_out_of_machine_events(
+        self, pipeline_config: Path, mode: str, options: dict[str, str]
+    ) -> None:
+        from elspeth.cli import app
+
+        config = yaml.safe_load(pipeline_config.read_text())
+        config["telemetry"] = {"enabled": True, "exporters": [{"name": "console", "options": options}]}
+        pipeline_config.write_text(yaml.safe_dump(config))
+        result = runner.invoke(app, ["run", "-s", str(pipeline_config), "--execute", "--verbose", "--format", mode])
+        assert result.exit_code == 0, result.output
+        diagnostics = result.stdout if mode == "console" else result.stderr
+        assert "Starting pipeline execution..." in diagnostics
+        assert "RunStarted" in diagnostics
+        if mode == "json":
+            events = [json.loads(line) for line in result.stdout.splitlines()]
+            assert all("event" in event and "event_type" not in event for event in events)
+            (started,) = [event for event in events if event["event"] == "run_started"]
+            (completed,) = [event for event in events if event["event"] == "run_completed"]
+            assert started["run_id"] == completed["run_id"] == events[-1]["run_id"]
+            assert events.index(started) < events.index(completed) < len(events) - 1
+            assert completed["exit_code"] == 0
+            assert events[-1]["event"] == "execution_result"
+            assert events[-1]["status"] == "completed"
+
+    def test_json_run_start_matches_recorded_rate_limits(self, pipeline_config: Path, tmp_path: Path) -> None:
+        from elspeth.cli import app
+        from elspeth.core.landscape import LandscapeDB
+        from elspeth.core.landscape.factory import RecorderFactory
+
+        config = yaml.safe_load(pipeline_config.read_text())
+        config["rate_limit"] = {"default_requests_per_minute": 129, "services": {"api": {"limiter_wait_seconds": 5}}}
+        pipeline_config.write_text(yaml.safe_dump(config))
+        result = runner.invoke(app, ["run", "-s", str(pipeline_config), "--execute", "--format", "json"])
+        assert result.exit_code == 0, result.output
+        assert "Rate limits:" not in result.stdout
+        events = [json.loads(line) for line in result.stdout.splitlines()]
+        (started,) = [event for event in events if event["event"] == "run_started"]
+        with LandscapeDB.from_url(f"sqlite:///{tmp_path / 'landscape.db'}", create_tables=False) as db:
+            run = RecorderFactory.read_only(db).run_lifecycle.get_run(started["run_id"])
+        assert run is not None
+        stored = json.loads(run.rate_limit_policy_json)
+        assert started["rate_limit_policy"]["default_requests_per_minute"] == stored["default_requests_per_minute"] == 129
+        assert started["rate_limit_policy"]["services"] == [{"name": "api", "requests_per_minute": 129, "limiter_wait_seconds": 5}]
+        assert stored["services"][0]["requests_per_minute_source"] == "default"
+        assert stored["services"][0]["limiter_wait_seconds"] == 5
 
     def test_explain_uses_configured_payload_store(self, pipeline_config: Path, tmp_path: Path) -> None:
         """explain --settings resolves source payloads from the configured store."""
@@ -186,6 +246,17 @@ class TestCLIIntegration:
         assert result.exit_code == 1
         # Should tell user to add --execute flag (in stderr, captured in output)
         assert "--execute" in result.output
+
+    @pytest.mark.parametrize("flags", [[], ["--dry-run"], ["--dry-run", "--execute"]])
+    def test_json_run_that_executes_nothing_says_why_on_stderr(self, pipeline_config: Path, tmp_path: Path, flags: list[str]) -> None:
+        from elspeth.cli import app
+
+        result = runner.invoke(app, ["run", "-s", str(pipeline_config), "--format", "json", *flags])
+
+        assert result.exit_code == 1
+        assert result.stdout == ""
+        assert result.stderr == "Pipeline configuration valid. Nothing was run: --format json needs --execute and no --dry-run.\n"
+        assert not (tmp_path / "output.json").exists()
 
 
 class TestSourceQuarantineRouting:
@@ -355,12 +426,12 @@ class TestRunExitCodes:
     wrappers banked total failure as success.
     """
 
-    def _write_config(self, tmp_path: Path, config: dict) -> Path:
+    def _write_config(self, tmp_path: Path, config: dict[str, Any]) -> Path:
         config_file = tmp_path / "settings.yaml"
         config_file.write_text(yaml.dump(config))
         return config_file
 
-    def _base_config(self, tmp_path: Path, csv_path: Path) -> dict:
+    def _base_config(self, tmp_path: Path, csv_path: Path) -> dict[str, Any]:
         return {
             "sources": {
                 "primary": {
@@ -387,7 +458,7 @@ class TestRunExitCodes:
             "payload_store": {"backend": "filesystem", "base_path": str(tmp_path / "payloads")},
         }
 
-    def _failing_coerce_transform(self, *, on_error: str = "discard") -> dict:
+    def _failing_coerce_transform(self, *, on_error: str = "discard") -> dict[str, object]:
         """Transform that fails any row whose ``score`` is not int-coercible.
 
         ``on_error: discard`` records the failure as a quarantine (clean
@@ -406,7 +477,7 @@ class TestRunExitCodes:
             },
         }
 
-    def _errors_sink(self, tmp_path: Path) -> dict:
+    def _errors_sink(self, tmp_path: Path) -> dict[str, object]:
         return {
             "plugin": "json",
             "on_write_failure": "discard",
@@ -452,6 +523,79 @@ class TestRunExitCodes:
         result = runner.invoke(app, ["run", "-s", str(config_file), "--execute"])
         assert result.exit_code == 1, f"PARTIAL run must exit 1, got {result.exit_code}: {result.output}"
         assert "PARTIAL" in result.output
+
+    @pytest.mark.parametrize("mode", ["console", "json"])
+    def test_partial_run_names_transform_failures(self, tmp_path: Path, mode: str) -> None:
+        from elspeth.cli import app
+
+        csv_file = tmp_path / "data.csv"
+        csv_file.write_text("id,name,score\n1,alice,95\n2,bob,bad\n")
+        config = self._base_config(tmp_path, csv_file)
+        config["sources"]["primary"]["on_success"] = "coerce_input"
+        config["transforms"] = [self._failing_coerce_transform()]
+        config_file = self._write_config(tmp_path, config)
+
+        result = runner.invoke(app, ["run", "-s", str(config_file), "--execute", "--format", mode])
+        assert result.exit_code == 1, result.output
+        if mode == "console":
+            assert "Rows not completed" in result.stdout
+            assert "Source row index 1" in result.stdout
+            assert "A value had the wrong type" in result.stdout
+        else:
+            completion = json.loads(result.stdout.splitlines()[-1])
+            assert completion["event"] == "execution_result"
+            assert completion["rows_not_completed_total"] == 1
+            [row] = completion["rows_not_completed"]
+            assert row["source_row_index"] == 1
+            assert row["reason"] == "type_mismatch"
+
+    @pytest.mark.parametrize("mode", ["console", "json"])
+    def test_run_reports_unreadable_failure_details(
+        self, tmp_path: Path, mode: str, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        from elspeth import cli
+        from elspeth.contracts.enums import RunStatus
+        from elspeth.contracts.transform_failures import TransformFailureSummary
+        from elspeth.core.landscape import LandscapeDB
+        from elspeth.core.landscape.schema import runs_table, transform_errors_table
+
+        csv_file = tmp_path / "data.csv"
+        csv_file.write_text("id,name,score\n1,alice,95\n2,bob,bad\n3,carol,worse\n")
+        config = self._base_config(tmp_path, csv_file)
+        config["sources"]["primary"]["on_success"] = "coerce_input"
+        config["transforms"] = [self._failing_coerce_transform()]
+        config_file = self._write_config(tmp_path, config)
+        read_completion = cli._completion_failures
+
+        def corrupt_last_record(db: LandscapeDB, run_id: str, status: RunStatus) -> TransformFailureSummary:
+            with db.write_connection() as conn:
+                last = conn.execute(transform_errors_table.select().order_by(transform_errors_table.c.created_at)).all()[-1]
+                conn.execute(
+                    transform_errors_table.update()
+                    .where(transform_errors_table.c.error_id == last.error_id)
+                    .values(error_details_json='{"reason":"private-reason","error":"private-value"}')
+                )
+            return read_completion(db, run_id, status)
+
+        monkeypatch.setattr(cli, "_completion_failures", corrupt_last_record)
+        result = runner.invoke(cli.app, ["run", "-s", str(config_file), "--execute", "--format", mode])
+        assert result.exit_code == 4, result.output
+        with LandscapeDB.from_url(config["landscape"]["url"], create_tables=False) as db, db.read_only_connection() as conn:
+            run = conn.execute(runs_table.select()).one()
+            assert run.status == "completed_with_failures"
+        message = "Invalid transform failure details in the audit record."
+        assert any(r.levelno == logging.ERROR and run.run_id in r.getMessage() and message in r.getMessage() for r in caplog.records)
+        for forbidden in ("private-reason", "private-value", "Traceback", "Source row index"):
+            assert forbidden not in result.output and forbidden not in caplog.text
+        if mode == "console":
+            assert result.stdout.index("PARTIAL") < result.stdout.index(f"Rows not completed: cannot be listed — {message}")
+        else:
+            completion = json.loads(result.stdout.splitlines()[-1])
+            assert completion["event"] == "execution_result" and completion["run_id"] == run.run_id
+            assert completion["status"] == run.status and completion["rows_processed"] == 3
+            assert completion["exit_code"] == 4
+            assert completion["rows_not_completed_total"] == 2 and completion["rows_not_completed"] == []
+            assert completion["rows_not_completed_error"] == {"error_type": "AuditIntegrityError", "message": message}
 
     def test_all_rows_quarantined_exits_1(self, tmp_path: Path) -> None:
         """The literal F17 case: 0 succeeded, all rows quarantined -> exit 1.
@@ -604,7 +748,7 @@ class TestTransformErrorSinkRouting:
 # ===========================================================================
 
 
-def _make_minimal_settings(tmp_path: Path, *, config_hash_override: str | None = None) -> Path:
+def _make_minimal_settings(tmp_path: Path, *, config_hash_override: str | None = None, dump_to_jsonl: bool = False) -> Path:
     """Write a minimal settings.yaml and return the path.
 
     The config_hash stored in the run row is whatever ``stable_hash(resolve_config(settings))``
@@ -635,7 +779,7 @@ def _make_minimal_settings(tmp_path: Path, *, config_hash_override: str | None =
                 },
             },
         },
-        "landscape": {"url": f"sqlite:///{tmp_path / 'landscape.db'}"},
+        "landscape": {"url": f"sqlite:///{tmp_path / 'landscape.db'}", "dump_to_jsonl": dump_to_jsonl},
         "payload_store": {"backend": "filesystem", "base_path": str(tmp_path / "payloads")},
     }
     (tmp_path / "payloads").mkdir(mode=0o700, exist_ok=True)
@@ -644,7 +788,7 @@ def _make_minimal_settings(tmp_path: Path, *, config_hash_override: str | None =
     return settings_path
 
 
-def _seed_joinable_completed_pipeline_run(tmp_path: Path) -> tuple[Path, str]:
+def _seed_joinable_completed_pipeline_run(tmp_path: Path, *, dump_to_jsonl: bool = False) -> tuple[Path, str]:
     """Run a real pipeline, then reopen it as RUNNING under a live leader seat so join admits a follower.
 
     The real run registers the graph, sources and edges that join checks.
@@ -656,7 +800,7 @@ def _seed_joinable_completed_pipeline_run(tmp_path: Path) -> tuple[Path, str]:
     from elspeth.core.landscape.run_coordination_repository import RunCoordinationRepository
     from elspeth.core.landscape.schema import runs_table
 
-    settings_path = _make_minimal_settings(tmp_path)
+    settings_path = _make_minimal_settings(tmp_path, dump_to_jsonl=dump_to_jsonl)
     initial = runner.invoke(app, ["run", "--settings", str(settings_path), "--execute"])
     assert initial.exit_code == 0, initial.output
     db = LandscapeDB.from_url(f"sqlite:///{tmp_path / 'landscape.db'}", create_tables=False)
@@ -686,10 +830,12 @@ def _seed_running_run(
     """Seed the landscape DB with a run row and (optionally) a live coordination seat."""
     from elspeth.core.landscape import LandscapeDB
     from elspeth.core.landscape.schema import run_coordination_table, run_workers_table, runs_table
+    from elspeth.core.payload_ledger.provisioning import provision_payload_root
 
     db_path = tmp_path / "landscape.db"
     db = LandscapeDB.from_url(f"sqlite:///{db_path}", create_tables=True)
     try:
+        provision_payload_root(db, tmp_path / "payloads")
         with db.engine.begin() as conn:
             conn.execute(
                 insert(runs_table).values(
@@ -697,6 +843,7 @@ def _seed_running_run(
                     started_at=_JOIN_NOW,
                     config_hash=config_hash,
                     settings_json="{}",
+                    rate_limit_policy_json=RateLimitRegistry(RuntimeRateLimitConfig.from_settings(RateLimitSettings())).policy().to_json(),
                     canonical_version=CANONICAL_VERSION,
                     status=status,
                     # A terminal run row carries its completion time; the run loader refuses one without it.
@@ -729,6 +876,31 @@ def _seed_running_run(
                 )
     finally:
         db.close()
+
+
+def _assert_joined_worker_departed_once(tmp_path: Path, worker_id: str) -> None:
+    from sqlalchemy import select
+
+    from elspeth.core.landscape import LandscapeDB
+    from elspeth.core.landscape.schema import run_coordination_events_table, run_workers_table
+
+    db = LandscapeDB.from_url(f"sqlite:///{tmp_path / 'landscape.db'}", create_tables=False)
+    try:
+        with db.engine.connect() as conn:
+            status = conn.execute(select(run_workers_table.c.status).where(run_workers_table.c.worker_id == worker_id)).scalar_one()
+            events = (
+                conn.execute(
+                    select(run_coordination_events_table.c.event_type)
+                    .where(run_coordination_events_table.c.worker_id == worker_id)
+                    .order_by(run_coordination_events_table.c.seq)
+                )
+                .scalars()
+                .all()
+            )
+    finally:
+        db.close()
+    assert status == "departed"
+    assert events == ["worker_register", "worker_depart"]
 
 
 class TestJoinCommand:
@@ -829,29 +1001,59 @@ class TestJoinCommand:
 
         settings_path, run_id = _seed_joinable_completed_pipeline_run(tmp_path)
 
-        # Stub build_follower_processor to return a no-op spec'd mock so the
-        # drain loop exits immediately.  This tests: admission → worker_id minted
-        # → follower built → run() called → clean departure path → exit 0.
-        from unittest.mock import create_autospec
+        with patch("elspeth.engine.orchestrator.follower.FollowerProcessor._drain_loop", autospec=True, return_value=None):
+            result = runner.invoke(app, ["join", run_id, "--settings", str(settings_path), "--format", "json"])
 
-        from elspeth.engine.orchestrator.follower import FollowerProcessor
+        assert result.exit_code == 0, result.output
+        joined, departed = [json.loads(line) for line in result.stdout.splitlines()]
+        assert (joined["event"], departed["event"]) == ("joined", "departed")
+        assert joined["worker_id"] == departed["worker_id"]
+        _assert_joined_worker_departed_once(tmp_path, joined["worker_id"])
 
-        mock_follower = create_autospec(FollowerProcessor, instance=True)
-        mock_follower.run.return_value = None  # Immediate clean exit
+    def test_join_binds_service_limiters_to_follower_shutdown(self, tmp_path: Path) -> None:
+        from unittest.mock import patch
 
-        with patch(
-            "elspeth.engine.orchestrator.follower.build_follower_processor",
-            return_value=mock_follower,
+        from elspeth.cli import app
+        from elspeth.contracts.plugin_context import PluginContext
+
+        settings_path, run_id = _seed_joinable_completed_pipeline_run(tmp_path)
+
+        def drain(_processor: object, ctx: PluginContext, _heartbeat: object) -> None:
+            assert ctx.rate_limit_registry is not None and ctx.shutdown_event is not None
+            limiter = ctx.rate_limit_registry.get_limiter("api.example")
+            ctx.shutdown_event.set()
+            with pytest.raises(InterruptedError):
+                limiter.acquire()
+
+        with patch("elspeth.engine.orchestrator.follower.FollowerProcessor._drain_loop", autospec=True, side_effect=drain):
+            result = runner.invoke(app, ["join", run_id, "--settings", str(settings_path)])
+
+        assert result.exit_code == 0, result.exception
+
+    def test_join_interruption_signals_pooled_workers_before_cleanup(self, tmp_path: Path) -> None:
+        from unittest.mock import patch
+
+        from elspeth.cli import app
+        from elspeth.contracts.contexts import LifecycleContext
+        from elspeth.plugins.sinks.json_sink import JSONSink
+
+        settings_path, run_id = _seed_joinable_completed_pipeline_run(tmp_path)
+        shutdown_at_cleanup: list[bool] = []
+        on_complete = JSONSink.on_complete
+
+        def cleanup(sink: JSONSink, ctx: LifecycleContext) -> None:
+            assert ctx.shutdown_event is not None
+            shutdown_at_cleanup.append(ctx.shutdown_event.is_set())
+            on_complete(sink, ctx)
+
+        with (
+            patch("elspeth.engine.orchestrator.follower.FollowerProcessor._drain_loop", autospec=True, side_effect=KeyboardInterrupt),
+            patch.object(JSONSink, "on_complete", autospec=True, side_effect=cleanup),
         ):
-            result = runner.invoke(
-                app,
-                ["join", run_id, "--settings", str(settings_path)],
-            )
+            result = runner.invoke(app, ["join", run_id, "--settings", str(settings_path)])
 
-        assert result.exit_code == 0, f"Expected exit 0 but got {result.exit_code}.\nOutput:\n{result.output}"
-        combined = result.output
-        # Should mention the run was joined and departed cleanly.
-        assert run_id in combined
+        assert result.exit_code == 3, result.exception
+        assert shutdown_at_cleanup == [True]
 
     @pytest.mark.parametrize(
         "status_value",
@@ -897,6 +1099,50 @@ class TestJoinCommand:
                 assert type(departed[0]["message"]) is str and departed[0]["message"]
                 assert departed[0]["run_id"] == run_id
 
+    @pytest.mark.parametrize(
+        ("failure_site", "expected_exit", "diagnostic"),
+        [
+            ("payloads", 1, "cannot open payload root"),
+            ("journal", 4, "worker journal unavailable"),
+            ("processor", 4, "AuditIntegrityError"),
+        ],
+    )
+    def test_join_setup_failure_departs_admitted_worker(
+        self, tmp_path: Path, failure_site: str, expected_exit: int, diagnostic: str, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from elspeth.cli import app
+        from elspeth.contracts.errors import AuditIntegrityError
+
+        settings_path, run_id = _seed_joinable_completed_pipeline_run(tmp_path, dump_to_jsonl=failure_site == "journal")
+        if failure_site == "payloads":
+            # The CLI checks the root before admission. Lose it *after* the
+            # actual join to exercise the departure path under partial setup.
+            from elspeth.engine import Orchestrator
+
+            join = Orchestrator.join_run
+
+            def join_then_move(orchestrator: Orchestrator, *args: Any, **kwargs: Any):
+                member = join(orchestrator, *args, **kwargs)
+                (tmp_path / "payloads").rename(tmp_path / "offline-payloads")
+                return member
+
+            monkeypatch.setattr(Orchestrator, "join_run", join_then_move)
+        elif failure_site == "journal":
+            monkeypatch.setattr("elspeth.core.landscape.database.LandscapeJournal", _CallRecorder(side_effect=OSError(diagnostic)))
+        else:
+            monkeypatch.setattr(
+                "elspeth.engine.orchestrator.follower.build_follower_processor",
+                _CallRecorder(side_effect=AuditIntegrityError("invalid follower graph")),
+            )
+        result = runner.invoke(app, ["join", run_id, "--settings", str(settings_path), "--format", "json"])
+
+        assert result.exit_code == expected_exit, result.output
+        joined = json.loads(result.stdout)
+        assert joined["event"] == "joined"
+        assert diagnostic in result.stderr
+
+        _assert_joined_worker_departed_once(tmp_path, joined["worker_id"])
+
     def test_join_startup_failure_departs_admitted_worker_and_cleans_plugins(self, tmp_path: Path) -> None:
         """Partial follower startup cleans only plugins whose on_start completed."""
         from types import SimpleNamespace
@@ -904,58 +1150,14 @@ class TestJoinCommand:
 
         from sqlalchemy import select
 
-        from elspeth.cli import app
+        from elspeth.cli import _build_resume_graph, _instantiate_plugins_for_runtime_preflight, app
         from elspeth.config_loading import load_settings
-        from elspeth.core.canonical import stable_hash
-        from elspeth.core.config import resolve_config
         from elspeth.core.landscape import LandscapeDB
-        from elspeth.core.landscape.schema import run_coordination_table, run_workers_table, runs_table
+        from elspeth.core.landscape.schema import run_workers_table
 
-        run_id = "run-startup-failure-departs-005"
-        settings_path = _make_minimal_settings(tmp_path)
+        settings_path, run_id = _seed_joinable_completed_pipeline_run(tmp_path)
         settings_config = load_settings(settings_path)
-        real_hash = stable_hash(resolve_config(settings_config))
-
-        real_now = datetime.now(UTC)
         db_path = tmp_path / "landscape.db"
-        db = LandscapeDB.from_url(f"sqlite:///{db_path}", create_tables=True)
-        try:
-            with db.engine.begin() as conn:
-                conn.execute(
-                    insert(runs_table).values(
-                        run_id=run_id,
-                        started_at=real_now.replace(tzinfo=None),
-                        config_hash=real_hash,
-                        settings_json="{}",
-                        canonical_version=CANONICAL_VERSION,
-                        status="running",
-                        openrouter_catalog_sha256="0" * 64,
-                        openrouter_catalog_source="bundled",
-                    )
-                )
-                leader_wid = f"worker:{run_id}:leaderabc123"
-                expires = (real_now + timedelta(hours=1)).replace(tzinfo=None)
-                conn.execute(
-                    insert(run_coordination_table).values(
-                        run_id=run_id,
-                        leader_worker_id=leader_wid,
-                        leader_epoch=1,
-                        leader_heartbeat_expires_at=expires,
-                        updated_at=real_now.replace(tzinfo=None),
-                    )
-                )
-                conn.execute(
-                    insert(run_workers_table).values(
-                        worker_id=leader_wid,
-                        run_id=run_id,
-                        role="leader",
-                        status="active",
-                        registered_at=real_now.replace(tzinfo=None),
-                        heartbeat_expires_at=expires,
-                    )
-                )
-        finally:
-            db.close()
 
         from elspeth.contracts.hashing import stable_hash as effect_stable_hash
         from elspeth.engine.orchestrator.preflight import (
@@ -998,15 +1200,16 @@ class TestJoinCommand:
                 )
             },
         )
-        execution_graph = SimpleNamespace(get_aggregation_id_map=_CallRecorder({}), escalation_fixpoint_bound=1_000)
+        execution_graph = _build_resume_graph(
+            settings_config, _instantiate_plugins_for_runtime_preflight(settings_config, purpose=SinkEffectExecutionPurpose.FOLLOWER)
+        )
 
         with (
             patch("elspeth.plugins.infrastructure.runtime_factory.instantiate_plugins_from_config", return_value=plugins),
             patch("elspeth.cli._build_resume_graph", return_value=execution_graph),
             patch("elspeth.engine.orchestrator.follower.build_follower_processor") as mock_build_follower,
-            # The plugins and graph above are stand-ins and the seeded run has no
-            # registered graph, so join's compatibility check is bypassed here; it is
-            # covered by test_follower_join_and_drain.py and test_refusal_causes.py.
+            # Only the lifecycle probes differ from the registered graph.
+            # Compatibility has dedicated coverage in test_follower_join_and_drain.py.
             patch("elspeth.engine.orchestrator.join_admission.JoinAdmissionService._check_join_compatibility", return_value=None),
         ):
             result = runner.invoke(
@@ -1015,6 +1218,7 @@ class TestJoinCommand:
             )
 
         assert result.exit_code == 4, (result.output, result.exception)
+        assert "sink startup failed" in result.output
         mock_build_follower.assert_called_once()
         started_transform.on_start.assert_called_once()
         started_transform.on_complete.assert_called_once()
@@ -1185,10 +1389,11 @@ class TestRunResumeEviction:
         # Seed the landscape DB so LandscapeDB.from_url succeeds and the
         # schema-inspection guard passes.
         from elspeth.core.landscape import LandscapeDB
+        from elspeth.core.payload_ledger.provisioning import provision_payload_root
 
         db_path = tmp_path / "landscape.db"
-        seed_db = LandscapeDB.from_url(f"sqlite:///{db_path}", create_tables=True)
-        seed_db.close()
+        with LandscapeDB.from_url(f"sqlite:///{db_path}", create_tables=True) as seed_db:
+            provision_payload_root(seed_db, tmp_path / "payloads")
 
         eviction_exc = RunWorkerEvictedError(worker_id="worker:resume-x:xyz", run_id=run_id)
 
@@ -1204,8 +1409,8 @@ class TestRunResumeEviction:
                 return_value=mock_resume_point,
             ),
             patch(
-                "elspeth.core.checkpoint.recovery.RecoveryManager.count_active_scheduler_work",
-                return_value=0,
+                "elspeth.core.checkpoint.recovery.RecoveryManager.count_work_awaiting_resume",
+                return_value=(0, 0),
             ),
             patch(
                 "elspeth.core.checkpoint.recovery.RecoveryManager.count_blocked_barrier_items",
@@ -1287,13 +1492,14 @@ class TestRunSchemaCompatibility:
             result = runner.invoke(app, ["run", "--settings", str(settings_path), "--execute", "--format", "json"])
 
         assert result.exit_code == 1
-        event_lines = [line for line in result.output.splitlines() if '"event"' in line]
-        assert event_lines, f"Expected a JSON event line.\nOutput:\n{result.output}"
-        event = json.loads(event_lines[0])
+        # User manual, "Errors in JSON Mode": an error event has no level, a log record has one.
+        events = [json.loads(line) for line in result.output.splitlines() if '"event"' in line]
+        (event,) = [entry for entry in events if "level" not in entry]
         assert event == {
             "event": "schema_compatibility_error",
             "error_type": "SchemaCompatibilityError",
             "message": str(stale_schema),
         }
+        assert all({"event", "level", "timestamp"} <= entry.keys() for entry in events if entry is not event)
         assert "traceback" not in event
         assert "Traceback" not in result.output, f"Must not emit a traceback.\nOutput:\n{result.output}"

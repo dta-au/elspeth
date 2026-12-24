@@ -1,6 +1,6 @@
 # blob_csv_expand, INLINE arm (`source: field`).
 #
-# No payload store, no blob_ref, no staging script: the CSV text arrives as an
+# No blob_ref or staging script. The CSV text arrives as an
 # ordinary column of the input file and is expanded in place. Compare with
 # settings_expand_csv_blobs.yaml, which parses the identical CSV bytes out of
 # the payload store — the parser, the options and the error taxonomy are shared;
@@ -88,3 +88,8 @@ sinks:
 
 landscape:
   url: sqlite:///examples/blob_transforms/runs/inline_csv_audit.db
+
+# Only the audit trail needs storage. The expander reads the row field.
+payload_store:
+  backend: filesystem
+  base_path: examples/blob_transforms/runs/payloads/inline_csv

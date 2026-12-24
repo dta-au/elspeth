@@ -9,7 +9,7 @@ import pytest
 
 import elspeth.core.rate_limit as rate_limit
 from elspeth.contracts.config.runtime import RuntimeRateLimitConfig
-from elspeth.contracts.contexts import RateLimitRegistryProtocol
+from elspeth.contracts.contexts import LimiterProtocol, RateLimitRegistryProtocol
 from elspeth.core.config import RateLimitSettings, ServiceRateLimit
 from elspeth.core.rate_limit.limiter import RateLimiter
 from elspeth.core.rate_limit.registry import NoOpLimiter, RateLimitRegistry
@@ -285,9 +285,7 @@ class TestRateLimitRegistryThreadSafety:
         config = RuntimeRateLimitConfig.from_settings(settings)
         registry = RateLimitRegistry(config)
 
-        results: list[RateLimiter | NoOpLimiter] = []
-
-        def get_limiter() -> RateLimiter | NoOpLimiter:
+        def get_limiter() -> LimiterProtocol:
             return registry.get_limiter("shared_service")
 
         with ThreadPoolExecutor(max_workers=10) as executor:
@@ -308,7 +306,7 @@ class TestRateLimitRegistryThreadSafety:
         config = RuntimeRateLimitConfig.from_settings(settings)
         registry = RateLimitRegistry(config)
 
-        def get_limiter(service_name: str) -> RateLimiter | NoOpLimiter:
+        def get_limiter(service_name: str) -> LimiterProtocol:
             return registry.get_limiter(service_name)
 
         services = [f"service_{i}" for i in range(20)]
@@ -456,8 +454,8 @@ class TestRateLimitRegistryNameCollision:
             # Distinct persistent bucket names (the SQLite table is f"ratelimit_{name}").
             assert a.name != b.name
             # Independent RPM=1 buckets: exhausting one must not exhaust the other.
-            assert a.try_acquire() is True
-            assert b.try_acquire() is True
+            a.acquire(timeout=1)
+            b.acquire(timeout=1)
         finally:
             registry.close()
 
@@ -482,7 +480,7 @@ class TestRateLimitRegistryNameCollision:
             matching_raw = self._rate_limiter(registry, rewritten.name)
 
             assert rewritten.name != matching_raw.name
-            assert rewritten.try_acquire() is True
-            assert matching_raw.try_acquire() is True
+            rewritten.acquire(timeout=1)
+            matching_raw.acquire(timeout=1)
         finally:
             registry.close()

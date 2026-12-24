@@ -621,12 +621,8 @@ def test_redaction_policy_snapshot_matches_live_manifest() -> None:
     symptom is an empty ``git diff`` while this test keeps failing -- a
     confidently wrong result rather than an error.
 
-    Whenever a manifest entry changes (Tasks 13-16 add new entries; Task 19
-    is the gate), this test will fail until the snapshot is regenerated and
-    the diff is reviewed.
-
-    The snapshot includes a ``sensitive_path_count`` field per entry so the
-    Task 18 label gate can read it without a live Python run.
+    When the live manifest no longer matches the snapshot, regenerate the
+    snapshot and review the diff.
     """
     snapshot_path = Path(__file__).parent / "redaction_policy_snapshot.json"
     expected = json.loads(snapshot_path.read_text())
@@ -673,9 +669,7 @@ def test_removed_sensitive_annotation_flips_hash_for_type_driven_entry() -> None
 
     Construct two type-driven manifest entries that are identical in structure
     except that one has ``secret: Annotated[str, Sensitive()]`` and the other
-    has ``secret: str``.  The ``_entry_hash`` result must differ between the
-    two entries so that a PR that removes a Sensitive marker is detected and
-    triggers the label-gate CI step (Task 18).
+    has ``secret: str``. The ``_entry_hash`` result must differ between the entries.
     """
     entry_with = _make_type_driven_entry_with_sensitive()
     entry_without = _make_type_driven_entry_without_sensitive()

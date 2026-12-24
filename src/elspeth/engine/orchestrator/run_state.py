@@ -16,6 +16,7 @@ if TYPE_CHECKING:
     from elspeth.contracts.types import CoalesceName, GateName, NodeID, SinkName
     from elspeth.core.landscape.factory import RecorderFactory
     from elspeth.engine.coalesce_executor import CoalesceExecutor
+    from elspeth.engine.orchestrator.leader_follower_drain import LeaderFollowerDrain
     from elspeth.engine.orchestrator.ports import RowProcessorHandle
     from elspeth.engine.orchestrator.types import ExecutionCounters, PipelineConfig
 
@@ -89,10 +90,12 @@ class AggNodeEntry:
 class RunContext:
     """Return type for RunContextFactory.initialize_run_context().
 
-    Bundles the five objects created during run initialization that are
-    consumed by subsequent phases. Short-lived: consumed immediately to
-    build LoopContext. Mapping fields are wrapped for consistency with
-    GraphArtifacts.
+    Bundles the objects created during run initialization that are
+    consumed by subsequent phases. Mapping fields are wrapped for
+    consistency with GraphArtifacts.
+
+    ``transforms`` holds every transform instance that the run started and
+    must close: the configured ones, then the collectors' plugins.
     """
 
     ctx: PluginContext
@@ -100,6 +103,7 @@ class RunContext:
     coalesce_executor: CoalesceExecutor | None
     coalesce_node_map: Mapping[CoalesceName, NodeID]
     agg_transform_lookup: Mapping[str, AggNodeEntry]
+    transforms: tuple[TransformProtocol, ...]
 
     def __post_init__(self) -> None:
         freeze_fields(self, "coalesce_node_map", "agg_transform_lookup")
@@ -132,6 +136,7 @@ class LoopContext:
     agg_transform_lookup: Mapping[str, AggNodeEntry]
     coalesce_executor: CoalesceExecutor | None
     coalesce_node_map: Mapping[CoalesceName, NodeID]
+    peer_drain: LeaderFollowerDrain | None = None
 
     def __post_init__(self) -> None:
         freeze_fields(self, "agg_transform_lookup", "coalesce_node_map")

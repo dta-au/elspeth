@@ -4,16 +4,18 @@ from __future__ import annotations
 
 import json
 from collections.abc import Mapping
-from typing import TYPE_CHECKING, Any, Final, TypedDict
+from typing import TYPE_CHECKING, Final, Literal, TypedDict
 
+from elspeth.contracts.composer_audit import ComposerArgErrorPayload, SchemaViolationCode
 from elspeth.web.composer.audit import canonicalize_pydantic_cause, canonicalize_schema_violations
-from elspeth.web.composer.protocol import SchemaViolationCode, ToolArgumentError
+from elspeth.web.composer.error_codes import TOOL_ARGUMENT_ERROR_CODES
+from elspeth.web.composer.protocol import ToolArgumentError
 from elspeth.web.composer.redaction import safe_arg_error_class
 from elspeth.web.composer.tools._dispatch import declared_argument_length_bounds, declared_argument_names
 from elspeth.web.composer.tools.wire_projection import EmptyArgumentsMarker, EnvelopeUnwrap, WireTool
 
 INVALID_TOOL_ARGUMENTS_REDACTION_STATUS: Final[str] = "invalid_tool_arguments"
-UNKNOWN_TOOL_REDACTION_STATUS: Final[str] = "unknown_tool"
+UNKNOWN_TOOL_REDACTION_STATUS: Final[Literal["unknown_tool"]] = "unknown_tool"
 
 if TYPE_CHECKING:
     from elspeth.web.composer.redaction_telemetry import RedactionTelemetry
@@ -27,6 +29,24 @@ class ArgErrorArgumentsProjection(TypedDict):
     field_count: int
 
 
+class UnknownToolArgumentsProjection(TypedDict):
+    """Value-free argument projection for an unknown tool."""
+
+    _redaction_status: Literal["unknown_tool"]
+
+
+class UnknownToolErrorData(TypedDict):
+    error: Literal["Unknown tool"]
+
+
+class UnknownToolResponseProjection(TypedDict):
+    """Semantic failure projection for an unknown tool."""
+
+    _redaction_status: Literal["unknown_tool"]
+    success: Literal[False]
+    data: UnknownToolErrorData
+
+
 def arg_error_arguments_projection(*, error_class: str | None, field_count: int) -> ArgErrorArgumentsProjection:
     """Return the value-free argument projection for an ARG_ERROR invocation."""
     return {
@@ -36,13 +56,13 @@ def arg_error_arguments_projection(*, error_class: str | None, field_count: int)
     }
 
 
-def unknown_tool_arguments_redaction(*, telemetry: RedactionTelemetry) -> Mapping[str, Any]:
+def unknown_tool_arguments_redaction(*, telemetry: RedactionTelemetry) -> UnknownToolArgumentsProjection:
     """Return the fixed value-free argument shape for an unknown tool."""
     telemetry.unknown_tool_redacted()
     return {"_redaction_status": UNKNOWN_TOOL_REDACTION_STATUS}
 
 
-def unknown_tool_response_redaction() -> Mapping[str, Any]:
+def unknown_tool_response_redaction() -> UnknownToolResponseProjection:
     """Preserve the semantic failure without retaining an unredactable payload."""
     return {
         "_redaction_status": UNKNOWN_TOOL_REDACTION_STATUS,
@@ -73,21 +93,33 @@ _CONTENT_HASH_REPAIR: Final[Mapping[str, str]] = {
 }
 
 
-def arg_error_payload(exc: ToolArgumentError, tool_name: str) -> Mapping[str, Any]:
-    """Build the structured payload for an ARG_ERROR audit record and LLM tool message.
+def argument_refusal_body(*, code: str, error: str) -> ComposerArgErrorPayload:
+    """Start the ordered provider body from a closed code and an owned message."""
+    if type(code) is not str or code not in TOOL_ARGUMENT_ERROR_CODES:
+        raise ValueError("Unrecognized argument refusal code")
+    return {"success": False, "error_code": code, "error": error}
 
-    ``validation_errors`` comes from a pydantic ``__cause__`` when there is
-    one, otherwise from the S gate's closed violations (S1 T9). The compose
-    loop is this function's only caller, so the S-gate repair signal reaches
-    only the compose loop (MCP and planner discovery build their own bodies).
-    """
-    payload: dict[str, Any] = {"error": f"Tool '{tool_name}' failed: {exc.safe_message}"}
-    validation_errors = canonicalize_pydantic_cause(exc.__cause__)
+
+def arg_error_payload(exc: ToolArgumentError, tool_name: str, *, wire_tool: WireTool | None = None) -> ComposerArgErrorPayload:
+    """Render the same refusal for provider feedback and persisted audit evidence."""
+    code = exc.code
+    if code == "invalid_wire_envelope":
+        if wire_tool is None or wire_tool.name != tool_name:
+            raise ValueError("Wire refusal requires the matching tool's decode plan")
+        return argument_refusal_body(code=code, error=wire_argument_repair_message(wire_tool))
+    if code == "schema_validation":
+        message = f"Tool '{tool_name}' arguments do not match the declared schema."
+    elif code == "invalid_metadata_name":
+        message = "Tool 'set_metadata' requires a nonblank patch.name."
+    else:
+        message = f"Tool '{tool_name}' failed: {exc.safe_message}"
+    payload = argument_refusal_body(code=code, error=message)
+    validation_errors = canonicalize_schema_violations(exc.schema_violations)
     if validation_errors is None:
-        validation_errors = canonicalize_schema_violations(exc.schema_violations)
+        validation_errors = canonicalize_pydantic_cause(exc.__cause__)
     if validation_errors is not None:
         payload["validation_errors"] = validation_errors
-    if any(violation.code is SchemaViolationCode.UNEXPECTED and not violation.loc for violation in exc.schema_violations):
+    if any(violation.remove_root_extras for violation in exc.schema_violations):
         # Only schema-owned names enter this guidance. jsonschema's message
         # contains the rejected model-authored keys and must never be echoed.
         names = declared_argument_names(tool_name)

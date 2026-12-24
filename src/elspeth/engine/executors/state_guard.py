@@ -8,8 +8,8 @@ there left node_states permanently OPEN — violating the audit trail.
 
 NodeStateGuard encodes the invariant structurally: an unhandled exception within
 the ``with`` block automatically completes the state as FAILED before propagating,
-except for explicit scheduler ownership loss. That narrow crash-image path leaves
-the stale attempt OPEN because a replacement generation owns terminal audit writes.
+unless run authority, scheduler ownership or lease completion was refused.
+The OPEN attempt records work whose terminal audit the worker could not authorize.
 """
 
 from __future__ import annotations
@@ -22,7 +22,9 @@ from types import TracebackType
 from typing import TYPE_CHECKING, Any, Literal
 
 from elspeth.contracts import ExecutionError, NodeStateOpen
+from elspeth.contracts.audit import FIRST_NODE_ATTEMPT, NodeAttempt
 from elspeth.contracts.audit_evidence import AuditEvidenceBase
+from elspeth.contracts.engine import CollectorSuccessVerdict
 from elspeth.contracts.enums import CollectorGroupFailureReason, NodeStateStatus, OutputMode, TriggerType
 from elspeth.contracts.errors import (
     AuditIntegrityError,
@@ -33,19 +35,23 @@ from elspeth.contracts.errors import (
     SchedulerLeaseLostError,
 )
 from elspeth.contracts.secret_scrub import scrub_payload_for_audit
+from elspeth.contracts.types import NodeID
 from elspeth.core.canonical import canonical_json
 from elspeth.core.landscape.errors import LandscapePostCommitError, LandscapeRecordError
 from elspeth.core.landscape.execution_repository import ExecutionRepository
+from elspeth.core.landscape.lease_deadlines import LeaseDeadlineExpiredError
 from elspeth.core.operations import _render_exception
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
-    from elspeth.contracts import AggregationResultMember, PipelineRow
+    from elspeth.contracts import AggregationResultMember, PipelineRow, TokenInfo
     from elspeth.contracts.audit import TokenRef
     from elspeth.contracts.coordination import CoordinationToken, WorkerMembershipToken
-    from elspeth.contracts.errors import CoalesceFailureReason, TransformErrorReason, TransformSuccessReason
+    from elspeth.contracts.engine import CollectorArrival
+    from elspeth.contracts.errors import CoalesceFailureReason, RecordedReason, TransformErrorReason, TransformSuccessReason
     from elspeth.contracts.node_state_context import NodeStateContext, SerializedCompletionMetadata
+    from elspeth.engine.tokens import TokenManager
 
 logger = logging.getLogger(__name__)
 
@@ -112,25 +118,9 @@ def stamped_node_state_id(exc: BaseException) -> str | None:
     return stamped if type(stamped) is str else None
 
 
-def _render_exception_message(exc_type: type[BaseException], exc_val: BaseException | None) -> str:
-    """Render a guaranteed non-empty message for the auto-fail audit record.
-
-    ``ExecutionError`` rejects empty exception strings, and a hostile
-    ``__str__`` can raise — either would abort the terminal FAILED write and
-    leave the node state permanently OPEN (elspeth-d67453c22f). Audit
-    terminality outranks message fidelity: fall back to the exception type
-    name (guaranteed non-empty) when the message is empty/whitespace or
-    unrenderable. ``ExecutionError.exception`` and guard-raised
-    ``AuditIntegrityError`` messages reuse this rendered string, so it is
-    rendered by the one audit exception renderer (secret scrub, raising
-    ``__str__`` and database-error text handled there).
-    """
-    if exc_val is None:
-        return exc_type.__name__
-    message = _render_exception(exc_val)
-    if not message.strip():
-        return exc_type.__name__
-    return message
+def render_exception_message(exc: BaseException) -> str:
+    """Render the operation or executor failure without losing its identity."""
+    return _render_exception(exc)
 
 
 class NodeStateGuard:
@@ -139,9 +129,11 @@ class NodeStateGuard:
     Opens a node state in ``__enter__`` and, if the caller has not explicitly
     completed it before an exception triggers ``__exit__``, auto-completes the
     state as FAILED with the exception details and the caller-supplied guarded
-    scope. The sole exception is an explicitly abandoned stale attempt
-    accompanied by ``SchedulerLeaseLostError`` or ``RunWorkerEvictedError``;
-    that attempt remains OPEN as crash evidence.
+    scope. The engine's own refusal of run authority, item ownership or deadline
+    completion leaves the attempt OPEN. A caller that lost its authority over
+    the run refuses with an error of its own class, and that is recorded as
+    FAILED like any other: the attempt did end. It decides nothing for the row,
+    whose work item a successor runs again as a new attempt.
 
     Usage::
 
@@ -165,7 +157,6 @@ class NodeStateGuard:
     """
 
     __slots__ = (
-        "_abandoned",
         "_attempt",
         "_auto_fail_phase",
         "_completed",
@@ -175,7 +166,6 @@ class NodeStateGuard:
         "_member_token",
         "_node_id",
         "_resume_checkpoint_id",
-        "_run_id",
         "_state",
         "_step_index",
         "_terminal_persisted",
@@ -191,7 +181,7 @@ class NodeStateGuard:
         member_token: WorkerMembershipToken,
         step_index: int,
         input_data: dict[str, Any],  # Row data (Tier 2 pipeline data)
-        attempt: int = 0,
+        attempt: NodeAttempt = FIRST_NODE_ATTEMPT,
         resume_checkpoint_id: str | None = None,
         auto_fail_phase: NodeStateAutoFailPhase,
     ) -> None:
@@ -199,7 +189,6 @@ class NodeStateGuard:
         self._execution = execution
         self._token_id = token_id
         self._node_id = node_id
-        self._run_id = member_token.run_id
         self._member_token = member_token
         self._step_index = step_index
         self._input_data = input_data
@@ -208,7 +197,6 @@ class NodeStateGuard:
         self._auto_fail_phase = validated_auto_fail_phase
         self._enter_time: float = 0.0
         self._state: NodeStateOpen | None = None
-        self._abandoned = False
         self._completed = False
         self._terminal_persisted = False
 
@@ -239,16 +227,12 @@ class NodeStateGuard:
             # caller's ctx.state_id is scope-restored during unwind.
             stamp_node_state_id(exc_val, self.state_id)
 
-        if isinstance(exc_val, (RunLeadershipLostError, RunMembershipLostError)):
+        if isinstance(
+            exc_val,
+            (RunLeadershipLostError, RunMembershipLostError, SchedulerLeaseLostError, RunWorkerEvictedError, LeaseDeadlineExpiredError),
+        ):
             # The repository refused before mutation. Preserve that verdict;
             # a second write would use lost authority or mask the first refusal.
-            return
-
-        if self._abandoned:
-            if not isinstance(exc_val, (SchedulerLeaseLostError, RunWorkerEvictedError)):
-                raise OrchestrationInvariantError(
-                    f"NodeStateGuard for state {self.state_id} was abandoned without a nominal ownership-loss exception."
-                )
             return
 
         if self._completed:
@@ -300,18 +284,34 @@ class NodeStateGuard:
 
         # An exception occurred and the state was never completed.
         # Auto-complete as FAILED so the audit trail has a terminal record.
-        #
-        # ADR-010 §Decision 1: nominal AuditEvidenceBase check. Classes must
-        # explicitly inherit to contribute structured context; see ADR-010
-        # §Alternative 3 for the security rationale (accidental-match spoofing
-        # was the reason we did not use a structural Protocol here).
-        context, evidence_failure = self._extract_audit_evidence_context(exc_val)
+        if exc_val is None:
+            raise OrchestrationInvariantError("NodeStateGuard received an exception type without an exception value.")
+        self.complete_failed_exception(exc_val, duration_ms=duration_ms, phase=self._auto_fail_phase)
 
-        exc_message = _render_exception_message(exc_type, exc_val)
+    def complete_failed_exception(
+        self,
+        exc: BaseException,
+        *,
+        duration_ms: float,
+        phase: NodeStateAutoFailPhase | None,
+    ) -> None:
+        """Persist a raised failure using the same nominal evidence path as auto-fail.
+
+        Executors pass ``phase=None`` to preserve a phase-less explicit failure
+        record. Automatic failures use the guard's configured phase.
+        """
+        if self._state is None or self._completed or self._terminal_persisted:
+            raise OrchestrationInvariantError("Cannot complete an unopened or terminal node state from an exception.")
+        # ADR-010 §Decision 1: only nominal AuditEvidenceBase implementations
+        # contribute structured context; serialization failures cannot strand
+        # the state OPEN.
+        context, evidence_failure = self._extract_audit_evidence_context(exc)
+        exc_type = type(exc)
+        exc_message = render_exception_message(exc)
         exc_error = ExecutionError(
             exception=exc_message,
             exception_type=exc_type.__name__,
-            phase=self._auto_fail_phase,
+            phase=phase,
             context=context,
         )
         try:
@@ -376,21 +376,6 @@ class NodeStateGuard:
         """Whether the caller has explicitly completed this state."""
         return self._completed
 
-    def abandon_open_state(self) -> None:
-        """Leave this attempt OPEN after an external ownership-loss verdict.
-
-        A recovered scheduler claim has moved to a new work-item generation.
-        Its old in-flight process must not forge COMPLETED or FAILED evidence
-        after that point; the OPEN attempt is the honest crash/abandonment
-        image. The caller must immediately propagate the ownership-loss
-        exception, which ``__exit__`` enforces.
-        """
-        if self._state is None:
-            raise OrchestrationInvariantError("Cannot abandon a NodeStateGuard before __enter__.")
-        if self._completed or self._terminal_persisted:
-            raise OrchestrationInvariantError(f"Cannot abandon terminal node state {self.state_id}.")
-        self._abandoned = True
-
     def complete(
         self,
         status: Literal[NodeStateStatus.COMPLETED, NodeStateStatus.FAILED],
@@ -401,6 +386,7 @@ class NodeStateGuard:
         success_reason: TransformSuccessReason | None = None,
         context_after: NodeStateContext | None = None,
         serialized_metadata: SerializedCompletionMetadata | None = None,
+        recorded_reason: RecordedReason | None = None,
     ) -> None:
         """Complete the node state.  Guard will not intervene after this.
 
@@ -433,6 +419,8 @@ class NodeStateGuard:
 
         try:
             if status is NodeStateStatus.COMPLETED:
+                if recorded_reason is not None:
+                    raise AuditIntegrityError("A recorded transform reason requires a failed node state")
                 self._execution.complete_node_state(
                     member_token=self._member_token,
                     state_id=self.state_id,
@@ -459,6 +447,7 @@ class NodeStateGuard:
                     duration_ms=duration_ms,
                     error=error,
                     context_after=context_after,
+                    recorded_reason=recorded_reason,
                 )
         except LandscapePostCommitError:
             self._terminal_persisted = True
@@ -466,6 +455,37 @@ class NodeStateGuard:
 
         self._terminal_persisted = True
         self._completed = True
+
+    def complete_collector_success(
+        self,
+        *,
+        token_manager: TokenManager,
+        members: tuple[TokenInfo, ...],
+        output_rows: tuple[PipelineRow, ...],
+        coordination_token: CoordinationToken,
+        group_id: str,
+        arrivals: tuple[CollectorArrival, ...],
+        duration_ms: float,
+        serialized_metadata: SerializedCompletionMetadata,
+    ) -> tuple[TokenInfo, ...]:
+        """Acknowledge this flush only after the entire release transaction commits."""
+        released = token_manager.collect_tokens(
+            members=members,
+            output_rows=output_rows,
+            node_id=NodeID(self._node_id),
+            coordination_token=coordination_token,
+            group_id=group_id,
+            verdict=CollectorSuccessVerdict(
+                opener_token_id=self._token_id,
+                flush_state_id=self.state_id,
+                arrivals=arrivals,
+                duration_ms=duration_ms,
+                metadata=serialized_metadata,
+            ),
+        )
+        self._terminal_persisted = True
+        self._completed = True
+        return released
 
     def complete_aggregation_result(
         self,
@@ -481,7 +501,7 @@ class NodeStateGuard:
         members: Sequence[AggregationResultMember],
         expansion_parent_token_id: str | None,
         duration_ms: float,
-        success_reason: TransformSuccessReason | None,
+        success_reason_json: str | None,
         context_after: NodeStateContext,
     ) -> None:
         """Complete node, batch, and transform output receipt atomically."""
@@ -499,7 +519,7 @@ class NodeStateGuard:
                 members=members,
                 expansion_parent_token_id=expansion_parent_token_id,
                 duration_ms=duration_ms,
-                success_reason=success_reason,
+                success_reason_json=success_reason_json,
                 context_after=context_after,
             )
         except LandscapePostCommitError:
@@ -520,9 +540,9 @@ class NodeStateGuard:
         destination: str,
         divert_edge_id: str | None,
         duration_ms: float,
-    ) -> None:
+    ) -> RecordedReason:
         """Record the batch's FAILED verdict — node, batch, transform_errors and DIVERT — atomically."""
-        self._execution.complete_aggregation_failure(
+        recorded_reason = self._execution.complete_aggregation_failure(
             batch_id=batch_id,
             coordination_token=coordination_token,
             aggregation_node_id=aggregation_node_id,
@@ -536,6 +556,7 @@ class NodeStateGuard:
         )
         self._terminal_persisted = True
         self._completed = True
+        return recorded_reason
 
     def complete_collector_failure(
         self,

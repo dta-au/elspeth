@@ -209,6 +209,7 @@ class OperationCallRecord(TypedDict):
     call_type: CallTypeValue
     status: CallStatusValue
     latency_ms: float | None
+    limiter_wait_ms: float | None
     request_hash: str
     response_hash: str | None
     approved_prompt_artifact_hash: str | None
@@ -519,21 +520,20 @@ class ErrorAnalysisReport(TypedDict):
 
 
 class LLMSummary(TypedDict):
-    """LLM call summary totals."""
+    """Timing aggregates are null when their measurement is absent."""
 
     total_calls: int
-    total_latency_ms: float
+    total_latency_ms: float | None
     avg_latency_ms: float | None
+    total_limiter_wait_ms: float | None
+    avg_limiter_wait_ms: float | None
 
 
-class LLMPluginStats(TypedDict):
+class LLMPluginStats(LLMSummary):
     """Per-plugin LLM statistics."""
 
-    total_calls: int
     successful: int
     failed: int
-    avg_latency_ms: float
-    total_latency_ms: float
 
 
 class LLMUsageReport(TypedDict, total=False):

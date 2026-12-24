@@ -17,8 +17,7 @@ import type { JSX } from "react";
  *
  * No role and no live-region semantics: the marking is static page identity,
  * read once in document order. An assertive/status role here would compete
- * with the notice regions the band already hosts (see the 2026-08-13
- * politeness convention in docs/agents/recent-code-hints.md).
+ * with the notice regions the band already hosts.
  */
 export type ClassificationBannerLevel =
   | "unofficial"

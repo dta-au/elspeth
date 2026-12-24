@@ -10,17 +10,19 @@ from __future__ import annotations
 import json
 from dataclasses import asdict, dataclass
 from decimal import Decimal
-from typing import Annotated, Literal, NoReturn, cast
+from typing import Annotated, Literal, cast
 from urllib.parse import parse_qsl, urlsplit
 
 from pydantic import BaseModel, Field, StrictInt, StrictStr, field_validator, model_validator
 
+from elspeth.contracts.malformed_response import MalformedResponseError, ResponseRefusedError, ResponseRefusedReason
 from elspeth.contracts.plugin_capabilities import ContentTrust
 from elspeth.plugins.infrastructure.clients.fingerprinting import is_sensitive_query_param
+from elspeth.plugins.infrastructure.clients.response_text import parse_response_json
+from elspeth.plugins.transforms.web_scrape_response import RecordLimitError, ResponseContentError
 
 JSONPathToken = Annotated[StrictStr, Field(min_length=1, max_length=128)] | Annotated[StrictInt, Field(ge=0, le=1_000_000)]
 JSONPath = list[JSONPathToken]
-type JSONNode = None | bool | int | Decimal | str | list[JSONNode] | dict[str, JSONNode]
 
 
 def _validate_field(value: str) -> str:
@@ -103,7 +105,7 @@ class JSONRecordExtraction:
 _MISSING = object()
 
 
-def _check_source_url(source_url: str) -> None:
+def check_json_source_url(source_url: str) -> None:
     if not source_url or len(source_url) > 2048 or any(ord(char) < 32 or ord(char) == 127 for char in source_url):
         raise ValueError("source_url must be a bounded persistence-safe HTTP URL")
     try:
@@ -117,19 +119,6 @@ def _check_source_url(source_url: str) -> None:
     for name, value in query:
         if is_sensitive_query_param(name) and not (value.startswith("<fingerprint:") and value.endswith(">")):
             raise ValueError("source_url contains an unfingerprinted sensitive query parameter")
-
-
-def _unique_object(pairs: list[tuple[str, JSONNode]]) -> dict[str, JSONNode]:
-    result: dict[str, JSONNode] = {}
-    for name, value in pairs:
-        if name in result:
-            raise ValueError("JSON response contains duplicate object keys")
-        result[name] = value
-    return result
-
-
-def _reject_constant(_value: str) -> NoReturn:
-    raise ValueError("JSON response contains a non-finite number")
 
 
 def _select(document: object, path: JSONPath) -> object:
@@ -170,7 +159,7 @@ def _selected_values(selected: object, column: JSONRecordColumn) -> list[str]:
         if column.multiple == "one" and count > 1:
             raise ValueError(f"JSON record column {column.field!r} has multiple values")
         if column.multiple == "all" and count > column.max_values:
-            raise ValueError(f"JSON record column {column.field!r} exceeds max_values")
+            raise RecordLimitError(f"JSON record column {column.field!r} exceeds max_values", refusal=ResponseRefusedReason.RESULT_LIMIT)
         if column.multiple == "first":
             return [_scalar_text(elements[0])] if elements else []
         return [_scalar_text(element) for element in elements]
@@ -185,27 +174,29 @@ def extract_json_records_with_provenance(document: str, config: JSONRecordsConfi
     unfingerprinted sensitive parameters, then preserves safe query identity.
     Caller owns the response media-type check and row-level error conversion.
     """
-    _check_source_url(source_url)
+    check_json_source_url(source_url)
+    return _extract_json_records(document, config, source_url=source_url)
+
+
+def _extract_json_records(document: str, config: JSONRecordsConfig, *, source_url: str) -> JSONRecordExtraction:
+    """Extract using the provenance URL already checked at the request boundary."""
     if type(document) is not str:
         raise ValueError("JSON response must be text")
     if len(document) > config.max_json_chars:
-        raise ValueError("JSON response exceeds max_json_chars")
+        raise RecordLimitError("JSON response exceeds max_json_chars", refusal=ResponseRefusedReason.SIZE_LIMIT)
     try:
-        parsed: object = json.loads(
-            document,
-            object_pairs_hook=_unique_object,
-            parse_constant=_reject_constant,
-            parse_float=Decimal,
-        )
-    except (json.JSONDecodeError, RecursionError) as exc:
-        raise ValueError("JSON response is malformed or too deeply nested") from exc
+        parsed: object = parse_response_json(document, check_depth=False, decimal_floats=True)
+    except MalformedResponseError as exc:
+        raise ResponseContentError("content_extraction_failed", "ValueError", str(exc), malformed=exc.reason) from exc
+    except ResponseRefusedError as exc:
+        raise RecordLimitError(str(exc), refusal=exc.reason) from exc
 
     selected_records = _select(parsed, config.records_path)
     if type(selected_records) is not list:
         raise ValueError("JSON records_path must select an array")
     input_records = cast("list[object]", selected_records)
     if len(input_records) > config.max_records:
-        raise ValueError(f"JSON record count exceeds max_records {config.max_records}")
+        raise RecordLimitError(f"JSON record count exceeds max_records {config.max_records}", refusal=ResponseRefusedReason.RESULT_LIMIT)
 
     records: list[dict[str, str | list[str] | None]] = []
     provenance: list[dict[str, JSONFieldProvenance]] = []
@@ -224,12 +215,14 @@ def extract_json_records_with_provenance(document: str, config: JSONRecordsConfi
             record_values += len(values)
             total_values += len(values)
             if record_values > config.max_values_per_record:
-                raise ValueError("JSON record extraction exceeds max_values_per_record")
+                raise RecordLimitError("JSON record extraction exceeds max_values_per_record", refusal=ResponseRefusedReason.RESULT_LIMIT)
             if total_values > config.max_total_values:
-                raise ValueError("JSON record extraction exceeds max_total_values")
+                raise RecordLimitError("JSON record extraction exceeds max_total_values", refusal=ResponseRefusedReason.RESULT_LIMIT)
             for value in values:
                 if len(value) > config.max_value_chars:
-                    raise ValueError(f"JSON record column {column.field!r} exceeds max_value_chars")
+                    raise RecordLimitError(
+                        f"JSON record column {column.field!r} exceeds max_value_chars", refusal=ResponseRefusedReason.SIZE_LIMIT
+                    )
             row[column.field] = values if column.multiple == "all" else values[0] if values else None
             row_provenance[column.field] = JSONFieldProvenance(
                 source_url=source_url,
@@ -246,7 +239,7 @@ def extract_json_records_with_provenance(document: str, config: JSONRecordsConfi
         if records:
             output_chars += 2  # Separators in aligned record and provenance lists.
         if output_chars > config.max_output_chars:
-            raise ValueError("JSON record output exceeds max_output_chars")
+            raise RecordLimitError("JSON record output exceeds max_output_chars", refusal=ResponseRefusedReason.SIZE_LIMIT)
         records.append(row)
         provenance.append(row_provenance)
     return JSONRecordExtraction(records=records, provenance=provenance)

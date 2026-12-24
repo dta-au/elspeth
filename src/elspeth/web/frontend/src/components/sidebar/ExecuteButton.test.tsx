@@ -94,6 +94,7 @@ function makePluginSummary(
     example_use: null,
     capability_tags: [],
     audit_characteristics: [],
+    composer_hints: [],
     ...overrides,
   };
 }

@@ -32,9 +32,12 @@ from elspeth.engine.orchestrator.run_state import PendingTokenMap
 from elspeth.engine.orchestrator.types import ExecutionCounters
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping
+
     from elspeth.contracts.plugin_context import PluginContext
     from elspeth.contracts.results import RowResult
     from elspeth.engine.coalesce_executor import CoalesceExecutor, CoalesceOutcome
+    from elspeth.engine.executors.sink import DiversionCounts
     from elspeth.engine.row_union_executor import RowUnionExecutor, RowUnionOutcome
     from elspeth.engine.work_items import WorkItem
 
@@ -112,6 +115,7 @@ def _terminalize_swept_coalesce_failure(
     processor: CoalesceCompletionPort,
     *,
     barrier_key: str,
+    failed_group_id: str | None,
     consumed_tokens: tuple[TokenInfo, ...],
     failure_reason: str,
     counters: ExecutionCounters,
@@ -155,12 +159,12 @@ def _terminalize_swept_coalesce_failure(
     written only if a straggler later arrives, whose late-arrival result then
     carries the group's one count (``CoalesceOutcome.first_failure_evidence``).
     """
-    if not consumed_tokens:
-        return
     # META-38: the closer's own group id is the caller's fact — the consumed
     # branches' FORK group, found by SEARCH (a collector release inside the
     # branch carries its release-group frame above the FORK frame).
-    fork_group_id = path_fork_group_id(consumed_tokens[0].lineage_path)
+    fork_group_id = path_fork_group_id(consumed_tokens[0].lineage_path) if consumed_tokens else failed_group_id
+    if not consumed_tokens and not fork_group_id:
+        raise OrchestrationInvariantError(f"Coalesce barrier {barrier_key!r} sweep has no arrived member or failed fork group id.")
     if fork_group_id is None:
         raise OrchestrationInvariantError(
             f"Coalesce barrier {barrier_key!r} sweep: consumed token {consumed_tokens[0].token_id!r} carries no FORK "
@@ -190,7 +194,7 @@ def reconcile_sink_write_diversions(
     *,
     sink_name: str,
     pending_outcome: PendingOutcome | None,
-    diversion_count: int,
+    diversions: DiversionCounts,
 ) -> None:
     """Reconcile provisional counters after sink write reveals diversions.
 
@@ -198,11 +202,19 @@ def reconcile_sink_write_diversions(
     progress can remain responsive. Once SinkExecutor.write() partitions the
     batch into primary vs diverted rows, the final counters must remove the
     diverted rows from any provisional success/routing/quarantine totals.
+
+    A row its source rejected stays failed and quarantined when its output
+    refused it: where it went does not change what its source found. Only the
+    failure of a discarded one is taken out, because the discard counts it.
     """
-    if diversion_count == 0 or pending_outcome is None:
+    if pending_outcome is None:
         return
 
     pair = (pending_outcome.outcome, pending_outcome.path)
+    rejected_by_source = pair == (TerminalOutcome.FAILURE, TerminalPath.QUARANTINED_AT_SOURCE)
+    diversion_count = diversions.discard_mode if rejected_by_source else diversions.total
+    if diversion_count == 0:
+        return
     effect = TERMINAL_PAIR_COUNTER_EFFECTS.get(pair)
     if effect is None or not effect.sink_reconcilable:
         raise OrchestrationInvariantError(
@@ -210,9 +222,11 @@ def reconcile_sink_write_diversions(
         )
 
     # The subtraction is the exact inverse of the pair's shared counter-effect
-    # table entry (elspeth-feeb4482fc). ALL underflow guards run before ANY
+    # table entry (elspeth-feeb4482fc), except for a row its source rejected,
+    # which stays quarantined. ALL underflow guards run before ANY
     # subtraction so a drift crash never leaves half-reconciled counters.
-    for field_name in effect.increments:
+    decrements = ("rows_failed",) if rejected_by_source else effect.increments
+    for field_name in decrements:
         current = getattr(counters, field_name)
         if current < diversion_count:
             raise OrchestrationInvariantError(
@@ -231,7 +245,7 @@ def reconcile_sink_write_diversions(
                 "This indicates counter drift between processing and sink-write phases."
             )
 
-    for field_name in effect.increments:
+    for field_name in decrements:
         setattr(counters, field_name, getattr(counters, field_name) - diversion_count)
     if effect.counts_routed_destination:
         remaining = counters.routed_destinations[sink_name] - diversion_count
@@ -323,6 +337,18 @@ def accumulate_row_outcomes(
         if source_quarantine_to_sink:
             error_hash = result.authoritative_error_hash
 
+        if effect.routes_to_sink or source_quarantine_to_sink:
+            _route_to_sink(
+                _require_sink_name(result),
+                pending_tokens,
+                result.token,
+                outcome=result.outcome,
+                path=result.path,
+                error_hash=error_hash,
+                scheduler_pending_sink=result.scheduler_pending_sink,
+                join_group_id=result.join_group_id,
+            )
+
         # Counter movement comes from the shared table (elspeth-feeb4482fc);
         # the audit derive and the sink-diversion reconciler consume the SAME
         # entries, so the three bookkeepers cannot drift pair-by-pair. Note
@@ -339,17 +365,6 @@ def accumulate_row_outcomes(
             counters.rows_coalesce_failed += 1
         if effect.counts_routed_destination:
             counters.routed_destinations[_require_sink_name(result)] += 1
-        if effect.routes_to_sink or source_quarantine_to_sink:
-            _route_to_sink(
-                _require_sink_name(result),
-                pending_tokens,
-                result.token,
-                outcome=result.outcome,
-                path=result.path,
-                error_hash=error_hash,
-                scheduler_pending_sink=result.scheduler_pending_sink,
-                join_group_id=result.join_group_id,
-            )
 
 
 def _validate_coalesce_outcome(outcome: CoalesceOutcome) -> bool:
@@ -375,7 +390,7 @@ def _validate_coalesce_outcome(outcome: CoalesceOutcome) -> bool:
 def _process_merged_coalesce_outcome(
     outcome: CoalesceOutcome,
     coalesce_name: CoalesceName,
-    coalesce_node_map: dict[CoalesceName, NodeID],
+    coalesce_node_map: Mapping[CoalesceName, NodeID],
     processor: CoalesceCompletionPort,
     ctx: PluginContext,
     counters: ExecutionCounters,
@@ -427,7 +442,7 @@ def _process_merged_coalesce_outcome(
 
 def handle_coalesce_timeouts(
     coalesce_executor: CoalesceExecutor,
-    coalesce_node_map: dict[CoalesceName, NodeID],
+    coalesce_node_map: Mapping[CoalesceName, NodeID],
     processor: CoalesceCompletionPort,
     ctx: PluginContext,
     counters: ExecutionCounters,
@@ -476,6 +491,7 @@ def handle_coalesce_timeouts(
                 _terminalize_swept_coalesce_failure(
                     processor,
                     barrier_key=str(coalesce_name),
+                    failed_group_id=outcome.failed_group_id,
                     consumed_tokens=consumed_tokens,
                     failure_reason=outcome.failure_reason,
                     counters=counters,
@@ -542,7 +558,7 @@ def flush_row_union_pending(
 
 def flush_coalesce_pending(
     coalesce_executor: CoalesceExecutor,
-    coalesce_node_map: dict[CoalesceName, NodeID],
+    coalesce_node_map: Mapping[CoalesceName, NodeID],
     processor: CoalesceCompletionPort,
     ctx: PluginContext,
     counters: ExecutionCounters,
@@ -594,6 +610,7 @@ def flush_coalesce_pending(
             _terminalize_swept_coalesce_failure(
                 processor,
                 barrier_key=str(outcome.coalesce_name),
+                failed_group_id=outcome.failed_group_id,
                 consumed_tokens=tuple(outcome.consumed_tokens),
                 failure_reason=outcome.failure_reason,
                 counters=counters,

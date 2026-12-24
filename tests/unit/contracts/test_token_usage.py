@@ -137,6 +137,18 @@ class TestTokenUsageToDict:
 class TestTokenUsageFromDict:
     """Tests for from_dict() Tier 3 boundary reconstruction."""
 
+    def test_preserves_each_counter_that_fits_a_signed_bigint(self) -> None:
+        usage = TokenUsage.from_dict(
+            {
+                "prompt_tokens": 2**63,
+                "completion_tokens": 2**63 - 1,
+                "total_tokens": 2**64,
+                "prompt_tokens_details": {"cached_tokens": 2**80},
+                "completion_tokens_details": {"reasoning_tokens": 3},
+            }
+        )
+        assert usage == TokenUsage(completion_tokens=2**63 - 1, reasoning_tokens=3)
+
     def test_from_dict_full(self) -> None:
         usage = TokenUsage.from_dict({"prompt_tokens": 10, "completion_tokens": 20})
         assert usage == TokenUsage.known(10, 20)

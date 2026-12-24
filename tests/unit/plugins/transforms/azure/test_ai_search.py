@@ -52,7 +52,7 @@ def test_advertises_itself_as_rag() -> None:
     assistance = AzureAISearchTransform.get_agent_assistance()
     assert assistance is not None
     assert "RAG" in assistance.summary
-    assert any("Azure RAG plugin" in hint for hint in assistance.composer_hints)
+    assert any("Azure RAG plugin" in hint.text for hint in assistance.composer_hints)
     assert "RAG" in AzureAISearchTransform.usage_when_to_use
 
 
@@ -214,3 +214,47 @@ def test_preflight_without_an_operation_parent_is_a_framework_bug() -> None:
 def test_preflight_before_on_start_is_a_framework_bug() -> None:
     with pytest.raises(FrameworkBugError, match="before provider initialization"):
         AzureAISearchTransform(_BASE).runtime_preflight(_ctx())
+
+
+@pytest.mark.parametrize(
+    ("body", "ready", "usable"), [("not an integer", False, False), ("-1", False, False), ("42", True, True), ("0", False, True)]
+)
+def test_count_call_audits_integer_admission(body: str, ready: bool, usable: bool) -> None:
+    import json
+    from contextlib import closing
+    from unittest.mock import patch
+
+    import respx
+
+    from elspeth.contracts import CallStatus
+    from elspeth.contracts.plugin_context import PluginContext
+    from tests.fixtures.landscape import make_recorder_with_run
+
+    setup = make_recorder_with_run()
+    with closing(setup.db), patch("socket.getaddrinfo", return_value=((2, 1, 6, "", ("93.184.216.34", 0)),)), respx.mock:
+        op = setup.execution.begin_operation(setup.source_node_id, "source_load", coordination_token=setup.coordination_token)
+        ctx = PluginContext(
+            config={},
+            run_id=setup.run_id,
+            operation_id=op.operation_id,
+            landscape=setup.factory.plugin_audit_writer(),
+            coordination_token=setup.coordination_token,
+        )
+        transform = AzureAISearchTransform(_BASE)
+        respx.get(host="93.184.216.34", path="/indexes/approved-documents/docs/$count").respond(200, text=body)
+        try:
+            transform.on_start(ctx)
+            if ready:
+                transform.runtime_preflight(ctx)
+            else:
+                with pytest.raises(RuntimePreflightFailedError) as exc:
+                    transform.runtime_preflight(ctx)
+                assert not exc.value.retryable
+        finally:
+            transform.close()
+        [call] = setup.execution.get_operation_calls(op.operation_id)
+        assert call.status is (CallStatus.SUCCESS if usable else CallStatus.ERROR)
+        if not usable:
+            assert call.error_json is not None
+            error = json.loads(call.error_json)
+            assert (error["type"], error["reason"]) == ("MalformedResponseError", "search.invalid_count")

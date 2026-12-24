@@ -15,6 +15,7 @@ import pytest
 
 from elspeth.contracts.blobs_inline import is_widened_blob_ref
 from elspeth.contracts.hashing import stable_hash
+from elspeth.contracts.plugin_assistance import ComposerHint
 from elspeth.web.catalog.policy_view import PolicyCatalogView
 from elspeth.web.catalog.protocol import CatalogService, PluginKind
 from elspeth.web.catalog.schemas import PluginSchemaInfo, PluginSummary
@@ -27,7 +28,6 @@ from elspeth.web.composer.state import (
 )
 from elspeth.web.composer.tools import ToolResult, get_tool_definitions
 from elspeth.web.composer.tools import blobs as blob_tools
-from elspeth.web.composer.tools import execute_tool as _execute_tool
 from elspeth.web.composer.tools._common import _SERVER_OWNED_SOURCE_OPTION_KEYS
 from elspeth.web.composer.yaml_generator import generate_pipeline_dict
 from elspeth.web.coordination.sqlite_authority import SQLiteLocalSessionOperationAuthority
@@ -38,7 +38,9 @@ from elspeth.web.sessions.engine import create_session_engine
 from elspeth.web.sessions.models import blobs_table, chat_messages_table, sessions_table
 from elspeth.web.sessions.schema import initialize_session_schema
 from tests.fixtures.identities import ensure_test_identity
+from tests.helpers.composer_effect_origins import effect_binder
 from tests.helpers.session_fences import fenced_operation_context
+from tests.helpers.tool_calls import execute_tool as _execute_tool
 
 
 def _empty_state() -> CompositionState:
@@ -225,7 +227,7 @@ class _Catalog:
         plugin_name: str,
         tool_name: str,
         config_snapshot: Mapping[str, object],
-    ) -> tuple[str, ...]:
+    ) -> tuple[ComposerHint, ...]:
         return ()
 
 
@@ -242,6 +244,10 @@ def execute_tool(
 ) -> ToolResult:
     """Invoke the strict dispatcher with an explicit trained-operator snapshot."""
     snapshot = PluginAvailabilitySnapshot.for_trained_operator(catalog)
+    if "effect_origin" not in kwargs:
+        kwargs["effect_origin"] = effect_binder(
+            kwargs.get("session_engine"), kwargs.get("session_operation_context"), tool_name, kwargs.get("user_message_id")
+        )
     return _execute_tool(
         tool_name,
         arguments,
@@ -1533,7 +1539,7 @@ def test_tool_definitions_include_inline_blob_authoring_tools() -> None:
     assert "list_composer_blobs" in definitions
     assert definitions["list_composer_blobs"]["parameters"] == {
         "type": "object",
-        "properties": {},
+        "properties": {"offset": {"type": "integer", "minimum": 0, "maximum": 2**53 - 1}},
         "required": [],
         "additionalProperties": False,
     }

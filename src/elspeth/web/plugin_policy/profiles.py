@@ -12,7 +12,7 @@ from enum import StrEnum
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, Self, final
 
-from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, JsonValue, TypeAdapter, ValidationError, field_validator, model_validator
 
 from elspeth.contracts.aws_s3 import (
     S3_MAX_KEY_BYTES,
@@ -30,7 +30,7 @@ from elspeth.contracts.aws_textract import (
 )
 from elspeth.contracts.azure_ai_search import AZURE_AI_SEARCH_PRIVATE_BINDING_OPTION_NAMES
 from elspeth.contracts.freeze import freeze_fields
-from elspeth.contracts.plugin_assistance import PluginAssistance
+from elspeth.contracts.plugin_assistance import ComposerHint, PluginAssistance
 from elspeth.contracts.plugin_capabilities import ControlMode, PluginCapability
 from elspeth.contracts.trust_boundary import observation_boundary, trust_boundary
 from elspeth.contracts.wire_visible_identity import reject_operator_required_placeholder_value
@@ -523,10 +523,9 @@ class _LLMProfileResolver:
             public_json_schema["$defs"] = referenced_definitions
         canonical_tiers = _canonical_field_tiers(full_schema)
         if full_schema.plugin_type == "source":
-            raw_fields = full_schema.knob_schema.get("fields", ())
-            first_raw_field: dict[str, dict[str, Any]] = {}
-            for field in raw_fields:
-                if isinstance(field, dict) and "visible_when" in field:
+            first_raw_field: dict[str, dict[str, JsonValue]] = {}
+            for name, field in full_schema.named_knob_fields():
+                if "visible_when" in field:
                     visible_when = field["visible_when"]
                     if (
                         isinstance(visible_when, dict)
@@ -534,9 +533,9 @@ class _LLMProfileResolver:
                         and visible_when.get("equals") not in selected_providers
                     ):
                         continue
-                if isinstance(field, dict) and isinstance(field.get("name"), str) and field["name"] not in first_raw_field:
-                    first_raw_field[field["name"]] = field
-            fields: list[dict[str, Any]] = [
+                if name not in first_raw_field:
+                    first_raw_field[name] = field
+            fields: list[JsonValue] = [
                 {
                     "name": "profile",
                     "label": "profile",
@@ -773,7 +772,7 @@ class _BedrockGuardrailProfileResolver:
         if referenced_definitions:
             public_json_schema["$defs"] = referenced_definitions
         canonical_tiers = _canonical_field_tiers(full_schema)
-        fields = [
+        fields: list[JsonValue] = [
             {
                 "name": name,
                 "type": "string" if name == "profile" else str(schema["type"] if "type" in schema else "object"),
@@ -966,13 +965,8 @@ class _S3SourceProfileResolver:
         if referenced_definitions:
             public_json_schema["$defs"] = referenced_definitions
 
-        raw_fields = full_schema.knob_schema.get("fields", ())
-        canonical_fields = {
-            raw_field["name"]: raw_field
-            for raw_field in raw_fields
-            if isinstance(raw_field, dict) and isinstance(raw_field.get("name"), str)
-        }
-        fields: list[dict[str, Any]] = [
+        canonical_fields = dict(full_schema.named_knob_fields())
+        fields: list[JsonValue] = [
             {
                 "name": "profile",
                 "label": "Profile",
@@ -1004,9 +998,9 @@ class _S3SourceProfileResolver:
             knob_schema={"fields": fields},
             usage_when_not_to_use=_S3_PROFILED_USAGE_WHEN_NOT_TO_USE,
             composer_hints=(
-                "Select an operator-approved S3 source profile and provide only a relative object key.",
-                "The server supplies the profile's private runtime binding.",
-                "Choose the parser, schema, and validation-failure routing for the selected object.",
+                ComposerHint("Select an operator-approved S3 source profile and provide only a relative object key."),
+                ComposerHint("The server supplies the profile's private runtime binding."),
+                ComposerHint("Choose the parser, schema, and validation-failure routing for the selected object."),
             ),
             secret_requirements=(),
             web_config_authority=full_schema.web_config_authority,
@@ -1161,13 +1155,8 @@ class _TextractProfileResolver:
         if referenced_definitions:
             public_json_schema["$defs"] = referenced_definitions
 
-        raw_fields = full_schema.knob_schema.get("fields", ())
-        canonical_fields = {
-            raw_field["name"]: raw_field
-            for raw_field in raw_fields
-            if isinstance(raw_field, dict) and isinstance(raw_field.get("name"), str)
-        }
-        fields: list[dict[str, Any]] = [
+        canonical_fields = dict(full_schema.named_knob_fields())
+        fields: list[JsonValue] = [
             {
                 "name": "profile",
                 "type": "string",
@@ -1198,9 +1187,9 @@ class _TextractProfileResolver:
             knob_schema={"fields": fields},
             usage_when_not_to_use=full_schema.usage_when_not_to_use,
             composer_hints=(
-                "Select an operator-approved Textract document profile; the server supplies the private storage binding.",
-                "Rows carry relative object keys in key_field — never bucket names or document locations.",
-                "Choose feature_types and map at least one output field.",
+                ComposerHint("Select an operator-approved Textract document profile; the server supplies the private storage binding."),
+                ComposerHint("Rows carry relative object keys in key_field — never bucket names or document locations."),
+                ComposerHint("Choose feature_types and map at least one output field."),
             ),
             secret_requirements=(),
             web_config_authority=full_schema.web_config_authority,
@@ -1359,13 +1348,8 @@ class _AzureSearchProfileResolver:
         if referenced_definitions:
             public_json_schema["$defs"] = referenced_definitions
 
-        raw_fields = full_schema.knob_schema.get("fields", ())
-        canonical_fields = {
-            raw_field["name"]: raw_field
-            for raw_field in raw_fields
-            if isinstance(raw_field, dict) and isinstance(raw_field.get("name"), str)
-        }
-        fields: list[dict[str, Any]] = [
+        canonical_fields = dict(full_schema.named_knob_fields())
+        fields: list[JsonValue] = [
             {
                 "name": "profile",
                 "type": "string",
@@ -1394,9 +1378,11 @@ class _AzureSearchProfileResolver:
             knob_schema={"fields": fields},
             usage_when_not_to_use=_AZURE_SEARCH_PROFILED_USAGE_WHEN_NOT_TO_USE,
             composer_hints=(
-                "This is the Azure RAG plugin: select an operator-approved Azure AI Search profile; the server supplies the private service binding.",
-                "Name an index the chosen profile admits.",
-                "Pair it with an llm transform that reads {output_prefix}__rag_context.",
+                ComposerHint(
+                    "This is the Azure RAG plugin: select an operator-approved Azure AI Search profile; the server supplies the private service binding."
+                ),
+                ComposerHint("Name an index the chosen profile admits."),
+                ComposerHint("Pair it with an llm transform that reads {output_prefix}__rag_context."),
             ),
             secret_requirements=(),
             web_config_authority=full_schema.web_config_authority,
@@ -1511,19 +1497,16 @@ def _canonical_field_tiers(full_schema: PluginSchemaInfo) -> dict[str, str]:
     a flattened discriminated union repeats a field name once per variant, and
     the projections take the first copy.
 
-    ``knob_schema`` is ELSPETH's own catalog lowering output, not a foreign
-    boundary, so this reads it nominally (ADR-032): membership then index, no
-    ``.get`` defaults and no ``isinstance`` re-derivation of a shape the
-    lowering already guarantees. A field the lowering left untiered simply
-    does not appear here, and ``_projected_tier`` supplies the default.
+    A field that has no tier does not appear here, and ``_projected_tier``
+    supplies the default.
     """
-    knob_schema = full_schema.knob_schema
-    raw_fields = knob_schema["fields"] if "fields" in knob_schema else ()
     tiers: dict[str, str] = {}
-    for raw_field in raw_fields:
-        name = raw_field["name"]
-        if "tier" in raw_field and name not in tiers:
-            tiers[name] = raw_field["tier"]
+    for name, knob in full_schema.named_knob_fields():
+        if "tier" in knob and name not in tiers:
+            tier = knob["tier"]
+            if type(tier) is not str:
+                raise TypeError("Catalog knob field tier must be a string")
+            tiers[name] = tier
     return tiers
 
 
@@ -1610,6 +1593,17 @@ class OperatorProfileRegistry:
             )
         if settings.azure_search_profiles:
             self._resolvers[PluginId("transform", "azure_ai_search")] = _AzureSearchProfileResolver(settings.azure_search_profiles)
+        # Every profile in the operator's settings, whether it can be used now or not.
+        self.configured_profiles: frozenset[tuple[PluginId, str]] = frozenset(
+            [
+                *((PluginId("source", "llm"), alias) for alias, _profile in settings.llm_profiles),
+                *((PluginId("transform", "llm"), alias) for alias, _profile in settings.llm_profiles),
+                *((PluginId("transform", profile.plugin), profile.alias) for profile in settings.bedrock_guardrail_profiles),
+                *((PluginId("source", "aws_s3"), profile.alias) for profile in settings.aws_s3_source_profiles),
+                *((PluginId("transform", "aws_textract_document_analysis"), profile.alias) for profile in settings.aws_textract_profiles),
+                *((PluginId("transform", "azure_ai_search"), profile.alias) for profile in settings.azure_search_profiles),
+            ]
+        )
 
     def public_schema(
         self,
@@ -1725,9 +1719,18 @@ class OperatorProfileRegistry:
                 issue_code=full_assistance.issue_code,
                 summary="Read bounded CSV, JSON-array, or JSONL rows through an operator-approved S3 source profile.",
                 composer_hints=(
-                    "Select an available profile and provide a canonical relative object key.",
-                    "Choose the parser, schema, and validation-failure routing for the selected object.",
-                    "Use a different approved profile when the object belongs to a different operator-managed location.",
+                    ComposerHint(
+                        "Select an available profile and provide a canonical relative object key.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "Choose the parser, schema, and validation-failure routing for the selected object.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "Use a different approved profile when the object belongs to a different operator-managed location.",
+                        frozenset(),
+                    ),
                 ),
             )
         if type(resolver) is _TextractProfileResolver:
@@ -1736,9 +1739,18 @@ class OperatorProfileRegistry:
                 issue_code=full_assistance.issue_code,
                 summary="Analyze S3-backed documents asynchronously through an operator-approved Textract document profile.",
                 composer_hints=(
-                    "Select an available profile; the server supplies the private document storage binding.",
-                    "Rows carry relative object keys in key_field; choose feature_types and map at least one output field.",
-                    "The bound document location is verified against the deployment before analysis starts.",
+                    ComposerHint(
+                        "Select an available profile; the server supplies the private document storage binding.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "Rows carry relative object keys in key_field; choose feature_types and map at least one output field.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "The bound document location is verified against the deployment before analysis starts.",
+                        frozenset(),
+                    ),
                 ),
             )
         if type(resolver) is _AzureSearchProfileResolver:
@@ -1747,9 +1759,18 @@ class OperatorProfileRegistry:
                 issue_code=full_assistance.issue_code,
                 summary="Azure RAG: retrieve ranked, cited chunks from an Azure AI Search index through an operator-approved profile.",
                 composer_hints=(
-                    "Select an available profile; the server supplies the private search service binding.",
-                    "Name an index the chosen profile admits; the profile description lists them.",
-                    "field_content and field_id name INDEX fields; pair the output with an llm transform that reads {output_prefix}__rag_context.",
+                    ComposerHint(
+                        "Select an available profile; the server supplies the private search service binding.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "Name an index the chosen profile admits; the profile description lists them.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "field_content and field_id name INDEX fields; pair the output with an llm transform that reads {output_prefix}__rag_context.",
+                        frozenset(),
+                    ),
                 ),
             )
         return full_assistance

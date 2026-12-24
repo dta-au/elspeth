@@ -111,3 +111,6 @@ sinks:
 
 landscape:
   url: sqlite:///examples/chaosweb/runs/audit.db
+
+payload_store:
+  base_path: examples/chaosweb/runs/payloads

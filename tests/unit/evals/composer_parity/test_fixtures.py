@@ -34,11 +34,9 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from evals.lib.battery_scenario import trained_operator_catalog, validate_canonical_arguments
 
 from elspeth.web.catalog.policy_view import PolicyCatalogView
-from elspeth.web.composer.redaction import SetPipelineArgumentsModel
-from elspeth.web.dependencies import create_catalog_service
-from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot, PluginId
 
 # test_fixtures.py -> composer_parity -> evals -> unit -> tests -> <repo root>
 REPO_ROOT = Path(__file__).resolve().parents[4]
@@ -75,41 +73,9 @@ def _load_fixture(path: Path) -> dict[str, Any]:
     return json.loads(path.read_text(encoding="utf-8"))
 
 
-def _referenced_plugins(args: SetPipelineArgumentsModel) -> set[PluginId]:
-    """Return every (kind, plugin) identity the payload binds.
-
-    Sources bind ``source`` plugins; sinks bind ``sink`` plugins. Plugin-bearing
-    nodes (``transform`` and ``aggregation`` node types) bind ``transform``
-    plugins — aggregation plugins are validated against the transform catalog by
-    the real handler (``tools/sessions.py`` ``_validate_plugin_name(..., "transform", ...)``).
-    Structural nodes (gate / coalesce / queue) carry ``plugin=None`` and bind
-    nothing.
-    """
-    refs: set[PluginId] = set()
-    if args.source is not None:
-        refs.add(PluginId("source", args.source.plugin))
-    if args.sources is not None:
-        for named in args.sources.values():
-            refs.add(PluginId("source", named.plugin))
-    for node in args.nodes:
-        if node.plugin is not None:
-            refs.add(PluginId("transform", node.plugin))
-    for output in args.outputs:
-        refs.add(PluginId("sink", output.plugin))
-    return refs
-
-
 @pytest.fixture(scope="module")
 def policy_view() -> PolicyCatalogView:
-    """A trained-operator catalog projection over the real installed plugins.
-
-    ``for_trained_operator`` is the explicit full-catalog projection: every
-    installed plugin is available, so the availability check's real job is to
-    reject a fixture that references a plugin that does not exist.
-    """
-    catalog = create_catalog_service()
-    snapshot = PluginAvailabilitySnapshot.for_trained_operator(catalog)
-    return PolicyCatalogView.for_trained_operator(catalog, snapshot)
+    return trained_operator_catalog()
 
 
 def _readme_hashes() -> dict[str, str]:
@@ -148,18 +114,10 @@ def test_fixture_structure_and_arguments_validate(fixture_path: Path, policy_vie
     assert isinstance(fixture.get("semantic_expectations"), dict) and fixture["semantic_expectations"], "semantic_expectations required"
     assert isinstance(fixture.get("runtime_assertions"), list) and fixture["runtime_assertions"], "runtime_assertions required"
 
-    # (1) Structural validation against the canonical argument model.
-    validated = SetPipelineArgumentsModel.model_validate(fixture["canonical_arguments"])
-
-    # A genuine pipeline always declares at least one node and one output.
+    validated = validate_canonical_arguments(fixture["canonical_arguments"], catalog=policy_view)
+    # Each parity fixture exercises a capability carried by at least one node.
     assert validated.nodes, f"{fixture_path.stem}: canonical_arguments declares no nodes"
-    assert validated.outputs, f"{fixture_path.stem}: canonical_arguments declares no outputs"
     assert validated.source is not None or validated.sources, f"{fixture_path.stem}: no source or sources declared"
-
-    # (2) Plugin availability against the trained-operator projection.
-    for plugin_id in _referenced_plugins(validated):
-        reason = policy_view.unavailable_reason(plugin_id)
-        assert reason is None, f"{fixture_path.stem}: plugin {plugin_id} unavailable ({reason})"
 
 
 def test_colour_files_match_recorded_hashes() -> None:

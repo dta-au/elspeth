@@ -29,8 +29,9 @@ from uuid import UUID, uuid4
 
 import pytest
 
-from elspeth.contracts.composer_audit import ComposerToolInvocation
+from elspeth.contracts.composer_audit import ComposerToolInvocation, ToolArgumentErrorCategory
 from elspeth.contracts.composer_llm_audit import ToolContractDialect
+from elspeth.contracts.hashing import stable_hash
 from elspeth.contracts.session_operation import SessionOperationKind
 from elspeth.web.catalog.protocol import CatalogService
 from elspeth.web.catalog.schemas import PluginSchemaInfo, PluginSummary
@@ -64,6 +65,7 @@ from elspeth.web.required_work import (
     RequiredWorkRole,
 )
 from tests.helpers.session_fences import ensure_session_fence
+from tests.unit.web.composer._advisor_request_builders import advisor_request
 from tests.unit.web.composer._helpers import (
     _composer_service_with_session,
     _persisted_tool_responses,
@@ -336,15 +338,15 @@ def test_advisor_argument_validation_rejects_unknown_keys() -> None:
     )
 
     assert type(rejection) is AdvisorArgumentRejection
+    # The closed-root S gate rejects the extra key before the pydantic model.
+    assert rejection.error_class == "ToolArgumentError"
+    assert rejection.category is ToolArgumentErrorCategory.SCHEMA_SHAPE
     payload = rejection.to_payload()
-    assert payload["status"] == "ARG_ERROR"
-    # The closed-root S gate rejects the extra key before the pydantic model:
-    # an honest ToolArgumentError of category schema_shape (was "ValueError").
-    assert payload["error_class"] == "ToolArgumentError"
-    assert payload["error_category"] == "schema_shape"
+    assert payload["success"] is False
+    assert payload["error_code"] == rejection.code == "schema_validation"
     assert "extra keys" in payload["error"]
-    assert "full_context" not in payload["error"]
-    assert raw_extra_context not in payload["error"]
+    assert "full_context" not in json.dumps(payload)
+    assert raw_extra_context not in json.dumps(payload)
 
 
 def test_reactive_trigger_is_retired() -> None:
@@ -362,10 +364,12 @@ def test_reactive_trigger_is_retired() -> None:
         }
     )
     assert type(rejection) is AdvisorArgumentRejection
+    assert rejection.category is ToolArgumentErrorCategory.SCHEMA_SHAPE
     payload = rejection.to_payload()
-    assert payload["status"] == "ARG_ERROR"
+    assert payload["success"] is False
+    assert payload["error_code"] == rejection.code == "schema_validation"
     assert "published schema" in payload["error"]
-    assert "reactive_validation_loop" not in payload["error"]
+    assert "reactive_validation_loop" not in json.dumps(payload)
 
 
 def test_proactive_triggers_still_valid() -> None:
@@ -522,14 +526,11 @@ async def test_advisor_credential_arguments_are_refused_before_egress() -> None:
     state = _empty_state()
     openai_key = "sk-" + ("A" * 48)
     bearer_token = "Bearer " + ("b" * 24)
-    ssn = "123-45-6789"
-    card_number = "4111 1111 1111 1111"
-    email = "operator@example.com"
     args = {
         "trigger": "proactive_security_safety",
-        "problem_summary": f"Validator repeated api_key={openai_key} for {email}",
-        "recent_errors": [f"provider echoed {bearer_token}", f"row owner ssn {ssn}"],
-        "attempted_actions": [f"replayed payment card {card_number}"],
+        "problem_summary": f"Validator repeated api_key={openai_key}",
+        "recent_errors": [f"provider echoed {bearer_token}"],
+        "attempted_actions": ["replayed the call"],
         "schema_excerpt": f"password field example contains {openai_key}",
     }
     advisor_tool_call = _FakeLLMResponse(
@@ -583,7 +584,14 @@ async def test_advisor_typed_public_request_preserves_shared_formatter(trigger: 
     }
     if excerpt is not None:
         arguments["schema_excerpt"] = excerpt
-    expected = build_advisor_user_message({key: value for key, value in arguments.items() if key != "schema_excerpt"})
+    expected = build_advisor_user_message(
+        advisor_request(
+            trigger=trigger,
+            problem_summary=f"PROBLEM_MARKER value={sample_value}",
+            recent_errors=["ERROR_MARKER"],
+            attempted_actions=["ACTION_MARKER"],
+        )
+    )
     with (
         patch.object(service._provider_gateway, "_call_llm", new_callable=AsyncMock) as mock_llm,
         patch("litellm.acompletion", new_callable=AsyncMock) as mock_provider,
@@ -682,12 +690,7 @@ async def test_advisor_call_includes_core_and_deployment_skill_context(tmp_path:
     catalog = _mock_catalog()
     service, session_id = _composer_service_with_session(catalog=catalog, settings=_make_settings(data_dir=tmp_path))
     recorder = BufferingRecorder()
-    args = {
-        "trigger": "proactive_security_safety",
-        "problem_summary": "stuck",
-        "recent_errors": ["validator rejected provider"],
-        "attempted_actions": ["set_pipeline once"],
-    }
+    args = advisor_request(problem_summary="stuck", recent_errors=["validator rejected provider"], attempted_actions=["set_pipeline once"])
 
     with patch(
         "litellm.acompletion",
@@ -724,12 +727,11 @@ async def test_advisor_omits_seed_when_advisor_model_does_not_support_it(monkeyp
     catalog = _mock_catalog()
     service, session_id = _composer_service_with_session(catalog=catalog, settings=_make_settings())
     recorder = BufferingRecorder()
-    args = {
-        "trigger": "proactive_security_safety",
-        "problem_summary": "stuck",
-        "recent_errors": ["validator rejected provider", "validator rejected provider"],
-        "attempted_actions": ["set_pipeline once", "checked schema"],
-    }
+    args = advisor_request(
+        problem_summary="stuck",
+        recent_errors=["validator rejected provider", "validator rejected provider"],
+        attempted_actions=["set_pipeline once", "checked schema"],
+    )
 
     with patch(
         "litellm.acompletion",
@@ -926,6 +928,63 @@ async def test_advisor_call_failure_records_inner_status_and_outer_error(rejecte
         f"inner LLM call status was {advisor_llm_calls[0].status.name}, expected API_ERROR; "
         "the finally block in _call_advisor_with_audit may not be classifying LiteLLMAPIError correctly"
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("name", ["ANTHROPIC_API_KEY", "ANTHROPIC_EXAMPLE", None])
+@pytest.mark.usefixtures("clean_provider_environment")
+async def test_advisor_header_refusal_returns_tool_feedback(monkeypatch: pytest.MonkeyPatch, name: str | None) -> None:
+    import httpx
+
+    service, session_id = _composer_service_with_session(catalog=_mock_catalog(), settings=_make_settings(budget=3))
+    marker = uuid4().hex
+    if name is not None:
+        monkeypatch.setenv(name, marker + "é")  # secret-scan: allow-this-line
+    with (
+        patch.object(service._provider_gateway, "_call_llm", new_callable=AsyncMock) as primary,
+        patch("litellm.acompletion", side_effect=httpx.LocalProtocolError(marker)) as sdk,
+    ):
+        primary.side_effect = [_make_advisor_tool_call("call_header"), _make_text_only_response("Done.")]
+        result = await service.compose("help me", [], _empty_state(), session_id=session_id)
+    if name is None:
+        sdk.assert_called_once()
+    else:
+        sdk.assert_not_called()
+    (invocation,) = [item for item in result.tool_invocations if item.tool_name == "request_advisor_hint"]
+    assert "ADVISOR_ERROR" in _result_canonical(invocation)
+    assert marker not in _result_canonical(invocation)
+    (call,) = [item for item in result.llm_calls if item.model_requested == "anthropic/claude-sonnet-4-6"]
+    assert call.status.name == "API_ERROR"
+    if name is None:
+        assert call.error_class == "ProviderTransportEncodingFailure"
+        assert call.error_message == "Provider request encoding or framing failed."
+        assert call.private_failure is not None and call.private_request is not None
+        assert "LocalProtocolError" in call.private_failure.canonical and marker not in call.private_failure.canonical
+    else:
+        assert call.error_class == "InvalidHTTPHeaderValue"
+        assert call.private_failure is call.private_request is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("identity", [True, False], ids=["identity", "route"])
+async def test_advisor_cancelled_provider_configuration_returns_tool_feedback_without_call(identity: bool) -> None:
+    from elspeth.web.composer.provider_config import ProviderCredentialConflict, ProviderRouteMismatch
+
+    service, session_id = _composer_service_with_session(catalog=_mock_catalog(), settings=_make_settings(budget=3))
+    refusal = ProviderCredentialConflict("advisor") if identity else ProviderRouteMismatch("anthropic", "openai")
+    with (
+        patch.object(service._provider_gateway, "_call_llm", new_callable=AsyncMock) as primary,
+        patch("elspeth.web.composer.provider_gateway.require_provider_environment", side_effect=refusal),
+        patch("litellm.acompletion", side_effect=AssertionError("unexpected SDK entry")) as sdk,
+    ):
+        primary.side_effect = [_make_advisor_tool_call("cancelled"), _make_text_only_response("Done.")]
+        result = await service.compose("help me", [], _empty_state(), session_id=session_id)
+    sdk.assert_not_called()
+    [invocation] = [item for item in result.tool_invocations if item.tool_name == "request_advisor_hint"]
+    feedback = _result_canonical(invocation)
+    assert "ADVISOR_ERROR" in feedback and type(refusal).__name__ in feedback
+    assert str(refusal) not in feedback
+    assert not [item for item in result.llm_calls if item.model_requested == "anthropic/claude-sonnet-4-6"]
 
 
 @pytest.mark.asyncio
@@ -1502,16 +1561,17 @@ async def test_f2_failed_advisor_call_consumes_budget() -> None:
 @pytest.mark.asyncio
 @pytest.mark.parametrize("budget", [0, 3])
 @pytest.mark.parametrize(
-    "field,value",
+    "field,value,violation",
     [
-        ("recent_errors", "single error string not list"),
-        ("schema_excerpt", None),
-        ("user_message", "secret backend-only value"),
-        ("trigger", "deterministic_early_checkpoint"),
-        ("trigger", "deterministic_end_checkpoint"),
+        ("recent_errors", "single error string not list", (["recent_errors"], "invalid_type")),
+        ("schema_excerpt", None, (["schema_excerpt"], "invalid_type")),
+        # An undeclared key is reported at the root, without its name.
+        ("user_message", "secret backend-only value", ([], "unexpected")),
+        ("trigger", "deterministic_early_checkpoint", (["trigger"], "invalid_choice")),
+        ("trigger", "deterministic_end_checkpoint", (["trigger"], "invalid_choice")),
     ],
 )
-async def test_f3a_advisor_rejects_non_list_recent_errors(budget: int, field: str, value: object) -> None:
+async def test_f3a_advisor_rejects_non_list_recent_errors(budget: int, field: str, value: object, violation: tuple[list[str], str]) -> None:
     """F3a: recent_errors must be list[str]. _TOOL_REQUIRED_PATHS only
     checks key presence, so a non-list value (LLM bug, prompt injection)
     slips through schema validation. Without local type-check, the
@@ -1562,14 +1622,17 @@ async def test_f3a_advisor_rejects_non_list_recent_errors(budget: int, field: st
     assert mock_acompletion.call_count == 0, "advisor sent malformed-typed argument to provider — should reject locally"
     invs = [i for i in result.tool_invocations if i.tool_name == "request_advisor_hint"]
     assert len(invs) == 1
-    assert "ARG_ERROR" in _result_canonical(invs[0])
-    assert invs[0].status.name == "ARG_ERROR", (
-        "advisor argument rejection must use the audit ARG_ERROR status, not SUCCESS with ARG_ERROR buried inside result_canonical"
-    )
+    refusal = json.loads(_result_canonical(invs[0]))
+    assert refusal["success"] is False
+    assert refusal["error_code"] == "schema_validation"
+    assert [(entry["loc"], entry["type"]) for entry in refusal["validation_errors"]] == [violation]
+    assert invs[0].status.name == "ARG_ERROR", "advisor argument rejection must use the audit ARG_ERROR status, not SUCCESS"
+    assert invs[0].error_category is ToolArgumentErrorCategory.SCHEMA_SHAPE
     assert result.state == state
     assert invs[0].version_before == state.version
     assert invs[0].version_after is None
-    assert "secret backend-only value" not in _result_canonical(invs[0])
+    if value is not None:
+        assert str(value) not in _result_canonical(invs[0])
 
 
 @pytest.mark.asyncio
@@ -1602,11 +1665,26 @@ async def test_invalid_advisor_call_preserves_budget_for_next_valid_call() -> No
     invocations = [inv for inv in result.tool_invocations if inv.tool_name == "request_advisor_hint"]
     assert [inv.tool_call_id for inv in invocations] == ["invalid", "valid", "exhausted"]
     invalid_invocation, valid_invocation, exhausted_invocation = invocations
+    assert invalid_invocation.admission is None
+    admitted = valid_invocation.admission
+    assert admitted is not None
+    assert exhausted_invocation.admission == admitted
+    assert admitted.scope.subject_hash == stable_hash({"session_scope": f"session:{session_id}"})
+    sent = json.loads(valid_invocation.arguments_canonical)
+    assert "schema_excerpt" not in sent
+    assert admitted.arguments_hash == stable_hash(
+        {
+            "values": {**sent, "schema_excerpt": None},
+            "supplied_paths": [[name] for name in RequestAdvisorHintArgumentsModel.model_fields if name in sent],
+        }
+    )
+    assert "stuck on llm config" not in admitted.canonical
     assert invalid_invocation.status.name == "ARG_ERROR"
     assert invalid_invocation.version_before == state.version
     assert invalid_invocation.version_after is None
     invalid_payload = _result_canonical(invalid_invocation)
-    assert json.loads(invalid_payload)["status"] == "ARG_ERROR"
+    assert json.loads(invalid_payload)["success"] is False
+    assert json.loads(invalid_payload)["error_code"] == "schema_validation"
     assert secret_marker not in invalid_payload
     assert secret_marker not in (invalid_invocation.error_message or "")
     assert len(invalid_payload) < 1000
@@ -1647,7 +1725,10 @@ async def test_f3b_advisor_rejects_oversized_prompt() -> None:
         "attempted_actions": ["x"],
     }
     RequestAdvisorHintArgumentsModel.model_validate(big_args)
-    assert len(build_advisor_user_message(big_args)) > settings.composer_advisor_max_prompt_tokens * 4
+    assert (
+        len(build_advisor_user_message(advisor_request(problem_summary="stuck", recent_errors=[huge_string] * 3, attempted_actions=["x"])))
+        > settings.composer_advisor_max_prompt_tokens * 4
+    )
     huge_response = _FakeLLMResponse(
         choices=[
             _FakeChoice(
@@ -1681,11 +1762,14 @@ async def test_f3b_advisor_rejects_oversized_prompt() -> None:
     assert mock_acompletion.call_count == 0, "oversized prompt was sent to provider — local cap not enforced"
     invs = [i for i in result.tool_invocations if i.tool_name == "request_advisor_hint"]
     assert len(invs) == 1
-    assert "ARG_ERROR" in _result_canonical(invs[0])
-    assert "prompt size" in _result_canonical(invs[0])
-    assert invs[0].status.name == "ARG_ERROR", (
-        "advisor oversized prompt rejection must use the audit ARG_ERROR status, not SUCCESS with ARG_ERROR buried inside result_canonical"
-    )
+    refusal = json.loads(_result_canonical(invs[0]))
+    assert refusal["success"] is False
+    assert refusal["error_code"] == "prompt_budget"
+    assert "prompt size" in refusal["error"]
+    assert huge_string not in _result_canonical(invs[0])
+    assert invs[0].status.name == "ARG_ERROR", "advisor oversized prompt rejection must use the audit ARG_ERROR status, not SUCCESS"
+    assert invs[0].error_category is ToolArgumentErrorCategory.PROMPT_BUDGET
+    assert invs[0].admission is not None
 
 
 @pytest.mark.asyncio
@@ -1720,7 +1804,7 @@ async def test_f3c_advisor_prompt_size_counts_formatting_overhead(prompt_tokens:
     RequestAdvisorHintArgumentsModel.model_validate(overhead_args)
     # Pin the real formatted baseline: 77 tokens admits exactly 308 chars;
     # 76 tokens rejects it despite the raw supplied text being just one char.
-    assert len(build_advisor_user_message(overhead_args)) == 308
+    assert len(build_advisor_user_message(advisor_request(problem_summary="x", recent_errors=[""] * 5, attempted_actions=[""] * 8))) == 308
     overhead_response = _FakeLLMResponse(
         choices=[
             _FakeChoice(
@@ -1758,11 +1842,14 @@ async def test_f3c_advisor_prompt_size_counts_formatting_overhead(prompt_tokens:
     if prompt_tokens == 76:
         assert mock_acompletion.await_count == 0
         assert invs[0].status.name == "ARG_ERROR"
+        assert json.loads(_result_canonical(invs[0]))["error_code"] == "prompt_budget"
         assert "prompt size" in _result_canonical(invs[0])
     else:
         assert mock_acompletion.await_count == 1
         assert invs[0].status.name == "SUCCESS"
-        assert len(build_advisor_user_message(overhead_args)) == 308
+        assert (
+            len(build_advisor_user_message(advisor_request(problem_summary="x", recent_errors=[""] * 5, attempted_actions=[""] * 8))) == 308
+        )
         prepared = mock_acompletion.call_args.kwargs["messages"][1]["content"]
         assert len(prepared) > 308
         assert "Complete available same-session visible transcript" in prepared
@@ -1796,12 +1883,7 @@ async def test_advisor_cancelled_error_carries_buffered_llm_calls() -> None:
     catalog = _mock_catalog()
     service, session_id = _composer_service_with_session(catalog=catalog, settings=_make_settings(budget=3))
     recorder = BufferingRecorder()
-    args = {
-        "trigger": "proactive_security_safety",
-        "problem_summary": "stuck",
-        "recent_errors": ["error A"],
-        "attempted_actions": ["set_pipeline once"],
-    }
+    args = advisor_request(problem_summary="stuck", recent_errors=["error A"], attempted_actions=["set_pipeline once"])
 
     with (
         patch(

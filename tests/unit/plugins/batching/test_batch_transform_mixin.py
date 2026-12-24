@@ -19,6 +19,7 @@ import pytest
 from structlog.testing import capture_logs
 
 from elspeth.contracts import Determinism, TransformResult
+from elspeth.contracts.audit import FIRST_NODE_ATTEMPT, NodeAttempt
 from elspeth.contracts.config import RuntimeRetryConfig
 from elspeth.contracts.contexts import TransformContext
 from elspeth.contracts.data import PluginSchema as _PermissiveSchema
@@ -36,6 +37,7 @@ from elspeth.contracts.identity import TokenInfo
 from elspeth.contracts.plugin_context import PluginContext
 from elspeth.contracts.schema_contract import PipelineRow
 from elspeth.core.landscape.factory import RecorderFactory
+from elspeth.core.landscape.lease_deadlines import LeaseDeadlineExpiredError
 from elspeth.engine.batch_adapter import SharedBatchAdapter
 from elspeth.engine.executors import TransformExecutor
 from elspeth.engine.retry import RetryManager
@@ -410,6 +412,62 @@ class BlockingBatchTransform(BaseTransform, BatchTransformMixin):
 
 
 class TestBatchTransformMixinEviction:
+    def test_waiter_timeout_evicts_ticket_before_post_call_ownership_refusal(self) -> None:
+        release = threading.Event()
+        late_error = AuditIntegrityError("late batch evidence failure")
+        refusal = SchedulerLeaseLostError(work_item_id="old", lease_owner="worker", run_id="run")
+
+        class TimedOutTransform(SimpleBatchTransform):
+            determinism = Determinism.DETERMINISTIC
+            output_schema = _PermissiveSchema
+
+            def accept(self, row: PipelineRow, ctx: TransformContext) -> None:
+                self.accept_row(row, ctx, self._process_row)
+
+            def _process_row(self, row: PipelineRow, ctx: TransformContext) -> TransformResult:
+                assert release.wait(5)
+                raise late_error
+
+        transform = TimedOutTransform()
+        transform.node_id = "node_1"
+        transform.input_schema = _PermissiveSchema
+        transform.on_error = "discard"
+        transform._on_start_called = True
+        pending_at_heartbeat: list[int] = []
+
+        def post_call_heartbeat() -> None:
+            pending_at_heartbeat.append(transform._batch_buffer.pending_count)
+            raise refusal
+
+        factory = _make_executor_factory()
+        executor = TransformExecutor(
+            factory.execution,
+            _make_span_factory(),
+            make_test_step_resolver(),
+            data_flow=factory.data_flow,
+            before_terminal_audit=post_call_heartbeat,
+            check_coordination_latch=None,
+            stop_cause=None,
+        )
+        executor._get_batch_adapter(transform)
+        transform._batch_wait_timeout = 0
+        token = _make_token(contract=_make_contract())
+        shutdown_error = None
+        try:
+            with pytest.raises(SchedulerLeaseLostError) as caught:
+                executor.execute_transform(transform, token, make_context(token=token), attempt=FIRST_NODE_ATTEMPT)
+            assert caught.value is refusal
+            assert isinstance(refusal.__context__, TimeoutError)
+            factory.execution.complete_node_state.assert_not_called()
+        finally:
+            release.set()
+            try:
+                transform.shutdown_batch_processing()
+            except AuditIntegrityError as exc:
+                shutdown_error = exc
+        assert pending_at_heartbeat == [0]
+        assert shutdown_error is late_error
+
     def test_engine_retry_survives_evicted_worker_late_connection_error(self) -> None:
         class RetryBatchTransform(SimpleBatchTransform):
             name = "retry_batch_transform"
@@ -462,7 +520,14 @@ class TestBatchTransformMixinEviction:
             return SimpleNamespace(state_id=state_id, input_hash=state.input_hash)
 
         factory.execution.begin_node_state.side_effect = begin_distinct_state
-        executor = TransformExecutor(factory.execution, _make_span_factory(), make_test_step_resolver(), data_flow=factory.data_flow)
+        executor = TransformExecutor(
+            factory.execution,
+            _make_span_factory(),
+            make_test_step_resolver(),
+            data_flow=factory.data_flow,
+            check_coordination_latch=None,
+            stop_cause=None,
+        )
         transform = RetryBatchTransform()
         token = _make_token(contract=_make_contract())
         ctx = make_context(token=token)
@@ -477,12 +542,13 @@ class TestBatchTransformMixinEviction:
                 nonlocal attempt
                 current_attempt = attempt
                 attempt += 1
-                return executor.execute_transform(transform, token, ctx, attempt=current_attempt)
+                return executor.execute_transform(transform, token, ctx, attempt=NodeAttempt(number=current_attempt, claim_first=0))
 
             try:
                 outcome["result"] = retry.execute_with_retry(
                     operation=run_attempt,
                     is_retryable=lambda error: isinstance(error, TimeoutError),
+                    check_coordination_latch=None,
                 )
             except BaseException as error:
                 outcome["error"] = error
@@ -578,9 +644,10 @@ class TestBatchTransformMixinEviction:
             (RuntimeError("ordinary"), FrameworkBugError),
             (AuditIntegrityError("integrity"), AuditIntegrityError),
             (RunWorkerEvictedError(run_id="run", worker_id="worker"), FrameworkBugError),
+            (LeaseDeadlineExpiredError("renewal reserve exhausted"), FrameworkBugError),
             (SinkTransactionalInvariantError("sink integrity"), SinkTransactionalInvariantError),
         ],
-        ids=["ordinary", "audit_integrity", "worker_evicted", "tier1_contract"],
+        ids=["ordinary", "audit_integrity", "worker_evicted", "deadline", "tier1_contract"],
     )
     def test_evicted_late_failure_controls_end_run(self, failure: Exception, expected: type[Exception]) -> None:
         transform = SimpleBatchTransform()

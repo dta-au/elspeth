@@ -21,6 +21,7 @@ import structlog
 import elspeth.contracts.errors as contract_errors
 from elspeth.contracts.batch_runtime import BatchTransformRuntime
 from elspeth.contracts.errors import FrameworkBugError, SchedulerLeaseLostError
+from elspeth.contracts.limiter_wait import bind_limiter_waits
 from elspeth.plugins.infrastructure.batching.ports import OutputPort
 from elspeth.plugins.infrastructure.batching.row_reorder_buffer import (
     RowReorderBuffer,
@@ -121,6 +122,11 @@ class BatchTransformMixin(BatchTransformRuntime):
         return self._pool_size
 
     @property
+    def longest_call_seconds(self) -> float:
+        """Upper bound of one row's call, readable before ``connect_output()``."""
+        return DEFAULT_BATCH_WAIT_TIMEOUT_SECONDS
+
+    @property
     def batch_wait_timeout(self) -> float:
         """Max seconds the engine should wait for one row result."""
         return self._batch_wait_timeout
@@ -163,8 +169,14 @@ class BatchTransformMixin(BatchTransformRuntime):
             name: Name for logging/metrics (default: class name)
             max_workers: Worker threads (default: max_pending)
             batch_wait_timeout: Max seconds for executor to wait for row result.
-                Should match max_capacity_retry_seconds from pool config (default 3600).
+                A transform that needs more than the default overrides
+                ``longest_call_seconds`` and passes that value here.
         """
+        if batch_wait_timeout > self.longest_call_seconds:
+            raise FrameworkBugError(
+                f"{self.__class__.__name__} waits {batch_wait_timeout:g} s for a row but states a longest call of "
+                f"{self.longest_call_seconds:g} s; another worker could take the row during the call."
+            )
         self._batch_name = name or self.__class__.__name__
         self._batch_output = output
         self._batch_shutdown = threading.Event()
@@ -243,7 +255,7 @@ class BatchTransformMixin(BatchTransformRuntime):
         # Submit to worker pool
         try:
             future = self._batch_executor.submit(
-                self._process_and_complete,
+                bind_limiter_waits(self._process_and_complete),
                 ticket,
                 token,
                 row,
@@ -379,9 +391,8 @@ class BatchTransformMixin(BatchTransformRuntime):
 
             if isinstance(result, ExceptionResult):
                 if isinstance(result.exception, SchedulerLeaseLostError):
-                    # The evicted attempt's own lease is gone; its row is
-                    # already recorded as timed out, so this loss belongs to
-                    # no live row and is not a run-level fence failure
+                    # The evicted attempt's own lease is gone and its waiter
+                    # has timed out. This loss belongs to no live row
                     # (staging 0.8.12, 2026-11-16).
                     _logger.debug(
                         "late_result_discarded",
@@ -412,8 +423,8 @@ class BatchTransformMixin(BatchTransformRuntime):
     def _raise_orphaned_late_failure(self, late: BaseException, token: TokenInfo, state_id: str | None) -> NoReturn:
         """Raise a timed-out (evicted) row's late worker failure without misattributing it.
 
-        The row this failure belongs to was evicted: its waiter timed out and
-        it is already recorded FAILED. Re-raised as-is, a non-Tier-1 failure
+        The row this failure belongs to was evicted after its waiter timed out.
+        Re-raised as-is, a non-Tier-1 failure
         would surface from the NEXT accept() under the next token's
         NodeStateGuard and be recorded as that row's own failure. As a Tier-1
         framework failure naming its origin, it ends the run instead of being
@@ -427,7 +438,7 @@ class BatchTransformMixin(BatchTransformRuntime):
             raise FrameworkBugError(
                 f"Worker for evicted submission token_id={token.token_id!r} state_id={state_id!r} of "
                 f"{self._batch_name} raised {type(orphaned).__name__}: {orphaned} after its waiter timed out. "
-                f"That row is already recorded as timed out; this failure belongs to no later row."
+                "This failure belongs to the evicted attempt."
             ) from orphaned
 
     def _release_loop(self) -> None:

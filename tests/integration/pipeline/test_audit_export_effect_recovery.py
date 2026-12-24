@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -14,6 +15,7 @@ from unittest.mock import patch
 
 import pytest
 from sqlalchemy import func, select
+from sqlalchemy.engine import Engine
 
 from elspeth.contracts import CallType, NodeType
 from elspeth.contracts.audit_export import (
@@ -26,6 +28,7 @@ from elspeth.contracts.checkpoint import ResumeRefusalCause
 from elspeth.contracts.coordination import DEFAULT_RUN_LIVENESS_WINDOW_SECONDS, CoordinationToken
 from elspeth.contracts.errors import AuditIntegrityError, FrameworkBugError
 from elspeth.contracts.hashing import stable_hash
+from elspeth.contracts.rate_limit import NO_RATE_LIMIT_REGISTRY
 from elspeth.contracts.results import ArtifactDescriptor
 from elspeth.contracts.sink_effects import (
     SINK_EFFECT_PROTOCOL_VERSION,
@@ -47,6 +50,7 @@ from elspeth.core.audit_export_content_store import FilesystemAuditExportContent
 from elspeth.core.checkpoint.recovery import NonResumableRunError
 from elspeth.core.config import AuditExportContentStoreSettings, LandscapeExportSettings
 from elspeth.core.landscape.database import LandscapeDB
+from elspeth.core.landscape.export_read_model import ConnectionBoundExportReadModel
 from elspeth.core.landscape.factory import RecorderFactory
 from elspeth.core.landscape.schema import audit_export_snapshots_table, runs_table, sink_effects_table
 from elspeth.engine.executors.sink_effects import SinkEffectExecutionSeam, SinkEffectInjectedFault
@@ -183,6 +187,7 @@ def _insert_terminal_run(db: LandscapeDB, run_id: str = "run-export") -> None:
                 completed_at=_COMPLETED_AT,
                 config_hash="0" * 64,
                 settings_json="{}",
+                rate_limit_policy_json=NO_RATE_LIMIT_REGISTRY.to_json(),
                 canonical_version="v1",
                 status="completed",
                 openrouter_catalog_sha256="1" * 64,
@@ -219,7 +224,7 @@ def _config(**overrides: object) -> LandscapeExportSettings:
         signer_key_id="UNSIGNED",
         exporter_version="landscape-exporter-auth-v2",
         compartment_id="test-compartment",
-        serialization_version="audit-export-v3",
+        serialization_version="audit-export-v4",
         chunking_algorithm_version="record-framing-v1",
         total_record_limit=10_000,
         total_byte_limit=10 * 1024 * 1024,
@@ -553,6 +558,39 @@ def test_fatal_orphan_marking_still_closes_private_spool(tmp_path: Path, monkeyp
     finally:
         for spool in spools:
             spool.close()
+        db.close()
+
+
+def test_read_transaction_exit_failure_closes_export_spool(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from elspeth.engine.orchestrator import audit_export_effects
+
+    real_transaction = audit_export_effects.open_export_read_transaction
+
+    @contextmanager
+    def fail_on_exit(engine: Engine) -> Iterator[ConnectionBoundExportReadModel]:
+        with real_transaction(engine) as read_model:
+            yield read_model
+            raise OSError("read transaction exit failed")
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(audit_export_effects, "open_export_read_transaction", fail_on_exit)
+    db = LandscapeDB(f"sqlite:///{tmp_path / 'read-exit.db'}")
+    try:
+        _insert_terminal_run(db)
+        with (
+            audit_export_effects.TemporaryFile() as spool,
+            patch.object(audit_export_effects, "TemporaryFile", return_value=spool),
+        ):
+            with pytest.raises(OSError, match="read transaction exit failed"):
+                prepare_audit_export_snapshot(
+                    db,
+                    coordination_token=leader_token_for(db, "run-export"),
+                    config=_config(),
+                    signing_key=None,
+                    content_store=_MemoryContentStore(),
+                )
+            assert spool.closed
+    finally:
         db.close()
 
 
@@ -1547,6 +1585,7 @@ def test_resume_audit_export_refuses_ineligible_runs(
                     completed_at=None,
                     config_hash="0" * 64,
                     settings_json="{}",
+                    rate_limit_policy_json=NO_RATE_LIMIT_REGISTRY.to_json(),
                     canonical_version="v1",
                     status="running",
                     openrouter_catalog_sha256="1" * 64,

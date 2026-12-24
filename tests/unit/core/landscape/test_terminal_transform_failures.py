@@ -28,16 +28,24 @@ from sqlalchemy.dialects import sqlite
 from sqlalchemy.engine import Connection
 
 from elspeth.contracts import NodeStateStatus, NodeType
-from elspeth.contracts.audit import DISCARD_SINK_NAME, TokenRef
+from elspeth.contracts.audit import DISCARD_SINK_NAME, NodeAttempt, TokenRef
 from elspeth.contracts.enums import TerminalOutcome, TerminalPath
 from elspeth.contracts.errors import TransformErrorCategory, TransformErrorReason
+from elspeth.contracts.literal_values import literal_values
+from elspeth.contracts.transform_failures import TransformFailureRow
 from elspeth.core.landscape.data_flow import errors as data_flow_errors
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.schema import node_states_table, rows_table, token_outcomes_table, tokens_table, transform_errors_table
 from elspeth.core.landscape.terminal_transform_failures import deciding_transform_errors
+from elspeth.core.landscape.transform_failure_summary import (
+    TRANSFORM_FAILURE_LIMIT,
+    TRANSFORM_REASON_TEXT,
+    read_transform_failures,
+)
 from elspeth.mcp.analyzers.reports import get_error_analysis, get_run_summary
 from elspeth.web.execution.discard_summary import load_discard_summaries_from_db
 from elspeth.web.execution.failure_samples import load_top_failure_categories
+from elspeth.web.execution.schemas import DiscardSummary
 from tests.fixtures.landscape import (
     RecorderSetup,
     claim_test_work_item,
@@ -77,11 +85,21 @@ def _token(setup: RecorderSetup, index: int) -> str:
     return token.token_id
 
 
-def _error(setup: RecorderSetup, token_id: str, node_id: str, *, reason: TransformErrorCategory, destination: str) -> None:
+def _error(
+    setup: RecorderSetup,
+    token_id: str,
+    node_id: str,
+    *,
+    reason: TransformErrorCategory,
+    destination: str,
+    elapsed_seconds: float | None = None,
+) -> None:
     """One attempt's transform_errors row, through the real writer."""
     member = leader_coordination_token(setup.factory, setup.run_id).membership
     work_item = claim_test_work_item(setup.factory, member_token=member, token_id=token_id, node_id=node_id)
     details: TransformErrorReason = {"reason": reason}
+    if elapsed_seconds is not None:
+        details["elapsed_seconds"] = elapsed_seconds
     setup.data_flow.record_transform_error(
         ref=TokenRef(token_id=token_id, run_id=setup.run_id),
         transform_id=node_id,
@@ -105,13 +123,38 @@ def _terminal(setup: RecorderSetup, token_id: str, outcome: TerminalOutcome, pat
     )
 
 
+def _attempt(setup: RecorderSetup, token_id: str, node_id: str, *, attempt: int, completed: bool) -> None:
+    """One attempt of the token at ``node_id``, through the real writer."""
+    member = leader_coordination_token(setup.factory, setup.run_id).membership
+    step = list(_PLUGINS).index(node_id) + 1
+    state = setup.execution.begin_node_state(
+        token_id, node_id, step, {"x": 0}, member_token=member, attempt=NodeAttempt(number=attempt, claim_first=0)
+    )
+    if completed:
+        setup.execution.complete_node_state(
+            state.state_id, NodeStateStatus.COMPLETED, output_data={"x": 0}, duration_ms=1.0, member_token=member
+        )
+    else:
+        setup.execution.complete_node_state(
+            state.state_id, NodeStateStatus.FAILED, duration_ms=1.0, error={"reason": "api_error"}, member_token=member
+        )
+
+
 def _completed_state(setup: RecorderSetup, token_id: str, node_id: str) -> None:
     """A later attempt that got the token past ``node_id``."""
-    member = leader_coordination_token(setup.factory, setup.run_id).membership
-    state = setup.execution.begin_node_state(token_id, node_id, 1, {"x": 0}, member_token=member, attempt=1)
-    setup.execution.complete_node_state(
-        state.state_id, NodeStateStatus.COMPLETED, output_data={"x": 0}, duration_ms=1.0, member_token=member
-    )
+    _attempt(setup, token_id, node_id, attempt=1, completed=True)
+
+
+def _attempts_at(setup: RecorderSetup, token_id: str, node_id: str) -> list[tuple[int, str]]:
+    """Control: the token's attempts at the node as the audit trail holds them, in attempt order."""
+    with setup.db.connection() as conn:
+        rows = conn.execute(
+            select(node_states_table.c.attempt, node_states_table.c.status)
+            .where(node_states_table.c.token_id == token_id)
+            .where(node_states_table.c.node_id == node_id)
+            .order_by(node_states_table.c.attempt)
+        ).all()
+    return [(row.attempt, row.status) for row in rows]
 
 
 def _error_created_order(setup: RecorderSetup, token_id: str) -> list[str]:
@@ -129,11 +172,11 @@ def _error_created_order(setup: RecorderSetup, token_id: str) -> list[str]:
 
 def _counts(setup: RecorderSetup) -> _Counts:
     summaries = load_discard_summaries_from_db(setup.db, [setup.run_id])
-    discarded = (
-        {stage.node_id: stage.count for stage in summaries[setup.run_id].stages if stage.stage == "transform_validation"}
-        if setup.run_id in summaries
-        else {}
-    )
+    discarded: dict[str | None, int] = {}
+    if setup.run_id in summaries:
+        for stage in summaries[setup.run_id].stages:
+            if stage.stage == "transform_validation":
+                discarded[stage.node_id] = discarded.get(stage.node_id, 0) + stage.count
     categories = [(s.transform_id, s.category, s.count) for s in load_top_failure_categories(setup.db, setup.run_id)]
     run_summary: Any = get_run_summary(setup.db, setup.factory, setup.run_id)
     analysis: Any = get_error_analysis(setup.db, setup.factory, setup.run_id)
@@ -147,6 +190,203 @@ def _counts(setup: RecorderSetup) -> _Counts:
 
 
 _NOTHING_FAILED = _Counts(discarded={}, categories=[], run_summary_transform=0, analysis_total=0, analysis_by_plugin={})
+
+
+def test_every_transform_category_has_its_own_explanation() -> None:
+    assert set(TRANSFORM_REASON_TEXT) == set(literal_values(TransformErrorCategory))
+    assert len(set(TRANSFORM_REASON_TEXT.values())) == len(TRANSFORM_REASON_TEXT)
+    assert all(text.strip() and "_" not in text for text in TRANSFORM_REASON_TEXT.values())
+
+
+def test_transform_failure_rows_use_source_position_and_only_the_deciding_attempt() -> None:
+    setup = _setup("selected")
+    other = _setup("other", db=setup.db)
+    other_token = _token(other, 0)
+    _error(other, other_token, "xform", reason="api_error", destination="discard")
+    _terminal(other, other_token, TerminalOutcome.FAILURE, TerminalPath.QUARANTINED_AT_SOURCE)
+    row, token = setup.data_flow.create_row_with_token(
+        coordination_token=setup.coordination_token,
+        source_node_id="src",
+        row_index=1,
+        data={"x": 1},
+        source_row_index=37,
+        ingest_sequence=1,
+    )
+    _error(setup, token.token_id, "xform", reason="api_error", destination="discard")
+    _error(setup, token.token_id, "yform", reason="cancelled_after_partial_work", destination="discard")
+    _terminal(setup, token.token_id, TerminalOutcome.FAILURE, TerminalPath.QUARANTINED_AT_SOURCE)
+    assert _error_created_order(setup, token.token_id) == ["xform", "yform"]
+    with setup.db.read_only_connection() as conn:
+        summaries = read_transform_failures(conn, (setup.run_id,))
+    assert set(summaries) == {setup.run_id}
+    assert summaries[setup.run_id].total == 1
+    assert summaries[setup.run_id].rows == (TransformFailureRow(row.row_id, 37, token.token_id, "yform", "cancelled_after_partial_work"),)
+
+
+def test_transform_failure_rows_exclude_routed_and_superseded_discards() -> None:
+    setup = _setup("not-discarded")
+    routed, retried = _token(setup, 0), _token(setup, 1)
+    _error(setup, routed, "xform", reason="api_error", destination="quarantine")
+    _terminal(setup, routed, TerminalOutcome.FAILURE, TerminalPath.ON_ERROR_ROUTED, sink_name="quarantine")
+    _error(setup, retried, "xform", reason="missing_field", destination="discard")
+    _completed_state(setup, retried, "xform")
+    _terminal(setup, retried, TerminalOutcome.FAILURE, TerminalPath.QUARANTINED_AT_SOURCE)
+    with setup.db.read_only_connection() as conn:
+        discards = read_transform_failures(conn, (setup.run_id,))[setup.run_id]
+        failures = read_transform_failures(conn, (setup.run_id,), include_routed=True)[setup.run_id]
+    assert discards.total == 0 and discards.rows == ()
+    assert failures.total == 1
+    assert [row.token_id for row in failures.rows] == [routed]
+
+
+def test_transform_failure_rows_order_branches_at_one_position_by_node() -> None:
+    setup = _setup("branches")
+    row, first = setup.data_flow.create_row_with_token(
+        coordination_token=setup.coordination_token,
+        source_node_id="src",
+        row_index=0,
+        source_row_index=0,
+        ingest_sequence=0,
+        data={"x": 0},
+        token_id="a",
+    )
+    second = setup.data_flow.create_token(row.row_id, token_id="b", coordination_token=setup.coordination_token)
+    for token, node in ((first, "yform"), (second, "xform")):
+        _error(setup, token.token_id, node, reason="missing_field", destination="discard")
+        _terminal(setup, token.token_id, TerminalOutcome.FAILURE, TerminalPath.QUARANTINED_AT_SOURCE)
+    with setup.db.read_only_connection() as conn:
+        summary = read_transform_failures(conn, (setup.run_id,))[setup.run_id]
+    assert summary.total == 2
+    assert [(entry.node_id, entry.token_id) for entry in summary.rows] == [("xform", "b"), ("yform", "a")]
+
+
+@pytest.mark.parametrize(
+    "details",
+    [
+        None,
+        "{",
+        "[]",
+        "{}",
+        '{"reason":[]}',
+        '{"reason":"not_a_category"}',
+        '{"reason":"api_error","reason":"missing_field"}',
+        '{"__non_canonical__":true,"reason":"api_error"}',
+    ],
+)
+def test_transform_failure_rows_reject_malformed_audit_details(details: str | None) -> None:
+    setup = _setup("bad-details")
+    token = _token(setup, 0)
+    _error(setup, token, "xform", reason="api_error", destination="discard")
+    _terminal(setup, token, TerminalOutcome.FAILURE, TerminalPath.QUARANTINED_AT_SOURCE)
+    with setup.db.write_connection() as conn:
+        conn.execute(transform_errors_table.update().where(transform_errors_table.c.token_id == token).values(error_details_json=details))
+    with setup.db.read_only_connection() as conn:
+        summary = read_transform_failures(conn, (setup.run_id,))[setup.run_id]
+    assert summary.total == 1
+    assert summary.rows == () and not summary.counts
+    assert summary.error is not None
+    assert summary.error.error_type == "AuditIntegrityError"
+    assert summary.error.message == "Invalid transform failure details in the audit record."
+
+
+def test_transform_failure_rows_name_the_reason_of_details_kept_in_an_envelope() -> None:
+    """Details that cannot be written as canonical JSON are replaced by an envelope that keeps the reason."""
+    setup = _setup("envelope")
+    token = _token(setup, 0)
+    _error(setup, token, "xform", reason="batch_failed", destination="discard", elapsed_seconds=float("nan"))
+    _terminal(setup, token, TerminalOutcome.FAILURE, TerminalPath.QUARANTINED_AT_SOURCE)
+    with setup.db.read_only_connection() as conn:
+        assert "__non_canonical__" in conn.execute(select(transform_errors_table.c.error_details_json)).scalar_one()
+        summary = read_transform_failures(conn, (setup.run_id,))[setup.run_id]
+    assert summary.error is None
+    assert [row.reason for row in summary.rows] == ["batch_failed"]
+
+
+def test_unreadable_routed_failure_does_not_invent_a_discard() -> None:
+    setup = _setup("bad-routed-record")
+    token = _token(setup, 0)
+    _error(setup, token, "xform", reason="api_error", destination="quarantine")
+    _terminal(setup, token, TerminalOutcome.FAILURE, TerminalPath.ON_ERROR_ROUTED, sink_name="quarantine")
+    assert load_discard_summaries_from_db(setup.db, [setup.run_id]) == {}
+    with setup.db.write_connection() as conn:
+        conn.execute(transform_errors_table.update().where(transform_errors_table.c.token_id == token).values(error_details_json="{"))
+    summary = load_discard_summaries_from_db(setup.db, [setup.run_id])[setup.run_id]
+    assert summary.total == summary.transform_errors == 0 and not summary.stages
+    assert summary.transform_details_error is not None
+    with setup.db.read_only_connection() as conn:
+        cli = read_transform_failures(conn, (setup.run_id,), include_routed=True)[setup.run_id]
+    assert cli.total == 1 and cli.error is not None and not cli.rows
+
+
+def test_invalid_source_position_fails_only_the_reason_list() -> None:
+    setup = _setup("bad-position")
+    token = _token(setup, 0)
+    _error(setup, token, "xform", reason="api_error", destination="discard")
+    _terminal(setup, token, TerminalOutcome.FAILURE, TerminalPath.QUARANTINED_AT_SOURCE)
+    later = _token(setup, 1)
+    _error(setup, later, "yform", reason="missing_field", destination="discard")
+    _terminal(setup, later, TerminalOutcome.FAILURE, TerminalPath.QUARANTINED_AT_SOURCE)
+    with setup.db.write_connection() as conn:
+        conn.execute(rows_table.update().where(rows_table.c.source_row_index == 0).values(source_row_index=-1))
+    with setup.db.read_only_connection() as conn:
+        summary = read_transform_failures(conn, (setup.run_id,))[setup.run_id]
+    assert summary.total == 2 and summary.rows == () and not summary.counts
+    assert summary.error is not None
+    assert summary.error.message == "Missing or invalid source position in the audit record."
+
+
+def test_transform_failure_rows_bound_each_run_across_nodes_and_reasons() -> None:
+    setup = _setup("bounded")
+    other = _setup("second", db=setup.db)
+    tail_tokens = {}
+    for run in (setup, other):
+        for index in reversed(range(7)):
+            token = _token(run, index)
+            if index == 6:
+                tail_tokens[run.run_id] = token
+            node = "xform" if index % 2 else "yform"
+            reason: TransformErrorCategory = "cancelled_after_partial_work" if index == 6 else "missing_field"
+            _error(run, token, node, reason=reason, destination="discard")
+            _terminal(run, token, TerminalOutcome.FAILURE, TerminalPath.QUARANTINED_AT_SOURCE)
+    run_ids = (setup.run_id, other.run_id)
+    with setup.db.read_only_connection() as conn:
+        summaries = read_transform_failures(conn, run_ids)
+    web = load_discard_summaries_from_db(setup.db, run_ids)
+    for run_id in run_ids:
+        summary = summaries[run_id]
+        assert summary.total == 7
+        assert [row.source_row_index for row in summary.rows] == [0, 1, 2, 3, 4]
+        assert web[run_id].transform_errors == web[run_id].total == 7
+        stages = web[run_id].model_dump()["stages"]
+        assert sum(len(stage["rows"]) for stage in stages) == TRANSFORM_FAILURE_LIMIT
+        assert {(stage["node_id"], stage["reason"]): stage["count"] for stage in stages} == {
+            ("xform", "missing_field"): 3,
+            ("yform", "missing_field"): 3,
+            ("yform", "cancelled_after_partial_work"): 1,
+        }
+
+    # The display limit must never hide a corrupt deciding record in the tail.
+    with setup.db.write_connection() as conn:
+        conn.execute(
+            transform_errors_table.update()
+            .where(transform_errors_table.c.run_id == setup.run_id)
+            .where(transform_errors_table.c.token_id == tail_tokens[setup.run_id])
+            .values(error_details_json="{}")
+        )
+    with setup.db.read_only_connection() as conn:
+        after = read_transform_failures(conn, run_ids)
+    assert after[other.run_id] == summaries[other.run_id]
+    broken = after[setup.run_id]
+    assert broken.total == summaries[setup.run_id].total == 7
+    assert broken.error is not None and not broken.counts and broken.rows == ()
+    web_after = load_discard_summaries_from_db(setup.db, run_ids)
+    assert web_after[other.run_id] == web[other.run_id]
+    unreadable = web_after[setup.run_id]
+    assert unreadable.total == unreadable.transform_errors == web[setup.run_id].total == 7
+    assert unreadable.stages == () and unreadable.transform_details_error is not None
+    assert unreadable.transform_details_error.message == broken.error.message
+    with pytest.raises(ValueError, match="cannot include transform stages"):
+        DiscardSummary(**{**dict(unreadable), "stages": web[setup.run_id].stages})
 
 
 def test_a_token_whose_retried_attempt_was_delivered_is_neither_failed_nor_discarded() -> None:
@@ -286,6 +526,149 @@ def test_a_token_that_completed_the_node_did_not_fail_there() -> None:
     _terminal(setup, token, TerminalOutcome.FAILURE, TerminalPath.QUARANTINED_AT_SOURCE)
 
     assert _counts(setup) == _NOTHING_FAILED
+
+
+_PASSED, _FAILED = True, False
+
+
+@pytest.mark.parametrize(
+    ("destination", "path", "sink_name", "discarded"),
+    [
+        ("discard", TerminalPath.QUARANTINED_AT_SOURCE, None, {"xform": 1}),
+        ("quarantine", TerminalPath.ON_ERROR_ROUTED, "quarantine", {}),
+    ],
+    ids=["discard", "routed"],
+)
+def test_a_token_that_passed_the_node_and_failed_there_when_driven_again_counts(
+    destination: str, path: TerminalPath, sink_name: str | None, discarded: dict[str | None, int]
+) -> None:
+    """The row passed X, went back undecided at a stop further on, and failed at X when its stretch was driven again.
+
+    The completed state is from the attempt that was given up. The row's last
+    attempt at X failed and its error decided the row, on both on_error arms.
+    """
+    setup = _setup(f"passed-then-failed-{destination}")
+    token = _token(setup, 0)
+    _attempt(setup, token, "xform", attempt=0, completed=_PASSED)
+    _attempt(setup, token, "xform", attempt=1, completed=_FAILED)
+    _error(setup, token, "xform", reason="api_error", destination=destination)
+    _terminal(setup, token, TerminalOutcome.FAILURE, path, sink_name=sink_name)
+    assert _attempts_at(setup, token, "xform") == [(0, "completed"), (1, "failed")]
+
+    assert _counts(setup) == _Counts(
+        discarded=discarded,
+        categories=[("xform", "api_error", 1)],
+        run_summary_transform=1,
+        analysis_total=1,
+        analysis_by_plugin={"mapper": 1},
+    )
+
+
+@pytest.mark.parametrize(
+    ("attempts", "failed_there"),
+    [
+        ((_FAILED,), True),
+        ((_FAILED, _FAILED), True),
+        ((_PASSED, _FAILED), True),
+        ((_FAILED, _PASSED, _FAILED), True),
+        ((_PASSED,), False),
+        ((_FAILED, _PASSED), False),
+        ((_PASSED, _FAILED, _PASSED), False),
+    ],
+)
+@pytest.mark.parametrize("recorded_backwards", [False, True])
+def test_the_last_attempt_at_the_node_says_whether_the_token_got_past_it(
+    attempts: tuple[bool, ...], failed_there: bool, recorded_backwards: bool
+) -> None:
+    """The token's latest error row is at X and it ended quarantined: did X decide it?
+
+    Only when its last attempt at X did not complete. The attempt number says
+    which one is last, not the order in which the states were written.
+    """
+    setup = _setup(f"last-attempt-{len(attempts)}-{failed_there}-{recorded_backwards}")
+    token = _token(setup, 0)
+    _error(setup, token, "xform", reason="api_error", destination="discard")
+    numbered = list(enumerate(attempts))
+    for number, completed in reversed(numbered) if recorded_backwards else numbered:
+        _attempt(setup, token, "xform", attempt=number, completed=completed)
+    _terminal(setup, token, TerminalOutcome.FAILURE, TerminalPath.QUARANTINED_AT_SOURCE)
+
+    expected = (
+        _Counts(
+            discarded={"xform": 1},
+            categories=[("xform", "api_error", 1)],
+            run_summary_transform=1,
+            analysis_total=1,
+            analysis_by_plugin={"mapper": 1},
+        )
+        if failed_there
+        else _NOTHING_FAILED
+    )
+    assert _counts(setup) == expected
+
+
+def test_a_token_that_failed_at_two_nodes_over_three_drives_counts_once_at_the_last() -> None:
+    """Passed X and Y, went back at a stop; failed at X; driven a third time it passed X and failed at Y.
+
+    The X row is evidence of an attempt that a later one got past. Y decided
+    the row, although the row had passed Y once before.
+    """
+    setup = _setup("two-nodes-three-drives")
+    token = _token(setup, 0)
+    for node in ("xform", "yform"):
+        _attempt(setup, token, node, attempt=0, completed=_PASSED)
+    _attempt(setup, token, "xform", attempt=1, completed=_FAILED)
+    _error(setup, token, "xform", reason="api_error", destination="discard")
+    _attempt(setup, token, "xform", attempt=2, completed=_PASSED)
+    _attempt(setup, token, "yform", attempt=2, completed=_FAILED)
+    _error(setup, token, "yform", reason="validation_failed", destination="discard")
+    _terminal(setup, token, TerminalOutcome.FAILURE, TerminalPath.QUARANTINED_AT_SOURCE)
+    assert _error_created_order(setup, token) == ["xform", "yform"]
+
+    assert _counts(setup) == _Counts(
+        discarded={"yform": 1},
+        categories=[("yform", "validation_failed", 1)],
+        run_summary_transform=1,
+        analysis_total=1,
+        analysis_by_plugin={"scorer": 1},
+    )
+
+
+def test_a_token_that_was_delivered_after_a_failed_attempt_and_a_new_drive_did_not_fail() -> None:
+    """A retried row, as before: an attempt failed and was recorded, a later one passed, and the row was delivered."""
+    setup = _setup("retried-then-delivered")
+    token = _token(setup, 0)
+    _attempt(setup, token, "xform", attempt=0, completed=_FAILED)
+    _error(setup, token, "xform", reason="api_error", destination="discard")
+    _attempt(setup, token, "xform", attempt=1, completed=_PASSED)
+    _terminal(setup, token, TerminalOutcome.SUCCESS, TerminalPath.DEFAULT_FLOW, sink_name="output")
+
+    assert _counts(setup) == _NOTHING_FAILED
+
+
+@pytest.mark.parametrize("created_last", ["ix_node_states_token", "ix_node_states_node", "ix_node_states_run"])
+def test_the_last_attempt_is_looked_up_by_token_and_node_whatever_order_the_indexes_were_created_in(created_last: str) -> None:
+    """Pin the PLAN: each lookup of a token's attempts at a node reads those attempts only.
+
+    A node's id is the same in every run of a pipeline, so a lookup that went
+    by the node alone would read the node's whole history, and one that went
+    by the run would read every state of the run.
+    """
+    column = created_last.removeprefix("ix_node_states_")
+    db = LandscapeDB.in_memory()
+    try:
+        with db.write_connection() as conn:
+            conn.exec_driver_sql(f"DROP INDEX {created_last}")
+            conn.exec_driver_sql(f"CREATE INDEX {created_last} ON node_states ({column}_id)")
+        with db.read_only_connection() as conn:
+            query = deciding_transform_errors(("run-1",)).compile(dialect=sqlite.dialect(), compile_kwargs={"literal_binds": True})
+            plan = _plan(conn, str(query))
+    finally:
+        db.close()
+
+    lookups = [detail for _id, _parent, detail in plan if "node_states" in detail or "attempts_at_node" in detail]
+    assert len(lookups) == 2, plan
+    assert all(detail.startswith("SEARCH") and "(token_id=? AND node_id=?)" in detail for detail in lookups), plan
 
 
 @pytest.mark.parametrize(
@@ -495,6 +878,7 @@ def _seed_collector_plan_run(setup: RecorderSetup, *, count: int, failed_count: 
                     "node_id": "collector_x",
                     "step_index": 0,
                     "attempt": 0,
+                    "claim_first_attempt": 0,
                     "status": NodeStateStatus.FAILED.value if index < failed_count else NodeStateStatus.COMPLETED.value,
                     "input_hash": "a" * 64,
                     "started_at": now,
@@ -582,6 +966,7 @@ def test_collector_member_state_batches_keep_all_failed_states_and_run_pairs() -
                 node_id="collector_x",
                 step_index=0,
                 attempt=1,
+                claim_first_attempt=0,
                 status=NodeStateStatus.FAILED.value,
                 input_hash="a" * 64,
                 started_at=datetime.now(UTC),

@@ -27,6 +27,7 @@ if TYPE_CHECKING:
     from elspeth.contracts.audit import Run, SinkEffect
     from elspeth.contracts.audit_export import AuditExportContentStore, AuditExportContentStoreResolver
     from elspeth.contracts.coordination import CoordinationToken
+    from elspeth.contracts.payload_identity import PayloadBinding
     from elspeth.contracts.payload_store import PayloadStore
     from elspeth.contracts.sink_effects import SinkEffectRuntimeBinding
     from elspeth.core.config import ElspethSettings
@@ -68,15 +69,29 @@ def prepare_audit_export_binding(
     # earlier, before run start; direct and resume callers still fail closed.
     settings.landscape.export.public_snapshot_config()
     binding = sink_factory(sink_name)
-    sink_name, sink, modes = _validate_audit_export_binding_provenance(settings, binding)
-    admission = validate_pipeline_sink_effect_capabilities(
-        {sink_name: sink},
-        configured_modes=modes,
-        required_input_kind=SinkEffectInputKind.AUDIT_EXPORT_SNAPSHOT,
-    )
-    export_format = AuditExportFormat(settings.landscape.export.format)
-    validate_audit_export_sink_type_capability(type(sink), export_format)
+    try:
+        sink_name, sink, modes = _validate_audit_export_binding_provenance(settings, binding)
+        admission = validate_pipeline_sink_effect_capabilities(
+            {sink_name: sink},
+            configured_modes=modes,
+            required_input_kind=SinkEffectInputKind.AUDIT_EXPORT_SNAPSHOT,
+        )
+        export_format = AuditExportFormat(settings.landscape.export.format)
+        validate_audit_export_sink_type_capability(type(sink), export_format)
+    except BaseException:
+        _close_failed_export_binding(binding)
+        raise
     return binding, admission
+
+
+def _close_failed_export_binding(binding: SinkEffectRuntimeBinding | None) -> None:
+    """Release a constructed sink while preserving the export failure."""
+    from elspeth.contracts.sink_effects import SinkEffectRuntimeBinding
+    from elspeth.engine._best_effort import best_effort
+
+    if type(binding) is SinkEffectRuntimeBinding:
+        with best_effort("Close failed audit export sink"):
+            cast("SinkProtocol", binding.sink).close()
 
 
 def _probe_audit_export_publication(
@@ -139,6 +154,7 @@ def export_landscape(
     coordination_token: CoordinationToken,
     prepared_binding: SinkEffectRuntimeBinding | None = None,
     sink_effect_admission: object | None = None,
+    check_export_authority: Callable[[], None] | None = None,
 ) -> None:
     """Export audit trail to configured sink after run completion.
 
@@ -164,102 +180,107 @@ def export_landscape(
         ValueError: If signing requested but ELSPETH_SIGNING_KEY not set,
                    or if sink_factory raises for the configured sink name
     """
-    from elspeth.contracts.audit_export import AuditExportContentStoreResolver
-    from elspeth.core.landscape.factory import RecorderFactory
-    from elspeth.engine.orchestrator.audit_export_effects import execute_audit_export_effect, prepare_audit_export_snapshot
-
-    export_config = settings.landscape.export
-    if not export_config.enabled:
-        raise ValueError("audit export is not enabled in settings")
-    export_config.public_snapshot_config()
-
-    if type(worker_id) is not str or not worker_id.strip():
-        raise ValueError("audit export worker_id must be a non-empty exact string")
-    # ADR-048 §2: the snapshot registry write is fenced against the seat this
-    # token names, so a run_id that is not the token's run would fence one run
-    # and write another. Fail closed before any export effect.
-    if run_id != coordination_token.run_id:
-        raise ValueError(f"audit export for run {run_id!r} attempted under a leader token for run {coordination_token.run_id!r}")
-
-    # No isinstance gate on AuditExportContentStore: it is a runtime_checkable
-    # Protocol, so the check admits any object carrying the right attribute names
-    # and rejects honest dynamic-attribute ones (ADR-032 rule 3). The binding
-    # controls are this durability proof, the resolver's own identifier and
-    # namespace assertions in register(), and the two equality checks below that
-    # bind the resolved store to the configured content_store policy. The
-    # resolver argument keeps its type test because
-    # AuditExportContentStoreResolver is a concrete class ELSPETH owns.
-    if not audit_export_content_store.is_durable():
-        raise ValueError("audit_export_content_store must prove durability")
-    if type(audit_export_content_store_resolver) is not AuditExportContentStoreResolver:
-        raise TypeError("audit_export_content_store_resolver must be exact AuditExportContentStoreResolver")
-    audit_export_content_store_resolver.register(audit_export_content_store)
-    configured_store = export_config.content_store
-    if configured_store is None:
-        raise ValueError("audit export requires an explicit durable content_store policy")
-    if audit_export_content_store.content_store_id != configured_store.content_store_id:
-        raise ValueError("resolved audit_export_content_store ID does not match configured content_store_id")
-    if audit_export_content_store.namespace != configured_store.namespace:
-        raise ValueError("resolved audit_export_content_store namespace does not match configured namespace")
-
-    from elspeth.contracts.sink_effects import SinkEffectInputKind
-    from elspeth.engine.orchestrator.preflight import require_sink_effect_admission
-
-    if prepared_binding is None:
-        prepared_binding, sink_effect_admission = prepare_audit_export_binding(settings, sink_factory)
-    sink_name, sink, modes = _validate_audit_export_binding_provenance(settings, prepared_binding)
-    require_sink_effect_admission(
-        {sink_name: sink},
-        configured_modes=modes,
-        required_input_kind=SinkEffectInputKind.AUDIT_EXPORT_SNAPSHOT,
-        admission=sink_effect_admission,
-    )
-    _probe_audit_export_publication(settings, binding=prepared_binding)
-
-    # Get signing key from environment if signing enabled
-    signing_key: bytes | None = None
-    if export_config.sign:
-        signing_secret_ref = export_config.signing_secret_ref
-        if signing_secret_ref is None:
-            raise ValueError("hmac_sha256 export requires an explicit signing_secret_ref")
-        try:
-            key_str = os.environ[signing_secret_ref]
-        except KeyError as exc:
-            raise ValueError(f"{signing_secret_ref} environment variable required for signed export") from exc
-        if not key_str.strip():
-            raise ValueError(f"{signing_secret_ref} environment variable required for signed export")
-        signing_key = key_str.encode("utf-8")
-
-    snapshot = prepare_audit_export_snapshot(
-        db,
-        coordination_token=coordination_token,
-        config=export_config,
-        signing_key=signing_key,
-        content_store=audit_export_content_store,
-        content_store_resolver=audit_export_content_store_resolver,
-    )
-
-    sink.node_id = f"export:{sink_name}"
-
-    from elspeth.contracts import NodeType
-    from elspeth.contracts.errors import AuditIntegrityError
-    from elspeth.contracts.schema import SchemaConfig
-    from elspeth.core.canonical import canonical_json, stable_hash
-    from elspeth.core.config import sanitize_node_config_for_audit
-
-    # Snapshot first: export audit rows can never recurse into their own bytes.
-    factory = RecorderFactory(db, payload_store=payload_store)
-    # Export-node registration is idempotent (elspeth-08350558e6): the node id
-    # is deterministic (``export:<sink>``), so a retry after a failed or lost
-    # publication response finds the row a prior attempt registered. Reuse it
-    # so the retry reaches SinkEffectCoordinator reconciliation of the durable
-    # effect instead of crashing on the nodes composite primary key. Fail
-    # closed if the registered provenance is not exactly what this attempt
-    # would register. A partial identity match would let a changed retry run
-    # under stale audit attribution.
     try:
+        from elspeth.contracts.audit_export import AuditExportContentStoreResolver
+        from elspeth.core.landscape.factory import RecorderFactory
+        from elspeth.engine.orchestrator.audit_export_effects import execute_audit_export_effect, prepare_audit_export_snapshot
+
+        export_config = settings.landscape.export
+        if not export_config.enabled:
+            raise ValueError("audit export is not enabled in settings")
+        export_config.public_snapshot_config()
+
+        if type(worker_id) is not str or not worker_id.strip():
+            raise ValueError("audit export worker_id must be a non-empty exact string")
+        # ADR-048 §2: the snapshot registry write is fenced against the seat this
+        # token names, so a run_id that is not the token's run would fence one run
+        # and write another. Fail closed before any export effect.
+        if run_id != coordination_token.run_id:
+            raise ValueError(f"audit export for run {run_id!r} attempted under a leader token for run {coordination_token.run_id!r}")
+
+        # No isinstance gate on AuditExportContentStore: it is a runtime_checkable
+        # Protocol, so the check admits any object carrying the right attribute names
+        # and rejects honest dynamic-attribute ones (ADR-032 rule 3). The binding
+        # controls are this durability proof, the resolver's own identifier and
+        # namespace assertions in register(), and the two equality checks below that
+        # bind the resolved store to the configured content_store policy. The
+        # resolver argument keeps its type test because
+        # AuditExportContentStoreResolver is a concrete class ELSPETH owns.
+        if not audit_export_content_store.is_durable():
+            raise ValueError("audit_export_content_store must prove durability")
+        if type(audit_export_content_store_resolver) is not AuditExportContentStoreResolver:
+            raise TypeError("audit_export_content_store_resolver must be exact AuditExportContentStoreResolver")
+        audit_export_content_store_resolver.register(audit_export_content_store)
+        configured_store = export_config.content_store
+        if configured_store is None:
+            raise ValueError("audit export requires an explicit durable content_store policy")
+        if audit_export_content_store.content_store_id != configured_store.content_store_id:
+            raise ValueError("resolved audit_export_content_store ID does not match configured content_store_id")
+        if audit_export_content_store.namespace != configured_store.namespace:
+            raise ValueError("resolved audit_export_content_store namespace does not match configured namespace")
+
+        from elspeth.contracts.sink_effects import SinkEffectInputKind
+        from elspeth.engine.orchestrator.preflight import require_sink_effect_admission
+
+        if prepared_binding is None:
+            prepared_binding, sink_effect_admission = prepare_audit_export_binding(settings, sink_factory)
+        sink_name, sink, modes = _validate_audit_export_binding_provenance(settings, prepared_binding)
+        require_sink_effect_admission(
+            {sink_name: sink},
+            configured_modes=modes,
+            required_input_kind=SinkEffectInputKind.AUDIT_EXPORT_SNAPSHOT,
+            admission=sink_effect_admission,
+        )
+        if check_export_authority is not None:
+            check_export_authority()
+        _probe_audit_export_publication(settings, binding=prepared_binding)
+
+        # Get signing key from environment if signing enabled
+        signing_key: bytes | None = None
+        if export_config.sign:
+            signing_secret_ref = export_config.signing_secret_ref
+            if signing_secret_ref is None:
+                raise ValueError("hmac_sha256 export requires an explicit signing_secret_ref")
+            try:
+                key_str = os.environ[signing_secret_ref]
+            except KeyError as exc:
+                raise ValueError(f"{signing_secret_ref} environment variable required for signed export") from exc
+            if not key_str.strip():
+                raise ValueError(f"{signing_secret_ref} environment variable required for signed export")
+            signing_key = key_str.encode("utf-8")
+
+        snapshot = prepare_audit_export_snapshot(
+            db,
+            coordination_token=coordination_token,
+            config=export_config,
+            signing_key=signing_key,
+            content_store=audit_export_content_store,
+            content_store_resolver=audit_export_content_store_resolver,
+            check_export_authority=check_export_authority,
+        )
+
+        sink.node_id = f"export:{sink_name}"
+
+        from elspeth.contracts import NodeType
+        from elspeth.contracts.errors import AuditIntegrityError
+        from elspeth.contracts.schema import SchemaConfig
+        from elspeth.core.canonical import canonical_json, stable_hash
+        from elspeth.core.config import sanitize_node_config_for_audit
+
+        # Snapshot first: export audit rows can never recurse into their own bytes.
+        factory = RecorderFactory(db, payload_store=payload_store)
+        # Export-node registration is idempotent (elspeth-08350558e6): the node id
+        # is deterministic (``export:<sink>``), so a retry after a failed or lost
+        # publication response finds the row a prior attempt registered. Reuse it
+        # so the retry reaches SinkEffectCoordinator reconciliation of the durable
+        # effect instead of crashing on the nodes composite primary key. Fail
+        # closed if the registered provenance is not exactly what this attempt
+        # would register. A partial identity match would let a changed retry run
+        # under stale audit attribution.
         existing_node = factory.data_flow.get_node(sink.node_id, run_id)
         if existing_node is None:
+            if check_export_authority is not None:
+                check_export_authority()
             factory.data_flow.register_node(
                 coordination_token=coordination_token,
                 node_id=sink.node_id,
@@ -299,8 +320,12 @@ def export_landscape(
             target_config=dict(settings.sinks[sink_name].options),
             worker_id=worker_id,
             coordination_token=coordination_token,
+            check_export_authority=check_export_authority,
         )
-    finally:
+    except BaseException:
+        _close_failed_export_binding(prepared_binding)
+        raise
+    else:
         sink.close()
 
 
@@ -371,6 +396,7 @@ def resume_audit_export(
     audit_export_content_store: AuditExportContentStore,
     audit_export_content_store_resolver: AuditExportContentStoreResolver,
     worker_id: str,
+    payload_binding: PayloadBinding | None = None,
 ) -> None:
     """Resume audit-export recovery for a finalized run (elspeth-8fd1f415b9).
 
@@ -425,25 +451,37 @@ def resume_audit_export(
     # ADR-048 §4: an operator action that cannot take the seat must not write
     # the row. The export seat is a leader seat on a finalized run — no status
     # flip, refused while a live leader holds it — vacated after the export.
-    coordination_token = factory.run_coordination.acquire_export_leadership(
-        run_id=run_id,
-        worker_id=worker_id,
-        window_seconds=DEFAULT_RUN_LIVENESS_WINDOW_SECONDS,
-    )
+    from elspeth.contracts.errors import RunLeadershipLostError
+    from elspeth.engine.orchestrator.export_renewal import ExportAuthorityLost, ExportRenewal
+
+    renewal = ExportRenewal(db, factory.run_coordination)
+    coordination_token = None
     try:
-        _resume_audit_export_led(
-            db,
-            factory,
-            settings,
-            sink_factory,
-            payload_store=payload_store,
-            audit_export_content_store=audit_export_content_store,
-            audit_export_content_store_resolver=audit_export_content_store_resolver,
-            coordination_token=coordination_token,
-        )
+        with renewal.reserve():
+            coordination_token = factory.run_coordination.acquire_export_leadership(
+                run_id=run_id,
+                worker_id=worker_id,
+                window_seconds=DEFAULT_RUN_LIVENESS_WINDOW_SECONDS,
+                payload_binding=payload_binding,
+            )
+            renewal.activate(coordination_token)
+            _resume_audit_export_led(
+                db,
+                factory,
+                settings,
+                sink_factory,
+                payload_store=payload_store,
+                audit_export_content_store=audit_export_content_store,
+                audit_export_content_store_resolver=audit_export_content_store_resolver,
+                coordination_token=coordination_token,
+                check_export_authority=renewal.check,
+            )
+    except RunLeadershipLostError as exc:
+        raise ExportAuthorityLost() from exc
     finally:
-        with best_effort("Export seat release", run_id=run_id):
-            factory.run_coordination.release_seat(token=coordination_token)
+        if coordination_token is not None:
+            with best_effort("Export seat release", run_id=run_id):
+                factory.run_coordination.release_seat(token=coordination_token)
 
 
 def _resume_audit_export_led(
@@ -456,10 +494,14 @@ def _resume_audit_export_led(
     audit_export_content_store: AuditExportContentStore,
     audit_export_content_store_resolver: AuditExportContentStoreResolver,
     coordination_token: CoordinationToken,
+    check_export_authority: Callable[[], None],
 ) -> None:
     """The export-resume body, under the seat ``coordination_token`` proves."""
+    import elspeth.contracts.errors as contract_errors
     from elspeth.contracts import ExportStatus
+    from elspeth.contracts.errors import RunLeadershipLostError
     from elspeth.engine._best_effort import best_effort
+    from elspeth.engine.orchestrator.export_renewal import ExportAuthorityLost
 
     export_config = settings.landscape.export
     run_id = coordination_token.run_id
@@ -481,11 +523,18 @@ def _resume_audit_export_led(
             audit_export_content_store_resolver=audit_export_content_store_resolver,
             worker_id=coordination_token.worker_id,
             coordination_token=coordination_token,
+            check_export_authority=check_export_authority,
         )
+    except (RunLeadershipLostError, ExportAuthorityLost):
+        # The next checked leader reconciles a potentially partial publication.
+        raise
+    except contract_errors.TIER_1_ERRORS:
+        raise
     except Exception as export_error:
         from elspeth.engine.executors.sink_effects import SinkEffectLeaseHeld
 
         failure_recorded: bool | None = None
+        check_export_authority()
         with best_effort(
             "Export status FAILED recording on resume",
             run_id=run_id,
@@ -498,4 +547,5 @@ def _resume_audit_export_led(
         if failure_recorded is False and isinstance(export_error, SinkEffectLeaseHeld):
             return
         raise
+    check_export_authority()
     factory.run_lifecycle.set_export_status(ExportStatus.COMPLETED, coordination_token=coordination_token)

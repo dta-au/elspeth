@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import itertools
 import json
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from types import SimpleNamespace
@@ -21,6 +22,7 @@ from uuid import uuid4
 import pytest
 
 from elspeth.contracts import TokenInfo
+from elspeth.contracts.audit import NodeAttempt
 from elspeth.contracts.barrier_scalars import CoalescePendingScalars
 from elspeth.contracts.coalesce_enums import CoalescePolicy, MergeStrategy
 from elspeth.contracts.coordination import CoordinationToken
@@ -38,7 +40,7 @@ from elspeth.contracts.schema_contract import PipelineRow, SchemaContract
 from elspeth.contracts.types import NodeID
 from elspeth.core.config import CoalesceSettings
 from elspeth.core.landscape.data_flow_repository import DataFlowRepository
-from elspeth.core.landscape.execution_repository import ExecutionRepository
+from elspeth.core.landscape.execution_repository import ExecutionRepository, GroupRecord
 from elspeth.core.landscape.scheduler import BarrierRestoreReadModel
 from elspeth.core.landscape.scheduler_repository import TokenSchedulerRepository
 from elspeth.engine.clock import MockClock
@@ -1030,6 +1032,18 @@ class TestLateArrival:
         # Must NOT record the terminal token outcome itself anymore.
         assert data_flow.record_token_outcome_leader.call_count == 0
 
+    def test_a_row_that_was_taken_up_again_begins_its_claim_above_the_recorded_attempts(self):
+        executor, execution, _, _, _ = _make_executor()
+        executor.register_coalesce(_settings(), "node_1")
+        for branch_name, recorded in (("a", 2), ("b", 0), ("a", 3)):
+            token = replace(
+                _make_token(branch_name=branch_name, token_id=f"t{recorded}"), resume_attempt_offset=recorded, resume_checkpoint_id="cp-0"
+            )
+            executor.accept(token, "merge", coordination_token=_COORDINATION_TOKEN)
+        # The last one came after the merge, so its state is that of a late arrival.
+        attempts = [call.kwargs["attempt"] for call in execution.begin_node_state.call_args_list]
+        assert attempts == [NodeAttempt(number=number, claim_first=number) for number in (2, 0, 3)]
+
     def test_late_arrival_consumed_tokens(self):
         executor, _, _, _, _ = _make_executor()
         executor.register_coalesce(_settings(), "node_1")
@@ -1338,25 +1352,11 @@ class TestUnionMerge:
         executor.accept(t1, "merge", coordination_token=_COORDINATION_TOKEN)
         executor.accept(t2, "merge", coordination_token=_COORDINATION_TOKEN)
 
-        # Inspect complete_node_state calls: the routed group failure must have
-        # recorded a FAILED hold per arrived member, each carrying the collision
-        # record and the closed failure reason.
-        fail_calls = [call for call in execution.complete_node_state.call_args_list if call.kwargs.get("status") == NodeStateStatus.FAILED]
-        assert len(fail_calls) == 2, "expected one FAILED hold per arrived member on union_collision_policy=fail"
-        assert {call.kwargs["error"].failure_reason for call in fail_calls} == {"union_field_collision"}
-
-        metadata_calls = [
-            call
-            for call in fail_calls
-            if call.kwargs.get("context_after") is not None and call.kwargs["context_after"].union_field_collisions is not None
-        ]
-        assert metadata_calls, (
-            "expected fail-path audit record to carry union_field_collisions; "
-            "without this, the Landscape audit trail loses the branch provenance "
-            "that union_collision_policy=fail is specifically designed to preserve"
-        )
-
-        md = metadata_calls[0].kwargs["context_after"]
+        execution.complete_coalesce_failure.assert_called_once()
+        verdict = execution.complete_coalesce_failure.call_args.kwargs
+        assert [token_id for token_id, _state, _duration in verdict["member_holds"]] == ["t1", "t2"]
+        assert verdict["error"].failure_reason == "union_field_collision"
+        md = verdict["context_after"]
         assert md.union_field_collisions == {"shared": ("a", "b")}
         assert "union_field_collision_values" not in md.to_dict()
         # field_origins must also be present (last_wins default before the raise).
@@ -1386,7 +1386,7 @@ class TestUnionMerge:
         assert data_flow.record_token_outcome_leader.call_args_list == []
         assert {token.token_id for token in outcome.consumed_tokens} == {"t1", "t2"}
 
-    def test_merge_exception_cleanup_records_every_consumed_terminal_and_still_raises(self):
+    def test_merge_exception_cleanup_records_every_consumed_terminal_and_still_raises(self, monkeypatch: pytest.MonkeyPatch):
         """WS3 Task 6, Ruling 36: the merge-exception cleanup arm is the ONE
         direct-write site kept (crash-path cleanup ahead of a re-raise nothing
         catches). This pins BOTH halves in ONE test, as the ruling requires:
@@ -1402,7 +1402,7 @@ class TestUnionMerge:
             del args, kwargs
             raise RuntimeError("merge blew up")
 
-        executor._merge_data = fail_merge_data
+        monkeypatch.setattr("elspeth.engine.coalesce_executor._merge_data", fail_merge_data)
         t1 = _make_token(branch_name="a", token_id="t1", data={"x": 1})
         t2 = _make_token(branch_name="b", token_id="t2", data={"y": 2})
         executor.accept(t1, "merge", coordination_token=_COORDINATION_TOKEN)
@@ -1450,7 +1450,7 @@ class TestUnionMerge:
         # Key should be in completed set (rejects late arrivals)
         assert key in executor._completed_keys, "key should be marked completed to reject late arrivals"
 
-    def test_merge_audit_integrity_error_propagates_without_recording_failed(self):
+    def test_merge_audit_integrity_error_propagates_without_recording_failed(self, monkeypatch: pytest.MonkeyPatch):
         """An AuditIntegrityError raised during merge must re-raise WITHOUT writing
         any further audit records.
 
@@ -1470,7 +1470,7 @@ class TestUnionMerge:
             del args, kwargs
             raise AuditIntegrityError("audit DB unreadable mid-merge")
 
-        executor._merge_data = fail_merge_data
+        monkeypatch.setattr("elspeth.engine.coalesce_executor._merge_data", fail_merge_data)
 
         t1 = _make_token(branch_name="a", token_id="t1", data={"x": 1})
         t2 = _make_token(branch_name="b", token_id="t2", data={"y": 2})
@@ -2008,6 +2008,13 @@ class TestNotifyBranchLost:
         result = executor.notify_branch_lost("merge", "row_1", "a", "error_routed", coordination_token=_COORDINATION_TOKEN)
         assert result is None
 
+    def test_a_waiting_group_is_not_closed_and_costs_no_read(self):
+        executor, execution, *_ = _make_executor()
+        executor.register_coalesce(_settings(branches=["a", "b", "c"], policy="best_effort", timeout_seconds=60.0), "node_1")
+        assert executor.notify_branch_lost("merge", "row_1", "a", "error_routed", coordination_token=_COORDINATION_TOKEN) is None
+        assert executor.closed_by_failure("merge", "row_1") is False
+        assert execution.has_released_group_for_node.call_count == 0
+
     def test_first_policy_returns_none(self):
         executor, *_ = _make_executor()
         s = _settings(policy="first")
@@ -2540,9 +2547,9 @@ class TestFailPendingDetails:
         executor.accept(_make_token(branch_name="a", token_id="t1"), "merge", coordination_token=_COORDINATION_TOKEN)
         clock.advance(6.0)
         executor.check_timeouts("merge", coordination_token=_COORDINATION_TOKEN)
-        # Check that complete_node_state was called with FAILED
-        fail_calls = [c for c in execution.complete_node_state.call_args_list if c.kwargs.get("status") == NodeStateStatus.FAILED]
-        assert len(fail_calls) == 1
+        execution.complete_coalesce_failure.assert_called_once()
+        [(token_id, _state_id, duration)] = execution.complete_coalesce_failure.call_args.kwargs["member_holds"]
+        assert (token_id, duration) == ("t1", 6000)
 
     def test_failure_does_not_record_token_outcomes_itself(self):
         """Task 6, spec §6.1: _fail_pending's failure arm no longer writes the
@@ -2639,9 +2646,7 @@ class TestFailPendingDetails:
         executor.accept(_make_token(branch_name="a", token_id="t1"), "merge", coordination_token=_COORDINATION_TOKEN)
         clock.advance(6.0)
         executor.check_timeouts("merge", coordination_token=_COORDINATION_TOKEN)
-        # The error payload recorded via complete_node_state must have timeout_ms
-        fail_call = next(c for c in execution.complete_node_state.call_args_list if c.kwargs.get("status") == NodeStateStatus.FAILED)
-        error = fail_call.kwargs["error"]
+        error = execution.complete_coalesce_failure.call_args.kwargs["error"]
         assert error.timeout_ms == 5000
         assert error.failure_reason == "incomplete_branches"
 
@@ -2652,8 +2657,7 @@ class TestFailPendingDetails:
         executor.register_coalesce(s, "node_1")
         executor.accept(_make_token(branch_name="a", token_id="t1"), "merge", coordination_token=_COORDINATION_TOKEN)
         executor.flush_pending(coordination_token=_COORDINATION_TOKEN)
-        fail_call = next(c for c in execution.complete_node_state.call_args_list if c.kwargs.get("status") == NodeStateStatus.FAILED)
-        error = fail_call.kwargs["error"]
+        error = execution.complete_coalesce_failure.call_args.kwargs["error"]
         assert error.timeout_ms is None
         assert error.failure_reason == "incomplete_branches"
 
@@ -3358,6 +3362,46 @@ class TestRestoreFromJournal:
         assert outcome.held is False
         assert outcome.merged_token is not None
 
+    @pytest.mark.parametrize(("release_frame", "parent"), [(False, "parent"), (True, "other"), (True, "parent")])
+    def test_loss_only_restore_uses_only_the_group_whose_opener_was_escalated(
+        self, monkeypatch: pytest.MonkeyPatch, release_frame: bool, parent: str
+    ) -> None:
+        executor, execution, data_flow, *_ = _make_executor(max_completed_keys=1)
+        monkeypatch.setattr(_TokenManagerDouble, "is_release_group", lambda self, run_id, group_id: release_frame and group_id == "release")
+        executor.register_coalesce(_settings(branches=["a", "b", "c"], policy="best_effort", timeout_seconds=60), NodeID("co-1"))
+        outer = LineageFrame(kind=FrameKind.FORK, group_id="outer", member_key="left")
+        release = LineageFrame(kind=FrameKind.EXPAND, group_id="release", member_key="opener")
+        data_flow.load_lineage_paths.return_value = {"opener": (outer, release)}
+        execution.resolve_group_member_token.return_value = "opener"
+        execution.get_group_record.side_effect = lambda *, run_id, group_id: GroupRecord(
+            kind=FrameKind.FORK, opener_token_id="opener" if group_id == "closed" else "other", member_count=3, closes_group_id=None
+        )
+
+        def restore() -> None:
+            executor.restore_from_journal(
+                items=[],
+                scalars={("merge", group): CoalescePendingScalars(lost_branches={"a": "error_routed"}) for group in ("open", "closed")},
+                state_ids={},
+                attempt_offsets={},
+                resume_checkpoint_id="cp-0",
+                now=_JOURNAL_T0,
+                escalated_members={"opener": (parent, outer)},
+                closer_for_frame=lambda frame: "parent",
+            )
+
+        if not release_frame or parent != "parent":
+            with pytest.raises(AuditIntegrityError, match="Enclosing loss disagrees" if not release_frame else "wrong closer"):
+                restore()
+            assert executor.pending_group_keys() == ()
+            return
+        restore()
+        assert executor.pending_group_keys() == (("merge", "open"),)
+        executor.notify_branch_lost("merge", "closed", "b", "quarantined", coordination_token=_COORDINATION_TOKEN)
+        outcome = executor.accept(_make_token(fork_group_id="closed", branch_name="c"), "merge", coordination_token=_COORDINATION_TOKEN)
+        assert outcome.late_arrival and outcome.first_failure_evidence
+        assert outcome.failure_reason == "scope_group_failed"
+        assert not executor._failed_without_member_state
+
     def test_restore_from_journal_groups_items_per_pending_key(self) -> None:
         """Items group by (coalesce_name, fork_group_id) — keys restore independently."""
         executor, *_ = _make_executor()
@@ -3505,6 +3549,20 @@ class TestRestoreFromJournal:
         failed_outcome = executor.accept(late_failed, "merge", coordination_token=_COORDINATION_TOKEN)
         assert failed_outcome.held is False
         assert failed_outcome.failure_reason == "scope_group_failed"
+
+    @pytest.mark.parametrize("released", [True, False])
+    def test_a_loss_at_a_restored_closed_group_finds_how_the_group_closed(self, released: bool) -> None:
+        """The loss changes nothing, and the closure's flavor is read once from the audit record."""
+        executor, execution, *_ = _make_executor()
+        executor.register_coalesce(_settings(branches=["a", "b"]), NodeID("co-1"))
+        execution.get_completed_group_ids_for_nodes.return_value = {("co-1", "row_0")}
+        execution.has_released_group_for_node.return_value = released
+        executor.restore_from_journal(items=[], scalars={}, state_ids={}, attempt_offsets={}, resume_checkpoint_id="cp-0", now=_JOURNAL_T0)
+
+        assert executor.notify_branch_lost("merge", "row_0", "b", "error_routed", coordination_token=_COORDINATION_TOKEN) is None
+        assert executor.closed_by_failure("merge", "row_0") is not released
+        assert executor.closed_by_failure("merge", "row_0") is not released
+        assert execution.has_released_group_for_node.call_count == 1
 
     def test_restore_from_journal_keeps_completed_keys_bounded(self) -> None:
         """Restore seeds the FIFO cache through the bounded completion path."""
@@ -4491,8 +4549,7 @@ class TestSurvivorHoldCarriesCauseAndDispositionMeta40:
         executor.accept(_make_token(branch_name="a", token_id="t1"), "merge", coordination_token=_COORDINATION_TOKEN)
         clock.advance(6.0)
         executor.check_timeouts("merge", coordination_token=_COORDINATION_TOKEN)
-        fail_call = next(c for c in execution.complete_node_state.call_args_list if c.kwargs.get("status") == NodeStateStatus.FAILED)
-        error = fail_call.kwargs["error"]
+        error = execution.complete_coalesce_failure.call_args.kwargs["error"]
         assert error.failure_reason == "incomplete_branches"
         assert error.member_disposition == GroupSettlementReason.SCOPE_GROUP_FAILED.value
         assert error.to_dict()["member_disposition"] == "scope_group_failed"

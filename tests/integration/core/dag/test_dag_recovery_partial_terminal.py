@@ -37,7 +37,8 @@ def test_partial_terminal_sink_boundary_reopens_and_resumes_exact_survivor_once(
             ),
         ),
     )
-    assert result.interrupted.checkpoint_sequence == 3
+    # 0 at the start of the run, then one for the write of the three failing rows.
+    assert result.interrupted.checkpoint_sequence == 1
     assert len(result.interrupted.token_lineage) == 9
     assert len(result.interrupted.work) == 9
     assert result.interrupted.terminal_outcome_count == 6

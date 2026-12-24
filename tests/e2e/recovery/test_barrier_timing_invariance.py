@@ -19,21 +19,19 @@ T_b+timeout+ε — the fire-instant difference across the takeover is exactly
 zero under MockClock — and batch composition (the ``batch_members`` set) is
 identical in both frames.
 
-Construction: the unit-engine builders (real LandscapeDB, real scheduler
-journal, real run_coordination seat minted by ``begin_run``) with a REAL
-takeover image — the seat epoch is bumped under a usurper identity exactly
-like :func:`tests.e2e.recovery.harness._usurp_seat`, and the takeover
-processor binds the post-usurpation token.
+The unit-engine builders create the LandscapeDB, scheduler journal and
+leader seat. We expire that seat on the database clock and acquire it
+through the production takeover path before restoring the journal.
 """
 
 from __future__ import annotations
 
 from collections.abc import Callable
-from datetime import datetime, timedelta
+from datetime import datetime
 from typing import Any
 
 import pytest
-from sqlalchemy import select, update
+from sqlalchemy import select
 
 from elspeth.contracts import TokenInfo
 from elspeth.contracts.enums import FrameKind, TerminalPath, TriggerType
@@ -42,11 +40,11 @@ from elspeth.contracts.scheduler import TokenWorkStatus
 from elspeth.contracts.schema_contract import SchemaContract
 from elspeth.contracts.types import CoalesceName, NodeID
 from elspeth.core.config import CoalesceSettings
+from elspeth.core.dag.group_bindings import GroupBindingRegistry
 from elspeth.core.landscape import LandscapeDB
-from elspeth.core.landscape.database import begin_write
-from elspeth.core.landscape.database_clock import read_landscape_transaction_time
 from elspeth.core.landscape.factory import RecorderFactory
-from elspeth.core.landscape.schema import run_coordination_table, token_work_items_table
+from elspeth.core.landscape.run_coordination_repository import RunCoordinationRepository
+from elspeth.core.landscape.schema import token_work_items_table
 from elspeth.engine.clock import MockClock
 from elspeth.engine.coalesce_executor import CoalesceExecutor
 from elspeth.engine.processor import BarrierJournalRestoreContext, _LiveBarrierHold
@@ -54,8 +52,15 @@ from elspeth.engine.spans import SpanFactory
 from elspeth.engine.tokens import TokenManager
 from elspeth.testing import make_row
 from tests.fixtures.factories import make_context
+from tests.fixtures.group_bindings import registered_coalesce_binding
 from tests.fixtures.group_lineage import ensure_fork_group_record
-from tests.fixtures.landscape import DatabaseSecondRollover, age_barrier_hold, leader_token_for, on_fresh_database_second
+from tests.fixtures.landscape import (
+    DatabaseSecondRollover,
+    age_barrier_hold,
+    expire_leader_seat,
+    leader_token_for,
+    on_fresh_database_second,
+)
 from tests.unit.engine.test_adr030_slice3_intake import (
     AGG_NODE,
     _agg_processor,
@@ -100,24 +105,15 @@ def _assert_with_stable_database_second(scenario: Callable[[LandscapeDB, Recorde
                 return
 
 
-def _usurp_seat(db: LandscapeDB, run_id: str, clock: MockClock) -> None:
-    """The in-DB image of a takeover (harness ``_usurp_seat``): epoch bump
-    under a usurper identity. Expiry is kept live so the takeover processor's
-    ``leader_coordination_token`` binding reads a current seat."""
-    now = clock.now_utc()
-    with begin_write(db.engine) as conn:
-        conn.execute(
-            update(run_coordination_table)
-            .where(run_coordination_table.c.run_id == run_id)
-            .values(
-                leader_worker_id=USURPER,
-                leader_epoch=run_coordination_table.c.leader_epoch + 1,
-                # Live on the Landscape database clock (ADR-047), which is what
-                # the seat's liveness is judged against.
-                leader_heartbeat_expires_at=read_landscape_transaction_time(conn) + timedelta(seconds=300),
-                updated_at=now,
-            )
-        )
+def _usurp_seat(db: LandscapeDB, run_id: str) -> None:
+    """Register the successor's worker membership and seat without advancing the barrier clock."""
+    incumbent = leader_token_for(db, run_id)
+    expire_leader_seat(db, run_id)
+    successor = RunCoordinationRepository(db.engine).acquire_run_leadership(
+        run_id=run_id, worker_id=USURPER, window_seconds=300, entry_point="resume"
+    )
+    assert successor.leader_epoch == incumbent.leader_epoch + 1
+    assert leader_token_for(db, run_id) == successor
 
 
 def _restore_context() -> BarrierJournalRestoreContext:
@@ -223,7 +219,7 @@ class TestAggregationTimeoutInvariance:
         def take_over(_database_now: datetime) -> Any:
             for work_item_id in _blocked_work_item_ids(db):
                 age_barrier_hold(db.engine, work_item_id, seconds_ago=TIMEOUT_SECONDS - 0.5)
-            _usurp_seat(db, RUN_ID, clock)
+            _usurp_seat(db, RUN_ID)
             return _agg_processor(
                 factory,
                 trigger={"timeout_seconds": TIMEOUT_SECONDS},
@@ -271,10 +267,12 @@ class TestCoalesceTimeoutInvariance:
 
     def _assert_takeover_invariance(self, db: LandscapeDB, factory: RecorderFactory, clock: MockClock) -> None:
         executor_a = _real_coalesce_executor(factory, clock)
+        bindings = GroupBindingRegistry(bindings=(registered_coalesce_binding(executor_a, "merge", fork_gate="branch_fork"),))
         processor_a = _make_processor(
             factory,
             coalesce_executor=executor_a,
             coalesce_node_ids={CoalesceName("merge"): COALESCE_NODE},
+            group_bindings=bindings,
             node_step_map={COALESCE_NODE: 2},
             clock=clock,
         )
@@ -298,7 +296,8 @@ class TestCoalesceTimeoutInvariance:
         )
         # META-38: the crafted FORK group needs the group_records row a real
         # fork mints — the merge reads the written release fact for it.
-        ensure_fork_group_record(factory, run_id="test-run", group_id="fg-row-1", opener_token_id=token_a.token_id)
+        opener = factory.data_flow.create_token(token_a.row_id, coordination_token=processor_a._require_coordination_token())
+        ensure_fork_group_record(factory, run_id=RUN_ID, group_id="fg-row-1", opener_token_id=opener.token_id)
         processor_a._live_barrier_holds[token_a.token_id] = _LiveBarrierHold(
             token=token_a, barrier_key="merge", arrived_monotonic=mono_at_tb
         )
@@ -321,12 +320,13 @@ class TestCoalesceTimeoutInvariance:
         # and restore inside one whole SQLite second (see the aggregation twin).
         def take_over(_database_now: datetime) -> tuple[CoalesceExecutor, Any]:
             age_barrier_hold(db.engine, work_item_id, seconds_ago=TIMEOUT_SECONDS - 0.5)
-            _usurp_seat(db, RUN_ID, clock)
+            _usurp_seat(db, RUN_ID)
             executor = _real_coalesce_executor(factory, clock)
             processor = _make_processor(
                 factory,
                 coalesce_executor=executor,
                 coalesce_node_ids={CoalesceName("merge"): COALESCE_NODE},
+                group_bindings=GroupBindingRegistry(bindings=(registered_coalesce_binding(executor, "merge", fork_gate="branch_fork"),)),
                 node_step_map={COALESCE_NODE: 2},
                 clock=clock,
                 barrier_restore=_restore_context(),

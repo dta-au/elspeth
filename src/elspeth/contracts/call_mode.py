@@ -5,13 +5,18 @@ from __future__ import annotations
 from collections.abc import Mapping
 from contextlib import AbstractContextManager
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Protocol
+from typing import TYPE_CHECKING, Any, Protocol, final
 
 from elspeth.contracts.enums import CallStatus, CallType, RunMode
+from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.freeze import deep_freeze
+from elspeth.contracts.token_usage import UNKNOWN_TOKEN_USAGE, TokenUsage
 
 if TYPE_CHECKING:
     from elspeth.contracts import SourceProtocol
+    from elspeth.contracts.audit import NodeState
+    from elspeth.contracts.call_data import HTTPCallError
+    from elspeth.contracts.errors import LimiterWaitExceeded
 
 
 @dataclass(frozen=True, slots=True)
@@ -23,10 +28,15 @@ class ReplayCallEvidence:
     response_data: Mapping[str, Any] | None
     error_data: Mapping[str, Any] | None
     latency_ms: float | None
+    # The LLM call row retains these counters even when no response can be stored.
+    token_usage: TokenUsage = UNKNOWN_TOKEN_USAGE
+    limiter_wait_ms: float | None = field(default=None, kw_only=True)
 
     def __post_init__(self) -> None:
         if not self.source_call_id:
             raise ValueError("ReplayCallEvidence.source_call_id is required")
+        if type(self.token_usage) is not TokenUsage:
+            raise TypeError("ReplayCallEvidence.token_usage must be TokenUsage")
         object.__setattr__(self, "response_data", deep_freeze(self.response_data))
         object.__setattr__(self, "error_data", deep_freeze(self.error_data))
 
@@ -93,6 +103,27 @@ class ArchivedCallRequestEvidence:
         object.__setattr__(self, "request_data", deep_freeze(self.request_data))
 
 
+@final
+class SourceRequestNotSentError(AuditIntegrityError):
+    """The matched source row has no record of the request which the current row needs.
+
+    The source row may have failed before it sent that request. An adapter which
+    records such failures reads ``state`` and repeats the recorded failure.
+    ``recorded_calls`` counts the calls of the same type which the source row did
+    make. Without a handler, the missing record stops the run.
+
+    In verify, the adapter then repeats the live steps up to the recorded failure:
+    it looks the name up, and asks for a token only if the source row recorded that
+    it got none. It never sends the request, because there is no call to compare.
+    """
+
+    def __init__(self, message: str, *, mode: RunMode, state: NodeState, recorded_calls: int) -> None:
+        super().__init__(message)
+        self.mode = mode
+        self.state = state
+        self.recorded_calls = recorded_calls
+
+
 class CallModeSession(Protocol):
     """Per-run call lookup and durable comparison authority.
 
@@ -132,7 +163,11 @@ class CallModeSession(Protocol):
         current_state_id: str | None,
         current_operation_id: str | None,
     ) -> ReplaySSRFRequest:
-        """Recover a recorded DNS pin without doing current DNS resolution."""
+        """Recover a recorded DNS pin without doing current DNS resolution.
+
+        Raises SourceRequestNotSentError when the source row has no such request.
+        The adapter may then resolve the name in verify, as that error describes.
+        """
         ...
 
     def source_parent_identity(
@@ -143,6 +178,33 @@ class CallModeSession(Protocol):
         current_operation_id: str | None,
     ) -> SourceCallParentIdentity:
         """Bind current parent to one source parent before request matching."""
+        ...
+
+    def source_node_state(self, *, current_state_id: str) -> NodeState:
+        """Read the exact source row state, including a follower with no call."""
+        ...
+
+    def source_call_count(self, *, call_type: CallType, current_state_id: str) -> int:
+        """The number of calls of this type which the source row recorded."""
+        ...
+
+    def source_call_ids(self, *, call_type: CallType, current_state_id: str) -> tuple[str, ...]:
+        """The calls of this type which the same attempt of the source row made. They do not change, so read them once per attempt."""
+        ...
+
+    def source_call_repeated(self, source_call_id: str) -> bool:
+        """Whether this run has repeated the source call. A repeated call stays repeated."""
+        ...
+
+    def row_has_mismatch(self, *, current_state_id: str) -> bool:
+        """Whether verify has already found a difference in a call or the outcome of this row."""
+        ...
+
+    def record_row_mismatch(self, *, current_state_id: str) -> None:
+        """Count a verify row whose outcome differs without a call to compare.
+
+        The run goes on with the other rows, and assert_complete reports the mismatch.
+        """
         ...
 
     def archived_call_request(
@@ -199,7 +261,7 @@ class CallModeSession(Protocol):
         current_state_id: str | None,
         current_operation_id: str | None,
     ) -> str:
-        """Check a unique parent-local semantic request before nested transport."""
+        """Check a unique parent-local request, using recorded attempt order for LLM retries."""
         ...
 
     def preflight_verify_http_managed_identity(
@@ -209,7 +271,11 @@ class CallModeSession(Protocol):
         current_state_id: str | None,
         current_operation_id: str | None,
     ) -> ArchivedCallRequestEvidence:
-        """Require one archived MI HTTP request before DNS or token acquisition."""
+        """Require one archived MI HTTP request before DNS or token acquisition.
+
+        Raises SourceRequestNotSentError when the source row has no such request.
+        The adapter may then resolve the name or ask for a token, as that error describes.
+        """
         ...
 
     def preflight_verify_http_request(
@@ -219,7 +285,11 @@ class CallModeSession(Protocol):
         current_state_id: str | None,
         current_operation_id: str | None,
     ) -> ArchivedCallRequestEvidence:
-        """Require one exact archived HTTP request before current DNS resolution."""
+        """Require one exact archived HTTP request before current DNS resolution.
+
+        Raises SourceRequestNotSentError when the source row has no such request.
+        The adapter may then resolve the name, as that error describes.
+        """
         ...
 
     def admit_verify_http_managed_identity(
@@ -250,6 +320,7 @@ class CallModeSession(Protocol):
         current_operation_id: str,
         current_call_index: int,
         source_call_id: str,
+        refusal: LimiterWaitExceeded | HTTPCallError | None = None,
     ) -> str:
         """Bind the recorded source-load call to its pre-token identity."""
         ...
@@ -269,5 +340,5 @@ class CallModeSession(Protocol):
     ) -> VerificationDecision: ...
 
     def assert_complete(self) -> None:
-        """Refuse unmatched or unconsumed source calls and failed comparisons."""
+        """Refuse unmatched or unconsumed source calls, failed comparisons and row mismatches."""
         ...

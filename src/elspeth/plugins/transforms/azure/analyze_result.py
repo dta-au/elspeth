@@ -19,13 +19,16 @@ from dataclasses import dataclass
 from typing import Any
 from urllib.parse import urlparse
 
+import httpx
+
+from elspeth.contracts.malformed_response import CAUSE_TOKEN, MalformedResponseReason
 from elspeth.contracts.trust_boundary import observation_boundary, trust_boundary
 from elspeth.plugins.transforms.azure.errors import MalformedResponseError
 
 # Azure error codes and warning codes are bounded identifier tokens. Anything
 # else (prose, markup, a compromised response's payload) is not carried out of
 # the boundary: the token is either admitted whole or dropped.
-_TOKEN_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.\-]{0,127}")
+
 # A field ``type`` names its value key (``string`` -> ``valueString``).
 _FIELD_TYPE_PATTERN = re.compile(r"[a-z][A-Za-z]{0,63}")
 # Nesting bound for ``valueArray`` / ``valueObject`` recursion.
@@ -52,8 +55,8 @@ class PollOutcome:
 class MalformedPollBodyError(MalformedResponseError):
     """A poll body the service contract does not allow; ``error_type`` names the defect."""
 
-    def __init__(self, error_type: str) -> None:
-        super().__init__(error_type)
+    def __init__(self, error_type: str, *, reason: MalformedResponseReason) -> None:
+        super().__init__(error_type, reason=reason)
         self.error_type = error_type
 
 
@@ -66,7 +69,7 @@ class MalformedPollBodyError(MalformedResponseError):
 )
 def bounded_token(value: object) -> str | None:
     """Return ``value`` when it is a bounded identifier token, else None."""
-    if isinstance(value, str) and _TOKEN_PATTERN.fullmatch(value) is not None:
+    if isinstance(value, str) and CAUSE_TOKEN.fullmatch(value) is not None:
         return value
     return None
 
@@ -154,15 +157,15 @@ def parse_poll_body(
     status (``canceled``, ``skipped``), which says why there is no result.
     """
     if not isinstance(body, Mapping):
-        raise MalformedPollBodyError("unknown_status")
+        raise MalformedPollBodyError("unknown_status", reason=MalformedResponseReason.POLL_STATUS)
     status = body.get("status")
     if not isinstance(status, str) or status not in statuses:
-        raise MalformedPollBodyError("unknown_status")
+        raise MalformedPollBodyError("unknown_status", reason=MalformedResponseReason.POLL_STATUS)
     mapped = statuses[status]
     if mapped is AnalyzeStatus.SUCCEEDED:
         result = body.get(result_key)
         if not isinstance(result, Mapping):
-            raise MalformedPollBodyError(missing_result_error)
+            raise MalformedPollBodyError(missing_result_error, reason=MalformedResponseReason.POLL_RESULT)
         return PollOutcome(AnalyzeStatus.SUCCEEDED), result
     if mapped is AnalyzeStatus.RUNNING:
         return PollOutcome(AnalyzeStatus.RUNNING), None
@@ -186,7 +189,9 @@ def warning_codes(result: Mapping[str, Any]) -> list[str]:
     codes: list[str] = []
     for warning in warnings:
         if not isinstance(warning, Mapping):
-            raise MalformedResponseError(f"warnings entries must be objects, got {type(warning).__name__}")
+            raise MalformedResponseError(
+                f"warnings entries must be objects, got {type(warning).__name__}", reason=MalformedResponseReason.ANALYZE_RESULT
+            )
         code = bounded_token(warning.get("code"))
         codes.append(code if code is not None else "unknown")
     return codes
@@ -207,7 +212,7 @@ def facet_list(container: Mapping[str, Any], key: str) -> list[Any]:
     if value is None:
         return []
     if not isinstance(value, list):
-        raise MalformedResponseError(f"{key} must be a list, got {type(value).__name__}")
+        raise MalformedResponseError(f"{key} must be a list, got {type(value).__name__}", reason=MalformedResponseReason.ANALYZE_RESULT)
     return value
 
 
@@ -249,11 +254,13 @@ def flatten_fields(fields: object) -> dict[str, Any]:
 )
 def _flatten_field_map(fields: object, depth: int) -> dict[str, Any]:
     if not isinstance(fields, Mapping):
-        raise MalformedResponseError(f"fields must be an object, got {type(fields).__name__}")
+        raise MalformedResponseError(
+            f"fields must be an object, got {type(fields).__name__}", reason=MalformedResponseReason.ANALYZE_RESULT
+        )
     flattened: dict[str, Any] = {}
     for name, field in fields.items():
         if not isinstance(name, str):
-            raise MalformedResponseError("field names must be strings")
+            raise MalformedResponseError("field names must be strings", reason=MalformedResponseReason.ANALYZE_RESULT)
         flattened[name] = _flatten_field(field, depth)
     return flattened
 
@@ -272,19 +279,25 @@ def _flatten_field_map(fields: object, depth: int) -> dict[str, Any]:
 )
 def _flatten_field(field: object, depth: int) -> Any:
     if depth >= _MAX_FIELD_DEPTH:
-        raise MalformedResponseError(f"field values nest deeper than {_MAX_FIELD_DEPTH} levels")
+        raise MalformedResponseError(
+            f"field values nest deeper than {_MAX_FIELD_DEPTH} levels", reason=MalformedResponseReason.ANALYZE_RESULT
+        )
     if not isinstance(field, Mapping):
-        raise MalformedResponseError(f"a field must be an object, got {type(field).__name__}")
+        raise MalformedResponseError(
+            f"a field must be an object, got {type(field).__name__}", reason=MalformedResponseReason.ANALYZE_RESULT
+        )
     field_type = field.get("type")
     if not isinstance(field_type, str) or _FIELD_TYPE_PATTERN.fullmatch(field_type) is None:
-        raise MalformedResponseError("a field must carry a lowerCamelCase string type")
+        raise MalformedResponseError("a field must carry a lowerCamelCase string type", reason=MalformedResponseReason.ANALYZE_RESULT)
     value_key = f"value{field_type[0].upper()}{field_type[1:]}"
     if field_type == "array":
         items = field.get(value_key)
         if items is None:
             return []
         if not isinstance(items, list):
-            raise MalformedResponseError(f"valueArray must be a list, got {type(items).__name__}")
+            raise MalformedResponseError(
+                f"valueArray must be a list, got {type(items).__name__}", reason=MalformedResponseReason.ANALYZE_RESULT
+            )
         return [_flatten_field(item, depth + 1) for item in items]
     if field_type == "object":
         members = field.get(value_key)
@@ -312,7 +325,9 @@ def operation_location_host_matches(operation_url: str, endpoint: str) -> bool:
         parsed_ep_port = ep.port
         op_port = parsed_op_port if parsed_op_port is not None else 443
         ep_port = parsed_ep_port if parsed_ep_port is not None else 443
-    except ValueError:
+        # The poll sends this address. HTTPX refuses some that urlparse accepts.
+        httpx.URL(operation_url)
+    except (ValueError, httpx.InvalidURL):
         return False
     if op.scheme != "https" or not op.hostname:
         return False

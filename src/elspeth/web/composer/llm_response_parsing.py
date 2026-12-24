@@ -1,7 +1,7 @@
 """LiteLLM response-parsing helpers for the composer service.
 
 This module is the Tier 3 trust boundary between the composer service and
-the external LiteLLM response objects. Every public helper here treats its
+the external LiteLLM response objects. Response helpers here treat their
 input as untrusted external data: response shapes vary across providers,
 usage objects can be missing fields, and provider artefacts can be opaque
 SDK wrappers. The helpers:
@@ -34,9 +34,13 @@ import hashlib
 import math
 import re
 import time
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
+from dataclasses import replace
 from datetime import datetime, timedelta
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, TypedDict, cast
+
+from pydantic import JsonValue
 
 from elspeth.contracts.composer_llm_audit import (
     PROVIDER_SERVED_UNRECOGNISED,
@@ -47,8 +51,9 @@ from elspeth.contracts.composer_llm_audit import (
     ToolContractDialect,
     is_provider_served_name,
 )
+from elspeth.contracts.composer_messages import ComposerMessage, SystemMessage, UserMessage
 from elspeth.contracts.composer_provider_context import PrivateProviderContext
-from elspeth.contracts.credential_material import CONSERVATIVE_PATTERN_SPECS, find_credential_material
+from elspeth.contracts.credential_material import find_credential_material
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.provider_rejection import ReasonSource
 from elspeth.contracts.token_usage import TokenUsage
@@ -66,7 +71,8 @@ from elspeth.core.llm_pricing import (
 from elspeth.core.llm_pricing import (
     provider_cost_from_response as _provider_cost_from_response,
 )
-from elspeth.web.composer._compose_loop_carriers import _AdmittedLLMProviderMetadata
+from elspeth.web.composer._compose_loop_carriers import _AdmittedLLMProviderMetadata, _AdmittedThinkingArtifact
+from elspeth.web.composer._response_json import FrozenResponseJSON, parse_response_json
 from elspeth.web.composer.bounded_json import (
     PROVIDER_ARTIFACT_UNAVAILABLE,
     JsonBoundaryError,
@@ -177,10 +183,13 @@ _LLM_ERROR_HIGH_RISK_FIELD_PATTERNS: tuple[re.Pattern[str], ...] = (
 )
 
 
+type _NativeThinkingArtifact = list[dict[str, str]] | str | None
+
+
 class _ReasoningMetadata(TypedDict):
     reasoning_content: str | None
-    reasoning_details: Any | None
-    thinking_blocks: Any | None
+    reasoning_details: JsonValue
+    thinking_blocks: _NativeThinkingArtifact
 
 
 def token_usage_from_response(response: Any | None) -> TokenUsage:
@@ -479,10 +488,10 @@ def _normalize_provider_artifact(
     budget: JsonTraversalBudget,
     depth: int,
     active_container_ids: set[int],
-) -> Any:
+) -> JsonValue:
     label = "provider artifact"
     budget.check_depth(depth, label=label)
-    if value is None or type(value) in {bool, int}:
+    if value is None or type(value) is bool or type(value) is int:
         return value
     if type(value) is float:
         if not math.isfinite(value):
@@ -498,7 +507,7 @@ def _normalize_provider_artifact(
         budget.consume_items(len(value), label=label)
         active_container_ids.add(container_id)
         try:
-            normalized: dict[str, Any] = {}
+            normalized: dict[str, JsonValue] = {}
             for key, item in value.items():
                 if type(key) is not str:
                     raise JsonBoundaryError("provider artifact contains a non-string key")
@@ -549,7 +558,7 @@ def _normalize_provider_artifact(
         active_container_ids.remove(container_id)
 
 
-def _json_safe_provider_artifact(value: Any) -> Any:
+def _json_safe_provider_artifact(value: Any) -> JsonValue:
     try:
         return _normalize_provider_artifact(
             value,
@@ -565,7 +574,7 @@ def _json_safe_provider_artifact(value: Any) -> Any:
         return PROVIDER_ARTIFACT_UNAVAILABLE
 
 
-def _native_thinking_artifact(value: object) -> object:
+def _native_thinking_artifact(value: object) -> _NativeThinkingArtifact:
     """Keep complete native replay separate from bounded diagnostic artifacts."""
     if value is None:
         return None
@@ -573,6 +582,14 @@ def _native_thinking_artifact(value: object) -> object:
         return parse_native_thinking_blocks(value)
     except ComposerAdmissionRefused:
         return PROVIDER_ARTIFACT_UNAVAILABLE
+
+
+def _freeze_native_thinking_artifact(value: _NativeThinkingArtifact) -> _AdmittedThinkingArtifact:
+    match value:
+        case list():
+            return tuple(MappingProxyType(block.copy()) for block in value)
+        case _:
+            return value
 
 
 def _reasoning_metadata_from_response(response: Any | None) -> _ReasoningMetadata:
@@ -678,8 +695,8 @@ def admit_llm_provider_metadata(
         provider_cost_source=provider_cost_source,
         provider_request_id=provider_request_id,
         reasoning_content=reasoning_metadata["reasoning_content"],
-        reasoning_details=reasoning_metadata["reasoning_details"],
-        thinking_blocks=reasoning_metadata["thinking_blocks"],
+        reasoning_details=parse_response_json(reasoning_metadata["reasoning_details"], label="LLM reasoning_details"),
+        thinking_blocks=_freeze_native_thinking_artifact(reasoning_metadata["thinking_blocks"]),
         provider_served=_admit_provider_served(_captured_field(response_fields, "provider")),
     )
 
@@ -741,12 +758,8 @@ def _safe_llm_error_message(error_message: str | None) -> str | None:
     if not raw_message:
         return error_message
 
-    raw_finding = find_credential_material(raw_message, purpose="conservative")
-    redacted_message = raw_message
-    for name, pattern in CONSERVATIVE_PATTERN_SPECS:
-        redacted_message = pattern.sub(f"<redacted-sensitive:{name}>", redacted_message)
-    redacted_message = _LLM_ERROR_DOTTED_RE.sub(_redact_dotted_match, redacted_message)
-    redacted_message = _redact_sensitive_content(redacted_message, pii_shapes="email_ssn")
+    raw_finding = find_credential_material(raw_message)
+    redacted_message = _LLM_ERROR_DOTTED_RE.sub(_redact_dotted_match, _redact_sensitive_content(raw_message))
 
     if any(pattern.search(raw_message) for pattern in _LLM_ERROR_HIGH_RISK_FIELD_PATTERNS):
         return _append_llm_error_hash(_LLM_ERROR_REDACTED_DETAIL, raw_message=raw_message)
@@ -757,7 +770,7 @@ def _safe_llm_error_message(error_message: str | None) -> str | None:
     # The HTTP fallback also preserves the old policy of redacting any URL.
     if (
         (raw_finding is not None and raw_finding.category != "token_shape")
-        or find_credential_material(redacted_message, purpose="conservative") is not None
+        or find_credential_material(redacted_message) is not None
         or _LLM_ERROR_URL_RE.search(raw_message) is not None
     ):
         return _append_llm_error_hash(_LLM_ERROR_REDACTED_DETAIL, raw_message=raw_message)
@@ -830,12 +843,17 @@ def build_llm_call_record(
 ) -> ComposerLLMCall:
     from elspeth.web.composer.private_diagnostic_facts import capture_failure_facts
 
+    reasoning_details: JsonValue | FrozenResponseJSON
+    thinking_blocks: _NativeThinkingArtifact | _AdmittedThinkingArtifact
     if response_metadata is None:
         usage = token_usage_from_response(response)
         provider_cost, provider_cost_source = _provider_cost_from_response(
             response, pricing_model=pricing_model if pricing_model is not None else model_requested
         )
         reasoning_metadata = _reasoning_metadata_from_response(response)
+        reasoning_content = reasoning_metadata["reasoning_content"]
+        reasoning_details = reasoning_metadata["reasoning_details"]
+        thinking_blocks = reasoning_metadata["thinking_blocks"]
         model_returned = safe_response_model(response)
         finish_reason = _finish_reason_from_response(response)
         provider_request_id = _safe_provider_request_id(response)
@@ -844,11 +862,9 @@ def build_llm_call_record(
         usage = response_metadata.usage
         provider_cost = response_metadata.provider_cost
         provider_cost_source = response_metadata.provider_cost_source
-        reasoning_metadata = {
-            "reasoning_content": response_metadata.reasoning_content,
-            "reasoning_details": response_metadata.reasoning_details,
-            "thinking_blocks": response_metadata.thinking_blocks,
-        }
+        reasoning_content = response_metadata.reasoning_content
+        reasoning_details = response_metadata.reasoning_details
+        thinking_blocks = response_metadata.thinking_blocks
         model_returned = response_metadata.model_returned
         finish_reason = response_metadata.finish_reason
         provider_request_id = response_metadata.provider_request_id
@@ -856,9 +872,9 @@ def build_llm_call_record(
     scrub = require_no_credential_material_in_llm_metadata(
         content=None,
         tool_calls=(),
-        reasoning_content=reasoning_metadata["reasoning_content"],
-        reasoning_details=reasoning_metadata["reasoning_details"],
-        thinking_blocks=reasoning_metadata["thinking_blocks"],
+        reasoning_content=reasoning_content,
+        reasoning_details=reasoning_details,
+        thinking_blocks=thinking_blocks,
         model_returned=model_returned,
         provider_request_id=provider_request_id,
         finish_reason=finish_reason,
@@ -995,11 +1011,11 @@ def supports_anthropic_prompt_cache_markers(model: str | None) -> bool:
 
 
 def apply_anthropic_cache_markers(
-    messages: list[dict[str, Any]],
+    messages: Sequence[ComposerMessage],
     tools: list[dict[str, Any]] | None,
     *,
     mark_history_tail: bool = False,
-) -> tuple[list[dict[str, Any]], list[dict[str, Any]] | None]:
+) -> tuple[list[ComposerMessage], list[dict[str, Any]] | None]:
     """Return new messages/tools lists with Anthropic ``cache_control`` markers.
 
     Behavior (at most four breakpoints total — Anthropic's limit):
@@ -1034,42 +1050,21 @@ def apply_anthropic_cache_markers(
     # header contract is authored there next to the builders that emit it.
     from elspeth.web.composer.prompts import CATALOG_CONTEXT_PREFIX
 
-    new_messages: list[dict[str, Any]] = list(messages)
+    new_messages = list(messages)
     system_marked = False
     catalog_marked = False
     for index, message in enumerate(new_messages):
-        # ``messages`` is our outbound request payload built by
-        # ``build_messages()`` (prompts.py), not an external response object.
-        # Every message dict we construct carries a ``"role"`` key by
-        # contract; a missing role is a first-party bug, so access it
-        # directly and let ``KeyError`` surface it rather than masking it
-        # with ``.get()``. This is Tier-2 data we authored, not the Tier-3
-        # provider responses the rest of this module normalizes.
-        if not system_marked and message["role"] == "system":
-            new_messages[index] = {**message, "cache_control": {"type": "ephemeral"}}
+        if not system_marked and isinstance(message, SystemMessage):
+            new_messages[index] = replace(message, cache_control=True)
             system_marked = True
-        elif (
-            not catalog_marked
-            and message["role"] == "user"
-            # ``content`` is genuinely optional on a message we author (an
-            # assistant tool-call turn carries none), so its absence is a
-            # value fact, not the first-party bug a missing ``role`` would
-            # be. Presence is therefore asserted explicitly and the value
-            # then read in membership form, keeping the Tier-2 posture the
-            # ``role`` read above states.
-            and "content" in message
-            and type(message["content"]) is str
-            and message["content"].startswith(CATALOG_CONTEXT_PREFIX)
-        ):
-            new_messages[index] = {**message, "cache_control": {"type": "ephemeral"}}
+        elif not catalog_marked and isinstance(message, UserMessage) and message.content.startswith(CATALOG_CONTEXT_PREFIX):
+            new_messages[index] = replace(message, cache_control=True)
             catalog_marked = True
         if system_marked and catalog_marked:
             break
 
-    if mark_history_tail and new_messages:
-        last = new_messages[-1]
-        if "cache_control" not in last:
-            new_messages[-1] = {**last, "cache_control": {"type": "ephemeral"}}
+    if mark_history_tail and new_messages and not new_messages[-1].cache_control:
+        new_messages[-1] = replace(new_messages[-1], cache_control=True)
 
     new_tools: list[dict[str, Any]] | None = None
     if tools:

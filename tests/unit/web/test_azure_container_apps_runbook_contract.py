@@ -298,14 +298,14 @@ def test_epoch_gate_rejects_current_drift_and_historical_corruption(mutation: st
         original = _text(ACCEPTANCE_RUNBOOK)
         historical_statement = None
         if mutation == "current-session":
-            changed = original.replace(f"session epoch {SESSION_SCHEMA_EPOCH}", "session epoch 76", 1)
-            expected = "session epoch 76"
+            changed = original.replace(f"session epoch {SESSION_SCHEMA_EPOCH}", "session epoch 79", 1)
+            expected = "session epoch 79"
         elif mutation == "current-landscape":
             changed = original.replace(f"Landscape epoch {SQLITE_SCHEMA_EPOCH}", "Landscape epoch 48", 1)
             expected = "Landscape epoch 48"
         elif mutation == "json-session":
-            changed = original.replace(f'"session_epoch": {SESSION_SCHEMA_EPOCH}', '"session_epoch": 76', 1)
-            expected = '"session_epoch": 76'
+            changed = original.replace(f'"session_epoch": {SESSION_SCHEMA_EPOCH}', '"session_epoch": 79', 1)
+            expected = '"session_epoch": 79'
         else:
             changed = original.replace(f'"landscape_epoch": {SQLITE_SCHEMA_EPOCH}', '"landscape_epoch": 48', 1)
             expected = '"landscape_epoch": 48'

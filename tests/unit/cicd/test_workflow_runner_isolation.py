@@ -32,14 +32,29 @@ def _events(workflow: dict[str, Any]) -> dict[str, Any]:
     return events
 
 
-def _context(event: str, *, ref: str = "refs/heads/main", protected: bool = True, fork: bool = False) -> dict[str, Any]:
+def _context(
+    event: str,
+    *,
+    ref: str = "refs/heads/main",
+    protected: bool = True,
+    fork: bool = False,
+    head: str = "",
+    base: str = "",
+    action: str = "",
+    label: str = "",
+) -> dict[str, Any]:
     return {
         "github": {
             "event_name": event,
             "repository": "dta-au/elspeth",
+            "workflow": "CI",
             "ref": ref,
             "ref_protected": protected,
+            "head_ref": head,
+            "base_ref": base,
             "event": {
+                "action": action,
+                "label": {"name": label},
                 "repository": {"default_branch": "main"},
                 "pull_request": {"head": {"repo": {"full_name": "fork/elspeth" if fork else "dta-au/elspeth"}}},
                 "workflow_run": {
@@ -60,13 +75,17 @@ def _expression(expression: str, context: dict[str, Any]) -> Any:
     This evaluates actual condition/selector operands rather than searching for
     label strings. It is a test instrument, not a production authorization gate.
     """
-    expression = expression.strip().removeprefix("${{").removesuffix("}}").strip()
+    expression = expression.strip()
+    if expression.startswith("${{"):
+        assert expression.endswith("}}"), f"unresolved workflow expression: {expression!r}"
+        expression = expression[3:-2].strip()
+    assert "${{" not in expression, f"unresolved workflow expression: {expression!r}"
     expression = re.sub(
         r"'[^']*'|&&|\|\||!(?!=)",
         lambda match: {"&&": " and ", "||": " or ", "!": " not "}.get(match.group(), match.group()),
         expression,
     )
-    expression = expression.replace("needs.build-push", "needs['build-push']")
+    expression = re.sub(r"\bneeds\.([a-z0-9]+(?:-[a-z0-9]+)+)\b", r"needs['\1']", expression)
 
     def visit(node: ast.AST) -> Any:
         if isinstance(node, ast.Constant):
@@ -95,6 +114,10 @@ def _expression(expression: str, context: dict[str, Any]) -> Any:
         if isinstance(node, ast.Compare):
             assert len(node.ops) == len(node.comparators) == 1
             left, right = visit(node.left), visit(node.comparators[0])
+            if isinstance(left, str) and isinstance(right, str):
+                left, right = left.casefold(), right.casefold()
+            else:
+                assert type(left) is type(right), f"unsupported mixed-type comparison in {expression!r}"
             if isinstance(node.ops[0], ast.Eq):
                 return left == right
             assert isinstance(node.ops[0], ast.NotEq)
@@ -108,21 +131,65 @@ def _expression(expression: str, context: dict[str, Any]) -> Any:
             if node.func.id in {"always", "success"}:
                 assert not arguments
                 return True
+            if node.func.id == "cancelled":
+                assert not arguments
+                return context.get("cancelled", False)
             if node.func.id == "fromJSON":
                 return json.loads(*arguments)
             if node.func.id == "startsWith":
-                return arguments[0].startswith(arguments[1])
+                value, prefix = arguments
+                assert isinstance(value, str) and isinstance(prefix, str), f"unsupported mixed-type comparison in {expression!r}"
+                return value.casefold().startswith(prefix.casefold())
             assert node.func.id == "format", f"unresolved function: {node.func.id}"
             return arguments[0].format(*arguments[1:])
         raise AssertionError(f"unresolved syntax: {ast.dump(node)}")
 
-    return visit(ast.parse(f"({expression})", mode="eval").body)
+    value = visit(ast.parse(f"({expression})", mode="eval").body)
+    assert not isinstance(value, str) or "${{" not in value, f"unresolved workflow expression: {value!r}"
+    return value
+
+
+def _interpolate(template: str, context: dict[str, Any]) -> str:
+    rendered = re.sub(r"\$\{\{.*?\}\}", lambda match: str(_expression(match[0], context)), template, flags=re.DOTALL)
+    assert "${{" not in rendered, f"unresolved workflow expression: {rendered!r}"
+    return rendered
+
+
+@pytest.mark.parametrize(
+    ("expression", "expected"),
+    [
+        ("'MAIN' == 'main'", True),
+        ("'MAIN' != 'main'", False),
+        ("startsWith('Release/x', 'release/')", True),
+        ("startsWith('feature/x', 'release/')", False),
+        ("2 == 2", True),
+        ("2 != 3", True),
+    ],
+)
+def test_workflow_expression_compares_strings_case_insensitively(expression: str, expected: bool) -> None:
+    assert _expression(expression, {}) is expected
+
+
+@pytest.mark.parametrize(
+    "expression",
+    [
+        pytest.param("2 == '2'", id="equality"),
+        pytest.param("2 != '2'", id="inequality"),
+        pytest.param("true == 1", id="boolean-and-integer"),
+        pytest.param("startsWith(2, '2')", id="non-string-value"),
+        pytest.param("startsWith('2', 2)", id="non-string-prefix"),
+        pytest.param("startsWith(2, 2)", id="both-non-string"),
+    ],
+)
+def test_workflow_expression_rejects_unsupported_comparisons(expression: str) -> None:
+    with pytest.raises(AssertionError, match="unsupported mixed-type comparison"):
+        _expression(expression, {})
 
 
 def _runner(job: dict[str, Any], context: dict[str, Any]) -> list[str]:
     assert "uses" not in job, "reusable workflow runner policy must be resolved before admission"
     requested = job["runs-on"]
-    value = _expression(requested, context) if isinstance(requested, str) and requested.startswith("${{") else requested
+    value = _expression(requested, context) if isinstance(requested, str) and "${{" in requested else requested
     return [value] if isinstance(value, str) else value
 
 
@@ -155,7 +222,7 @@ def _assert_routing(workflows: dict[str, dict[str, Any]]) -> None:
                 if "uses" in job:
                     assert filename == "ci.yaml" and name == "landscape-proof", "unreviewed reusable workflow"
                     assert job["uses"] == "./.github/workflows/landscape-long-run.yml", "unreviewed reusable workflow"
-                    assert set(job) == {"name", "if", "uses"}, "unreviewed reusable workflow overrides"
+                    assert set(job) == {"name", "if", "needs", "uses"}, "unreviewed reusable workflow overrides"
                     target = workflows["landscape-long-run.yml"]
                     assert set(target["jobs"]) == {"proof"} and "uses" not in target["jobs"]["proof"]
                     assert _runner(target["jobs"]["proof"], context) == LOCAL, "reusable workflow runner isolation failed"
@@ -170,9 +237,7 @@ def _assert_active_inventory(workflows: dict[str, dict[str, Any]]) -> None:
     expected_pr_sources = {
         "ci.yaml",
         "codeql.yaml",
-        "composer-redaction-gate.yml",
         "enforce-allowlist-judge-gates.yaml",
-        "enforce-telemetry-backfill-trailer.yaml",
     }
     assert {filename for filename, workflow in workflows.items() if "pull_request" in _events(workflow)} == expected_pr_sources, (
         "active PR producer inventory differs from reviewed package"
@@ -180,8 +245,6 @@ def _assert_active_inventory(workflows: dict[str, dict[str, Any]]) -> None:
     required_contexts = {
         "CI Success": [("ci.yaml", "ci-success")],
         "CodeQL": [("codeql.yaml", None)],
-        "Check cohort-attribution trailers on PR commits": [("enforce-telemetry-backfill-trailer.yaml", "check")],
-        "redaction-gate": [("composer-redaction-gate.yml", "redaction-gate")],
     }
     measured: dict[str, list[tuple[str, str | None]]] = {name: [] for name in required_contexts}
     for filename, workflow in workflows.items():
@@ -367,7 +430,7 @@ def test_ci_uv_interpreter_matches_the_job_lane() -> None:
 
 
 def test_ci_uv_jobs_use_their_own_interpreter_never_a_managed_download() -> None:
-    # uv 0.10.2's managed CPython 3.13.12 and 3.14.3 builds lack os.pidfd_open,
+    # Some uv-managed CPython builds (3.13.12 and 3.14.3 among them) lack os.pidfd_open,
     # which the web process watchdog calls at startup, and uv prefers a cached
     # managed build over the job's own interpreter unless told otherwise.
     workflow = _workflows()["ci.yaml"]

@@ -10,15 +10,17 @@ from typing import Any
 from pydantic import Field, field_validator, model_validator
 
 from elspeth.contracts import Determinism
+from elspeth.contracts.batch_runtime import TimeBoundedCall
 from elspeth.contracts.contexts import LifecycleContext, TransformContext
 from elspeth.contracts.contract_propagation import narrow_contract_to_output
 from elspeth.contracts.errors import FrameworkBugError
 from elspeth.contracts.payload_store import IntegrityError, PayloadNotFoundError
-from elspeth.contracts.plugin_assistance import PluginAssistance
+from elspeth.contracts.plugin_assistance import ComposerHint, PluginAssistance
 from elspeth.contracts.schema import FieldDefinition, SchemaConfig
 from elspeth.contracts.schema_contract import PipelineRow
 from elspeth.plugins.infrastructure.base import BaseTransform
 from elspeth.plugins.infrastructure.config_base import TextEncoding, TransformDataConfig
+from elspeth.plugins.infrastructure.local_work import local_call_seconds
 from elspeth.plugins.infrastructure.results import TransformResult
 from elspeth.plugins.infrastructure.schema_factory import create_schema_from_config
 from elspeth.plugins.infrastructure.text_decoding import decoding_codec
@@ -201,7 +203,7 @@ def _build_blob_text_output_schema_config(schema_config: SchemaConfig, cfg: Blob
     )
 
 
-class BlobTextExpand(BaseTransform):
+class BlobTextExpand(BaseTransform, TimeBoundedCall):
     """Decode a text blob from the payload store and emit one row per line or chunk."""
 
     # blob_ref_field is the INPUT column (a payload-store content hash); the
@@ -210,7 +212,7 @@ class BlobTextExpand(BaseTransform):
     name = "blob_text_expand"
     determinism = Determinism.IO_READ
     plugin_version = "2.0.0"
-    source_file_hash: str | None = "sha256:b38f48478dbe8f43"
+    source_file_hash: str | None = "sha256:599f714f78890741"
     config_model = BlobTextExpandConfig
     usage_when_to_use: str = (
         "Use when each input row carries a payload-store reference to a plain-text blob and you need "
@@ -293,10 +295,22 @@ class BlobTextExpand(BaseTransform):
                 issue_code=None,
                 summary="Decode a payload-store text blob and emit one output row per line, preserving upstream fields.",
                 composer_hints=(
-                    "Use blob_text_expand after blob_fetch or another transform that emits a payload-store blob_ref.",
-                    "For text already sitting in a row field there is nothing to fetch: use line_explode instead.",
-                    "Decoding is strict — a blob that is not valid text under the configured encoding is quarantined, never repaired.",
-                    "index_field is the chunk's position in the blob, so it stays a true line number when skip_blank_lines drops rows.",
+                    ComposerHint(
+                        "Use blob_text_expand after blob_fetch or another transform that emits a payload-store blob_ref.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        "For text already sitting in a row field there is nothing to fetch: use line_explode instead.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        "Decoding is strict — a blob that is not valid text under the configured encoding is quarantined, never repaired.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        "index_field is the chunk's position in the blob, so it stays a true line number when skip_blank_lines drops rows.",
+                        requires_tools=frozenset(),
+                    ),
                 ),
             )
         return None
@@ -347,6 +361,10 @@ class BlobTextExpand(BaseTransform):
         if ctx.payload_store is None:
             raise FrameworkBugError("BlobTextExpand requires payload_store — orchestrator must configure it before on_start().")
         self._payload_store = ctx.payload_store
+
+    @property
+    def longest_call_seconds(self) -> float:
+        return local_call_seconds(input_bytes=self._max_blob_bytes, output_rows=self._max_output_rows)
 
     def process(self, row: PipelineRow, ctx: TransformContext) -> TransformResult:
         del ctx

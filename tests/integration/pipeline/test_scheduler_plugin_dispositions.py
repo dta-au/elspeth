@@ -315,7 +315,7 @@ def _assert_keyword_filter_evidence(evidence: _RunEvidence) -> None:
     _assert_scheduler_sink_terminalization(
         evidence,
         processing_node=transform,
-        expected_error_message=str(expected_reason),
+        expected_error_message=canonical_json(expected_reason),
     )
     _assert_divert_routing(evidence, state=state, expected_reason=expected_reason)
 

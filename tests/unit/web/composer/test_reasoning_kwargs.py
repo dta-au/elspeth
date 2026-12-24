@@ -120,3 +120,16 @@ def test_registry_advisory_states_the_hint_is_sent_and_a_refusal_will_fail_the_c
     assert "may be ignored" not in message
     assert "composer and advisor must be reasoning models" in message
     assert "'high'" in message
+
+
+@pytest.mark.parametrize("effort", ["low", "medium", "high"])
+def test_each_effort_is_forwarded(effort: str) -> None:
+    kwargs = {}
+    apply_reasoning_kwargs(kwargs, model="openai/gpt-5", effort=effort)
+    assert kwargs == {"reasoning_effort": effort}
+
+
+def test_unknown_effort_reports_the_ordered_vocabulary() -> None:
+    with pytest.raises(ValueError) as caught:
+        apply_reasoning_kwargs({}, model="openai/gpt-5", effort="unlisted")
+    assert "expected one of ('low', 'medium', 'high')" in str(caught.value)

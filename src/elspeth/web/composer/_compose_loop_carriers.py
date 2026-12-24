@@ -38,17 +38,26 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Literal
 
-from elspeth.contracts.composer_audit import ComposerToolInvocation, PrivateToolAuthoring, ToolArgumentErrorCategory
+from elspeth.contracts.composer_audit import (
+    ComposerArgErrorPayload,
+    ComposerToolInvocation,
+    PrivateToolAuthoring,
+    ToolArgumentErrorCategory,
+)
 from elspeth.contracts.composer_llm_audit import ComposerLLMProviderCostSource, ReasoningWithhold
 from elspeth.contracts.errors import AuditIntegrityError, FailedTurnMetadata
 from elspeth.contracts.freeze import freeze_fields
 from elspeth.contracts.token_usage import TokenUsage
+from elspeth.web.composer._response_json import FrozenResponseJSON
 from elspeth.web.composer.advisor_output import AdvisorAbandonmentResponse
+from elspeth.web.composer.graph_recovery import GraphRecoveryIntent
 from elspeth.web.composer.protocol import ComposerPluginCrashError, ComposerResult
 from elspeth.web.composer.provider_errors import ProviderRequestFailure
 from elspeth.web.composer.state import CompositionState, ValidationSummary
+from elspeth.web.composer.tool_offer import ToolOffer
 from elspeth.web.composer.tools._common import ToolResult
 from elspeth.web.credential_guard import CredentialMaterialRefused
 from elspeth.web.sessions._persist_payload import AuditOutcome, RedactedToolRow
@@ -58,6 +67,15 @@ if TYPE_CHECKING:
     from elspeth.web.composer.turn_effects import BlobDeliveryAttempt
 
 _ToolOutcomeResponse = ToolResult | Mapping[str, Any] | None
+type _AdmittedThinkingArtifact = tuple[MappingProxyType[str, str], ...] | str | None
+
+
+class UnusableModelResponse(ValueError):
+    """The model's response cannot be used as sent, and none of it ran.
+
+    The text is feedback for the model: it names the rule that was broken and
+    never repeats a submitted value.
+    """
 
 
 class _ToolBatchCancellationRequested(Exception):
@@ -106,22 +124,31 @@ class _AdmittedLLMProviderMetadata:
     provider_cost_source: ComposerLLMProviderCostSource
     provider_request_id: str | None
     reasoning_content: str | None
-    reasoning_details: Any | None
-    thinking_blocks: Any | None
+    reasoning_details: FrozenResponseJSON
+    thinking_blocks: _AdmittedThinkingArtifact
     provider_served: str | None
     reasoning_withholds: tuple[ReasoningWithhold, ...] = ()
 
     def __post_init__(self) -> None:
+        # A read-only view can still borrow a mutable backing mapping.
+        # Preserve detachment on construction and dataclasses.replace.
         freeze_fields(self, "reasoning_details", "thinking_blocks")
 
 
 @dataclass(frozen=True, slots=True)
 class _AdmittedLLMCompletion:
-    """Read-once, owned snapshot of one successful provider completion."""
+    """Read-once, owned snapshot of one successful provider completion.
+
+    ``offer`` is the tool list of the request this completion answers. The
+    provider gateway sets it from the list it sent; a completion without one
+    cannot have any of its tool calls dispatched.
+    """
 
     message: _AdmittedAssistantMessage
     tool_batch: _AdmittedToolBatch
     provider_metadata: _AdmittedLLMProviderMetadata
+    recovery_intent: GraphRecoveryIntent | None = None
+    offer: ToolOffer | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -196,19 +223,24 @@ class AdvisorArgumentRejection:
     error: str
     error_class: str
     category: ToolArgumentErrorCategory
+    code: str
 
     def __post_init__(self) -> None:
         if type(self.category) is not ToolArgumentErrorCategory:
             raise TypeError("AdvisorArgumentRejection.category must be a ToolArgumentErrorCategory")
+        if type(self.code) is not str or (self.category, self.code) not in (
+            (ToolArgumentErrorCategory.SCHEMA_SHAPE, "schema_validation"),
+            (ToolArgumentErrorCategory.SCHEMA_BOUND, "schema_validation"),
+            (ToolArgumentErrorCategory.MODEL_VALIDATION, "model_validation"),
+            (ToolArgumentErrorCategory.PROMPT_BUDGET, "prompt_budget"),
+        ):
+            raise ValueError("Advisor argument code must match its category")
 
-    def to_payload(self) -> dict[str, str]:
+    def to_payload(self) -> ComposerArgErrorPayload:
         """The ARG_ERROR tool message and audit payload for this rejection."""
-        return {
-            "status": "ARG_ERROR",
-            "error": self.error,
-            "error_class": self.error_class,
-            "error_category": self.category.value,
-        }
+        from elspeth.web.composer.tool_error_payloads import argument_refusal_body
+
+        return argument_refusal_body(code=self.code, error=self.error)
 
 
 @dataclass(frozen=True, slots=True)

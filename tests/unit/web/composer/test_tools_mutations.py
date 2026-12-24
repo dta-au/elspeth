@@ -12,8 +12,8 @@ from unittest.mock import MagicMock, patch
 from uuid import uuid4
 
 import pytest
-from pydantic import ValidationError as PydanticValidationError
 
+from elspeth.contracts.composer_audit import SchemaViolation, SchemaViolationCode
 from elspeth.contracts.enums import CreationModality
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.web.catalog.policy_view import PolicyCatalogView
@@ -27,6 +27,7 @@ from elspeth.web.dependencies import create_catalog_service
 from elspeth.web.interpretation_state import INTERPRETATION_REQUIREMENTS_KEY, PROMPT_SHIELD_USER_TERM, SOURCE_AUTHORING_KEY
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot, PluginId, PluginUnavailableReason
 from elspeth.web.plugin_policy.profiles import OperatorProfileRegistry, RuntimeWebPluginConfig
+from tests.helpers.composer_tool_calls import call_declared_tool
 from tests.unit.web.composer import test_set_source_from_blobs as plural_blob_tests
 from tests.unit.web.composer.test_set_source_from_blobs import _create_ready_blob
 from tests.unit.web.composer.test_tools import (
@@ -52,6 +53,222 @@ from tests.unit.web.composer.test_tools import (
 )
 
 harness = plural_blob_tests.harness
+
+
+def _duplicate_node_args() -> dict[str, Any]:
+    args = _valid_pipeline_args()
+    (first,) = args["nodes"]
+    args["nodes"] = [first | {"on_success": "next_rows"}, first | {"input": "next_rows"}]
+    return args
+
+
+def _duplicate_output_args() -> dict[str, Any]:
+    args = _valid_pipeline_args()
+    (main,) = args["outputs"]
+    args["outputs"].append(main | {"options": {**main["options"], "path": "/data/second.csv"}})
+    return args
+
+
+def _duplicate_edge_args() -> dict[str, Any]:
+    args = _valid_pipeline_args()
+    args["edges"].insert(0, {"id": "e1", "from_node": "t1", "to_node": "main", "edge_type": "on_success"})
+    return args
+
+
+def test_duplicate_node_id_is_refused_until_the_pipeline_is_restated() -> None:
+    catalog = _mock_catalog()
+    args = _duplicate_node_args()
+    original = execute_tool("set_pipeline", args, _empty_state(), catalog)
+    assert not original.success
+    assert original.updated_state == _empty_state()
+    assert any(entry.error_code == "duplicate_node_id" for entry in original.validation.errors)
+
+    first, second = args["nodes"]
+    renamed = second | {"id": "t2"}
+    rebuilt = execute_tool("set_pipeline", args | {"nodes": [first, renamed]}, original.updated_state, catalog)
+    assert rebuilt.success
+    assert rebuilt.validation.is_valid, rebuilt.validation.errors
+
+    removed = execute_tool("remove_node", {"id": "t1"}, rebuilt.updated_state, catalog)
+    assert removed.success
+    assert [node.id for node in removed.updated_state.nodes] == ["t2"]
+    restored_first = execute_tool("upsert_node", first, removed.updated_state, catalog)
+    assert restored_first.success
+    restored_second = execute_tool("upsert_node", renamed, restored_first.updated_state, catalog)
+    assert restored_second.success
+    restored_edge = execute_tool("upsert_edge", args["edges"][0], restored_second.updated_state, catalog)
+    assert restored_edge.success
+    assert restored_edge.validation.is_valid, restored_edge.validation.errors
+
+
+def test_duplicate_sink_name_is_refused_until_the_pipeline_is_restated() -> None:
+    catalog = _mock_catalog()
+    args = _duplicate_output_args()
+    original = execute_tool("set_pipeline", args, _empty_state(), catalog)
+    assert not original.success
+    assert original.updated_state == _empty_state()
+    assert any(entry.error_code == "duplicate_output_name" for entry in original.validation.errors)
+
+    first, second = args["outputs"]
+    renamed = second | {"sink_name": "secondary"}
+    rebuilt = execute_tool("set_pipeline", args | {"outputs": [first, renamed]}, original.updated_state, catalog)
+    assert rebuilt.success
+    assert rebuilt.validation.is_valid, rebuilt.validation.errors
+
+    removed = execute_tool("remove_output", {"sink_name": "main"}, rebuilt.updated_state, catalog)
+    assert removed.success
+    assert [output.name for output in removed.updated_state.outputs] == ["secondary"]
+    restored_first = execute_tool("set_output", first, removed.updated_state, catalog)
+    assert restored_first.success
+    restored_second = execute_tool("set_output", renamed, restored_first.updated_state, catalog)
+    assert restored_second.success
+    assert restored_second.validation.is_valid, restored_second.validation.errors
+
+
+def test_duplicate_edge_id_is_refused_until_the_pipeline_is_restated() -> None:
+    catalog = _mock_catalog()
+    args = _duplicate_edge_args()
+    original = execute_tool("set_pipeline", args, _empty_state(), catalog)
+    assert not original.success
+    assert original.updated_state == _empty_state()
+    assert any(entry.error_code == "duplicate_edge_id" for entry in original.validation.errors)
+
+    sink_edge, source_edge = args["edges"]
+    fixed_edges = [sink_edge | {"id": "sink_edge"}, source_edge]
+    rebuilt = execute_tool("set_pipeline", args | {"edges": fixed_edges}, original.updated_state, catalog)
+    assert rebuilt.success
+    assert rebuilt.validation.is_valid, rebuilt.validation.errors
+    assert rebuilt.updated_state.nodes[0].on_success == "main"
+    assert {edge.id for edge in rebuilt.updated_state.edges} == {"sink_edge", "e1"}
+    removed = execute_tool("remove_edge", {"id": "sink_edge"}, rebuilt.updated_state, catalog)
+    assert removed.success
+    assert [edge.id for edge in removed.updated_state.edges] == ["e1"]
+    assert removed.updated_state.nodes[0].on_success is None
+    assert any(entry.error_code == "transform_missing_on_success" for entry in removed.validation.errors)
+
+
+@pytest.mark.parametrize("field, value", [("from_node", "absent"), ("to_node", "absent"), ("id", " ")])
+def test_atomic_replacement_refuses_unusable_edges_and_preserves_a_real_draft(field: str, value: str) -> None:
+    catalog = _mock_catalog()
+    draft = execute_tool("set_pipeline", _valid_pipeline_args(), _empty_state(), catalog).updated_state
+    args = _valid_pipeline_args()
+    args["edges"][0][field] = value
+    result = execute_tool("set_pipeline", args, draft, catalog)
+    assert not result.success
+    assert result.updated_state == draft
+    assert ("edge_id_invalid" if field == "id" else "edge_unknown_node") in result.validation.errors[0].message
+
+
+def test_atomic_replacement_refuses_node_and_sink_sharing_an_identifier() -> None:
+    args = _valid_pipeline_args()
+    args["nodes"][0]["id"] = "main"
+    args["edges"][0]["to_node"] = "main"
+    result = execute_tool("set_pipeline", args, _empty_state(), _mock_catalog())
+    assert not result.success
+    assert result.updated_state == _empty_state()
+    (refusal,) = result.validation.errors
+    assert (refusal.error_code, refusal.rejected_component) == ("node_id_collides_with_source_or_sink", "node:main")
+    assert "The name 'main' is used by a node of type transform and an output." in refusal.message
+
+
+def _clash_args(clash: str) -> dict[str, Any]:
+    args = _valid_pipeline_args()
+    node, sink, edge = args["nodes"][0], args["outputs"][0], args["edges"][0]
+    if clash == "node":
+        args["nodes"].append(dict(node))
+    elif clash == "output":
+        args["outputs"].append(dict(sink))
+    elif clash == "edge":
+        args["edges"].append(dict(edge))
+    else:
+        args["sources"] = {sink["sink_name"]: args.pop("source")}
+        edge["from_node"] = sink["sink_name"]
+    return args
+
+
+@pytest.mark.parametrize(
+    ("clash", "code", "component", "named"),
+    [
+        ("node", "duplicate_node_id", "node:t1", "More than one node has the ID 't1'"),
+        ("output", "duplicate_output_name", "output:main", "More than one output has the name 'main'"),
+        ("edge", "duplicate_edge_id", "edge:e1", "More than one edge has the ID 'e1'"),
+        ("source-and-output", "checkpoint_ineligible", "source:main", "The name 'main' is used by a source and an output."),
+    ],
+)
+def test_atomic_replacement_names_the_repeated_component(clash: str, code: str, component: str, named: str) -> None:
+    result = execute_tool("set_pipeline", _clash_args(clash), _empty_state(), _mock_catalog())
+    assert not result.success
+    assert result.updated_state == _empty_state()
+    (refusal,) = result.validation.errors
+    assert (refusal.error_code, refusal.rejected_component) == (code, component)
+    assert named in refusal.message
+
+
+def test_atomic_replacement_reports_every_clash_and_the_remaining_reason_at_once() -> None:
+    args = _valid_pipeline_args()
+    args["nodes"].append(dict(args["nodes"][0]))
+    args["edges"][0]["to_node"] = "absent"
+    args["edges"].append(args["edges"][0] | {"id": " ", "to_node": "t1"})
+    result = execute_tool("set_pipeline", args, _empty_state(), _mock_catalog())
+    assert not result.success
+    assert [(entry.error_code, entry.rejected_component) for entry in result.validation.errors] == [
+        ("duplicate_node_id", "node:t1"),
+        ("edge_unknown_node", "edge:e1"),
+        ("checkpoint_ineligible", None),
+    ]
+    assert "(edge_id_invalid)" in result.validation.errors[2].message
+
+
+def _unreachable_input_args() -> dict[str, Any]:
+    args = _valid_pipeline_args()
+    upstream = args["nodes"][0]
+    args["nodes"].append(upstream | {"id": "t2", "input": "next_rows"})
+    return args
+
+
+def test_normal_processing_input_uses_on_success_instead_of_on_error() -> None:
+    catalog = _mock_catalog()
+    args = _unreachable_input_args()
+    original = execute_tool("set_pipeline", args, _empty_state(), catalog)
+    assert any(entry.error_code == "node_input_not_reachable" for entry in original.validation.errors)
+    upstream, downstream = args["nodes"]
+
+    error_route = execute_tool("upsert_node", upstream | {"on_error": "next_rows"}, original.updated_state, catalog)
+    assert any(entry.error_code == "transform_on_error_unknown_sink" for entry in error_route.validation.errors)
+
+    repaired = execute_tool("upsert_node", upstream | {"on_success": downstream["input"]}, original.updated_state, catalog)
+    assert repaired.success
+    assert repaired.validation.is_valid, repaired.validation.errors
+
+
+def _duplicate_annotator_args() -> dict[str, Any]:
+    node = _valid_pipeline_args()["nodes"][0]
+    return node | {
+        "plugin": "batch_duplicate_annotator",
+        "options": {
+            "schema": {"mode": "observed"},
+            "rules": [{"name": "repeated_text", "cells": [{"field": "first"}, {"field": "second"}]}],
+        },
+    }
+
+
+@pytest.mark.parametrize("eof_options", [{}, {"trigger": {}}], ids=["omitted", "empty"])
+def test_batch_duplicate_annotator_as_aggregation_requires_eof_only_trigger(eof_options: dict[str, Any]) -> None:
+    catalog = create_catalog_service()
+    state = _empty_state()
+    arguments = _duplicate_annotator_args() | {"node_type": "aggregation"}
+
+    counted = execute_tool("upsert_node", arguments | {"trigger": {"count": 2}}, state, catalog)
+    assert not counted.success
+    assert counted.updated_state is state
+    refusal = next(entry for entry in counted.validation.errors if entry.error_code == "batch_transform_misplaced")
+    assert "EOF-only trigger" in refusal.message
+
+    eof = execute_tool("upsert_node", arguments | eof_options, state, catalog)
+    assert eof.success, eof.validation.errors
+    (admitted,) = eof.updated_state.nodes
+    assert (admitted.id, admitted.node_type, admitted.plugin) == (arguments["id"], "aggregation", "batch_duplicate_annotator")
+    assert all(entry.error_code != "batch_transform_misplaced" for entry in eof.validation.errors)
 
 
 class TestAwsS3EndpointUrlComposerPolicy:
@@ -185,7 +402,7 @@ class TestAwsS3EndpointUrlComposerPolicy:
         mock_resolve.assert_not_called()
 
     def test_aws_s3_set_source_from_blob_rejects_resolved_endpoint_url_without_mutating_state(self) -> None:
-        from elspeth.web.composer.tools.sources import _execute_set_source_from_blob, _ResolvedSourceBlob
+        from elspeth.web.composer.tools.sources import _ResolvedSourceBlob
 
         state = _empty_state()
         resolved = _ResolvedSourceBlob(
@@ -202,7 +419,8 @@ class TestAwsS3EndpointUrlComposerPolicy:
         )
 
         with patch("elspeth.web.composer.tools.sources._resolve_source_blob", return_value=resolved):
-            result = _execute_set_source_from_blob(
+            result = call_declared_tool(
+                "set_source_from_blob",
                 {"blob_id": str(uuid4()), "on_success": "main", "on_validation_failure": "discard", "options": {}},
                 state,
                 _trained_tool_context(),
@@ -447,7 +665,6 @@ class TestAwsS3SourceComposerPolicy:
         assert "attacker-bucket" not in repr(result.data)
 
     def test_set_source_from_blob_rejects_aws_s3_for_web_authored_session_without_mutating_state(self, harness) -> None:
-        from elspeth.web.composer.tools.sources import _execute_set_source_from_blob
 
         state = _empty_state()
         engine, _, session_id = harness
@@ -459,7 +676,8 @@ class TestAwsS3SourceComposerPolicy:
             PluginUnavailableReason.PROFILE_UNAVAILABLE,
         )
 
-        result = _execute_set_source_from_blob(
+        result = call_declared_tool(
+            "set_source_from_blob",
             {
                 "blob_id": blob_id,
                 "plugin": "aws_s3",
@@ -480,13 +698,13 @@ class TestAwsS3SourceComposerPolicy:
 
     def test_set_source_from_blob_trained_operator_still_requires_supported_source_options(self, harness) -> None:
         """Policy admission does not make a local blob an AWS object binding."""
-        from elspeth.web.composer.tools.sources import _execute_set_source_from_blob
 
         state = _empty_state()
         engine, _, session_id = harness
         blob_id = _create_ready_blob(harness, content=b'{"a":1}\n', filename="input.jsonl", mime_type="application/jsonl")
 
-        result = _execute_set_source_from_blob(
+        result = call_declared_tool(
+            "set_source_from_blob",
             {
                 "blob_id": blob_id,
                 "plugin": "aws_s3",
@@ -2271,23 +2489,26 @@ class TestSetMetadata:
 
 class TestLegacyMutationArgumentGuards:
     @pytest.mark.parametrize(
-        ("tool_name", "arguments"),
+        ("tool_name", "missing"),
         [
-            ("upsert_node", {}),
-            ("upsert_edge", {}),
-            ("remove_node", {}),
-            ("remove_edge", {}),
-            ("set_output", {}),
-            ("remove_output", {}),
+            ("upsert_node", ("id", "node_type", "input")),
+            ("upsert_edge", ("id", "from_node", "to_node", "edge_type")),
+            ("remove_node", ("id",)),
+            ("remove_edge", ("id",)),
+            ("set_output", ("sink_name", "plugin", "options")),
+            ("remove_output", ("sink_name",)),
         ],
     )
-    def test_missing_required_fields_raise_tool_argument_error(self, tool_name: str, arguments: dict[str, Any]) -> None:
+    def test_missing_required_fields_raise_tool_argument_error(self, tool_name: str, missing: tuple[str, ...]) -> None:
         from elspeth.web.composer.protocol import ToolArgumentError
 
+        state = _empty_state()
         with pytest.raises(ToolArgumentError) as exc_info:
-            execute_tool(tool_name, arguments, _empty_state(), _mock_catalog())
+            execute_tool(tool_name, {}, state, _mock_catalog())
 
-        assert isinstance(exc_info.value.__cause__, PydanticValidationError)
+        assert exc_info.value.code == "schema_validation"
+        assert exc_info.value.schema_violations == tuple(SchemaViolation((field,), SchemaViolationCode.MISSING) for field in missing)
+        assert state == _empty_state()
 
     def test_upsert_node_rejects_unknown_node_type_before_state_mutation(self) -> None:
         from elspeth.web.composer.protocol import ToolArgumentError
@@ -2300,7 +2521,8 @@ class TestLegacyMutationArgumentGuards:
                 _mock_catalog(),
             )
 
-        assert isinstance(exc_info.value.__cause__, PydanticValidationError)
+        assert exc_info.value.code == "schema_validation"
+        assert exc_info.value.schema_violations == (SchemaViolation(("node_type",), SchemaViolationCode.INVALID_CHOICE),)
 
     def test_upsert_node_rejects_non_object_options_as_argument_error(self) -> None:
         # Pins the control that makes NodeSpec.options' declared
@@ -2320,7 +2542,8 @@ class TestLegacyMutationArgumentGuards:
                 _mock_catalog(),
             )
 
-        assert isinstance(exc_info.value.__cause__, PydanticValidationError)
+        assert exc_info.value.code == "schema_validation"
+        assert exc_info.value.schema_violations == (SchemaViolation(("options",), SchemaViolationCode.INVALID_TYPE),)
 
     def test_upsert_gate_rejects_non_string_condition_as_argument_error(self) -> None:
         from elspeth.web.composer.protocol import ToolArgumentError
@@ -2333,7 +2556,8 @@ class TestLegacyMutationArgumentGuards:
                 _mock_catalog(),
             )
 
-        assert isinstance(exc_info.value.__cause__, PydanticValidationError)
+        assert exc_info.value.code == "schema_validation"
+        assert exc_info.value.schema_violations == (SchemaViolation(("condition",), SchemaViolationCode.INVALID_TYPE),)
 
     def test_upsert_gate_rejects_empty_on_error_before_state_mutation(self) -> None:
         from elspeth.web.composer.protocol import ToolArgumentError
@@ -2354,7 +2578,8 @@ class TestLegacyMutationArgumentGuards:
                 _mock_catalog(),
             )
 
-        assert isinstance(exc_info.value.__cause__, PydanticValidationError)
+        assert exc_info.value.code == "schema_validation"
+        assert exc_info.value.schema_violations == (SchemaViolation(("on_error",), SchemaViolationCode.OUT_OF_BOUNDS),)
         assert state.nodes == ()
 
 
@@ -4277,6 +4502,39 @@ class TestServiceMissingArgToolArgumentError:
 
 
 class TestClearSource:
+    def test_named_source_removal_lists_every_edge_before_retry(self) -> None:
+        catalog = _mock_catalog()
+        state = execute_tool("set_pipeline", _valid_pipeline_args(), _empty_state(), catalog).updated_state
+        state = state.with_named_source("second", SourceSpec("csv", "second_rows", {}, "discard"))
+        state = state.with_edge(EdgeSpec("left-branch", "second", "t1", "on_success", None))
+        state = state.with_edge(EdgeSpec("right-branch", "second", "main", "on_success", None))
+        refused = execute_tool("clear_source", {"source_name": "second"}, state, catalog)
+        assert not refused.success
+        assert refused.updated_state == state
+        refusal = refused.validation.errors[0]
+        assert refusal.error_code == "source_still_referenced"
+        assert "left-branch" in refusal.message and "right-branch" in refusal.message
+        assert "e1" not in refusal.message
+        assert "upsert_edge" in refusal.message and "remove_edge" in refusal.message
+        first = execute_tool("remove_edge", {"id": "left-branch"}, state, catalog)
+        second = execute_tool("remove_edge", {"id": "right-branch"}, first.updated_state, catalog)
+        retried = execute_tool("clear_source", {"source_name": "second"}, second.updated_state, catalog)
+        assert retried.success
+        assert set(retried.updated_state.sources) == {"source"}
+        assert [edge.id for edge in retried.updated_state.edges] == ["e1"]
+
+    def test_default_source_removal_keeps_the_edge_and_allows_reconfiguration(self) -> None:
+        catalog = _mock_catalog()
+        args = _valid_pipeline_args()
+        saved = execute_tool("set_pipeline", args, _empty_state(), catalog).updated_state
+        cleared = execute_tool("clear_source", {}, saved, catalog)
+        assert cleared.success and not cleared.updated_state.sources
+        assert cleared.updated_state.edges == saved.edges
+        assert "no_source_configured" in {entry.error_code for entry in cleared.validation.errors}
+        repaired = execute_tool("set_source", args["source"], cleared.updated_state, catalog)
+        assert repaired.success and repaired.validation.is_valid
+        assert repaired.updated_state.edges == saved.edges
+
     def test_clear_source_removes_source(self) -> None:
         state = _empty_state()
         catalog = _mock_catalog()

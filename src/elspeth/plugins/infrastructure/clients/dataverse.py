@@ -26,16 +26,24 @@ import httpx
 import structlog
 from pydantic import BaseModel, Field, model_validator
 
+from elspeth.contracts.call_data import HTTPCallError
+from elspeth.contracts.errors import LimiterWaitExceeded
 from elspeth.contracts.freeze import freeze_fields
+from elspeth.contracts.http_header_values import InvalidHTTPHeaderValue, reject_http_header, require_bearer_token
 from elspeth.contracts.json_parser import parse_json_strict
+from elspeth.contracts.malformed_response import MalformedResponseError, ResponseRefusedError
+from elspeth.contracts.sink_effect_timing import record_member_call_timing
 from elspeth.core.security.web import NetworkError, SSRFBlockedError, SSRFSafeRequest, validate_url_for_ssrf
 from elspeth.core.url_validation import validate_credential_safe_https_url
+from elspeth.plugins.infrastructure.clients.base import CallTiming, acquire_rate_limit
 from elspeth.plugins.infrastructure.clients.deadline import deadline_bound_client, http_deadline_scope
 from elspeth.plugins.infrastructure.clients.fingerprinting import (
     filter_response_headers,
     fingerprint_headers,
     fingerprint_url,
+    safe_http_error_text,
 )
+from elspeth.plugins.infrastructure.clients.response_text import decode_response_text, has_no_content
 
 if TYPE_CHECKING:
     from typing import Self
@@ -85,6 +93,11 @@ _FETCHXML_PAGING_ANNOTATIONS = (
 )
 
 
+def dataverse_request_headers() -> dict[str, str]:
+    """Headers known before acquiring a permit or an access token."""
+    return {"Accept": "application/json", "OData-MaxVersion": "4.0", "OData-Version": "4.0"}
+
+
 def _include_annotations_headers(annotations: tuple[str, ...]) -> dict[str, str]:
     """Build the one Prefer header asking Dataverse for these instance annotations.
 
@@ -126,6 +139,7 @@ class DataverseClientError(Exception):
         retryable: bool,
         status_code: int | None = None,
         latency_ms: float | None = None,
+        limiter_wait_ms: float | None = None,
         error_category: str = "protocol_error",
         request_url: str | None = None,
         request_headers: dict[str, str] | None = None,
@@ -136,11 +150,48 @@ class DataverseClientError(Exception):
         self.retryable = retryable
         self.status_code = status_code
         self.latency_ms = latency_ms
+        self.limiter_wait_ms = limiter_wait_ms
         self.error_category = error_category
         self.request_url = request_url
         self.request_headers = request_headers
         self.retry_after = retry_after
         self.throttle_waits = throttle_waits
+
+
+class DataverseLimiterRefusal(DataverseClientError):
+    """Carry the unsent request and its wait to the plugin that owns the audit."""
+
+    def __init__(
+        self, refusal: LimiterWaitExceeded, *, url: str, extra_headers: dict[str, str] | None, limiter_wait_ms: float | None
+    ) -> None:
+        super().__init__(
+            str(refusal),
+            retryable=False,
+            error_category="limiter_wait_exceeded",
+            limiter_wait_ms=limiter_wait_ms,
+            request_url=url,
+            request_headers=fingerprint_headers({**dataverse_request_headers(), **(extra_headers or {})}),
+        )
+        self.refusal = refusal
+
+
+class DataverseNotConnected(DataverseClientError):
+    """No connection was made or handed out, so no part of the request left."""
+
+
+class DataverseHeaderRefusal(DataverseClientError):
+    """A local header check stopped the request before transport."""
+
+    def __init__(self, *, url: str, request_headers: dict[str, str], limiter_wait_ms: float | None) -> None:
+        self.refusal = HTTPCallError.invalid_header()
+        super().__init__(
+            self.refusal.message,
+            retryable=False,
+            error_category=self.refusal.type,
+            limiter_wait_ms=limiter_wait_ms,
+            request_url=url,
+            request_headers=request_headers,
+        )
 
 
 # Throttling statuses the client waits out in place (service-protection 429
@@ -154,8 +205,7 @@ _THROTTLE_INITIAL_BACKOFF_SECONDS = 1.0
 DEFAULT_THROTTLE_WAIT_BUDGET_SECONDS = 300.0
 
 # Total wall-clock deadline from dispatch for one Dataverse request (DNS,
-# connect, TLS, send, headers, body). Rate-limiter waits are separately
-# bounded by the same number of seconds. Dataverse refuses redirects.
+# connect, TLS, send, headers, body). The registry owns the limiter wait cap.
 DATAVERSE_REQUEST_TIMEOUT_SECONDS = 30.0
 
 
@@ -205,13 +255,54 @@ class DataversePageResponse:
     more_records: bool | None  # True/False if Dataverse stated it; None if field absent
     # Seconds waited on throttled (429/503) responses before this response.
     throttle_waits: tuple[float, ...] = ()
+    limiter_wait_ms: float | None = None
+    # A non-Unicode cookie on an explicitly final page cannot be reproduced.
+    # Keep that distinct from a response that never included a cookie.
+    omitted_terminal_cookie: bool = False
 
     def __post_init__(self) -> None:
+        if self.omitted_terminal_cookie and (
+            self.more_records is not False or self.paging_cookie is not None or self.next_link is not None
+        ):
+            raise ValueError("Only a final page without a continuation may omit a received cookie")
         if self.next_link is not None and self.paging_cookie is not None:
             raise ValueError(
                 "next_link and paging_cookie are mutually exclusive — OData queries use next_link, FetchXML queries use paging_cookie"
             )
-        freeze_fields(self, "rows", "headers", "request_headers")
+        # A decoded JSON array can be deeper than the immutable page can
+        # represent. Preserve the physical request for the error recorder.
+        try:
+            freeze_fields(self, "rows", "headers", "request_headers")
+        except RecursionError:
+            raise self._protocol_error("Dataverse page nesting is too deep. Reduce nested fields in the query.") from None
+
+    def _protocol_error(self, message: str) -> DataverseClientError:
+        return DataverseClientError(
+            message,
+            retryable=False,
+            error_category="protocol_violation",
+            status_code=self.status_code,
+            latency_ms=self.latency_ms,
+            limiter_wait_ms=self.limiter_wait_ms,
+            request_url=self.request_url,
+            request_headers=self.request_headers,
+        )
+
+    def for_source_read(self) -> Self:
+        """Admit pagination metadata before the source records or advances this page."""
+        try:
+            if self.next_link is not None:
+                self.next_link.encode("utf-8")
+                urllib.parse.urlsplit(self.next_link)
+            elif self.paging_cookie is not None:
+                self.paging_cookie.encode("utf-8")
+        except ValueError:
+            # A JSON escape may decode to a lone surrogate. Only an explicitly
+            # final page can proceed without the cookie received on the wire.
+            if self.paging_cookie is not None and self.more_records is False:
+                return replace(self, paging_cookie=None, omitted_terminal_cookie=True)
+            raise self._protocol_error("Dataverse returned invalid pagination metadata") from None
+        return self
 
 
 def _fetchxml_page_one_may_be_truncated(root: ET.Element, row_count: int) -> bool:
@@ -250,6 +341,7 @@ def _extract_fetchxml_paging_cookie(page: DataversePageResponse, annotation: str
             error_category="protocol_violation",
             status_code=page.status_code,
             latency_ms=page.latency_ms,
+            limiter_wait_ms=page.limiter_wait_ms,
             request_url=page.request_url,
             request_headers=page.request_headers,
         )
@@ -440,9 +532,7 @@ class DataverseClient:
         self._additional_domains = additional_domains
         self._before_request = before_request
         self._throttle_wait_budget = throttle_wait_budget_seconds
-        # The run's cooperative-shutdown signal ends a throttle wait early; a
-        # private, never-set Event makes the wait a plain sleep otherwise.
-        self._shutdown_event = shutdown_event if shutdown_event is not None else threading.Event()
+        self._shutdown_event = shutdown_event
         self._on_throttle = on_throttle
 
         # Validate environment_url against domain allowlist
@@ -469,14 +559,6 @@ class DataverseClient:
         # across long multi-page fetches.
         self._auth_retried = False
 
-    def _acquire_rate_limit(self, timeout: float | None = None) -> None:
-        """Acquire rate limit before each request."""
-        if self._limiter is not None:
-            if timeout is None:
-                self._limiter.acquire()
-            else:
-                self._limiter.acquire(timeout=timeout)
-
     def get_auth_headers(self) -> dict[str, str]:
         """Get authorization headers with current token.
 
@@ -484,13 +566,11 @@ class DataverseClient:
         fingerprinting via fingerprint_headers(). azure-identity handles
         caching and transparent refresh internally.
         """
-        token = self._credential.get_token(self._token_scope)
-        return {
-            "Authorization": f"Bearer {token.token}",
-            "Accept": "application/json",
-            "OData-MaxVersion": "4.0",
-            "OData-Version": "4.0",
-        }
+        token = self._credential.get_token(self._token_scope).token
+        if type(token) is not str or not token:
+            reject_http_header("Authorization")
+        require_bearer_token(token)
+        return {"Authorization": f"Bearer {token}", **dataverse_request_headers()}
 
     def _validate_url_ssrf(self, url: str) -> SSRFSafeRequest:
         """Two-layer SSRF validation: domain allowlist + IP-pinning.
@@ -547,6 +627,7 @@ class DataverseClient:
         headers: dict[str, str],
         latency_ms: float,
         *,
+        limiter_wait_ms: float | None = None,
         request_url: str | None = None,
         request_headers: dict[str, str] | None = None,
     ) -> DataverseClientError:
@@ -571,6 +652,7 @@ class DataverseClient:
                     retryable=False,
                     status_code=status_code,
                     latency_ms=latency_ms,
+                    limiter_wait_ms=limiter_wait_ms,
                     request_url=request_url,
                     request_headers=request_headers,
                     retry_after=parsed_retry_after,
@@ -580,6 +662,7 @@ class DataverseClient:
                 retryable=True,
                 status_code=status_code,
                 latency_ms=latency_ms,
+                limiter_wait_ms=limiter_wait_ms,
                 request_url=request_url,
                 request_headers=request_headers,
                 retry_after=parsed_retry_after,
@@ -592,6 +675,7 @@ class DataverseClient:
                 retryable=not self._auth_retried,
                 status_code=status_code,
                 latency_ms=latency_ms,
+                limiter_wait_ms=limiter_wait_ms,
                 error_category="auth_failure",
                 request_url=request_url,
                 request_headers=request_headers,
@@ -611,6 +695,7 @@ class DataverseClient:
                 retryable=False,
                 status_code=status_code,
                 latency_ms=latency_ms,
+                limiter_wait_ms=limiter_wait_ms,
                 request_url=request_url,
                 request_headers=request_headers,
             )
@@ -623,6 +708,7 @@ class DataverseClient:
                 retryable=True,
                 status_code=status_code,
                 latency_ms=latency_ms,
+                limiter_wait_ms=limiter_wait_ms,
                 request_url=request_url,
                 request_headers=request_headers,
                 retry_after=(
@@ -636,6 +722,7 @@ class DataverseClient:
             retryable=False,
             status_code=status_code,
             latency_ms=latency_ms,
+            limiter_wait_ms=limiter_wait_ms,
             request_url=request_url,
             request_headers=request_headers,
         )
@@ -663,6 +750,10 @@ class DataverseClient:
                 page = send()
             except DataverseClientError as exc:
                 if not exc.retryable or exc.status_code not in _THROTTLE_STATUS_CODES:
+                    if waits:
+                        # The final attempt can be refused locally after earlier
+                        # requests received and honored a provider Retry-After.
+                        exc.throttle_waits = tuple(waits)
                     raise
                 wait = backoff if exc.retry_after is None else max(backoff, exc.retry_after)
                 spent = sum(waits)
@@ -675,7 +766,9 @@ class DataverseClient:
                         f"throttle wait budget of {self._throttle_wait_budget}s exhausted "
                         f"(waited {spent}s over {len(waits)} wait(s); next wait {wait}s)",
                     ) from exc
-                if self._shutdown_event.wait(timeout=wait):
+                if self._shutdown_event is None:
+                    time.sleep(wait)
+                elif self._shutdown_event.wait(timeout=wait):
                     raise self._throttle_stop(exc, waits, "shutdown requested during throttle wait") from exc
                 waits.append(wait)
                 if self._on_throttle is not None:
@@ -694,6 +787,7 @@ class DataverseClient:
             retryable=True,
             status_code=exc.status_code,
             latency_ms=exc.latency_ms,
+            limiter_wait_ms=exc.limiter_wait_ms,
             error_category=exc.error_category,
             request_url=exc.request_url,
             request_headers=exc.request_headers,
@@ -701,72 +795,46 @@ class DataverseClient:
             throttle_waits=tuple(waits),
         )
 
-    def _execute_request(
+    def _prepare_request(
         self,
-        method: str,
         url: str,
         *,
-        json_body: dict[str, Any] | None = None,
-        extra_headers: dict[str, str] | None = None,
-        ssrf_safe: SSRFSafeRequest | None = None,
-    ) -> DataversePageResponse:
-        """Execute one HTTP request against Dataverse.
+        timing: CallTiming,
+        extra_headers: dict[str, str] | None,
+        before_send: Callable[[], None] | None,
+    ) -> tuple[str, dict[str, str], dict[str, bytes] | None, dict[str, str]]:
+        """Do everything that comes before the send. A failure here proves that nothing of this request left.
 
-        Handles auth header injection, rate limiting, response parsing,
-        and error classification. Returns a validated DataversePageResponse.
-
-        When ssrf_safe is provided, the request connects to the pre-validated
-        IP address (preventing DNS rebinding) while preserving the original
-        hostname via the Host header for virtual hosting and TLS SNI.
-
-        Args:
-            method: HTTP method (GET or PATCH)
-            url: Full URL to request (used for audit recording)
-            json_body: JSON body for PATCH requests
-            extra_headers: Additional headers to merge
-            ssrf_safe: Pre-validated SSRFSafeRequest with pinned IP.
-                When provided, the actual HTTP call uses connection_url
-                (IP-based) instead of url (hostname-based).
-
-        Returns:
-            DataversePageResponse with validated response data
-
-        Raises:
-            DataverseClientError: For protocol-level errors
+        Returns the pinned URL, the headers, the transport extensions and the fingerprinted headers.
         """
-        if self._before_request is not None:
-            # The hook sees the non-auth headers this request adds, so a
-            # VERIFY preflight can rebuild the request exactly as recorded.
-            self._before_request(url, extra_headers or {})
         try:
-            self._acquire_rate_limit(timeout=self._request_timeout_seconds)
-        except TimeoutError as exc:
-            raise DataverseClientError(
-                f"Rate-limiter wait exceeded {self._request_timeout_seconds}s; no request was sent",
-                retryable=True,
-                error_category="timeout",
-                request_url=url,
-            ) from exc
+            acquire_rate_limit(self._limiter, self._shutdown_event, timing=timing)
+        except LimiterWaitExceeded as exc:
+            raise DataverseLimiterRefusal(exc, url=url, extra_headers=extra_headers, limiter_wait_ms=timing.limiter_wait_ms) from exc
 
-        auth_headers = self.get_auth_headers()
+        limiter_wait_ms = timing.limiter_wait_ms
+        try:
+            auth_headers = self.get_auth_headers()
+        except InvalidHTTPHeaderValue:
+            raise DataverseHeaderRefusal(
+                url=url,
+                request_headers=fingerprint_headers({**dataverse_request_headers(), **(extra_headers or {})}),
+                limiter_wait_ms=limiter_wait_ms,
+            ) from None
         headers = {**auth_headers, **(extra_headers or {})}
         # Fingerprint every header that will be sent (sensitive values become
         # fingerprints, the rest pass through) early so every error path can
         # carry the request metadata for an accurate audit trail.
         fingerprinted = fingerprint_headers(headers)
 
-        # IP-pinning SSRF validation on every outbound request.
-        # When ssrf_safe is pre-validated (e.g., from paginate_odata nextLink
-        # handling), reuse it. Otherwise, validate now — even for config-derived
-        # URLs, because DNS rebinding can occur between __init__ domain check
-        # and the actual TCP connect.
-        if ssrf_safe is None:
-            try:
-                ssrf_safe = self._validate_url_ssrf(url)
-            except DataverseClientError as exc:
-                if exc.request_headers is None:
-                    exc.request_headers = fingerprinted
-                raise
+        # Pin each admitted request, including continuations and throttle retries.
+        try:
+            ssrf_safe = self._validate_url_ssrf(url)
+        except DataverseClientError as exc:
+            exc.limiter_wait_ms = limiter_wait_ms
+            if exc.request_headers is None:
+                exc.request_headers = fingerprinted
+            raise
 
         # Connect to the pinned IP and set the Host header for virtual hosting.
         # The sni_hostname extension tells httpx/httpcore to use the original
@@ -777,50 +845,115 @@ class DataverseClient:
         if ssrf_safe.scheme == "https":
             extensions = {"sni_hostname": ssrf_safe.sni_hostname.encode("ascii")}
 
-        start = time.perf_counter()
+        # A permit does not confer a sink lease. Recheck the member after
+        # admission and request setup, immediately before each physical send.
+        if before_send is not None:
+            before_send()
+        return connection_url, headers, extensions, fingerprinted
+
+    def _send_request(
+        self,
+        method: str,
+        url: str,
+        *,
+        connection_url: str,
+        headers: dict[str, str],
+        extensions: dict[str, bytes] | None,
+        fingerprinted: dict[str, str],
+        timing: CallTiming,
+        json_body: dict[str, object] | None,
+    ) -> httpx.Response:
+        """Measure only the pinned HTTP exchange."""
+        limiter_wait_ms = timing.limiter_wait_ms
         try:
-            with http_deadline_scope(self._request_timeout_seconds):
+            with http_deadline_scope(self._request_timeout_seconds), timing.provider_call():
                 if method == "PATCH":
-                    response = self._client.patch(
+                    return self._client.patch(
                         connection_url,
                         json=json_body,
                         headers=headers,
                         extensions=extensions,
                     )
-                else:
-                    response = self._client.get(connection_url, headers=headers, extensions=extensions)
-        except httpx.TimeoutException as exc:
-            latency_ms = (time.perf_counter() - start) * 1000
-            raise DataverseClientError(
-                f"Request timed out: {exc}",
+                return self._client.get(connection_url, headers=headers, extensions=extensions)
+        except InvalidHTTPHeaderValue:
+            raise DataverseHeaderRefusal(url=url, request_headers=fingerprinted, limiter_wait_ms=limiter_wait_ms) from None
+        except (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout) as exc:
+            raise DataverseNotConnected(
+                f"Connection failed: {safe_http_error_text(str(exc))}",
                 retryable=True,
-                latency_ms=latency_ms,
+                latency_ms=timing.latency_ms,
+                limiter_wait_ms=limiter_wait_ms,
                 request_url=url,
                 request_headers=fingerprinted,
             ) from exc
-        except httpx.ConnectError as exc:
-            latency_ms = (time.perf_counter() - start) * 1000
+        except httpx.TimeoutException as exc:
             raise DataverseClientError(
-                f"Connection failed: {exc}",
+                f"Request timed out: {safe_http_error_text(str(exc))}",
                 retryable=True,
-                latency_ms=latency_ms,
+                latency_ms=timing.latency_ms,
+                limiter_wait_ms=limiter_wait_ms,
                 request_url=url,
                 request_headers=fingerprinted,
             ) from exc
         except httpx.HTTPError as exc:
-            latency_ms = (time.perf_counter() - start) * 1000
             raise DataverseClientError(
-                f"HTTP error: {exc}",
+                f"HTTP error: {safe_http_error_text(str(exc))}",
                 retryable=True,
-                latency_ms=latency_ms,
+                latency_ms=timing.latency_ms,
+                limiter_wait_ms=limiter_wait_ms,
                 request_url=url,
                 request_headers=fingerprinted,
             ) from exc
 
-        latency_ms = (time.perf_counter() - start) * 1000
+    def _execute_request(
+        self,
+        method: str,
+        url: str,
+        *,
+        json_body: dict[str, object] | None = None,
+        extra_headers: dict[str, str] | None = None,
+        before_send: Callable[[], None] | None = None,
+    ) -> DataversePageResponse:
+        """Execute and validate one Dataverse GET or PATCH, including a retry after a throttle."""
+        if self._before_request is not None:
+            # VERIFY compares the intended non-auth headers before acquiring a token.
+            self._before_request(url, extra_headers or {})
+        timing = CallTiming()
+        response = None
+        unsent = True
+        try:
+            connection_url, headers, extensions, fingerprinted = self._prepare_request(
+                url, timing=timing, extra_headers=extra_headers, before_send=before_send
+            )
+            unsent = False
+            response = self._send_request(
+                method,
+                url,
+                connection_url=connection_url,
+                headers=headers,
+                extensions=extensions,
+                fingerprinted=fingerprinted,
+                timing=timing,
+                json_body=json_body,
+            )
+        except DataverseNotConnected:
+            unsent = True
+            raise
+        finally:
+            # Each dispatch contributes separately, even if the next acquisition
+            # is refused or interrupted before the retry reaches the provider.
+            record_member_call_timing(
+                latency_ms=None if unsent else timing.latency_ms,
+                limiter_wait_ms=timing.limiter_wait_ms,
+                status_code=response.status_code if response is not None else None,
+                unsent=unsent,
+            )
+        latency_ms = timing.latency_ms
+        assert latency_ms is not None
+        limiter_wait_ms = timing.limiter_wait_ms
         # Filter sensitive headers (Set-Cookie, WWW-Authenticate, etc.) at
         # the DTO boundary — same pattern as AuditedHTTPClient.
-        resp_headers = filter_response_headers(dict(response.headers))
+        resp_headers = filter_response_headers(response.headers.multi_items())
 
         # Handle redirects — reject, don't follow
         if 300 <= response.status_code < 400:
@@ -831,6 +964,7 @@ class DataverseClient:
                 retryable=False,
                 status_code=response.status_code,
                 latency_ms=latency_ms,
+                limiter_wait_ms=limiter_wait_ms,
                 request_url=url,
                 request_headers=fingerprinted,
             )
@@ -841,16 +975,18 @@ class DataverseClient:
                 response.status_code,
                 resp_headers,
                 latency_ms,
+                limiter_wait_ms=limiter_wait_ms,
                 request_url=url,
                 request_headers=fingerprinted,
             )
 
-        # For PATCH responses that return 204 No Content
-        if response.status_code == 204 or not response.text:
+        # A successful PATCH may have no representation to decode.
+        if has_no_content(response) or not response.content:
             return DataversePageResponse(
                 status_code=response.status_code,
                 rows=[],
                 latency_ms=latency_ms,
+                limiter_wait_ms=limiter_wait_ms,
                 headers=resp_headers,
                 request_headers=fingerprinted,
                 request_url=url,
@@ -860,13 +996,27 @@ class DataverseClient:
             )
 
         # Tier 3 boundary: parse JSON strictly
-        parsed, error = parse_json_strict(response.text)
+        try:
+            text = decode_response_text(response, media="json")
+        except (MalformedResponseError, ResponseRefusedError) as exc:
+            raise DataverseClientError(
+                f"Invalid JSON from Dataverse: {exc}",
+                retryable=False,
+                error_category=exc.reason.value,
+                status_code=response.status_code,
+                latency_ms=latency_ms,
+                limiter_wait_ms=limiter_wait_ms,
+                request_url=url,
+                request_headers=fingerprinted,
+            ) from exc
+        parsed, error = parse_json_strict(text)
         if error is not None:
             raise DataverseClientError(
                 f"Invalid JSON from Dataverse: {error}",
                 retryable=False,
                 status_code=response.status_code,
                 latency_ms=latency_ms,
+                limiter_wait_ms=limiter_wait_ms,
                 request_url=url,
                 request_headers=fingerprinted,
             )
@@ -878,6 +1028,7 @@ class DataverseClient:
                 retryable=False,
                 status_code=response.status_code,
                 latency_ms=latency_ms,
+                limiter_wait_ms=limiter_wait_ms,
                 request_url=url,
                 request_headers=fingerprinted,
             )
@@ -892,6 +1043,7 @@ class DataverseClient:
                     retryable=False,
                     status_code=response.status_code,
                     latency_ms=latency_ms,
+                    limiter_wait_ms=limiter_wait_ms,
                     request_url=url,
                     request_headers=fingerprinted,
                 )
@@ -905,6 +1057,7 @@ class DataverseClient:
                         retryable=False,
                         status_code=response.status_code,
                         latency_ms=latency_ms,
+                        limiter_wait_ms=limiter_wait_ms,
                         request_url=url,
                         request_headers=fingerprinted,
                     )
@@ -921,6 +1074,7 @@ class DataverseClient:
                 retryable=False,
                 status_code=response.status_code,
                 latency_ms=latency_ms,
+                limiter_wait_ms=limiter_wait_ms,
                 request_url=url,
                 request_headers=fingerprinted,
             )
@@ -933,6 +1087,7 @@ class DataverseClient:
                 retryable=False,
                 status_code=response.status_code,
                 latency_ms=latency_ms,
+                limiter_wait_ms=limiter_wait_ms,
                 request_url=url,
                 request_headers=fingerprinted,
             )
@@ -951,11 +1106,11 @@ class DataverseClient:
                     more_records = False
                 else:
                     raise DataverseClientError(
-                        f"'@Microsoft.Dynamics.CRM.morerecords' has unexpected string value "
-                        f"{more_records_raw!r} — expected 'true' or 'false'",
+                        "'@Microsoft.Dynamics.CRM.morerecords' has unexpected string value — expected 'true' or 'false'",
                         retryable=False,
                         status_code=response.status_code,
                         latency_ms=latency_ms,
+                        limiter_wait_ms=limiter_wait_ms,
                         request_url=url,
                         request_headers=fingerprinted,
                     )
@@ -966,6 +1121,7 @@ class DataverseClient:
                     retryable=False,
                     status_code=response.status_code,
                     latency_ms=latency_ms,
+                    limiter_wait_ms=limiter_wait_ms,
                     request_url=url,
                     request_headers=fingerprinted,
                 )
@@ -980,6 +1136,7 @@ class DataverseClient:
             status_code=response.status_code,
             rows=rows,
             latency_ms=latency_ms,
+            limiter_wait_ms=limiter_wait_ms,
             headers=resp_headers,
             request_headers=fingerprinted,
             request_url=url,
@@ -988,12 +1145,15 @@ class DataverseClient:
             more_records=more_records,
         )
 
-    def get_page(self, url: str, *, annotations: tuple[str, ...] = ()) -> DataversePageResponse:
+    def get_page(
+        self, url: str, *, annotations: tuple[str, ...] = (), before_send: Callable[[], None] | None = None
+    ) -> DataversePageResponse:
         """Fetch a single page of data from Dataverse.
 
         Args:
             url: Full URL to fetch
             annotations: Instance annotations to request via the Prefer header
+            before_send: Member authority check on each GET, including retries
 
         Returns:
             DataversePageResponse with validated page data
@@ -1002,14 +1162,17 @@ class DataverseClient:
             DataverseClientError: For protocol-level errors
         """
         extra_headers = _include_annotations_headers(annotations)
-        return self._send_with_throttle_retry(lambda: self._execute_request("GET", url, extra_headers=extra_headers))
+        return self._send_with_throttle_retry(
+            lambda: self._execute_request("GET", url, extra_headers=extra_headers, before_send=before_send)
+        )
 
-    def upsert(self, url: str, body: dict[str, Any]) -> DataversePageResponse:
+    def upsert(self, url: str, body: dict[str, object], *, before_send: Callable[[], None] | None = None) -> DataversePageResponse:
         """PATCH upsert a record to Dataverse.
 
         Args:
             url: Full URL including entity and key (e.g., /api/data/v9.2/contacts(key=val))
             body: JSON body to send
+            before_send: Member authority check on each PATCH, including retries
 
         Returns:
             DataversePageResponse (typically 204 with empty rows)
@@ -1017,7 +1180,7 @@ class DataverseClient:
         Raises:
             DataverseClientError: For protocol-level errors
         """
-        return self._send_with_throttle_retry(lambda: self._execute_request("PATCH", url, json_body=body))
+        return self._send_with_throttle_retry(lambda: self._execute_request("PATCH", url, json_body=body, before_send=before_send))
 
     def paginate_odata(self, initial_url: str, *, annotations: tuple[str, ...] = ()) -> Iterator[DataversePageResponse]:
         """Paginate through structured OData query results.
@@ -1039,17 +1202,10 @@ class DataverseClient:
                 or protocol errors
         """
         url = initial_url
-        ssrf_safe: SSRFSafeRequest | None = None
         consecutive_empty = 0
-        extra_headers = _include_annotations_headers(annotations)
 
         while True:
-            # Bind this hop's url and pinned IP (B023): the callable runs
-            # synchronously, but the loop rebinds both names for the next hop.
-            def send(hop_url: str = url, hop_ssrf: SSRFSafeRequest | None = ssrf_safe) -> DataversePageResponse:
-                return self._execute_request("GET", hop_url, extra_headers=extra_headers, ssrf_safe=hop_ssrf)
-
-            page = self._send_with_throttle_retry(send)
+            page = self.get_page(url, annotations=annotations)
             yield page
 
             # Empty-page guard
@@ -1064,6 +1220,7 @@ class DataverseClient:
                         error_category="empty_page_guard",
                         status_code=page.status_code,
                         latency_ms=page.latency_ms,
+                        limiter_wait_ms=page.limiter_wait_ms,
                         request_url=page.request_url,
                         request_headers=page.request_headers,
                     )
@@ -1088,13 +1245,6 @@ class DataverseClient:
                     request_url=page.next_link,
                 )
 
-            # SSRF validate the nextLink and pin the resolved IP.
-            # The returned SSRFSafeRequest is passed to _execute_request
-            # so the HTTP call connects to the validated IP, preventing
-            # DNS rebinding between validation and connection.
-            if self._before_request is not None:
-                self._before_request(page.next_link, extra_headers)
-            ssrf_safe = self._validate_url_ssrf(page.next_link)
             url = page.next_link
 
     def paginate_fetchxml(
@@ -1165,6 +1315,7 @@ class DataverseClient:
                         error_category="protocol_violation",
                         status_code=page.status_code,
                         latency_ms=page.latency_ms,
+                        limiter_wait_ms=page.limiter_wait_ms,
                         request_url=page.request_url,
                         request_headers=page.request_headers,
                     )
@@ -1187,6 +1338,7 @@ class DataverseClient:
                             error_category="protocol_violation",
                             status_code=probe.status_code,
                             latency_ms=probe.latency_ms,
+                            limiter_wait_ms=probe.limiter_wait_ms,
                             request_url=probe.request_url,
                             request_headers=probe.request_headers,
                         )
@@ -1207,6 +1359,7 @@ class DataverseClient:
                     error_category="protocol_violation",
                     status_code=page.status_code,
                     latency_ms=page.latency_ms,
+                    limiter_wait_ms=page.limiter_wait_ms,
                     request_url=page.request_url,
                     request_headers=page.request_headers,
                 )

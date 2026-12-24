@@ -15,23 +15,30 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Any, TypedDict
 
-from pydantic import Field
+import httpx
+from pydantic import Field, field_validator
 
 from elspeth.contracts import Determinism
 from elspeth.contracts.contexts import TransformContext
-from elspeth.contracts.plugin_assistance import PluginAssistance
+from elspeth.contracts.malformed_response import MalformedResponseReason
+from elspeth.contracts.plugin_assistance import ComposerHint, PluginAssistance
 from elspeth.contracts.plugin_capabilities import (
     CapabilityDeclaration,
     ControlRole,
     PluginCapability,
     WebConfigAuthority,
 )
+from elspeth.plugins.infrastructure.clients.http import ResponseClassifier, ResponseParse
 from elspeth.plugins.infrastructure.results import TransformResult
+from elspeth.plugins.infrastructure.sample_connection_options import require_deployment_connection_value
 from elspeth.plugins.transforms.azure.base import (
     BaseAzureSafetyConfig,
     BaseAzureSafetyTransform,
 )
 from elspeth.plugins.transforms.azure.errors import MalformedResponseError
+
+_EXAMPLE_ENDPOINT = "https://catalogue-safety.cognitiveservices.azure.com"
+SAMPLE_CONNECTION_VALUES = frozenset({_EXAMPLE_ENDPOINT})
 
 
 class AzurePromptShieldConfig(BaseAzureSafetyConfig):
@@ -51,17 +58,7 @@ class AzurePromptShieldConfig(BaseAzureSafetyConfig):
         max_capacity_retry_seconds: Timeout for capacity error retries (default 3600)
         batch_wait_timeout_seconds: Timeout for receiving a completed row result (default 3600)
 
-    Example YAML:
-        transforms:
-          - plugin: azure_prompt_shield
-            options:
-              endpoint: https://my-resource.cognitiveservices.azure.com
-              api_key: ${AZURE_CONTENT_SAFETY_KEY}
-              fields: [prompt, user_message]
-              analysis_type: user_prompt
-              on_error: quarantine_sink
-              schema:
-                mode: observed
+    Use the endpoint the user supplied for this deployment or ask for it.
     """
 
     # Analysis type control — avoids double API cost when only one analysis is needed
@@ -70,6 +67,11 @@ class AzurePromptShieldConfig(BaseAzureSafetyConfig):
         pattern=r"^(both|user_prompt|document)$",
         description="Which analysis to run: 'both', 'user_prompt', or 'document'",
     )
+
+    @field_validator("endpoint")
+    @classmethod
+    def require_deployment_endpoint(cls, value: str) -> str:
+        return require_deployment_connection_value(value, field_name="endpoint", samples=SAMPLE_CONNECTION_VALUES)
 
 
 class _PromptShieldProbeRequestBody(TypedDict):
@@ -136,7 +138,7 @@ class AzurePromptShield(BaseAzureSafetyTransform):
 
     determinism = Determinism.EXTERNAL_CALL
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:f4b81d89abde328e"
+    source_file_hash: str | None = "sha256:df6ff62bb95d7a8f"
     config_model = AzurePromptShieldConfig
     passes_through_input = True
     capability_tags: tuple[str, ...] = ("azure", "prompt-shield", "security")
@@ -154,7 +156,7 @@ class AzurePromptShield(BaseAzureSafetyTransform):
         "transform:\n"
         "  plugin: azure_prompt_shield\n"
         "  options:\n"
-        "    endpoint: https://catalogue-safety.cognitiveservices.azure.com\n"
+        f"    endpoint: {_EXAMPLE_ENDPOINT}\n"
         "    api_key: {secret_ref: AZURE_CONTENT_SAFETY_KEY}\n"
         "    fields: [retrieved_context]\n"
         "    analysis_type: document\n"
@@ -169,12 +171,28 @@ class AzurePromptShield(BaseAzureSafetyTransform):
                 issue_code=None,
                 summary="Uses Azure Prompt Shield to detect jailbreak and prompt-injection attacks.",
                 composer_hints=(
-                    "Choose analysis_type deliberately: both requests two analyses and may incur both analysis costs, but sends one audited HTTP call.",
-                    "Use user_prompt for direct user text; use document for retrieved context or untrusted documents.",
-                    "Set fields to the string fields to inspect, or 'all' only when every string field should be scanned.",
-                    "A field-scoped shield proves coverage only for declared model inputs; required_input_fields omitted or [] is unprovable unless a dominating all-fields shield scans every field.",
-                    "Detected attacks return errors; route on_error to quarantine or security review.",
-                    "Malformed Azure responses fail closed instead of passing suspicious content through.",
+                    ComposerHint(
+                        "Choose analysis_type deliberately: both requests two analyses and may incur both analysis costs, but sends one audited HTTP call.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        "Use user_prompt for direct user text; use document for retrieved context or untrusted documents.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        "Set fields to the string fields to inspect, or 'all' only when every string field should be scanned.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        "A field-scoped shield proves coverage only for declared model inputs; required_input_fields omitted or [] is unprovable unless a dominating all-fields shield scans every field.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        "Detected attacks return errors; route on_error to quarantine or security review.", requires_tools=frozenset()
+                    ),
+                    ComposerHint(
+                        "Malformed Azure responses fail closed instead of passing suspicious content through.", requires_tools=frozenset()
+                    ),
                 ),
             )
         return None
@@ -211,27 +229,20 @@ class AzurePromptShield(BaseAzureSafetyTransform):
     ) -> TransformResult:
         """Exercise the real single-row validation path with a local fake client."""
 
-        class _ProbeResponse:
-            text = '{"userPromptAnalysis":{"attackDetected":false},"documentsAnalysis":[{"attackDetected":false}]}'
-            content = text.encode("utf-8")
-
-            def raise_for_status(self) -> None:
-                return None
-
-            def json(self) -> _PromptShieldProbeResponseBody:
-                return {
-                    "userPromptAnalysis": {"attackDetected": False},
-                    "documentsAnalysis": [{"attackDetected": False}],
-                }
-
         class _ProbeClient:
             def post(
                 self,
                 url: str,
+                *,
+                response_classifier: ResponseClassifier,
                 json: _PromptShieldProbeRequestBody,
-            ) -> _ProbeResponse:
-                del url, json
-                return _ProbeResponse()
+            ) -> httpx.Response:
+                del json, response_classifier
+                body: _PromptShieldProbeResponseBody = {
+                    "userPromptAnalysis": {"attackDetected": False},
+                    "documentsAnalysis": [{"attackDetected": False}],
+                }
+                return httpx.Response(200, json=body, request=httpx.Request("POST", url))
 
             def close(self) -> None:
                 return None
@@ -298,22 +309,19 @@ class AzurePromptShield(BaseAzureSafetyTransform):
         else:
             request_body = {"userPrompt": text, "documents": [text]}
 
-        # Make HTTP call - AuditedHTTPClient records to Landscape and emits telemetry
-        response = http_client.post(url, json=request_body)
+        parse = ResponseParse(self._parse_analysis)
+        response = http_client.post(url, json=request_body, response_classifier=parse.classify)
         response.raise_for_status()
+        return parse(response)
 
-        # Parse response - Azure API responses are external data (Tier 3: Zero Trust)
-        # Security transform: fail CLOSED on malformed response
-        #
-        # We validate types strictly because:
-        # - attackDetected=null would be falsy → fail OPEN (security vulnerability)
-        # - attackDetected="true" would be truthy but for wrong reason
-        # - Non-list documentsAnalysis would crash or misbehave
+    def _parse_analysis(self, response: httpx.Response) -> dict[str, bool]:
         data = self._parse_external_json_response(response, label="Prompt Shield response")
 
         # Tier 3 boundary: validate top-level response structure first
         if not isinstance(data, dict):
-            raise MalformedResponseError(f"Response must be dict, got {type(data).__name__}")
+            raise MalformedResponseError(
+                f"Response must be dict, got {type(data).__name__}", reason=MalformedResponseReason.PROMPT_SHIELD_SHAPE
+            )
 
         user_attack = False
         doc_attack = False
@@ -323,16 +331,26 @@ class AzurePromptShield(BaseAzureSafetyTransform):
             try:
                 user_prompt_analysis = data["userPromptAnalysis"]
             except KeyError as exc:
-                raise MalformedResponseError("Response missing required key 'userPromptAnalysis'") from exc
+                raise MalformedResponseError(
+                    "Response missing required key 'userPromptAnalysis'", reason=MalformedResponseReason.PROMPT_SHIELD_SHAPE
+                ) from exc
             if not isinstance(user_prompt_analysis, dict):
-                raise MalformedResponseError(f"userPromptAnalysis must be dict, got {type(user_prompt_analysis).__name__}")
+                raise MalformedResponseError(
+                    f"userPromptAnalysis must be dict, got {type(user_prompt_analysis).__name__}",
+                    reason=MalformedResponseReason.PROMPT_SHIELD_SHAPE,
+                )
 
             try:
                 detected = user_prompt_analysis["attackDetected"]
             except KeyError as exc:
-                raise MalformedResponseError("userPromptAnalysis missing required key 'attackDetected'") from exc
+                raise MalformedResponseError(
+                    "userPromptAnalysis missing required key 'attackDetected'", reason=MalformedResponseReason.PROMPT_SHIELD_SHAPE
+                ) from exc
             if not isinstance(detected, bool):
-                raise MalformedResponseError(f"userPromptAnalysis.attackDetected must be bool, got {type(detected).__name__}")
+                raise MalformedResponseError(
+                    f"userPromptAnalysis.attackDetected must be bool, got {type(detected).__name__}",
+                    reason=MalformedResponseReason.PROMPT_SHIELD_SHAPE,
+                )
             user_attack = detected
 
         # Validate and extract document analysis (skip if analysis_type="user_prompt")
@@ -340,26 +358,39 @@ class AzurePromptShield(BaseAzureSafetyTransform):
             try:
                 documents_analysis = data["documentsAnalysis"]
             except KeyError as exc:
-                raise MalformedResponseError("Response missing required key 'documentsAnalysis'") from exc
+                raise MalformedResponseError(
+                    "Response missing required key 'documentsAnalysis'", reason=MalformedResponseReason.PROMPT_SHIELD_SHAPE
+                ) from exc
             if not isinstance(documents_analysis, list):
-                raise MalformedResponseError(f"documentsAnalysis must be list, got {type(documents_analysis).__name__}")
+                raise MalformedResponseError(
+                    f"documentsAnalysis must be list, got {type(documents_analysis).__name__}",
+                    reason=MalformedResponseReason.PROMPT_SHIELD_SHAPE,
+                )
 
             # We submitted exactly 1 document — Azure must return exactly 1 analysis.
             # Empty list = fail OPEN (no document was analyzed → no attack flagged).
             if len(documents_analysis) != 1:
                 raise MalformedResponseError(
-                    f"documentsAnalysis must have exactly 1 entry (matching submitted document count), got {len(documents_analysis)}"
+                    f"documentsAnalysis must have exactly 1 entry (matching submitted document count), got {len(documents_analysis)}",
+                    reason=MalformedResponseReason.PROMPT_SHIELD_SHAPE,
                 )
 
             doc = documents_analysis[0]
             if not isinstance(doc, dict):
-                raise MalformedResponseError(f"documentsAnalysis[0] must be dict, got {type(doc).__name__}")
+                raise MalformedResponseError(
+                    f"documentsAnalysis[0] must be dict, got {type(doc).__name__}", reason=MalformedResponseReason.PROMPT_SHIELD_SHAPE
+                )
             try:
                 attack_detected = doc["attackDetected"]
             except KeyError as exc:
-                raise MalformedResponseError("documentsAnalysis[0] missing required key 'attackDetected'") from exc
+                raise MalformedResponseError(
+                    "documentsAnalysis[0] missing required key 'attackDetected'", reason=MalformedResponseReason.PROMPT_SHIELD_SHAPE
+                ) from exc
             if not isinstance(attack_detected, bool):
-                raise MalformedResponseError(f"documentsAnalysis[0].attackDetected must be bool, got {type(attack_detected).__name__}")
+                raise MalformedResponseError(
+                    f"documentsAnalysis[0].attackDetected must be bool, got {type(attack_detected).__name__}",
+                    reason=MalformedResponseReason.PROMPT_SHIELD_SHAPE,
+                )
             doc_attack = attack_detected
 
         return {

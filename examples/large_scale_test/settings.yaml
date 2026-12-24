@@ -49,6 +49,8 @@ sinks:
         - 'timestamp: str'
 landscape:
   url: sqlite:///examples/large_scale_test/runs/audit.db
+payload_store:
+  base_path: examples/large_scale_test/runs/payloads
 checkpoint:
   enabled: true
   frequency: every_n

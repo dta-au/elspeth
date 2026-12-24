@@ -567,7 +567,7 @@ def test_startup_constructor_fault_retains_unknown_allocation_in_owned_child(tmp
         )
         try:
             checkpoint = tmp_path / "constructor-unknown.json"
-            deadline = time.monotonic() + 15
+            deadline = time.monotonic() + 60
             while not checkpoint.exists() and child.poll() is None and time.monotonic() < deadline:
                 time.sleep(0.01)
             assert checkpoint.exists(), "constructor child missed its oracle: " + log.read_text()

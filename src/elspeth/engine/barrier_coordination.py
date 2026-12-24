@@ -43,10 +43,12 @@ from elspeth.contracts.errors import AuditIntegrityError, OrchestrationInvariant
 from elspeth.contracts.freeze import deep_freeze
 from elspeth.contracts.identity import LineageFrame, innermost_own_frame, path_fork_group_id
 from elspeth.contracts.results import FailureInfo, failed_barrier_group_results
-from elspeth.contracts.scheduler import BatchMembershipSpec, BufferedOutcomeSpec, GroupLossSpec, TokenWorkItem
+from elspeth.contracts.scheduler import GROUP_FAILED_REASON, BatchMembershipSpec, BufferedOutcomeSpec, GroupLossSpec, TokenWorkItem
 from elspeth.contracts.types import CoalesceName, CollectorName, NodeID, RowUnionName
+from elspeth.core.checkpoint.recovery import group_binding_view_from_bindings
 from elspeth.core.config import GateSettings
 from elspeth.core.dag.group_bindings import CloserKind, GroupBinding, GroupBindingRegistry
+from elspeth.core.landscape.group_settlement import GroupSettlementReads
 from elspeth.core.landscape.scheduler import BarrierRestoreReadModel
 from elspeth.core.landscape.scheduler.work_items import collector_barrier_key
 from elspeth.core.landscape.scheduler_repository import GroupLoss, token_from_journal_item
@@ -61,6 +63,8 @@ if TYPE_CHECKING:
         CommittedCoalesceResidual,
         RecordedAggregationFailure,
     )
+    from elspeth.contracts.engine import CommittedCollectorResidual
+    from elspeth.contracts.group_binding_view import GroupBindingView
     from elspeth.contracts.plugin_context import PluginContext
     from elspeth.core.config import AggregationSettings
     from elspeth.core.landscape.data_flow_repository import DataFlowRepository
@@ -76,15 +80,22 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-# spec §6.3 item 5: the bare category token for an ESCALATED loss — an
-# inner group's failure consumed the outer member. Never conflated with
-# "row_union_group_failed" (a row-union group's OWN direct closure,
-# RowUnionExecutor's `_CLOSED_BY_PRIOR_FAILURE`). Shared by
-# `_stage_pending_escalations` (intake-only path) and
-# `RowProcessor._settle_member_losses`'s in-claim escalation walk (WS3
-# Task 9) — both write the SAME natural key in `group_losses` and must
-# agree on the reason, or whichever commits first wins with the wrong one.
-GROUP_FAILED_REASON = "group_failed"
+# Both kinds of enclosing loss wait for scheduled siblings before adoption.
+_ENCLOSING_LOSS_REASONS = frozenset({GROUP_FAILED_REASON, GroupSettlementReason.ALL_MEMBERS_LOST.value})
+
+# The in-memory reason of a FAIL verdict parked again after a restore.
+_RESTORED_GROUP_FAILURE_REASON = "failed_before_restore"
+
+
+@dataclass(frozen=True, slots=True)
+class _EnclosingLoss:
+    """A failed group or a best-effort collector that lost every member."""
+
+    failure_reason: str | None
+
+    @property
+    def ledger_reason(self) -> str:
+        return GROUP_FAILED_REASON if self.failure_reason is not None else GroupSettlementReason.ALL_MEMBERS_LOST.value
 
 
 @dataclass(frozen=True, slots=True)
@@ -289,7 +300,9 @@ class BarrierIntakeCoordinator:
         row_union_node_ids: Mapping[RowUnionName, NodeID] | None = None,
         complete_row_union_fire: Callable[..., None] | None = None,
         released_row_union_items: Callable[..., tuple[WorkItem, ...]] | None = None,
-        group_bindings: GroupBindingRegistry | None = None,
+        group_bindings: GroupBindingRegistry,
+        rederive_expand_binding: Callable[[LineageFrame], GroupBinding | None] | None = None,
+        settlement_bindings: GroupBindingView | None = None,
         collector_executor: CollectorExecutor | None = None,
         collector_node_ids: Mapping[CollectorName, NodeID] | None = None,
         complete_collector_fire: Callable[..., None] | None = None,
@@ -298,11 +311,13 @@ class BarrierIntakeCoordinator:
             [TokenInfo, CoalesceName], tuple[CoalesceName | None, RowUnionName | None, CollectorName | None]
         ],
     ) -> None:
+        """Initialize barrier intake with the graph's FORK and EXPAND bindings."""
         self._run_id = run_id
         self._scheduler = scheduler
         self._data_flow = data_flow
         self._execution = execution
         self._barrier_restore_reads = barrier_restore_reads
+        self._settlement_bindings = settlement_bindings
         self._aggregation_executor = aggregation_executor
         self._coalesce_executor = coalesce_executor
         self._nav = nav
@@ -325,7 +340,8 @@ class BarrierIntakeCoordinator:
         self._row_union_node_ids: Mapping[RowUnionName, NodeID] = row_union_node_ids or {}
         self._complete_row_union_fire = complete_row_union_fire
         self._released_row_union_items = released_row_union_items
-        self._group_bindings: GroupBindingRegistry = group_bindings if group_bindings is not None else GroupBindingRegistry(bindings=())
+        self._group_bindings = group_bindings
+        self._rederive_expand_binding = rederive_expand_binding
         self._collector_executor = collector_executor
         self._collector_node_ids: Mapping[CollectorName, NodeID] = collector_node_ids or {}
         self._require_all_collector_openers: dict[str, str] = {
@@ -342,6 +358,7 @@ class BarrierIntakeCoordinator:
         # over by the executor remain held below until disposition succeeds,
         # independently of the restore flag (22ce94253 review I-1).
         self._collector_restore_sweep_owed: bool = resume_checkpoint_id is not None and collector_executor is not None
+        self._coalesce_restore_sweep_owed = resume_checkpoint_id is not None and coalesce_executor is not None
         # Aggregation nodes whose trigger must be observed again before
         # another arrival is adopted: every node after a restore (a restored
         # batch may already satisfy its trigger), and a node whose fire a
@@ -351,14 +368,11 @@ class BarrierIntakeCoordinator:
             {NodeID(node_id) for node_id in aggregation_settings} if resume_checkpoint_id is not None else set()
         )
         self._undisposed_sweep_outcomes: list[CollectorOutcome] = []
-        # spec §6.3 (Task 8): parked closer FAIL verdicts awaiting settlement,
-        # keyed on (closer_name, group_id). In-memory only, and not re-derived
-        # at takeover: a loss committed as already adopted is not replayed, so
-        # a verdict parked here that no intake pass has staged is lost with
-        # the process. The enclosing member then cannot settle and the resume
-        # refuses, naming it. Escalation staging is idempotent on the ledger's
-        # natural key.
-        self._failed_group_notes: dict[tuple[str, str], str] = {}
+        # Pending enclosing losses keyed by (closer_name, group_id). Restore
+        # recovers both failure verdicts and all-lost best-effort closures.
+        self._failed_group_notes: dict[tuple[str, str], _EnclosingLoss] = {}
+        self._settlement = GroupSettlementReads(execution=execution, data_flow=data_flow, scheduler=scheduler)
+        self._group_failure_repark_owed: bool = resume_checkpoint_id is not None
 
     def _require_coordination_token(self) -> CoordinationToken:
         """The leader fencing token, REQUIRED for the slice-3 adoption verbs."""
@@ -449,6 +463,10 @@ class BarrierIntakeCoordinator:
         results/child_items reproduces the pre-extraction append ordering.
         """
         dispositions: list[BarrierIntakeDisposition] = []
+        # Before any stop check: a stop during the resumed run must still see
+        # the failures this restore owes as parked work.
+        if self._group_failure_repark_owed:
+            self._repark_restored_group_failures()
         # A processor with no barrier executor (every follower) has no intake
         # work, so a stop cannot cut its pass.
         if (
@@ -475,6 +493,18 @@ class BarrierIntakeCoordinator:
                 ready_disposition = self._fire_ready_aggregation(owed_node_id, ctx)
                 if ready_disposition is not None:
                     dispositions.append(ready_disposition)
+
+        # A restored hold can already complete its group. Publish that group's
+        # verdict before a later intake-pending member can change its roster.
+        if self._coalesce_restore_sweep_owed and self._coalesce_executor is not None:
+            for key in self._coalesce_executor.pending_group_keys():
+                if shutdown_requested(ctx.shutdown_event):
+                    return self._finish_intake_pass(dispositions, ctx)
+                outcome = self._coalesce_executor.resolve_restored_group(key, coordination_token=self._require_coordination_token())
+                if outcome is not None:
+                    dispositions.append(self._dispose_coalesce_verdict(CoalesceName(key[0]), key[1], outcome, restored=True))
+                    self._coalesce_executor.acknowledge_restored_verdict(key)
+            self._coalesce_restore_sweep_owed = False
 
         # ADR-030 §E.2 intake scan shape: only intake-pending rows
         # (barrier_adopted_epoch IS NULL).  The SQL predicate avoids
@@ -537,7 +567,11 @@ class BarrierIntakeCoordinator:
         collector group has no verdict. A pending empty group is a
         ``require_all`` collector group with no members and no verdict.
         """
-        unsettled = len(self._scheduler.list_unadopted_group_losses(run_id=self._run_id))
+        unsettled = len(
+            self._scheduler.list_unadopted_group_losses(
+                run_id=self._run_id, verify_lineage=True, bindings=self._group_settlement_bindings()
+            )
+        )
         pending_empty = 0
         if self._collector_executor is not None:
             if not isinstance(self._barrier_restore_reads, BarrierRestoreReadModel):
@@ -556,6 +590,59 @@ class BarrierIntakeCoordinator:
                     )
                 )
         return unsettled, pending_empty
+
+    def owes_escalation(self) -> bool:
+        """Whether an enclosing member loss has not yet reached its closer.
+
+        Two states: a parked note whose roster has durably closed (the
+        next intake pass stages its loss against the enclosing member), and a
+        durable group loss no intake pass has replayed (the next pass tells
+        the enclosing closer). Each nesting level passes through both, one
+        intake pass apiece. A parked verdict whose roster is still open is not
+        counted: no intake pass can stage it until its members settle.
+        """
+        if self._scheduler.list_unadopted_group_losses(
+            run_id=self._run_id, verify_lineage=True, bindings=self._group_settlement_bindings()
+        ):
+            return True
+        for closer_name, group_id in self._failed_group_notes:
+            binding = self._binding_for_closer_name(closer_name)
+            if binding is not None and self._group_roster_settled(closer_name=closer_name, group_id=group_id, binding=binding):
+                return True
+        return False
+
+    def count_parked_group_failures(self) -> int:
+        """Parked closures that still owe their enclosing member a loss.
+
+        Open rosters are counted too: the stop-time question is whether
+        anything is still owed, not whether the next pass can stage it (that
+        is ``owes_escalation``). A verdict owes nothing when its group has no
+        enclosing bound frame, or when the enclosing member's loss is already
+        on record (the in-claim escalation of a group that consumed members
+        writes it before the verdict is ever staged). Counting those would
+        record an interruption for a stop that prevented nothing.
+        """
+        if self._group_failure_repark_owed:
+            self._repark_restored_group_failures()
+        owed = 0
+        for closer_name, group_id in self._failed_group_notes:
+            if self._binding_for_closer_name(closer_name) is None:
+                continue
+            enclosing = self._settlement.enclosing_frame(
+                run_id=self._run_id,
+                group_id=group_id,
+                closer_for_frame=self.registered_closer_for_frame,
+            )
+            if enclosing is None:
+                continue
+            frame, enclosing_closer = enclosing
+            self._escalated_member_token_id(failed_group_id=group_id, enclosing=frame)
+            lost = self._settlement.lost_members(
+                run_id=self._run_id, closer_name=enclosing_closer, group_id=frame.group_id, kind=frame.kind
+            )
+            if frame.member_key not in lost:
+                owed += 1
+        return owed
 
     def _close_pending_empty_collector_groups(self, ctx: PluginContext) -> None:
         """Leader-close zero-member groups minted by followers or interrupted openers.
@@ -608,8 +695,13 @@ class BarrierIntakeCoordinator:
             # this leader's own pass). MUST NOT re-feed memory (§C.4 row 6a).
             return None
         self._aggregation_executor.accept_adopted_row(node_id, token, accept_time=arrived_monotonic)
+        # This is the single acceptance shared by leader and follower
+        # arrivals. A BLOCKED claim alone is not yet a batch member.
+        buffered = RowResult(token=token, final_data=token.row_data, outcome=None, path=TerminalPath.BUFFERED)
         disposition = self._fire_ready_aggregation(node_id, ctx)
-        return disposition if disposition is not None else BarrierIntakeDisposition(kind=BarrierIntakeDispositionKind.HELD)
+        if disposition is None:
+            return BarrierIntakeDisposition(kind=BarrierIntakeDispositionKind.HELD, results=(buffered,))
+        return replace(disposition, results=(buffered, *disposition.results))
 
     def _fire_ready_aggregation(self, node_id: NodeID, ctx: PluginContext) -> BarrierIntakeDisposition | None:
         """Run one admitted trigger; a fire stopped by shutdown stays owed."""
@@ -1020,14 +1112,16 @@ class BarrierIntakeCoordinator:
             and not self._collector_executor.has_pending_group_closes()
         ):
             return []
-        if not self._undisposed_sweep_outcomes:
+        retrying = bool(self._undisposed_sweep_outcomes)
+        if not retrying:
             self._undisposed_sweep_outcomes.extend(self._collector_executor.flush_restored_complete_groups(ctx))
         dispositions: list[BarrierIntakeDisposition] = []
         while self._undisposed_sweep_outcomes:
             outcome = self._undisposed_sweep_outcomes[0]
             scope_row_id = outcome.consumed_tokens[0].row_id if outcome.consumed_tokens else ""
-            disposition = self._dispose_collector_outcome(outcome, scope_row_id=scope_row_id)
+            disposition = self._dispose_collector_outcome(outcome, scope_row_id=scope_row_id, retrying=retrying)
             del self._undisposed_sweep_outcomes[0]
+            retrying = False  # Only the head could have begun settlement on the previous pass.
             if disposition is not None:
                 dispositions.append(disposition)
         if not shutdown_requested(ctx.shutdown_event):
@@ -1043,20 +1137,56 @@ class BarrierIntakeCoordinator:
                 missing.append(token)
         return tuple(missing)
 
-    def _dispose_collector_outcome(self, outcome: CollectorOutcome, *, scope_row_id: str) -> BarrierIntakeDisposition | None:
+    def _remaining_collector_survivors(self, survivors: tuple[TokenInfo, ...]) -> tuple[TokenInfo, ...]:
+        """A retried sweep may have committed a prefix before losing its acknowledgement."""
+        remaining = {member.token_id for member in survivors}
+        for terminal in self._data_flow.get_token_outcomes_for_row(self._run_id, survivors[0].row_id):
+            if not terminal.completed or terminal.token_id not in remaining:
+                continue
+            if (
+                terminal.outcome is not TerminalOutcome.SUCCESS
+                or terminal.path is not TerminalPath.COALESCED
+                or terminal.sink_name is not None
+                or terminal.batch_id is not None
+                or terminal.error_hash is not None
+                or terminal.context_json is not None
+            ):
+                raise AuditIntegrityError(f"Cannot retry collector settlement with conflicting terminal for {terminal.token_id!r}")
+            remaining.remove(terminal.token_id)
+        return tuple(member for member in survivors if member.token_id in remaining)
+
+    def _dispose_collector_outcome(
+        self, outcome: CollectorOutcome, *, scope_row_id: str, retrying: bool = False
+    ) -> BarrierIntakeDisposition | None:
         """Turn one ``CollectorOutcome`` (arrival OR replayed loss) into its disposition.
 
         ``held`` keeps the row BLOCKED — including the executor's post-closure
         same-token skip (M-1's mixed signal): at intake that arm is
         unreachable anyway, because a redelivered claim of an already-adopted
         row is ``adopted=False`` and never reaches ``accept``. A release
-        consumes every member's BLOCKED row and emits the continuation in
+        consumes every member's BLOCKED row and emits any continuations in
         ONE ``complete_barrier``; a failure terminalizes the arrived members
         through the settle seam (which also walks their remaining lineage
         for an enclosing bound frame — escalation) and releases their rows.
         A plugin-free close with nothing consumed (all members lost under
         best_effort, or an empty expansion) has no rows to move.
         """
+        if outcome.closed_without_plugin == GroupSettlementReason.ALL_MEMBERS_LOST.value:
+            if (
+                outcome.held
+                or outcome.collector_name is None
+                or outcome.group_id is None
+                or outcome.failure_reason is not None
+                or outcome.consumed_tokens
+                or outcome.released_tokens
+            ):
+                raise OrchestrationInvariantError(
+                    f"Invalid all_members_lost outcome for collector {outcome.collector_name!r} group {outcome.group_id!r}."
+                )
+            # No collector failure and no survivor to walk the enclosing
+            # lineage. Intake still owes the contribution the opener consumed.
+            self._park_enclosing_loss(outcome.collector_name, outcome.group_id, _EnclosingLoss(failure_reason=None))
+            return None
         if outcome.held:
             return BarrierIntakeDisposition(kind=BarrierIntakeDispositionKind.HELD)
         if outcome.collector_name is None or outcome.group_id is None:
@@ -1065,24 +1195,26 @@ class BarrierIntakeCoordinator:
         group_id = outcome.group_id
         barrier_key = collector_barrier_key(str(collector_name), group_id)
 
-        if outcome.released_tokens:
+        # A successful flush has a surviving representative even when the
+        # plugin emitted no children. A nested closer still owes its parent
+        # exactly one contribution, as enforced at plugin postflight.
+        if outcome.surviving_tokens and outcome.failure_reason is None and outcome.closed_without_plugin is None:
+            if len(outcome.released_tokens) != 1:
+                if self._collector_executor is None or collector_name not in self._collector_node_ids:
+                    raise OrchestrationInvariantError(f"Cannot resolve collector {collector_name!r} in the current graph.")
+                if self._collector_executor.is_nested_closer(self._collector_node_ids[collector_name]):
+                    raise OrchestrationInvariantError(
+                        f"Nested collector {collector_name!r} group {group_id!r} requires exactly one output."
+                    )
             if self._complete_collector_fire is None or self._route_collector_release is None:
                 raise OrchestrationInvariantError(
                     f"Collector {collector_name!r} released a group but the fire-completion seams are not wired."
                 )
-            # Item 14: the executor writes no survivor terminal (only the
-            # Ruling-36 quarantine writes), so the seam records whatever
-            # terminal it finds MISSING among the consumed members.
-            # A quarantined member already holds (FAILURE, QUARANTINED_AT_SOURCE)
-            # and is skipped; a second write would trip
-            # ix_token_outcomes_terminal_unique. Survivors carry
-            # (SUCCESS, COALESCED) with sink_name None — the consumed-input
-            # disposition coalesce members already carry, discriminated from
-            # a routed output by is_counted_coalesced_output. Written BEFORE
-            # complete_barrier, mirroring coalesce_tokens (member terminals
-            # land with the release mint, then the journal transition).
+            # The mint checked all arrivals under lock and completed exactly
+            # the quarantines. Only a retried sweep can have settled survivors.
+            survivors = outcome.surviving_tokens
             self._record_group_member_terminals(
-                self._unterminalized(outcome.consumed_tokens),
+                self._remaining_collector_survivors(survivors) if retrying else survivors,
                 group_id=group_id,
                 failure_reason="",
                 child_items=[],
@@ -1114,6 +1246,8 @@ class BarrierIntakeCoordinator:
             )
             for token in outcome.quarantined_tokens:
                 self._emit_token_completed(token, outcome=TerminalOutcome.FAILURE, path=TerminalPath.QUARANTINED_AT_SOURCE)
+            if not outcome.released_tokens:
+                return BarrierIntakeDisposition(kind=BarrierIntakeDispositionKind.TERMINAL, results=quarantine_results)
             if release.sink_results:
                 return BarrierIntakeDisposition(
                     kind=BarrierIntakeDispositionKind.PENDING_SINK,
@@ -1177,7 +1311,8 @@ class BarrierIntakeCoordinator:
                 child_items=tuple(failure_child_items),
             )
 
-        if outcome.closed_without_plugin is not None and not outcome.consumed_tokens:
+        if outcome.closed_without_plugin == GroupSettlementReason.EMPTY_EXPANSION.value and not outcome.consumed_tokens:
+            # The opener's filter disposition already owns this loss.
             return None
 
         raise OrchestrationInvariantError(
@@ -1309,16 +1444,37 @@ class BarrierIntakeCoordinator:
         dispositions: list[BarrierIntakeDisposition] = []
         if self._coalesce_executor is None and self._row_union_executor is None and self._collector_executor is None:
             return dispositions
-        losses = self._scheduler.list_unadopted_group_losses(run_id=self._run_id)
+        losses = self._scheduler.list_unadopted_group_losses(
+            run_id=self._run_id, verify_lineage=True, bindings=self._group_settlement_bindings()
+        )
         if not losses:
             return dispositions
         if ctx is not None and shutdown_requested(ctx.shutdown_event):
             return dispositions
         coordination_token = self._require_coordination_token()
         collector_names = {str(name) for name in self._collector_node_ids}
+        row_union_names = {str(name) for name in self._row_union_node_ids}
         for loss in losses:
             if ctx is not None and shutdown_requested(ctx.shutdown_event):
                 return dispositions
+            # An intake-staged escalation is replayed after sibling arrivals. A
+            # takeover may have interrupted the claim that would have parked a
+            # sibling already at this closer. Let that claim reach intake first.
+            coalesce_name = CoalesceName(loss.closer_name)
+            if (
+                loss.reason in _ENCLOSING_LOSS_REASONS
+                and coalesce_name in self._coalesce_node_ids
+                and self._scheduler.group_losses.has_pending_coalesce_sibling(loss, node_id=self._coalesce_node_ids[coalesce_name])
+            ):
+                continue
+            collector = None
+            if loss.closer_name in collector_names:
+                collector = self._collector_executor
+                if collector is None:
+                    raise OrchestrationInvariantError(
+                        f"Durable group loss {loss.loss_id!r} targets collector {loss.closer_name!r}, but no collector executor is configured."
+                    )
+                collector.require_group_owner(loss.closer_name, loss.group_id)
             # Mark only the loss this iteration will notify. Once the mark
             # commits, finish that notification even if shutdown arrived in
             # the transaction; collector close defers its fresh plugin arm.
@@ -1328,20 +1484,16 @@ class BarrierIntakeCoordinator:
                 coordination_token=coordination_token,
             )
             row_id = self._row_id_for_loss(loss)
-            if loss.closer_name in collector_names:
-                if self._collector_executor is None:
-                    raise OrchestrationInvariantError(
-                        f"Durable group loss {loss.loss_id!r} targets collector {loss.closer_name!r}, but no collector executor is configured."
-                    )
+            if collector is not None:
                 if ctx is None:
                     raise OrchestrationInvariantError(
                         f"Durable group loss {loss.loss_id!r} targets collector {loss.closer_name!r} on a replay path "
                         "with no PluginContext (the empty-aggregation flush); ruling 25 makes an aggregation member "
                         "inside a bound region unbuildable, so this loss should not exist. Engine/builder bug."
                     )
-                if self._collector_executor.has_replayed_member_loss(loss.closer_name, loss.group_id, loss.member_key):
+                if collector.has_replayed_member_loss(loss.closer_name, loss.group_id, loss.member_key):
                     continue
-                collector_outcome = self._collector_executor.notify_member_lost(
+                collector_outcome = collector.notify_member_lost(
                     loss.closer_name,
                     loss.group_id,
                     loss.member_key,
@@ -1354,7 +1506,7 @@ class BarrierIntakeCoordinator:
                 if collector_disposition is not None:
                     dispositions.append(collector_disposition)
                 continue
-            if loss.closer_name in {str(name) for name in self._row_union_node_ids}:
+            if loss.closer_name in row_union_names:
                 if self._row_union_executor is None or self._complete_row_union_fire is None:
                     raise OrchestrationInvariantError(
                         f"Durable group loss {loss.loss_id!r} targets row_union {loss.closer_name!r}, "
@@ -1407,43 +1559,31 @@ class BarrierIntakeCoordinator:
                 reason=loss.reason,
             )
             if outcome is None:
+                self.note_loss_at_coalesce(coalesce_name=loss.closer_name, group_id=loss.group_id)
                 continue
-            coalesce_name = CoalesceName(loss.closer_name)
-            if outcome.merged_token is not None:
-                dispositions.append(self._fire_coalesce_merge(coalesce_name, outcome, scope_row_id=row_id))
-                continue
-            if outcome.failure_reason:
-                # Replayed must-fail (§6.2: a must-fail group fails within one
-                # drain iteration of the loss becoming visible): the SAME
-                # failed-group seam as the live notification and the intake
-                # arm — one result per consumed held sibling. Out-of-claim
-                # (Ruling 43): an escalated loss the settlement walk stages is
-                # drained into this release's transaction. loss.group_id IS
-                # the failed group's own id — no need to re-derive it from a
-                # consumed token's lineage.
-                self.note_group_failed(closer_name=loss.closer_name, group_id=loss.group_id, reason=outcome.failure_reason)
-                replay_child_items: list[WorkItem] = []
-                replay_results = self._settle_failed_coalesce_group(
-                    tuple(outcome.consumed_tokens),
-                    coalesce_name=coalesce_name,
-                    group_id=loss.group_id,
-                    failure_reason=outcome.failure_reason,
-                    child_items=replay_child_items,
-                    losses_ride_claim=False,
-                )
-                dispositions.append(
-                    BarrierIntakeDisposition(
-                        kind=BarrierIntakeDispositionKind.TERMINAL,
-                        results=tuple(replay_results),
-                        child_items=tuple(replay_child_items),
-                    )
-                )
-                continue
-            raise OrchestrationInvariantError(
-                f"Replayed group loss {loss.loss_id!r} ({loss.closer_name!r}/{row_id!r}/{loss.member_key!r}) "
-                f"produced an invalid CoalesceOutcome: held={outcome.held}, merged=None, failure_reason=None."
-            )
+            dispositions.append(self._dispose_coalesce_verdict(CoalesceName(loss.closer_name), loss.group_id, outcome))
         return dispositions
+
+    def _dispose_coalesce_verdict(
+        self, coalesce_name: CoalesceName, group_id: str, outcome: CoalesceOutcome, *, restored: bool = False
+    ) -> BarrierIntakeDisposition:
+        """Publish one restored or loss-triggered group verdict through the normal settlement channel."""
+        if outcome.merged_token is not None:
+            return self._fire_coalesce_merge(coalesce_name, outcome, scope_row_id=outcome.merged_token.row_id)
+        if not outcome.failure_reason:
+            raise OrchestrationInvariantError(f"Coalesce {coalesce_name!r} group {group_id!r} produced no merge or failure verdict")
+        self.note_group_failed(closer_name=str(coalesce_name), group_id=group_id, reason=outcome.failure_reason)
+        child_items: list[WorkItem] = []
+        results = self._settle_failed_coalesce_group(
+            tuple(outcome.consumed_tokens),
+            coalesce_name=coalesce_name,
+            group_id=group_id,
+            failure_reason=outcome.failure_reason,
+            child_items=child_items,
+            losses_ride_claim=False,
+            resume_recorded_terminals=restored,
+        )
+        return BarrierIntakeDisposition(kind=BarrierIntakeDispositionKind.TERMINAL, results=tuple(results), child_items=tuple(child_items))
 
     def replay_durable_group_losses(self, ctx: PluginContext | None = None) -> tuple[BarrierIntakeDisposition, ...]:
         """Replay committed loss-ledger entries after their producer commits.
@@ -1464,12 +1604,69 @@ class BarrierIntakeCoordinator:
     def note_group_failed(self, *, closer_name: str, group_id: str, reason: str) -> None:
         """Park a closer FAIL verdict for intake-time escalation (spec §6.3).
 
-        Idempotent in-memory park. It is not re-derived at takeover: a loss
-        committed as already adopted is not replayed, so a verdict that no
-        intake pass has staged is lost with the process, and the resume then
-        refuses over the enclosing member that cannot settle. Escalation
-        staging is idempotent on the ledger's natural key."""
-        self._failed_group_notes[(closer_name, group_id)] = reason
+        Idempotent in-memory park. A verdict that no intake pass has staged
+        is lost with the process; the first intake pass after a restore parks
+        it again from the audit record (``_repark_restored_group_failures``).
+        Escalation staging is idempotent on the ledger's natural key."""
+        self._park_enclosing_loss(closer_name, group_id, _EnclosingLoss(failure_reason=reason))
+
+    def note_loss_at_coalesce(self, *, coalesce_name: str, group_id: str) -> None:
+        """Park the group's failure again if the loss reached a group that had already failed.
+
+        A claim can fail its group, and commit that, before its own loss
+        commits. If the worker stops in between, the record shows a failed
+        group and no loss, so a restore cannot tell that the enclosing member
+        is owed one. The claim runs again and reports the same loss here. In
+        an uninterrupted run the verdict is still parked, because it waits
+        for the roster that this loss completes.
+        """
+        if self._coalesce_executor is not None and self._coalesce_executor.closed_by_failure(coalesce_name, group_id):
+            self.note_group_failed(closer_name=coalesce_name, group_id=group_id, reason=_RESTORED_GROUP_FAILURE_REASON)
+
+    def _park_enclosing_loss(self, closer_name: str, group_id: str, note: _EnclosingLoss) -> None:
+        # Restored evidence and live loss replay may describe the same close.
+        # Preserve the original note and reject a contradictory disposition.
+        key = (closer_name, group_id)
+        if key not in self._failed_group_notes:
+            self._failed_group_notes[key] = note
+            return
+        previous = self._failed_group_notes[key]
+        if previous.ledger_reason != note.ledger_reason:
+            raise AuditIntegrityError(
+                f"Group {group_id!r} at {closer_name!r} has conflicting enclosing losses "
+                f"{previous.ledger_reason!r} and {note.ledger_reason!r}."
+            )
+
+    def _repark_restored_group_failures(self) -> None:
+        """Recover enclosing losses owed by failed groups and all-lost best-effort collectors.
+
+        Runs once, at first intake or at the owed-work count if shutdown
+        comes first. The candidates are read from the audit record.
+        ``_finish_intake_pass`` then stages each one through the usual roster,
+        opener and natural-key checks. A verdict the
+        coalesce restore sweep parks as well lands on the same key.
+        """
+        self._group_failure_repark_owed = False
+        bindings = self._group_settlement_bindings()
+        if not isinstance(self._barrier_restore_reads, BarrierRestoreReadModel):
+            if not bindings.escalation_candidate_closers():
+                return
+            raise OrchestrationInvariantError("Re-parking restored group failures requires the barrier restore read model")
+        failed = self._settlement.failed_groups(
+            run_id=self._run_id,
+            bindings=bindings,
+            restore=self._barrier_restore_reads,
+        )
+        for group in failed:
+            if group.all_members_lost:
+                self._park_enclosing_loss(group.closer_name, group.group_id, _EnclosingLoss(failure_reason=None))
+            else:
+                self.note_group_failed(closer_name=group.closer_name, group_id=group.group_id, reason=_RESTORED_GROUP_FAILURE_REASON)
+
+    def _group_settlement_bindings(self) -> GroupBindingView:
+        if self._settlement_bindings is None:
+            self._settlement_bindings = group_binding_view_from_bindings(self._group_bindings.bindings)
+        return self._settlement_bindings
 
     def _note_coalesce_group_failed_from_token(self, *, closer_name: str, token: TokenInfo, reason: str) -> None:
         """Park a FAIL verdict keyed on the arriving/consumed token's innermost
@@ -1539,7 +1736,7 @@ class BarrierIntakeCoordinator:
         self.note_group_failed(closer_name=closer_name, group_id=group_id, reason=reason)
 
     def _binding_for_closer_name(self, closer_name: str) -> GroupBinding | None:
-        """The FAILED group's own binding (spec §7 rule 1: a closer closes at
+        """The binding for a closer (spec §7 rule 1: a closer closes at
         most one group, so ``closer_name`` resolves at most one binding).
         ``None`` means this build's registry carries no binding for the
         closer at all — a bare legacy processor wired only through
@@ -1556,63 +1753,19 @@ class BarrierIntakeCoordinator:
 
     def _group_roster_settled(self, *, closer_name: str, group_id: str, binding: GroupBinding) -> bool:
         """Whether every minted member of the failed group has durably closed
-        (spec §6.3 item 2): a `group_losses` row OR a completed
-        `token_outcomes` row for the member's own token. FORK rosters are the
-        binding's static `member_roster` (the config roster authority); EXPAND
-        rosters are runtime-minted, so they are read from `token_lineage_frames`
-        and cross-checked against `group_records.member_count` (spec §5)."""
-        if binding.kind is FrameKind.FORK:
-            roster = binding.member_roster
-        else:
-            roster = self._execution.member_keys_for_group(run_id=self._run_id, group_id=group_id)
-            record = self._execution.get_group_record(run_id=self._run_id, group_id=group_id)
-            if record is None or record.member_count != len(roster):
-                raise AuditIntegrityError(
-                    f"EXPAND group {group_id!r} (run {self._run_id!r}) roster mismatch: "
-                    f"group_records.member_count={None if record is None else record.member_count!r}, "
-                    f"DISTINCT token_lineage_frames.member_key count={len(roster)}."
-                )
-        settled_members = {
-            loss.member_key
-            for loss in self._scheduler.list_group_losses(run_id=self._run_id, closer_names=frozenset({closer_name}))
-            if loss.group_id == group_id
-        }
-        for member_key in roster:
-            if member_key in settled_members:
-                continue
-            token_id = self._execution.resolve_group_member_token(
-                run_id=self._run_id, kind=binding.kind, group_id=group_id, member_key=member_key
-            )
-            outcome = self._data_flow.get_token_outcome(token_id)
-            if outcome is None or not outcome.completed:
-                return False
-        return True
+        (spec §6.3 item 2); the shared read is
+        :meth:`GroupSettlementReads.roster_settled`. FORK rosters are the
+        binding's static `member_roster` (the config roster authority)."""
+        return self._settlement.roster_settled(
+            run_id=self._run_id, closer_name=closer_name, group_id=group_id, kind=binding.kind, fork_roster=binding.member_roster
+        )
 
-    def _enclosing_bound_frame(self, group_id: str) -> tuple[LineageFrame, GroupBinding] | None:
-        """The ENCLOSING bound frame for a failed group (spec §6.3 item 3):
-        read any member token's durable lineage frames, drop the failed
-        group's own frame, walk the remainder innermost-first to the first
-        BOUND frame. `None` means outermost — today's behaviour verbatim
-        (ruling 19)."""
-        witness_token_id = self._execution.any_member_token_for_group(run_id=self._run_id, group_id=group_id)
-        if witness_token_id is None:
-            raise AuditIntegrityError(
-                f"Escalation for group {group_id!r} (run {self._run_id!r}) found no token_lineage_frames "
-                "witness — the ledger references a group the audit trail never minted."
-            )
-        full_path = self._data_flow.load_lineage_paths(self._run_id, [witness_token_id])[witness_token_id]
-        own_frame_indexes = [i for i, frame in enumerate(full_path) if frame.group_id == group_id]
-        if not own_frame_indexes:
-            raise AuditIntegrityError(
-                f"Escalation for group {group_id!r} (run {self._run_id!r}): witness token {witness_token_id!r} was "
-                f"selected BY membership of that group, yet its loaded lineage path carries no frame for it "
-                f"({full_path!r}) — token_lineage_frames disagrees with itself."
-            )
-        for frame in reversed(full_path[: own_frame_indexes[0]]):
-            binding = self._group_bindings.binding_for(frame)
-            if binding is not None:
-                return frame, binding
-        return None
+    def registered_closer_for_frame(self, frame: LineageFrame) -> str | None:
+        """Recover a missing EXPAND registration before walking past a collector."""
+        binding = self._group_bindings.binding_for(frame)
+        if binding is None and frame.kind is FrameKind.EXPAND and self._rederive_expand_binding is not None:
+            binding = self._rederive_expand_binding(frame)
+        return None if binding is None else binding.closer_name
 
     def _escalated_member_token_id(self, *, failed_group_id: str, enclosing: LineageFrame) -> str:
         """The ONE token identity an escalated loss is recorded against
@@ -1626,23 +1779,9 @@ class BarrierIntakeCoordinator:
         item 4): the failed group's opener IS the enclosing member it
         consumed, and a group that FAILED minted no successor, so the two
         must coincide. A mismatch means a successor was minted at that frame
-        by a group the ledger says failed — lineage corruption, fail closed."""
-        record = self._execution.get_group_record(run_id=self._run_id, group_id=failed_group_id)
-        if record is None:
-            raise AuditIntegrityError(
-                f"Escalation for group {failed_group_id!r} (run {self._run_id!r}) has no group_records row — "
-                "the ledger references a group the audit trail never minted."
-            )
-        resolved = self._execution.resolve_group_member_token(
-            run_id=self._run_id, kind=enclosing.kind, group_id=enclosing.group_id, member_key=enclosing.member_key
-        )
-        if resolved != record.opener_token_id:
-            raise AuditIntegrityError(
-                f"Escalation for failed group {failed_group_id!r} (run {self._run_id!r}): the live token at the "
-                f"enclosing frame {enclosing!r} is {resolved!r}, but the failed group's opener is "
-                f"{record.opener_token_id!r} — a successor was minted at that frame by a group the ledger says failed."
-            )
-        return resolved
+        by a group the ledger says failed — lineage corruption, fail closed.
+        The shared read is :meth:`GroupSettlementReads.escalated_member_token`."""
+        return self._settlement.escalated_member_token(run_id=self._run_id, failed_group_id=failed_group_id, enclosing=enclosing)
 
     def _stage_escalation_loss(self, spec: GroupLossSpec, *, frame_kind: FrameKind, binding: GroupBinding) -> None:
         """Durable escalation write (spec §6.3): authenticate against the
@@ -1663,20 +1802,21 @@ class BarrierIntakeCoordinator:
 
     def _stage_pending_escalations(self) -> None:
         """Leader-only escalation pass, run once per intake iteration AFTER
-        durable-loss replay: for each parked FAIL verdict whose roster has
+        durable-loss replay: for each parked closure whose roster has
         durably closed, stage ONE loss against the enclosing bound frame in
         the adoption transaction, authenticated against the roster
         authority, then notify the enclosing closer via the normal replay
         machinery on the next pass.
 
-        Reason is the bare category token "group_failed" (spec §6.3 item 5)
+        A best-effort close uses "all_members_lost". A failure uses
+        the bare category token "group_failed" (spec §6.3 item 5)
         — NEVER conflated with "row_union_group_failed" (a direct row-union
         closure): "group_failed" names an ESCALATED loss, where an inner
         group's failure consumed the outer member; "row_union_group_failed"
         names a row-union group's OWN direct closure. Consumers key routing
         decisions on this distinction.
         """
-        for (closer_name, group_id), _reason in list(self._failed_group_notes.items()):
+        for (closer_name, group_id), note in list(self._failed_group_notes.items()):
             failed_binding = self._binding_for_closer_name(closer_name)
             if failed_binding is None:
                 # No roster authority for this closer at all (see
@@ -1691,17 +1831,24 @@ class BarrierIntakeCoordinator:
                 continue
             if not self._group_roster_settled(closer_name=closer_name, group_id=group_id, binding=failed_binding):
                 continue
-            enclosing = self._enclosing_bound_frame(group_id)
+            enclosing = self._settlement.enclosing_frame(
+                run_id=self._run_id,
+                group_id=group_id,
+                closer_for_frame=self.registered_closer_for_frame,
+            )
             if enclosing is None:
                 del self._failed_group_notes[(closer_name, group_id)]
                 continue  # outermost: declared terminal handling already ran (ruling 19)
-            frame, binding = enclosing
+            frame, enclosing_closer = enclosing
+            binding = self._binding_for_closer_name(enclosing_closer)
+            if binding is None:
+                raise OrchestrationInvariantError(f"Enclosing closer {enclosing_closer!r} has no group binding.")
             spec = GroupLossSpec(
                 closer_name=binding.closer_name,
                 group_id=frame.group_id,
                 member_key=frame.member_key,
                 token_id=self._escalated_member_token_id(failed_group_id=group_id, enclosing=frame),
-                reason=GROUP_FAILED_REASON,
+                reason=note.ledger_reason,
             )
             self._stage_escalation_loss(spec, frame_kind=frame.kind, binding=binding)
             del self._failed_group_notes[(closer_name, group_id)]
@@ -1739,12 +1886,18 @@ class BarrierRecoveryCoordinator:
         ) = None,
         complete_recorded_aggregation_failure: Callable[[_FailedFlushDisposition], object] | None = None,
         complete_committed_coalesce_residual: Callable[[CommittedCoalesceResidual, Sequence[TokenWorkItem]], None] | None = None,
+        prepare_committed_collector_release: Callable[[CommittedCollectorResidual], CollectorRelease] | None = None,
+        complete_committed_collector_residual: (
+            Callable[[CommittedCollectorResidual, tuple[TokenInfo, ...], CollectorRelease], None] | None
+        ) = None,
+        closer_for_frame: Callable[[LineageFrame], str | None] | None = None,
         collector_executor: CollectorExecutor | None = None,
         collector_node_ids: Mapping[CollectorName, NodeID] | None = None,
     ) -> None:
         self._run_id = run_id
         self._scheduler = scheduler
         self._barrier_restore_reads = barrier_restore_reads
+        self._closer_for_frame = closer_for_frame
         self._collector_executor = collector_executor
         self._collector_node_ids: Mapping[CollectorName, NodeID] = collector_node_ids or {}
         self._execution = execution
@@ -1766,6 +1919,8 @@ class BarrierRecoveryCoordinator:
         self._prepare_recorded_aggregation_failure = prepare_recorded_aggregation_failure
         self._complete_recorded_aggregation_failure = complete_recorded_aggregation_failure
         self._complete_committed_coalesce_residual = complete_committed_coalesce_residual
+        self._prepare_committed_collector_release = prepare_committed_collector_release
+        self._complete_committed_collector_residual = complete_committed_collector_residual
 
     def _require_coordination_token(self) -> CoordinationToken:
         if not isinstance(self._coordination_token, CoordinationToken):
@@ -1842,7 +1997,7 @@ class BarrierRecoveryCoordinator:
         ambiguous = (coalesce_keys & aggregation_keys) | (row_union_keys & aggregation_keys) | (coalesce_keys & row_union_keys)
         if ambiguous:
             raise OrchestrationInvariantError(
-                f"Barrier-key namespace collision between coalesce names and aggregation node ids: {sorted(ambiguous)}. "
+                f"Barrier-key namespace collision among coalesce names, row_union names and aggregation node ids: {sorted(ambiguous)}. "
                 "The journal restore partition cannot disambiguate BLOCKED rows for these keys."
             )
 
@@ -1852,6 +2007,7 @@ class BarrierRecoveryCoordinator:
         # here by the same frame the barrier_key check below accepts, so the
         # pre-hold partition can never key a row differently from this check.
         collector_scope_by_work_item: dict[str, tuple[str, str]] = {}
+        unadopted_collector_groups: set[str] = set()
         agg_items_by_node: dict[NodeID, list[TokenWorkItem]] = {}
         coalesce_items: list[TokenWorkItem] = []
         row_union_items: list[TokenWorkItem] = []
@@ -1890,6 +2046,8 @@ class BarrierRecoveryCoordinator:
                         f"{item.lineage_path!r} derive {expected_key!r}; journal corruption — refusing to resume."
                     )
                 collector_scope_by_work_item[item.work_item_id] = (collector_node_by_name[str(item.collector_name)], frame.group_id)
+                if item.barrier_adopted_epoch is None:
+                    unadopted_collector_groups.add(frame.group_id)
             elif (
                 item.barrier_key not in coalesce_keys
                 and item.barrier_key not in row_union_keys
@@ -1964,6 +2122,7 @@ class BarrierRecoveryCoordinator:
         committed_aggregation_output_plans: list[_PreparedAggregationRoute] = []
         recorded_failure_plans: list[_FailedFlushDisposition] = []
         committed_coalesce_plans: list[tuple[CommittedCoalesceResidual, tuple[TokenWorkItem, ...]]] = []
+        failed_coalesce_plans: list[tuple[tuple[str, str], str, tuple[TokenInfo, ...]]] = []
         if self._aggregation_settings:
             members_by_batch: dict[str, list[str]] = {}
             for member in self._execution.get_all_batch_members_for_run(self._run_id):
@@ -2289,15 +2448,17 @@ class BarrierRecoveryCoordinator:
                     for item in released_candidates
                     if item.token_id in member_token_ids
                 }
-                for released_key in sorted(member_keys):
-                    row_union_released_groups.append(
-                        [
-                            item
-                            for item in row_union_items
-                            if (str(item.barrier_key), fork_group_id_by_token_id[item.token_id]) == released_key
-                            and item.token_id not in residual_token_ids
-                        ]
-                    )
+                released_members: dict[tuple[str, str], list[TokenWorkItem]] = {key: [] for key in member_keys}
+                surviving_row_union_items: list[TokenWorkItem] = []
+                for item in row_union_items:
+                    member_key = (str(item.barrier_key), fork_group_id_by_token_id[item.token_id])
+                    if member_key in released_members:
+                        if item.token_id not in residual_token_ids:
+                            released_members[member_key].append(item)
+                    elif item.token_id in row_union_state_ids:
+                        surviving_row_union_items.append(item)
+                row_union_released_groups.extend(released_members[key] for key in sorted(released_members))
+                row_union_items = surviving_row_union_items
                 # A residual without a recorded terminal outcome (crash before
                 # record_token_outcome, or adoption committed but accept()
                 # never ran) has an incomplete audit trail: reset it to
@@ -2309,12 +2470,6 @@ class BarrierRecoveryCoordinator:
                     for item in holdless
                     if (str(item.barrier_key), fork_group_id_by_token_id[item.token_id]) not in released_group_keys
                     or (item.token_id in residual_token_ids and item.token_id not in residual_terminal_ids)
-                ]
-                row_union_items = [
-                    item
-                    for item in row_union_items
-                    if item.token_id in row_union_state_ids
-                    and (str(item.barrier_key), fork_group_id_by_token_id[item.token_id]) not in member_keys
                 ]
 
             if row_union_holdless_items:
@@ -2368,7 +2523,10 @@ class BarrierRecoveryCoordinator:
         # accept() never wrote the PENDING hold node_state (the leader died
         # between steps 1 and 2 of the coalesce intake adoption).
         #
-        # Two sub-cases, identified by whether the group's (coalesce_name,
+        # First recover a committed merge receipt or a failed group whose
+        # recorded member roster is still BLOCKED. Both precede late-row
+        # classification: the group's own members must finish its disposition.
+        # The remaining rows have two sub-cases, identified by whether the group's (coalesce_name,
         # fork_group_id) key is Landscape-completed via
         # get_completed_group_ids_for_nodes — re-keyed (elspeth-14660ce1c0,
         # F-1): the a195a3512 checkpoint report flagged this classification
@@ -2395,29 +2553,27 @@ class BarrierRecoveryCoordinator:
         coalesce_holdless_items: list[TokenWorkItem] = []
         if coalesce_items:
             recovered_coalesce_member_ids: set[str] = set()
+            # Sibling forks may share a source row. Partition by the same
+            # closer and fork identity used by the durable receipt lookup.
+            groups_by_node: dict[str, dict[str, list[TokenWorkItem]]] = {str(name): {} for name in self._coalesce_node_ids}
+            coalesce_fork_group_id_by_token_id: dict[str, str] = {}
+            for item in coalesce_items:
+                group_id = path_fork_group_id(item.lineage_path)
+                if group_id is None:
+                    raise AuditIntegrityError(
+                        f"Restore reconcile: coalesce journal item for token {item.token_id!r} at "
+                        f"{item.barrier_key!r} (run {self._run_id!r}) has no innermost FORK frame — "
+                        "only forked branch tokens block at a coalesce barrier; journal corruption."
+                    )
+                coalesce_fork_group_id_by_token_id[item.token_id] = group_id
+                node_groups = groups_by_node[str(item.barrier_key)]
+                if group_id not in node_groups:
+                    node_groups[group_id] = []
+                node_groups[group_id].append(item)
             for coalesce_name, coalesce_node_id in self._coalesce_node_ids.items():
-                node_items = [item for item in coalesce_items if item.barrier_key == str(coalesce_name)]
-                # elspeth-8655045f98 (arch-M1 site #4): group identity, not
-                # row_id — two sibling fork groups can share row_id and each
-                # commit their own completed coalesce_effects row at this
-                # node; a row_id-keyed loop lumps their BLOCKED items
-                # together and asks get_committed_coalesce_residual a
-                # row-scoped question the durable ledger can no longer
-                # answer with one row. Same derivation shape as the
-                # holdless-reconcile classification below.
-                coalesce_residual_group_ids_by_token_id: dict[str, str] = {}
-                for item in node_items:
-                    group_id = path_fork_group_id(item.lineage_path)
-                    if group_id is None:
-                        raise AuditIntegrityError(
-                            f"Restore reconcile: coalesce journal item for token {item.token_id!r} at "
-                            f"{item.barrier_key!r} (run {self._run_id!r}) has no innermost FORK frame — "
-                            "only forked branch tokens block at a coalesce barrier; journal corruption."
-                        )
-                    coalesce_residual_group_ids_by_token_id[item.token_id] = group_id
-                group_ids = sorted(set(coalesce_residual_group_ids_by_token_id.values()))
-                for group_id in group_ids:
-                    group_items = tuple(item for item in node_items if coalesce_residual_group_ids_by_token_id[item.token_id] == group_id)
+                node_groups = groups_by_node[str(coalesce_name)]
+                for group_id in sorted(node_groups):
+                    group_items = node_groups[group_id]
                     coalesce_residual = self._barrier_restore_reads.get_committed_coalesce_residual(
                         self._run_id,
                         coalesce_node_id=str(coalesce_node_id),
@@ -2426,6 +2582,22 @@ class BarrierRecoveryCoordinator:
                         blocked_token_ids=tuple(item.token_id for item in group_items),
                     )
                     if coalesce_residual is None:
+                        if any(item.token_id not in coalesce_state_ids for item in group_items):
+                            failure = self._barrier_restore_reads.get_recorded_coalesce_failure(
+                                self._run_id, str(coalesce_node_id), group_items
+                            )
+                            if failure is not None:
+                                reason, member_items = failure
+                                members = tuple(
+                                    token_from_journal_item(
+                                        item,
+                                        attempt_offset=attempt_offsets[item.token_id],
+                                        resume_checkpoint_id=restore.resume_checkpoint_id,
+                                    )
+                                    for item in member_items
+                                )
+                                failed_coalesce_plans.append(((str(coalesce_name), group_id), reason, members))
+                                recovered_coalesce_member_ids.update(item.token_id for item in member_items)
                         continue
                     if self._complete_committed_coalesce_residual is None:
                         raise OrchestrationInvariantError(
@@ -2444,20 +2616,6 @@ class BarrierRecoveryCoordinator:
 
             holdless = [item for item in coalesce_items if item.token_id not in coalesce_state_ids]
             if holdless:
-                # Group identity for classification (F-1): derived from each
-                # item's innermost FORK frame, not row_id. scope_row_id below
-                # stays item.row_id deliberately — a different, row-scoped
-                # concept, same split as the coalesce/row_union live paths.
-                coalesce_fork_group_id_by_token_id: dict[str, str] = {}
-                for item in holdless:
-                    group_id = path_fork_group_id(item.lineage_path)
-                    if group_id is None:
-                        raise AuditIntegrityError(
-                            f"Restore reconcile: coalesce journal item for token {item.token_id!r} at "
-                            f"{item.barrier_key!r} (run {self._run_id!r}) has no innermost FORK frame — "
-                            "only forked branch tokens block at a coalesce barrier; journal corruption."
-                        )
-                    coalesce_fork_group_id_by_token_id[item.token_id] = group_id
                 # Resolve the Landscape completed set once for all holdless groups.
                 node_id_to_coalesce_name: dict[str, str] = {str(nid): str(name) for name, nid in self._coalesce_node_ids.items()}
                 completed_pairs = self._barrier_restore_reads.get_completed_group_ids_for_nodes(
@@ -2533,21 +2691,38 @@ class BarrierRecoveryCoordinator:
         # spec §6.2/§E.4: the durable group_losses ledger is the restore
         # source of truth for lost_branches across takeover — read the FULL
         # table regardless of adopted_epoch (stated requirement); the D3
-        # checkpoint scalar is retained as a cross-check only (union, table
-        # wins on a reason disagreement — the first durable record may
-        # already have fired a must-fail policy).
+        # checkpoint scalar is retained as a cross-check (the ledger wins
+        # on a reason disagreement). Intake owns delivery of an escalation
+        # whose adoption has not committed.
+        # A coalesce can itself be inside a collector. Read both possible
+        # parent kinds with their own lineage checks, never row-union history.
+        loss_kinds = {**dict.fromkeys(coalesce_keys, FrameKind.FORK), **dict.fromkeys(collector_names, FrameKind.EXPAND)}
         durable_group_losses = (
             self._scheduler.list_group_losses(
                 run_id=self._run_id,
-                closer_names=frozenset(coalesce_keys),
+                closer_names=frozenset(loss_kinds),
+                verify_lineage=True,
+                frame_kind=loss_kinds if collector_names else FrameKind.FORK,
             )
             if self._coalesce_executor is not None
             else []
         )
         effective_coalesce_scalars: dict[tuple[str, str], CoalescePendingScalars] = dict(scalars.coalesce)
+        escalated_members: dict[str, tuple[str, LineageFrame]] = {}
         if self._coalesce_executor is not None:
             for loss in durable_group_losses:
-                if loss.closer_name in row_union_keys:
+                # A staged loss is evidence for the group its token opened
+                # even when intake still owes delivery to the parent.
+                if loss.reason == GROUP_FAILED_REASON:
+                    if loss.token_id in escalated_members:
+                        raise AuditIntegrityError(f"Multiple enclosing losses for opener {loss.token_id!r}.")
+                    frame = LineageFrame(kind=loss_kinds[loss.closer_name], group_id=loss.group_id, member_key=loss.member_key)
+                    escalated_members[loss.token_id] = (loss.closer_name, frame)
+                if loss.closer_name in collector_names:
+                    continue
+                # Seeding an undelivered escalation could close the group in
+                # the restore sweep before intake adopts a scheduled sibling.
+                if loss.reason in _ENCLOSING_LOSS_REASONS and loss.adopted_epoch is None:
                     continue
                 # WS4 Task 9 (C-2): keyed directly on loss.group_id — the
                 # durable group_losses ledger already carries the group id
@@ -2574,6 +2749,63 @@ class BarrierRecoveryCoordinator:
                 lost_branches[loss.member_key] = loss.reason
                 effective_coalesce_scalars[key] = CoalescePendingScalars(lost_branches=lost_branches)
 
+        # A successful collector may have minted every output before the
+        # scheduler consumed its inputs. Check the entire verdict and reopen
+        # every payload before recording even the first missing terminal.
+        committed_collectors: list[tuple[CommittedCollectorResidual, tuple[TokenInfo, ...], CollectorRelease]] = []
+        history = None
+        if collector_scope_by_work_item:
+            history = self._barrier_restore_reads.get_collector_adoption_history(
+                run_id=self._run_id,
+                node_ids=frozenset(collector_node_by_name.values()),
+                collector_names=frozenset(collector_node_by_name),
+                token_ids=tuple(item.token_id for item in collector_items),
+                group_ids=frozenset(group for _, group in collector_scope_by_work_item.values()),
+            )
+            if history.released_group_ids:
+                if unadopted_collector_groups & history.released_group_ids:
+                    raise AuditIntegrityError("A committed collector release has unadopted BLOCKED members")
+                if self._prepare_committed_collector_release is None or self._complete_committed_collector_residual is None:
+                    raise OrchestrationInvariantError("Committed collector residual recovery requires the processor continuation callback")
+                if self._collector_executor is None:
+                    raise OrchestrationInvariantError("Committed collector residual recovery requires the collector executor")
+                released_collectors: dict[tuple[str, str], list[TokenWorkItem]] = {}
+                pending_collectors: list[TokenWorkItem] = []
+                for item in collector_items:
+                    scope = collector_scope_by_work_item[item.work_item_id]
+                    if scope[1] in history.released_group_ids:
+                        released_collectors.setdefault(scope, []).append(item)
+                    else:
+                        pending_collectors.append(item)
+                collector_items = pending_collectors
+                for (node, closed_group_id), arrivals in released_collectors.items():
+                    name = str(arrivals[0].collector_name)
+                    self._collector_executor.require_group_owner(name, closed_group_id)
+                    receipt = self._barrier_restore_reads.get_committed_collector_residual(
+                        run_id=self._run_id, collector_node_id=node, collector_name=name, group_id=closed_group_id, items=arrivals
+                    )
+                    by_token = {arrival.token_id: arrival for arrival in arrivals}
+                    if (
+                        (receipt.collector_node_id, receipt.collector_name, receipt.group_id) != (node, name, closed_group_id)
+                        or len(by_token) != len(arrivals)
+                        or len(receipt.member_token_ids) != len(arrivals)
+                        or set(receipt.member_token_ids) != by_token.keys()
+                    ):
+                        raise AuditIntegrityError(
+                            f"Committed collector {name!r} group {closed_group_id!r} disagrees with its BLOCKED membership"
+                        )
+                    if self._collector_executor.is_nested_closer(NodeID(node)) and len(receipt.children) != 1:
+                        raise AuditIntegrityError(f"Nested collector {name!r} group {closed_group_id!r} requires exactly one output")
+                    consumed = tuple(
+                        token_from_journal_item(
+                            by_token[member_id],
+                            attempt_offset=attempt_offsets[member_id],
+                            resume_checkpoint_id=restore.resume_checkpoint_id,
+                        )
+                        for member_id in receipt.member_token_ids
+                    )
+                    committed_collectors.append((receipt, consumed, self._prepare_committed_collector_release(receipt)))
+
         # ---- Mutate ---------------------------------------------------------
         # Apply committed-result continuations only after every barrier's
         # journal/audit derivation has succeeded. A corrupt later barrier must
@@ -2594,6 +2826,10 @@ class BarrierRecoveryCoordinator:
             if self._complete_committed_coalesce_residual is None:  # pragma: no cover - checked while planning
                 raise OrchestrationInvariantError("Committed coalesce residual recovery requires the processor continuation callback")
             self._complete_committed_coalesce_residual(coalesce_residual, residual_items)
+        for receipt, consumed, release in committed_collectors:
+            if self._complete_committed_collector_residual is None:
+                raise OrchestrationInvariantError("Committed collector residual recovery requires the processor continuation callback")
+            self._complete_committed_collector_residual(receipt, consumed, release)
 
         # Coalesce first: ONE call for the whole executor (a second call would
         # discard this one — see CoalesceExecutor.restore_from_journal's caller
@@ -2640,11 +2876,15 @@ class BarrierRecoveryCoordinator:
             self._coalesce_executor.restore_from_journal(
                 items=coalesce_items,
                 scalars=effective_coalesce_scalars,
+                escalated_members=escalated_members,
+                closer_for_frame=self._closer_for_frame,
                 state_ids=coalesce_state_ids,
                 attempt_offsets=attempt_offsets,
                 resume_checkpoint_id=restore.resume_checkpoint_id,
                 now=now,
             )
+            for key, reason, members in failed_coalesce_plans:
+                self._coalesce_executor.retain_recorded_failure(key, reason, members)
 
         if self._row_union_executor is not None:
             from elspeth.engine.row_union_executor import RowUnionRestoreEntry
@@ -2714,20 +2954,13 @@ class BarrierRecoveryCoordinator:
             # itself (WS4 fix-round #2) and parks any roster that is already
             # complete; BarrierIntakeCoordinator._flush_restored_collector_groups
             # closes those on the first intake pass after this restore
-            # (META-31). The crash-between-collect_tokens-and-
-            # complete_barrier residual completion (the coalesce/aggregation
-            # residual seams' collector twin) is Phase 2 and is NOT wired here.
+            # (META-31). Published residuals have already left this input.
+            if history is None:
+                raise OrchestrationInvariantError("Collector restore requires the adoption history of its BLOCKED inputs")
             collector_state_ids = self._barrier_restore_reads.get_open_node_state_ids(
                 self._run_id,
                 node_ids=[str(node_id) for node_id in self._collector_node_ids.values()],
                 token_ids=[item.token_id for item in collector_items],
-            )
-            history = self._barrier_restore_reads.get_collector_adoption_history(
-                run_id=self._run_id,
-                node_ids=frozenset(collector_node_by_name.values()),
-                collector_names=frozenset(collector_node_by_name),
-                token_ids=tuple(item.token_id for item in collector_items),
-                group_ids=frozenset(collector_scope_by_work_item[item.work_item_id][1] for item in collector_items),
             )
             # The groups the executor restores below: those with an OPEN hold
             # in this restore's input. Only their losses are rebuilt from the
@@ -2751,7 +2984,6 @@ class BarrierRecoveryCoordinator:
                     and item.token_id not in history.state_token_ids
                     and item.token_id not in history.terminal_token_ids
                     and scope not in history.settled_groups
-                    and scope[1] not in history.released_group_ids
                     and scope not in history.failed_groups
                     and (scope in open_hold_scopes or adopted_loss_scope not in history.adopted_loss_groups)
                 ):
@@ -2860,7 +3092,9 @@ class BarrierRecoveryCoordinator:
         first_token_id: str | None = None
         first_outcome_batch_id: str | None = None
         for item in node_items:
-            live_buffered = self._barrier_restore_reads.list_live_buffered_outcomes(TokenRef(token_id=item.token_id, run_id=self._run_id))
+            live_buffered = self._barrier_restore_reads.list_live_buffered_outcomes(
+                TokenRef(token_id=item.token_id, run_id=self._run_id), aggregation_node_id=str(node_id)
+            )
             if len(live_buffered) > 1:
                 # ADR-030 §C.4 row 6a / §E.4: token_outcomes has no non-terminal
                 # uniqueness; >1 live BUFFERED rows means a deposed leader's

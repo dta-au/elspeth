@@ -8,7 +8,7 @@ dialect's wire schema W back into the flat semantic arguments S admits:
 * the set_pipeline ``{"pipeline": ...}`` envelope is unwrapped, and a
   malformed envelope is the one rejection (``ToolArgumentError``,
   category ``wire_envelope``);
-* on ``openai_strict`` only, a ``null`` at one of the 23 promoted positions
+* on ``openai_strict`` only, a ``null`` at one of the 25 promoted positions
   becomes the omission S expects. Nothing else is touched.
 
 ``encode_semantic_arguments`` is the inverse of the envelope only in S1; the
@@ -33,6 +33,7 @@ from elspeth.contracts.freeze import deep_thaw
 from elspeth.web.composer.protocol import ToolArgumentError
 from elspeth.web.composer.redaction import GetBlobContentArgumentsModel
 from elspeth.web.composer.state import NodeSpec
+from elspeth.web.composer.tool_error_payloads import arg_error_payload
 from elspeth.web.composer.tools._dispatch import (
     _TOOL_SCHEMA_BY_NAME,
     _validate_tool_arguments,
@@ -52,8 +53,6 @@ NONE = ToolContractDialect.NONE
 STRICT = ToolContractDialect.OPENAI_STRICT
 
 _PARAMETERLESS_TOOLS = (
-    "list_blobs",
-    "list_composer_blobs",
     "list_sources",
     "get_expression_grammar",
     "get_audit_info",
@@ -176,9 +175,11 @@ _SEEDS: dict[str, dict[str, Any]] = {
     "wire_secret_ref": {"name": "OPENROUTER_API_KEY", "target": "node", "option_key": "api_key"},
 }
 
-# A valid (non-null) value for each of the 23 promoted positions, valid under
+# A valid (non-null) value for each of the 25 promoted positions, valid under
 # both S and the strict W.
 _PROMOTED_VALUES: dict[tuple[str, tuple[str, ...]], Any] = {
+    ("list_blobs", ("offset",)): 50,
+    ("list_composer_blobs", ("offset",)): 50,
     # Offset zero keeps every independent presence combination valid; actual
     # positive-offset continuation still requires the identity below.
     ("get_blob_content", ("offset_chars",)): 0,
@@ -254,12 +255,12 @@ def _semantic(decoded: DecodedArguments) -> dict[str, Any]:
 # ---------------------------------------------------------------- the seeds
 
 
-def test_the_seeds_cover_exactly_the_35_strict_capable_tools_and_23_promoted_positions() -> None:
+def test_the_seeds_cover_exactly_the_35_strict_capable_tools_and_25_promoted_positions() -> None:
     assert set(_SEEDS) == _strict_capable_names()
     assert len(_SEEDS) == 35
     promoted = {(name, path) for name in _SEEDS for path in _WIRE_TOOL_DEFS[STRICT][name].promoted_paths}
     assert set(_PROMOTED_VALUES) == promoted
-    assert len(promoted) == 23
+    assert len(promoted) == 25
 
 
 @pytest.mark.parametrize("tool", sorted(_SEEDS))
@@ -526,16 +527,22 @@ def test_decode_rejects_a_malformed_set_pipeline_envelope(dialect: ToolContractD
     assert info.value.category is ToolArgumentErrorCategory.WIRE_ENVELOPE
 
 
-def test_the_envelope_rejection_keeps_todays_argument_text() -> None:
-    """The fields match the compose loop's pre-dispatch envelope rejection (``tool_batch``)."""
-    from elspeth.web.composer.tool_batch import _pre_dispatch_argument_error
-
+@pytest.mark.parametrize("dialect", [NONE, STRICT])
+def test_the_envelope_rejection_preserves_argument_text_and_wire_repair(dialect: ToolContractDialect) -> None:
+    """The compose loop renders the decoder's exception with the offered wire tool."""
     with pytest.raises(ToolArgumentError) as info:
-        decode_wire_arguments("set_pipeline", NONE, {})
-    today = _pre_dispatch_argument_error("set_pipeline", ToolArgumentErrorCategory.WIRE_ENVELOPE)
-
-    assert str(info.value) == str(today)
-    assert info.value.category is today.category
+        decode_wire_arguments("set_pipeline", dialect, {})
+    assert str(info.value) == (
+        "'set_pipeline arguments' must be object conforming to SetPipelineArgumentsModel. "
+        "Match the tool's declared JSON types. Supply object and array fields as actual JSON objects and arrays, "
+        "not strings containing JSON., got invalid_schema"
+    )
+    assert info.value.category is ToolArgumentErrorCategory.WIRE_ENVELOPE
+    assert arg_error_payload(info.value, "set_pipeline", wire_tool=_WIRE_TOOL_DEFS[dialect]["set_pipeline"]) == {
+        "success": False,
+        "error_code": "invalid_wire_envelope",
+        "error": "Tool 'set_pipeline' arguments must contain exactly one 'pipeline' object field.",
+    }
 
 
 # ---------------------------------------------------------------- names (D17)

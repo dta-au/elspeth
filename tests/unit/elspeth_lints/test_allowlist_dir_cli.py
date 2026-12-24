@@ -115,7 +115,7 @@ per_file_rules:
     return fixture_root
 
 
-def _run_cli(args: list[str]) -> subprocess.CompletedProcess[str]:
+def _run_cli(args: list[str], *, cwd: Path = REPO_ROOT) -> subprocess.CompletedProcess[str]:
     env = {**os.environ, "PYTHONPATH": str(ELSPETH_LINTS_SRC)}
     return subprocess.run(
         [str(PYTHON), "-m", "elspeth_lints.core.cli", *args],
@@ -123,7 +123,7 @@ def _run_cli(args: list[str]) -> subprocess.CompletedProcess[str]:
         text=True,
         check=False,
         env=env,
-        cwd=str(REPO_ROOT),
+        cwd=str(cwd),
     )
 
 
@@ -247,3 +247,31 @@ def test_non_tier_allowlist_governance_is_distinct_in_text_and_sarif(tmp_path: P
     assert "allowlist.expired_rule" in sarif_rule_ids
     assert "allowlist.budget_exceeded" in sarif_rule_ids
     assert "FG1" not in sarif_rule_ids
+
+
+@pytest.mark.skipif(
+    sys.version_info[:2] != (3, 14),
+    reason="Python 3.14 is the canonical tier-model lint runtime",
+)
+def test_tier_model_allowlist_diagnostics_report_scan_relative_paths_from_any_cwd(tmp_path: Path) -> None:
+    """The tier-model rule's allowlist diagnostics used to be relative to the current directory, so a scan run
+    from anywhere else reported another path for the same finding. From "/" they must still name the allowlist
+    file relative to the scanned repository."""
+    fixture_root = _write_tier_model_fixture(tmp_path)
+    (fixture_root / "config" / "cicd" / "enforce_tier_model" / "unused.yaml").write_text(
+        """per_file_rules:
+- pattern: nothing-matches-this.py
+  rules:
+  - R1
+  reason: Fixture rule that matches no finding, so it is reported as unused.
+  expires: null
+""",
+        encoding="utf-8",
+    )
+    result = _run_cli(
+        ["check", "--rules", "trust_tier.tier_model", "--root", str(fixture_root), "--format", "json"],
+        cwd=Path("/"),
+    )
+    assert result.returncode == 1, f"expected the unused-rule diagnostic; rc={result.returncode}; stderr: {result.stderr}"
+    paths = [finding["file_path"] for finding in json.loads(result.stdout) if finding["file_path"].endswith("unused.yaml")]
+    assert paths == ["config/cicd/enforce_tier_model/unused.yaml"]

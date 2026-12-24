@@ -6,11 +6,13 @@ import stat
 import time
 from collections.abc import Callable
 from pathlib import Path
+from typing import Literal
 
 import structlog
 from sqlalchemy import Connection, Engine, create_engine
 from sqlalchemy.exc import OperationalError, SQLAlchemyError
 
+from elspeth.contracts.database_url import DatabaseURLRejection, InvalidDatabaseURL, parse_database_url
 from elspeth.core.landscape.database import SchemaCompatibilityError
 from elspeth.web.config import WebSettings
 from elspeth.web.deployment_contract import ResolvedDeploymentStateMode, validate_external_postgresql_settings
@@ -19,6 +21,8 @@ from elspeth.web.schema_probe import SchemaState, postgres_engine_kwargs, probe_
 from elspeth.web.sessions.schema import SessionSchemaError
 
 _slog = structlog.get_logger(__name__)
+
+SchemaLabel = Literal["session_schema", "landscape_schema"]
 
 _CONNECT_TIMEOUT_SECONDS = 10
 _CONNECT_RETRY_BUDGET_SECONDS = 45
@@ -34,13 +38,20 @@ class ExternalStateStartupContractError(RuntimeError):
 class ExternalStateSchemaNotReadyError(RuntimeError):
     """Raised when an external database cannot prove its current schema."""
 
+    def __init__(self, detail: str, *, label: SchemaLabel, reason: DatabaseURLRejection | None = None) -> None:
+        self.label = label
+        self.reason = reason
+        super().__init__(detail if reason is None else f"{detail} Invalid database URL ({reason.value}).")
+
 
 def _contract_error(detail: str) -> ExternalStateStartupContractError:
     return ExternalStateStartupContractError(f"{detail} {_DOCTOR_GUIDANCE}")
 
 
-def _schema_error(label: str) -> ExternalStateSchemaNotReadyError:
-    return ExternalStateSchemaNotReadyError(f"External-state {label} is not ready and startup repair is disabled. {_DOCTOR_GUIDANCE}")
+def _schema_error(label: SchemaLabel, *, reason: DatabaseURLRejection | None = None) -> ExternalStateSchemaNotReadyError:
+    return ExternalStateSchemaNotReadyError(
+        f"External-state {label} is not ready and startup repair is disabled. {_DOCTOR_GUIDANCE}", label=label, reason=reason
+    )
 
 
 def enforce_external_state_contract(
@@ -101,7 +112,7 @@ def _probe_with_connection_budget(
     engine: Engine,
     probe: Callable[[Engine | Connection], SchemaState],
     *,
-    label: str,
+    label: SchemaLabel,
     sleep: Callable[[float], None] = time.sleep,
     monotonic: Callable[[], float] = time.monotonic,
 ) -> SchemaState:
@@ -139,7 +150,7 @@ def _probe_with_connection_budget(
             raise _schema_error(label) from None
 
 
-def _dispose_owned_engine(engine: Engine, *, label: str, original: BaseException | None) -> None:
+def _dispose_owned_engine(engine: Engine, *, label: SchemaLabel, original: BaseException | None) -> None:
     try:
         engine.dispose()
     except BaseException as cleanup_error:
@@ -158,11 +169,9 @@ def validate_only_schema_or_raise(
     session_engine: Engine,
     *,
     _probe: Callable[..., SchemaState] | None = None,
-    _engine_factory: Callable[..., Engine] | None = None,
 ) -> None:
     """Validate external database schemas without repair."""
     probe_with_budget = _probe or _probe_with_connection_budget
-    engine_factory = _engine_factory or create_engine
 
     session_state = probe_with_budget(
         session_engine,
@@ -175,11 +184,14 @@ def validate_only_schema_or_raise(
     raw_landscape_url = settings.landscape_url
     assert raw_landscape_url is not None
     try:
-        landscape_engine = engine_factory(
-            raw_landscape_url,
+        parsed = parse_database_url(raw_landscape_url)
+        landscape_engine = create_engine(
+            parsed,
             connect_args={"connect_timeout": _CONNECT_TIMEOUT_SECONDS},
-            **postgres_engine_kwargs(raw_landscape_url),
+            **postgres_engine_kwargs(parsed),
         )
+    except InvalidDatabaseURL as error:
+        raise _schema_error("landscape_schema", reason=error.reason) from None
     except SQLAlchemyError:
         raise _schema_error("landscape_schema") from None
 

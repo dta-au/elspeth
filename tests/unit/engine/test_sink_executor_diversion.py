@@ -19,7 +19,10 @@ from elspeth.contracts.enums import TerminalOutcome, TerminalPath
 from elspeth.contracts.errors import OrchestrationInvariantError, PluginContractViolation
 from elspeth.contracts.plugin_context import PluginContext
 from elspeth.contracts.plugin_protocols import SinkProtocol
+from elspeth.contracts.schema_contract import SchemaContract
 from elspeth.engine.executors.sink import SinkExecutor
+from elspeth.testing import make_field
+from tests.fixtures.executors import _make_token
 
 
 class _PermissiveSchema(PluginSchema):
@@ -57,6 +60,17 @@ def _executor() -> SinkExecutor:
     return SinkExecutor(SimpleNamespace(), SimpleNamespace(), SimpleNamespace(), "run-1")  # type: ignore[arg-type]
 
 
+def test_shared_batch_contract_keeps_multi_row_field_order() -> None:
+    contract = SchemaContract(mode="FIXED", fields=(make_field("z"), make_field("a")), locked=True)
+    token = _make_token(data={"z": 1, "a": 2}, contract=contract)
+    executor = _executor()
+
+    assert executor._merge_batch_contract([token]) is contract
+    merged = executor._merge_batch_contract([token] * 4)
+    assert merged == contract.merge_for_batch(contract)
+    assert [field.normalized_name for field in merged.fields] == ["a", "z"]
+
+
 def test_default_effect_lease_owner_is_unique_per_executor() -> None:
     first = _executor()
     second = _executor()
@@ -79,6 +93,7 @@ def test_non_empty_legacy_execution_refuses_before_publication() -> None:
             sink_name="legacy",
             pending_outcome=PendingOutcome(outcome=TerminalOutcome.SUCCESS, path=TerminalPath.DEFAULT_FLOW),
             join_group_id_by_token={},
+            error_hash_by_token={},
         )
 
     assert sink.publication_calls == 0
@@ -95,6 +110,7 @@ def test_empty_batch_is_a_noop_without_effect_mode() -> None:
         sink_name="legacy",
         pending_outcome=PendingOutcome(outcome=TerminalOutcome.SUCCESS, path=TerminalPath.DEFAULT_FLOW),
         join_group_id_by_token={},
+        error_hash_by_token={},
     )
 
     assert artifact is None
@@ -123,18 +139,18 @@ def test_effect_write_precondition_guards_fire_before_publication(
 ) -> None:
     """Cheap effect-path precondition guards refuse before any sink I/O."""
     sink = _ForbiddenLegacySink()
-    token = SimpleNamespace(row_data=_Row())
 
     with pytest.raises(OrchestrationInvariantError, match=match):
         _executor().write(
             sink,  # type: ignore[arg-type]
-            [token],  # type: ignore[list-item]
+            [_make_token(data={"value": 1})],
             PluginContext(run_id="run-1", config={}),
             1,
             sink_name="legacy",
             pending_outcome=pending_outcome,
             effect_mode="write",
             join_group_id_by_token={},
+            error_hash_by_token={},
         )
 
     assert sink.publication_calls == 0
@@ -188,6 +204,8 @@ def test_write_primary_effect_ownership_and_buffered_outcome_guards(
             sink_name="legacy",
             sink_node_id="node-legacy",
             join_group_id_by_token={},
+            error_hash_by_token={},
+            refusals=None,
             ctx=PluginContext(run_id="run-1", config={}),
         )
 

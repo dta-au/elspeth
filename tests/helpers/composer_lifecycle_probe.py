@@ -8,6 +8,15 @@ import sys
 from pathlib import Path
 
 
+def _probe_result(result):
+    if __package__:
+        from tests.helpers.composer_stdio_probe import _probe_result as decode
+    else:
+        from composer_stdio_probe import _probe_result as decode
+
+    return decode(result)
+
+
 async def embedded_calls(directory: Path, coordinator):
     from mcp.types import CallToolRequest, CallToolRequestParams
 
@@ -23,7 +32,7 @@ async def embedded_calls(directory: Path, coordinator):
             CallToolRequest(method="tools/call", params=CallToolRequestParams(name=name, arguments=arguments))
         )
         result = response.root
-        return {"transport_error": result.content[0].text} if result.isError else json.loads(result.content[0].text)
+        return _probe_result(result)
 
     source = await call(
         "set_source",
@@ -45,6 +54,7 @@ async def embedded_calls(directory: Path, coordinator):
 def embedded_without_owner(directory: Path) -> None:
     import asyncio
 
+    from elspeth.composer_mcp.server import _INTEGRITY_STOP
     from elspeth.web import async_workers
     from elspeth.web.execution.runtime_preflight import RuntimePreflightCoordinator
 
@@ -52,7 +62,7 @@ def embedded_without_owner(directory: Path) -> None:
         assert async_workers._RECOVERY_CALLBACK is None
         coordinator = RuntimePreflightCoordinator()
         preview = await embedded_calls(directory, coordinator)
-        assert preview == {"transport_error": "Tool error: AuditIntegrityError"}, preview
+        assert preview == {"transport_error": _INTEGRITY_STOP}, preview
         assert async_workers._RECOVERY_CALLBACK is None and async_workers._SHARED_EXECUTOR is None
         await coordinator.seal_and_join()
         (directory / "embedded.json").write_text(json.dumps(preview))

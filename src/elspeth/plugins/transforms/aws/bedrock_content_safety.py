@@ -8,7 +8,7 @@ from typing import Any, Literal
 from pydantic import Field
 
 from elspeth.contracts import Determinism
-from elspeth.contracts.plugin_assistance import PluginAssistance
+from elspeth.contracts.plugin_assistance import ComposerHint, PluginAssistance
 from elspeth.contracts.plugin_capabilities import CapabilityDeclaration, ControlRole, PluginCapability, WebConfigAuthority
 from elspeth.plugins.transforms.aws._guardrail_transform import BedrockGuardrailTransformBase, BedrockGuardrailTransformConfig
 from elspeth.plugins.transforms.aws.guardrails_client import HARMFUL_CONTENT_FILTERS, GuardrailSource
@@ -39,7 +39,7 @@ class AWSBedrockContentSafety(BedrockGuardrailTransformBase):
         }
     )
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:a2616df0b0a79c6b"
+    source_file_hash: str | None = "sha256:712d6ea65f4438cf"
     config_model = AWSBedrockContentSafetyConfig
     _required_filters = HARMFUL_CONTENT_FILTERS
     _detected_reason = "content_safety_violation"
@@ -96,9 +96,9 @@ class AWSBedrockContentSafety(BedrockGuardrailTransformBase):
                 issue_code=None,
                 summary="Block harmful text using an operator-approved Bedrock Guardrail profile.",
                 composer_hints=(
-                    "Use OUTPUT after an LLM or INPUT when screening inbound content.",
-                    "AWS categories do not include Azure Content Safety self_harm parity.",
-                    "Both detect-only positives and Guardrail interventions are blocked.",
+                    ComposerHint("Use OUTPUT after an LLM or INPUT when screening inbound content.", requires_tools=frozenset()),
+                    ComposerHint("AWS categories do not include Azure Content Safety self_harm parity.", requires_tools=frozenset()),
+                    ComposerHint("Both detect-only positives and Guardrail interventions are blocked.", requires_tools=frozenset()),
                 ),
             )
         return None

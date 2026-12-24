@@ -2,10 +2,13 @@ import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { createElement } from "react";
 import { render, screen } from "@testing-library/react";
 import { ProgressView } from "@/components/execution/ProgressView";
+import keyed from "@/test/fixtures/keyed-execution.json";
 import { useExecutionStore } from "./executionStore";
+import { authenticateComposerCustody, purgeComposerCustody } from "./composerOperationCustody";
 import { useInterpretationEventsStore } from "./interpretationEventsStore";
 import { useSessionStore } from "./sessionStore";
 import { connectToRun } from "@/api/websocket";
+import { advanceAuthGeneration } from "@/api/authSession";
 import {
   EXECUTION_BLOCKED_VALIDATION_READINESS,
   makeValidationResult,
@@ -15,6 +18,7 @@ import type {
   Run,
   RunAccounting,
   RunDiagnostics,
+  RunDiagnosticsEvaluation,
   RunEvent,
   RunProgress,
   ValidationResult,
@@ -53,6 +57,12 @@ const BLOCKED_READINESS = {
 function resetInterpretationStore(): void {
   resetStore(useInterpretationEventsStore);
 }
+
+beforeEach(() => {
+  sessionStorage.clear();
+  authenticateComposerCustody({ principalId: "execution-user", authProvider: "local" });
+});
+afterEach(() => purgeComposerCustody());
 
 function deferred<T>() {
   let resolve!: (value: T) => void;
@@ -366,6 +376,179 @@ describe("executionStore.execute", () => {
     } as never);
   });
 
+  it("recovers a lost admission by key after reactivation and uses a fresh key for a subsequent launch", async () => {
+    authenticateComposerCustody({ principalId: "first-user", authProvider: "local" });
+    const { executePipeline } = await import("@/api/client");
+    vi.mocked(executePipeline).mockRejectedValueOnce(new TypeError("connection lost"))
+      .mockResolvedValue({ run_id: "run-1" });
+    try {
+      await useExecutionStore.getState().execute("session-1");
+      const args = vi.mocked(executePipeline).mock.calls[0];
+      expect(args[4]).toMatch(/^[a-f0-9-]{36}$/);
+      useExecutionStore.getState().reset();
+      await useExecutionStore.getState().execute("session-1");
+      expect(vi.mocked(executePipeline).mock.calls[1][4]).toBe(args[4]);
+      await useExecutionStore.getState().execute("session-1");
+      expect(vi.mocked(executePipeline).mock.calls[2][4]).not.toBe(args[4]);
+    } finally {
+      purgeComposerCustody();
+    }
+  });
+
+  it("holds the request when tab storage cannot retain a key", async () => {
+    const { executePipeline } = await import("@/api/client");
+    const failure = vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => { throw new DOMException("Full", "QuotaExceededError"); });
+    try {
+      expect(await useExecutionStore.getState().execute("session-1")).toBeNull();
+      expect(executePipeline).not.toHaveBeenCalled();
+      expect(useExecutionStore.getState().error).toMatch(/browser session storage/i);
+    } finally {
+      failure.mockRestore();
+    }
+  });
+
+  it.each([
+    ["loadRuns", "running"], ["loadRuns", "completed"],
+    ["rehydrateActiveRun", "running"], ["rehydrateActiveRun", "completed"],
+  ] as const)("retires only the admitted key when %s observes a %s run", async (read, status) => {
+    const { executePipeline, fetchRuns } = await import("@/api/client");
+    const launch = vi.mocked(executePipeline).mockRejectedValue({ status: 504 });
+    const sessionId = keyed.session_id;
+    useSessionStore.setState({ activeSessionId: sessionId });
+    const storage = "elspeth_execution:" + JSON.stringify(["local", "execution-user", sessionId, "state-1"]);
+    sessionStorage.setItem(storage, keyed.execution_key);
+    await useExecutionStore.getState().execute(sessionId);
+    expect(launch.mock.calls[0][4]).toBe(keyed.execution_key);
+    useExecutionStore.getState().reset();
+    const own = makeRun({ session_id: sessionId, id: keyed.run_id, status });
+    // Neither another run for this very revision nor a matching row from another session confirms this key.
+    vi.mocked(fetchRuns).mockResolvedValueOnce([
+      { ...own, id: crypto.randomUUID(), status: "completed" }, { ...own, session_id: crypto.randomUUID(), status: "completed" },
+    ]);
+    await useExecutionStore.getState()[read](sessionId);
+    expect(sessionStorage.getItem(storage)).toBe(keyed.execution_key);
+    authenticateComposerCustody({ principalId: "other-user", authProvider: "local" });
+    vi.mocked(fetchRuns).mockResolvedValueOnce([own]);
+    await useExecutionStore.getState()[read](sessionId);
+    expect(sessionStorage.getItem(storage)).toBe(keyed.execution_key);
+    authenticateComposerCustody({ principalId: "execution-user", authProvider: "local" });
+    useExecutionStore.getState().reset();
+    vi.mocked(fetchRuns).mockResolvedValueOnce([own]);
+    await useExecutionStore.getState()[read](sessionId);
+    expect(sessionStorage.getItem(storage)).toBeNull();
+    if (own.status === "running") {
+      expect(useExecutionStore.getState().activeRunId).toBe(own.id);
+      vi.mocked(fetchRuns).mockResolvedValueOnce([{ ...own, status: "completed" }]);
+      await useExecutionStore.getState().loadRuns(sessionId);
+      expect(useExecutionStore.getState().progress?.status).toBe("completed");
+    } else {
+      expect(useExecutionStore.getState().lastRunOutcome).toBeNull();
+    }
+    await useExecutionStore.getState().execute(sessionId);
+    expect(launch.mock.calls[1][4]).toMatch(/^[a-f0-9-]{36}$/);
+    expect(launch.mock.calls[1][4]).not.toBe(keyed.execution_key);
+  });
+
+  it.each(["loadRuns", "rehydrateActiveRun"] as const)("discards an outstanding %s from the previous login", async (read) => {
+    const { fetchRuns } = await import("@/api/client");
+    const sessionId = keyed.session_id;
+    useSessionStore.setState({ activeSessionId: sessionId });
+    const oldRead = deferred<Run[]>();
+    vi.mocked(fetchRuns).mockReturnValueOnce(oldRead.promise);
+    const history = useExecutionStore.getState()[read](sessionId);
+    advanceAuthGeneration();
+    authenticateComposerCustody({ principalId: "other-user", authProvider: "local" });
+    const storage = "elspeth_execution:" + JSON.stringify(["local", "other-user", sessionId, "state-1"]);
+    sessionStorage.setItem(storage, keyed.execution_key);
+    oldRead.resolve([makeRun({ id: keyed.run_id, session_id: sessionId })]);
+    await history;
+    expect(useExecutionStore.getState().runs).toEqual([]);
+    expect(sessionStorage.getItem(storage)).toBe(keyed.execution_key);
+  });
+
+  it.each(["", "malformed"])("replaces an invalid stored execution key (%j) before dispatch", async (corrupt) => {
+    const { executePipeline } = await import("@/api/client");
+    const launch = vi.mocked(executePipeline).mockRejectedValue({ status: 502 });
+    const storage = 'elspeth_execution:["local","execution-user","session-1","state-1"]';
+    sessionStorage.setItem(storage, corrupt);
+    await useExecutionStore.getState().execute("session-1");
+    expect(launch.mock.calls[0][4]).toMatch(/^[a-f0-9-]{36}$/);
+    expect(sessionStorage.getItem(storage)).toBe(launch.mock.calls[0][4]);
+  });
+
+  it("keeps an already observed completion when its 202 arrives after history", async () => {
+    const { executePipeline, fetchRuns } = await import("@/api/client");
+    const delayed = deferred<{ run_id: string }>();
+    vi.mocked(executePipeline).mockReturnValueOnce(delayed.promise);
+    const sessionId = keyed.session_id;
+    useSessionStore.setState({ activeSessionId: sessionId });
+    sessionStorage.setItem("elspeth_execution:" + JSON.stringify(["local", "execution-user", sessionId, "state-1"]), keyed.execution_key);
+    const launch = useExecutionStore.getState().execute(sessionId);
+    const own = makeRun({ id: keyed.run_id, session_id: sessionId });
+    vi.mocked(fetchRuns).mockResolvedValueOnce([own]).mockResolvedValue([{ ...own, status: "completed" }]);
+    await useExecutionStore.getState().loadRuns(sessionId);
+    await useExecutionStore.getState().loadRuns(sessionId);
+    expect(useExecutionStore.getState().lastRunOutcome?.runId).toBe(keyed.run_id);
+    useExecutionStore.getState().acknowledgeRunOutcome();
+    delayed.resolve({ run_id: keyed.run_id });
+    expect(await launch).toBe(keyed.run_id);
+    expect(useExecutionStore.getState().progress?.status).toBe("completed");
+    expect(useExecutionStore.getState().lastRunOutcome).toBeNull();
+    expect(connectToRun).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([true, false])("retires retry guidance once a lost response is resolved by history (history first %s)", async (historyFirst) => {
+    const { executePipeline, fetchRuns } = await import("@/api/client");
+    const lost = deferred<{ run_id: string }>();
+    vi.mocked(executePipeline).mockReturnValueOnce(lost.promise);
+    const sessionId = keyed.session_id;
+    useSessionStore.setState({ activeSessionId: sessionId });
+    sessionStorage.setItem("elspeth_execution:" + JSON.stringify(["local", "execution-user", sessionId, "state-1"]), keyed.execution_key);
+    const launch = useExecutionStore.getState().execute(sessionId);
+    const own = makeRun({ id: keyed.run_id, session_id: sessionId, status: "completed" });
+    vi.mocked(fetchRuns).mockResolvedValueOnce([own]);
+    if (historyFirst) await useExecutionStore.getState().loadRuns(sessionId);
+    lost.reject({ status: 504, detail: "Gateway timeout" });
+    await launch;
+    if (!historyFirst) {
+      expect(useExecutionStore.getState().error).toContain("Retry this revision");
+      await useExecutionStore.getState().loadRuns(sessionId);
+    }
+    expect(useExecutionStore.getState().error).toBeNull();
+    expect(useExecutionStore.getState().lastRunOutcome).toBeNull();
+  });
+
+  it("retries admission contention with its original key and retires a key bound to another revision", async () => {
+    const { executePipeline } = await import("@/api/client");
+    const launch = vi.mocked(executePipeline)
+      .mockRejectedValueOnce({ status: 409, error_type: "execution_admission_busy" })
+      .mockRejectedValueOnce({ status: 409, error_type: "execution_key_conflict" })
+      .mockRejectedValueOnce({ status: 502 });
+    await useExecutionStore.getState().execute("session-1");
+    await useExecutionStore.getState().execute("session-1");
+    expect(launch.mock.calls[1][4]).toBe(launch.mock.calls[0][4]);
+    await useExecutionStore.getState().execute("session-1");
+    expect(launch.mock.calls[2][4]).not.toBe(launch.mock.calls[0][4]);
+  });
+
+  it("holds a gateway failure for replay and isolates other revisions and principals", async () => {
+    const { executePipeline } = await import("@/api/client");
+    const send = vi.mocked(executePipeline).mockRejectedValue({ status: 502, detail: "Bad gateway" });
+    const first = useSessionStore.getState().compositionState!;
+    await useExecutionStore.getState().execute("session-1");
+    expect(useExecutionStore.getState().error).toMatch(/retry this revision/i);
+    useSessionStore.setState({ compositionState: { ...first, id: "state-2" } });
+    await useExecutionStore.getState().execute("session-1");
+    expect(send.mock.calls[1][4]).not.toBe(send.mock.calls[0][4]);
+    useSessionStore.setState({ compositionState: first });
+    authenticateComposerCustody({ principalId: "second-user", authProvider: "local" });
+    await useExecutionStore.getState().execute("session-1");
+    expect(send.mock.calls[2][4]).not.toBe(send.mock.calls[0][4]);
+    authenticateComposerCustody({ principalId: "execution-user", authProvider: "local" });
+    await useExecutionStore.getState().execute("session-1");
+    expect(send.mock.calls[3][4]).toBe(send.mock.calls[0][4]);
+  });
+
   it("shows queued progress after execute resolves while the run row is pending", async () => {
     const { executePipeline, fetchRuns } = await import("@/api/client");
     vi.mocked(executePipeline).mockResolvedValue({ run_id: "run-1" });
@@ -479,12 +662,12 @@ describe("executionStore.execute", () => {
     expect(useExecutionStore.getState().progress?.status).toBe("pending");
   });
 
-  it("drops a late start success after the active session changes", async () => {
+  it("retires a confirmed key after navigation and keeps the late success out of the active session", async () => {
     const { executePipeline, fetchRuns } = await import("@/api/client");
     const pendingExecute = deferred<{ run_id: string }>();
-    (executePipeline as ReturnType<typeof vi.fn>).mockReturnValue(
-      pendingExecute.promise,
-    );
+    const send = vi.mocked(executePipeline)
+      .mockReturnValueOnce(pendingExecute.promise)
+      .mockResolvedValueOnce({ run_id: "run-new" });
     (fetchRuns as ReturnType<typeof vi.fn>).mockResolvedValue([]);
 
     const executePromise = useExecutionStore.getState().execute("session-1");
@@ -499,6 +682,36 @@ describe("executionStore.execute", () => {
     expect(state.isExecuting).toBe(false);
     expect(fetchRuns).not.toHaveBeenCalled();
     expect(connectToRun).not.toHaveBeenCalled();
+
+    useSessionStore.setState({ activeSessionId: "session-1" });
+    expect(await useExecutionStore.getState().execute("session-1")).toBe("run-new");
+    expect(send.mock.calls[1][4]).not.toBe(send.mock.calls[0][4]);
+  });
+
+  it("preserves a newer launch key when a duplicate confirmation arrives late", async () => {
+    const { executePipeline } = await import("@/api/client");
+    const original = deferred<{ run_id: string }>();
+    const newer = deferred<{ run_id: string }>();
+    const send = vi.mocked(executePipeline)
+      .mockReturnValueOnce(original.promise)
+      .mockResolvedValueOnce({ run_id: "run-original" })
+      .mockReturnValueOnce(newer.promise)
+      .mockResolvedValueOnce({ run_id: "run-new" });
+
+    const first = useExecutionStore.getState().execute("session-1");
+    expect(await useExecutionStore.getState().execute("session-1")).toBe("run-original");
+    expect(send.mock.calls[1][4]).toBe(send.mock.calls[0][4]);
+    const replacement = useExecutionStore.getState().execute("session-1");
+    const replacementKey = send.mock.calls[2][4];
+    expect(replacementKey).not.toBe(send.mock.calls[0][4]);
+
+    original.resolve({ run_id: "run-original" });
+    expect(await first).toBeNull();
+    expect(useExecutionStore.getState().isExecuting).toBe(true);
+    newer.reject(new TypeError("connection lost"));
+    expect(await replacement).toBeNull();
+    expect(await useExecutionStore.getState().execute("session-1")).toBe("run-new");
+    expect(send.mock.calls[3][4]).toBe(replacementKey);
   });
 
   it("drops a late fanout guard after the active session changes", async () => {
@@ -600,6 +813,32 @@ describe("executionStore.execute", () => {
     expect(state.error).toBe("A run is already in progress for this pipeline.");
   });
 
+  it.each([
+    ["the session's own run is damaged", "session-1", "This run's record is damaged."],
+    ["another session's run is damaged", "session-2", "A run is already in progress for this pipeline."],
+  ])("names the damage that keeps a new run out only when %s", async (_case, sessionId, message) => {
+    const { executePipeline } = await import("@/api/client");
+    vi.mocked(executePipeline).mockRejectedValue({
+      status: 409,
+      detail: "run already active",
+      error_type: "run_already_active",
+    });
+    useExecutionStore.setState({
+      runs: [
+        makeRun({
+          id: "run-damaged",
+          session_id: sessionId,
+          status: "running",
+          accounting: null,
+          accounting_corruption: { landscape_run_id: "run-damaged", violations: ["This run's record is damaged."] },
+        }),
+      ],
+    });
+
+    expect(await useExecutionStore.getState().execute("session-1")).toBeNull();
+    expect(useExecutionStore.getState().error).toBe(message);
+  });
+
   it("does not point a transport failure at the run results panel", async () => {
     const { executePipeline } = await import("@/api/client");
     vi.mocked(executePipeline).mockRejectedValue(new TypeError("Failed to fetch"));
@@ -607,7 +846,7 @@ describe("executionStore.execute", () => {
     expect(await useExecutionStore.getState().execute("session-1")).toBeNull();
     const state = useExecutionStore.getState();
     expect(state.error).toBe(
-      "Could not confirm whether the run started. Check Run history before you run it again.",
+      "Could not confirm whether the run started. Retry this revision in this tab to recover the run.",
     );
     expect(state.activeRunId).toBeNull();
     expect(state.isExecuting).toBe(false);
@@ -826,6 +1065,7 @@ describe("executionStore fanout guard", () => {
       undefined,
       undefined,
       "state-1",
+      expect.any(String),
     );
     expect(state.pendingFanoutGuard).toEqual(guard);
     expect(state.pendingFanoutSessionId).toBe("session-1");
@@ -858,10 +1098,24 @@ describe("executionStore fanout guard", () => {
       },
       undefined,
       "state-1",
+      vi.mocked(executePipeline).mock.calls[0][4],
     );
     expect(state.pendingFanoutGuard).toBeNull();
     expect(state.pendingFanoutSessionId).toBeNull();
     expect(state.activeRunId).toBe("run-1");
+  });
+
+  it("requires a fresh review if the revision changes before fanout confirmation", async () => {
+    const { executePipeline } = await import("@/api/client");
+    vi.mocked(executePipeline).mockRejectedValueOnce({
+      status: 428, error_type: "execution_fanout_ack_required", fanout_guard: guard,
+    });
+    useExecutionStore.setState({ validationResult: makeValidationResult() });
+    await useExecutionStore.getState().execute("session-1");
+    const state = useSessionStore.getState().compositionState!;
+    useSessionStore.setState({ compositionState: { ...state, id: "changed-state" } });
+    expect(await useExecutionStore.getState().confirmFanoutExecution()).toBeNull();
+    expect(executePipeline).toHaveBeenCalledTimes(1);
   });
 
   it("settles a stale fanout guard without executing when live readiness is false", async () => {
@@ -1070,6 +1324,7 @@ describe("executionStore secret guard", () => {
       undefined,
       undefined,
       "state-1",
+      expect.any(String),
     );
     expect(state.pendingSecretGuard).toEqual(secretGuard);
     expect(state.pendingSecretSessionId).toBe("session-1");
@@ -1102,6 +1357,7 @@ describe("executionStore secret guard", () => {
         token: "secret-ack-1",
       },
       "state-1",
+      vi.mocked(executePipeline).mock.calls[0][4],
     );
     expect(state.pendingSecretGuard).toBeNull();
     expect(state.pendingSecretSessionId).toBeNull();
@@ -1155,6 +1411,7 @@ describe("executionStore secret guard", () => {
         token: "secret-ack-1",
       },
       "state-1",
+      vi.mocked(executePipeline).mock.calls[0][4],
     );
     expect(state.pendingFanoutGuard).toBeNull();
     expect(state.pendingFanoutSessionId).toBeNull();
@@ -1693,6 +1950,55 @@ describe("executionStore.rehydrateActiveRun", () => {
       expect.any(Function),
       expect.any(Object),
     );
+  });
+
+  it("does not attach a run whose record is damaged, and attaches it once the record is repaired", async () => {
+    const { fetchRuns } = await import("@/api/client");
+    const damaged = makeRun({
+      id: "run-damaged",
+      status: "running",
+      accounting: null,
+      accounting_corruption: { landscape_run_id: "run-damaged", violations: ["This run's record is damaged."] },
+    });
+    (fetchRuns as ReturnType<typeof vi.fn>).mockResolvedValue([damaged]);
+    (connectToRun as ReturnType<typeof vi.fn>).mockReturnValue({ close: vi.fn() });
+
+    await useExecutionStore.getState().rehydrateActiveRun("session-1");
+
+    expect(useExecutionStore.getState().runs).toHaveLength(1);
+    expect(useExecutionStore.getState().activeRunId).toBeNull();
+    expect(useExecutionStore.getState().progress).toBeNull();
+    expect(connectToRun).not.toHaveBeenCalled();
+
+    (fetchRuns as ReturnType<typeof vi.fn>).mockResolvedValue([{ ...damaged, accounting_corruption: null }]);
+    await useExecutionStore.getState().loadRuns("session-1");
+
+    expect(useExecutionStore.getState().activeRunId).toBe("run-damaged");
+    expect(connectToRun).toHaveBeenCalledTimes(1);
+  });
+
+  it("lets go of the run it follows when the list reports its record damaged", async () => {
+    const { fetchRuns } = await import("@/api/client");
+    const live = makeRun({ id: "run-live", status: "running" });
+    const close = vi.fn();
+    (fetchRuns as ReturnType<typeof vi.fn>).mockResolvedValue([live]);
+    (connectToRun as ReturnType<typeof vi.fn>).mockReturnValue({ close });
+    await useExecutionStore.getState().rehydrateActiveRun("session-1");
+    expect(useExecutionStore.getState().activeRunId).toBe("run-live");
+
+    (fetchRuns as ReturnType<typeof vi.fn>).mockResolvedValue([
+      {
+        ...live,
+        accounting: null,
+        accounting_corruption: { landscape_run_id: "run-live", violations: ["This run's record is damaged."] },
+      },
+    ]);
+    await useExecutionStore.getState().loadRuns("session-1");
+
+    expect(useExecutionStore.getState().activeRunId).toBeNull();
+    expect(useExecutionStore.getState().progress).toBeNull();
+    expect(close).toHaveBeenCalled();
+    expect(connectToRun).toHaveBeenCalledTimes(1);
   });
 
   // The launch-session stamp has TWO write sites and only execute()'s was
@@ -3410,6 +3716,78 @@ describe("executionStore run diagnostics", () => {
     expect(state.diagnosticsByRunId["run-1"]).toEqual(diagnostics);
     expect(state.diagnosticsLoadingByRunId["run-1"]).toBe(false);
     expect(state.diagnosticsErrorByRunId["run-1"]).toBeNull();
+  });
+
+  it.each(["load", "evaluate"] as const)(
+    "discards only the refused run's cached diagnostics on %s integrity failure",
+    async (action) => {
+      const { fetchRunDiagnostics, evaluateRunDiagnostics } = await import("@/api/client");
+      const previous = makeDiagnostics();
+      const other = makeDiagnostics({ run_id: "run-2" });
+      const view = { headline: "Previous", evidence: [], meaning: "Old", next_steps: [] };
+      useExecutionStore.setState({
+        diagnosticsByRunId: { "run-1": previous, "run-2": other },
+        diagnosticsExplanationByRunId: { "run-1": "Old", "run-2": "Keep" },
+        diagnosticsWorkingViewByRunId: { "run-1": view, "run-2": view },
+      });
+      const api = action === "load" ? fetchRunDiagnostics : evaluateRunDiagnostics;
+      vi.mocked(api).mockRejectedValueOnce({
+        status: 500,
+        error_type: "audit_integrity_error",
+        detail: "Audit integrity error",
+      });
+
+      const store = useExecutionStore.getState();
+      if (action === "load") await store.loadRunDiagnostics("run-1");
+      else await store.evaluateRunDiagnostics("run-1");
+
+      const state = useExecutionStore.getState();
+      expect(state.diagnosticsErrorByRunId["run-1"]).toBe("Audit integrity error");
+      expect(state.diagnosticsByRunId).toEqual({ "run-2": other });
+      expect(state.diagnosticsExplanationByRunId).toEqual({ "run-2": "Keep" });
+      expect(state.diagnosticsWorkingViewByRunId).toEqual({ "run-2": view });
+    },
+  );
+
+  it("discards only the refused run's in-flight explanation on refresh integrity failure", async () => {
+    const { fetchRunDiagnostics, evaluateRunDiagnostics } = await import("@/api/client");
+    const pending = deferred<RunDiagnosticsEvaluation>();
+    vi.mocked(evaluateRunDiagnostics).mockReturnValueOnce(pending.promise);
+    vi.mocked(fetchRunDiagnostics).mockRejectedValueOnce({
+      status: 500,
+      error_type: "audit_integrity_error",
+      detail: "Audit integrity error",
+    });
+    useExecutionStore.setState({ diagnosticsByRunId: { "run-1": makeDiagnostics() } });
+
+    const evaluation = useExecutionStore.getState().evaluateRunDiagnostics("run-1");
+    await useExecutionStore.getState().loadRunDiagnostics("run-1");
+    pending.resolve({
+      run_id: "run-1",
+      generated_at: "2026-04-26T05:32:00.000Z",
+      explanation: "Stale",
+      working_view: { headline: "Stale", evidence: [], meaning: "Old", next_steps: [] },
+    });
+    await evaluation;
+
+    const state = useExecutionStore.getState();
+    expect(state.diagnosticsErrorByRunId["run-1"]).toBe("Audit integrity error");
+    expect(state.diagnosticsExplanationByRunId["run-1"]).toBeUndefined();
+    expect(state.diagnosticsWorkingViewByRunId["run-1"]).toBeUndefined();
+    expect(state.diagnosticsEvaluatingByRunId["run-1"]).toBe(false);
+  });
+
+  it("keeps the last verified snapshot on transient refresh failure", async () => {
+    const { fetchRunDiagnostics } = await import("@/api/client");
+    const previous = makeDiagnostics();
+    useExecutionStore.setState({ diagnosticsByRunId: { "run-1": previous } });
+    vi.mocked(fetchRunDiagnostics).mockRejectedValueOnce({ status: 503, detail: "Unavailable" });
+
+    await useExecutionStore.getState().loadRunDiagnostics("run-1");
+
+    const state = useExecutionStore.getState();
+    expect(state.diagnosticsErrorByRunId["run-1"]).toBe("Unavailable");
+    expect(state.diagnosticsByRunId["run-1"]).toEqual(previous);
   });
 
   it("stores LLM diagnostics explanations by run id", async () => {

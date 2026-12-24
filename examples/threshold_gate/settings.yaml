@@ -46,3 +46,5 @@ sinks:
         - 'category: str'
 landscape:
   url: sqlite:///examples/threshold_gate/runs/audit.db
+payload_store:
+  base_path: examples/threshold_gate/runs/payloads

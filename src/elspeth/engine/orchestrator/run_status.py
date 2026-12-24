@@ -2,7 +2,7 @@
 
 This module contains pure functions for:
 - Deriving the truthful terminal :class:`RunStatus` (and the matching
-  :class:`ExecutionCounters`) of a resumed run from the Landscape audit DB
+  :class:`ExecutionCounters`) of fresh and resumed runs from the Landscape audit DB
 - Mapping a terminal :class:`RunStatus` to the CLI ``RunCompletionStatus``
   and process exit code
 
@@ -25,7 +25,11 @@ from elspeth.contracts.enums import TerminalOutcome, TerminalPath
 from elspeth.contracts.errors import AuditIntegrityError, OrchestrationInvariantError
 from elspeth.contracts.events import RunCompletionStatus
 from elspeth.contracts.run_result import derive_terminal_run_status
-from elspeth.core.checkpoint.recovery import check_group_satisfiability_resumable, group_binding_view_from_graph
+from elspeth.core.checkpoint.recovery import (
+    GroupSatisfiabilityMode,
+    check_group_satisfiability_resumable,
+    group_binding_view_from_graph,
+)
 from elspeth.engine.orchestrator.counter_classification import TERMINAL_PAIR_COUNTER_EFFECTS, apply_counter_increments
 from elspeth.engine.orchestrator.types import ExecutionCounters
 
@@ -60,9 +64,12 @@ def assert_bound_groups_settled_from_audit(db: LandscapeDB, run_id: str, graph: 
     while the run is still RUNNING, so a refusal takes the same failure
     ceremony as ``sweep_deferred_invariants_or_crash``: the run finalizes
     FAILED and the exception propagates. Unbound groups never refuse; a
-    pipeline with no bound groups issues no member queries at all.
+    pipeline with no bound groups issues no member queries at all. The gate
+    runs in ``TERMINAL`` mode: a member that a failed inner group still owes
+    a loss has not settled, and the entry gates' acceptance of it never
+    applies here.
     """
-    gate = check_group_satisfiability_resumable(db, run_id, group_binding_view_from_graph(graph))
+    gate = check_group_satisfiability_resumable(db, run_id, group_binding_view_from_graph(graph), mode=GroupSatisfiabilityMode.TERMINAL)
     if gate.unsatisfiable_members:
         raise OrchestrationInvariantError(
             f"Run '{run_id}' reached end of run with bound-group members that never settled: "
@@ -79,7 +86,7 @@ def _require_routed_sink_name(outcome_record: TokenOutcome, pair: tuple[Terminal
     Tier-1 contract (``_TERMINAL_PAIR_FIELD_CONSTRAINTS`` in
     :mod:`elspeth.contracts.audit`) to carry a non-NULL ``sink_name``, and the
     read path enforces it (``model_loaders.py`` raises ``AuditIntegrityError``
-    on a NULL). A NULL reaching this resume aggregator is therefore a Tier-1
+    on a NULL). A NULL reaching terminal counter aggregation is therefore a Tier-1
     audit-integrity violation — our own data is corrupt — so we crash loudly
     rather than silently under-count ``routed_destinations`` in the legal
     record. This mirrors the live accumulator's ``_require_sink_name``
@@ -209,6 +216,13 @@ def derive_terminal_status_from_audit(
     # Collector failures are group verdicts, not token outcomes. The durable
     # marker also covers a failed group with no arrived members.
     counters.collector_groups_failed = factory.run_status_projection.count_failed_collector_groups(run_id)
+    # The stored outcome of a row that its output refused does not say that its
+    # source had rejected it. The live count keeps such a row as failed and
+    # quarantined (``reconcile_sink_write_diversions``), and so does this one.
+    # The outcome of a discarded row is a failure, which the loop below counts.
+    refused = factory.run_status_projection.count_refused_rejected_rows(run_id)
+    counters.rows_failed += refused.on_fallback
+    counters.rows_quarantined += refused.on_fallback + refused.discarded
     for outcome_record in outcomes:
         if not outcome_record.completed:
             if outcome_record.path is TerminalPath.ABANDONED:
@@ -242,7 +256,7 @@ def derive_terminal_status_from_audit(
         effect = TERMINAL_PAIR_COUNTER_EFFECTS.get(pair)
         if effect is None:
             raise OrchestrationInvariantError(
-                f"Unhandled (outcome, path) pair in resume aggregation: {pair!r}. "
+                f"Unhandled (outcome, path) pair in terminal counter aggregation: {pair!r}. "
                 "Add it to TERMINAL_PAIR_COUNTER_EFFECTS; see ADR-019 mapping table."
             )
         if pair == (TerminalOutcome.SUCCESS, TerminalPath.COALESCED) and not is_counted_coalesced_output(outcome_record):
@@ -288,30 +302,20 @@ derive_resume_terminal_status_from_audit = derive_terminal_status_from_audit
 # first consumed token's result when the group failure consumed arrived
 # members, or on the first straggler's late-arrival result when the group
 # failed with none (``counts_failed_barrier``; ``first_failure_evidence`` on the
-# executors' late-arrival outcomes). The corner: a straggler into a group that
-# failed with no arrived member counts only when THIS executor instance
-# recorded that zero-arrival failure (its in-memory
-# ``_failed_without_member_state``). Otherwise it cannot tell whether its state
-# is the group's first, so it never counts — the audit MAY EXCEED live. Four
-# ways to get there: the key was evicted from the bounded completed-key FIFO and
-# is rediscovered through the Landscape fallback; the coalesce end-of-input
-# ``flush_pending`` cleared the set (with the completed keys) before the
-# straggler arrived — the executor assumes nothing follows a flush, but
-# leader_drain's flush loop runs intake again after one, so the loop does not
-# enforce that; a row_union straggler closes the group through accept()'s
-# durable ``has_group_loss`` fallback (a loss recorded by another worker and not
-# yet replayed here); or the zero-arrival failure was recorded in another
-# process — before a resume, or by the leader a takeover replaced — so this
-# instance never held the fact (the journal does not carry it; the coalesce
-# restore also clears the set). The row_union executor never clears its set
-# wholesale. A second corner — the derive keyed on (barrier node, row_id),
+# executors' late-arrival outcomes). A straggler counts only when the
+# executor knows its state is the group's first. Coalesce retains outstanding
+# zero-arrival failures across FIFO eviction and flush and can reconstruct
+# them from an escalation against the group's opener. The audit may still
+# exceed live, for example when a row_union straggler closes the group through
+# accept()'s durable ``has_group_loss`` fallback before local replay.
+# A second corner — the derive keyed on (barrier node, row_id),
 # collapsing the failed fork groups of one exploded row that live counted
 # separately — is closed: the derive keys on the executors' own (barrier node,
 # fork group). Nothing lets live exceed audit: every live count rides a result
 # whose FAILED barrier state the derive sees, and each group carries at most one
 # marker (``failed_barrier_group_results`` marks the first consumed token; a
-# straggler's ``first_failure_evidence`` is discarded from the set as it is
-# read). So live > audit is a broken bookkeeper and raises.
+# straggler consumes the group's ``first_failure_evidence`` marker).
+# So live > audit is a broken bookkeeper and raises.
 # The audit value is the terminal record either way.
 #
 # collector_groups_failed is audit-only: live row accumulation has no
@@ -360,7 +364,7 @@ def assert_terminal_counter_parity(*, live: RunResult, audit: ExecutionCounters,
         ("rows_buffered", live.rows_buffered, audit.rows_buffered),
         ("rows_diverted", live.rows_diverted, audit.rows_diverted),
     )
-    mismatches: dict[str, dict[str, object]] = {
+    mismatches: dict[str, dict[str, int | dict[str, int]]] = {
         field_name: {"live": live_value, "audit": audit_value}
         for field_name, live_value, audit_value in strict_fields
         if live_value != audit_value

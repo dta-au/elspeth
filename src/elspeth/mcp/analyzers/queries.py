@@ -15,11 +15,14 @@ from typing import TYPE_CHECKING, Any, cast
 
 from elspeth.contracts import NodeStateStatus
 from elspeth.contracts.audit import CallVerification
+from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.hashing import canonical_json_loads, repr_hash, stable_hash
 from elspeth.contracts.identity import path_branch_name, path_expand_group_id, path_fork_group_id
 from elspeth.contracts.trust_boundary import observation_boundary, trust_boundary
+from elspeth.core.landscape.data_flow.serialization import read_node_error, read_transform_verdict
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.factory import LandscapeReadRepositories, RecorderFactory
+from elspeth.core.landscape.lineage_frames import load_lineage_frame
 from elspeth.core.landscape.serialization import dataclass_to_dict, serialize_datetime
 from elspeth.core.landscape.sink_effect_diagnostics import load_sink_effect_recovery_history
 from elspeth.mcp.limits import MCP_QUERY_DEFAULT_LIMIT, MCP_RESULT_LIMIT_MAX
@@ -28,6 +31,8 @@ from elspeth.mcp.types import (
     OPERATION_TYPE_VALUES,
     ArtifactRecord,
     CallDetail,
+    CallStatusValue,
+    CallTypeValue,
     CollisionFieldRecord,
     CollisionRecord,
     CollisionValueFingerprint,
@@ -307,9 +312,11 @@ def get_token_lineage(db: LandscapeDB, factory: AnalyzerRepositories, run_id: st
             )
             .order_by(token_lineage_frames_table.c.depth)
         ).fetchall()
-    return [
-        {"depth": int(row.depth), "kind": str(row.kind), "group_id": str(row.group_id), "member_key": str(row.member_key)} for row in rows
-    ]
+    entries: list[LineageFrameEntry] = []
+    for row in rows:
+        depth, frame = load_lineage_frame(row, run_id=run_id)
+        entries.append({"depth": depth, "kind": frame.kind.value, "group_id": frame.group_id, "member_key": frame.member_key})
+    return entries
 
 
 def get_token_children(
@@ -492,28 +499,22 @@ def get_operation_calls(db: LandscapeDB, factory: AnalyzerRepositories, operatio
     Returns:
         List of call records (HTTP, SQL, etc.)
     """
-    from sqlalchemy import select
-
-    from elspeth.core.landscape.schema import calls_table
-
-    with db.connection() as conn:
-        query = select(calls_table).where(calls_table.c.operation_id == operation_id).order_by(calls_table.c.call_index)
-        rows = conn.execute(query).fetchall()
-
     return [
         {
-            "call_id": row.call_id,
-            "operation_id": row.operation_id,
-            "call_index": row.call_index,
-            "call_type": row.call_type,
-            "status": row.status,
-            "latency_ms": row.latency_ms,
-            "request_hash": row.request_hash,
-            "response_hash": row.response_hash,
-            "approved_prompt_artifact_hash": row.approved_prompt_artifact_hash,
-            "created_at": row.created_at.isoformat() if row.created_at else None,
+            "call_id": call.call_id,
+            "operation_id": operation_id,
+            "call_index": call.call_index,
+            # CallLoader validated the enums. StrEnum.value is typed as str.
+            "call_type": cast(CallTypeValue, call.call_type.value),
+            "status": cast(CallStatusValue, call.status.value),
+            "latency_ms": call.latency_ms,
+            "limiter_wait_ms": call.limiter_wait_ms,
+            "request_hash": call.request_hash,
+            "response_hash": call.response_hash,
+            "approved_prompt_artifact_hash": call.approved_prompt_artifact_hash,
+            "created_at": call.created_at.isoformat(),
         }
-        for row in rows
+        for call in factory.execution.get_operation_calls(operation_id)
     ]
 
 
@@ -658,7 +659,7 @@ def get_errors(
                     "token_id": row.token_id,
                     "transform_id": row.transform_id,
                     "row_data": canonical_json_loads(row.row_data_json) if row.row_data_json else None,
-                    "error_details": canonical_json_loads(row.error_details_json) if row.error_details_json else None,
+                    "error_details": read_transform_verdict(row.error_details_json),
                     "created_at": row.created_at.isoformat() if row.created_at else None,
                 }
                 for row in rows
@@ -762,7 +763,9 @@ def get_node_states(
         }
         if include_context:
             record["context_after"] = canonical_json_loads(row.context_after_json) if row.context_after_json else None
-            record["error"] = canonical_json_loads(row.error_json) if row.error_json else None
+            if (row.status == NodeStateStatus.FAILED.value) != (row.error_json is not None):
+                raise AuditIntegrityError("Node status and error_json disagree")
+            record["error"] = read_node_error(row.error_json) if row.error_json is not None else None
             record["success_reason"] = canonical_json_loads(row.success_reason_json) if row.success_reason_json else None
         results.append(record)
 

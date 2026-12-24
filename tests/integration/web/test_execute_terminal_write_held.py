@@ -33,11 +33,13 @@ from sqlalchemy import select
 from sqlalchemy.engine import Engine
 
 from elspeth.contracts.errors import GracefulShutdownError
+from elspeth.core.payload_ledger.activation import ActivationTarget
 from elspeth.web.app import create_app
 from elspeth.web.async_workers import run_lease_upkeep_in_worker
-from elspeth.web.composer.state import CompositionState, OutputSpec, PipelineMetadata, SourceSpec
+from elspeth.web.composer.state import CompositionState, NodeSpec, OutputSpec, PipelineMetadata, SourceSpec
 from elspeth.web.config import WebSettings
 from elspeth.web.coordination.upkeep_engine import lease_upkeep_authority
+from elspeth.web.enroll import enroll
 from elspeth.web.execution import service as service_module
 from elspeth.web.execution.recovery import RunRecoveryCoordinator
 from elspeth.web.sessions.models import run_events_table, runs_table, session_operation_fences_table
@@ -49,6 +51,13 @@ from tests.unit.web.execution.test_loop_bridge import _ImpatientFuture
 
 TEST_CSV = Path(__file__).parent / "fixtures" / "test_input.csv"
 _BOUND_SECONDS = 30.0
+# Added to a failure after which this test empties the lease registry by hand, so a
+# shutdown error that follows reads as the consequence it is, not as a separate fault.
+_DROPPED_BY_HAND_NOTE = (
+    "after this failure the test dropped the unreleased lease obligation by hand; a later "
+    "'cleanup obligation is unregistered or replaced' AuditIntegrityError from this app's shutdown "
+    "is a consequence of that drop, not an audit-integrity fault"
+)
 _SCHEMA = {"mode": "fixed", "fields": ["id: int", "name: str", "value: int"]}
 
 
@@ -313,15 +322,21 @@ async def _run_with_a_held_write(
     hold: Literal["terminal status", "progress event"] = "terminal status",
     slow_calls: _FakeCounter | None = None,
     give_up_seconds: float | None = None,
+    deployment: ActivationTarget | None = None,
+    snapshot_for_resume: bool = False,
+    through_a_transform: bool = False,
 ) -> AsyncIterator[_HeldRun]:
     """Start a run whose first write of the ``hold`` kind is held until ``release`` is set.
 
-    ``give_up_seconds`` shortens the bridge's give-up bound only once the held
-    write has been sent. Shortening it for the whole run would also cut an
+    ``give_up_seconds`` shortens the bridge's give-up bound only while the held
+    write is waiting. Shortening it for the whole run would also cut an
     ordinary call that runs slowly (a first, cold call under coverage takes
     longer than 0.25 s), and the run would end before it reached the held write.
+    With ``slow_calls`` the slow-call threshold is zero for the same span, so an
+    ordinary call that runs slowly is not counted beside the held one.
     The run's lease keeps its ordinary length for the same reason; a test that
     needs it short shortens it on the held run (``_HeldRun.shorten_lease``).
+    ``through_a_transform`` puts one ``passthrough`` step between input and output.
     """
     for name in ("blobs", "outputs", "runs"):
         (tmp_path / name).mkdir()
@@ -330,6 +345,8 @@ async def _run_with_a_held_write(
         data_dir=tmp_path,
         landscape_url=f"sqlite:///{tmp_path}/runs/audit.db",
         payload_store_path=tmp_path / "payloads",
+        deployment_target="linux-systemd" if deployment else "default",
+        deployment_state_mode="sqlite-single" if deployment else "auto",
         composer_max_composition_turns=15,
         composer_context_max_prompt_tokens=200_000,
         composer_max_discovery_turns=10,
@@ -337,14 +354,18 @@ async def _run_with_a_held_write(
         composer_boot_probe_enabled=False,
         composer_rate_limit_per_minute=10,
         shareable_link_signing_key=b"\x00" * 32,
+        plugin_allowlist=("transform:passthrough",) if through_a_transform else (),
     )
-    app = create_app(settings=settings)
-    app.state.auth_provider.create_user("testuser", "testpass123", display_name="Test User")
-    wire_test_pipeline_user_authority(app, identity_id="testuser", engine=app.state.session_engine)
-
     scenario_failures: list[BaseException] = []
     async with _preserve_first_failure(scenario_failures), AsyncExitStack() as app_lifetime:
-        await app_lifetime.enter_async_context(LifespanManager(app))
+        if deployment is not None:
+            enroll(settings, deployment)
+            active = app_lifetime.enter_context(deployment.launch())
+            active.verify_existing(landscape_url=settings.get_landscape_url())
+        app = create_app(settings=settings)
+        app.state.auth_provider.create_user("testuser", "testpass123", display_name="Test User")
+        wire_test_pipeline_user_authority(app, identity_id="testuser", engine=app.state.session_engine)
+        await app_lifetime.enter_async_context(LifespanManager(app, startup_timeout=60, shutdown_timeout=60))
         client = await app_lifetime.enter_async_context(AsyncClient(transport=ASGITransport(app=app), base_url="http://test"))
         login = await client.post("/api/auth/login", json={"username": "testuser", "password": "testpass123"})
         assert login.status_code == 200, login.text
@@ -357,14 +378,35 @@ async def _run_with_a_held_write(
         blob_dir.mkdir(parents=True)
         shutil.copy(TEST_CSV, blob_dir / "input.csv")
         output_file = tmp_path / "outputs" / session_id / "result.csv"
+        source_options: dict[str, Any] = {"path": str(blob_dir / "input.csv"), "schema": _SCHEMA}
+        if snapshot_for_resume:
+            source_options["snapshot_for_resume"] = True
         state = CompositionState(
             source=SourceSpec(
                 plugin="csv",
-                on_success="primary",
-                options={"path": str(blob_dir / "input.csv"), "schema": _SCHEMA},
+                on_success="rows" if through_a_transform else "primary",
+                options=source_options,
                 on_validation_failure="discard",
             ),
-            nodes=(),
+            nodes=(
+                NodeSpec(
+                    id="copy",
+                    node_type="transform",
+                    plugin="passthrough",
+                    input="rows",
+                    on_success="primary",
+                    on_error="discard",
+                    options={"schema": _SCHEMA},
+                    condition=None,
+                    routes=None,
+                    fork_to=None,
+                    branches=None,
+                    policy=None,
+                    merge=None,
+                ),
+            )
+            if through_a_transform
+            else (),
             edges=(),
             outputs=(
                 OutputSpec(name="primary", plugin="csv", options={"path": str(output_file), "schema": _SCHEMA}, on_write_failure="discard"),
@@ -407,15 +449,20 @@ async def _run_with_a_held_write(
         )
 
         async def hold_here() -> None:
-            if give_up_seconds is not None:
-                monkeypatch.setattr(service_module, "_LOOP_BRIDGE_GIVE_UP_SECONDS", give_up_seconds)
-            run.held.set()
-            try:
-                await run.release.wait()
-            except asyncio.CancelledError:
-                run.bridged_when_cancelled = len(run.bridged)
-                run.cancelled.set()
-                raise
+            # The recovery worker uses the ordinary bridge budget after this
+            # write is released or cancelled.
+            with monkeypatch.context() as held_write:
+                if give_up_seconds is not None:
+                    held_write.setattr(service_module, "_LOOP_BRIDGE_GIVE_UP_SECONDS", give_up_seconds)
+                if slow_calls is not None:
+                    held_write.setattr(service_module, "_LOOP_BRIDGE_SLOW_SECONDS", 0.0)
+                run.held.set()
+                try:
+                    await run.release.wait()
+                except asyncio.CancelledError:
+                    run.bridged_when_cancelled = len(run.bridged)
+                    run.cancelled.set()
+                    raise
 
         real_update = session_service.update_run_status
         real_append = session_service.append_run_event
@@ -487,6 +534,7 @@ async def _run_with_a_held_write(
             note = f"held-write setup failed with {type(raised).__name__}: {raised}"
             _SCENARIO_NOTES.append(note)
             raised.add_note("\n".join([note, *_lease_registry_notes(lease_registry)]))
+            raised.add_note(_DROPPED_BY_HAND_NOTE)
             scenario_failures.append(raised)
             run.drop_the_unreleased_lease_obligation()
             run.release.set()
@@ -499,6 +547,7 @@ async def _run_with_a_held_write(
             )
             _SCENARIO_NOTES.append(f"the test body had already ended with {type(raised).__name__}: {raised} at {where}")
             raised.add_note("\n".join(_lease_registry_notes(lease_registry)))
+            raised.add_note(_DROPPED_BY_HAND_NOTE)
             scenario_failures.append(raised)
             run.drop_the_unreleased_lease_obligation()
             raise
@@ -686,7 +735,6 @@ async def test_a_give_up_the_engine_reports_as_a_shutdown_is_still_not_recorded_
 async def test_cancelling_while_the_terminal_write_is_held_returns_and_the_run_still_ends_completed(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(service_module, "_LOOP_BRIDGE_SLOW_SECONDS", 0.0)
     slow_calls = _FakeCounter()
     async with _run_with_a_held_write(tmp_path, monkeypatch, slow_calls=slow_calls) as run:
         assert await run.until_waits_ran_out(3) == "running"
@@ -704,8 +752,9 @@ async def test_cancelling_while_the_terminal_write_is_held_returns_and_the_run_s
         assert run.terminal_writes() == [("completed", "written")]
         assert run.stored_status() == "completed"
         # The long wait was counted once, against this run and the call it waited on.
+        held = "_run_with_a_held_write.<locals>.held_update_run_status"
         assert [(amount, attributes) for amount, attributes, _context in slow_calls.calls] == [
-            (1, {"run_id": run.run_id, "operation": "_run_with_a_held_write.<locals>.held_update_run_status"})
+            (1, {"run_id": run.run_id, "operation": held})
         ]
 
 

@@ -53,6 +53,7 @@ from tests.e2e.recovery.test_sink_effect_process_death_matrix import (
     _wait_until_run_is_resumable,
 )
 from tests.fixtures.landscape import expire_leader_seat, leader_coordination_token
+from tests.helpers.group_loss_facts import group_loss_facts
 from tests.integration.pipeline.test_aggregation_release_continuations import _DOCUMENTS, _GROUP_OUTPUT, _scope_pipeline
 from tests.integration.pipeline.test_barrier_hold_payload import build_pipeline, resume_pipeline, run_pipeline, terminal_counts
 
@@ -206,5 +207,9 @@ def test_a_killed_release_into_a_scope_opener_resumes_to_the_uncrashed_outcome(t
     with LandscapeDB.from_url(database_url, create_tables=False) as recovered:
         assert _output_rows(work_dir / "out.jsonl") == expected_rows
         assert terminal_counts(recovered) == terminal_counts(control_env["db"])
+        with recovered.connection() as resumed_conn, control_env["db"].connection() as control_conn:
+            resumed_losses = group_loss_facts(resumed_conn)
+            control_losses = group_loss_facts(control_conn)
+        assert resumed_losses == control_losses
         assert _tokens_without_a_terminal_outcome(recovered) == 0
         assert set(_journal_statuses(recovered)) == {TokenWorkStatus.TERMINAL.value}

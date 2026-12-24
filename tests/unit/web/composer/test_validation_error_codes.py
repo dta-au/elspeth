@@ -726,7 +726,7 @@ class TestClosedCodeCatalogueInvariants:
         assert nested_fork is not None
         assert nested_fork not in (intrinsic, downstream, branch_aggregation)
         assert "nested fork" in nested_fork[0].lower()
-        assert "before" in nested_fork[1] or "terminate" in nested_fork[1]
+        assert "before" in nested_fork[1]
 
         invalid_name = explain_validation_code("row_union_name_invalid")
         assert invalid_name is not None
@@ -842,7 +842,7 @@ class TestClosedCodeCatalogueInvariants:
         assert guidance is not None
         explanation, fix = guidance
         assert "own template" in explanation
-        assert "Remove the per-query template(s)" in fix
+        assert "Keep per-query templates off this node: remove any it has" in fix
         assert "queries all use the node-level template" in fix
         assert "the repair is wiring" not in fix
 
@@ -1459,6 +1459,30 @@ class TestCoalesceReachabilityFacts:
         assert shipped["transform_on_error_unknown_sink"] == route_destination_fact_keys("transform_on_error_unknown_sink")
         assert "dangling_on_success" not in shipped["transform_on_error_unknown_sink"]
         assert "dangling_on_error" not in shipped["transform_on_success_dangling"]
+
+    def test_dangling_node_success_feedback_excludes_its_own_input(self) -> None:
+        from elspeth.web.composer.pipeline_planner import _allowlisted_candidate_feedback
+        from elspeth.web.composer.tools import ToolResult
+
+        state = (
+            _empty_state()
+            .with_source(_make_source(on_success="source_out"))
+            .with_node(_make_transform("t1", "source_out", "fresh"))
+            .with_node(_make_transform("t2", "main", "other"))
+            .with_output(_make_output("main"))
+            .with_output(_make_output("other"))
+        )
+        result = ToolResult(success=False, updated_state=state, validation=state.validate(), affected_nodes=())
+        feedback = _allowlisted_candidate_feedback(result)
+        entry = next(
+            entry
+            for entry in feedback["validation"]["errors"]
+            if entry["component"] == "node:t1" and entry["error_code"] == "transform_on_success_dangling"
+        )
+        facts = entry["connectivity"]
+        assert facts["dangling_on_success"] == "fresh"
+        assert "main" in facts["consumable_connections"]
+        assert "source_out" not in facts["consumable_connections"]
 
     def test_allowlisted_feedback_omits_connectivity_for_other_codes(self) -> None:
         from elspeth.web.composer.pipeline_planner import _allowlisted_candidate_feedback

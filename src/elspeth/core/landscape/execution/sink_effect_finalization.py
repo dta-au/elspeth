@@ -26,6 +26,7 @@ from elspeth.contracts.sink_effects import (
     SinkEffectFinalizationMember,
     SinkEffectFinalizationResult,
     SinkEffectFinalizeRequest,
+    SinkEffectInputKind,
     SinkEffectInspection,
     SinkEffectReconcileKind,
     SinkEffectReconcileResult,
@@ -43,6 +44,7 @@ from elspeth.core.landscape.database_clock import read_landscape_decision_time
 from elspeth.core.landscape.errors import LandscapeRecordError
 from elspeth.core.landscape.execution.artifacts import ArtifactRepository
 from elspeth.core.landscape.execution.node_states import NodeStateRepository
+from elspeth.core.landscape.execution.result_payloads import require_sink_members_on
 from elspeth.core.landscape.execution.sink_effect_attempt_results import (
     decode_sink_effect_returned_result,
     encode_sink_effect_returned_result,
@@ -232,6 +234,8 @@ class SinkEffectFinalization:
         if optimistic_effect.state == SinkEffectState.FINALIZED.value:
             locked = self._lock_stream_and_effects(conn, optimistic_effect, optimistic.linked_effect_ids)
             effect = locked[request.effect_id]
+            if effect.input_kind == SinkEffectInputKind.PIPELINE_MEMBERS.value:
+                require_sink_members_on(conn, run_id=effect.run_id, effect_id=request.effect_id)
             return self._load_finalized_winner(conn, request, effect)
 
         refs = tuple(TokenRef(token_id=token_id, run_id=str(optimistic_effect.run_id)) for token_id in optimistic.token_ids)
@@ -244,11 +248,12 @@ class SinkEffectFinalization:
         if current_state_ids != optimistic.state_ids_by_ordinal:
             raise _WitnessChanged
 
+        state_ids = dict(current_state_ids)
         # Task 1a is the one shared state prelock/completion primitive. It
         # deduplicates and locks state IDs ascending before its first read.
         completions = tuple(
             (
-                dict(current_state_ids)[member.ordinal],
+                state_ids[member.ordinal],
                 deep_thaw(member.output_data),
                 member.duration_ms,
             )
@@ -314,7 +319,6 @@ class SinkEffectFinalization:
             raise LandscapeRecordError("sink effect operation completion CAS lost")
 
         member_by_ordinal = {int(member.ordinal): member for member in members}
-        state_ids = dict(current_state_ids)
         outcome_ids = self._outcomes.record_token_outcomes_on(
             conn,
             run_id=str(effect.run_id),
@@ -363,6 +367,8 @@ class SinkEffectFinalization:
                 member_dispositions,
             )
 
+        if effect.input_kind == SinkEffectInputKind.PIPELINE_MEMBERS.value:
+            require_sink_members_on(conn, run_id=effect.run_id, effect_id=request.effect_id)
         self._advance_stream_head(conn, effect, descriptor_hash)
         reconcile_kind = request.reconcile_kind.value if request.reconcile_kind is not None else None
         updated = conn.execute(
@@ -424,25 +430,41 @@ class SinkEffectFinalization:
         members: Sequence[Row[Any]],
     ) -> tuple[tuple[int, str], ...]:
         member_by_ordinal = {int(member.ordinal): member for member in members}
+        token_ids = sorted({member_by_ordinal[item.ordinal].token_id for item in request.members})
+        states = node_states_table.c
+        current_by_token: dict[str, tuple[str, str, str]] = {}
+        for chunk in bind_budget_chunks(token_ids):
+            # Rank all attempts before testing OPEN or the payload hash. An older
+            # matching attempt must never stand in for a divergent current one.
+            ranked = (
+                select(
+                    node_states_table,
+                    func.row_number()
+                    .over(partition_by=states.token_id, order_by=(states.attempt.desc(), states.state_id.desc()))
+                    .label("attempt_rank"),
+                )
+                .where(
+                    states.run_id == effect.run_id,
+                    states.node_id == effect.sink_node_id,
+                    states.token_id.in_(chunk),
+                )
+                .subquery()
+            )
+            # Keep decoding the two most recent rows per token, retaining only
+            # the current witness for validation in accepted ordinal order.
+            for row in conn.execute(select(ranked).where(ranked.c.attempt_rank <= 2)):
+                if row.attempt_rank == 1:
+                    current_by_token[row.token_id] = (row.status, row.input_hash, row.state_id)
+
         resolved: list[tuple[int, str]] = []
         for finalization_member in request.members:
             member = member_by_ordinal[finalization_member.ordinal]
-            rows = conn.execute(
-                select(node_states_table)
-                .where(
-                    node_states_table.c.run_id == effect.run_id,
-                    node_states_table.c.node_id == effect.sink_node_id,
-                    node_states_table.c.token_id == member.token_id,
-                )
-                .order_by(node_states_table.c.attempt.desc(), node_states_table.c.state_id.desc())
-                .limit(2)
-            ).fetchall()
-            if not rows or rows[0].status != NodeStateStatus.OPEN.value:
+            if member.token_id not in current_by_token or current_by_token[member.token_id][0] != NodeStateStatus.OPEN.value:
                 raise LandscapeRecordError(f"sink effect member ordinal {finalization_member.ordinal} has no current open state witness")
-            current = rows[0]
-            if current.input_hash != member.payload_hash:
+            _, input_hash, state_id = current_by_token[member.token_id]
+            if input_hash != member.payload_hash:
                 raise LandscapeRecordError("sink effect current state witness input does not match reserved member payload")
-            resolved.append((finalization_member.ordinal, str(current.state_id)))
+            resolved.append((finalization_member.ordinal, str(state_id)))
         return tuple(resolved)
 
     def _lock_stream_and_effects(
@@ -792,6 +814,18 @@ class SinkEffectFinalization:
         attempt = conn.execute(
             select(sink_effect_attempts_table).where(sink_effect_attempts_table.c.attempt_id == request.attempt_id)
         ).fetchone()
+        if (
+            attempt is None
+            or attempt.effect_id != request.effect_id
+            or attempt.generation > request.generation
+            or attempt.state != SinkEffectAttemptState.RETURNED.value
+        ):
+            raise LandscapeRecordError("finalized retry attempt/evidence differs from the durable winner")
+        if attempt.member_ordinal is not None:
+            # As in the first finalization: one member's record names its own
+            # row, not the group partition, which _validate_partition checks.
+            SinkEffectFinalization._validate_member_scoped_attempt(request, attempt)
+            return
         if request.publication_evidence_kind == "reconciled":
             assert request.reconcile_kind is not None
             # Result-derived winners carry their accepted/diverted ordinal
@@ -816,13 +850,7 @@ class SinkEffectFinalization:
                 diverted_ordinals=request.diverted_ordinals,
             )
         expected_evidence_json = canonical_json(deep_thaw(encode_sink_effect_returned_result(returned_result)))
-        if (
-            attempt is None
-            or attempt.effect_id != request.effect_id
-            or attempt.generation > request.generation
-            or attempt.state != SinkEffectAttemptState.RETURNED.value
-            or attempt.evidence_json != expected_evidence_json
-        ):
+        if attempt.evidence_json != expected_evidence_json:
             raise LandscapeRecordError("finalized retry attempt/evidence differs from the durable winner")
 
     @staticmethod

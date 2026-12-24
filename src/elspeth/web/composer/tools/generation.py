@@ -18,14 +18,22 @@ from opentelemetry import metrics
 from pydantic import BaseModel, ConfigDict, Field, JsonValue
 from sqlalchemy import Engine
 
+from elspeth.contracts.declaration_contracts import resolve_payload_schema_key_sets
 from elspeth.contracts.errors import AuditIntegrityError, FrameworkBugError
 from elspeth.contracts.freeze import deep_thaw, freeze_fields
+from elspeth.contracts.plugin_assistance import ComposerHint, ComposerHintWire, PluginAssistanceExample
+from elspeth.contracts.plugin_protocols import SinkProtocol, SourceProtocol, TransformProtocol
 from elspeth.contracts.schema import FieldDefinition, get_aggregation_contract_options, get_raw_schema_config
 from elspeth.contracts.session_operation import SessionOperationContext
 from elspeth.contracts.trust_boundary import observation_boundary, trust_boundary
 from elspeth.contracts.value_source import get_catalog_values
+from elspeth.core.config import _MAX_CONNECTION_NAME_LENGTH, _MAX_NODE_NAME_LENGTH, _RESERVED_EDGE_LABELS
 from elspeth.core.expression_parser import ExpressionEvaluationError, ExpressionEvaluationKind, ExpressionParser
-from elspeth.plugins.infrastructure.config_base import PluginConfigError
+from elspeth.plugins.infrastructure.config_base import (
+    APPEND_OUTPUT_COLLISION_POLICIES,
+    WRITE_OUTPUT_COLLISION_POLICIES,
+    PluginConfigError,
+)
 from elspeth.plugins.infrastructure.manager import (
     get_shared_plugin_manager,
     http_fetch_transform_names,
@@ -40,6 +48,8 @@ from elspeth.web.blobs.protocol import BlobIntegrityError
 from elspeth.web.catalog.protocol import PluginKind
 from elspeth.web.composer._producer_resolver import ProducerEntry, ProducerResolver, is_source_producer_id, source_producer_id
 from elspeth.web.composer._validation_probe import prepare_validation_probe_options
+from elspeth.web.composer.error_codes import EXACT_VALIDATION_EXPLANATION_FACTS as EXACT_VALIDATION_EXPLANATION_FACTS
+from elspeth.web.composer.hint_requirements import validate_hint_requirements
 from elspeth.web.composer.redaction import _JsonInteger, _OmittableString
 from elspeth.web.composer.response_contracts import SelectedResponseContract
 from elspeth.web.composer.source_inspection import (
@@ -66,6 +76,11 @@ from elspeth.web.composer.state import (
     _TRANSFORM_DECLARED_NOT_GUARANTEED_FIX,
     _TRANSFORM_OUTPUT_COLLISION_EXPLANATION,
     _TRANSFORM_OUTPUT_COLLISION_FIX,
+    BATCH_VALUE_FIELD_TYPES,
+    COMPOSER_COALESCE_MERGES,
+    COMPOSER_COALESCE_POLICIES,
+    COMPOSER_NODE_TYPES,
+    NESTED_MERGE_FIELDS_REWIRE,
     CompositionState,
     NodeSpec,
     SourceSpec,
@@ -79,6 +94,7 @@ from elspeth.web.composer.state import (
 from elspeth.web.composer.tool_result_envelope import ValidationCodeGuidance, ValidationGuidance
 from elspeth.web.composer.tools._common import (
     _PLUGIN_UNAVAILABLE_EXPLANATIONS,
+    _TRIGGER_CONDITION_DESCRIPTION,
     EmptyToolArgumentsModel,
     ToolContext,
     ToolResult,
@@ -87,7 +103,6 @@ from elspeth.web.composer.tools._common import (
     _saved_graph_plugin_policy_failure,
     _saved_graph_rejection_result,
     _source_options_for_prevalidation,
-    _validate_mutation_arguments,
     diff_states,
 )
 from elspeth.web.composer.tools._generation_responses import (
@@ -97,7 +112,8 @@ from elspeth.web.composer.tools._generation_responses import (
     PLUGIN_ASSISTANCE_RESPONSE_CONTRACT,
     PREVIEW_PIPELINE_RESPONSE_CONTRACT,
 )
-from elspeth.web.composer.tools._generation_schema_response import PLUGIN_SCHEMA_RESPONSE_CONTRACT
+from elspeth.web.composer.tools._generation_schema_response import PLUGIN_SCHEMA_PROMISED_FIELDS, PLUGIN_SCHEMA_RESPONSE_CONTRACT
+from elspeth.web.composer.tools.binding import bind_arguments
 from elspeth.web.composer.tools.blobs import (
     BlobToolRecord,
     _locked_read_ready_blob,
@@ -108,8 +124,11 @@ from elspeth.web.composer.tools.declarations import (
 )
 from elspeth.web.execution.schemas import CHECK_OUTCOME_SKIPPED_AFTER_FAILURE, ValidationResult
 from elspeth.web.interpretation_state import (
+    DISPLAY_TITLE_MAX_LENGTH,
     RAW_HTML_CLEANUP_REVIEW_DRAFT,
     RAW_HTML_CLEANUP_USER_TERM,
+    REGISTERED_PIPELINE_DECISION_USER_TERMS,
+    VAGUE_TERM_QUERY_OVERRIDE_REPAIR,
     materialize_state_for_authoring,
 )
 from elspeth.web.plugin_policy.models import PluginUnavailableReason
@@ -309,11 +328,10 @@ class ListModelsArgumentsModel(BaseModel):
 
 
 def _handle_get_plugin_schema(
-    arguments: dict[str, Any],
+    validated: GetPluginSchemaArgumentsModel,
     state: CompositionState,
     context: ToolContext,
 ) -> ToolResult:
-    validated = _validate_mutation_arguments(GetPluginSchemaArgumentsModel, arguments, "get_plugin_schema arguments")
     plugin_type = validated.plugin_type
     name = validated.name
     policy_error = _plugin_selection_violation(context, plugin_type, name)
@@ -326,13 +344,14 @@ def _handle_get_plugin_schema(
 _GET_PLUGIN_SCHEMA_DECLARATION = ToolDeclaration(
     response_contract=PLUGIN_SCHEMA_RESPONSE_CONTRACT,
     name="get_plugin_schema",
-    handler=_handle_get_plugin_schema,
+    binding=bind_arguments(GetPluginSchemaArgumentsModel, _handle_get_plugin_schema, label="get_plugin_schema arguments"),
     kind=ToolKind.DISCOVERY,
     description=(
-        "Get the full configuration schema for a plugin. Result `data` carries `name`, `plugin_type`, "
-        "`description`, `json_schema`, `knob_schema`, `usage_when_not_to_use` (the plugin's own stated "
-        "prohibition, binding on selection; null when it states none), `composer_hints`, `secret_requirements`, and "
-        "`web_config_authority` (`user_configurable` — author raw `options` directly; "
+        "Get a plugin's configuration schema. Both `data` shapes share "
+        + ", ".join(f"`{field}`" for field in PLUGIN_SCHEMA_PROMISED_FIELDS)
+        + ". Compact results add `plugin_id` and `schema_hash`. Full results add `name`, `plugin_type` and `description`. "
+        "`usage_when_not_to_use` is the plugin's own stated prohibition, binding on selection, and is null when it states none. "
+        "`web_config_authority` tells you how to configure the plugin (`user_configurable` — author raw `options` directly; "
         "`user_configurable_with_policy` — author raw `options` the same way; `operator_profiled` — do not "
         "author raw options, author `options.profile` instead)."
     ),
@@ -381,11 +400,10 @@ EXPRESSION_GRAMMAR_RESPONSE_CONTRACT = SelectedResponseContract(_admit_expressio
 
 
 def _handle_get_expression_grammar(
-    arguments: dict[str, Any],
+    _validated: EmptyToolArgumentsModel,
     state: CompositionState,
     context: ToolContext,
 ) -> ToolResult:
-    _validate_mutation_arguments(EmptyToolArgumentsModel, arguments, "get_expression_grammar arguments")
     del context  # unused; signature uniformity with the other handlers.
     # A closed one-key payload, not the bare reference string: ``ToolResult``
     # admits only mapping / sequence / model payloads (elspeth-e405ad7cd2,
@@ -397,7 +415,7 @@ def _handle_get_expression_grammar(
 _GET_EXPRESSION_GRAMMAR_DECLARATION = ToolDeclaration(
     response_contract=EXPRESSION_GRAMMAR_RESPONSE_CONTRACT,
     name="get_expression_grammar",
-    handler=_handle_get_expression_grammar,
+    binding=bind_arguments(EmptyToolArgumentsModel, _handle_get_expression_grammar, label="get_expression_grammar arguments"),
     kind=ToolKind.DISCOVERY,
     description="Get the gate expression syntax reference. The result carries the full reference text under `grammar`.",
     json_schema={"type": "object", "properties": {}, "required": [], "additionalProperties": False},
@@ -456,6 +474,56 @@ _LEGACY_PLUGIN_UNAVAILABLE_REASONS: Final = (
 )
 
 
+_DUPLICATE_NODE_FIX: Final = (
+    "Resubmit the complete set_pipeline proposal with unique node ids. Keep each pending review's node id, type and plugin. "
+    "Update every reference to the renamed node, including routes, edges and scope_opener. In a saved pipeline without "
+    "reviews, removal by id removes every node with that id. Restore intended nodes and wiring."
+)
+_DUPLICATE_OUTPUT_FIX: Final = (
+    "Resubmit the complete set_pipeline proposal with unique sink_name values and retarget routes and edges. "
+    "In a saved pipeline, removing an output by sink_name removes every output with that sink_name. "
+    "Restore the intended outputs, routes and edges."
+)
+_DUPLICATE_EDGE_FIX: Final = (
+    "Resubmit the complete set_pipeline proposal with unique edge ids and preserve the intended routes. "
+    "In a saved pipeline, removing an edge by id removes every edge with that id and can clear a mirrored sink route."
+)
+_SEPARATE_FORKS_FIX: Final = (
+    "For separate barriers sharing a fork, place an unbound fan-out outside all bound regions. Give each barrier "
+    "its own fork gate on a separate arm. Preserve each arm's processing and use globally unique branch names. "
+    f"{NESTED_MERGE_FIELDS_REWIRE}"
+)
+_SOURCE_GUARANTEES_FIX: Final = (
+    "Check the candidate's producers. Trace a missing field back through forwarding nodes to the node or source that creates it, "
+    "and supply it there. Without explicit guaranteed_fields, declare the field as required in fields (fixed or flexible). "
+    "required_fields alone gives no guarantee. Use flexible mode for uploads or paths. You must not author "
+    "guaranteed_fields from samples. Header inference needs observed Composer-authored CSV (text/csv, UTF-8), "
+    "skip_rows=0 and no columns, field_mapping, fields or guaranteed_fields overrides."
+)
+_INVALID_OPTIONS_FIX: Final = (
+    "Correct the option the validator names in the rejected call, then send that call again complete. A rejected new "
+    "component was not saved, so there is nothing to patch. Only a component get_pipeline_state shows can be edited in place."
+)
+_AGGREGATION_TRIGGER_FIX: Final = (
+    "For EOF omit trigger or use {} (required for EOF-only plugins). If allowed, trigger.count is a "
+    "positive integer. Respect get_plugin_schema's composer_hints row cap even at EOF."
+)
+_CONSUMER_REWIRE: Final = (
+    "Update the input or mapped branch value and both sides of {x: x} for renamed branches. "
+    "Match row_union input to its first branch connection. Update or remove affected edges, keeping genuine sink references. "
+    "Keep downstream field requirements satisfied, including renamed nested fields."
+)
+
+
+_RESERVED_NAMES: Final[str] = ", ".join(f"'{label}'" for label in sorted(_RESERVED_EDGE_LABELS))
+_CONNECTION_NAME_RULE: Final[str] = (
+    f"of 1-{_MAX_CONNECTION_NAME_LENGTH} characters that starts with a letter, a digit or one underscore and uses only letters, "
+    f"digits, underscores and hyphens. Do not use a reserved name ({_RESERVED_NAMES})"
+)
+_COALESCE_POLICIES: Final[str] = ", ".join(COMPOSER_COALESCE_POLICIES).replace("best_effort", "best_effort (requires timeout_seconds)")
+_WRITE_POLICIES: Final[str] = " or ".join(f"'{policy}'" for policy in sorted(WRITE_OUTPUT_COLLISION_POLICIES))
+_APPEND_POLICIES: Final[str] = " or ".join(f"'{policy}'" for policy in sorted(APPEND_OUTPUT_COLLISION_POLICIES))
+
 _VALIDATION_ERROR_PATTERNS: Final[tuple[tuple[str, str, str], ...]] = (
     (
         r"diff_baseline_unavailable|No baseline available",
@@ -463,59 +531,30 @@ _VALIDATION_ERROR_PATTERNS: Final[tuple[tuple[str, str, str], ...]] = (
         "Use get_pipeline_state for the current state. Request a diff again when this surface supplies its comparison baseline.",
     ),
     (
-        r"No source configured",
-        "The pipeline has no data source. Every pipeline needs exactly one source to read input data from.",
-        "Use set_source to configure a source plugin (e.g. csv, json, dataverse).",
-    ),
-    (
-        r"No sinks configured",
-        "The pipeline has no outputs. At least one sink is needed to write results.",
-        "Use set_output to add an output (e.g. csv, json).",
-    ),
-    (
-        r"references unknown node '(.+)' as from_node",
-        "An edge references a node that doesn't exist in the pipeline as its source.",
-        "Check the edge's from_node value. Either add the missing node with upsert_node or fix the edge with upsert_edge.",
-    ),
-    (
-        r"references unknown node '(.+)' as to_node",
-        "An edge references a node or output that doesn't exist in the pipeline as its target.",
-        "Check the edge's to_node value. Either add the missing node/output or fix the edge.",
-    ),
-    (
         r"Duplicate node ID: '(.+)'",
         "Two nodes have the same ID. Each node must have a unique identifier.",
-        "Rename one of the duplicate nodes using upsert_node with a different id.",
+        _DUPLICATE_NODE_FIX,
     ),
     (
         r"Duplicate output name: '(.+)'",
         "Two outputs have the same name. Each output must have a unique name.",
-        "Rename one of the duplicate outputs using set_output with a different sink_name.",
+        _DUPLICATE_OUTPUT_FIX,
     ),
     (
         r"Duplicate edge ID: '(.+)'",
         "Two edges have the same ID. Each edge must have a unique identifier.",
-        "Remove the duplicate edge with remove_edge and re-add with a unique id.",
-    ),
-    (
-        r"Gate '(.+)' is missing required field '(.+)'",
-        "A gate node is missing a required configuration field (condition or routes).",
-        "Update the gate with upsert_node, providing the missing field.",
+        _DUPLICATE_EDGE_FIX,
     ),
     (
         r"Transform '(.+)' must not have '(.+)' field",
         "A transform node has a field that only gates should have (condition or routes).",
-        "Update the node with upsert_node. Set node_type to 'gate' if routing is needed, or remove the field.",
-    ),
-    (
-        r"Coalesce '(.+)' is missing required field '(.+)'",
-        "A coalesce node is missing a required field (branches or policy).",
-        "Update the coalesce node with upsert_node, providing the missing field.",
+        "Set node_type to 'gate' if routing is needed, or remove the field.",
     ),
     (
         r"coalesce_config_invalid|Coalesce '(.+)' does not accept options",
         "A coalesce is a built-in structural node; it has no runtime options contract, so authored options cannot be preserved.",
-        "Remove options from the coalesce and author only its input, branches, policy, merge, and optional timeout_seconds.",
+        "Resubmit the complete set_pipeline proposal without coalesce options. Keep its input, branches, policy, "
+        "merge, optional timeout_seconds and any on_success sink route.",
     ),
     (
         r"row_union_config_invalid",
@@ -535,8 +574,9 @@ _VALIDATION_ERROR_PATTERNS: Final[tuple[tuple[str, str, str], ...]] = (
     ),
     (
         r"row_union_branch_invalid",
-        "A row_union branch name or connection is empty, duplicated, or otherwise invalid.",
-        "Give every branch a non-empty unique alias and a non-empty unique incoming connection.",
+        "A row_union branch name or connection is empty or breaks the runtime name rules.",
+        f"Give every branch a unique alias and a unique incoming connection, each a name {_CONNECTION_NAME_RULE}. "
+        "Rename the matching fork_to branch, and every route or input that uses the old name, in the same proposal.",
     ),
     (
         r"row_union_input_mismatch",
@@ -545,8 +585,8 @@ _VALIDATION_ERROR_PATTERNS: Final[tuple[tuple[str, str, str], ...]] = (
     ),
     (
         r"row_union_on_success_invalid",
-        "A row_union must publish released rows through a non-empty on_success connection.",
-        "Set on_success to a downstream processing connection.",
+        "A row_union must publish released rows through an on_success connection with a valid name.",
+        f"Set on_success to a downstream processing connection: a name {_CONNECTION_NAME_RULE}. Give the reader's input the same name.",
     ),
     (
         r"row_union_timeout_invalid",
@@ -577,7 +617,8 @@ _VALIDATION_ERROR_PATTERNS: Final[tuple[tuple[str, str, str], ...]] = (
     (
         r"row_union_nested_fork_invalid",
         "A nested fork inside a row_union branch replaces the enclosing branch identity, so the require-all group cannot complete.",
-        "Move the nested fork before the fork that feeds the row_union, or terminate the nested branch at a sink.",
+        "Resubmit the complete set_pipeline proposal with fan-out outside all bound regions, before the row_union fork. "
+        "Keep every branch of that fork wired to the union. Repeat bypassed processing that supplies readers' required fields.",
     ),
     (
         r"row_union_downstream_group_invalid",
@@ -589,44 +630,32 @@ _VALIDATION_ERROR_PATTERNS: Final[tuple[tuple[str, str, str], ...]] = (
     ),
     (
         r"row_union_schema_incompatible",
-        "Row_union branch schemas cannot feed one long-format stream: fixed schemas must share the same complete declared "
-        "shape; flexible schemas may add branch-only fields but not conflicting types on shared fields. "
-        "'row_union_schema' facts, when present, describe the first incompatible pair. 'branches' holds exactly two "
-        "records, distinct from the row_union's branches option; each record's 'branch' is the node's branch label. "
-        "'mode' ('fixed' or 'flexible') and complete 'fields' come from the schema resolved for that branch's connection "
-        "— declared, or computed from a transform's or aggregation's options, never from the row_union itself. Each "
-        "'fields' entry carries 'name', 'field_type' (str, int, float, bool or any), 'required' and 'nullable'. "
-        "'conflicting_fields' names the fields to fix: for fixed pairs, every field on only one branch plus every field "
-        "whose 'field_type', 'required' or 'nullable' differ; for flexible pairs, only shared fields with differing "
-        "'field_type' ('any' never conflicts).",
-        "Use the row_union_schema facts; the branches option only names inputs. Resolve each 'branch' to its connection "
-        "(list entry, or mapping value), then to its publisher: on_success, on_error, a routes value, a fork_to entry, "
-        "or, for an aggregation that omits on_success, its own node id. From a gate, walk upstream from its input to that "
-        "producer and edit its schema — declared, or a transform's/aggregation's output computed from options. Both "
-        "'mode' 'fixed': for 'conflicting_fields' names missing from one branch's 'fields', add or remove; for names in "
-        "both, make 'field_type', 'required' and 'nullable' identical. Either 'mode' 'flexible': change only 'field_type' "
-        "of those names to agree, or use 'any'; disjoint flexible-only fields stay. Only the first pair is reported — "
-        "repeat per branch. Only without 'row_union_schema' facts: call preview_pipeline where it is offered — its errors "
-        "on the saved state carry the same facts — else apply these rules to each producer's schema in your candidate.",
+        "For the first long-format conflict, check 'row_union_schema' when present. Compare 'conflicting_fields' across "
+        "'branches' by 'branch' and 'mode'. Fixed schemas need mutual structural compatibility (identical declarations suffice). "
+        "Compare 'fields' by 'name', 'field_type', 'required' and 'nullable'. With either flexible, only different concrete "
+        "types on shared fields conflict ('any' is compatible).",
+        "Resubmit the complete set_pipeline proposal after tracing row_union_schema conflicts to candidate producers. "
+        "Change the producing option or data, use a supported declaration matching the values, or convert before the union. "
+        "Distinct names work if shapes agree. Check every branch pair.",
     ),
     (
         r"fork_branch_multiple_barriers",
-        "One fork branch is declared by two barriers (coalesce and/or row_union). A fork branch delivers its arrival to "
-        "exactly one barrier, so the engine rejects the second claim at graph build time.",
-        "Keep the branch on a single barrier: delete it from the other barrier's branches, or give each barrier its own "
-        "fork branch name in the gate's fork_to and wire that branch to it.",
+        "Multiple barriers claim the same branch name. Each branch can join only one barrier.",
+        "Resubmit the complete set_pipeline proposal with each barrier closing one bound fork's complete roster of at least two "
+        "branches. Remove or replace each stray claim. Set row_union.input to the first branch connection. "
+        f"{_SEPARATE_FORKS_FIX}",
     ),
     (
         r"fork_mixed_closure_invalid",
-        "A fork routes some branches to a barrier and others direct to sinks. A fork is either fully "
+        "A fork routes some branches to a barrier and others to sinks or ordinary nodes. A fork is either fully "
         "bound (every branch reaches its one closer) or fully unbound (pure fan-out).",
-        "Route every fork branch to the same coalesce/row_union, or route every branch direct to sinks. "
+        "Route every fork branch to the same coalesce/row_union, or route every branch to a sink or an ordinary node. "
         "For a partial merge, use nested forks: an outer fan-out whose branch contains its own fork and closer.",
     ),
     (
         r"fork_multiple_closers_invalid",
-        "One fork's branches close at two different barriers, so no single roster can settle the group.",
-        "Give each barrier its own fork: split into nested forks, each closing whole-roster at one barrier.",
+        "One fork's branches close at multiple barriers.",
+        f"Resubmit the complete set_pipeline proposal with each bound fork's whole roster closing at one barrier. {_SEPARATE_FORKS_FIX}",
     ),
     (
         r"fork_roster_mismatch",
@@ -642,10 +671,10 @@ _VALIDATION_ERROR_PATTERNS: Final[tuple[tuple[str, str, str], ...]] = (
     ),
     (
         r"bound_region_undeclared_expand|Multi-row transform '(.+)' inside bound region",
-        "A row-expanding transform sits inside a bound group without being a declared scope, so the "
-        "group's roster cannot account for its children.",
-        "Add a scopes: entry: name the expanding transform as opener and bind a collector that closes "
-        "before the enclosing group's closer (coalesce/row_union/collector).",
+        "A bound group cannot account for rows expanded without a declared scope.",
+        "Resubmit the complete set_pipeline proposal with a batch-aware collector needing no flush window. Set scope_name, "
+        "scope_opener (expander id) and scope_policy. Feed the expanding arm to the collector input. Retarget the enclosing "
+        "closer to the collector's on_success. Match row_union input to its first branch connection.",
     ),
     (
         # Ordered before the unbound-fork entry: both headlines start
@@ -671,8 +700,8 @@ _VALIDATION_ERROR_PATTERNS: Final[tuple[tuple[str, str, str], ...]] = (
         r"bound_region_aggregation_invalid",
         "An aggregation sits inside a bound group (fork→coalesce, fork→row_union, or scope). A batch flush "
         "consumes members the group's roster must account for, so losses inside the batch would be invisible.",
-        "Move the aggregation before the group's opener or after its closer; batch work inside a bound "
-        "region belongs to a scoped multi-row transform closed by a collector.",
+        "Move the aggregation before the group's opener or after its closer. Inside the region, "
+        "use a scoped expansion with a collector that emits one summary per group.",
     ),
     (
         r"on_error_closer_out_of_region|names closer .* but .* is not inside that closer's bound region",
@@ -756,9 +785,9 @@ _VALIDATION_ERROR_PATTERNS: Final[tuple[tuple[str, str, str], ...]] = (
     ),
     (
         r"scope_name_invalid|Scope name '(.+)' (?:is reserved|contains invalid characters)|Scope name exceeds max length",
-        "The collector's scope_name violates the runtime name rules (length, character class, or a reserved label).",
-        "Set scope_name to a name that starts with a letter and uses only letters, digits, underscores, "
-        "and hyphens, avoiding reserved labels.",
+        "The collector's scope_name breaks the name rules, or is a reserved name.",
+        f"Set scope_name to a name of 1-{_MAX_NODE_NAME_LENGTH} characters that starts with a letter and uses only letters, digits, "
+        f"underscores and hyphens. Do not use a reserved name ({_RESERVED_NAMES}).",
     ),
     (
         r"node_scope_fields_unsupported|does not accept collector scope field",
@@ -783,7 +812,7 @@ _VALIDATION_ERROR_PATTERNS: Final[tuple[tuple[str, str, str], ...]] = (
     (
         r"aggregation_missing_plugin|Aggregation '(.+)' is missing required field 'plugin'",
         "An aggregation node needs a plugin to define its aggregation behaviour.",
-        "Update the aggregation with upsert_node, specifying the plugin name.",
+        "Name the aggregation's plugin: a batch-aware transform from list_transforms.",
     ),
     (
         r"coalesce_branch_unreachable|branches .* are not reachable",
@@ -822,7 +851,10 @@ _VALIDATION_ERROR_PATTERNS: Final[tuple[tuple[str, str, str], ...]] = (
     (
         r"node_input_not_reachable|input '(.+)' is not reachable",
         "A node's input connection point is not produced by the runtime routing fields.",
-        "Set source.on_success or an upstream node's on_success/on_error/route/fork_to so it matches this node's input.",
+        "Resubmit the complete set_pipeline proposal feeding this input from source.on_success, an upstream success "
+        "connection or a gate route. A coalesce or aggregation without on_success publishes its id. Explicit coalesce "
+        "on_success must name a sink. An unbound fork_to branch may feed a transform or gate input, or terminate at a matching sink. "
+        "Update or remove affected edges.",
     ),
     (
         r"Unknown .+ plugin '(.+)'",
@@ -832,7 +864,7 @@ _VALIDATION_ERROR_PATTERNS: Final[tuple[tuple[str, str, str], ...]] = (
     (
         r"Path violation \(S2\).*[Ss]ource",
         "The source file path is outside the allowed directories.",
-        "Source paths must be under the blobs/ directory. Upload a file first or use set_source_from_blob.",
+        "Source paths must be under the blobs/ directory. Upload a file first, then bind it by its blob_id.",
     ),
     (
         r"Path violation \(S2\).*[Ss]ink",
@@ -847,17 +879,17 @@ _VALIDATION_ERROR_PATTERNS: Final[tuple[tuple[str, str, str], ...]] = (
     (
         r"Invalid options for source '(.+)':",
         "The source plugin configuration is invalid. A required option may be missing or have an invalid value.",
-        "Use get_pipeline_state with component='source' to see current options, then use patch_source_options to fix.",
+        _INVALID_OPTIONS_FIX,
     ),
     (
         r"Invalid options for transform '(.+)':",
         "A transform node has invalid configuration. A required option may be missing or have an invalid value.",
-        "Use get_pipeline_state to see the node's current options, then use patch_node_options to fix.",
+        _INVALID_OPTIONS_FIX,
     ),
     (
         r"Invalid options for sink '(.+)':",
         "A sink output has invalid configuration. A required option may be missing (e.g. path for file-based sinks).",
-        "Use get_pipeline_state to see the output's current options, then use patch_output_options to fix.",
+        _INVALID_OPTIONS_FIX,
     ),
     # Contract-family entries are ORDER-SENSITIVE: the extras (locked-input)
     # messages and the sink-edge messages both start with "Schema contract
@@ -881,10 +913,10 @@ _VALIDATION_ERROR_PATTERNS: Final[tuple[tuple[str, str, str], ...]] = (
         "Change ONLY that edge: relax the consumer schema (mode: flexible), add every name in 'extra_fields' to the "
         "consumer schema's fields, or insert a field_mapper with select_only: true upstream to drop them — except when "
         "'consumer' is itself a field_mapper, where a second field_mapper is redundant: adjust upstream config instead so "
-        "the extras are not emitted — patch_source_options when 'producer' is a source (source_name is the part after "
-        "'source:'; bare 'source' is the default), patch_node_options when it is a node id; a row_union producer emits "
+        "the extras are not emitted — the source's options when 'producer' is a source (its name is the part after "
+        "'source:'; bare 'source' is the default), the node's options when it is a node id; a row_union producer emits "
         "what its arms emit, so change the emitting arm, not the row_union. Only without contract facts: set schema.mode: "
-        "flexible on the rejected component with patch_node_options.",
+        "flexible on the rejected component.",
     ),
     # Rule C precedes Rule D: both headlines start "Transform ", and this pass
     # matches in list order (see the order-sensitivity note above). The two rules
@@ -930,103 +962,38 @@ _VALIDATION_ERROR_PATTERNS: Final[tuple[tuple[str, str, str], ...]] = (
     ),
     (
         r"coalesce_union_type_incompatible|[Ii]ncompatible types for field",
-        "A union coalesce merges its branches into one row, so a field carried by more than one branch must have the same "
-        "type on each; here two branches carry the same field with different types. 'any' is a distinct type, NOT a "
-        "wildcard: 'any' against 'int' conflicts. A branch can also carry a field it never declared: a transform "
-        "contributes its own output fields to a branch's schema — a value_transform target uses its authored type or the type its expression proves over declared inputs, and 'any' only when unresolved. "
-        "A field_mapper adds a target as 'any' only when neither the target nor, for a rename, the "
-        "renamed source is declared (a rename inherits the source's type when the source is declared). So the named field "
-        "may appear in neither branch's authored schema. The rejection's 'coalesce_union_type' facts name the conflict, "
-        "when present: 'field' is the shared field name; 'branch_a' and 'branch_b' are the two branch names as declared "
-        "on branches, and 'type_a'/'type_b' are the type (str, int, float, bool, or any) each branch's producer carries "
-        "for it.",
-        "Read the field and branch names off the rejection's facts, not your schemas. Resolve each branch name to its "
-        "connection (its branches entry), then to the producer publishing it: on_success, on_error, a routes value, a "
-        "fork_to entry, or, for an aggregation with no on_success, its own node id; if that producer is a gate (it has no "
-        "schema), repeat from its input. That producer's schema, never the coalesce's branches, is where type_a/type_b "
-        "come from; when that schema is observed, the type is still fixed before any row: the one the producer stamps on "
-        "a value it computes (derived from declared inputs where provable, otherwise 'any') or, for a field it passes through or renames, the declaration it "
-        "carries from upstream (often the source's) — the rejection message names each declaring node. Declare the "
-        "merged type on EVERY branch's producer (mode: flexible); the declaration wins over the type a transform would "
-        "otherwise contribute. Authored types must admit actual results; a provably incompatible value_transform target is refused at build, and residual value-dependent mismatches route at runtime. "
-        "Three producers need another move: a type_coerce conversion's type is its 'to', so retype 'to'; a "
-        "value_transform that rewrites a field arriving with another type reads that declaration as its input "
-        "contract too, so write the result under a new name instead; for a field_mapper rename you may instead declare "
-        "its SOURCE field upstream. If the branches genuinely carry different kinds of value, rename one, or convert "
-        "the diverging branch's type before the coalesce. Only without "
-        "'coalesce_union_type' facts: call preview_pipeline where it is offered — its errors carry the same facts against "
-        "the current saved state.",
+        "Union merge requires identical types for a shared field, including 'any'. When present, 'coalesce_union_type' "
+        "names the 'field' and compares 'branch_a' and 'type_a' with 'branch_b' and 'type_b'.",
+        "Resubmit the complete set_pipeline proposal with matching types or distinct field names. Trace each branch "
+        "to its producer in your candidate. Change the producing option or data, use a supported declaration matching "
+        "the values, or convert before the coalesce. Removing a declaration can leave a computed field in place.",
     ),
     (
         r"sink_contract_violation|Schema contract violation: '.*' -> 'output:[^']+'",
-        "A sink schema requires fields that its upstream producer does not guarantee. The rejection's 'contract' facts, "
-        "when present, name that edge: 'producer' ('source', 'source:<name>', or a node id) is the guaranteeing end, "
-        "'consumer' is the sink written as 'output:<sink name>', and 'missing_fields' are the field names the sink "
-        "requires that the producer does not guarantee — required by the sink's schema block or by a sink option that "
-        "names the field it writes from (e.g. a text or document sink's 'field').",
-        "Fix 'consumer' (sink_name = after 'output:') via patch_output_options, resending the full 'schema': remove each "
-        "'missing_fields' name from required_fields and, if declared in fields, append '?' to its type; or make "
-        "'producer' guarantee it via patch_source_options ('source'/'source:<name>'; source_name is the part after "
-        "'source:') or, for a transform, aggregation or collector id, patch_node_options. A queue, row_union or "
-        "non-require_all union coalesce guarantees the INTERSECTION of its arms — find them in your own candidate (the "
-        "nodes whose routing publishes into it, or its branches' producers) and patch every one. A nested coalesce "
-        "guarantees its branch NAMES only under require_all — repoint there; else it guarantees nothing: use union merge "
-        "or require_all. Call preview_pipeline until the violation is gone: that edge_contracts row stops being a "
-        "violation once EVERY 'missing_fields' name is gone from what the sink REQUIRES — it then reads satisfied "
-        "true, or disappears entirely where the sink is left requiring nothing. Emptying required_fields is not the "
-        "whole repair: a name the sink still requires through its 'fields', or through a writing option such as a "
-        "text or document sink's 'field', keeps the violation standing. For uploaded or path-bound sources, you "
-        "must not author schema.guaranteed_fields from sample headers: patch_source_options with schema.mode "
-        "'flexible' and non-optional 'fields' to enforce the required columns per row ('fixed' only for a required "
-        "closed schema), or retain observed mode and request_interpretation_review(kind='source_data_contract', "
-        "affected_node_id='source' or 'source:<name>', user_term='source_data_contract'), omitting llm_draft, and "
-        "let the user acknowledge the server-computed field promise. This review requires the intended source "
-        "and demanding consumers to be saved already; it cannot review a rejected candidate or a scaffold "
-        "without those consumers. For a rejected full replacement, prefer an explicit runtime contract. "
-        "Composer-authored source content receives "
-        "its complete verified guarantee through source binding. Only "
-        "without 'contract' facts: get_pipeline_state on the sink, then reconcile its required fields upstream.",
+        "The sink lacks upstream guarantees. Check 'contract' when present for 'producer', 'consumer' (output:<name>) and 'missing_fields'.",
+        "Resubmit the complete set_pipeline proposal after supplying missing fields or revising sink requirements and writing options. "
+        "To make a field optional, remove it from required_fields and guaranteed_fields. Set required=false "
+        "or, in shorthand, append '?' only if absent. "
+        f"{_SOURCE_GUARANTEES_FIX} "
+        "For saved pipelines, edit sink options, source options or node options and preview the pipeline, "
+        "or have the user acknowledge an eligible source_data_contract review.",
     ),
     (
         r"schema_contract_violation|Schema contract violation:",
-        "A downstream node requires fields that its upstream producer does not guarantee. An observed-mode source "
-        "guarantees only its declared guaranteed_fields (text and llm sources add their own output fields); a plugin-free "
-        "gate only passes through what its upstream guarantees. The rejection's 'contract' facts, when present, name the "
-        "edge in YOUR rejected candidate: 'producer' ('source', 'source:<name>', or a node id — transform, aggregation, "
-        "collector, queue, row_union, or coalesce), 'consumer' (the requiring node's id), and 'missing_fields' — the "
-        "names the consumer requires (explicitly, via a fixed/flexible schema's non-optional fields, or via an option "
-        "naming an input column) that the producer does not guarantee. A queue or row_union guarantees only the "
-        "INTERSECTION of its arms; a union coalesce the intersection of its participating branches, or their UNION under "
-        "policy require_all. A nested coalesce guarantees only its branch NAMES, only under require_all, never their "
-        "inner fields.",
-        "First check whether the consumer creates the missing field itself. For batch_replicate with "
-        "include_copy_index=true, copy_index is an OUTPUT field: remove it from the consumer's input schema "
-        "(fields, required_fields, and guaranteed_fields) via patch_node_options, resending the full schema; "
-        "do not add it to the source. Otherwise, make 'producer' guarantee every 'missing_fields' name "
-        "(patch_source_options for a source — source_name is the "
-        "part after 'source:', bare 'source' is the default; patch_node_options for a transform, aggregation or "
-        "collector). A queue, row_union, or non-require_all union coalesce is named only by its id: find its arms in your "
-        "candidate and add the field to EVERY arm (one for a require_all union). Nested coalesce with policy require_all: "
-        "repoint the requirement at a branch name; otherwise it guarantees nothing: switch it to merge: union, or set "
-        "policy: require_all AND repoint at a branch name. Where preview_pipeline is offered, re-preview until the error "
-        "is gone. For uploaded or path-bound sources, you must not author schema.guaranteed_fields from sample "
-        "headers. Use patch_source_options with schema.mode 'flexible' and non-optional 'fields' for a runtime "
-        "contract ('fixed' only for a required closed schema), or retain observed mode and "
-        "request_interpretation_review(kind='source_data_contract', affected_node_id='source' or 'source:<name>', "
-        "user_term='source_data_contract'), omitting llm_draft, and let the user acknowledge the server-computed "
-        "promise. This review requires the intended source and demanding consumers to be saved already; "
-        "it cannot review a rejected candidate or a scaffold without those consumers. For a rejected full "
-        "replacement, prefer an explicit runtime contract. Composer-authored source content receives its "
-        "verified guarantee through source binding. "
-        "Only without 'contract' facts: take 'from', 'to' and "
-        "'missing_fields' from preview_pipeline's unsatisfied edge_contracts row or errors.",
+        "A node lacks upstream guarantees. Check 'contract' when present for 'producer', 'consumer' and 'missing_fields'.",
+        "Resubmit the complete set_pipeline proposal after supplying missing inputs or correcting requirements. "
+        "If batch_replicate creates copy_index, do not add it to the source. Remove it from the input schema and dependent "
+        "lists including audit_fields. Keep a real input field in fixed or flexible mode. "
+        f"{_SOURCE_GUARANTEES_FIX} "
+        "For saved pipelines, edit source options or node options and preview the pipeline, "
+        "or have the user acknowledge an eligible source_data_contract review.",
     ),
     # ── Closed structural node-shape codes ──────────────────────────────────
     # The planner repair feedback strips validation messages; these codes are
     # the only signal it carries, so each must be explainable here.
     (
         r"unknown[ _]node_type",
-        "The node_type is not one of the composer's node kinds: aggregation, coalesce, gate, queue, row_union, transform. There is no 'fork' node_type.",
+        f"The node_type is not one of the composer's node kinds: {', '.join(sorted(COMPOSER_NODE_TYPES))}. There is no 'fork' node_type.",
         "Keep your current pipeline shape and change ONLY the invalid node: forking is expressed with a GATE node — "
         "node_type='gate', condition='True', routes={'true': 'fork', 'false': 'fork'}, "
         "fork_to=['branch_a', 'branch_b']; each branch node reads one branch name as its input. "
@@ -1085,25 +1052,29 @@ _VALIDATION_ERROR_PATTERNS: Final[tuple[tuple[str, str, str], ...]] = (
     (
         r"coalesce_policy_invalid|coalesce_merge_invalid|coalesce_policy_quorum_unsupported|coalesce_merge_select_unsupported|coalesce_best_effort_requires_timeout",
         "Coalesce policy and merge use the engine's closed vocabularies, narrowed to what the composer can make runnable.",
-        "Set policy to one of: require_all, best_effort (requires timeout_seconds), first — and merge to one of: union, nested. The engine's quorum (needs quorum_count) and select (needs select_branch) cannot be authored here. For an A/B rejoin that combines branch fields into one row: policy='require_all', merge='union'.",
+        f"Set policy to one of: {_COALESCE_POLICIES} — and merge to one of: {', '.join(COMPOSER_COALESCE_MERGES)}. The engine's quorum (needs quorum_count) and select (needs select_branch) cannot be authored here. For an A/B rejoin that combines branch fields into one row: policy='require_all', merge='union'.",
     ),
     (
         r"pipeline_decision_unregistered",
         "A pipeline_decision interpretation review may only use one of the registered decision kinds — novel decision terms can never be reviewed or resolved.",
-        "Remove the pipeline_decision entry from the node's interpretation_requirements (record the rationale in metadata.description instead), or use an llm_prompt_template review for prompt-shaped decisions. Registered kinds: drop_raw_html_fields, web_scrape_http_identity, prompt_injection_shield_recommendation.",
+        "Remove the pipeline_decision entry from the node's interpretation_requirements (record the rationale in metadata.description instead), or use an llm_prompt_template review for prompt-shaped decisions. "
+        f"Registered kinds: {', '.join(sorted(REGISTERED_PIPELINE_DECISION_USER_TERMS))}.",
     ),
     (
         r"interpretation_requirements_invalid",
         "A node's interpretation_requirements entry is malformed. interpretation_requirements is a list of review entry objects, each carrying string fields kind, user_term, and draft; the server-owned id and status fields are filled automatically.",
-        'Simplest fix: omit interpretation_requirements entirely — the required LLM reviews (prompt template, model choice) are auto-staged by the server, and the prompt-injection-shield recommendation is advisory. If you must stage a review, re-emit each entry as an object {kind, user_term, draft} with non-empty string values and optional display_title (a human-readable name of 1-200 characters) — e.g. {"kind": "pipeline_decision", "user_term": "prompt_injection_shield_recommendation", "draft": "<recommendation text>"} — and never author id, status, or resolved review metadata.',
+        "Simplest fix: omit interpretation_requirements entirely — the required LLM reviews (prompt template, model choice) are auto-staged by the server, and the prompt-injection-shield recommendation is advisory. If you must stage a review, re-emit each entry as an object {kind, user_term, draft} with non-empty string values and optional display_title "
+        f"(a human-readable name of 1-{DISPLAY_TITLE_MAX_LENGTH} characters)"
+        ' — e.g. {"kind": "pipeline_decision", "user_term": "prompt_injection_shield_recommendation", "draft": "<recommendation text>"} — and never author id, status, or resolved review metadata.',
     ),
     (
         r"plugin_options_invalid",
-        "One of the component's options failed its plugin schema. This code alone does not identify WHICH option: the rejection's 'detail' field carries the validator's own message naming the exact option and requirement — read it before hypothesising a cause.",
+        "A component option failed its plugin schema. Read the validator's message in 'detail' or the validation error's 'message' field to identify the option and requirement.",
         "Preserve the user's explicit names, values, types and interface requirements when applying the validator's repair. "
         "A schema-valid spelling does not authorize changing those requirements. If the plugin cannot express them, report "
-        "the concrete capability gap and supported alternatives instead of silently changing the request. Use 'detail' "
-        "to identify the offending options. Only if detail is absent: call get_plugin_schema(<plugin_type>, <plugin_name>) "
+        "the concrete capability gap and supported alternatives instead of silently changing the request. "
+        "If 'detail' or validation.errors[].message requires a deployment value, use the value the user supplied for this deployment or ask for it. "
+        "If neither field identifies the option, call get_plugin_schema(<plugin_type>, <plugin_name>) "
         "for exact option shapes and allowed values, fix only the offending options, and re-emit. Common traps: an llm node "
         "must declare the row fields its template reads; [] is for intentional whole-row or computed-key reads and a "
         "field-scoped shield cannot credit it. Observed source schemas report lexical types; created fields use output "
@@ -1126,7 +1097,7 @@ _VALIDATION_ERROR_PATTERNS: Final[tuple[tuple[str, str, str], ...]] = (
         "bound-region closer. Arbitrary processing destinations are forbidden. The rejection's "
         "'connectivity' facts carry the offending value as 'dangling_on_error' and the candidate's sink names as "
         "'declared_sinks'.",
-        "Use upsert_node to set the gate's on_error='discard', or copy one of the connectivity facts' declared_sinks "
+        "Set the gate's on_error='discard', or copy one of the connectivity facts' declared_sinks "
         "exactly. If the intended destination is an eligible enclosing closer, correct that binding instead. "
         "Preserve the user's retention choices and required-control coverage. Gate evaluation-error routing "
         "is configured on the gate node; do not add an on_error edge.",
@@ -1143,8 +1114,10 @@ _VALIDATION_ERROR_PATTERNS: Final[tuple[tuple[str, str, str], ...]] = (
     ),
     (
         r"gate_route_labels_mismatch|route labels don't match",
-        'A boolean gate condition routes on exactly the labels "true" and "false" — both must be present even when they share a destination.',
-        'Use routes={"true": <destination>, "false": <destination>}. For a pure fan-out gate: condition=\'True\', routes={"true": "fork", "false": "fork"}, fork_to=[<branch connections>]. Only string-returning conditions may use custom route labels.',
+        'A boolean gate condition routes on exactly the labels "true" and "false" — both must be present even when they share a destination. A number can never match a route label.',
+        "If the condition returns a number, compare it with the intended value (for example len(row['items']) > 3) or return a "
+        "string label. For a boolean condition, "
+        'use routes={"true": <destination>, "false": <destination>}. For a pure fan-out gate: condition=\'True\', routes={"true": "fork", "false": "fork"}, fork_to=[<branch connections>]. Only string-returning conditions may use custom route labels.',
     ),
     (
         r"gate_condition_ignores_stated_threshold",
@@ -1173,12 +1146,7 @@ _VALIDATION_ERROR_PATTERNS: Final[tuple[tuple[str, str, str], ...]] = (
     (
         r"vague_term_query_override|Pending vague_term review is bypassed by a query template",
         "A query on the node has its own template, so the node-level reviewed slot would not reach it.",
-        "Remove the per-query template(s) or move the reviewed term to a node whose queries all use the node-level template. "
-        "A patch replaces queries whole, so restate every query when removing a template. A whole-pipeline rewrite "
-        "(set_pipeline) without the query's own template is accepted. If a review card for the term was already raised, "
-        "the user can approve it. Only if a file is meant to be the prompt for every query on the node, bind it to the "
-        "node's prompt_template with wire_blob_inline_ref; that replaces the whole node-level prompt and retires its term "
-        "reviews. A refusal from wire_blob_inline_ref lists its own repairs; follow those.",
+        VAGUE_TERM_QUERY_OVERRIDE_REPAIR,
     ),
     (
         r"vague_term_unwired|Pending vague_term review is not wired for resolution",
@@ -1191,7 +1159,7 @@ _VALIDATION_ERROR_PATTERNS: Final[tuple[tuple[str, str, str], ...]] = (
         "Wire the requirement into the node's prompt: author prompt_template_parts as an ordered list of parts "
         'where exactly one entry is {"kind": "interpretation_ref", "requirement_id": "<the requirement id named '
         'in the rejection>"} and the surrounding text lives in {"kind": "text", "text": ...} parts. '
-        "Alternatively drop the interpretation_requirements row and keep exactly one legacy "
+        "Or drop the interpretation_requirements row and write the term as plain prose, with no "
         "{{interpretation:<user_term>}} placeholder. Do not restage the review; the repair is wiring.",
     ),
     (
@@ -1215,11 +1183,12 @@ _VALIDATION_ERROR_PATTERNS: Final[tuple[tuple[str, str, str], ...]] = (
     (
         r"file_sink_write_policy_invalid|must set collision_policy explicitly|must set mode explicitly",
         "File sinks require an explicit write policy: options.mode and options.collision_policy must both be present and consistent.",
-        "Set options.mode='write' with collision_policy='auto_increment' (or 'fail_if_exists'), or options.mode='append' with collision_policy='append_or_create', on every file-based outputs[] entry.",
+        f"Set options.mode='write' with collision_policy {_WRITE_POLICIES}, or options.mode='append' with collision_policy "
+        f"{_APPEND_POLICIES}, on every file-based outputs[] entry. A document sink or a JSON array file cannot append; for JSON use format='jsonl'.",
     ),
     (
         r"no_source_configured|No source configured",
-        "The pipeline has no source; every pipeline reads rows from exactly one configured source (or named sources). "
+        "The pipeline has no source; every pipeline reads rows from one source or from a map of named sources. "
         "set_pipeline is a full replacement, so source: null never means 'keep the existing source'.",
         "Include a source block in the set_pipeline call — plugin, on_success connection, and options with a schema. "
         "Rebuilding an already-sourced pipeline: re-supply the existing source by copying its blob_id (from "
@@ -1233,7 +1202,9 @@ _VALIDATION_ERROR_PATTERNS: Final[tuple[tuple[str, str, str], ...]] = (
     (
         r"source_name_invalid",
         "A named source uses an invalid name.",
-        "Source names must be short lowercase identifiers; rename the source key and re-emit.",
+        f"Choose a lowercase source name of 1-{_MAX_NODE_NAME_LENGTH} characters that starts with a letter and uses only letters, "
+        f"digits, underscores and hyphens. Do not use a reserved name ({_RESERVED_NAMES}). Rename the source key and update "
+        "every edge that names the source.",
     ),
     (
         r"reserved_node_id|Reserved node id|reserved source producer namespace",
@@ -1243,38 +1214,49 @@ _VALIDATION_ERROR_PATTERNS: Final[tuple[tuple[str, str, str], ...]] = (
     (
         r"duplicate_node_id|Duplicate node ID",
         "Two nodes share the same id; node ids must be unique.",
-        "Rename one of the nodes and update the routing fields that reference it.",
+        _DUPLICATE_NODE_FIX,
     ),
     (
         r"duplicate_output_name|Duplicate output name",
         "Two outputs share the same sink name; sink names must be unique.",
-        "Rename one of the outputs and update any on_success/on_error/route that targets it.",
+        _DUPLICATE_OUTPUT_FIX,
     ),
     (
         r"duplicate_edge_id|Duplicate edge ID",
         "Two edges share the same id.",
-        "Edges are UI-only; drop the duplicate edge entry (runtime routing uses the connection fields, not edges).",
+        _DUPLICATE_EDGE_FIX,
     ),
     (
         r"edge_unknown_node|references unknown node",
-        "An edge names a from_node or to_node that does not exist in the pipeline.",
-        "Edges are UI-only; drop the stale edge or fix its node reference — runtime routing uses the connection fields.",
+        "An endpoint is missing or invalid for the edge's direction.",
+        "Resubmit the complete set_pipeline proposal with the edge corrected or dropped. Use existing endpoints, "
+        "sources only as origins (from_node) and sinks only as destinations (to_node). For a saved pipeline, "
+        "correct the edge's from_node or to_node, or remove the edge by id. Check mirrored sink routes.",
     ),
     (
         r"duplicate_connection_producer|Duplicate producer for connection",
-        "Two different components publish rows to the same connection name; every connection has exactly one producer.",
+        "Different components publish rows to the same connection name. Only a queue may have more than one producer.",
         "Rename one producer's on_success (or route/fork_to target) to a distinct connection name and point the intended "
-        "consumer's input at it. To merge branches, use a coalesce node — not a shared connection name.",
+        "consumer's input at it. To join a fork's branches, use a coalesce or row_union. To send independent producers to one "
+        "reader, keep the shared name and add a queue whose id and input are both that name.",
     ),
     (
         r"duplicate_connection_consumer|Duplicate consumer for connection",
-        "Two or more nodes read the same connection as their input; every connection has exactly one consumer.",
-        "Give each consumer its own input connection (fan out with a gate fork_to if they need the same rows).",
+        "Multiple inputs or mapped branches claim the same connection, even if both belong to one barrier.",
+        "Resubmit the complete set_pipeline proposal with distinct connections per input or mapped branch. "
+        "For copies use a fork_to gate outside all bound regions, before the barrier's originating fork when one exists. "
+        "Use a transform or gate "
+        "per arm. Repeat bypassed processing needed for readers' required fields. Keep mappings on their own arms and "
+        "row_union input equal to its first branch connection.",
     ),
     (
         r"connection_sink_name_overlap|Connection names overlap with sink names|collides with a sink of the same name",
-        "A connection name and a sink name are identical; connection and sink names must be disjoint so routing is unambiguous.",
-        "Rename the connection (the node id or on_success value) so it no longer matches any outputs[].sink_name.",
+        "A connection and a sink share a name, making routing ambiguous.",
+        "Resubmit the complete set_pipeline proposal with an unused connection name. Update matching on_success, routes or implicit ids. "
+        "For ordinary connections, rename the producer's on_success or routes destination and every consumer's corresponding input "
+        "to the same unused name, distinct from all outputs[].sink_name values. "
+        "Rename a queue's id and own input together. For branches update fork_to and the barrier branch key or list entry. "
+        f"{_CONSUMER_REWIRE}",
     ),
     (
         r"gate_condition_invalid",
@@ -1295,16 +1277,12 @@ _VALIDATION_ERROR_PATTERNS: Final[tuple[tuple[str, str, str], ...]] = (
     ),
     (
         r"batch_transform_misplaced",
-        "A batch-aware plugin sits in a node kind it cannot run in. Three placements carry this code: a batch-only "
-        "plugin as node_type='transform' (it processes a whole batch, never one row); a plugin that reads the "
-        "aggregation flush window (report_assemble) as a collector, whose end-of-group flush has no window; and "
-        "a batch plugin under passthrough whose flush does not emit one row per buffered row (such as batch_stats, batch_replicate, or an annotator that skips rows).",
-        "Choose the correction for the rejected candidate's node_type and output_mode. A transform: re-emit the node with "
-        "node_type='aggregation' and a trigger (e.g. trigger={'count': N}), or pick a row-level transform plugin. "
-        "A collector: keep the collector, close the scope with a batch-aware plugin that reads no flush window "
-        "(list_transforms, then get_plugin_schema), and if the refused plugin is still wanted, run it as an aggregation "
-        "downstream of the collector. Turning the collector itself into an aggregation leaves the scope without a "
-        "closer. For a non-1:1 batch plugin use output_mode: 'transform' (the default), or choose a plugin whose catalogue aggregation_output_modes includes passthrough.",
+        "The plugin cannot use this node type, trigger or output mode. A collector has no aggregation flush window.",
+        "Check list_transforms and get_plugin_schema. Resubmit the complete set_pipeline proposal using row-level transforms. "
+        "Keep collector scope and wiring. Use a batch-aware collector needing no flush window and omit trigger, output_mode and on_error. "
+        "To retain the refused plugin, wire it downstream outside all bound regions as node_type='aggregation' with explicit on_error. "
+        "Use output_mode='transform' unless aggregation_output_modes lists passthrough (one row per buffered row). "
+        f"{_AGGREGATION_TRIGGER_FIX}",
     ),
     (
         r"batch_required_fields_invalid",
@@ -1315,13 +1293,14 @@ _VALIDATION_ERROR_PATTERNS: Final[tuple[tuple[str, str, str], ...]] = (
     ),
     (
         r"batch_value_field_not_numeric",
-        "batch_distribution_profile.value_field must reference a numeric (int/float) field, but the upstream schema declares a non-numeric type.",
+        f"batch_distribution_profile.value_field must reference a numeric ({'/'.join(BATCH_VALUE_FIELD_TYPES)}) field, but the upstream schema declares a non-numeric type.",
         "Point value_field at a numeric field, or use batch_top_k for categorical distributions.",
     ),
     (
         r"queue_config_invalid",
         "A queue node's shape is invalid — a queue's id must equal its input, with no plugin, routing, or options beyond a description.",
-        "Re-emit the queue with id == input and only a description in options, or remove the queue node.",
+        "Re-emit the queue with id == input and only a description in options, and point each producer's on_success at the "
+        "queue id. Or remove the queue node and give its consumer the producer's connection as input.",
     ),
     (
         r"structural_node_plugin_forbidden",
@@ -1330,18 +1309,25 @@ _VALIDATION_ERROR_PATTERNS: Final[tuple[tuple[str, str, str], ...]] = (
     ),
     (
         r"queue_no_consumer",
-        "A queue has no downstream consumer; a queue must feed exactly one ordinary node.",
+        "A queue has no downstream consumer; exactly one node input or mapped branch must read it.",
         "Give one downstream node input='<queue id>', or remove the queue.",
     ),
     (
         r"queue_name_collision|collides with a source of the same name",
         "A queue's id collides with a source name; source and queue names must be globally unique.",
-        "Rename the queue node (its id and the consumer's input) so it no longer matches any source name.",
+        "Resubmit the complete set_pipeline proposal with an unused queue name distinct from source and sink names. Set the queue's "
+        "id and its own input to that name and retarget every producer feeding the queue. "
+        f"{_CONSUMER_REWIRE}",
     ),
     (
         r"aggregation_trigger_invalid|trigger is invalid",
         "An aggregation's trigger failed to parse.",
-        "Set trigger to a valid shape, e.g. trigger={'count': N} to aggregate every N rows, or omit it to aggregate at end of source.",
+        "Resubmit the complete set_pipeline proposal. If the plugin works only after complete source exhaustion, leave the "
+        "trigger out. Otherwise keep only the trigger keys that the user asked for and a count that the plugin's row cap needs, "
+        "and correct them. "
+        f"trigger.timeout_seconds is a positive number. trigger.condition is a {_TRIGGER_CONDITION_DESCRIPTION} "
+        "For any other plugin leave the trigger out only if the user did not ask for an early flush and no row cap needs one. "
+        f"{_AGGREGATION_TRIGGER_FIX}",
     ),
     (
         r"web_scrape_http_identity_invalid",
@@ -1355,8 +1341,10 @@ _VALIDATION_ERROR_PATTERNS: Final[tuple[tuple[str, str, str], ...]] = (
         "A prompt_template interpolates bare variable names the render context does not define — templates see row data only "
         "as 'row.<field>' and lookup data as 'lookup.<key>', so rendering raises 'Undefined variable' at runtime and none of "
         "the row's data reaches the model.",
-        "Rewrite each bare name as '{{ row.<field> }}' using a field the upstream schema provides (e.g. '{{ text }}' becomes "
-        "'{{ row.text }}'), or '{{ lookup.<key> }}' for lookup data, or remove the reference.",
+        "Rewrite each bare name as '{{ row.<name> }}' (e.g. '{{ text }}' becomes '{{ row.text }}'), or '{{ lookup.<key> }}' for "
+        "lookup data, or remove the reference. In a single-prompt template, <name> is a field the upstream schema provides and "
+        "required_input_fields declares. In a query's template, <name> is a key of that query's input_fields; read any other "
+        "declared column as '{{ row.source_row.<column> }}'.",
     ),
     (
         r"query_template_unbound_row_fields|input_fields binds only",
@@ -1586,6 +1574,57 @@ def _direct_plugin_policy_guidance() -> tuple[DirectValidationGuidance, ...]:
 
 _DIRECT_VALIDATION_GUIDANCE: Final = (
     DirectValidationGuidance(
+        "checkpoint_ineligible",
+        "The complete graph cannot be saved for editing: a source, node and output share a name, an edge id is blank, a "
+        "queue's id is not its own input, or a value is not plain JSON. Nothing was saved.",
+        "Resubmit the complete set_pipeline proposal. Give every source, node and output a name no other component uses, and "
+        "update each route, input and edge that used the old name. Give every edge a non-blank id. Re-emit a queue with "
+        "id == input. Use only JSON values in options.",
+    ),
+    DirectValidationGuidance(
+        "node_id_collides_with_source_or_sink",
+        "The named node has the same name as an output or a source. Sources, nodes and outputs share one set of names.",
+        "Give the node an unused id. Update each input, branches value, edge and scope_opener that used the old id for the node. "
+        "A queue's own input and the routes that feed it change with its id. Leave the routes and edges that meant the source "
+        "or output as they are.",
+    ),
+    DirectValidationGuidance(
+        "coalesce_branches_invalid",
+        "A coalesce needs at least two different branches, and each branch name and connection must be a string.",
+        "Set branches to every branch of the gate that forks these rows, each name once. If the rows are not forked, remove "
+        "the coalesce and route the previous step's on_success to where the coalesce sent them.",
+    ),
+    DirectValidationGuidance(
+        "node_id_invalid",
+        "A node id breaks the name rules, or is a reserved name.",
+        f"Choose an id of 1-{_MAX_NODE_NAME_LENGTH} characters that starts with a letter and uses only letters, digits, "
+        "underscores and hyphens; a queue's id is lowercase. Do not use 'source', a 'source:' prefix or a reserved name "
+        f"({_RESERVED_NAMES}). Update every route, input, edge and scope_opener that used the old id.",
+    ),
+    DirectValidationGuidance(
+        "output_name_invalid",
+        "An output's sink_name breaks the name rules, or is a reserved name.",
+        f"Choose a lowercase sink_name of 1-{_MAX_NODE_NAME_LENGTH} characters that starts with a letter, a digit or one "
+        "underscore and uses only letters, digits, underscores and hyphens. Do not use a reserved name "
+        f"({_RESERVED_NAMES}). Update every route and edge that names the output.",
+    ),
+    DirectValidationGuidance(
+        "connection_label_invalid",
+        "A routing label is missing, blank, or invalid for its field.",
+        f"Use a name {_CONNECTION_NAME_RULE}; 'fork' is valid only as a route destination. Name the intended connection or sink, "
+        "or omit the field where allowed. Rename both ends of a connection together. List each branch once.",
+    ),
+    DirectValidationGuidance(
+        "contract_probe_failed",
+        "Preview could not construct a pass-through transform to verify which input fields reach its output.",
+        "Inspect the named transform and check its plugin options. Run execution validation to verify the downstream field requirements.",
+    ),
+    DirectValidationGuidance(
+        "collector_nested_output_invalid",
+        "A nested collector must emit exactly one row per enclosing member.",
+        "Configure the collector to emit one summary per group. Move replication after the merge.",
+    ),
+    DirectValidationGuidance(
         "inline_prompt_too_long",
         "New or changed inline LLM prompt text exceeds 100 words or 1,000 prose characters.",
         "Put the complete text in a UTF-8 text file and bind the file. In set_pipeline, use an inline_blob member at the prompt field.",
@@ -1689,6 +1728,14 @@ _DIRECT_VALIDATION_GUIDANCE: Final = (
         "Send id, node_type 'transform', input and only the routes that change. Use patch_node_options for options; send the whole step with upsert_node for anything else.",
     ),
     DirectValidationGuidance(
+        "pipeline_cycle",
+        "A cycle occurs when following routes brings rows back to a node they already passed through.",
+        "Find the route that closes the cycle: a node's on_success, on_error, routes destination or fork_to branch, "
+        "or the node id an aggregation or coalesce publishes when it has no on_success. "
+        "Point that route at a sink or at a connection read by a node further downstream, as that node type and field allow, "
+        "or rewire the consuming input. Never route rows to a node's own input or an upstream connection.",
+    ),
+    DirectValidationGuidance(
         "splice_ids_not_distinct",
         "A splice needs distinct predecessor, successor and inserted-node IDs.",
         "Inspect the intended path and name its existing predecessor and successor separately. Choose a distinct inserted-node ID without replacing either endpoint.",
@@ -1760,8 +1807,8 @@ _DIRECT_VALIDATION_GUIDANCE: Final = (
         "such as a value_transform target — is compared as written, so the header spelling never meets the field. The "
         "rejection's 'contract' facts, when present, name the upstream node ('producer') and the rejected node "
         "('consumer') and list the header-spelled names in 'missing_fields'.",
-        "Rewrite each name in 'missing_fields' as the carried name the refusal gives: the normalized header, the source field_mapping target ({name: b} means declare b), or the headerless column as written. Patch the rejected consumer (patch_node_options for a "
-        "transform, aggregation or collector; patch_output_options for 'output:<sink name>'). For a created target, the "
+        "Rewrite each name in 'missing_fields' as the carried name the refusal gives: the normalized header, the source field_mapping target ({name: b} means declare b), or the headerless column as written. Change the options of the rejected "
+        "consumer ('output:<sink name>' is an output). For a created target, the "
         "carried name OVERWRITES the arriving field; if you meant a new field, choose a name that does not normalize "
         "to an arriving field. Never add a field_mapper to restore the header spelling to satisfy this — declare the "
         "carried name instead.",
@@ -1775,8 +1822,8 @@ _DIRECT_VALIDATION_GUIDANCE: Final = (
         "written), a source field_mapping or a rename (the target records the name it was renamed from), a node that "
         "creates it, or a statistics-style aggregation or collector (every field it emits records its own name), or a "
         "transform renames the field that header names away. The template fails every row.",
-        "Rewrite the lookup to the declared name the message names (row['score_text'] or row.score_text) with "
-        "patch_node_options on the rejected node. Do not rename the field back or add a field_mapper to recreate the "
+        "Rewrite the lookup to the declared name the message names (row['score_text'] or row.score_text) in "
+        "the rejected node's options. Do not rename the field back or add a field_mapper to recreate the "
         "header spelling.",
     ),
     DirectValidationGuidance(
@@ -1787,7 +1834,7 @@ _DIRECT_VALIDATION_GUIDANCE: Final = (
         "Remove the newly authored schema.guaranteed_fields from the rejected proposal, or echo the stored "
         "acknowledged stamp unchanged. Either declare a runtime-enforced schema with mode 'flexible' or "
         "'fixed' and non-optional fields using the source's runtime field names, then retry the proposal; "
-        "or retain observed mode and request_interpretation_review(kind='source_data_contract', "
+        "or retain observed mode and call request_interpretation_review (where offered) with (kind='source_data_contract', "
         "affected_node_id='source' or 'source:<name>', user_term='source_data_contract'), omitting llm_draft, "
         "only when the intended source and demanding consumers are already saved and have a pending "
         "source data-contract review site. The review reads the current saved graph, never the rejected "
@@ -1855,10 +1902,10 @@ _DIRECT_VALIDATION_GUIDANCE: Final = (
         "In the composer, file_inject content must be a file the user uploaded: anything else is refused for this "
         "plugin, and so is default_content. The candidate was not applied.",
         "Tell the user to save the text as a file and upload it. Once it is uploaded, find it with list_blobs / "
-        "get_blob_metadata and attach it: for an entry that already exists, wire_blob_inline_ref at "
+        "get_blob_metadata and attach it: for an entry that is already saved, wire_blob_inline_ref (where offered) at "
         "node:<node_id>.options.files.<entry_name>.content; when the call creates the node or the entry, set that "
         'entry\'s content to {"blob_ref": "<blob_id>", "mode": "inline_content", "sha256": "<content_hash>"} with the '
-        "blob's id and content_hash. Instead of default_content use on_miss: null or on_miss: fail and handle the "
+        'blob\'s id and content_hash. Instead of default_content use on_miss: "null" (that string) or on_miss: "fail" and handle the '
         "miss downstream. An entry name must start with a letter or '_' and contain only letters, digits, '_' and '-'.",
     ),
     DirectValidationGuidance(
@@ -1883,7 +1930,7 @@ _DIRECT_VALIDATION_GUIDANCE: Final = (
     DirectValidationGuidance(
         "inline_source_comparison_incomplete",
         "The ready uploaded CSV candidate scan exceeded its fixed limit, so the inline-source comparison did not finish.",
-        "Identify the intended input through list_blobs and bind its exact source.blob_id or use set_source_from_blob. "
+        "Identify the intended input through list_blobs and bind it as the source by its exact blob_id. "
         "Keep the intended artifact; an incomplete comparison does not prove a matching upload or a content conflict.",
     ),
     DirectValidationGuidance(
@@ -1899,7 +1946,7 @@ _DIRECT_VALIDATION_GUIDANCE: Final = (
         "marker in the rejected call. Do not echo credential values or rebuild unrelated pipeline components.",
     ),
     DirectValidationGuidance(
-        "BLOB_QUOTA_EXCEEDED",
+        "blob_quota_exceeded",
         "The call needed more stored content than a limit allows, and the message names which: an inline file over the "
         "per-file limit, the call's inline files over the pipeline total for file-held text, or the session's blob "
         "storage quota. The change was not applied.",
@@ -1942,6 +1989,20 @@ _DIRECT_VALIDATION_GUIDANCE: Final = (
         "The artifact changed while its source binding was being checked. The attempted binding was not applied.",
         "Re-read the intended artifact's current metadata and content evidence, then retry the binding against that "
         "version. Do not keep a stale hash or change unrelated graph structure.",
+    ),
+    DirectValidationGuidance(
+        "outputs_share_write_target",
+        "Two outputs name the same file or object, and at least one of them would replace or refuse what the other wrote.",
+        "Give each output named in the message its own options.path (key for aws_s3, blob_path for azure_blob). If the user wants one "
+        "shared file, set options.mode='append' with collision_policy='append_or_create' on every one of them, where the message offers it. "
+        "Or merge them into one output that all steps route to.",
+    ),
+    DirectValidationGuidance(
+        "source_options_file_mismatch",
+        "The call kept the source's stored options, and the settings named in the message do not fit the new file's header. "
+        "Nothing was changed.",
+        "Look at the new file, then make the call again and send options that describe it. Options you send replace all the "
+        "stored ones, so repeat those you still need. Ask the user when the file does not settle a value.",
     ),
     DirectValidationGuidance(
         "source_blob_encoding_invalid",
@@ -2104,6 +2165,16 @@ def explain_validation_code(code: str) -> tuple[str, str] | None:
     return record[1], record[2]
 
 
+def _exact_validation_explanation(code: str) -> tuple[str, str] | None:
+    """Resolve exact closed codes, including facts only supplied on request."""
+    inline = explain_validation_code(code)
+    if inline is not None:
+        return inline
+    if code not in EXACT_VALIDATION_EXPLANATION_FACTS:
+        return None
+    return EXACT_VALIDATION_EXPLANATION_FACTS[code], "Use the original diagnostic for details specific to this occurrence."
+
+
 # Static usage line, never per-request data. Live planners called
 # explain_validation_error with junk ({"error_text": "ValidationError"})
 # because nothing said the exact code string is the lookup key. Kept
@@ -2118,12 +2189,9 @@ EXPLAIN_VALIDATION_ERROR_GUIDANCE: Final[str] = "To expand any code, call explai
 """Planner-surface pointer: there the catalogue text rides inline on each entry, so no container is named."""
 
 EXPLAIN_TOOL_GUIDANCE: Final[str] = (
-    "An entry whose error_code has no entry under 'validation_guidance.codes' — or that has no error_code "
-    "at all — can be expanded by calling explain_validation_error with the entry's error_code, or with its "
-    "full message when it has none."
+    "To expand an entry not listed under 'validation_guidance.codes', pass its exact error_code as error_text to explain_validation_error."
 )
-"""Freeform-envelope pointer (``validation_guidance.explain_tool``): names the container the codes live in,
-so the model knows which codes the call can still add something for (elspeth-e405ad7cd2)."""
+"""Freeform-envelope pointer for entries with facts supplied only on request."""
 
 
 def build_validation_guidance(codes: Iterable[str | None]) -> ValidationGuidance | None:
@@ -2150,88 +2218,64 @@ def build_validation_guidance(codes: Iterable[str | None]) -> ValidationGuidance
     collapses ``validation.errors[].message``. The provider sees the full
     text; persistence sees a placeholder.
 
-    ``explain_tool`` is advertised only while some code arrived WITHOUT inline
-    guidance, which is exactly when the call can still add something: for an
-    already-enriched code the tool returns byte-equivalent text and the turn
-    is wasted (elspeth-41b406c9fc). An unresolved code is still worth the
-    call on this surface — the tool also matches on the full validator
-    message, which this envelope carries and the code lookup cannot use.
+    Advertise ``explain_tool`` if and only if at least one entry has a code
+    resolvable only on request and no entry has a code that resolves neither
+    inline nor on request. Codeless entries neither add nor suppress the pointer.
 
     Returns ``None`` for an envelope with no error entries at all, so a
     success carries no key.
     """
     resolved: dict[str, ValidationCodeGuidance] = {}
     saw_entry = False
-    any_unresolved = False
+    any_on_request = False
+    any_unresolved_code = False
     for code in codes:
         saw_entry = True
         if code is None:
-            any_unresolved = True
             continue
         guidance = explain_validation_code(code)
         if guidance is None:
-            any_unresolved = True
+            if _exact_validation_explanation(code) is None:
+                any_unresolved_code = True
+            else:
+                any_on_request = True
             continue
         explanation, suggested_fix = guidance
         resolved[code] = ValidationCodeGuidance(explanation=explanation, suggested_fix=suggested_fix)
     if not saw_entry:
         return None
     payload = ValidationGuidance(codes=resolved)
-    if any_unresolved:
+    if any_on_request and not any_unresolved_code:
         payload["explain_tool"] = EXPLAIN_TOOL_GUIDANCE
     return payload
 
 
-# Static text, never per-request data — the same public-constant posture as
-# every catalogue entry above, so it cannot re-open the message boundary the
-# planner's allowlist protects.
-_WITHHELD_VALIDATION_GUIDANCE: Final[tuple[str, str]] = (
-    "This error is on a component whose configuration is bound server-side for this surface. "
-    "Its true component id and validator detail are deliberately withheld: the message could "
-    "quote reviewed private values that are redacted from this conversation.",
-    "Do not guess at the withheld configuration — you cannot see or edit it. Re-verify only the "
-    "components you authored yourself: call get_plugin_schema(<plugin_type>, <plugin_name>) for "
-    "the exact option shapes and allowed values, and change only fields the other errors name. "
-    "If visible rejection classifiers repeat, compare the fields you changed: matching classifiers alone do not "
-    "prove the cause is unchanged or that repair is impossible. When necessary facts remain withheld, explain that "
-    "limitation and ask for the smallest actionable input rather than guessing.",
-)
+class _ExplanationWithoutCodePayload(TypedDict):
+    error_text: str
+    explanation: str
+    suggested_fix: str
 
 
-def explain_withheld_validation_code(code: str) -> tuple[str, str] | None:
-    """Blind-mode ``(explanation, suggested_fix)`` for a withheld rejection entry.
+class _ExplanationWithCodePayload(TypedDict):
+    error_text: str
+    error_code: str
+    explanation: str
+    suggested_fix: str
 
-    The planner's repair feedback withholds a rejection entry's component id
-    and validator detail when the entry is about a finalizer-owned component
-    (such as auto-wired controls). The ordinary catalogue guidance is
-    dishonest in that mode: ``plugin_options_invalid``'s fix opens with
-    "Apply exactly what 'detail' names" when no detail is present, which
-    sent live planners chasing a field that does not exist and burned the
-    repair budget on re-emissions. This accessor returns guidance that is
-    honest about the blindness for EVERY code — unlike
-    :func:`explain_validation_code` it never returns ``None`` for a
-    well-formed code, because naming the withholding is precisely the point.
-    """
-    if type(code) is not str or not code:
-        return None
-    if code in {reason.value for reason in PluginUnavailableReason}:
-        guidance = explain_validation_code(code)
-        assert guidance is not None
-        # Availability remedies use only the closed code, not private validator
-        # detail. Keep that diagnosis while explicitly withholding the binding.
-        return (
-            f"{_WITHHELD_VALIDATION_GUIDANCE[0]} {guidance[0]}",
-            f"Do not guess at or edit the withheld configuration. {guidance[1]}",
-        )
-    return _WITHHELD_VALIDATION_GUIDANCE
+
+def _explanation_without_code_payload(error_text: str, explanation: str, suggested_fix: str) -> _ExplanationWithoutCodePayload:
+    return {"error_text": error_text, "explanation": explanation, "suggested_fix": suggested_fix}
+
+
+def _explanation_with_code_payload(error_text: str, error_code: str, explanation: str, suggested_fix: str) -> _ExplanationWithCodePayload:
+    return {"error_text": error_text, "error_code": error_code, "explanation": explanation, "suggested_fix": suggested_fix}
 
 
 def _execute_explain_validation_error(
-    args: dict[str, Any],
+    validated: ExplainValidationErrorArgumentsModel,
     state: CompositionState,
     context: ToolContext,
 ) -> ToolResult:
-    validated = _validate_mutation_arguments(ExplainValidationErrorArgumentsModel, args, "explain_validation_error arguments")
     """Explain a validation error with human-readable diagnosis and fix."""
     validation = context.catalog.validate_composition_state(state).validation
     error_text = validated.error_text
@@ -2243,13 +2287,13 @@ def _execute_explain_validation_error(
             updated_state=state,
             validation=validation,
             affected_nodes=(),
-            data={
-                "error_text": error_text,
-                "explanation": "A union merge encountered more than one value for the same field and its runtime collision policy failed that merge group.",
-                "suggested_fix": "Inspect the contributing branches in run diagnostics and give independent results distinct field names. The collision policy is external runtime configuration; Composer cannot author it.",
-            },
+            data=_explanation_without_code_payload(
+                error_text,
+                "A union merge encountered more than one value for the same field and its runtime collision policy failed that merge group.",
+                "Inspect the contributing branches in run diagnostics and give independent results distinct field names. The collision policy is external runtime configuration; Composer cannot author it.",
+            ),
         )
-    exact = explain_validation_code(error_text)
+    exact = _exact_validation_explanation(error_text)
     if exact is not None:
         explanation, fix = exact
         return ToolResult(
@@ -2257,7 +2301,7 @@ def _execute_explain_validation_error(
             updated_state=state,
             validation=validation,
             affected_nodes=(),
-            data={"error_text": error_text, "error_code": error_text, "explanation": explanation, "suggested_fix": fix},
+            data=_explanation_with_code_payload(error_text, error_text, explanation, fix),
         )
     for record in _VALIDATION_ERROR_PATTERNS:
         pattern, explanation, fix = record
@@ -2270,17 +2314,17 @@ def _execute_explain_validation_error(
                 (code for code in codes if code.lower() in error_text.lower()),
                 codes[0] if len(codes) == 1 else None,
             )
+            suggested_fix = _augment_with_expected_hint(fix, error_text)
             return ToolResult(
                 success=True,
                 updated_state=state,
                 validation=validation,
                 affected_nodes=(),
-                data={
-                    "error_text": error_text,
-                    **({"error_code": matched_code} if matched_code is not None else {}),
-                    "explanation": explanation,
-                    "suggested_fix": _augment_with_expected_hint(fix, error_text),
-                },
+                data=(
+                    _explanation_with_code_payload(error_text, matched_code, explanation, suggested_fix)
+                    if matched_code is not None
+                    else _explanation_without_code_payload(error_text, explanation, suggested_fix)
+                ),
             )
     # Fuzzy route: live planners pass junk like "ValidationError" or
     # "node:X ValidationError validation_error" instead of the message or the
@@ -2299,40 +2343,38 @@ def _execute_explain_validation_error(
                 updated_state=state,
                 validation=validation,
                 affected_nodes=(),
-                data={
-                    "error_text": error_text,
-                    "error_code": code,
-                    "explanation": explanation,
-                    "suggested_fix": _augment_with_expected_hint(fix, error_text),
-                },
+                data=_explanation_with_code_payload(error_text, code, explanation, _augment_with_expected_hint(fix, error_text)),
             )
     # No match at all — teach usage instead of an unhelpful generic. The codes
     # are a public static catalogue, so listing them leaks nothing — but ONLY
     # inside ``suggested_fix``: a ``known_codes`` array here (117 entries)
     # exceeds RESPONSE_PROJECTION_MAX_CONTAINER_WIDTH (64) and collapses the
     # whole persisted audit row to a ``response_projection_limit`` stub
-    # (elspeth-3e28029d2f). The planner reads the same codes from the string.
+    # (elspeth-3e28029d2f). Keep listing the inline catalogue here. An exact-only
+    # request starts with the code from the original diagnostic.
     return ToolResult(
         success=True,
         updated_state=state,
         validation=validation,
         affected_nodes=(),
-        data={
-            "error_text": error_text,
-            "explanation": "The text does not match any known validation message or closed error_code.",
-            "suggested_fix": _augment_with_expected_hint(
+        data=_explanation_without_code_payload(
+            error_text,
+            "The text does not match any known validation message or closed error_code.",
+            _augment_with_expected_hint(
                 "Call explain_validation_error with the exact error_code string from the rejection "
                 "feedback's validation.errors[].error_code. Closed codes: " + ", ".join(_CLOSED_VALIDATION_ERROR_CODES) + ".",
                 error_text,
             ),
-        },
+        ),
     )
 
 
 _EXPLAIN_VALIDATION_ERROR_DECLARATION = ToolDeclaration(
     name="explain_validation_error",
     response_contract=EXPLAIN_VALIDATION_ERROR_RESPONSE_CONTRACT,
-    handler=_execute_explain_validation_error,
+    binding=bind_arguments(
+        ExplainValidationErrorArgumentsModel, _execute_explain_validation_error, label="explain_validation_error arguments"
+    ),
     kind=ToolKind.DISCOVERY,
     description="Get a human-readable explanation of a validation error "
     "with suggested fixes. Pass the entry's `message`, or its `error_code` when "
@@ -2353,9 +2395,28 @@ _EXPLAIN_VALIDATION_ERROR_DECLARATION = ToolDeclaration(
 )
 
 
-def _serialize_plugin_assistance_example(
-    example: Any,
-) -> dict[str, Any]:
+class _PluginAssistanceExamplePayload(TypedDict):
+    title: str
+    # Open plugin config; the selected response contract admits the JSON leaves.
+    before: dict[str, object] | None
+    after: dict[str, object] | None
+
+
+class _PluginAssistancePayload(TypedDict):
+    plugin_type: PluginKind
+    plugin_name: str
+    issue_code: str | None
+    summary: str | None
+    suggested_fixes: list[str]
+    examples: list[_PluginAssistanceExamplePayload]
+    composer_hints: list[ComposerHintWire]
+
+
+def _serialize_plugin_assistance_hint(hint: ComposerHint) -> ComposerHintWire:
+    return hint.to_wire()
+
+
+def _serialize_plugin_assistance_example(example: PluginAssistanceExample) -> _PluginAssistanceExamplePayload:
     """Serialize a PluginAssistanceExample for LLM consumption.
 
     Mirrors the serialize-at-the-boundary pattern used by
@@ -2372,7 +2433,7 @@ def _serialize_plugin_assistance_example(
 
 
 def _execute_get_plugin_assistance(
-    args: dict[str, Any],
+    validated: GetPluginAssistanceArgumentsModel,
     state: CompositionState,
     context: ToolContext,
 ) -> ToolResult:
@@ -2382,8 +2443,7 @@ def _execute_get_plugin_assistance(
 
     * ``issue_code is None`` (or absent) — discovery-time guidance. The
       plugin returns a one-line ``summary`` and ``composer_hints``
-      (same surface that list_sources, list_sinks and get_plugin_schema
-      already carry; the list_transforms index does not).
+      (also available from get_plugin_schema for that plugin).
       ``examples`` may also be populated here — it is plugin-defined,
       not exclusive to failure mode (e.g. ``llm`` publishes a worked
       ``queries`` exemplar in discovery mode).
@@ -2401,7 +2461,14 @@ def _execute_get_plugin_assistance(
     arguments belong to the owned argument model; admitted catalog or
     manager inconsistencies propagate through their fault owners.
     """
-    validated = _validate_mutation_arguments(GetPluginAssistanceArgumentsModel, args, "get_plugin_assistance arguments")
+    return _get_plugin_assistance_admitted(validated, state, context)
+
+
+def _get_plugin_assistance_admitted(
+    validated: GetPluginAssistanceArgumentsModel,
+    state: CompositionState,
+    context: ToolContext,
+) -> ToolResult:
     plugin_type = validated.plugin_type
     plugin_name = validated.plugin_name
     issue_code = validated.issue_code
@@ -2412,8 +2479,9 @@ def _execute_get_plugin_assistance(
     context.catalog.get_schema(plugin_type, plugin_name)
 
     manager = get_shared_plugin_manager()
+    plugin_cls: type[SourceProtocol] | type[TransformProtocol] | type[SinkProtocol]
     if plugin_type == "source":
-        plugin_cls: Any = manager.get_source_by_name(plugin_name)
+        plugin_cls = manager.get_source_by_name(plugin_name)
     elif plugin_type == "transform":
         plugin_cls = manager.get_transform_by_name(plugin_name)
     else:
@@ -2424,7 +2492,7 @@ def _execute_get_plugin_assistance(
         assistance = context.catalog.project_agent_assistance(plugin_type, plugin_name, assistance)
 
     if assistance is None:
-        payload: dict[str, Any] = {
+        payload: _PluginAssistancePayload = {
             "plugin_type": plugin_type,
             "plugin_name": plugin_name,
             "issue_code": issue_code,
@@ -2435,6 +2503,7 @@ def _execute_get_plugin_assistance(
         }
         return _discovery_result(state, payload)
 
+    hints = validate_hint_requirements(assistance.composer_hints)
     payload = {
         "plugin_type": plugin_type,
         "plugin_name": assistance.plugin_name,
@@ -2442,7 +2511,7 @@ def _execute_get_plugin_assistance(
         "summary": assistance.summary,
         "suggested_fixes": list(assistance.suggested_fixes),
         "examples": [_serialize_plugin_assistance_example(ex) for ex in assistance.examples],
-        "composer_hints": list(assistance.composer_hints),
+        "composer_hints": [_serialize_plugin_assistance_hint(hint) for hint in hints],
     }
     return _discovery_result(state, payload)
 
@@ -2450,15 +2519,14 @@ def _execute_get_plugin_assistance(
 _GET_PLUGIN_ASSISTANCE_DECLARATION = ToolDeclaration(
     name="get_plugin_assistance",
     response_contract=PLUGIN_ASSISTANCE_RESPONSE_CONTRACT,
-    handler=_execute_get_plugin_assistance,
+    binding=bind_arguments(GetPluginAssistanceArgumentsModel, _execute_get_plugin_assistance, label="get_plugin_assistance arguments"),
     kind=ToolKind.DISCOVERY,
     description=(
         "Retrieve plugin-owned guidance for a source, transform, or sink. "
         "Two modes by ``issue_code``:\n"
         "  * Omit ``issue_code`` (or pass null) to get discovery-time guidance "
-        "    — a `summary` of the plugin and its `composer_hints`. (The same hints "
-        "    are also carried on list_sources / list_sinks / "
-        "    get_plugin_schema responses; this tool is the explicit path.) `examples` "
+        "    — a `summary` of the plugin and its `composer_hints`. "
+        "get_plugin_schema also returns these hints for the chosen plugin. `examples` "
         "    may also be populated in this mode — it is plugin-defined, not exclusive "
         "    to failure mode.\n"
         "  * Pass an ``issue_code`` (validators emit these as requirement_code "
@@ -2504,13 +2572,25 @@ class AuditInfoResponse:
     audit_export_summary: str
 
 
+class _AuditInfoPayload(TypedDict):
+    """Fixed dictionary emitted before selected response admission."""
+
+    enabled: Literal[True]
+    composer_modifiable: Literal[False]
+    summary: str
+    audit_export_summary: str
+
+
+_AUDIT_INFO_PAYLOAD_KEYS = frozenset[str]().union(*resolve_payload_schema_key_sets(_AuditInfoPayload))
+
+
 def _admit_audit_info(value: object) -> AuditInfoResponse:
     if type(value) is AuditInfoResponse:
         enabled = value.enabled
         modifiable = value.composer_modifiable
         summary = value.summary
         export = value.audit_export_summary
-    elif isinstance(value, Mapping) and value.keys() == {"enabled", "composer_modifiable", "summary", "audit_export_summary"}:
+    elif isinstance(value, Mapping) and value.keys() == _AUDIT_INFO_PAYLOAD_KEYS:
         enabled = value["enabled"]
         modifiable = value["composer_modifiable"]
         summary = value["summary"]
@@ -2535,11 +2615,10 @@ AUDIT_INFO_RESPONSE_CONTRACT = SelectedResponseContract(_admit_audit_info, _enco
 
 
 def _execute_get_audit_info(
-    args: dict[str, Any],
+    _validated: EmptyToolArgumentsModel,
     state: CompositionState,
     context: ToolContext,
 ) -> ToolResult:
-    _validate_mutation_arguments(EmptyToolArgumentsModel, args, "get_audit_info arguments")
     """Return constant facts about the Landscape audit trail.
 
     Audit is mandatory (`LandscapeSettings` rejects `enabled=false` at
@@ -2555,7 +2634,7 @@ def _execute_get_audit_info(
     does not need the URL itself.
     """
     del context  # unused; signature uniformity with the other handlers.
-    payload = {
+    payload: _AuditInfoPayload = {
         "enabled": True,
         "composer_modifiable": False,
         "summary": (
@@ -2585,7 +2664,7 @@ def _execute_get_audit_info(
 _GET_AUDIT_INFO_DECLARATION = ToolDeclaration(
     response_contract=AUDIT_INFO_RESPONSE_CONTRACT,
     name="get_audit_info",
-    handler=_execute_get_audit_info,
+    binding=bind_arguments(EmptyToolArgumentsModel, _execute_get_audit_info, label="get_audit_info arguments"),
     kind=ToolKind.DISCOVERY,
     description=(
         "Return facts about ELSPETH's Landscape audit trail. Call this BEFORE "
@@ -2605,8 +2684,25 @@ _GET_AUDIT_INFO_DECLARATION = ToolDeclaration(
 )
 
 
+class _ModelListPayload(TypedDict):
+    models: list[str]
+    count: int
+    truncated: bool
+
+
+class _ModelProvidersPayload(TypedDict):
+    providers: dict[str, int]
+    total_models: int
+    hint: str
+
+
+def _require_list_models_catalog(_state: CompositionState, _context: ToolContext) -> None:
+    """Surface catalog faults before admitting arguments, as on the raw path."""
+    read_litellm_model_list()
+
+
 def _execute_list_models(
-    args: dict[str, Any],
+    validated: ListModelsArgumentsModel,
     state: CompositionState,
     context: ToolContext,
 ) -> ToolResult:
@@ -2632,17 +2728,10 @@ def _execute_list_models(
     del context  # unused; signature uniformity with the other handlers.
     all_models: list[str] = list(read_litellm_model_list())
 
-    # ``args`` is LLM tool-call arguments (Tier 3). Both ``provider`` and
-    # ``limit`` are optional (json_schema ``required: []``). ``provider``
-    # absence is recorded honestly as ``None`` (membership form). ``limit``
-    # absence resolves to the documented default of 50 (the json_schema
-    # description states "default 50") — a meaning-preserving substitution, not
-    # fabrication. The scalar type checks use ``type() is`` so a bool ``limit``
-    # (``isinstance(True, int)`` is True) is correctly rejected at the boundary.
-    validated = _validate_mutation_arguments(ListModelsArgumentsModel, args, "list_models arguments")
     provider = validated.provider
     limit = validated.limit
 
+    data: _ModelListPayload | _ModelProvidersPayload
     if provider is not None and type(provider) is str:
         normalised = provider.rstrip("/")
         if normalised == OPENROUTER_LITELLM_PREFIX.rstrip("/"):
@@ -2660,7 +2749,7 @@ def _execute_list_models(
         else:
             filtered = [m for m in all_models if m.startswith(provider)]
         truncated = len(filtered) > limit
-        data: dict[str, Any] = {
+        data = {
             "models": filtered[:limit],
             "count": len(filtered),
             "truncated": truncated,
@@ -2705,7 +2794,9 @@ def _execute_list_models(
 _LIST_MODELS_DECLARATION = ToolDeclaration(
     name="list_models",
     response_contract=LIST_MODELS_RESPONSE_CONTRACT,
-    handler=_execute_list_models,
+    binding=bind_arguments(
+        ListModelsArgumentsModel, _execute_list_models, label="list_models arguments", precondition=_require_list_models_catalog
+    ),
     kind=ToolKind.DISCOVERY,
     description="List available LLM model identifiers. Without a provider "
     "filter, returns provider names and counts. With a provider filter, "
@@ -4723,11 +4814,10 @@ def _structural_preview_block(state: CompositionState, tolerant_result: Validati
 
 
 def _execute_preview_pipeline(
-    args: dict[str, Any],
+    _validated: EmptyToolArgumentsModel,
     state: CompositionState,
     context: ToolContext,
 ) -> ToolResult:
-    _validate_mutation_arguments(EmptyToolArgumentsModel, args, "preview_pipeline arguments")
     """Preview pipeline configuration — dry-run validation with source summary.
 
     Three checks, each on its own surface: the authoring check rides on the
@@ -4860,7 +4950,7 @@ def _execute_preview_pipeline(
 _PREVIEW_PIPELINE_DECLARATION = ToolDeclaration(
     name="preview_pipeline",
     response_contract=PREVIEW_PIPELINE_RESPONSE_CONTRACT,
-    handler=_execute_preview_pipeline,
+    binding=bind_arguments(EmptyToolArgumentsModel, _execute_preview_pipeline, label="preview_pipeline arguments"),
     kind=ToolKind.DISCOVERY,
     description="Preview the current pipeline without executing it. The "
     "envelope's `validation` is the authoring check and `runtime_preflight` "
@@ -4890,11 +4980,10 @@ _PREVIEW_PIPELINE_DECLARATION = ToolDeclaration(
 
 
 def _execute_diff_pipeline(
-    args: dict[str, Any],
+    _validated: EmptyToolArgumentsModel,
     state: CompositionState,
     context: ToolContext,
 ) -> ToolResult:
-    _validate_mutation_arguments(EmptyToolArgumentsModel, args, "diff_pipeline arguments")
     """Compute a diff/change summary against a baseline state.
 
     The baseline is passed explicitly by the MCP server or web composer
@@ -4946,7 +5035,7 @@ def _execute_diff_pipeline(
 _DIFF_PIPELINE_DECLARATION = ToolDeclaration(
     name="diff_pipeline",
     response_contract=DIFF_PIPELINE_RESPONSE_CONTRACT,
-    handler=_execute_diff_pipeline,
+    binding=bind_arguments(EmptyToolArgumentsModel, _execute_diff_pipeline, label="diff_pipeline arguments"),
     kind=ToolKind.DISCOVERY,
     description="Compare with the newest validated state other than the working state. `baseline_kind`: `last_validated` "
     "or `request_start` if none is used. In-request edits can compare with request start; planner: `request_start`. "

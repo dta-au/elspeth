@@ -200,7 +200,7 @@ def _aggregation() -> RecorderSetup:
         ),
         expansion_parent_token_id="tok-0",
         duration_ms=1.0,
-        success_reason=None,
+        success_reason_json=None,
         context_after=AggregationFlushContext(
             trigger_type=TriggerType.END_OF_SOURCE.value,
             buffer_size=2,
@@ -281,6 +281,7 @@ def test_restore_distinguishes_absence_and_partial_blocked_receipts() -> None:
             "UPDATE token_parents SET parent_token_id = (SELECT token_id FROM tokens WHERE token_id NOT IN ('tok-0', 'tok-1') LIMIT 1)",
             "divergent child parentage",
         ),
+        ("UPDATE token_lineage_frames SET depth = depth + 1", "non-dense depths"),
         ("UPDATE tokens SET token_data_ref = NULL WHERE token_id NOT IN ('tok-0', 'tok-1')", "incomplete child receipt"),
     ],
 )

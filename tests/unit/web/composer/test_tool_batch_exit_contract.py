@@ -27,7 +27,7 @@ import pytest
 from sqlalchemy import select
 
 from elspeth.contracts.composer_audit import ComposerToolStatus
-from elspeth.contracts.prompt_guard import PromptGuardContentPart, PromptGuardToolArgumentParts
+from elspeth.contracts.prompt_guard import DetachedPromptGuardEvidence
 from elspeth.web.composer import tool_batch as tool_batch_module
 from elspeth.web.composer._compose_loop_carriers import _AdmittedLLMCompletion
 from elspeth.web.composer.advisor_checkpoint import AdvisorCheckpointOwner
@@ -60,12 +60,9 @@ class _ScriptedProvider:
         *,
         provider_custody: object | None = None,
         credential_state: object | None = None,
-        prompt_guard_trusted_message_indexes: frozenset[int] = frozenset(),
-        prompt_guard_content_parts: tuple[tuple[PromptGuardContentPart, ...] | None, ...] | None = None,
-        prompt_guard_tool_argument_parts: tuple[tuple[PromptGuardToolArgumentParts, ...] | None, ...] | None = None,
+        prompt_guard_evidence: DetachedPromptGuardEvidence,
     ) -> _AdmittedLLMCompletion:
-        del provider_custody, credential_state, prompt_guard_trusted_message_indexes
-        del prompt_guard_content_parts, prompt_guard_tool_argument_parts
+        del provider_custody, credential_state, prompt_guard_evidence
         self.requests.append(deepcopy(list(messages)))
         if not self._completions:
             return _admit_composer_llm_completion(_make_llm_response(content="Done."))

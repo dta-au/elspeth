@@ -28,7 +28,7 @@ def test_rollover_discards_mutated_state_and_recreates_both_clocks() -> None:
             ).scalar_one()
         assert epoch == 1
         if len(databases) == 1:
-            _usurp_seat(db, RUN_ID, clock)
+            _usurp_seat(db, RUN_ID)
             clock.advance(5)
             raise DatabaseSecondRollover("forced clock-premise failure after mutation")
 

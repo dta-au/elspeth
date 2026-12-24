@@ -8,6 +8,8 @@ peer-lease probe. Extracted from ``TokenSchedulerRepository``
 
 from __future__ import annotations
 
+from collections.abc import Mapping
+from dataclasses import replace
 from datetime import datetime, timedelta
 
 from sqlalchemy import ColumnElement, and_, bindparam, func, or_, select, update
@@ -32,19 +34,28 @@ from elspeth.core.landscape.bind_budget import bind_budget_chunks
 from elspeth.core.landscape.database import Tier1Engine
 from elspeth.core.landscape.database_clock import read_landscape_decision_time
 from elspeth.core.landscape.lease_deadlines import DeadlineKey, DeadlineKind, record_issued_deadline
+from elspeth.core.landscape.payload_fencing import leader_payload_preparation
 from elspeth.core.landscape.run_coordination_repository import (
     CoordinationEventRow,
     fenced_member_transaction,
     record_coordination_event,
     record_coordination_events,
 )
+from elspeth.core.landscape.scheduler.ended_leases import failed_by_departed_worker_clause, held_by_departed_clause, read_departed_holders
 from elspeth.core.landscape.scheduler.events import SchedulerEventRecord, SchedulerEventStore
 from elspeth.core.landscape.scheduler.fencing import (
     fenced_write,
     require_coordination_token,
 )
 from elspeth.core.landscape.scheduler.payload_codec import scrubbed_row_payload_json
-from elspeth.core.landscape.scheduler.work_items import item_from_mapping, work_item_id
+from elspeth.core.landscape.scheduler.payloads import PreparedRotation, SchedulerPayloads
+from elspeth.core.landscape.scheduler.pending_decisions import validate_pending_decisions
+from elspeth.core.landscape.scheduler.work_items import (
+    EARLIER_CLAIM_LOST_COLUMN,
+    earlier_claim_columns,
+    item_from_mapping,
+    work_item_id,
+)
 from elspeth.core.landscape.schema import (
     active_worker_fence_clause,
     claim_verb_fence_clause,
@@ -56,7 +67,9 @@ from elspeth.core.landscape.schema import (
     token_work_items_table,
     tokens_table,
     undecided_failed_work_clause,
+    waiting_work_clause,
 )
+from elspeth.core.payload_ledger.runtime import RunPayloadPublication, RunPayloadStore
 
 
 def lock_worker_membership_row(conn: Connection, *, worker_id: str, run_id: str) -> None:
@@ -107,9 +120,38 @@ def _incomplete_pending_sink_bundle_error(*, run_id: str, work_item_id: str) -> 
 class SchedulerLeaseRepository:
     """Claiming, heartbeating and recovering leases on token work items."""
 
-    def __init__(self, engine: Tier1Engine, *, events: SchedulerEventStore) -> None:
+    def __init__(self, engine: Tier1Engine, *, events: SchedulerEventStore, payloads: SchedulerPayloads | None = None) -> None:
         self._engine = engine
         self._events = events
+        self._payloads = payloads if payloads is not None else SchedulerPayloads()
+
+    @staticmethod
+    def _candidate_on(conn: Connection, *, run_id: str, status: TokenWorkStatus) -> RowMapping | None:
+        """Discovery only. Both claims lock and re-read the actual candidate before their CAS."""
+        items = token_work_items_table.c
+        query = select(token_work_items_table).where(items.run_id == run_id, waiting_work_clause(status))
+        if status is TokenWorkStatus.READY:
+            query = query.where(items.available_at <= read_landscape_decision_time(conn))
+        else:
+            query = query.add_columns(pending_sink_bundle_clause().label("_pending_sink_bundle_complete"))
+        # Stable last-resort tiebreaker for cross-source same-tick collisions (G3, M1).
+        return (
+            conn.execute(query.order_by(items.ingest_sequence, items.step_index, items.created_at, items.work_item_id).limit(1))
+            .mappings()
+            .first()
+        )
+
+    def _prepare_candidate(
+        self, payloads: SchedulerPayloads, *, run_id: str, status: TokenWorkStatus
+    ) -> tuple[RowMapping | None, RunPayloadPublication | None]:
+        if not isinstance(payloads.store, RunPayloadStore):
+            return None, None
+        with payloads.store.db.read_only_connection() as conn:
+            row = self._candidate_on(conn, run_id=run_id, status=status)
+            if row is None:
+                return None, None
+            (image,) = payloads.existing_on(conn, (row,))
+        return row, image.prepare(payloads.store, settled=True)
 
     def claim_ready(
         self,
@@ -128,45 +170,35 @@ class SchedulerLeaseRepository:
         run_id = member_token.run_id
         if lease_owner != member_token.worker_id:
             raise ValueError("lease owner must match authority token")
-        with fenced_member_transaction(self._engine, member_token=member_token, verb="claim_ready") as conn:
-            database_now = read_landscape_decision_time(conn)
-            row = (
-                conn.execute(
-                    select(token_work_items_table)
-                    .where(token_work_items_table.c.run_id == run_id)
-                    .where(token_work_items_table.c.status == TokenWorkStatus.READY.value)
-                    .where(token_work_items_table.c.available_at <= database_now)
-                    .order_by(
-                        token_work_items_table.c.ingest_sequence,
-                        token_work_items_table.c.step_index,
-                        token_work_items_table.c.created_at,
-                        # Stable last-resort tiebreaker for cross-source same-tick
-                        # collisions where ingest_sequence/step_index/created_at
-                        # are not jointly disambiguating (archived issue elspeth-6cb89db535,
-                        # G3 determinism-reviewer M1).
-                        token_work_items_table.c.work_item_id,
-                    )
-                    .limit(1)
+        scoped = self._payloads.for_member(member_token)
+        while True:
+            row, prepared = self._prepare_candidate(scoped, run_id=run_id, status=TokenWorkStatus.READY)
+            with fenced_member_transaction(self._engine, member_token=member_token, verb="claim_ready") as conn:
+                if not isinstance(scoped.store, RunPayloadStore):
+                    row = self._candidate_on(conn, run_id=run_id, status=TokenWorkStatus.READY)
+                if row is None:
+                    return None
+                claimed = self.claim_ready_row(
+                    conn,
+                    row=row,
+                    run_id=run_id,
+                    lease_owner=lease_owner,
+                    lease_seconds=lease_seconds,
+                    membership_fenced=True,
+                    names_earlier_claims=True,
                 )
-                .mappings()
-                .first()
-            )
-            if row is None:
-                return None
-            claimed = self.claim_ready_row(
-                conn,
-                row=row,
-                run_id=run_id,
-                lease_owner=lease_owner,
-                lease_seconds=lease_seconds,
-                # Membership fence: the public claim_ready verb applies the
-                # claim_verb_fence_clause so an evicted/departed claimant
-                # is refused with RunWorkerEvictedError (ADR-030 §G, slice 4).
-                membership_fenced=True,
-            )
-            if claimed is None:
-                return None
-        return item_from_mapping(claimed)
+                if claimed is None:
+                    # A peer can take this candidate while its siblings remain
+                    # READY. Retry outside the writer with a fresh payload proof
+                    # only if the selected ID actually left the READY set.
+                    items = token_work_items_table.c
+                    status = conn.scalar(select(items.status).where(items.run_id == run_id, items.work_item_id == row["work_item_id"]))
+                    if status == TokenWorkStatus.READY:
+                        return None
+                    continue
+                scoped.publish_on(conn, prepared, work_item=claimed, replay=True)
+            # SQLite answers EXISTS with 0 or 1.
+            return item_from_mapping(claimed, earlier_claim_lost=bool(claimed[EARLIER_CLAIM_LOST_COLUMN]))
 
     def claim_ready_row(
         self,
@@ -178,8 +210,15 @@ class SchedulerLeaseRepository:
         lease_seconds: int,
         membership_fenced: bool = False,
         strict_membership_fenced: bool = False,
+        names_earlier_claims: bool = False,
     ) -> RowMapping | None:
         """CAS update to claim a READY row under a lease.
+
+        ``names_earlier_claims=True`` (set only by the public ``claim_ready``
+        verb) adds one column to the returned row, read by the statement that
+        reads the claimed row back: whether another work item of the same
+        token was claimed more than once (``earlier_claim_lost_clause``). A
+        source row's first work item is claimed at ingest and never asks.
 
         Reads the Landscape database clock on the caller's ``conn`` (ADR-047):
         after acquiring membership and item locks: availability, the lease
@@ -325,6 +364,7 @@ class SchedulerLeaseRepository:
         claimed = (
             conn.execute(
                 select(token_work_items_table)
+                .add_columns(*earlier_claim_columns(names_earlier_claims))
                 .where(token_work_items_table.c.work_item_id == row["work_item_id"])
                 .where(token_work_items_table.c.run_id == run_id)
                 .where(token_work_items_table.c.status == TokenWorkStatus.LEASED.value)
@@ -345,6 +385,8 @@ class SchedulerLeaseRepository:
         coordination_token: CoordinationToken,
         lease_owner: str,
         lease_seconds: int,
+        sink_ids: Mapping[str, str] | None = None,
+        edge_ids: Mapping[tuple[str, str], str] | None = None,
     ) -> TokenWorkItem | None:
         """Claim a sink-bound token whose transform work is already durable.
 
@@ -356,51 +398,47 @@ class SchedulerLeaseRepository:
         run_id = coordination_token.run_id
         if lease_owner != coordination_token.worker_id:
             raise ValueError("lease owner must match authority token")
+        row, prepared = self._prepare_candidate(self._payloads, run_id=run_id, status=TokenWorkStatus.PENDING_SINK)
         with fenced_write(self._engine, coordination_token=coordination_token, verb="claim_pending_sink") as conn:
-            row = (
-                conn.execute(
-                    select(token_work_items_table, complete_bundle.label("_pending_sink_bundle_complete"))
-                    .where(token_work_items_table.c.run_id == coordination_token.run_id)
-                    .where(token_work_items_table.c.status == TokenWorkStatus.PENDING_SINK.value)
-                    .order_by(
-                        token_work_items_table.c.ingest_sequence,
-                        token_work_items_table.c.step_index,
-                        token_work_items_table.c.created_at,
-                        # Stable last-resort tiebreaker for cross-source same-tick
-                        # collisions (archived issue elspeth-6cb89db535, G3 M1).
-                        token_work_items_table.c.work_item_id,
-                    )
-                    .limit(1)
-                )
-                .mappings()
-                .first()
-            )
+            if not isinstance(self._payloads.store, RunPayloadStore):
+                row = self._candidate_on(conn, run_id=run_id, status=TokenWorkStatus.PENDING_SINK)
             if row is None:
                 return None
             if not row["_pending_sink_bundle_complete"]:
                 raise _incomplete_pending_sink_bundle_error(run_id=coordination_token.run_id, work_item_id=row["work_item_id"])
+            candidate_id = row["work_item_id"]
             # Serialize the membership fence with worker eviction before the
             # CAS UPDATE (elspeth-6903f82511) — same seam as claim_ready_row.
             lock_worker_membership_row(conn, worker_id=lease_owner, run_id=coordination_token.run_id)
             locked_row = (
                 conn.execute(
                     select(token_work_items_table, complete_bundle.label("_pending_sink_bundle_complete"))
-                    .where(token_work_items_table.c.work_item_id == row["work_item_id"], token_work_items_table.c.run_id == run_id)
+                    .where(token_work_items_table.c.work_item_id == candidate_id, token_work_items_table.c.run_id == run_id)
                     .with_for_update(of=token_work_items_table)
                 )
                 .mappings()
                 .one_or_none()
             )
             if locked_row is None:
-                return None
+                # Sink claims and redrives change status in place. A competing
+                # claim during preparation leaves the same ID for the CAS below.
+                raise AuditIntegrityError(
+                    f"Scheduler claim_pending_sink: candidate disappeared before locking run_id={run_id!r} work_item_id={candidate_id!r}."
+                )
             row = locked_row
+            parked = None
+            if row["status"] == TokenWorkStatus.PENDING_SINK.value:
+                if not row["_pending_sink_bundle_complete"]:
+                    raise _incomplete_pending_sink_bundle_error(run_id=run_id, work_item_id=candidate_id)
+                parked = item_from_mapping(row)
+                validate_pending_decisions(conn, (parked,), sink_ids=sink_ids, edge_ids=edge_ids)
             database_now = read_landscape_decision_time(conn)
             lease_expires_at = database_now + timedelta(seconds=lease_seconds)
             result = conn.execute(
                 update(token_work_items_table)
                 .where(
                     and_(
-                        token_work_items_table.c.work_item_id == row["work_item_id"],
+                        token_work_items_table.c.work_item_id == candidate_id,
                         token_work_items_table.c.run_id == coordination_token.run_id,
                         token_work_items_table.c.status == TokenWorkStatus.PENDING_SINK.value,
                         # Admission is repeated inside the CAS.  A peer that
@@ -431,7 +469,7 @@ class SchedulerLeaseRepository:
                 still_pending = (
                     conn.execute(
                         select(token_work_items_table, complete_bundle.label("_pending_sink_bundle_complete"))
-                        .where(token_work_items_table.c.work_item_id == row["work_item_id"])
+                        .where(token_work_items_table.c.work_item_id == candidate_id)
                         .where(token_work_items_table.c.run_id == coordination_token.run_id)
                         .where(token_work_items_table.c.status == TokenWorkStatus.PENDING_SINK.value)
                     )
@@ -456,7 +494,7 @@ class SchedulerLeaseRepository:
                 )
             record_issued_deadline(
                 conn,
-                key=DeadlineKey(DeadlineKind.ITEM, (row["work_item_id"],)),
+                key=DeadlineKey(DeadlineKind.ITEM, (candidate_id,)),
                 expires_at=lease_expires_at,
                 window_seconds=lease_seconds,
             )
@@ -465,7 +503,7 @@ class SchedulerLeaseRepository:
                 event_type=SchedulerEventType.CLAIM_PENDING_SINK,
                 run_id=coordination_token.run_id,
                 token_id=row["token_id"],
-                work_item_id=row["work_item_id"],
+                work_item_id=candidate_id,
                 node_id=row["node_id"],
                 from_status=TokenWorkStatus.PENDING_SINK,
                 to_status=TokenWorkStatus.LEASED,
@@ -481,7 +519,7 @@ class SchedulerLeaseRepository:
             claimed = (
                 conn.execute(
                     select(token_work_items_table)
-                    .where(token_work_items_table.c.work_item_id == row["work_item_id"])
+                    .where(token_work_items_table.c.work_item_id == candidate_id)
                     .where(token_work_items_table.c.run_id == coordination_token.run_id)
                     .where(token_work_items_table.c.status == TokenWorkStatus.LEASED.value)
                     .where(token_work_items_table.c.lease_owner == lease_owner)
@@ -494,7 +532,19 @@ class SchedulerLeaseRepository:
                     f"Scheduler pending-sink claim invariant violated for work_item_id={row['work_item_id']!r}: "
                     "leased row was not owned by the claimant"
                 )
-        return item_from_mapping(claimed)
+            item = item_from_mapping(claimed)
+            # A structurally complete replacement must not inherit validation
+            # of a different decision. A claim changes only lease metadata.
+            if parked is None or item != replace(
+                parked,
+                status=TokenWorkStatus.LEASED,
+                lease_owner=lease_owner,
+                lease_expires_at=lease_expires_at,
+                updated_at=database_now,
+            ):
+                raise AuditIntegrityError("Validated pending sink decision changed during claim")
+            self._payloads.publish_on(conn, prepared, work_item=claimed, replay=True)
+        return item
 
     def recover_expired_leases(
         self,
@@ -503,15 +553,23 @@ class SchedulerLeaseRepository:
         grace_seconds: float = DEFAULT_RUN_LIVENESS_WINDOW_SECONDS,
         stall_budget_seconds: float = DEFAULT_ITEM_STALL_BUDGET_SECONDS,
     ) -> int:
-        """Return expired LEASED work to READY under current leader authority.
+        """Return LEASED work whose lease has ended to READY under current leader authority.
 
         ``coordination_token`` (ADR-030 §C.4 row 8): the repair sweep is a
         LEADER verb — the verify-and-extend epoch fence runs as the first
         statement of the transaction so a deposed leader cannot rotate
         attempts under the new one.
 
-        **Liveness-aware reap (slice 4, §A.5/§C.1):** An expired item lease is
-        reapable ONLY under one of two conditions:
+        **A holder that left the run:** a lease also ends when its holder's
+        ``run_workers`` row is ``departed`` or ``evicted``, whatever time is
+        left on it (``ended_leases.read_departed_holders``). A leader that ends
+        with an error departs with its seat, and a resume that takes the seat
+        of a dead leader evicts it, so the next leader's first sweep returns
+        every row that leader held, never a part of them.
+
+        **Liveness-aware reap (slice 4, §A.5/§C.1):** While its holder has not
+        left the run, an expired item lease is reapable ONLY under one of two
+        conditions:
 
         1. ``owner_registry_dead`` — the ``run_workers`` row for the lease
            owner is ABSENT, has status IN ('evicted','departed'), or has
@@ -525,8 +583,9 @@ class SchedulerLeaseRepository:
            longer become reap targets on every maintenance sweep.
 
         2. ``lease_stalled`` — the owner IS registry-live BUT the lease has
-           been expired for longer than ``stall_budget_seconds`` (default
-           2x scheduler_lease). A genuinely wedged worker (heartbeat thread
+           been expired for longer than ``stall_budget_seconds``. The engine
+           passes the default plus the longest call that the transforms state,
+           so a call within its stated time never loses its row. A genuinely wedged worker (heartbeat thread
            alive, drain loop stuck) triggers this arm. The rotation emits a
            ``worker_stalled`` coordination event in the SAME transaction,
            naming the owner and the reaped item (§A.5 :145).
@@ -558,9 +617,12 @@ class SchedulerLeaseRepository:
         archived issue elspeth-941f1508f5.
         """
         require_coordination_token(coordination_token, verb="recover_expired_leases")
+        with leader_payload_preparation(self._engine, coordination_token=coordination_token, verb="recover_expired_leases"):
+            prepared = self._payloads.prepare_rotations(run_id=coordination_token.run_id, expired_peer_of=coordination_token.worker_id)
         with fenced_write(self._engine, coordination_token=coordination_token, verb="recover_expired_leases") as conn:
             return self._rotate_expired_leases(
                 conn,
+                prepared=prepared,
                 coordination_token=coordination_token,
                 grace_seconds=grace_seconds,
                 stall_budget_seconds=stall_budget_seconds,
@@ -570,6 +632,7 @@ class SchedulerLeaseRepository:
         self,
         conn: Connection,
         *,
+        prepared: dict[str, PreparedRotation] | None,
         coordination_token: CoordinationToken,
         grace_seconds: float,
         stall_budget_seconds: float,
@@ -588,7 +651,7 @@ class SchedulerLeaseRepository:
         #    the per-row UPDATE, a peer reaper may have already returned the
         #    row to PENDING_SINK and a peer claimant may have leased it
         #    again with a fresh ``lease_expires_at``. Without the
-        #    ``lease_expires_at < database_now`` predicate on the UPDATE, the caller
+        #    condition that the lease has ended on the UPDATE, the caller
         #    would clobber the peer's live lease. The READY-recovery branch
         #    is incidentally protected by ``work_item_id`` rotation at the
         #    next-attempt bump, but symmetry costs nothing and survives the
@@ -623,13 +686,15 @@ class SchedulerLeaseRepository:
         # Discovery only bounds this sweep's candidates. Rows that expire
         # after discovery are left to the next sweep. Owner liveness is not
         # filtered here: it may expire while this transaction waits for locks.
+        # A holder that left the run is known once and for good.
+        departed_holders = read_departed_holders(conn, run_id=run_id)
         discovery_now = read_landscape_decision_time(conn)
         candidates = (
             conn.execute(
                 select(token_work_items_table.c.work_item_id, token_work_items_table.c.lease_owner)
                 .where(token_work_items_table.c.run_id == run_id)
                 .where(token_work_items_table.c.status == TokenWorkStatus.LEASED.value)
-                .where(token_work_items_table.c.lease_expires_at < discovery_now)
+                .where(or_(token_work_items_table.c.lease_expires_at < discovery_now, held_by_departed_clause(departed_holders)))
                 .where(lease_owner_not_caller)
             )
             .mappings()
@@ -676,11 +741,14 @@ class SchedulerLeaseRepository:
         # step_index, work_item_id); work_item_id is the stable last-resort
         # tiebreaker for cross-source same-tick collisions (archived issue
         # elspeth-6cb89db535, G3 M1). Every chunk is materialised before the
-        # UPDATEs below run on the same connection.
+        # UPDATEs below run on the same connection. Unlike the lock read,
+        # this query also binds the owner set, the full decision predicate
+        # and both uses of owner_registry_dead. Reserve half of the shared
+        # budget for these terms when sizing the work-item list.
         expired = sorted(
             (
                 row
-                for chunk in bind_budget_chunks(candidate_ids)
+                for chunk in bind_budget_chunks(candidate_ids, binds_per_item=2)
                 for row in conn.execute(
                     select(
                         token_work_items_table,
@@ -692,7 +760,7 @@ class SchedulerLeaseRepository:
                     .where(token_work_items_table.c.work_item_id.in_(chunk))
                     .where(or_(token_work_items_table.c.lease_owner.is_(None), token_work_items_table.c.lease_owner.in_(owner_ids)))
                     .where(token_work_items_table.c.status == TokenWorkStatus.LEASED.value)
-                    .where(token_work_items_table.c.lease_expires_at < database_now)
+                    .where(or_(token_work_items_table.c.lease_expires_at < database_now, held_by_departed_clause(departed_holders)))
                     .where(lease_owner_not_caller)
                     .where(reap_eligible)
                 )
@@ -702,6 +770,10 @@ class SchedulerLeaseRepository:
             key=lambda row: (row["ingest_sequence"], row["step_index"], row["work_item_id"]),
         )
 
+        if prepared is not None:
+            # Items expiring after payload discovery belong to the next sweep.
+            # Sink redrives retain the same item and never need a new publication.
+            expired = [row for row in expired if row["_sink_redrive_shaped"] or row["work_item_id"] in prepared]
         if not expired:
             return 0
         next_ids: dict[str, str] = {}
@@ -722,8 +794,8 @@ class SchedulerLeaseRepository:
         # The two item kinds rotate in two statements, each binding a count
         # that does not grow with a sink write. A sink-redrive item keeps its
         # identity and attempt, so its UPDATE needs no per-item value: it
-        # re-selects by the discovery predicates (lease_expires_at <
-        # discovery_now bounds the sweep to the discovered candidates, and the
+        # re-selects by the discovery predicates (the leases that had ended at
+        # discovery_now bound the sweep to the discovered candidates, and the
         # owner set is worker-sized) and RETURNING names exactly the rows it
         # changed; a lost owner can hold a whole sink write's items, so no
         # per-item list is bound. A transform item takes a fresh identity per
@@ -734,7 +806,6 @@ class SchedulerLeaseRepository:
         rotation_filters = (
             token_work_items_table.c.run_id == coordination_token.run_id,
             token_work_items_table.c.status == TokenWorkStatus.LEASED.value,
-            token_work_items_table.c.lease_expires_at < database_now,
             lease_owner_not_caller,
             reap_eligible,
         )
@@ -744,7 +815,7 @@ class SchedulerLeaseRepository:
             conn.execute(
                 update(token_work_items_table)
                 .where(*rotation_filters)
-                .where(token_work_items_table.c.lease_expires_at < discovery_now)
+                .where(or_(token_work_items_table.c.lease_expires_at < discovery_now, held_by_departed_clause(departed_holders)))
                 .where(or_(token_work_items_table.c.lease_owner.is_(None), token_work_items_table.c.lease_owner.in_(owner_ids)))
                 .where(sink_redrive_shaped)
                 .where(complete_pending_sink_bundle)
@@ -770,6 +841,12 @@ class SchedulerLeaseRepository:
                 update(token_work_items_table)
                 .where(*rotation_filters)
                 .where(token_work_items_table.c.work_item_id == bindparam("b_prior_work_item_id"))
+                .where(
+                    or_(
+                        token_work_items_table.c.lease_expires_at < database_now,
+                        token_work_items_table.c.lease_owner == bindparam("b_departed_holder"),
+                    )
+                )
                 .where(~sink_redrive_shaped)
                 .values(
                     work_item_id=bindparam("b_next_work_item_id"),
@@ -780,8 +857,14 @@ class SchedulerLeaseRepository:
                     updated_at=database_now,
                 ),
                 [
-                    {"b_prior_work_item_id": prior_id, "b_next_work_item_id": next_ids[prior_id], "b_next_attempt": next_attempts[prior_id]}
-                    for prior_id in transform_ids
+                    {
+                        "b_prior_work_item_id": row["work_item_id"],
+                        "b_departed_holder": row["lease_owner"] if row["lease_owner"] in departed_holders else None,
+                        "b_next_work_item_id": next_ids[row["work_item_id"]],
+                        "b_next_attempt": next_attempts[row["work_item_id"]],
+                    }
+                    for row in expired
+                    if not row["_sink_redrive_shaped"]
                 ],
             ).rowcount
             transform_changed = frozenset(
@@ -833,6 +916,7 @@ class SchedulerLeaseRepository:
             ):
                 raise _incomplete_pending_sink_bundle_error(run_id=coordination_token.run_id, work_item_id=prior_id)
         recovered_rows = [row for row in expired if next_ids[row["work_item_id"]] in changed_ids]
+        self._payloads.publish_rotations_on(conn, run_id=run_id, rows=recovered_rows, next_ids=next_ids, prepared=prepared)
         self._events.record_many(
             conn,
             records=[
@@ -880,18 +964,25 @@ class SchedulerLeaseRepository:
         )
         return len(changed_ids)
 
-    def requeue_undecided_failed_work(self, *, coordination_token: CoordinationToken) -> int:
-        """Return every FAILED item whose token has no completed outcome to READY (resume only).
+    def requeue_undecided_failed_work(self, *, coordination_token: CoordinationToken, of_departed_workers: bool = False) -> int:
+        """Return the FAILED items that still owe work to READY.
 
         A claim that raises out of its traversal is marked FAILED by the
-        drain's exception arm and the worker exits; nothing decides the row.
-        The live drain keeps that disposition. Resume is the operator's "cause
-        fixed, continue" step, so it re-drives these rows exactly as it
-        re-drives a hard-killed worker's expired lease: crash timing must not
-        change a row's outcome. The re-drive is at-least-once, the takeover
+        drain's exception arm and the worker exits; nothing decides the row,
+        or its fork or expansion committed and the children have no work items.
+        The drain that failed the item keeps that disposition. Two callers undo
+        it. Resume is the operator's "cause fixed, continue" step and returns
+        every such item when it starts. At the end of its input, the leader of
+        a run or a resume returns those that a worker left behind when it left
+        the run (``of_departed_workers``): that worker may have ended for a
+        reason of its own, such as a new leader, and a healthy run must not end
+        in an error for it. A row that fails again fails in the leader, which
+        then ends with the row's own error. Both re-drive these rows exactly as
+        a hard-killed worker's expired lease: crash timing must not change a
+        row's outcome. The re-drive is at-least-once, the takeover
         contract ADR-030 already states: an external effect the crashed
-        attempt made may be replayed. A FAILED item whose token HAS a
-        completed outcome is decided and is never touched.
+        attempt made may be replayed. A FAILED item whose token's outcome
+        finished it (``failed_work_finished_clause``) is never touched.
 
         Each item rotates like a lease recovery: ``attempt + 1`` and a fresh
         ``work_item_id``, so the re-claim takes the collision-free claim base
@@ -906,12 +997,17 @@ class SchedulerLeaseRepository:
         """
         require_coordination_token(coordination_token, verb="requeue_undecided_failed_work")
         run_id = coordination_token.run_id
+        owed = undecided_failed_work_clause()
+        if of_departed_workers:
+            owed = and_(owed, failed_by_departed_worker_clause())
+        with leader_payload_preparation(self._engine, coordination_token=coordination_token, verb="requeue_undecided_failed_work"):
+            prepared = self._payloads.prepare_rotations(run_id=run_id)
         with fenced_write(self._engine, coordination_token=coordination_token, verb="requeue_undecided_failed_work") as conn:
             undecided = (
                 conn.execute(
                     select(token_work_items_table)
                     .where(token_work_items_table.c.run_id == run_id)
-                    .where(undecided_failed_work_clause())
+                    .where(owed)
                     .order_by(
                         token_work_items_table.c.ingest_sequence,
                         token_work_items_table.c.step_index,
@@ -929,9 +1025,9 @@ class SchedulerLeaseRepository:
             )
             if purged:
                 raise AuditIntegrityError(
-                    f"Resume cannot re-drive FAILED scheduler work for run {run_id!r}: token(s) {purged!r} have no "
-                    "completed outcome but their row payload was purged. A FAILED item keeps its payload until its "
-                    "token is decided."
+                    f"FAILED scheduler work of run {run_id!r} cannot be processed again: token(s) {purged!r} still "
+                    "owe work but their row payload was purged. A FAILED item keeps its payload until its "
+                    "token's outcome finishes it."
                 )
             # Every FAILED item of the run can be undecided at once, so the
             # group-loss read runs in chunks of the shared bind budget.
@@ -952,8 +1048,8 @@ class SchedulerLeaseRepository:
             )
             if lost:
                 raise AuditIntegrityError(
-                    f"Resume cannot re-drive FAILED scheduler work for run {run_id!r}: token(s) {lost!r} have no "
-                    "completed outcome but a group-loss record already names them."
+                    f"FAILED scheduler work of run {run_id!r} cannot be processed again: token(s) {lost!r} still "
+                    "owe work but a group-loss record already names them."
                 )
             database_now = read_landscape_decision_time(conn)
             next_ids = {row["work_item_id"]: work_item_id(run_id, row["token_id"], row["node_id"], row["attempt"] + 1) for row in undecided}
@@ -981,6 +1077,7 @@ class SchedulerLeaseRepository:
                     f"Resume re-drive of FAILED scheduler work for run {run_id!r} rotated {changed} of "
                     f"{len(next_ids)} locked items; the leader-fenced transaction held every row it selected."
                 )
+            self._payloads.publish_rotations_on(conn, run_id=run_id, rows=undecided, next_ids=next_ids, prepared=prepared)
             self._events.record_many(
                 conn,
                 records=[
@@ -1021,11 +1118,12 @@ class SchedulerLeaseRepository:
         products with no item of their own while their producer is still open
         work, and re-driving it reconciles the committed products
         (``_reconcile_*_replay``) and emits their items. A parent whose item
-        is PENDING_SINK, TERMINAL or FAILED has finished processing, so it
-        covers nothing. One level suffices: no product is processed before it
+        is PENDING_SINK, TERMINAL or decided FAILED has finished processing,
+        so it covers nothing. One level suffices: no product is processed before it
         holds an item of its own. Run
         under the resuming leader's seat after ``requeue_undecided_failed_work``
-        (a FAILED item left after it belongs to a decided token) and after the
+        (an undecided FAILED item left after it was failed by a joined worker
+        since then, and the end of the input returns it) and after the
         barrier-journal restore (which mints the work of committed barrier
         residuals), before anything is re-driven or written to a sink.
 
@@ -1056,13 +1154,16 @@ class SchedulerLeaseRepository:
             .where(token_work_items_table.c.run_id == tokens.c.run_id)
             .where(token_work_items_table.c.token_id == tokens.c.token_id)
             .where(
-                token_work_items_table.c.status.in_(
-                    (
-                        TokenWorkStatus.READY.value,
-                        TokenWorkStatus.LEASED.value,
-                        TokenWorkStatus.BLOCKED.value,
-                        TokenWorkStatus.PENDING_SINK.value,
-                    )
+                or_(
+                    token_work_items_table.c.status.in_(
+                        (
+                            TokenWorkStatus.READY.value,
+                            TokenWorkStatus.LEASED.value,
+                            TokenWorkStatus.BLOCKED.value,
+                            TokenWorkStatus.PENDING_SINK.value,
+                        )
+                    ),
+                    undecided_failed_work_clause(),
                 )
             )
             .exists()
@@ -1076,12 +1177,15 @@ class SchedulerLeaseRepository:
                 .where(token_work_items_table.c.run_id == token_parents_table.c.run_id)
                 .where(token_work_items_table.c.token_id == token_parents_table.c.parent_token_id)
                 .where(
-                    token_work_items_table.c.status.in_(
-                        (
-                            TokenWorkStatus.READY.value,
-                            TokenWorkStatus.LEASED.value,
-                            TokenWorkStatus.BLOCKED.value,
-                        )
+                    or_(
+                        token_work_items_table.c.status.in_(
+                            (
+                                TokenWorkStatus.READY.value,
+                                TokenWorkStatus.LEASED.value,
+                                TokenWorkStatus.BLOCKED.value,
+                            )
+                        ),
+                        undecided_failed_work_clause(),
                     )
                 )
                 .exists()

@@ -13,8 +13,10 @@ from typing import Any
 from elspeth.contracts.enums import TerminalPath
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.hashing import canonical_json_loads
+from elspeth.core.landscape.data_flow.serialization import read_transform_verdict
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.factory import LandscapeReadRepositories, RecorderFactory
+from elspeth.core.landscape.rejected_rows import refused_rejected_rows
 from elspeth.mcp.types import (
     DiagnosticReport,
     ErrorResult,
@@ -183,8 +185,8 @@ def diagnose(db: LandscapeDB, factory: AnalyzerRepositories) -> DiagnosticReport
                     select(func.count(token_outcomes_table.c.outcome_id))
                     .where(token_outcomes_table.c.path == TerminalPath.QUARANTINED_AT_SOURCE.value)
                     .where(token_outcomes_table.c.run_id.in_(recent_run_ids))
-                ).scalar()
-                or 0
+                ).scalar_one()
+                + conn.execute(select(func.count()).select_from(refused_rejected_rows(recent_run_ids).subquery())).scalar_one()
             )
 
         if quarantined_count > 0:
@@ -345,7 +347,7 @@ def get_failure_context(db: LandscapeDB, factory: AnalyzerRepositories, run_id: 
         {
             "token_id": e.token_id,
             "plugin": e.plugin_name,
-            "details": canonical_json_loads(e.error_details_json) if e.error_details_json else None,
+            "details": read_transform_verdict(e.error_details_json),
         }
         for e in transform_errors
     ]

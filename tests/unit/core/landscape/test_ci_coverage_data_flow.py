@@ -13,26 +13,34 @@ from unittest.mock import patch
 import pytest
 from sqlalchemy import Column, Engine, Integer, MetaData, String, Table, create_engine, func, select, update
 
-from elspeth.contracts import BatchStatus, NodeType, TerminalOutcome, TerminalPath
+from elspeth.contracts import BatchStatus, NodeType, RoutingMode, TerminalOutcome, TerminalPath
 from elspeth.contracts.audit import TokenRef
 from elspeth.contracts.errors import AuditIntegrityError
-from elspeth.contracts.schema_contract import SchemaContract
+from elspeth.contracts.scheduler import SourceIngestSpec
+from elspeth.contracts.schema_contract import PipelineRow, SchemaContract
+from elspeth.core.dag import ExecutionGraph
 from elspeth.core.landscape.batch_lineage import batch_retry_lineage_ids, batch_retry_lineage_ids_on
+from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.errors import LandscapeRecordError
 from elspeth.core.landscape.journal import LandscapeJournal
 from elspeth.core.landscape.schema import (
     batches_table,
     coalesce_effects_table,
     group_records_table,
+    payload_associations_table,
+    payload_publications_table,
     rows_table,
     sidecar_journal_outbox_table,
+    sidecar_journal_receipts_table,
     token_lineage_frames_table,
     token_outcomes_table,
     token_parents_table,
     tokens_table,
 )
+from elspeth.core.payload_ledger.dependencies import PayloadDependencyPlan
 from elspeth.core.payload_store import FilesystemPayloadStore
-from tests.fixtures.landscape import RecorderSetup, claim_test_work_item, make_recorder_with_run, register_test_node
+from tests.fixtures.landscape import RecorderSetup, claim_test_work_item, make_factory, make_recorder_with_run, register_test_node
+from tests.fixtures.run_payload_admission import active_run_payload
 
 _CONTRACT = SchemaContract(mode="OBSERVED", fields=(), locked=True)
 
@@ -41,6 +49,7 @@ _CONTRACT = SchemaContract(mode="OBSERVED", fields=(), locked=True)
 def journal_engine() -> Iterator[Engine]:
     engine = create_engine("sqlite:///:memory:")
     sidecar_journal_outbox_table.create(engine)
+    sidecar_journal_receipts_table.create(engine)
     try:
         yield engine
     finally:
@@ -237,7 +246,7 @@ def test_unreadable_call_payload_never_silently_disappears(journal_engine: Engin
     invalid_utf8_ref = payload_store.store(b"\xff")
     missing_ref = "a" * 64
     table = Table(
-        "calls", MetaData(), Column("id", Integer, primary_key=True), Column("request_ref", String), Column("response_ref", String)
+        "calls", MetaData(), Column("call_id", String, primary_key=True), Column("request_ref", String), Column("response_ref", String)
     )
     table.create(journal_engine)
     journal_path = tmp_path / "journal.jsonl"
@@ -245,15 +254,20 @@ def test_unreadable_call_payload_never_silently_disappears(journal_engine: Engin
     journal.attach(journal_engine)
 
     def write_call() -> None:
+        prepared = journal.prepare_call(request_ref=invalid_utf8_ref, response_ref=missing_ref)
+        assert prepared is not None
         with journal_engine.begin() as conn:
-            conn.execute(table.insert().values(id=1, request_ref=invalid_utf8_ref, response_ref=missing_ref))
+            conn.execute(
+                table.insert().values(call_id="one", request_ref=invalid_utf8_ref, response_ref=missing_ref),
+                execution_options=prepared.bind("one"),
+            )
 
     if strict:
         with pytest.raises(UnicodeDecodeError):
             write_call()
         assert not journal_path.exists()
         with journal_engine.connect() as conn:
-            assert conn.scalar(select(table.c.id)) is None
+            assert conn.scalar(select(table.c.call_id)) is None
             assert conn.execute(select(sidecar_journal_outbox_table)).all() == []
     else:
         write_call()
@@ -443,6 +457,28 @@ def _fork(setup: RecorderSetup, row, parent):
     )
 
 
+@pytest.fixture
+def opener_setup(tmp_path: Path, verb: str) -> Iterator[RecorderSetup]:
+    graph = ExecutionGraph()
+    nodes = [("source", NodeType.SOURCE, "csv"), ("transform", NodeType.TRANSFORM, "split")]
+    if verb == "fork":
+        nodes.extend([("gate", NodeType.GATE, "route"), ("sink", NodeType.SINK, "json")])
+    for node_id, kind, plugin in nodes:
+        graph.add_node(node_id, node_type=kind, plugin_name=plugin)
+    if verb == "fork":
+        graph.add_edge("source", "gate", label="continue")
+        graph.add_edge("gate", "transform", label="left", mode=RoutingMode.COPY)
+        graph.add_edge("gate", "sink", label="right", mode=RoutingMode.COPY)
+    else:
+        graph.add_edge("source", "transform", label="continue")
+    with LandscapeDB.from_url(f"sqlite:///{tmp_path / 'audit.db'}") as db:
+        store = active_run_payload(db, tmp_path / "payloads", "run", dependencies=PayloadDependencyPlan.from_graph(graph))
+        factory = make_factory(db, payload_store=store)
+        for node_id, kind, plugin in nodes:
+            register_test_node(factory.data_flow, store.run_id, node_id, node_type=kind, plugin_name=plugin)
+        yield RecorderSetup(db, factory, store.run_id, "source", store.authority.token)
+
+
 @pytest.mark.parametrize(
     ("verb", "table_name"),
     [
@@ -461,16 +497,32 @@ def _fork(setup: RecorderSetup, row, parent):
         ("empty-expand", "group_records"),
     ],
 )
-def test_database_silent_insert_refusal_rolls_back_entire_opener(flow_setup: RecorderSetup, verb: str, table_name: str) -> None:
-    setup = flow_setup
-    row, parent = _source_token(setup)
-    claim = claim_test_work_item(
-        setup.factory,
-        member_token=setup.coordination_token.membership,
-        token_id=parent.token_id,
-        node_id=setup.source_node_id,
+def test_database_silent_insert_refusal_rolls_back_entire_opener(opener_setup: RecorderSetup, verb: str, table_name: str) -> None:
+    setup = opener_setup
+    scheduler = setup.factory.scheduler
+    data = {"value": 1}
+    row_data = PipelineRow(data, _CONTRACT)
+    row, parent, claim = scheduler.ingest_row_with_initial_claim(
+        coordination_token=setup.coordination_token,
+        source=SourceIngestSpec(setup.source_node_id, 0, 0, 0, "row", "parent", data),
+        data_flow=setup.data_flow,
+        execution=setup.execution,
+        node_id="gate" if verb == "fork" else "transform",
+        step_index=1,
+        row_payload_json=scheduler.serialize_row_payload(row_data),
+        lease_owner=setup.coordination_token.worker_id,
+        lease_seconds=300,
     )
-    tables = (rows_table, tokens_table, token_parents_table, token_lineage_frames_table, group_records_table, token_outcomes_table)
+    tables = (
+        rows_table,
+        tokens_table,
+        token_parents_table,
+        token_lineage_frames_table,
+        group_records_table,
+        token_outcomes_table,
+        payload_publications_table,
+        payload_associations_table,
+    )
     with setup.db.engine.begin() as conn:
         before = tuple(conn.scalar(select(func.count()).select_from(table)) for table in tables)
         # SQLite genuinely reports zero affected rows: this is not a mocked
@@ -494,6 +546,8 @@ def test_database_silent_insert_refusal_rolls_back_entire_opener(flow_setup: Rec
                 branches=["left", "right"],
                 member_token=setup.coordination_token.membership,
                 work_item=claim,
+                node_id=claim.node_id,
+                row_data=row_data,
             )
         elif verb == "expand":
             setup.data_flow.expand_token(
@@ -502,6 +556,8 @@ def test_database_silent_insert_refusal_rolls_back_entire_opener(flow_setup: Rec
                 child_payloads=[{"value": 1}, {"value": 2}],
                 output_contract=_CONTRACT,
                 member_token=setup.coordination_token.membership,
+                work_item=claim,
+                node_id=claim.node_id,
             )
         else:
             setup.data_flow.record_empty_expansion(

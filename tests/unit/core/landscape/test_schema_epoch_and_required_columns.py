@@ -1,12 +1,14 @@
-"""Schema epoch + required-shape + provenance-write guards (epoch 36)."""
+"""Schema epoch, required shape and provenance write guards."""
 
 from __future__ import annotations
 
 from datetime import UTC, datetime
+from pathlib import Path
 
 import pytest
-from sqlalchemy import String, inspect, select, text
+from sqlalchemy import String, create_engine, inspect, select, text
 from sqlalchemy.dialects import postgresql, sqlite
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.schema import CreateIndex, CreateTable
 
 from elspeth.contracts.scheduler import SchedulerEventType
@@ -16,6 +18,7 @@ from elspeth.core.landscape.database import (
     _REQUIRED_COMPOSITE_FOREIGN_KEYS,
     _REQUIRED_INDEXES,
     LandscapeDB,
+    SchemaCompatibilityError,
 )
 from elspeth.core.landscape.schema import (
     SQLITE_SCHEMA_EPOCH,
@@ -29,9 +32,11 @@ from elspeth.core.landscape.schema import (
     metadata,
     node_states_table,
     nodes_table,
+    pending_sink_bundle_clause,
     routing_events_table,
     run_prompt_inputs_table,
     run_web_plugin_policy_table,
+    schema_identity_table,
     token_parents_table,
     token_work_items_table,
     tokens_table,
@@ -39,7 +44,7 @@ from elspeth.core.landscape.schema import (
 from tests.fixtures.landscape import leader_coordination_token, make_recorder_with_run
 
 
-def test_epoch_is_forty_seven() -> None:
+def test_current_epoch_and_required_landscape_shape() -> None:
     # Epoch 37 (elspeth-07cd19ba73, pluggable SSO) widened the auth provider
     # CHECKs. Epoch 38 (elspeth-2d436dd6e8, elspeth-5d66fc5ed1): scheduler_events
     # gains an AUTOINCREMENT ``seq`` primary key that every reader orders by,
@@ -60,13 +65,139 @@ def test_epoch_is_forty_seven() -> None:
     # Epoch 49 adds the pending-identity purge event to the closed auth trail.
     # Epoch 50 retains provider-returned model attribution with call outcomes.
     # Epoch 51 adds exact admitted file prompt inputs.
-    assert SQLITE_SCHEMA_EPOCH == 51
+    # Epoch 52 separates limiter wait from provider latency and records the run policy.
+    # Epoch 53 adds the payload ledger and refuses stores with earlier digest guards.
+    # Epoch 54 binds an error handoff to the decision that produced it.
+    # Epoch 55 lets the end of a payload pin and of a RUN reservation move later.
+    assert SQLITE_SCHEMA_EPOCH == 55
+    assert ("runs", "rate_limit_policy_json") in set(_REQUIRED_COLUMNS)
+    assert ("calls", "limiter_wait_ms") in set(_REQUIRED_COLUMNS)
+    assert ("calls", "calls_limiter_wait_nonnegative") in set(_REQUIRED_CHECK_CONSTRAINTS)
+    assert ("payload_digests", "incarnation") in _REQUIRED_COLUMNS
+    assert ("payload_quarantine", "ix_payload_quarantine_unresolved") in _REQUIRED_INDEXES
     assert ("run_prompt_inputs", "content_sha256") in set(_REQUIRED_COLUMNS)
     assert ("calls", "returned_model") in set(_REQUIRED_COLUMNS)
     assert ("rows", "source_contract_json") in set(_REQUIRED_COLUMNS)
     assert ("node_states", "ix_node_states_run") in set(_REQUIRED_INDEXES)
     index = next(index for index in call_verifications_table.indexes if index.name == "ix_call_verifications_run")
     assert [column.name for column in index.columns] == ["current_run_id", "recorded_at", "current_call_id"]
+
+
+def test_epoch_54_requires_pending_decision_shape() -> None:
+    for name, width in (("pending_decision_kind", 32), ("pending_decision_ref", 64), ("pending_decision_state_id", 64)):
+        assert ("token_work_items", name) in _REQUIRED_COLUMNS
+        column = token_work_items_table.c[name]
+        assert column.nullable and isinstance(column.type, String) and column.type.length == width
+    check = "ck_token_work_items_pending_decision"
+    assert ("token_work_items", check) in _REQUIRED_CHECK_CONSTRAINTS
+    for dialect in (sqlite.dialect(), postgresql.dialect()):
+        ddl = str(CreateTable(token_work_items_table).compile(dialect=dialect))
+        assert check in ddl
+        for kind in ("transform_error", "transform_exception", "batch", "gate_divert", "expansion_refusal", "source_quarantine"):
+            assert f"'{kind}'" in ddl
+
+
+def test_epoch_55_refuses_prior_landscape_without_restamping(tmp_path: Path) -> None:
+    url = f"sqlite:///{tmp_path / 'prior.db'}"
+    with LandscapeDB.from_url(url) as db, db.engine.begin() as conn:
+        conn.execute(schema_identity_table.update().values(schema_epoch=54))
+        conn.exec_driver_sql("PRAGMA user_version = 54")
+    with pytest.raises(SchemaCompatibilityError, match="epoch"):
+        LandscapeDB.from_url(url).close()
+    engine = create_engine(url)
+    try:
+        with engine.connect() as conn:
+            assert conn.exec_driver_sql("PRAGMA user_version").scalar_one() == 54
+            assert conn.execute(select(schema_identity_table.c.schema_epoch)).scalar_one() == 54
+    finally:
+        engine.dispose()
+
+
+def test_epoch_54_pending_decision_integrity() -> None:
+    with LandscapeDB.in_memory() as db:
+        _exercise_pending_decision_integrity(db)
+
+
+def _exercise_pending_decision_integrity(db: LandscapeDB) -> None:
+    setup = make_recorder_with_run(db=db)
+    row, token = setup.factory.data_flow.create_row_with_token(
+        setup.source_node_id, 0, {"value": 1}, source_row_index=0, ingest_sequence=0, coordination_token=setup.coordination_token
+    )
+    now = datetime.now(UTC)
+    table = token_work_items_table
+    with db.engine.begin() as conn:
+        conn.execute(
+            table.insert().values(
+                work_item_id="pending-decision",
+                run_id=setup.run_id,
+                token_id=token.token_id,
+                row_id=row.row_id,
+                step_index=0,
+                ingest_sequence=0,
+                row_payload_json="{}",
+                status="ready",
+                attempt=1,
+                available_at=now,
+                created_at=now,
+                updated_at=now,
+                lineage_path_json="[]",
+            )
+        )
+    change = table.update().where(table.c.work_item_id == "pending-decision")
+    bundle = select(pending_sink_bundle_clause()).where(table.c.work_item_id == "pending-decision")
+    with db.engine.begin() as conn:
+        conn.execute(change.values(status="pending_sink", pending_sink_name="out", pending_outcome="success", pending_path="default_flow"))
+        assert conn.execute(bundle).scalar_one()
+    failure = {
+        "status": "pending_sink",
+        "pending_sink_name": "errors",
+        "pending_path": "on_error_routed",
+        "pending_outcome": "failure",
+        "pending_error_hash": "a" * 16,
+        "pending_error_message": "",
+    }
+    with pytest.raises(IntegrityError, match="ck_token_work_items_pending_decision"), db.engine.begin() as conn:
+        conn.execute(change.values(**failure))
+    for column in ("pending_decision_kind", "pending_decision_ref", "pending_decision_state_id"):
+        with pytest.raises(IntegrityError, match="ck_token_work_items_pending_decision"), db.engine.begin() as conn:
+            conn.execute(change.values({column: "batch"}))
+
+    for kind, path, state in (
+        ("transform_error", "on_error_routed", "state"),
+        ("transform_exception", "on_error_routed", "state"),
+        ("batch", "on_error_routed", None),
+        ("gate_divert", "on_error_routed", None),
+        ("expansion_refusal", "on_error_routed", None),
+        ("source_quarantine", "quarantined_at_source", None),
+    ):
+        with db.engine.begin() as conn:
+            conn.execute(
+                change.values(**failure).values(
+                    pending_path=path, pending_decision_kind=kind, pending_decision_ref="ref", pending_decision_state_id=state
+                )
+            )
+            conn.execute(change.values(status="leased", lease_owner="worker"))
+            conn.execute(change.values(status="terminal", lease_owner=None))
+            assert conn.execute(bundle).scalar_one()
+            if state:
+                with pytest.raises(IntegrityError, match="ck_token_work_items_pending_decision"), conn.begin_nested():
+                    conn.execute(change.values(pending_decision_ref="a" * 33))
+        for invalid in (
+            {"pending_decision_ref": None},
+            {"pending_decision_ref": ""},
+            {"pending_decision_ref": " "},
+            {"pending_decision_kind": None},
+            {"pending_decision_kind": "unknown"},
+            {"pending_decision_state_id": None if state else "unexpected"},
+            {"pending_decision_state_id": ""},
+            {"pending_decision_state_id": " "},
+            {"pending_path": "on_error_routed" if kind == "source_quarantine" else "quarantined_at_source"},
+            {"pending_path": None},
+            {"pending_outcome": None},
+            {"pending_outcome": "success", "pending_path": "default_flow", "pending_error_hash": None, "pending_error_message": None},
+        ):
+            with pytest.raises(IntegrityError, match="ck_token_work_items_pending_decision"), db.engine.begin() as conn:
+                conn.execute(change.values(**invalid))
 
 
 def test_run_prompt_input_field_path_is_unbounded_like_the_session_store() -> None:
@@ -84,8 +215,6 @@ def test_run_prompt_input_field_path_is_unbounded_like_the_session_store() -> No
 
 def test_epoch_45_collector_group_failure_reason_is_the_closed_vocabulary() -> None:
     """Folded into 45 (no bump): the verdict row's reason is a CollectorGroupFailureReason, enforced by a CHECK."""
-    from sqlalchemy.exc import IntegrityError
-
     from elspeth.contracts.enums import CollectorGroupFailureReason
     from elspeth.core.landscape.schema import collector_group_failures_table
 

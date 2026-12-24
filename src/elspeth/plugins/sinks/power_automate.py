@@ -14,7 +14,8 @@ from elspeth.contracts.enums import CallType
 from elspeth.contracts.errors import FrameworkBugError
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.hashing import canonical_json, stable_hash
-from elspeth.contracts.plugin_assistance import PluginAssistance
+from elspeth.contracts.malformed_response import ResponseRefusedError, ResponseRefusedReason
+from elspeth.contracts.plugin_assistance import ComposerHint, PluginAssistance
 from elspeth.contracts.results import ArtifactDescriptor
 from elspeth.contracts.sink_effect_http import (
     HTTPSinkEffectCapability,
@@ -43,6 +44,7 @@ from elspeth.contracts.sink_effects import (
 from elspeth.core.config import sanitize_node_config_for_audit
 from elspeth.plugins.infrastructure.base import BaseSink
 from elspeth.plugins.infrastructure.power_automate import (
+    EXAMPLE_WRITE_TRIGGER_URL,
     PROTOCOL,
     PowerAutomateApplied,
     PowerAutomateEffectResponse,
@@ -63,12 +65,20 @@ if TYPE_CHECKING:
     )
 
 
+# Descriptor, payload hash, plan hash and the selected payload of each member.
+type _MemberMaterial = tuple[ArtifactDescriptor, str, str, tuple[dict[str, object], ...]]
+
+
+class _ResponseTooLarge(ResponseRefusedError, RuntimeError):
+    """The configured response limit refuses the flow's reply; the caller still sees a RuntimeError."""
+
+
 class PowerAutomateSink(BaseSink, MemberSinkEffectCapability, HTTPSinkEffectCapability):
     """Publish each engine delivery once under the flow's atomic dedup contract."""
 
     name = "power_automate"
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:760d8ed428da2285"
+    source_file_hash: str | None = "sha256:2f3095f1eb3f7b89"
     determinism = Determinism.EXTERNAL_CALL
     config_model = PowerAutomateSinkConfig
     idempotent = True
@@ -84,17 +94,21 @@ class PowerAutomateSink(BaseSink, MemberSinkEffectCapability, HTTPSinkEffectCapa
         "Do not use trigger acknowledgements, non-deduplicated actions, arbitrary destinations or audit export."
     )
     capability_tags: tuple[str, ...] = ("power-automate", "http", "flow", "recoverable")
-    example_use: str | None = """sinks:
+    example_use: str | None = (
+        """sinks:
   publish:
     plugin: power_automate
     on_write_failure: discard
     options:
       auth: {method: managed_identity, client_id: example-user-assigned-client}
-      trigger_url: https://flow-endpoint.example.org/workflows/example/triggers/manual/paths/invoke
+      trigger_url: """
+        + EXAMPLE_WRITE_TRIGGER_URL
+        + """
       allowed_origin: https://flow-endpoint.example.org
       fields: [record_id, result]
       schema: {mode: flexible, fields: ["record_id: str", "result: str"]}
 """
+    )
 
     def __init__(self, config: dict[str, Any]) -> None:
         cfg = PowerAutomateSinkConfig.from_dict(config, plugin_name=self.name)
@@ -112,6 +126,7 @@ class PowerAutomateSink(BaseSink, MemberSinkEffectCapability, HTTPSinkEffectCapa
         self._schema_config = cfg.schema_config
         self.input_schema: type[PluginSchema] = create_schema_from_config(cfg.schema_config, "PowerAutomateSinkRow", allow_coercion=False)
         self.declared_required_fields = cfg.schema_config.get_effective_required_fields()
+        self._member_material_cache: tuple[str, SinkEffectPipelineMembersInput, _MemberMaterial] | None = None
         host = urlsplit(cfg.allowed_origin).netloc
         self._effect_target = f"power-automate://{host}/binding/{self._safe_config_fingerprint}"
 
@@ -157,8 +172,8 @@ class PowerAutomateSink(BaseSink, MemberSinkEffectCapability, HTTPSinkEffectCapa
         del cls
         return {
             "auth": {"method": "managed_identity", "client_id": "example-user-assigned-client"},
-            "trigger_url": "https://flow-endpoint.example.org/workflows/example/triggers/manual/paths/invoke",
-            "allowed_origin": "https://flow-endpoint.example.org",
+            "trigger_url": "https://flow-probe.example.org/workflows/probe/triggers/manual/paths/invoke",
+            "allowed_origin": "https://flow-probe.example.org",
             "fields": ["record_id", "result"],
             "schema": {"mode": "flexible", "fields": ["record_id: str", "result: str"]},
         }
@@ -187,10 +202,19 @@ class PowerAutomateSink(BaseSink, MemberSinkEffectCapability, HTTPSinkEffectCapa
             issue_code=None,
             summary="Publishes selected fields to a recoverable HTTP-triggered Power Automate flow.",
             composer_hints=(
-                "Select explicit required input fields; only these fields are sent.",
-                "Use the documented status/write protocol with atomic delivery-ID deduplication and durable receipts.",
-                "The operator must approve allowed_origin and independently wire credentials; authored origin grants no permission.",
-                "Only a sticky validated row rejection diverts; uncertain responses abort for reconciliation.",
+                ComposerHint("Select explicit required input fields; only these fields are sent.", requires_tools=frozenset()),
+                ComposerHint(
+                    "Use the documented status/write protocol with atomic delivery-ID deduplication and durable receipts.",
+                    requires_tools=frozenset(),
+                ),
+                ComposerHint(
+                    "The operator must approve allowed_origin and independently wire credentials; authored origin grants no permission.",
+                    requires_tools=frozenset(),
+                ),
+                ComposerHint(
+                    "Only a sticky validated row rejection diverts; uncertain responses abort for reconciliation.",
+                    requires_tools=frozenset(),
+                ),
             ),
         )
 
@@ -201,9 +225,7 @@ class PowerAutomateSink(BaseSink, MemberSinkEffectCapability, HTTPSinkEffectCapa
             raise TypeError("power_automate_pipeline_members_required")
         return SinkEffectInspection(SinkEffectInspectionMode.NO_INSPECTION_REQUIRED, "no-inspection-required:v1", {})
 
-    def _material(
-        self, effect_id: str, effect_input: SinkEffectPipelineMembersInput
-    ) -> tuple[ArtifactDescriptor, str, str, tuple[dict[str, object], ...]]:
+    def _material(self, effect_id: str, effect_input: SinkEffectPipelineMembersInput) -> _MemberMaterial:
         self._assert_configuration()
         payloads = tuple({name: deep_thaw(member.row[name]) for name in self._fields} for member in effect_input.members)
         bindings = []
@@ -267,7 +289,18 @@ class PowerAutomateSink(BaseSink, MemberSinkEffectCapability, HTTPSinkEffectCapa
     def _validate_member(
         self, plan: SinkEffectPlan, member: SinkEffectMember, effect_input: SinkEffectPipelineMembersInput
     ) -> tuple[dict[str, object], ArtifactDescriptor]:
-        descriptor, payload_hash, plan_hash, payloads = self._material(plan.effect_id, effect_input)
+        # The checks below run for every member against one computation of the
+        # group's material: computing it again per member would cost the square
+        # of the rows. The input and its members are deep-frozen, so the same
+        # object (identity, not equality) cannot carry other content.
+        self._assert_configuration()
+        cached = self._member_material_cache
+        if cached is not None and cached[0] == plan.effect_id and cached[1] is effect_input:
+            material = cached[2]
+        else:
+            material = self._material(plan.effect_id, effect_input)
+            self._member_material_cache = (plan.effect_id, effect_input, material)
+        descriptor, payload_hash, plan_hash, payloads = material
         if (
             plan.protocol_version != SINK_EFFECT_PROTOCOL_VERSION
             or plan.input_kind is not SinkEffectInputKind.PIPELINE_MEMBERS
@@ -302,31 +335,30 @@ class PowerAutomateSink(BaseSink, MemberSinkEffectCapability, HTTPSinkEffectCapa
             raise FrameworkBugError("power_automate_attempt_http_missing")
         if member.member_effect_id is None:
             raise FrameworkBugError("power_automate_member_identity_required")
+        if operation not in ("status", "write"):
+            raise FrameworkBugError("power_automate_operation_refused")
+        delivery_id = member.member_effect_id
+        payload_hash = selected_data_hash(payload)
         body: dict[str, object] = {
             "protocol": PROTOCOL,
             "operation": operation,
-            "delivery_id": member.member_effect_id,
-            "payload_sha256": selected_data_hash(payload),
+            "delivery_id": delivery_id,
+            "payload_sha256": payload_hash,
         }
         if operation == "write":
             body["data"] = payload
         if len(canonical_json(body).encode("utf-8")) > self._cfg.max_request_body_bytes:
             raise ValueError("power_automate_request_too_large")
-        response = ctx.http_post.post_json(SinkEffectHTTPPostRequest(body))
-        if response.status_code != 200:
-            raise RuntimeError("power_automate_http_status_refused")
-        if response.content_type is None or response.content_type.split(";", 1)[0].strip().lower() != "application/json":
-            raise RuntimeError("power_automate_media_type_refused")
-        if len(response.body) > self._cfg.max_response_body_bytes:
-            raise RuntimeError("power_automate_response_too_large")
-        if operation not in ("status", "write"):
-            raise FrameworkBugError("power_automate_operation_refused")
-        result = parse_effect_response(
-            response.body,
-            expected_delivery_id=member.member_effect_id,
-            expected_payload_sha256=selected_data_hash(payload),
-            operation=operation,
-        )
+
+        def admit_effect(data: bytes) -> PowerAutomateEffectResponse:
+            if len(data) > self._cfg.max_response_body_bytes:
+                raise _ResponseTooLarge("power_automate_response_too_large", reason=ResponseRefusedReason.SIZE_LIMIT)
+            return parse_effect_response(data, expected_delivery_id=delivery_id, expected_payload_sha256=payload_hash, operation=operation)
+
+        response = ctx.http_post.post_json(SinkEffectHTTPPostRequest(body, parse_response=admit_effect))
+        result = response.parsed
+        if not isinstance(result, PowerAutomateEffectResponse):
+            raise FrameworkBugError("Power Automate write did not return an admitted effect")
         return result, response
 
     @staticmethod
@@ -367,7 +399,9 @@ class PowerAutomateSink(BaseSink, MemberSinkEffectCapability, HTTPSinkEffectCapa
         result, response = self._post(operation="write", plan=plan, member=member, payload=payload, ctx=ctx)
         evidence = self._evidence(plan, result, response)
         if isinstance(result, PowerAutomateApplied):
-            return SinkEffectCommitResult(descriptor, evidence, tuple(item.ordinal for item in effect_input.members), ())
+            # One record is stored per row, so it names only its own row. The
+            # group's partition is read from the durable members.
+            return SinkEffectCommitResult(descriptor, evidence, (member.ordinal,), ())
         if isinstance(result, PowerAutomateRejected):
             reason = f"Power Automate rejected member: {result.reason_code}"
             row = deep_thaw(member.row)
@@ -375,12 +409,7 @@ class PowerAutomateSink(BaseSink, MemberSinkEffectCapability, HTTPSinkEffectCapa
                 raise FrameworkBugError("power_automate_member_row_invalid")
             self._divert_row(row, row_index=member.ordinal, reason=reason)
             evidence["diversion_attribution"] = [build_diversion_attribution(ordinal=member.ordinal, reason=reason).as_mapping()]
-            return SinkEffectCommitResult(
-                descriptor,
-                evidence,
-                tuple(item.ordinal for item in effect_input.members if item.ordinal != member.ordinal),
-                (member.ordinal,),
-            )
+            return SinkEffectCommitResult(descriptor, evidence, (), (member.ordinal,))
         raise RuntimeError("power_automate_remote_outcome_unknown")
 
     def commit_effect(self, plan: SinkEffectPlan, ctx: RestrictedSinkEffectContext) -> SinkEffectCommitResult:
@@ -403,3 +432,4 @@ class PowerAutomateSink(BaseSink, MemberSinkEffectCapability, HTTPSinkEffectCapa
 
     def close(self) -> None:
         """Transport resources belong to each coordinator-scoped attempt."""
+        self._member_material_cache = None

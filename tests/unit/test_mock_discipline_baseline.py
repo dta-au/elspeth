@@ -8,12 +8,14 @@ unspecced mock constructors hide interface drift and are not allowed.
 from __future__ import annotations
 
 import ast
+import subprocess
 import sys
 from pathlib import Path
 
 import pytest
 
-from elspeth_lints.core.ast_walker import iter_python_files
+from elspeth_lints.core.ast_walker import ParsedPythonFile, PythonFileReadError, PythonSyntaxError, parse_python_file
+from tests.helpers.tree_gate import iter_gate_files
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SCAN_ROOT = REPO_ROOT
@@ -42,13 +44,6 @@ def _is_specced_mock_call(node: ast.Call) -> bool:
     return any(keyword.arg in SPEC_KEYWORDS for keyword in node.keywords)
 
 
-def _iter_python_files(root: Path) -> list[Path]:
-    # Agent worktrees carry their own copy of this gate; the shared exclusion
-    # authority prunes only that nested subtree, so first-party Python tooling
-    # elsewhere under .claude remains governed by the main checkout's scan.
-    return list(iter_python_files(root))
-
-
 def _display_path(path: Path) -> str:
     try:
         return str(path.relative_to(REPO_ROOT))
@@ -56,12 +51,21 @@ def _display_path(path: Path) -> str:
         return str(path.relative_to(SCAN_ROOT))
 
 
-def _unspecced_mock_calls_by_file() -> dict[str, list[str]]:
+def _scan_mock_discipline() -> tuple[dict[str, list[str]], list[str]]:
     calls_by_file: dict[str, list[str]] = {}
-    for path in _iter_python_files(SCAN_ROOT):
-        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    source_errors: list[str] = []
+    # Use the shared scope and keep scanning after named per-file failures.
+    for path in iter_gate_files(SCAN_ROOT):
         rel_path = _display_path(path)
-        for node in ast.walk(tree):
+        parsed = parse_python_file(path)
+        if isinstance(parsed, PythonSyntaxError):
+            source_errors.append(f"{rel_path}:{parsed.line}:{parsed.column}: could not parse Python source: {parsed.message}")
+            continue
+        if isinstance(parsed, PythonFileReadError):
+            source_errors.append(f"{rel_path}: could not read Python source: {parsed.message}")
+            continue
+        assert isinstance(parsed, ParsedPythonFile), f"unhandled parse result for {rel_path}: {parsed!r}"
+        for node in ast.walk(parsed.tree):
             if not isinstance(node, ast.Call):
                 continue
             if _call_name(node) not in MOCK_NAMES:
@@ -69,7 +73,7 @@ def _unspecced_mock_calls_by_file() -> dict[str, list[str]]:
             if _is_specced_mock_call(node):
                 continue
             calls_by_file.setdefault(rel_path, []).append(f"{rel_path}:{node.lineno}:{node.col_offset}")
-    return calls_by_file
+    return calls_by_file, source_errors
 
 
 def _failure_lines(calls_by_file: dict[str, list[str]]) -> list[str]:
@@ -112,11 +116,42 @@ def test_claude_code_is_scanned_but_nested_agent_state_is_pruned(
     monkeypatch.setattr(module, "REPO_ROOT", tmp_path)
     monkeypatch.setattr(module, "SCAN_ROOT", tmp_path)
 
-    calls = _unspecced_mock_calls_by_file()
+    calls, source_errors = _scan_mock_discipline()
 
+    assert not source_errors
     assert set(calls) == {".claude/tooling.py"}
 
 
+def test_mock_gate_does_not_parse_gitignored_python(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    (tmp_path / ".gitignore").write_text("/scratch.py\n", encoding="utf-8")
+    (tmp_path / "scratch.py").write_text("def broken(:\n", encoding="utf-8")
+    (tmp_path / "visible.py").write_text("x = 1\n", encoding="utf-8")
+    module = sys.modules[__name__]
+    monkeypatch.setattr(module, "REPO_ROOT", tmp_path)
+    monkeypatch.setattr(module, "SCAN_ROOT", tmp_path)
+
+    test_no_unspecced_direct_mock_constructors()
+
+
+def test_mock_gate_reports_invalid_sources_and_still_checks_other_files(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    (tmp_path / "broken.py").write_text("def broken(:\n", encoding="utf-8")
+    (tmp_path / "undecodable.py").write_bytes(b"\xff")
+    (tmp_path / "visible.py").write_text("from unittest.mock import Mock\nMock()\n", encoding="utf-8")
+    module = sys.modules[__name__]
+    monkeypatch.setattr(module, "REPO_ROOT", tmp_path)
+    monkeypatch.setattr(module, "SCAN_ROOT", tmp_path)
+
+    with pytest.raises(AssertionError) as caught:
+        test_no_unspecced_direct_mock_constructors()
+
+    diagnostic = str(caught.value)
+    assert "broken.py:1:" in diagnostic
+    assert "undecodable.py:" in diagnostic
+    assert "visible.py: 1 unspecced direct mock call" in diagnostic
+
+
 def test_no_unspecced_direct_mock_constructors() -> None:
-    calls_by_file = _unspecced_mock_calls_by_file()
-    assert not calls_by_file, "direct unspecced unittest.mock constructors are forbidden:\n" + "\n".join(_failure_lines(calls_by_file))
+    calls_by_file, source_errors = _scan_mock_discipline()
+    failures = [*source_errors, *_failure_lines(calls_by_file)]
+    assert not failures, "mock discipline scan failed:\n" + "\n".join(failures)

@@ -11,6 +11,7 @@ from __future__ import annotations
 import dataclasses
 from collections.abc import Callable
 from datetime import UTC, datetime
+from typing import Any, cast
 from uuid import uuid4
 
 import pytest
@@ -93,7 +94,7 @@ def _no_surfaces_record_kwargs() -> dict[str, object]:
         "session_id": uuid4(),
         "composition_state_id": None,
         "affected_node_id": None,
-        "tool_call_id": None,
+        "tool_call_id": "tool-call-capped",
         "user_term": None,
         "kind": InterpretationKind.VAGUE_TERM,
         "llm_draft": None,
@@ -301,13 +302,20 @@ def test_no_surfaces_record_constructs_successfully() -> None:
     assert record.interpretation_source is InterpretationSource.AUTO_INTERPRETED_NO_SURFACES
     assert record.composition_state_id is None
     assert record.affected_node_id is None
-    assert record.tool_call_id is None
+    assert record.tool_call_id == "tool-call-capped"
     assert record.user_term is None
     assert record.kind is InterpretationKind.VAGUE_TERM
     assert record.llm_draft is None
     assert record.model_identifier == "anthropic/claude-opus-4-7"
     assert record.provider == "anthropic"
     assert record.composer_skill_hash == "a" * 64
+
+
+@pytest.mark.parametrize("tool_call_id", [None, "", "   ", "\t\r\n", "\u00a0\u2003", b"tool-call"])
+def test_no_surfaces_record_refuses_invalid_tool_call_id(tool_call_id: object) -> None:
+    record = InterpretationEventRecord(**_no_surfaces_record_kwargs())
+    with pytest.raises(ValueError, match=r"auto_interpreted_no_surfaces.*tool_call_id"):
+        dataclasses.replace(record, tool_call_id=tool_call_id)
 
 
 def test_surface_opt_out_record_constructs_successfully() -> None:
@@ -427,11 +435,11 @@ def test_shape_violation_summary_includes_lifecycle_field_offenders(
 
 def test_no_surfaces_record_requires_null_surfaces_and_provenance() -> None:
     """AUTO_INTERPRETED_NO_SURFACES mirrors ck_interpretation_events_no_surfaces_shape."""
-    kwargs = _no_surfaces_record_kwargs()
-    kwargs["tool_call_id"] = "tool-call-abc"
-    kwargs["model_identifier"] = None
-    with pytest.raises(ValueError, match=r"auto_interpreted_no_surfaces.*tool_call_id.*model_identifier"):
-        InterpretationEventRecord(**kwargs)  # type: ignore[arg-type]
+    kwargs = _no_surfaces_record_kwargs() | {"tool_call_id": "tool-call-abc"}
+    record = InterpretationEventRecord(**cast(dict[str, Any], kwargs))
+    assert record.tool_call_id == "tool-call-abc"
+    with pytest.raises(ValueError, match=r"auto_interpreted_no_surfaces.*user_term.*model_identifier"):
+        dataclasses.replace(record, user_term="term", model_identifier=None)
 
 
 @pytest.mark.parametrize(

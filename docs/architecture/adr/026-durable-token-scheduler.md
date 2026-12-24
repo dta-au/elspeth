@@ -212,7 +212,9 @@ it.
    trail under their original attempt, not overwritten. The
    institutional-memory comment is in
    `recover_expired_leases`'s docstring (`scheduler_repository.py:
-   915-935`).
+   915-935`). A lease ends when its time runs out, or when its holder's
+   `run_workers` row is `departed` or `evicted`: that worker never becomes
+   active again and its writes are fenced.
 
 6. **`PENDING_SINK` recovers to `PENDING_SINK`, not to `READY`.** A
    sink-bound token whose transform work is durably recorded does
@@ -1065,7 +1067,7 @@ for the move.
 - **ADR-023** (custom Python CI analyzer) — the
   `tier-model` rule under `elspeth-lints` will see
   fingerprint rotation as scheduler-related code lands; the
-  enforcement contract and `docs/judge-signature-handoff.md` workflow apply.
+  enforcement contract and [judge-signature workflow](../../../.agents/skills/judge-signature-workflow/SKILL.md) apply.
 - **ADR-024** (delivery governance for single-maintainer
   mode) — **Retired 2026-09-13**; governance is set by the
   maintainer's organisation and the assurance posture now

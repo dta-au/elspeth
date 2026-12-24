@@ -79,9 +79,17 @@ controls are:
   AES-GCM in a `__Host-` cookie that is `Secure`, `HttpOnly`,
   `SameSite=Lax` and valid for 300 seconds. Its key is derived from
   `sso_transaction_secret`, which is separate from `secret_key`.
-- **Handoff:** the callback returns a one-time code in the URL fragment. The
-  code has 256 bits of entropy, only its SHA-256 hash is stored, it expires
-  after 900 seconds, and single use is enforced in the database.
+- **Handoff:** a sign-in completes in the browser that started it. The
+  callback returns a one-time code in the URL fragment and a secret for that
+  sign-in in a second `__Host-` cookie, which is `Secure`, `HttpOnly`,
+  `SameSite=Lax` and valid for 900 seconds. The exchange needs both. Each
+  has 256 bits of entropy. Only an HMAC-SHA256 hash of the code, keyed with
+  the cookie's secret, is stored. The code expires after 900 seconds, and
+  single use is enforced in the database. A handoff that is unknown, used,
+  expired or sent without its cookie gets one answer, and the cookie is
+  removed with the answer. A browser keeps the four latest unfinished
+  sign-ins beside a new one, and any younger than 60 seconds; the callback
+  removes older ones. Both sign-in cookies are read under their exact name.
 - **Admission:** a token is issued only to an identity in the `active`
   state (§ 2.1). A first SSO sign-in creates a `pending` identity and is
   refused until an administrator activates it (§ 4).
@@ -136,7 +144,7 @@ Registration is controlled by `registration_mode` (default `open`):
 | Mode | `POST /api/auth/register` | Admission of the new identity |
 |---|---|---|
 | `open` | Accepted; a token is returned at once | Active at first sign-in. Anyone who can reach the site can register ([01 § 7](01-system-overview-and-boundary.md#7-security-relevant-settings--deployment-record)) |
-| `email_verified` | Requires an email address. A one-use verification token (24-hour lifetime, stored as a SHA-256 hash) is written to an owner-only outbox file, `email-verifications.jsonl` under `data_dir`; delivering the email is the deployment's job | `pending` until an administrator activates it |
+| `email_verified` | Requires an email address. A one-use verification token (24-hour lifetime, stored as a SHA-256 hash) is written to an owner-only outbox file, `email-verifications.jsonl` under `data_dir`; delivering the email is the deployment's job. The link verifies the address and issues no token, on whichever device it is opened; the person then signs in with their password. A browser that is already signed in stays signed in as it was | `pending` until an administrator activates it |
 | `closed` | Returns 404 | Accounts are created by an operator (`elspeth composer users add`) or a local-account administrator (§ 3.3), and are `pending` until an administrator activates them |
 
 Outside a local test host, `email_verified` requires a publicly reachable
@@ -159,8 +167,8 @@ token (`src/elspeth/web/auth/session_token.py`) [EV-102].
 | Lifetime | 24 hours. A fixed constant, not a setting |
 | Refresh | `POST /api/auth/token`, local accounts only. A refreshed token keeps the original `iat`, and refresh is refused once that is more than 168 hours old. SSO users sign in again when the token expires |
 | Checked on every request | Signature, required claims, issuer and audience; `provider` must equal the deployment's provider, so a token survives neither a change of IdP nor use against another deployment; the identity must still be `active`. For local accounts, a verified credential row must also still exist |
-| Transport | `Authorization: Bearer` header. No session cookie, so the API has no cross-site request forgery surface. The single-page application keeps the token in browser local storage |
-| Sign-out | `POST /api/auth/logout` records a `logout` event; the client discards the token |
+| Transport | `Authorization: Bearer` header. No session cookie, so the API has no cross-site request forgery surface. The single-page application keeps the token in browser local storage. A page takes it from there when it loads and then sends the token of the account it shows; a sign-in or sign-out in another tab does not change which account a page acts with |
+| Sign-out | `POST /api/auth/logout` records a `logout` event; the client discards the token. When the browser still holds another account's sign-in, the sign-in page names that account and offers to end that sign-in as well |
 
 Because the `active` check runs on every request against the identity
 store, disabling an identity in ELSPETH takes effect on its next request,
@@ -196,7 +204,7 @@ so an unknown event type fails the write.
 | Event | Written when |
 |---|---|
 | `login` (success or failure) | Local sign-in; SSO callback |
-| `token_issued` | Any token issued, with how (`login`, `register`, `email_verification`, `refresh`, SSO complete) and its issue and expiry times |
+| `token_issued` | Any token issued, with how (`login`, `register`, `refresh`, SSO complete) and its issue and expiry times |
 | `auth_failure` | Any refused authentication, with a failure category, the stage, and the exception class — never the external error text |
 | `logout` | Sign-out |
 | Admission and authority events | § 3.4 |
@@ -673,12 +681,9 @@ into a new session of their own (ADR-022 D9).
 - **Expiry.** The owner picks 1, 7 or 30 days for each link, up to
   `shareable_link_lifetime_seconds` (default 30 days), which is the maximum;
   the server refuses a longer lifetime. An expired link stops working for
-  viewing and import alike. Nothing in the web application deletes stored
-  snapshots or frozen files. New shares use `<web payload store base>/shares`,
-  outside the hash paths deleted by `elspeth purge`; an imported copy is
-  unaffected by expiry. Pre-change links fall back to the parent store, where
-  identical run bytes can still be purged and cause a 404 asking for a fresh
-  link.
+  viewing and import alike. Expiry leaves imported copies intact.
+  Share grants refer to `<web payload store base>/shares`, separate from the
+  Landscape parent store targeted by purge. Old links stop working at upgrade.
 - **Revocation.** Rotating `shareable_link_signing_key` invalidates every
   outstanding link at once. Copies already imported are separate sessions and
   are not affected. The deployment records its treatment of link

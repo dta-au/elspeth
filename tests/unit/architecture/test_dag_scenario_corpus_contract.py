@@ -14,12 +14,24 @@ from typing import Any, cast, get_args
 from urllib.parse import unquote, urlsplit
 
 import pytest
-import tests.fixtures.dag_scenario_corpus.harness as corpus_harness
-import tests.fixtures.dag_scenario_corpus.loader as loader_module
-import tests.fixtures.dag_scenario_corpus.schema as corpus_schema
 import yaml
 from markdown_it import MarkdownIt
 from pydantic import BaseModel, ValidationError
+
+import tests.fixtures.dag_scenario_corpus.harness as corpus_harness
+import tests.fixtures.dag_scenario_corpus.loader as loader_module
+import tests.fixtures.dag_scenario_corpus.schema as corpus_schema
+from elspeth.config_loading import load_settings_from_yaml_string
+from elspeth.contracts import Determinism, PipelineRow, PluginSchema, RunStatus
+from elspeth.contracts.schema_contract import FieldContract, SchemaContract
+from elspeth.core.dag import ExecutionGraph
+from elspeth.engine.orchestrator import landscape_registration
+from elspeth.engine.orchestrator.preflight import (
+    assemble_and_validate_pipeline_config,
+    execution_sinks_for_runtime,
+)
+from elspeth.plugins.infrastructure import manager as manager_module
+from elspeth.plugins.infrastructure.runtime_factory import instantiate_plugins_from_config
 from tests.fixtures.dag_scenario_corpus.harness import compute_fixture_sha256, render_settings, semantic_runtime_projection
 from tests.fixtures.dag_scenario_corpus.loader import (
     DEFAULT_MANIFEST_PATH,
@@ -73,18 +85,6 @@ from tests.fixtures.dag_scenario_corpus.schema import (
     SummaryRunExpectation,
     Workflow,
 )
-
-from elspeth.config_loading import load_settings_from_yaml_string
-from elspeth.contracts import Determinism, PipelineRow, PluginSchema, RunStatus
-from elspeth.contracts.schema_contract import FieldContract, SchemaContract
-from elspeth.core.dag import ExecutionGraph
-from elspeth.engine.orchestrator import landscape_registration
-from elspeth.engine.orchestrator.preflight import (
-    assemble_and_validate_pipeline_config,
-    execution_sinks_for_runtime,
-)
-from elspeth.plugins.infrastructure import manager as manager_module
-from elspeth.plugins.infrastructure.runtime_factory import instantiate_plugins_from_config
 
 EXPECTED_DIMENSION_VALUES = (
     "config",
@@ -1085,7 +1085,54 @@ EXPECTED_EVIDENCE_REGISTRY_SHA256 = "ce864e47072455449fc0498e7f0d5e39bf7f0fe25dd
 # c26a3149... -> 863c15c9..., measured by the production harness. Putting those
 # three values back reproduces the previous manifest byte for byte. Captured
 # from this file's parity failure (previous pin 92ac778a...).
-EXPECTED_CASE_REGISTRY_SHA256 = "ec0dd128406df5e9cbfc3b8ed87bce91ec2e56c64acfcc496f24ea96a19266cc"
+# CSV composer failure-route guidance: its source hash moves in fifteen audit
+# material strings and in the reopen-resume full-history projection. The
+# production harness reproduced the old pin with the old source hash and the
+# new pin with the new source hash.
+# CSV interpretation-review guidance: the same fifteen strings and the
+# reopen-resume projection move again with the new source hash. Captured
+# from this file's parity failure (previous pin ee38d6a7...).
+# Composer hints as owned types (0.8.21): the CSV source hash moves in the
+# same fifteen strings and the value_transform hash in three; the
+# reopen-resume projection (271723c6... -> e6aa920f...) was measured by the
+# production harness first, then this pin was captured from this file's
+# parity failure on that manifest (previous pin c6db9aca...).
+# 0.8.21 records audit-export-v4 and default_limiter_wait_seconds=null.
+# Restoring v3 and omitting that field reproduces all fourteen prior exact
+# settings hashes and the checkpoint history (e6aa920f... -> c3b61d32...).
+# All fifteen frozen runtime projections match their original bytes.
+# Typed composer hints changed six plugin source hashes across 39 node
+# records. The production harness measured the new reopen-resume history
+# (c3b61d32... -> ff0747a9...). Restoring those source hashes reproduces
+# the previous history and every exact run projection.
+# The CSV source digest appears in 15 node records and in the full history
+# of checkpoint-deterministic-resume. The recorded transform reason changes
+# four terminal error hashes. Restoring those four yields the prior registry.
+# Resume keeps each output's configured mode (0.8.21): the JSON sink source
+# digest moves in 15 node records and in the reopen-resume full-history
+# projection (fbe295fc... -> 2d9412da...). Captured from this file's parity
+# failure (previous pin ef409ba0...).
+# One stream per output (2026-12-23): 14 stream records lose their role and are
+# keyed "|stream", and the JSON sink source digest moves in its node records.
+# The full history of the reopen-resume case (2d9412da... -> e354cd08...) was
+# compared record by record with the previous tree: those are its only
+# differences. Previous registry pin 0e65357a...
+# The json_explode source digest appears once, in json-explode-parent-child.
+# The JSON sink source digest moves again (2026-12-24): an output that gives no
+# answer is asked again. It is the only difference in the full history of the
+# reopen-resume case (e354cd08... -> c40ca56f...). Previous registry pin 1d7fea41...
+# JSON source hint names snapshot_for_resume: its source digest moves in the one
+# node record of json-explode-parent-child. Putting the old digest back
+# reproduces the previous pin (00a50bb6...).
+# Sinks declare their write target: the JSON sink source digest moves in the
+# same node records and in the reopen-resume full-history projection
+# (c40ca56f... -> 65776884..., measured by the production harness). Putting
+# both back reproduces the previous pin (010f7661...).
+# Sinks work out that target when the graph asks for it: the JSON sink source
+# digest moves in the same node records and in the reopen-resume full-history
+# projection (65776884... -> 94c5f274..., measured by the production harness).
+# Nothing else in the registry changes. Previous registry pin 8bf279f3...
+EXPECTED_CASE_REGISTRY_SHA256 = "081ac6470d83f7cbe829438a084907c8e1110894801419944a755b79117e51aa"
 B2_COALESCE_POSITIVE_CASE_IDS = (
     "require-all-union",
     "require-all-nested",

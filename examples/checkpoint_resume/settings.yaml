@@ -70,9 +70,12 @@ sinks:
 landscape:
   url: sqlite:///examples/checkpoint_resume/runs/audit.db
 
-# Checkpoint every 5 rows for demonstration purposes.
-# In production, use every_row for critical pipelines or
-# every_n with a higher interval for performance.
+payload_store:
+  base_path: examples/checkpoint_resume/runs/payloads
+
+# A checkpoint is due every 5 finished rows, at most one for each output write.
+# The frequency does not decide which rows a resume repeats: finished rows are
+# recorded with the write itself.
 checkpoint:
   enabled: true
   frequency: every_n

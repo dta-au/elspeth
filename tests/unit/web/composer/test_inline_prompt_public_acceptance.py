@@ -9,11 +9,13 @@ from pathlib import Path
 import pytest
 from sqlalchemy import select
 
-from elspeth.web.composer.tools import _execute_set_pipeline, build_set_pipeline_candidate, execute_tool
+from elspeth.web.composer.tools import build_set_pipeline_candidate
 from elspeth.web.composer.tools.schema_contract import canonical_set_pipeline_schema
 from elspeth.web.coordination.sqlite_authority import SQLiteLocalSessionOperationAuthority
 from elspeth.web.sessions.models import blobs_table
+from tests.helpers.composer_tool_calls import call_declared_tool
 from tests.helpers.session_fences import fenced_operation_context
+from tests.helpers.tool_calls import execute_tool
 from tests.unit.web.composer.test_prompt_patch_reviews import _approved_state
 from tests.unit.web.composer.test_set_pipeline_candidate import (
     _empty_state,
@@ -77,7 +79,8 @@ def test_mixed_prompt_resend_reuses_prompt_row_on_public_base(tmp_path: Path) ->
     ids = []
     for _ in range(2):
         with fenced_operation_context(engine, session_id) as operation:
-            result = _execute_set_pipeline(
+            result = call_declared_tool(
+                "set_pipeline",
                 args,
                 _empty_state(),
                 replace(
@@ -143,7 +146,7 @@ def test_narrow_and_splice_public_writes_refuse_long_prompt(tmp_path: Path, door
             "target": {"kind": "node_option", "node_id": "code_themes", "option": "prompt_template"},
             "expected_sha256": sha256(before.encode()).hexdigest(),
             "expected_state_id": "state-1",
-            "edits": [{"old": "Classify", "replacement": text}],
+            "edits": [{"old": "Classify", "replacement": text, "replace_all": False}],
         }
         kwargs = {"current_state_id": "state-1"}
     else:

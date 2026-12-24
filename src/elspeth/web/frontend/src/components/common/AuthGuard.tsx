@@ -1,6 +1,8 @@
-import { useEffect, type ReactNode } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import { useAuth } from "../../hooks/useAuth";
 import { LoginPage } from "../auth/LoginPage";
+import { SignInUnconfirmed } from "../auth/SignInUnconfirmed";
+import { captureVerificationLink, useEmailVerificationStore } from "../../stores/emailVerificationStore";
 import { isAuthCallbackHash, isNavigationDestination, POST_LOGIN_REDIRECT_KEY } from "../../utils/hashRoutes";
 
 interface AuthGuardProps {
@@ -10,8 +12,11 @@ interface AuthGuardProps {
 /**
  * Auth gate component. Renders at the top of the component tree.
  * - Shows a loading spinner while checking stored credentials.
+ * - Says so, with a retry, if the server could not check a stored sign-in.
  * - Renders LoginPage if the user is not authenticated.
  * - Renders children if authenticated.
+ * - Sends an emailed verification link, whoever is signed in; it changes no
+ *   sign-in, and LoginPage or the app says what became of it.
  *
  * Navigation destinations survive authentication through sessionStorage.
  *
@@ -33,7 +38,12 @@ interface AuthGuardProps {
  *   their normal ownership checks still decide whether access is allowed.
  */
 export function AuthGuard({ children }: AuthGuardProps) {
-  const { isAuthenticated, isLoading } = useAuth();
+  useState(captureVerificationLink);
+  const { isAuthenticated, isLoading, signInUnconfirmed } = useAuth();
+
+  useEffect(() => {
+    void useEmailVerificationStore.getState().send();
+  }, []);
 
   // Preserve shared and private session destinations through authentication.
   // Restoring a private destination still goes through the owner's normal
@@ -101,6 +111,10 @@ export function AuthGuard({ children }: AuthGuardProps) {
         <span className="spinner spinner-page" aria-hidden="true" />
       </div>
     );
+  }
+
+  if (signInUnconfirmed) {
+    return <SignInUnconfirmed />;
   }
 
   if (!isAuthenticated) {

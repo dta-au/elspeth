@@ -9,10 +9,10 @@ from unittest.mock import AsyncMock, patch
 import pytest
 
 from elspeth.contracts.composer_llm_audit import ComposerLLMCall, ComposerLLMCallStatus
-from elspeth.contracts.errors import AuditIntegrityError
-from elspeth.contracts.prompt_guard import PromptGuardContentPart, PromptGuardToolArgumentParts
+from elspeth.contracts.prompt_guard import DetachedPromptGuardEvidence
 from elspeth.web.composer import provider_gateway
 from elspeth.web.composer import tool_batch as tool_batch_module
+from elspeth.web.composer._compose_loop_carriers import UnusableModelResponse
 from elspeth.web.composer.advisor_checkpoint import AdvisorCheckpointVerdict
 from elspeth.web.composer.advisor_decision import AdvisorBlockCause, AdvisorGateBlocked
 from elspeth.web.composer.protocol import ComposerConvergenceError
@@ -121,11 +121,11 @@ def test_tool_batch_admission_still_rejects_malformed_real_litellm_tool_calls(
     Admitting ``__getattr__``-resolved fields widened the *mechanism* the
     guard accepts, never the *values*: a missing field, a non-``str`` ID, a
     blank/oversized ID, a wrong-typed function envelope and non-``str``
-    name/arguments are each still a hard ``AuditIntegrityError``, proven
+    name/arguments are each still refused as ``UnusableModelResponse``, proven
     here against genuine ``ChatCompletionMessageToolCall`` instances rather
     than fakes.
     """
-    with pytest.raises(AuditIntegrityError, match=expected_message):
+    with pytest.raises(UnusableModelResponse, match=expected_message):
         tool_batch_module._admit_tool_batch((_real_litellm_tool_call(**kwargs),))
 
 
@@ -219,17 +219,17 @@ async def test_over_cap_identity_violation_precedes_cap_telemetry_and_dispatch(
     ) == (
         provider_gateway._MalformedLLMResponseError,
         f"LLM tool batch failed admission: {expected_message}",
-        AuditIntegrityError,
+        UnusableModelResponse,
         expected_message,
         0,
         [],
     )
     attached_calls = caught.__dict__.get("llm_calls")
     assert type(attached_calls) is tuple
-    assert len(attached_calls) == 1
-    assert type(attached_calls[0]) is ComposerLLMCall
-    assert attached_calls[0].status is ComposerLLMCallStatus.MALFORMED_RESPONSE
-    assert attached_calls[0].error_message == "malformed_response"
+    # The first response and the two bounded re-requests.
+    assert [type(call) for call in attached_calls] == [ComposerLLMCall] * 3
+    assert {call.status for call in attached_calls} == {ComposerLLMCallStatus.MALFORMED_RESPONSE}
+    assert {call.error_message for call in attached_calls} == {"malformed_response"}
 
 
 @pytest.mark.asyncio
@@ -350,9 +350,7 @@ async def test_bonus_over_cap_raises_shared_cap_error_before_bonus_dispatch(
         *,
         provider_custody: object | None = None,
         credential_state: object | None = None,
-        prompt_guard_trusted_message_indexes: frozenset[int] = frozenset(),
-        prompt_guard_content_parts: tuple[tuple[PromptGuardContentPart, ...] | None, ...] | None = None,
-        prompt_guard_tool_argument_parts: tuple[tuple[PromptGuardToolArgumentParts, ...] | None, ...] | None = None,
+        prompt_guard_evidence: DetachedPromptGuardEvidence,
     ) -> Any:
         return provider_gateway._admit_composer_llm_completion(next(responses))
 
@@ -405,9 +403,7 @@ async def test_bonus_exactly_at_cap_keeps_generic_composition_exhaustion(
         *,
         provider_custody: object | None = None,
         credential_state: object | None = None,
-        prompt_guard_trusted_message_indexes: frozenset[int] = frozenset(),
-        prompt_guard_content_parts: tuple[tuple[PromptGuardContentPart, ...] | None, ...] | None = None,
-        prompt_guard_tool_argument_parts: tuple[tuple[PromptGuardToolArgumentParts, ...] | None, ...] | None = None,
+        prompt_guard_evidence: DetachedPromptGuardEvidence,
     ) -> Any:
         return provider_gateway._admit_composer_llm_completion(next(responses))
 

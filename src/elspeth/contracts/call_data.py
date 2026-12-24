@@ -35,8 +35,22 @@ from types import MappingProxyType
 from typing import Any, Literal, Protocol, cast, get_args, runtime_checkable
 
 from elspeth.contracts.composer_llm_audit import ComposerLLMProviderCostSource
+from elspeth.contracts.errors import AuditIntegrityError, LimiterWaitExceeded, LimiterWaitInterrupted
 from elspeth.contracts.freeze import deep_freeze, deep_thaw, freeze_fields, require_int
-from elspeth.contracts.http_policy import HTTP_FAILURE_CODES, HTTPFailureCode
+from elspeth.contracts.http_header_values import InvalidHTTPHeaderValue
+from elspeth.contracts.http_policy import HTTP_FAILURE_CODES, DNSFailureKind, HTTPFailureCode, SSRFRefusalKind
+from elspeth.contracts.malformed_response import (
+    CAUSE_TOKEN,
+    HTTP_BODY_POLICY_CODES,
+    MalformedResponseError,
+    MalformedResponseReason,
+    ResponseReason,
+    ResponseRefusedError,
+    ResponseRefusedReason,
+    ServiceReportedFailureError,
+    ServiceReportedFailureReason,
+    response_error_type,
+)
 from elspeth.contracts.payload_store import IntegrityError
 from elspeth.contracts.token_usage import TokenUsage
 
@@ -274,6 +288,13 @@ LLMErrorCategory = Literal[
 ]
 
 
+def _checked_limiter_refusal(payload: CallPayload) -> LimiterWaitExceeded:
+    try:
+        return LimiterWaitExceeded.from_audit_dict(payload.to_dict())
+    except AuditIntegrityError as exc:
+        raise ValueError("Invalid limiter refusal evidence") from exc
+
+
 @dataclass(frozen=True, slots=True)
 class LLMCallError:
     """Audit record for an LLM API error."""
@@ -285,6 +306,10 @@ class LLMCallError:
     provider_cost: float | None = None
     provider_cost_source: ComposerLLMProviderCostSource = "not_available"
     category: LLMErrorCategory | None = None
+    service: str | None = None
+    refusal_category: str | None = None
+    wait_budget_seconds: float | None = None
+    request_sent: bool | None = None
 
     def __post_init__(self) -> None:
         _require_non_empty_str(self.type, "LLMCallError.type")
@@ -294,6 +319,66 @@ class LLMCallError:
         _require_llm_pricing(self.pricing_model, self.provider_cost, self.provider_cost_source)
         if self.category is not None and self.category not in get_args(LLMErrorCategory):
             raise ValueError(f"LLMCallError.category is not recognized: {self.category!r}")
+        if self.type == InvalidHTTPHeaderValue.__name__:
+            if (
+                self.message != InvalidHTTPHeaderValue.message
+                or self.request_sent is not False
+                or self.retryable
+                or self.category != "client"
+                or self.service is not None
+                or self.refusal_category is not None
+                or self.wait_budget_seconds is not None
+                or self.pricing_model is not None
+                or self.provider_cost is not None
+            ):
+                raise ValueError("Invalid LLM header refusal evidence")
+            return
+        if self.type == "InterruptedError" and self.request_sent is False:
+            if (
+                self.message != LimiterWaitInterrupted.message
+                or self.retryable
+                or self.category is not None
+                or self.service is not None
+                or self.refusal_category is not None
+                or self.wait_budget_seconds is not None
+                or self.pricing_model is not None
+                or self.provider_cost is not None
+            ):
+                raise ValueError("Invalid LLM limiter interruption evidence")
+            return
+        if self.type == LimiterWaitExceeded.__name__ or any(
+            value is not None for value in (self.service, self.refusal_category, self.wait_budget_seconds, self.request_sent)
+        ):
+            self.to_limiter_refusal()
+
+    @classmethod
+    def invalid_header(cls) -> LLMCallError:
+        return cls(
+            type=InvalidHTTPHeaderValue.__name__,
+            message=InvalidHTTPHeaderValue.message,
+            category="client",
+            retryable=False,
+            request_sent=False,
+        )
+
+    @classmethod
+    def interrupted_before_send(cls) -> LLMCallError:
+        return cls(type="InterruptedError", message=LimiterWaitInterrupted.message, retryable=False, request_sent=False)
+
+    @classmethod
+    def from_limiter_refusal(cls, exc: LimiterWaitExceeded) -> LLMCallError:
+        return cls(
+            type=type(exc).__name__,
+            message=str(exc),
+            retryable=False,
+            service=exc.service,
+            refusal_category=exc.refusal_category,
+            wait_budget_seconds=exc.wait_budget_seconds,
+            request_sent=exc.request_sent,
+        )
+
+    def to_limiter_refusal(self) -> LimiterWaitExceeded:
+        return _checked_limiter_refusal(self)
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize to audit-trail dict.
@@ -308,6 +393,16 @@ class LLMCallError:
             "provider_cost": self.provider_cost,
             "provider_cost_source": self.provider_cost_source,
             **({"category": self.category} if self.category is not None else {}),
+            **(
+                {
+                    "service": self.service,
+                    "refusal_category": self.refusal_category,
+                    "wait_budget_seconds": self.wait_budget_seconds,
+                }
+                if self.refusal_category is not None
+                else {}
+            ),
+            **({"request_sent": self.request_sent} if self.request_sent is not None else {}),
         }
 
 
@@ -651,7 +746,7 @@ class HTTPDecodedBodyEvidence:
             raise TypeError("HTTPDecodedBodyEvidence.complete must be bool")
         if self.complete and self.incomplete_reason is not None:
             raise ValueError("Complete decoded evidence cannot have an incomplete reason")
-        if not self.complete and self.incomplete_reason not in HTTP_FAILURE_CODES:
+        if not self.complete and (self.incomplete_reason not in HTTP_FAILURE_CODES or self.incomplete_reason == "limiter_wait_exceeded"):
             raise ValueError("Incomplete decoded evidence requires a closed reason")
         try:
             decoded = base64.b64decode(self.body_b64, validate=True)
@@ -726,17 +821,30 @@ class HTTPCallResponse:
 
 @dataclass(frozen=True, slots=True)
 class HTTPRedirectReplayHop:
-    """A recorded redirect's complete request and response audit payloads."""
+    """A redirect request with its response, or the failure which ended the chain."""
 
     request: HTTPCallRequest
-    response: HTTPCallResponse
+    response: HTTPCallResponse | None = None
+    error: HTTPCallError | None = None
 
     def __post_init__(self) -> None:
-        if not isinstance(self.request, HTTPCallRequest) or not isinstance(self.response, HTTPCallResponse):
-            raise TypeError("HTTPRedirectReplayHop requires HTTP call payloads")
+        if not isinstance(self.request, HTTPCallRequest):
+            raise TypeError("HTTPRedirectReplayHop requires an HTTP request")
+        if self.response is None and isinstance(self.error, HTTPCallError):
+            if self.error.refused_body_size is None and (self.error.status_code is not None or self.error.reason is not None):
+                raise ValueError("HTTPRedirectReplayHop failure cannot describe a response")
+        elif self.error is not None or not isinstance(self.response, HTTPCallResponse):
+            raise TypeError("HTTPRedirectReplayHop requires exactly one HTTP response or failure")
 
     def to_dict(self) -> dict[str, Any]:
+        if self.error is not None:
+            return {"request": self.request.to_dict(), "error": self.error.to_dict()}
+        assert self.response is not None
         return {"request": self.request.to_dict(), "response": self.response.to_dict()}
+
+
+_URL_REFUSAL_KINDS = frozenset((*get_args(SSRFRefusalKind), *get_args(DNSFailureKind)))
+_CLASSIFIED_HTTP_ERRORS = frozenset((MalformedResponseError.__name__, ResponseRefusedError.__name__, ServiceReportedFailureError.__name__))
 
 
 @dataclass(frozen=True, slots=True)
@@ -745,6 +853,9 @@ class HTTPCallError:
 
     Network errors (timeout, connection refused) omit ``status_code``.
     HTTP errors (4xx/5xx) include ``status_code``.
+    A refused redirect target includes ``url_refusal``, the check which refused it.
+    A body refused while it was read includes ``refused_body_size``, the bytes counted
+    until then, and ``body_limit`` if it exceeded a size limit.
     """
 
     type: str
@@ -753,21 +864,107 @@ class HTTPCallError:
     refusal_category: str | None = None
     wait_budget_seconds: float | None = None
     request_sent: bool | None = None
+    reason: ResponseReason | None = None
+    cause: str | None = None
+    service: str | None = None
+    url_refusal: SSRFRefusalKind | DNSFailureKind | None = None
+    refused_body_size: int | None = None
+    body_limit: int | None = None
 
     def __post_init__(self) -> None:
         _require_non_empty_str(self.type, "HTTPCallError.type")
         _require_non_empty_str(self.message, "HTTPCallError.message")
         _require_http_status_code(self.status_code, "status_code", optional=True)
-        if self.request_sent is True and self.refusal_category is None and self.wait_budget_seconds is None:
-            return
-        if (self.refusal_category is not None or self.wait_budget_seconds is not None or self.request_sent is not None) and (
-            self.refusal_category != "rate_limiter"
-            or self.wait_budget_seconds is None
-            or not math.isfinite(self.wait_budget_seconds)
-            or self.wait_budget_seconds <= 0
-            or self.request_sent is not False
+        if self.type == "HTTPPolicyError" and self.message not in HTTP_FAILURE_CODES:
+            raise ValueError("HTTP policy error requires a closed failure code")
+        # The transport carrier is never the audit classification. A response
+        # failure identifies its owner even when no downstream parser ran.
+        if (
+            self.type == "HTTPResponseBodyRefused"
+            or (self.type == "HTTPPolicyError" and self.message in HTTP_BODY_POLICY_CODES.values())
+            or (self.type in _CLASSIFIED_HTTP_ERRORS and (self.reason is None or self.reason is MalformedResponseReason.CLASSIFIER_FAILED))
         ):
-            raise ValueError("invalid HTTP limiter refusal evidence")
+            raise ValueError("HTTP response failure requires a classified reason")
+        if (
+            self.reason is not None
+            and self.reason is not MalformedResponseReason.CLASSIFIER_FAILED
+            and self.type != response_error_type(self.reason)
+        ):
+            raise ValueError("invalid HTTP response classification")
+        if self.cause is not None and (
+            not isinstance(self.reason, ServiceReportedFailureReason)
+            or type(self.cause) is not str
+            or CAUSE_TOKEN.fullmatch(self.cause) is None
+        ):
+            raise ValueError("invalid HTTP service cause")
+        if self.url_refusal is not None and self.url_refusal not in _URL_REFUSAL_KINDS:
+            raise ValueError("invalid HTTP URL refusal")
+        require_int(self.refused_body_size, "refused_body_size", optional=True, min_value=0)
+        require_int(self.body_limit, "body_limit", optional=True, min_value=1)
+        if self.refused_body_size is None:
+            if self.body_limit is not None:
+                raise ValueError("invalid HTTP body limit")
+        elif (
+            self.status_code is None
+            or self.reason not in HTTP_BODY_POLICY_CODES
+            or (self.body_limit is None) is (self.reason is ResponseRefusedReason.SIZE_LIMIT)
+            or (self.body_limit is not None and self.refused_body_size <= self.body_limit)
+        ):
+            raise ValueError("invalid HTTP body refusal")
+        if self.type == "InterruptedError" and self.request_sent is False:
+            if (
+                self.message != LimiterWaitInterrupted.message
+                or self.service is not None
+                or self.refusal_category is not None
+                or self.wait_budget_seconds is not None
+                or self.status_code is not None
+                or self.reason is not None
+            ):
+                raise ValueError("Invalid HTTP limiter interruption evidence")
+            return
+        if self.type == InvalidHTTPHeaderValue.code:
+            if (
+                self.message != InvalidHTTPHeaderValue.message
+                or self.request_sent is not False
+                or self.status_code is not None
+                or self.service is not None
+                or self.reason is not None
+                or self.refusal_category is not None
+                or self.wait_budget_seconds is not None
+            ):
+                raise ValueError("Invalid HTTP header refusal evidence")
+            return
+        if (
+            self.type == LimiterWaitExceeded.__name__
+            or (self.type == "HTTPPolicyError" and self.message == "limiter_wait_exceeded")
+            or self.refusal_category is not None
+            or self.wait_budget_seconds is not None
+            or self.service is not None
+            or (self.request_sent is not None and self.request_sent is not True)
+        ):
+            self.to_limiter_refusal()
+
+    @classmethod
+    def invalid_header(cls) -> HTTPCallError:
+        return cls(type=InvalidHTTPHeaderValue.code, message=InvalidHTTPHeaderValue.message, request_sent=False)
+
+    @classmethod
+    def interrupted_before_send(cls) -> HTTPCallError:
+        return cls(type="InterruptedError", message=LimiterWaitInterrupted.message, request_sent=False)
+
+    @classmethod
+    def from_limiter_refusal(cls, exc: LimiterWaitExceeded) -> HTTPCallError:
+        return cls(
+            type=type(exc).__name__,
+            message=str(exc),
+            service=exc.service,
+            refusal_category=exc.refusal_category,
+            wait_budget_seconds=exc.wait_budget_seconds,
+            request_sent=exc.request_sent,
+        )
+
+    def to_limiter_refusal(self) -> LimiterWaitExceeded:
+        return _checked_limiter_refusal(self)
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize to audit-trail dict.
@@ -780,10 +977,20 @@ class HTTPCallError:
         }
         if self.status_code is not None:
             d["status_code"] = self.status_code
+        if self.reason is not None:
+            d["reason"] = self.reason.value
+        if self.cause is not None:
+            d["cause"] = self.cause
+        if self.url_refusal is not None:
+            d["url_refusal"] = self.url_refusal
+        if self.refused_body_size is not None:
+            d["refused_body_size"] = self.refused_body_size
+        if self.body_limit is not None:
+            d["body_limit"] = self.body_limit
         if self.refusal_category is not None:
+            d["service"] = self.service
             d["refusal_category"] = self.refusal_category
             d["wait_budget_seconds"] = self.wait_budget_seconds
+        if self.request_sent is not None:
             d["request_sent"] = self.request_sent
-        elif self.request_sent is True:
-            d["request_sent"] = True
         return d

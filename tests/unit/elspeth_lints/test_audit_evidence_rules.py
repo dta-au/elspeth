@@ -1379,7 +1379,6 @@ def test_gve_attribution_syntax_errors_surface_as_parse_error_findings(tmp_path:
     exit_code = _run_check(
         argparse.Namespace(
             rules="audit_evidence.gve_attribution",
-            rule_set="static",
             format="json",
             root=tmp_path,
             repo_root=None,

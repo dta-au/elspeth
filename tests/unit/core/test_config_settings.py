@@ -231,6 +231,13 @@ class TestSinkSettings:
         assert sink.options == {}
 
 
+@pytest.fixture
+def _isolated_export_paths(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Export settings inspect permissions on existing paths relative to the working directory."""
+    monkeypatch.chdir(tmp_path)
+
+
+@pytest.mark.usefixtures("_isolated_export_paths")
 class TestLandscapeExportSettings:
     """LandscapeExportSettings for audit trail export configuration."""
 
@@ -243,9 +250,9 @@ class TestLandscapeExportSettings:
         assert settings.export.enabled is False
         assert settings.export.format == "csv"
         assert settings.export.sign is False
-        assert settings.export.serialization_version == "audit-export-v3"
+        assert settings.export.serialization_version == "audit-export-v4"
 
-    @pytest.mark.parametrize("version", ["audit-export-v2", "audit-export-v4"])
+    @pytest.mark.parametrize("version", ["audit-export-v2", "audit-export-v3", "audit-export-v5"])
     def test_landscape_export_rejects_unsupported_serialization(self, version: str) -> None:
         from elspeth.core.config import LandscapeExportSettings
 
@@ -255,8 +262,8 @@ class TestLandscapeExportSettings:
     def test_landscape_export_accepts_current_serialization(self) -> None:
         from elspeth.core.config import LandscapeExportSettings
 
-        settings = LandscapeExportSettings(serialization_version="audit-export-v3")
-        assert settings.serialization_version == "audit-export-v3"
+        settings = LandscapeExportSettings(serialization_version="audit-export-v4")
+        assert settings.serialization_version == "audit-export-v4"
 
     def test_landscape_export_config_with_sink(self) -> None:
         """Export config should accept sink reference."""
@@ -428,6 +435,7 @@ class TestConcurrencySettings:
             ConcurrencySettings(max_workers=-1)
 
 
+@pytest.mark.usefixtures("_isolated_export_paths")
 class TestExportSinkValidation:
     """Validation that export.sink references a defined sink."""
 

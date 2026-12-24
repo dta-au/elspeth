@@ -5,8 +5,11 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import secrets
 import sqlite3
+import subprocess
+import sys
 import time
 import urllib.error
 import urllib.request
@@ -18,12 +21,51 @@ from scripts.composer_acceptance.artifacts import current_artifacts
 from scripts.composer_acceptance.checks import check_case
 from scripts.composer_acceptance.serve import fingerprint
 
+NO_PROVIDER_CALL = "no provider call was recorded for this case (provider_calls 0)"
+# The CLI reads these before --data-dir; removed so bootstrap-admin reaches the isolated store the service uses.
+STORE_URL_VARIABLES = ("ELSPETH_WEB__SESSION_DB_URL", "ELSPETH_WEB__LANDSCAPE_URL")
+
+
+def bootstrap_command(admin_username: str, data_dir: str) -> list[str]:
+    """The product CLI call that makes ``admin_username`` the isolated store's administrator.
+
+    ``--no-dotenv`` keeps a ``.env`` found from the working directory from putting a store URL back after
+    ``STORE_URL_VARIABLES`` are removed; the CLI would prefer it to ``--data-dir``.
+    """
+    return [
+        sys.executable,
+        "-m",
+        "elspeth.cli",
+        "--no-dotenv",
+        "composer",
+        "users",
+        "bootstrap-admin",
+        "local",
+        admin_username,
+        "--note",
+        "Composer acceptance battery: isolated store",
+        "--data-dir",
+        data_dir,
+    ]
+
 
 class ApiError(RuntimeError):
-    def __init__(self, status: int, body: str):
+    def __init__(self, status: int, body: str, path: str = ""):
         super().__init__(f"HTTP {status}")
         self.status = status
         self.body = body
+        self.path = path
+
+
+def auth_refused(exc: ApiError) -> dict[str, Any] | None:
+    """The failed result for an authentication refusal before any provider call, or None for any other error."""
+    if exc.status not in (401, 403):
+        return None
+    return {
+        "status": "failed",
+        "provider_calls": 0,
+        "failures": [f"auth refused before the first provider call: HTTP {exc.status} at {exc.path}"],
+    }
 
 
 class ApiClient:
@@ -51,7 +93,7 @@ class ApiClient:
                     raise ValueError("HTTP response body is not bytes")
                 return content
         except urllib.error.HTTPError as exc:
-            raise ApiError(exc.code, exc.read().decode()) from None
+            raise ApiError(exc.code, exc.read().decode(), path) from None
 
     def json(self, path: str, body: dict[str, Any] | None = None) -> Any:
         return json.loads(self.raw(path, body))
@@ -61,15 +103,45 @@ def save(path: Path, value: Any) -> None:
     path.write_text(json.dumps(value, indent=2) + "\n")
 
 
-def authenticate(api: ApiClient, output: Path) -> None:
+def save_private(path: Path, value: Any) -> None:
+    with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as stream:
+        stream.write(json.dumps(value, indent=2) + "\n")
+
+
+def authenticate(api: ApiClient, output: Path, config: dict[str, Any]) -> None:
+    """Log in as the battery account; on a fresh output directory, first create it and grant it the workload role.
+
+    An administrator never holds a workload role, so a second local account is made the isolated store's
+    administrator by the product CLI, only to grant the battery account its "user" role. Credentials are saved
+    only after the grant succeeds; a failed attempt saves nothing and needs a fresh output directory.
+    """
     credentials_path = output / "local-account.json"
     if credentials_path.exists():
         credentials = json.loads(credentials_path.read_text())
-    else:
-        credentials = {"username": "battery_" + secrets.token_hex(6), "password": secrets.token_urlsafe(32)}
-        api.json("/api/auth/register", {**credentials, "display_name": "Synthetic acceptance battery"})
-        save(credentials_path, credentials)
-        credentials_path.chmod(0o600)
+        api.token = api.json("/api/auth/login", credentials)["access_token"]
+        return
+    credentials = {"username": "battery_" + secrets.token_hex(6), "password": secrets.token_urlsafe(32)}
+    admin = {"username": "battery_admin_" + secrets.token_hex(6), "password": secrets.token_urlsafe(32)}
+    registered = api.json("/api/auth/register", {**credentials, "display_name": "Synthetic acceptance battery"})
+    api.json("/api/auth/register", {**admin, "display_name": "Synthetic acceptance battery administrator"})
+    bootstrap = subprocess.run(
+        bootstrap_command(admin["username"], config["data_dir"]),
+        env={name: value for name, value in os.environ.items() if name not in STORE_URL_VARIABLES},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if bootstrap.returncode != 0:
+        raise RuntimeError(
+            f"bootstrap-admin exited {bootstrap.returncode}; use a fresh output directory. stderr: {bootstrap.stderr.strip()}"
+        )
+    admin_token = api.json("/api/auth/login", admin)["access_token"]
+    api.token = registered["access_token"]
+    identity_id = api.json("/api/auth/me")["user_id"]
+    api.token = admin_token
+    api.json("/api/auth/admin/roles", {"identity_id": identity_id, "role": "user", "note": "Composer acceptance battery"})
+    save_private(credentials_path, credentials)
+    save_private(output / "local-admin.json", admin)
     api.token = api.json("/api/auth/login", credentials)["access_token"]
 
 
@@ -212,8 +284,8 @@ def assert_frozen(output: Path) -> str:
     return str(current["content_sha256"])
 
 
-def capture_session_audit(output: Path, session_id: str, out: Path) -> None:
-    """Read private test session audit through a consistent SQLite backup."""
+def capture_session_audit(output: Path, session_id: str, out: Path) -> int:
+    """Read private test session audit through a consistent SQLite backup; return the session's provider call count."""
     source_path = output / "data" / "sessions.db"
     snapshot_path = out / "sessions-snapshot.db"
     with sqlite3.connect(f"file:{source_path}?mode=ro", uri=True) as source, sqlite3.connect(snapshot_path) as snapshot:
@@ -236,6 +308,7 @@ def capture_session_audit(output: Path, session_id: str, out: Path) -> None:
                 )
     save(out / "provider-audit.json", calls)
     save(out / "tool-audit.json", tools)
+    return len(calls)
 
 
 def runtime_evidence(output: Path, out: Path, scenario: dict[str, Any], state: dict[str, Any], run: dict[str, Any]) -> dict[str, Any]:
@@ -348,38 +421,51 @@ def run_case(
         if checkpoint["status"] in {"passed", "failed", "runtime_failed", "harness_error", "budget_stopped"}:
             return checkpoint
     else:
-        session = api.json("/api/sessions", {"title": "acceptance/" + scenario["id"]})
-        save(out / "session.json", session)
-        checkpoint = {
-            "session_id": session["id"],
-            "next_turn": 0,
-            "user_turns": 0,
-            "repair_turns": 0,
-            "preview_requested": False,
-            "status": "created",
-        }
-        prefix = "/api/sessions/" + session["id"]
-        for index, blob in enumerate(scenario["inputs"]):
-            uploaded = api.json(
-                prefix + "/blobs/inline",
-                {
-                    "filename": blob["filename"],
-                    "mime_type": blob["media_type"],
-                    "content": blob["content"],
-                },
-            )
-            save(out / f"input-{index}.json", uploaded)
+        try:
+            session = api.json("/api/sessions", {"title": "acceptance/" + scenario["id"]})
+            save(out / "session.json", session)
+            checkpoint = {
+                "session_id": session["id"],
+                "next_turn": 0,
+                "user_turns": 0,
+                "repair_turns": 0,
+                "preview_requested": False,
+                "status": "created",
+            }
+            prefix = "/api/sessions/" + session["id"]
+            for index, blob in enumerate(scenario["inputs"]):
+                uploaded = api.json(
+                    prefix + "/blobs/inline",
+                    {
+                        "filename": blob["filename"],
+                        "mime_type": blob["media_type"],
+                        "content": blob["content"],
+                    },
+                )
+                save(out / f"input-{index}.json", uploaded)
+        except ApiError as exc:
+            refused = auth_refused(exc)
+            if refused is None:
+                raise
+            save(out / "http-error.json", {"status": exc.status, "body": exc.body, "path": exc.path})
+            save(checkpoint_path, refused)
+            return refused
         save(checkpoint_path, checkpoint)
     prefix = "/api/sessions/" + checkpoint["session_id"]
 
     def publish(status: str, **extra: Any) -> dict[str, Any]:
+        # The audit is read before the checkpoint is saved: a case with no provider call is never saved as anything
+        # but failed, since resume returns a saved terminal status as it is.
+        extra["provider_calls"] = capture_session_audit(output, checkpoint["session_id"], out)
+        if extra["provider_calls"] == 0:
+            status = "failed"
+            extra["failures"] = [*extra.get("failures", []), NO_PROVIDER_CALL]
         if status == "passed":
             extra["source_sha256"] = assert_frozen(output)
             if fixture_path is not None and json.loads(fixture_path.read_text()) != scenario:
                 raise ValueError("Scenario fixture changed during acceptance")
         checkpoint.update(status=status, **extra)
         save(checkpoint_path, checkpoint)
-        capture_session_audit(output, checkpoint["session_id"], out)
         return checkpoint
 
     def send(prompt: str) -> None:
@@ -448,11 +534,13 @@ def run_case(
                 continue
             if not preview_seen:
                 return publish("failed", failures=["No successful preview of the final pipeline state"])
-            publish("execute_requested")
+            if publish("execute_requested")["status"] == "failed":
+                return checkpoint
             execution = api.json(prefix + "/execute", {})
             save(execution_path, execution)
         run_id = execution["run_id"]
-        publish("executing", run_id=run_id)
+        if publish("executing", run_id=run_id)["status"] == "failed":
+            return checkpoint
         deadline = time.monotonic() + 600
         while time.monotonic() < deadline:
             run = api.json("/api/runs/" + run_id)
@@ -528,8 +616,18 @@ def main() -> None:
     if config["base_url"] != args.base_url:
         parser.error("Base URL differs from the isolated service configuration")
     api = ApiClient(args.base_url)
-    authenticate(api, output)
     results = json.loads((output / "results.json").read_text()) if (output / "results.json").exists() else {}
+    try:
+        authenticate(api, output, config)
+    except ApiError as exc:
+        refused = auth_refused(exc)
+        if refused is None:
+            raise
+        for scenario in scenarios:
+            results[scenario["id"]] = refused
+            print(json.dumps({"case": scenario["id"], **refused}), flush=True)
+        save(output / "results.json", results)
+        raise SystemExit(1) from None
     for scenario in scenarios:
         result = run_case(api, scenario, output, set(args.accept_reviewed), paths_by_id[scenario["id"]])
         results[scenario["id"]] = result

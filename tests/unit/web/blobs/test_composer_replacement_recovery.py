@@ -13,6 +13,7 @@ import pytest
 from sqlalchemy import Engine, select, update
 
 from elspeth.contracts.blobs import BlobRecord, BlobReplacementPlan
+from elspeth.contracts.composer_effect_receipts import EffectArgumentsDigest, UserRequest
 from elspeth.contracts.enums import CreationModality
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.session_operation import SessionOperationContext, SessionOperationKind
@@ -23,6 +24,7 @@ from elspeth.web.coordination.contracts import SessionOperationFenceLost
 from elspeth.web.sessions.models import blob_replacement_cleanups_table, blobs_table, chat_messages_table
 from elspeth.web.sessions.protocol import SessionOperationMutationTransaction
 from tests.helpers.session_fences import seed_live_compose_context
+from tests.helpers.stage_entry import require_stage_entry
 from tests.unit.web.blobs import test_service as service_fixtures
 
 blob_service = service_fixtures.blob_service
@@ -70,7 +72,9 @@ async def test_replacement_recovers_acknowledgement_loss_without_restoring_commi
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    old = await blob_service.create_blob(session_id, "replace.csv", b"old", "text/csv", session_operation_context=compose_context)
+    old = await blob_service.create_blob(
+        session_id, "replace.csv", b"old", "text/csv", session_operation_context=compose_context, origin=UserRequest()
+    )
     proposed = _proposed_record(old, db_engine)
     authority = blob_service._session_operation_authority
     original_mutate = authority.mutate
@@ -95,7 +99,8 @@ async def test_replacement_recovers_acknowledgement_loss_without_restoring_commi
                 content=b"new",
                 context=compose_context,
                 max_storage_per_session=1000,
-                accepting_proposal_id=None,
+                origin=UserRequest(),
+                effect_arguments=EffectArgumentsDigest.empty(),
             )
         expected = old
         expected_bytes = b"old"
@@ -107,7 +112,8 @@ async def test_replacement_recovers_acknowledgement_loss_without_restoring_commi
                 content=b"new",
                 context=compose_context,
                 max_storage_per_session=1000,
-                accepting_proposal_id=None,
+                origin=UserRequest(),
+                effect_arguments=EffectArgumentsDigest.empty(),
             )
             == proposed
         )
@@ -133,36 +139,36 @@ async def test_successor_repairs_bytes_but_read_authority_preserves_replacement_
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    old = await blob_service.create_blob(session_id, "replace.csv", b"old", "text/csv", session_operation_context=compose_context)
+    old = await blob_service.create_blob(
+        session_id, "replace.csv", b"old", "text/csv", session_operation_context=compose_context, origin=UserRequest()
+    )
     proposed = _proposed_record(old, db_engine)
     authority = blob_service._session_operation_authority
     driver = BlobReplacementCoordinator(engine=db_engine, data_dir=tmp_path, session_operation_authority=authority)
     original_mutate = authority.mutate
-    stopped = False
 
     class ProcessStopped(BaseException):
         pass
 
     def stop_after_phase[T](context: SessionOperationContext, mutation: Callable[[SessionOperationMutationTransaction], T]) -> T:
-        nonlocal stopped
         result = original_mutate(context, mutation)
         if isinstance(result, BlobReplacementPlan) and result.phase == ("purge_pending" if committed else "swap_pending"):
-            stopped = True
+            entered()
             raise ProcessStopped
         return result
 
     with monkeypatch.context() as faults:
         faults.setattr(authority, "mutate", stop_after_phase)
-        with pytest.raises(ProcessStopped):
+        with require_stage_entry() as entered, pytest.raises(ProcessStopped):
             driver.replace_blob(
                 expected=old,
                 replacement=proposed,
                 content=b"new",
                 context=compose_context,
                 max_storage_per_session=1000,
-                accepting_proposal_id=None,
+                origin=UserRequest(),
+                effect_arguments=EffectArgumentsDigest.empty(),
             )
-    assert stopped
     with db_engine.connect() as connection:
         obligation = connection.execute(select(blob_replacement_cleanups_table)).one()
     temporary = Path(obligation.staging_path).with_name(f".{Path(obligation.staging_path).name}.custody.tmp")
@@ -195,7 +201,9 @@ async def test_recovery_preserves_obligation_and_artifacts_when_evidence_is_malf
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    old = await blob_service.create_blob(session_id, "replace.csv", b"old", "text/csv", session_operation_context=compose_context)
+    old = await blob_service.create_blob(
+        session_id, "replace.csv", b"old", "text/csv", session_operation_context=compose_context, origin=UserRequest()
+    )
     proposed = _proposed_record(old, db_engine)
     authority = blob_service._session_operation_authority
     driver = BlobReplacementCoordinator(engine=db_engine, data_dir=tmp_path, session_operation_authority=authority)
@@ -204,18 +212,20 @@ async def test_recovery_preserves_obligation_and_artifacts_when_evidence_is_malf
         pass
 
     def stop_before_stage(*args, **kwargs) -> None:
+        entered()
         raise ProcessStopped
 
     with monkeypatch.context() as faults:
         faults.setattr(replacement_module, "_atomic_write_blob", stop_before_stage)
-        with pytest.raises(ProcessStopped):
+        with require_stage_entry() as entered, pytest.raises(ProcessStopped):
             driver.replace_blob(
                 expected=old,
                 replacement=proposed,
                 content=b"new",
                 context=compose_context,
                 max_storage_per_session=1000,
-                accepting_proposal_id=None,
+                origin=UserRequest(),
+                effect_arguments=EffectArgumentsDigest.empty(),
             )
     with db_engine.connect() as connection:
         obligation = connection.execute(select(blob_replacement_cleanups_table)).one()
@@ -248,26 +258,30 @@ async def test_authority_loss_before_stage_leaves_old_bytes_for_successor(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    old = await blob_service.create_blob(session_id, "replace.csv", b"old", "text/csv", session_operation_context=compose_context)
+    old = await blob_service.create_blob(
+        session_id, "replace.csv", b"old", "text/csv", session_operation_context=compose_context, origin=UserRequest()
+    )
     proposed = replace(old, content_hash=content_hash(b"new"))
     authority = blob_service._session_operation_authority
     driver = BlobReplacementCoordinator(engine=db_engine, data_dir=tmp_path, session_operation_authority=authority)
     original_write = replacement_module._atomic_write_blob
 
     def supersede_before_write(*args, **kwargs) -> None:
+        entered()
         seed_live_compose_context(db_engine, session_id)
         original_write(*args, **kwargs)
 
     with monkeypatch.context() as faults:
         faults.setattr(replacement_module, "_atomic_write_blob", supersede_before_write)
-        with pytest.raises(SessionOperationFenceLost):
+        with require_stage_entry() as entered, pytest.raises(SessionOperationFenceLost):
             driver.replace_blob(
                 expected=old,
                 replacement=proposed,
                 content=b"new",
                 context=compose_context,
                 max_storage_per_session=1000,
-                accepting_proposal_id=None,
+                origin=UserRequest(),
+                effect_arguments=EffectArgumentsDigest.empty(),
             )
     assert Path(old.storage_path).read_bytes() == b"old"
     successor = seed_live_compose_context(db_engine, session_id)
@@ -284,34 +298,36 @@ async def test_authority_loss_after_publication_prevents_metadata_commit(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    old = await blob_service.create_blob(session_id, "replace.csv", b"old", "text/csv", session_operation_context=compose_context)
-    neighbor = await blob_service.create_blob(session_id, "neighbor.csv", b"safe", "text/csv", session_operation_context=compose_context)
+    old = await blob_service.create_blob(
+        session_id, "replace.csv", b"old", "text/csv", session_operation_context=compose_context, origin=UserRequest()
+    )
+    neighbor = await blob_service.create_blob(
+        session_id, "neighbor.csv", b"safe", "text/csv", session_operation_context=compose_context, origin=UserRequest()
+    )
     proposed = _proposed_record(old, db_engine)
     authority = blob_service._session_operation_authority
     driver = BlobReplacementCoordinator(engine=db_engine, data_dir=tmp_path, session_operation_authority=authority)
     original_rename = driver._rename
-    revoked = False
 
     def revoke_after_publication(source, target, directory_fd, context) -> None:
-        nonlocal revoked
         original_rename(source, target, directory_fd, context)
         if target == Path(old.storage_path):
             assert Path(old.storage_path).read_bytes() == b"new"
             authority.release(context)
-            revoked = True
+            entered()
 
     with monkeypatch.context() as faults:
         faults.setattr(driver, "_rename", revoke_after_publication)
-        with pytest.raises(SessionOperationFenceLost):
+        with require_stage_entry() as entered, pytest.raises(SessionOperationFenceLost):
             driver.replace_blob(
                 expected=old,
                 replacement=proposed,
                 content=b"new",
                 context=compose_context,
                 max_storage_per_session=1000,
-                accepting_proposal_id=None,
+                origin=UserRequest(),
+                effect_arguments=EffectArgumentsDigest.empty(),
             )
-    assert revoked
     with db_engine.connect() as connection:
         obligation = connection.execute(select(blob_replacement_cleanups_table)).one()
         assert obligation.phase == "swap_pending"
@@ -341,7 +357,9 @@ async def test_maximum_filename_replacement_uses_bounded_invocation_paths(
     tmp_path: Path,
 ) -> None:
     filename = "x" * 196 + ".csv"
-    old = await blob_service.create_blob(session_id, filename, b"old", "text/csv", session_operation_context=compose_context)
+    old = await blob_service.create_blob(
+        session_id, filename, b"old", "text/csv", session_operation_context=compose_context, origin=UserRequest()
+    )
     proposed = _proposed_record(old, db_engine)
     authority = blob_service._session_operation_authority
     driver = BlobReplacementCoordinator(engine=db_engine, data_dir=tmp_path, session_operation_authority=authority)
@@ -352,7 +370,8 @@ async def test_maximum_filename_replacement_uses_bounded_invocation_paths(
             content=b"new",
             context=compose_context,
             max_storage_per_session=1000,
-            accepting_proposal_id=None,
+            origin=UserRequest(),
+            effect_arguments=EffectArgumentsDigest.empty(),
         )
         == proposed
     )
@@ -370,7 +389,9 @@ async def test_directory_replacement_prevents_publication_and_retains_obligation
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    old = await blob_service.create_blob(session_id, "replace.csv", b"old", "text/csv", session_operation_context=compose_context)
+    old = await blob_service.create_blob(
+        session_id, "replace.csv", b"old", "text/csv", session_operation_context=compose_context, origin=UserRequest()
+    )
     proposed = _proposed_record(old, db_engine)
     authority = blob_service._session_operation_authority
     driver = BlobReplacementCoordinator(engine=db_engine, data_dir=tmp_path, session_operation_authority=authority)
@@ -379,20 +400,22 @@ async def test_directory_replacement_prevents_publication_and_retains_obligation
     moved_dir = tmp_path / "displaced"
 
     def replace_directory_after_stage(*args, **kwargs) -> None:
+        entered()
         original_write(*args, **kwargs)
         session_dir.rename(moved_dir)
         session_dir.mkdir()
         Path(old.storage_path).write_bytes(b"new directory content")
 
     monkeypatch.setattr(replacement_module, "_atomic_write_blob", replace_directory_after_stage)
-    with pytest.raises(AuditIntegrityError, match="directory changed"):
+    with require_stage_entry() as entered, pytest.raises(AuditIntegrityError, match="directory changed"):
         driver.replace_blob(
             expected=old,
             replacement=proposed,
             content=b"new",
             context=compose_context,
             max_storage_per_session=1000,
-            accepting_proposal_id=None,
+            origin=UserRequest(),
+            effect_arguments=EffectArgumentsDigest.empty(),
         )
     assert Path(old.storage_path).read_bytes() == b"new directory content"
     assert (moved_dir / Path(old.storage_path).name).read_bytes() == b"old"

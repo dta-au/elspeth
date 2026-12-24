@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import replace
 from typing import Any, Never, cast
 from unittest.mock import ANY, MagicMock, create_autospec
@@ -9,19 +10,33 @@ from unittest.mock import ANY, MagicMock, create_autospec
 import pytest
 from pydantic import BaseModel
 from pydantic import ValidationError as PydanticValidationError
+from sqlalchemy.exc import ArgumentError
 
 from elspeth.config_loading import load_settings_from_config_dict
 from elspeth.contracts.data import CompatibilityResult
-from elspeth.contracts.secrets import WebSecretResolver
+from elspeth.contracts.database_url import InvalidDatabaseURL, parse_database_url
+from elspeth.contracts.errors import FrameworkBugError, SinkEffectCapabilityError
+from elspeth.contracts.secrets import (
+    AdmittedSecretSite,
+    AdmittedSecretSites,
+    NamedListEntry,
+    ResolvedSecret,
+    ScopedSecretResolverContract,
+    SecretInventoryItem,
+    SecretScope,
+    WebSecretResolver,
+)
+from elspeth.contracts.security import SecretFingerprintError
 from elspeth.core.config import ElspethSettings, load_bounded_pipeline_yaml
 from elspeth.core.dag.graph import ExecutionGraph
 from elspeth.core.dag.models import EdgeContractError, GraphValidationError, GraphValidationWarning
+from elspeth.core.secrets import resolve_secret_refs
 from elspeth.engine.orchestrator.preflight import assemble_and_validate_pipeline_config
 from elspeth.engine.orchestrator.types import RouteValidationError
 from elspeth.engine.orchestrator.value_source_validation import ValueSourceFinding, ValueSourceValidationError
 from elspeth.plugins.infrastructure.config_base import PluginConfigError
 from elspeth.plugins.infrastructure.manager import PluginNotFoundError
-from elspeth.plugins.infrastructure.runtime_factory import PluginBundle
+from elspeth.plugins.infrastructure.runtime_factory import PluginBundle, PluginPlacementError
 from elspeth.web.composer.state import CompositionState, PipelineMetadata
 from elspeth.web.execution._rendered_pipeline_yaml import RenderedPipelineYaml
 from elspeth.web.execution._validation_diagnostics import (
@@ -57,7 +72,7 @@ from elspeth.web.execution.schemas import (
     ValidationError,
     ValidationWarning,
 )
-from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
+from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot, PluginId
 
 
 def _state(*, version: int = 1) -> CompositionState:
@@ -96,12 +111,13 @@ def _materialized(
             policy=PolicyLoweredState(
                 authored_state=policy_state,
                 state=policy_state,
+                operator_profile_secret_references=(),
                 profiled_s3_audit_identities=(),
                 profiled_textract_audit_identities=(),
                 operator_resolved_model_node_ids=frozenset(),
             ),
             all_secret_refs=(),
-            env_ref_names=frozenset(),
+            admitted_secret_sites=AdmittedSecretSites(()),
             semantic_contracts=(_contract(),),
         ),
         materialized_state=materialized_state or policy_state,
@@ -177,11 +193,11 @@ def _graphed(graph: ExecutionGraph | None = None) -> GraphedRuntime:
     return GraphedRuntime(instantiated=_instantiated(), graph=graph or _graph(), graph_warnings=())
 
 
-def _snapshot() -> PluginAvailabilitySnapshot:
+def _snapshot(*available: PluginId) -> PluginAvailabilitySnapshot:
     return PluginAvailabilitySnapshot.create(
         policy_hash="runtime-phase-test",
         principal_scope="local:test",
-        available=frozenset(),
+        available=frozenset(available),
         unavailable=(),
         selected=(),
         usable_profile_aliases=(),
@@ -326,7 +342,10 @@ def test_private_validation_refuses_nonlive_before_secret_access(
     monkeypatch.setattr(_validation_runtime, "resolve_secret_refs", forbid_secrets)
     monkeypatch.setattr(_validation_runtime, "redact_secret_refs_for_validation", forbid_secrets)
     materialized = _materialized(pipeline_yaml=f"{invocation}\nsources: {{}}\nsinks: {{}}\nprivate: {{secret_ref: FLOW_URL}}\n")
-    materialized = replace(materialized, authored=replace(materialized.authored, all_secret_refs=(("FLOW_URL", None),)))
+    sites = AdmittedSecretSites((AdmittedSecretSite(("private",), "FLOW_URL", None, "marker", "authored"),))
+    materialized = replace(
+        materialized, authored=replace(materialized.authored, all_secret_refs=(("FLOW_URL", None),), admitted_secret_sites=sites)
+    )
     load_settings_dict = _autospec_callable(load_settings_from_config_dict)
     result = load_runtime_settings(
         materialized,
@@ -349,7 +368,10 @@ def test_private_validation_live_invocation_reaches_ordinary_secret_resolution(i
     from elspeth.web.execution import _validation_runtime
 
     materialized = _materialized(pipeline_yaml=f"{invocation}sources: {{}}\nsinks: {{}}\nprivate: {{secret_ref: FLOW_URL}}\n")
-    materialized = replace(materialized, authored=replace(materialized.authored, all_secret_refs=(("FLOW_URL", None),)))
+    sites = AdmittedSecretSites((AdmittedSecretSite(("private",), "FLOW_URL", None, "marker", "authored"),))
+    materialized = replace(
+        materialized, authored=replace(materialized.authored, all_secret_refs=(("FLOW_URL", None),), admitted_secret_sites=sites)
+    )
     parsed_config = load_bounded_pipeline_yaml(materialized.pipeline.text)
     resolve = _autospec_callable(_validation_runtime.resolve_secret_refs, spec_set=True, return_value=(parsed_config, ()))
     monkeypatch.setattr(_validation_runtime, "resolve_secret_refs", resolve)
@@ -445,6 +467,49 @@ def test_plugin_phase_discriminates_expected_construction_failures(error: Except
         assert "collision_policy='auto_increment'" in result.errors[0].suggestion
 
 
+@pytest.mark.usefixtures("clean_provider_environment")
+@pytest.mark.parametrize(
+    ("variable", "value", "guidance"),
+    [("OPENAI_ORG_ID", "ExampleValueé", "ASCII"), ("AZURE_OPENAI_AD_TOKEN", "ExampleValue", "Unset")],
+)
+def test_plugin_phase_reports_provider_environment_configuration(
+    monkeypatch: pytest.MonkeyPatch, variable: str, value: str, guidance: str
+) -> None:
+    config = {
+        "provider": "azure",
+        "deployment_name": "gpt-4o-mini",
+        "endpoint": "https://example.openai.azure.com",
+        "api_key": "ConfiguredExample",
+        "prompt_template": "Summarise the audit topic.",
+        "schema": {"mode": "observed"},
+        "on_validation_failure": "discard",
+    }
+    settings = load_settings_from_config_dict(
+        {
+            "sources": {"briefing": {"plugin": "llm", "options": config, "on_success": "output"}},
+            "sinks": {
+                "output": {
+                    "plugin": "json",
+                    "on_write_failure": "discard",
+                    "options": {"path": "report.json", "schema": {"mode": "observed"}},
+                }
+            },
+        }
+    )
+    monkeypatch.setenv(variable, value)
+    result = validate_runtime_plugins(
+        LoadedRuntime(materialized=_materialized(), settings=settings),
+        plugin_snapshot=_snapshot(PluginId("source", "llm"), PluginId("sink", "json")),
+        instantiate_plugins=instantiate_runtime_plugins,
+    )
+    assert isinstance(result, PhaseFailure)
+    assert result.failed_check.name == result.readiness.blockers[0].code == "plugin_instantiation"
+    (error,) = result.errors
+    assert (error.component_type, error.component_id) == ("source", "llm")
+    assert variable in error.message and guidance in error.message
+    assert "ConfiguredExample" not in repr(result) and "ExampleValue" not in repr(result)
+
+
 def test_plugin_phase_propagates_unexpected_exceptions() -> None:
     with pytest.raises(RuntimeError, match="plugin invariant"):
         validate_runtime_plugins(
@@ -454,6 +519,99 @@ def test_plugin_phase_propagates_unexpected_exceptions() -> None:
                 instantiate_runtime_plugins,
                 side_effect=RuntimeError("plugin invariant"),
             ),
+        )
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        SinkEffectCapabilityError("DUMMYPASSWORDMARKER unavailable dialect"),
+        ArgumentError("postgresql://u:DUMMYPASSWORDMARKER@h/db?x"),  # secret-scan: allow-this-line
+        SecretFingerprintError("DUMMYPASSWORDMARKER"),
+    ],
+)
+def test_plugin_phase_input_errors_are_typed_and_scrubbed(error: Exception, caplog: pytest.LogCaptureFixture) -> None:
+    result = validate_runtime_plugins(
+        _loaded(),
+        plugin_snapshot=_snapshot(),
+        instantiate_plugins=_autospec_callable(instantiate_runtime_plugins, side_effect=error),
+    )
+    assert isinstance(result, PhaseFailure)
+    assert result.failed_check.name == "plugin_instantiation"
+    assert result.errors[0].error_code == "runtime_plugin_instantiation_failed"
+    assert result.errors[0].message == "A configured step could not be constructed during runtime validation."
+    assert "DUMMYPASSWORDMARKER" not in repr(result)
+    assert "DUMMYPASSWORDMARKER" not in caplog.text
+
+
+def test_plugin_phase_reports_database_url_category(caplog: pytest.LogCaptureFixture) -> None:
+    with pytest.raises(InvalidDatabaseURL) as caught:
+        parse_database_url("postgresql://RoleZ9:PhaseNeedleZ9@HostZ9:PhaseNeedleZ9/StoreZ9")  # secret-scan: allow-this-line
+    result = validate_runtime_plugins(
+        _loaded(),
+        plugin_snapshot=_snapshot(),
+        instantiate_plugins=_autospec_callable(instantiate_runtime_plugins, side_effect=caught.value),
+    )
+    assert isinstance(result, PhaseFailure)
+    assert result.failed_check.name == "plugin_instantiation"
+    assert result.errors[0].error_code == "runtime_plugin_instantiation_failed"
+    assert result.errors[0].message == result.failed_check.detail
+    assert "bad_port" in result.errors[0].message
+    for fragment in ("postgresql", "RoleZ9", "PhaseNeedleZ9", "HostZ9", "StoreZ9"):
+        assert fragment not in repr(result)
+        assert fragment not in caplog.text
+
+
+def test_plugin_phase_placement_refusal_preserves_authored_fix_and_node_attribution() -> None:
+    error = PluginPlacementError(
+        "Aggregation 'summary' requires a batch-aware transform.",
+        component_id="summary",
+        component_type="aggregation",
+    )
+    result = validate_runtime_plugins(
+        _loaded(),
+        plugin_snapshot=_snapshot(),
+        instantiate_plugins=_autospec_callable(instantiate_runtime_plugins, side_effect=error),
+    )
+
+    assert isinstance(result, PhaseFailure)
+    assert result.failed_check.name == "plugin_instantiation"
+    assert result.failed_check.detail == "A step is declared where its plugin cannot run."
+    assert result.errors[0].error_code == "runtime_plugin_placement_invalid"
+    assert result.errors[0].message == str(error)
+    assert result.errors[0].component_id == "summary"
+    assert result.errors[0].component_type == "aggregation"
+    assert result.errors[0].suggestion is None
+    assert result.readiness.blockers[0].code == "plugin_instantiation"
+    assert result.readiness.blockers[0].detail == "A step is declared where its plugin cannot run."
+    assert result.readiness.blockers[0].component_id == "summary"
+    assert result.readiness.blockers[0].component_type == "aggregation"
+
+
+def test_plugin_phase_contract_error_still_propagates() -> None:
+    with pytest.raises(TypeError, match="nominal contract"):
+        validate_runtime_plugins(
+            _loaded(),
+            plugin_snapshot=_snapshot(),
+            instantiate_plugins=_autospec_callable(instantiate_runtime_plugins, side_effect=TypeError("nominal contract")),
+        )
+
+
+def test_plugin_phase_invariant_value_error_still_propagates() -> None:
+    with pytest.raises(ValueError, match="factory invariant"):
+        validate_runtime_plugins(
+            _loaded(),
+            plugin_snapshot=_snapshot(),
+            instantiate_plugins=_autospec_callable(instantiate_runtime_plugins, side_effect=ValueError("factory invariant")),
+        )
+
+
+def test_plugin_phase_framework_bug_still_propagates() -> None:
+    with pytest.raises(FrameworkBugError, match="factory invariant"):
+        validate_runtime_plugins(
+            _loaded(),
+            plugin_snapshot=_snapshot(),
+            instantiate_plugins=_autospec_callable(instantiate_runtime_plugins, side_effect=FrameworkBugError("factory invariant")),
         )
 
 
@@ -829,3 +987,144 @@ def test_runtime_carriers_snapshot_envelopes_but_preserve_executable_identities(
     assert graphed.instantiated.bundle is bundle
     assert graphed.graph is graph
     assert graphed.graph_warnings[0].message == "original"
+
+
+class _CanaryResolver:
+    def __init__(self, value: str) -> None:
+        self.value = value
+
+    def list_refs(self, user_id: str) -> list[SecretInventoryItem]:
+        return [SecretInventoryItem("SINK_TOKEN", "user", True)]
+
+    def has_ref(self, user_id: str, name: str) -> bool:
+        return name == "SINK_TOKEN"
+
+    def resolve(self, user_id: str, name: str) -> ResolvedSecret | None:
+        return ResolvedSecret("SINK_TOKEN", self.value, "user", "a" * 64) if name == "SINK_TOKEN" else None
+
+
+# A rejected sink name puts the whole sinks mapping into the structured
+# error. Keep the test value at the tail, where verbose rendering includes it.
+_ECHO_PIPELINE = """\
+sources:
+  source:
+    plugin: csv
+    on_success: Out
+    options: {on_validation_failure: discard}
+sinks:
+  Out:
+    plugin: json
+    on_write_failure: discard
+    options: {token: {secret_ref: SINK_TOKEN}}
+"""
+
+
+class _VerboseSettings(ElspethSettings, hide_input_in_errors=False):
+    """Exercise the web formatter independently of the settings display policy."""
+
+
+def _load_verbose_settings(config_dict: Mapping[str, object], *, expand_env_vars: bool = False) -> ElspethSettings:
+    assert not expand_env_vars
+    return _VerboseSettings.model_validate(config_dict)
+
+
+@pytest.mark.parametrize("verbose", [False, True], ids=["production", "verbose-control"])
+def test_settings_failure_never_echoes_a_value_resolved_at_an_admitted_site(verbose: bool) -> None:
+    from elspeth.web.execution._validation_diagnostics import _reframe_settings_missing_parts
+
+    canary = "canary7f3a91c2"
+    resolver = _CanaryResolver(canary)
+    sites = AdmittedSecretSites((AdmittedSecretSite(("sinks", "Out", "options", "token"), "SINK_TOKEN", None, "marker", "authored"),))
+    materialized = _materialized(pipeline_yaml=_ECHO_PIPELINE)
+    materialized = replace(materialized, authored=replace(materialized.authored, admitted_secret_sites=sites))
+
+    # Both failures must contain the resolved input. The production model hides
+    # it in str(exc). The verbose control detects a formatter using str(exc).
+    loader = _load_verbose_settings if verbose else load_settings_from_config_dict
+    resolved, _ = resolve_secret_refs(load_bounded_pipeline_yaml(_ECHO_PIPELINE), resolver, "user", sites=sites)
+    with pytest.raises(PydanticValidationError) as raw:
+        loader(resolved, expand_env_vars=False)
+    (sinks_error,) = (error for error in raw.value.errors() if error["loc"] == ("sinks",))
+    assert sinks_error["input"]["Out"]["options"]["token"] == canary
+    assert (canary in str(raw.value)) is verbose
+
+    result = load_runtime_settings(
+        materialized,
+        operator_settings=None,
+        secret_service=cast(WebSecretResolver, resolver),
+        user_id="user",
+        load_settings_dict=loader,
+        reframe_missing_parts=_reframe_settings_missing_parts,
+    )
+
+    assert isinstance(result, PhaseFailure)
+    assert result.failed_check.name == "settings_load"
+    assert "Out" in result.failed_check.detail
+    assert [error.message for error in result.errors] == [result.failed_check.detail]
+    rendered = [result.failed_check.detail, *(error.message for error in result.errors)]
+    assert [text for text in rendered if canary in text] == []
+
+
+class _ProfileResolver(ScopedSecretResolverContract):
+    def __init__(self, value: str) -> None:
+        self.value = value
+
+    def list_refs(self, user_id: str) -> list[SecretInventoryItem]:
+        return [SecretInventoryItem("PROFILE_KEY", "server", True)]
+
+    def has_ref(self, user_id: str, name: str) -> bool:
+        return name == "PROFILE_KEY"
+
+    def resolve(self, user_id: str, name: str) -> ResolvedSecret | None:
+        return ResolvedSecret("PROFILE_KEY", self.value, "server", "a" * 64) if name == "PROFILE_KEY" else None
+
+    def resolve_scoped(self, user_id: str, name: str, scope: SecretScope) -> ResolvedSecret | None:
+        return self.resolve(user_id, name)
+
+
+_PROFILE_ONLY_PIPELINE = """\
+sources: {}
+transforms:
+- name: classify
+  options: {api_key: {secret_ref: PROFILE_KEY, secret_scope: server}}
+gates:
+- name: split
+  condition: ${PROFILE_KEY}
+  routes: {"true": {secret_ref: PROFILE_KEY, secret_scope: server}}
+sinks: {}
+"""
+
+
+def test_a_profile_marker_alone_resolves_its_one_site_and_nothing_else() -> None:
+    """The operator profile's credential is the only reference; its name written in a gate stays the text it is."""
+    resolver = _ProfileResolver("canary0b1c2d3e")
+    sites = AdmittedSecretSites(
+        (
+            AdmittedSecretSite(
+                ("transforms", NamedListEntry("classify"), "options", "api_key"), "PROFILE_KEY", "server", "marker", "operator_profile"
+            ),
+        )
+    )
+    materialized = _materialized(pipeline_yaml=_PROFILE_ONLY_PIPELINE)
+    materialized = replace(materialized, authored=replace(materialized.authored, admitted_secret_sites=sites))
+    loader = _autospec_callable(load_settings_from_config_dict, return_value=_settings())
+
+    result = load_runtime_settings(
+        materialized,
+        operator_settings=None,
+        secret_service=resolver,
+        user_id="user",
+        load_settings_dict=loader,
+        reframe_missing_parts=_reframe_missing,
+    )
+
+    assert isinstance(result, PhaseReport)
+    loaded = loader.call_args.args[0]
+    assert loaded["transforms"][0]["options"]["api_key"] == "canary0b1c2d3e"
+    assert loaded["gates"] == [
+        {
+            "name": "split",
+            "condition": "${PROFILE_KEY}",
+            "routes": {"true": {"secret_ref": "PROFILE_KEY", "secret_scope": "server"}},
+        }
+    ]

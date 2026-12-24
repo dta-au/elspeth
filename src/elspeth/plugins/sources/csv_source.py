@@ -1,6 +1,6 @@
 """CSV source plugin for ELSPETH.
 
-Loads rows from CSV files using csv.reader for proper multiline quoted field support.
+Loads bounded logical CSV records, including multiline quoted fields.
 
 IMPORTANT: Sources may use allow_coercion=True to normalize external data.
 For CSV, only fixed and flexible schemas declare types to coerce into;
@@ -9,7 +9,6 @@ observed schemas preserve parsed cells as strings.
 
 import codecs
 import csv
-import re
 from collections.abc import Iterator, Mapping
 from typing import Any, BinaryIO
 
@@ -24,18 +23,18 @@ from elspeth.contracts import (
 )
 from elspeth.contracts.contexts import SourceContext
 from elspeth.contracts.contract_builder import ContractBuilder, ContractRowRejected
-from elspeth.contracts.plugin_assistance import PluginAssistance
+from elspeth.contracts.plugin_assistance import ComposerHint, PluginAssistance
 from elspeth.contracts.safe_validation_errors import safe_validation_error_text
 from elspeth.contracts.schema_contract_factory import create_contract_from_config
 from elspeth.plugins.infrastructure.base import BaseSource
 from elspeth.plugins.infrastructure.config_base import CSVDelimiter, TabularSourceDataConfig, TextEncoding
 from elspeth.plugins.infrastructure.schema_factory import create_schema_from_config
 from elspeth.plugins.infrastructure.text_decoding import decoding_codec
+from elspeth.plugins.sources._csv_records import CSVRecordReader, CSVSizeError
 from elspeth.plugins.sources._schema_admission import admit_source_row
-from elspeth.plugins.sources.field_normalization import ExternalHeaderError, FieldResolution, resolve_field_names
+from elspeth.plugins.sources.field_normalization import ExternalHeaderError, FieldResolution, UnencodableHeaderError, resolve_field_names
 
 _DECODE_CHUNK_BYTES = 64 * 1024
-_LINE_TERMINATOR = re.compile(r"\r\n|\r|\n")
 
 
 def _iter_decoded_text(raw: BinaryIO, encoding: str) -> Iterator[str]:
@@ -63,46 +62,6 @@ def _iter_decoded_text(raw: BinaryIO, encoding: str) -> Iterator[str]:
         yield text
         if final:
             return
-
-
-def _iter_physical_lines(pieces: Iterator[str]) -> Iterator[str]:
-    """Split decoded text into physical lines, keeping terminators.
-
-    Matches a text-mode ``open(..., newline="")``: lines end at ``\\r\\n``,
-    ``\\r`` or ``\\n`` and the terminator is kept for csv.reader. A line is
-    yielded as soon as its terminator is seen, so when decoding fails,
-    ``csv.reader.line_num`` counts exactly the lines that decoded cleanly.
-    """
-    partial: list[str] = []
-    held_cr = False  # partial ends in "\r" that may still become "\r\n"
-    try:
-        for text in pieces:
-            start = 0
-            if held_cr and text:
-                held_cr = False
-                if text[0] == "\n":
-                    partial.append("\n")
-                    start = 1
-                yield "".join(partial)
-                partial = []
-            for match in _LINE_TERMINATOR.finditer(text, start):
-                end = match.end()
-                partial.append(text[start:end])
-                start = end
-                if match.group() == "\r" and end == len(text):
-                    held_cr = True
-                    break
-                yield "".join(partial)
-                partial = []
-            if start < len(text):
-                partial.append(text[start:])
-    except UnicodeDecodeError:
-        if held_cr:
-            # The bad byte follows a bare "\r", so that line is complete.
-            yield "".join(partial)
-        raise
-    if partial:
-        yield "".join(partial)
 
 
 class CSVSourceConfig(TabularSourceDataConfig):
@@ -163,8 +122,8 @@ class CSVSource(BaseSource):
     name = "csv"
     determinism = Determinism.IO_READ
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:371b7d169533bae2"
-    # Structural observed-cell fact (elspeth-e6e552ce34): csv.reader yields
+    source_file_hash: str | None = "sha256:63e0f64df8589ff9"
+    # Structural observed-cell fact (elspeth-e6e552ce34): CSVRecordReader yields
     # strings, and observed schemas preserve parsed cells untouched (module
     # docstring), so under mode: observed EVERY emitted cell is str by
     # construction. Fixed/flexible schemas coerce declared columns and are
@@ -253,7 +212,7 @@ class CSVSource(BaseSource):
     def load(self, ctx: SourceContext) -> Iterator[SourceRow]:
         """Load rows from CSV file with mandatory field normalization.
 
-        Uses csv.reader over the decoded physical lines to properly support
+        Uses CSVRecordReader over decoded chunks to properly support
         multiline quoted fields (e.g., "field with\nembedded newline").
 
         Field resolution modes:
@@ -278,11 +237,10 @@ class CSVSource(BaseSource):
         # The file is opened in binary and decoded by _iter_decoded_text so a
         # decode failure is attributed to the physical line holding the bad
         # byte (a text-mode open() decodes ~8 KB chunks and raises early).
-        # _iter_physical_lines keeps line terminators, as newline='' would, which
-        # csv.reader needs for embedded newlines in quoted fields.
+        # Keep the decoder's bounded pieces, even for a single very long line.
         with open(self._path, "rb") as f:
             try:
-                yield from self._load_from_file(_iter_physical_lines(_iter_decoded_text(f, decoding_codec(self._encoding))), ctx)
+                yield from self._load_from_file(_iter_decoded_text(f, decoding_codec(self._encoding)), ctx)
             except UnicodeDecodeError as e:
                 # A decode failure that escapes _load_from_file happened before
                 # any data row was read (skip_rows or the header line itself);
@@ -308,7 +266,7 @@ class CSVSource(BaseSource):
                     )
 
     def _load_from_file(self, f: Iterator[str], ctx: SourceContext) -> Iterator[SourceRow]:
-        """Load rows from an iterator of physical CSV lines.
+        """Load rows from an iterator of decoded CSV chunks.
 
         Extracted from load() to allow UnicodeDecodeError handling at the
         file-reading boundary (Tier 3 external data). All csv.Error and
@@ -317,16 +275,13 @@ class CSVSource(BaseSource):
         The caller (load()) is responsible for closing the underlying file.
 
         Args:
-            f: Physical lines of the CSV file, terminators included
+            f: Decoded chunks of the CSV file, terminators included
             ctx: Plugin context for recording errors
 
         Yields:
             SourceRow for each row (valid or quarantined)
         """
-        # Create csv.reader on the line iterator for multiline field support.
-        # strict=True is required so malformed quoted input fails at the
-        # source boundary instead of being silently merged into later rows.
-        reader = csv.reader(f, delimiter=self._delimiter, strict=True)
+        reader = CSVRecordReader(f, delimiter=self._delimiter)
 
         # Skip CSV records as configured (not raw lines), preserving multiline alignment.
         # skip_rows targets non-CSV metadata preamble (comments, version headers, etc.)
@@ -337,7 +292,7 @@ class CSVSource(BaseSource):
         # error and stop processing to avoid silent data loss from corrupted parser state.
         for skip_idx in range(self._skip_rows):
             try:
-                if next(reader, None) is None:
+                if not reader.skip_record():
                     # Fewer rows than skip_rows — file exhausted during skip.
                     # Record that we ran out of data so the audit trail shows
                     # skip_rows consumed everything (no silent empty result).
@@ -389,7 +344,7 @@ class CSVSource(BaseSource):
         def next_nonblank_record() -> list[str] | None:
             """Return the next nonblank CSV record, or None at end of file.
 
-            csv.reader yields [] for blank physical lines. We apply the same
+            CSVRecordReader yields [] for blank physical lines. We apply the same
             skip rule before header discovery and during data iteration so a
             leading blank line cannot become a zero-column header.
 
@@ -474,6 +429,9 @@ class CSVSource(BaseSource):
                 field_mapping=self._field_mapping,
                 columns=self._columns,
             )
+        except UnencodableHeaderError:
+            # The single file header supplies the original spelling for every row.
+            raise
         except ExternalHeaderError as e:
             # ExternalHeaderError is only raised on the normalization path, which
             # resolve_field_names takes exclusively when raw_headers is not None.
@@ -554,11 +512,8 @@ class CSVSource(BaseSource):
                     )
                 return
             except csv.Error as e:
-                # CSV parsing error (bad quoting, unmatched quotes, etc.)
-                # CRITICAL: csv.Error can leave the parser in a corrupted state where
-                # subsequent next() calls skip, merge, or misattribute rows.  The
-                # skip_rows path already stops on csv.Error for this reason (see above).
-                # We must do the same here — record the failure and stop processing.
+                # Only a size refusal certifies a complete logical record.
+                drained = isinstance(e, CSVSizeError)
                 row_num += 1
                 physical_line = reader.line_num
                 raw_row = {
@@ -566,11 +521,9 @@ class CSVSource(BaseSource):
                     "__line_number__": physical_line,
                     "__row_number__": row_num,
                 }
-                error_msg = (
-                    f"CSV parse error at line {physical_line}: {e}. "
-                    f"Stopping file processing — csv.Error can corrupt parser state, "
-                    f"making subsequent rows untrustworthy."
-                )
+                error_msg = f"CSV parse error at line {physical_line}: {e}."
+                if not drained:
+                    error_msg += " Stopping file processing — csv.Error can corrupt parser state, making subsequent rows untrustworthy."
 
                 ctx.record_validation_error(
                     row=raw_row,
@@ -586,7 +539,9 @@ class CSVSource(BaseSource):
                         destination=self._on_validation_failure,
                         source_row_index=row_num - 1,
                     )
-                return  # Don't continue with corrupted parser state
+                if drained:
+                    continue
+                return
 
             if values is None:
                 break  # End of file
@@ -652,6 +607,7 @@ class CSVSource(BaseSource):
                     if self._on_validation_failure != "discard":
                         yield SourceRow.quarantined(
                             row=validated_row,
+                            header_contract=self._field_resolution.quarantine_headers(validated_row),
                             error=str(exc),
                             destination=self._on_validation_failure,
                             source_row_index=row_num - 1,
@@ -677,6 +633,7 @@ class CSVSource(BaseSource):
                     yield SourceRow.quarantined(
                         row=row,
                         error=error_text,
+                        header_contract=self._field_resolution.quarantine_headers(row),
                         destination=self._on_validation_failure,
                         source_row_index=row_num - 1,
                     )
@@ -721,27 +678,111 @@ class CSVSource(BaseSource):
                     "schemas coerce declared fields at the Tier-3 boundary. Malformed rows can be quarantined."
                 ),
                 composer_hints=(
-                    "Use schema.mode 'observed' when no explicit runtime field contract is required; if downstream transforms require uploaded columns, prefer 'flexible' with non-optional schema.fields.",
-                    "Use 'fixed' only for an explicitly required closed schema. To keep fewer columns, use a field_mapper downstream — a fixed source schema rejects extras rather than projecting them away.",
-                    "Call inspect_source before declaring schema.mode: 'fixed' — fixed mode rejects rows that don't match, including unexpected columns; on_validation_failure routes them to quarantine or discards them with audit.",
-                    "Decide whether the CSV is headered: without columns CSVSource treats the first non-skipped row as headers; for headerless data set columns=[...] so the first data row stays data. Do not copy a header row into inline source data unless it is real headered CSV.",
-                    "If you have been asked to generate CSV rows yourself (the invented_source path): always emit a header row as the first non-skipped line of the generated CSV, and always leave the `columns` option unset so CSVSource treats your first row as headers.",
-                    "CSV headers are normalized to lowercase identifiers at the source boundary (TicketID -> ticketid, 'User ID' -> user_id, case_study_ -> case_study). Leading/trailing underscores are stripped.",
-                    "inspect_source returns raw observed_headers, runtime_headers and field_name_mapping; declare the runtime name, or preserve an identifier via field_mapping: {case_study: case_study_}. Other declared names are rejected at config time.",
-                    "When generating CSV rows yourself, declare the NORMALIZED form of those generated column names in `schema.fields` (or `schema.guaranteed_fields`) — or generate already-lowercase headers. The header row, the `columns` decision, and the schema must all agree.",
-                    "Never generate headerless CSV — the audit trail and downstream contracts need the header to be self-describing.",
-                    "columns tells CSVSource how to parse headerless rows, but downstream DAG validation still needs a field contract.",
-                    "For uploaded/path-bound CSV, an inspected header is only a sample: you must not author schema.guaranteed_fields.",
-                    "Declare a flexible/fixed runtime contract with non-optional schema.fields, or retain observed mode and request_interpretation_review(kind='source_data_contract'), omit llm_draft, and let the user acknowledge the server-computed promise.",
-                    "This review requires the intended source and demanding consumers to be saved already; it cannot review a rejected candidate or a scaffold without those consumers.",
-                    "For a rejected full replacement, prefer an explicit runtime contract.",
-                    "Composer-authored content receives verified guarantees through source binding.",
-                    "CSV source options do not have url_field; if a downstream web_scrape needs URLs, keep the URL column in the CSV schema and set url_field on the web_scrape node.",
-                    "If you authored CSV rows or chose source values for this CSV, bind the exact artifact as a blob-backed source, stage invented_source on source.options.interpretation_requirements.",
-                    "Then call request_interpretation_review with affected_node_id='source' and omit llm_draft; the server uses the exact staged source draft, avoiding newline or escaping drift.",
-                    "For source-level interpretation reviews, source is not a transform node; do not search nodes[] for source before calling the review tool.",
-                    "Excel-exported CSVs are often cp1252 or have a UTF-16 BOM — verify encoding before pinning schema.",
-                    "Set on_validation_failure deliberately: a sink name quarantines invalid rows; 'discard' drops them with audit. Raw CSV config requires it; set_pipeline and set_source_from_blob default to discard when it is omitted.",
+                    ComposerHint(
+                        "Use schema.mode 'observed' when no explicit runtime field contract is required; if downstream transforms require uploaded columns, prefer 'flexible' with non-optional schema.fields.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "Use 'fixed' only for an explicitly required closed schema. To keep fewer columns, use a field_mapper downstream — a fixed source schema rejects extras rather than projecting them away.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "Call inspect_source before declaring schema.mode: 'fixed'.",
+                        frozenset({"inspect_source"}),
+                    ),
+                    ComposerHint(
+                        "Fixed mode rejects rows that don't match; on_validation_failure routes them to quarantine or discards them with audit.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "Decide whether the CSV is headered: without columns CSVSource treats the first non-skipped row as headers; for headerless data set columns=[...] so the first data row stays data. Do not copy a header row into inline source data unless it is real headered CSV.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "If you have been asked to generate CSV rows yourself (the invented_source path): always emit a header row as the first non-skipped line of the generated CSV, and always leave the `columns` option unset so CSVSource treats your first row as headers.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "CSV headers are normalized to lowercase identifiers at the source boundary (TicketID -> ticketid, 'User ID' -> user_id, case_study_ -> case_study). Leading/trailing underscores are stripped.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "inspect_source returns raw observed_headers, runtime_headers and field_name_mapping.",
+                        frozenset({"inspect_source"}),
+                    ),
+                    ComposerHint(
+                        "Declare the runtime (normalized) header name, or preserve an identifier via field_mapping: {case_study: case_study_}. Other declared names are rejected at config time.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "When generating CSV rows yourself, declare the NORMALIZED form of those generated column names in `schema.fields` (or `schema.guaranteed_fields`) — or generate already-lowercase headers. The header row, the `columns` decision, and the schema must all agree.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "Never generate headerless CSV — the audit trail and downstream contracts need the header to be self-describing.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "columns tells CSVSource how to parse headerless rows, but downstream DAG validation still needs a field contract.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "For uploaded/path-bound CSV, an inspected header is only a sample: you must not author schema.guaranteed_fields.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "Declare a flexible/fixed runtime contract with non-optional schema.fields.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "In observed mode, call request_interpretation_review with affected_node_id='source' (or 'source:<name>' for a named source), "
+                        "kind='source_data_contract', user_term='source_data_contract'; let the server supply the draft the user acknowledges.",
+                        frozenset({"request_interpretation_review"}),
+                    ),
+                    ComposerHint(
+                        "This review requires the intended source and demanding consumers to be saved already; it cannot review a rejected candidate or a scaffold without those consumers.",
+                        frozenset({"request_interpretation_review"}),
+                    ),
+                    ComposerHint(
+                        "For a rejected full replacement, prefer an explicit runtime contract.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "Composer-authored content receives verified guarantees through source binding.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "CSV source options do not have url_field; if a downstream web_scrape needs URLs, keep the URL column in the CSV schema and set url_field on the web_scrape node.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "If you authored CSV rows or chose source values for this CSV, bind the exact artifact as a blob-backed source and keep the invented_source requirement the server stages on source.options.interpretation_requirements; never author that row yourself.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "Then call request_interpretation_review with affected_node_id='source' (or 'source:<name>' for a named source), "
+                        "kind='invented_source', the staged source's exact user_term, and let the server supply the draft. "
+                        "The server uses the exact staged source draft to avoid copy errors.",
+                        frozenset({"request_interpretation_review"}),
+                    ),
+                    ComposerHint(
+                        "For source-level interpretation reviews, source is not a transform node; do not search nodes[] for source before calling the review tool.",
+                        frozenset({"request_interpretation_review"}),
+                    ),
+                    ComposerHint(
+                        "Excel-exported CSVs are often cp1252 or have a UTF-16 BOM — verify encoding before pinning schema.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "Raw CSV config in a submitted pipeline requires on_validation_failure "
+                        "(a quarantine sink name or 'discard' for audited drops).",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "With set_source_from_blob, provide on_validation_failure for a new source or omit it "
+                        "to keep the existing source's route.",
+                        frozenset({"set_source_from_blob"}),
+                    ),
                 ),
             )
         return None
@@ -752,7 +793,7 @@ class CSVSource(BaseSource):
         *,
         tool_name: str,
         config_snapshot: Mapping[str, object],
-    ) -> tuple[str, ...]:
+    ) -> tuple[ComposerHint, ...]:
         # Trigger: operator/LLM declared a fixed schema without first
         # observing the actual columns. The validator can't catch this
         # because the schema is *structurally* valid — it's just likely
@@ -764,8 +805,14 @@ class CSVSource(BaseSource):
             return ()
         if "mode" in schema and schema["mode"] == "fixed":
             return (
-                "You declared schema.mode: 'fixed'. Did you call inspect_source first? "
-                "Fixed mode rejects nonconforming rows, including unexpected columns; "
-                "on_validation_failure selects quarantine or audited discard. It does not project columns away.",
+                ComposerHint(
+                    "You declared schema.mode: 'fixed'. Did you call inspect_source first?",
+                    requires_tools=frozenset({"inspect_source"}),
+                ),
+                ComposerHint(
+                    "Fixed mode rejects nonconforming rows, including unexpected columns; "
+                    "on_validation_failure selects quarantine or audited discard. It does not project columns away.",
+                    requires_tools=frozenset(),
+                ),
             )
         return ()

@@ -11,6 +11,7 @@ CompositionStateData is the input DTO for saving new state versions.
 
 from __future__ import annotations
 
+import threading
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import InitVar, dataclass
 from datetime import UTC, datetime
@@ -40,6 +41,8 @@ from elspeth.contracts.chargeable_admission import (
     ChargeableAdmissionPolicy,
     ChargeableOperation,
 )
+from elspeth.contracts.composer_admission import AdmittedOperation
+from elspeth.contracts.composer_effect_receipts import ComposerEffectReceiptFinding, EffectArgumentsDigest, EffectOrigin, SessionAuditExport
 from elspeth.contracts.composer_interpretation import (
     InterpretationChoice,
     InterpretationEventRecord,
@@ -49,9 +52,11 @@ from elspeth.contracts.composer_interpretation import (
     validate_surface_provenance,
 )
 from elspeth.contracts.composer_llm_audit import ComposerLLMCall
+from elspeth.contracts.composer_state import CompositionSourcesColumn
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.freeze import freeze_fields, require_int
 from elspeth.contracts.hashing import canonical_json, is_lower_sha256_hex
+from elspeth.contracts.literal_values import literal_values
 from elspeth.web.coordination.approval_authority import ApprovalGateInputs
 from elspeth.web.coordination.contracts import (
     ArchiveDeleteReconciliation,
@@ -71,6 +76,8 @@ from elspeth.web.coordination.contracts import (
 from elspeth.web.sessions.pipeline_publication import PipelineProposalSettlementResult as PipelineProposalSettlementResult
 from elspeth.web.sessions.pipeline_settlement_payloads import ComposerOperationBinding
 from elspeth.web.sessions.prompt_file_review import PromptReviewSnapshot
+from elspeth.web.sessions.shared_imports import ImportRecord
+from elspeth.web.sessions.state_envelope import require_empty_source_column
 
 if TYPE_CHECKING:
     from elspeth.web.composer.advisor_audit import AdvisorGraphReviewFact
@@ -126,6 +133,28 @@ class RedactedPipelineArguments:
 ComposerTrustMode = Literal["explicit_approve", "auto_commit"]
 ComposerDensityDefault = Literal["high", "medium", "low"]
 ProposalLifecycleStatus = Literal["pending", "committed", "rejected"]
+
+
+class ProposalAcceptanceRefusal(StrEnum):
+    """Closed set of failed ordinary acceptances that terminalize the proposal."""
+
+    TOOL_NOT_ELIGIBLE = "tool_not_eligible"
+
+
+def ordinary_proposal_rejected_payload(refusal: ProposalAcceptanceRefusal | None = None) -> dict[str, str]:
+    """Project only the supported ordinary rejection event shapes."""
+    if refusal is None:
+        return {"status": "rejected"}
+    if refusal is ProposalAcceptanceRefusal.TOOL_NOT_ELIGIBLE:
+        return {
+            "schema": "tool_proposal_rejected.v1",
+            "status": "rejected",
+            "operation_status": "failed",
+            "error_code": "proposal_tool_not_eligible",
+        }
+    raise TypeError("Unknown ordinary proposal acceptance refusal")
+
+
 PipelineProposalRejectionReason = Literal[
     "operator_rejected",
     "candidate_executor_mismatch",
@@ -243,6 +272,7 @@ COMPOSITION_STATE_PROVENANCE_VALUES: frozenset[str] = frozenset(get_args(Composi
 SESSION_RUN_STATUS_VALUES: frozenset[str] = frozenset(get_args(SessionRunStatus))
 SESSION_TERMINAL_RUN_STATUS_VALUES: frozenset[str] = frozenset(get_args(TerminalSessionRunStatus))
 OPERATOR_COMPLETION_RUN_STATUS_VALUES: frozenset[str] = frozenset(get_args(OperatorCompletionSessionRunStatus))
+_AUDIT_ACCESS_WRITER_PRINCIPAL_VALUES: frozenset[str] = frozenset(literal_values(AuditAccessWriterPrincipal))
 SESSION_RUN_EVENT_TYPE_VALUES: frozenset[str] = frozenset(get_args(SessionRunEventType))
 _RUN_COUNTER_FIELDS: tuple[str, ...] = (
     "rows_processed",
@@ -829,17 +859,28 @@ class AuthoritativePipelineProposal:
     proposal: PipelineProposal
     creation_event_id: UUID
     custody_result: Literal["not_required", "ready"]
+    admission_reference: str
+    candidate_evidence_id: str | None
     composer_operation: ComposerOperationBinding | None = None
-    creation_schema: Literal["pipeline_proposal_created.v2", "pipeline_proposal_created.v3"] = "pipeline_proposal_created.v2"
     creation_actor: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
 class AuthoritativeCompositionProposal:
-    """One exact creation-event classification used by generic routes."""
+    """One exact creation-event classification used by generic routes.
+
+    ``admission`` is the operation an ordinary proposal recorded beside the
+    arguments its row stores. A pipeline is stored after preparation, so its
+    own bindings identify it and it only refers to the admission of its call.
+    """
 
     row: CompositionProposalRecord
     pipeline: AuthoritativePipelineProposal | None
+    admission: AdmittedOperation | None
+
+    def __post_init__(self) -> None:
+        if (self.pipeline is None) != (type(self.admission) is AdmittedOperation):
+            raise AuditIntegrityError("Composition proposal has no operation to accept")
 
 
 @final
@@ -863,6 +904,7 @@ class PipelineDispatchRecovery:
 
     binding: PipelineDispatchAuditBinding
     executor_content_hash: str
+    version_before: int
 
 
 class PendingInterpretationPolicy(StrEnum):
@@ -1052,7 +1094,7 @@ class CompositionStateData:
     """
 
     source: InitVar[Mapping[str, Any] | None] = None
-    sources: Mapping[str, Mapping[str, Any]] | None = None
+    sources: CompositionSourcesColumn | None = None
     nodes: Sequence[Mapping[str, Any]] | None = None
     edges: Sequence[Mapping[str, Any]] | None = None
     outputs: Sequence[Mapping[str, Any]] | None = None
@@ -1156,17 +1198,17 @@ class CompositionStateRecord:
     # from ``metadata_`` which carries user-facing PipelineMetadata. ``None``
     # is honest for revert/fork paths and for non-compose write paths.
     composer_meta: Mapping[str, Any] | None = None
-    sources: Mapping[str, Mapping[str, Any]] | None = None
-    source: Mapping[str, Any] | None = None
+    sources: CompositionSourcesColumn | None = None
+    # Validate the reserved SQL column before any envelope decoding.
+    source: InitVar[object] = None
     # Effective reads retain the actual immutable row separately. Historical
     # version-list reads leave this unset and return the original snapshot.
     review_projection: CompositionStateReviewProjection | None = None
 
-    def __post_init__(self) -> None:
+    def __post_init__(self, source: object) -> None:
+        require_empty_source_column(source)
         serialize_composition_validation_errors(self.validation_errors)
         non_none = []
-        if self.source is not None:
-            non_none.append("source")
         if self.sources is not None:
             non_none.append("sources")
         if self.nodes is not None:
@@ -1183,6 +1225,18 @@ class CompositionStateRecord:
             non_none.append("composer_meta")
         if non_none:
             freeze_fields(self, *non_none)
+
+
+@final
+@dataclass(frozen=True, slots=True)
+class UnavailableCompositionStateVersion:
+    """Historical identity retained when a graph cannot be opened."""
+
+    id: UUID
+    session_id: UUID
+    version: int
+    created_at: datetime
+    error_type: Literal["composition_state_unavailable", "session_conversation_earlier_release"]
 
 
 @final
@@ -1629,7 +1683,7 @@ class AuditAccessLogRecord:
     writer_principal: AuditAccessWriterPrincipal
 
     def __post_init__(self) -> None:
-        if self.writer_principal not in {"audit_grade_view", "admin_tool", "workflow_inspect"}:
+        if self.writer_principal not in _AUDIT_ACCESS_WRITER_PRINCIPAL_VALUES:
             raise AuditIntegrityError("audit_access_log.writer_principal is invalid")
         freeze_fields(self, "query_args")
 
@@ -1667,15 +1721,15 @@ class RunRecord:
             raise AuditIntegrityError(f"Tier 1: runs.status is {self.status!r}, expected one of {sorted(SESSION_RUN_STATUS_VALUES)}")
         if self.status in SESSION_TERMINAL_RUN_STATUS_VALUES and self.finished_at is None:
             raise AuditIntegrityError(f"Tier 1: terminal runs.finished_at is NULL for status={self.status!r}")
-        # Phase 2.2 (elspeth-0de989c56d): the four operator-completion terminal
-        # values (completed / completed_with_failures / empty) all imply the
+        # Phase 2.2 (elspeth-0de989c56d): the operator-completion terminal
+        # statuses imply that the
         # run reached the engine-completion path and produced a Landscape
         # audit record.  `failed` may or may not have a Landscape ID — the
         # engine takes the failed path on exceptions before any Landscape
         # write, so requiring a Landscape ID would crash legitimate
         # exception-bounded shapes.  `cancelled` is signal-bounded; same
         # rationale.
-        if self.status in {"completed", "completed_with_failures", "empty"} and not self.landscape_run_id:
+        if self.status in OPERATOR_COMPLETION_RUN_STATUS_VALUES and not self.landscape_run_id:
             raise AuditIntegrityError(f"Tier 1: status={self.status!r} run is missing landscape_run_id")
         if self.status == "failed" and not self.error:
             raise AuditIntegrityError("Tier 1: failed run is missing error")
@@ -1723,18 +1777,19 @@ class InvalidForkTargetError(Exception):
         super().__init__(f"Can only fork from user messages, got role '{role}' for message {message_id}")
 
 
-class SessionNotFoundError(ValueError):
-    """Raised when a session id has no matching sessions row.
-
-    Subclasses ``ValueError`` so older callers that still catch
-    ``ValueError`` retain compatibility. New IDOR-sensitive route helpers
-    catch this narrower type so unrelated value-construction failures do
-    not collapse into not-found responses.
-    """
+class SessionNotFoundError(Exception):
+    """Raised when a session id has no matching sessions row."""
 
     def __init__(self, session_id: UUID) -> None:
         self.session_id = session_id
         super().__init__(f"Session not found: {session_id}")
+
+
+class CompositionStateNotFoundError(Exception):
+    """No checkpoint matched the requested ID and any supplied session scope."""
+
+    def __init__(self, state_id: UUID) -> None:
+        super().__init__(f"State not found: {state_id}")
 
 
 class IllegalRunTransitionError(ValueError):
@@ -1775,6 +1830,50 @@ class RecoverySettlementSupersededError(Exception):
         super().__init__(f"User cancellation superseded the recovery settlement of run {run_id}")
 
 
+class RunNotFoundError(Exception):
+    """The requested run ID has no durable run row."""
+
+
+#: The way out of a damaged stored record, the same wherever a user meets one.
+_UNTIL_REPAIRED = "An administrator has to repair the record. Until then, start a new session to run a pipeline."
+#: What a user reads about a run whose stored record is damaged.
+DAMAGED_RUN_DETAIL = f"This run's record is damaged, so ELSPETH cannot continue or finish the run. {_UNTIL_REPAIRED}"
+#: The same for a session whose own record is damaged, when nothing says which run it hits.
+DAMAGED_SESSION_DETAIL = f"This session's record is damaged. {_UNTIL_REPAIRED}"
+
+
+@dataclass(frozen=True, slots=True)
+class DamagedRunRow:
+    """A run whose session-store row fails its own checks: only what a list needs to name it."""
+
+    id: UUID
+    state_id: UUID
+    status: SessionRunStatus
+    started_at: datetime
+    landscape_run_id: str | None
+
+
+class DamagedRunRecordError(AuditIntegrityError):
+    """One run's own stored record cannot be read as its writers store it.
+
+    It names damage to that run alone, so a caller can refuse the run and keep
+    serving every other session. The stored record is not changed.
+    ``error_type`` is the class name of the failure that showed the damage.
+    """
+
+    def __init__(self, run_id: str, *, error_type: str) -> None:
+        self.run_id = run_id
+        self.error_type = error_type
+        super().__init__(f"The stored record of run {run_id} is damaged ({error_type})")
+
+
+class UnnamedRunRowError(AuditIntegrityError):
+    """A stored run row whose own run or session id is malformed, so that it belongs to no run that could be set aside."""
+
+    def __init__(self) -> None:
+        super().__init__("A stored run row carries a malformed run or session id")
+
+
 class RunAlreadyActiveError(Exception):
     """Raised when attempting to create a run while one is already active.
 
@@ -1789,7 +1888,27 @@ class RunAlreadyActiveError(Exception):
 
 
 class ProposalStateConflictError(ValueError):
-    """An ordinary proposal is no longer pending at the rejection CAS."""
+    """A proposal is no longer pending where a commit or rejection requires it.
+
+    Callers may read it as a lost race: the winning transition recorded its
+    own outcome.
+    """
+
+
+class ProposalEffectRequiresAcceptanceError(ValueError):
+    """A pending proposal whose blob effect is already applied cannot be rejected.
+
+    The proposal is still pending and must complete acceptance, so this is
+    never a lost race and must not be read as a terminal proposal.
+    """
+
+
+class StoredGraphIntegrityError(AuditIntegrityError):
+    """A saved graph cannot safely be used for a Composer turn."""
+
+    public_detail = (
+        "This saved graph cannot be opened. Revert to a usable checkpoint or start an empty draft. Your session history will be kept."
+    )
 
 
 class StaleComposeStateError(RuntimeError):
@@ -2108,6 +2227,7 @@ class SessionOperationInterpretationMutations(Protocol):
         event_id: UUID,
         actor: str,
         kind: InterpretationKind,
+        tool_call_id: str,
         model_identifier: str,
         model_version: str,
         provider: str,
@@ -2145,6 +2265,8 @@ class SessionOperationRunMutations(Protocol):
     ) -> RunStartPermitRecord: ...
 
     def observe_start_permit_for_cleanup(self, *, run_id: UUID) -> RunStartPermitRecord: ...
+
+    def verify_start_permit_for_recovery(self, *, run_id: UUID) -> None: ...
 
     def complete_admission_refusal(self, *, run_id: UUID) -> None: ...
 
@@ -2267,7 +2389,7 @@ class SessionOperationBlobMutations(Protocol):
         staging_path: str,
         backup_path: str,
         max_storage_per_session: int,
-        accepting_proposal_id: UUID | None,
+        origin: EffectOrigin,
     ) -> BlobReplacementPlan: ...
 
     def read_blob_replacement(self, *, blob_id: UUID) -> BlobReplacementPlan | None: ...
@@ -2281,7 +2403,8 @@ class SessionOperationBlobMutations(Protocol):
         *,
         plan: BlobReplacementPlan,
         max_storage_per_session: int,
-        accepting_proposal_id: UUID | None,
+        origin: EffectOrigin,
+        effect_arguments: EffectArgumentsDigest,
         on_metadata_commit: Callable[[Connection], None] | None,
     ) -> BlobReplacementPlan: ...
 
@@ -2307,12 +2430,15 @@ class SessionOperationBlobMutations(Protocol):
         record: BlobRecord,
         max_storage_per_session: int,
         idempotent: bool,
+        origin: EffectOrigin,
     ) -> bool: ...
 
     def mark_blob_ready(
         self,
         *,
         blob_id: UUID,
+        origin: EffectOrigin,
+        effect_arguments: EffectArgumentsDigest,
     ) -> BlobRecord: ...
 
     def discard_pending_blob(
@@ -2334,7 +2460,7 @@ class SessionOperationBlobMutations(Protocol):
         expected_file_present: bool,
         expected_file_size: int | None,
         expected_file_hash: str | None,
-        accepting_proposal_id: UUID | None,
+        origin: EffectOrigin,
     ) -> BlobDeletionPlan: ...
 
     def mark_blob_deletion_staged(self, *, plan: BlobDeletionPlan) -> BlobDeletionPlan: ...
@@ -2343,7 +2469,7 @@ class SessionOperationBlobMutations(Protocol):
         self,
         *,
         plan: BlobDeletionPlan,
-        accepting_proposal_id: UUID | None,
+        origin: EffectOrigin,
     ) -> BlobDeletionPlan: ...
 
     def read_blob_deletion(self, *, blob_id: UUID) -> BlobDeletionPlan | None: ...
@@ -2418,7 +2544,7 @@ class SessionOperationComposerCompletionMutations(Protocol):
         created_at: datetime,
         payload_digest: str,
         expires_at: datetime,
-    ) -> None: ...
+    ) -> UUID: ...
 
     def record_yaml_export(
         self,
@@ -2545,6 +2671,7 @@ class SessionOperationAuthority(Protocol):
         auth_provider_type: AuthProviderType,
         owner_instance_id: str,
         lease_seconds: int,
+        shared_import: ImportRecord | None = None,
     ) -> SessionRecord: ...
 
     def acquire(
@@ -2637,6 +2764,8 @@ class SessionServiceProtocol(Protocol):
         user_id: str,
         title: str,
         auth_provider_type: AuthProviderType,
+        *,
+        shared_import: ImportRecord | None = None,
     ) -> SessionRecord: ...
 
     def get_session_for_stream(self, session_id: UUID) -> SessionRecord:
@@ -2699,11 +2828,15 @@ class SessionServiceProtocol(Protocol):
         failure_diagnostics: tuple[str, ...] = (),
     ) -> OperationReceiptFailed: ...
 
+    async def has_revert_target(self, session_id: UUID) -> bool: ...
+
+    async def latest_revert_target(self, session_id: UUID, *, before_version: int) -> CompositionStateHead | None: ...
+
     async def revert_state_for_operation_receipt(
         self,
         fence: OperationReceiptFence,
         *,
-        state_id: UUID,
+        state_id: UUID | Literal["empty"],
         expected_current_state_id: UUID,
         expected_current_state_version: int,
         actor: str,
@@ -2758,6 +2891,7 @@ class SessionServiceProtocol(Protocol):
         arguments_redacted_json: Mapping[str, Any],
         base_state_id: UUID | None,
         actor: str,
+        admission: AdmittedOperation,
         user_message_id: UUID | None = None,
         composer_model_identifier: str | None = None,
         composer_model_version: str | None = None,
@@ -2783,6 +2917,7 @@ class SessionServiceProtocol(Protocol):
         user_message_id: UUID | None = None,
         session_operation_context: SessionOperationContext,
         required_work: RequiredWorkTicket | None = None,
+        preallocated_proposal_id: UUID | None = None,
     ) -> CompositionProposalRecord: ...
 
     async def create_pipeline_composition_proposal_finish_once(
@@ -2916,6 +3051,8 @@ class SessionServiceProtocol(Protocol):
         proposal_id: UUID,
         actor: str,
         session_operation_context: SessionOperationContext,
+        refusal: ProposalAcceptanceRefusal | None = None,
+        admission: AdmittedOperation | None = None,
     ) -> CompositionProposalRecord: ...
 
     async def accept_composition_proposal(
@@ -2927,6 +3064,7 @@ class SessionServiceProtocol(Protocol):
         state: CompositionStateData | None,
         actor: str,
         session_operation_context: SessionOperationContext,
+        admission: AdmittedOperation | None,
         prepared_interpretations: tuple[PreparedInterpretationEventDraft, ...] = (),
     ) -> CompositionProposalRecord: ...
 
@@ -3090,6 +3228,7 @@ class SessionServiceProtocol(Protocol):
         session_id: UUID,
         actor: str,
         kind: InterpretationKind,
+        tool_call_id: str,
         model_identifier: str,
         model_version: str,
         provider: str,
@@ -3110,9 +3249,10 @@ class SessionServiceProtocol(Protocol):
         * ``interpretation_source = 'auto_interpreted_no_surfaces'``
         * ``choice = 'opted_out'`` (semantics: resolved-at-write — there
           is no pending surface to acknowledge)
-        * Interpretation-surface fields are NULL: ``composition_state_id``,
-          ``affected_node_id``, ``tool_call_id``, ``user_term``,
-          ``llm_draft`` (the rejected request never produced a surface).
+        * The writer requires and stores ``tool_call_id`` to identify the
+          request that hit the rate cap.
+        * ``composition_state_id``, ``affected_node_id``, ``user_term`` and
+          ``llm_draft`` are NULL because the request never produced a surface.
         * ``kind`` and LLM provenance fields MUST be populated — the composer LLM
           that triggered the rate cap is fully identifiable from the
           compose-loop snapshot.
@@ -3153,6 +3293,8 @@ class SessionServiceProtocol(Protocol):
         required_work: RequiredWorkCoordinator | None = None,
         recovery: GraphRecoverySettlement | None = None,
     ) -> ComposerOperationRecord: ...
+
+    async def refuse_unregistered_pending_decision_events(self, session_id: UUID) -> None: ...
 
     async def load_graph_recovery_context(
         self,
@@ -3251,6 +3393,14 @@ class SessionServiceProtocol(Protocol):
         """
         ...
 
+    async def read_composer_effect_receipts(self, session_id: UUID) -> tuple[ComposerEffectReceiptFinding, ...]: ...
+
+    async def unsettled_effect_receipts(self, session_id: UUID) -> tuple[ComposerEffectReceiptFinding, ...]: ...
+
+    async def export_session_audit(self, session_id: UUID) -> SessionAuditExport: ...
+
+    async def durable_composer_tool_call_ids(self, session_id: UUID) -> frozenset[str]: ...
+
     async def get_messages(
         self,
         session_id: UUID,
@@ -3326,6 +3476,10 @@ class SessionServiceProtocol(Protocol):
     ) -> CompositionStateRecord:
         """Save a new immutable composition state snapshot.
 
+        Callers supply admitted current-format graph sections, normally
+        serialized by ``CompositionState.to_dict()``. Storage owns version
+        allocation, immutability, and the write fence, not authoring admission.
+
         A live, exact COMPOSE ``SessionOperationContext`` is required and
         must be validated transactionally before any state write.
 
@@ -3381,7 +3535,19 @@ class SessionServiceProtocol(Protocol):
         required_work: RequiredWorkTicket | None = None,
     ) -> CompositionStateRecord | None: ...
 
-    async def get_state(self, state_id: UUID, *, required_work: RequiredWorkTicket | None = None) -> CompositionStateRecord: ...
+    async def get_state(
+        self,
+        state_id: UUID,
+        *,
+        visible_session_id: UUID | None = None,
+        required_work: RequiredWorkTicket | None = None,
+    ) -> CompositionStateRecord:
+        """Read an effective checkpoint, treating rows outside an explicit session scope as absent.
+
+        Raises ``CompositionStateNotFoundError`` only for absence; an unreadable
+        row raises ``AuditIntegrityError``, so callers map only the former to 404.
+        """
+        ...
 
     async def get_state_in_session(
         self,
@@ -3424,6 +3590,10 @@ class SessionServiceProtocol(Protocol):
         offset: int = 0,
     ) -> list[CompositionStateRecord]: ...
 
+    async def get_state_history_page(
+        self, session_id: UUID, *, limit: int, offset: int
+    ) -> list[CompositionStateRecord | UnavailableCompositionStateVersion]: ...
+
     async def get_state_version_numbers(
         self,
         session_id: UUID,
@@ -3457,6 +3627,7 @@ class SessionServiceProtocol(Protocol):
         *,
         session_operation_context: SessionOperationContext,
         execution_input: RunExecutionInput | None = None,
+        requested_run_id: UUID | None = None,
     ) -> RunRecord: ...
 
     async def check_approval_binding(
@@ -3484,6 +3655,15 @@ class SessionServiceProtocol(Protocol):
         self, *, session_operation_context: SessionOperationContext, operation: ChargeableOperation
     ) -> ChargeableAdmissionDecision: ...
 
+    async def unsettled_run_token_usage(
+        self,
+        *,
+        session_operation_context: SessionOperationContext,
+        run_id: UUID,
+        entries: tuple[TokenUsageEntry, ...],
+    ) -> tuple[TokenUsageEntry, ...]:
+        """Check a run's complete LLM call list against the ledger; return the calls still to be charged."""
+
     async def record_token_usage(
         self,
         *,
@@ -3491,8 +3671,12 @@ class SessionServiceProtocol(Protocol):
         source: TokenUsageSource,
         run_id: UUID | None,
         entries: tuple[TokenUsageEntry, ...],
+        stopping: threading.Event | None = None,
     ) -> tuple[str, ...]:
-        """Charge auto-title (COMPOSE) or run (EXECUTE) provider calls to the session owner's token ledger."""
+        """Charge auto-title (COMPOSE) or one page of a run's (EXECUTE) provider calls to the session owner's token ledger.
+
+        A server whose ``stopping`` signal is set does not wait for a store that gives no answer.
+        """
 
     async def begin_provider_attempt(
         self,
@@ -3542,11 +3726,23 @@ class SessionServiceProtocol(Protocol):
 
     async def get_run_execution_input(self, run_id: UUID) -> RunExecutionInput | None: ...
 
-    async def list_recoverable_run_records(self) -> tuple[RunRecord, ...]: ...
+    async def list_recoverable_run_records(self) -> tuple[RunRecord | DamagedRunRecordError | UnnamedRunRowError, ...]:
+        """Return the runs recovery has to visit; a run whose own row cannot be read is the error that names it, or that says it has no name."""
+        ...
+
+    async def read_recoverable_run_record(self, run_id: UUID) -> RunRecord | None:
+        """Read one run as recovery's discovery would, whoever holds its session; ``None`` once it is no candidate."""
+        ...
+
+    async def verify_recoverable_start_permit(self, run: RunRecord) -> None:
+        """Read the start permit that recovery would decide on; a damaged one raises the error that names the run."""
+        ...
 
     async def get_run(self, run_id: UUID) -> RunRecord: ...
 
-    async def list_runs_for_session(self, session_id: UUID) -> list[RunRecord]: ...
+    async def find_run(self, run_id: UUID) -> RunRecord | None: ...
+
+    async def list_runs_for_session(self, session_id: UUID) -> list[RunRecord | DamagedRunRow]: ...
 
     async def update_run_status(
         self,
@@ -3565,6 +3761,7 @@ class SessionServiceProtocol(Protocol):
     ) -> None:
         """Update a run's status and metadata.
 
+        Raise RunNotFoundError when the requested run is absent.
         Transitions MUST comply with LEGAL_RUN_TRANSITIONS.
 
         landscape_run_id is write-once: once set to a non-None value,

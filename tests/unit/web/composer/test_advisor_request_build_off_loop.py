@@ -18,11 +18,14 @@ from typing import Any
 
 import pytest
 
+from elspeth.contracts.composer_messages import AssistantMessage, ToolCallRecord, ToolResultMessage
+from elspeth.contracts.composer_result_origin import ToolResultOrigin, ToolResultVariant
 from elspeth.web.async_workers import run_sync_in_worker
 from elspeth.web.composer import advisor_context
 from elspeth.web.composer import advisor_transcript as transcript_module
 from elspeth.web.composer.advisor_transcript import AdvisorTranscriptHistory, AdvisorTranscriptOwner
 from elspeth.web.composer.audit import BufferingRecorder
+from elspeth.web.composer.prompt_guard_rendering import json_content_parts
 from tests.unit.web.composer.test_advisor_transcript_budget import _arguments, _owner, _probe, _Session, _transport
 
 
@@ -55,7 +58,7 @@ async def test_a_shaped_request_renders_its_parts_once_off_the_loop(tmp_path: Pa
     assert rendered is not transcript, "the render is of the transcript after shaping by age"
     sent = requests[0]["messages"][1]["content"]
     assert "".join(part.text for part in parts) == sent
-    assert requests[0]["prompt_guard_content_parts"][1] == parts
+    assert requests[0]["inspection_parts"][1] == parts
 
 
 @pytest.mark.asyncio
@@ -70,7 +73,7 @@ async def test_an_unshaped_request_is_unchanged_and_rendered_once_off_the_loop(t
     assert thread != threading.get_ident()
     assert rendered is transcript
     assert requests[0]["messages"][1]["content"] == advisor_context.build_advisor_user_message(arguments)
-    assert requests[0]["prompt_guard_content_parts"][1] == parts
+    assert requests[0]["inspection_parts"][1] == parts
 
 
 def _owner_with_history(turns: int) -> AdvisorTranscriptOwner:
@@ -88,14 +91,16 @@ def _owner_with_history(turns: int) -> AdvisorTranscriptOwner:
 
 
 def _observe_round(owner: AdvisorTranscriptOwner, n: int) -> None:
+    content = json.dumps({"success": True, "data": f"THIS_TURN_RESULT_{n}"})
     owner.observe_messages(
         [
-            {
-                "role": "assistant",
-                "content": f"THIS_TURN_PROSE_{n}",
-                "tool_calls": [{"id": f"call-now-{n}", "type": "function", "function": {"name": "get_pipeline_state", "arguments": "{}"}}],
-            },
-            {"role": "tool", "tool_call_id": f"call-now-{n}", "content": json.dumps({"success": True, "data": f"THIS_TURN_RESULT_{n}"})},
+            AssistantMessage(f"THIS_TURN_PROSE_{n}", tool_calls=(ToolCallRecord(f"call-now-{n}", "get_pipeline_state", "{}"),)),
+            ToolResultMessage(
+                f"call-now-{n}",
+                content,
+                json_content_parts(content),
+                ToolResultOrigin("get_pipeline_state", ToolResultVariant.COMPLETED),
+            ),
         ]
     )
 

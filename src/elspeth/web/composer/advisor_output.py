@@ -5,18 +5,22 @@ from __future__ import annotations
 import re
 import unicodedata
 from dataclasses import dataclass
-from typing import Final, Literal, TypedDict, get_args
+from typing import Final, Literal, TypedDict, TypeIs
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
 from elspeth.contracts.json_parser import parse_json_strict
-from elspeth.web.composer.advisor_checkpoint_telemetry import AdvisorCheckpointPhase
-from elspeth.web.validation import _PII_WARNING_PATTERNS
+from elspeth.contracts.literal_values import literal_values
+from elspeth.web.composer.advisor_checkpoint_telemetry import ADVISOR_CHECKPOINT_PHASE_VALUES, AdvisorCheckpointPhase
 
 AdvisorFindingCategory = Literal["request_not_met", "error_handling", "prompt_defect", "schema_mismatch", "other"]
 
-ADVISOR_FINDING_CATEGORIES: Final[frozenset[str]] = frozenset(get_args(AdvisorFindingCategory))
+ADVISOR_FINDING_CATEGORIES: Final[frozenset[str]] = frozenset(literal_values(AdvisorFindingCategory))
 ADVISOR_NOTE_MAX_CHARS: Final[int] = 600
+
+
+def is_advisor_finding_category(value: str) -> TypeIs[AdvisorFindingCategory]:
+    return value in ADVISOR_FINDING_CATEGORIES
 
 
 def _require_unicode_scalars(text: str) -> None:
@@ -161,7 +165,7 @@ class AdvisorResponseFormat(TypedDict):
 
 def advisor_response_format(*, phase: AdvisorCheckpointPhase) -> AdvisorResponseFormat:
     """Build the same strict provider schema for checkpoints and boot probes."""
-    if phase not in ("early", "end"):
+    if phase not in ADVISOR_CHECKPOINT_PHASE_VALUES:
         raise ValueError("Unknown owned advisor checkpoint phase")
     return {
         "type": "json_schema",
@@ -179,7 +183,6 @@ class SanitizedAdvisorNote:
 
     note: str | None
     url_redactions: int
-    email_redactions: int
 
 
 _NOTE_ANSI_CSI_RE: Final[re.Pattern[str]] = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
@@ -189,9 +192,6 @@ _NOTE_KEPT_CONTROLS: Final[frozenset[str]] = frozenset("\t\n")
 # ELSPETH expression (``row.total/row.count``), and the note renders as plain
 # text, so redacting bare hosts would erase expressions for no link protection.
 _NOTE_URL_RE: Final[re.Pattern[str]] = re.compile(r"(?<![a-z0-9])(?:[a-z][a-z0-9+.\-]*://|www\.)[^\s<>\"']+", re.IGNORECASE)
-# Reuse the existing egress email matcher without broadening validation.py's
-# other egress surfaces or counting sentinel text already present in a note.
-_NOTE_EMAIL_RE: Final[re.Pattern[str]] = dict(_PII_WARNING_PATTERNS)["email"]
 _NOTE_BLANK_RUN_RE: Final[re.Pattern[str]] = re.compile(r"\n{3,}")
 
 
@@ -231,9 +231,9 @@ def _redact_note_urls(text: str) -> tuple[str, int]:
 
 
 def sanitize_advisor_note(note: str | None) -> SanitizedAdvisorNote:
-    """Remove note-only links/addresses after invisible text is normalized."""
+    """Remove note-only links after invisible text is normalized."""
     if note is None:
-        return SanitizedAdvisorNote(note=None, url_redactions=0, email_redactions=0)
+        return SanitizedAdvisorNote(note=None, url_redactions=0)
 
     # Normalize first: filtering Zl/Zp before splitlines would join words.
     body = "\n".join(note.splitlines())
@@ -246,11 +246,10 @@ def sanitize_advisor_note(note: str | None) -> SanitizedAdvisorNote:
     )
     # Filtering removable format characters can reassemble a fence sentinel.
     body = body.replace("BEGIN_UNTRUSTED_ADVISOR_FINDINGS", "").replace("END_UNTRUSTED_ADVISOR_FINDINGS", "")
-    # URLs win overlaps (e.g. an email in a URL path); counts describe the
-    # actual substitutions, including matches beyond the eventual note cap.
+    # The count describes the actual substitutions, including matches beyond
+    # the eventual note cap.
     body, url_redactions = _redact_note_urls(body)
-    body, email_redactions = _NOTE_EMAIL_RE.subn("<redacted-sensitive:email>", body)
     body = _NOTE_BLANK_RUN_RE.sub("\n\n", body).strip()
     if len(body) > ADVISOR_NOTE_MAX_CHARS:
         body = body[: ADVISOR_NOTE_MAX_CHARS - 1].rstrip() + "…"
-    return SanitizedAdvisorNote(note=body or None, url_redactions=url_redactions, email_redactions=email_redactions)
+    return SanitizedAdvisorNote(note=body or None, url_redactions=url_redactions)

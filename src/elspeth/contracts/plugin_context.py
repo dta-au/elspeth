@@ -20,11 +20,12 @@ from typing import TYPE_CHECKING, Any
 from elspeth.contracts.audit import TokenRef
 from elspeth.contracts.call_data import RawCallPayload
 from elspeth.contracts.call_governance import LLMCallGovernance
+from elspeth.contracts.config.runtime import RuntimeRetryConfig
 from elspeth.contracts.contexts import RateLimitRegistryProtocol
 from elspeth.contracts.coordination import CoordinationToken, WorkerMembershipToken
 from elspeth.contracts.enums import CallType as CallTypeEnum
 from elspeth.contracts.enums import RunMode
-from elspeth.contracts.errors import FrameworkBugError
+from elspeth.contracts.errors import FrameworkBugError, RejectedAttempt
 from elspeth.contracts.events import TelemetryEvent
 from elspeth.contracts.freeze import deep_freeze
 from elspeth.contracts.node_state_context import AggregationBatchContext
@@ -38,13 +39,15 @@ if TYPE_CHECKING:
     from elspeth.contracts.call_data import CallPayload
     from elspeth.contracts.call_mode import CallModeSession
     from elspeth.contracts.config.runtime import RuntimeConcurrencyConfig
-    from elspeth.contracts.errors import ContractViolation
+    from elspeth.contracts.errors import ContractViolation, RecordedReason
     from elspeth.contracts.identity import TokenInfo
     from elspeth.contracts.payload_store import PayloadStore
     from elspeth.contracts.schema_contract import PipelineRow, SchemaContract
     from elspeth.contracts.token_usage import TokenUsage
 
 logger = logging.getLogger(__name__)
+
+_DEFAULT_RETRY_CONFIG = RuntimeRetryConfig.default()
 
 
 @observation_boundary(
@@ -132,6 +135,9 @@ class PluginContext:
     payload_store: PayloadStore | None = None
     rate_limit_registry: RateLimitRegistryProtocol | None = None
     concurrency_config: RuntimeConcurrencyConfig | None = None
+    # The run's settings.retry, for a source that retries its own external call.
+    # The engine retries transforms itself.
+    retry_config: RuntimeRetryConfig = _DEFAULT_RETRY_CONFIG
     shutdown_event: threading.Event | None = None
     llm_call_governance: LLMCallGovernance | None = None
 
@@ -167,6 +173,9 @@ class PluginContext:
     # This allows templates using {{ row["Original Header"] }} to resolve correctly.
     contract: SchemaContract | None = field(default=None)
 
+    max_attempts: int = RuntimeRetryConfig.default().max_attempts
+    rejected_attempts: tuple[RejectedAttempt, ...] = ()
+
     # === State & Call Recording ===
     # Set by executor to enable transforms to record external calls
     # Exactly one of state_id or operation_id should be set when recording calls
@@ -194,6 +203,7 @@ class PluginContext:
         payload_store: PayloadStore | None = None,
         rate_limit_registry: RateLimitRegistryProtocol | None = None,
         concurrency_config: RuntimeConcurrencyConfig | None = None,
+        retry_config: RuntimeRetryConfig = _DEFAULT_RETRY_CONFIG,
         shutdown_event: threading.Event | None = None,
         llm_call_governance: LLMCallGovernance | None = None,
         node_id: str | None = None,
@@ -214,6 +224,8 @@ class PluginContext:
         call_mode_session: CallModeSession | None = None,
         audited_sources: Mapping[str, object] | None = None,
         verified_sources: Mapping[str, tuple[SourceRow, ...]] | None = None,
+        max_attempts: int = RuntimeRetryConfig.default().max_attempts,
+        rejected_attempts: tuple[RejectedAttempt, ...] = (),
     ) -> None:
         if config is not None and _config is not None:
             raise TypeError("PluginContext accepts either config or _config, not both")
@@ -257,6 +269,7 @@ class PluginContext:
         self.payload_store = payload_store
         self.rate_limit_registry = rate_limit_registry
         self.concurrency_config = concurrency_config
+        self.retry_config = retry_config
         self.shutdown_event = shutdown_event
         self.llm_call_governance = llm_call_governance
         self.node_id = node_id
@@ -264,6 +277,8 @@ class PluginContext:
         self.batch_token_ids = batch_token_ids
         self.aggregation_batch = aggregation_batch
         self.contract = contract
+        self.max_attempts = max_attempts
+        self.rejected_attempts = rejected_attempts
         self.state_id = state_id
         self.operation_id = operation_id
         self.telemetry_emit = telemetry_emit if telemetry_emit is not None else (lambda event: None)
@@ -285,6 +300,7 @@ class PluginContext:
             payload_store=self.payload_store,
             rate_limit_registry=self.rate_limit_registry,
             concurrency_config=self.concurrency_config,
+            retry_config=self.retry_config,
             shutdown_event=self.shutdown_event,
             llm_call_governance=self.llm_call_governance,
             node_id=self.node_id,
@@ -292,6 +308,8 @@ class PluginContext:
             batch_token_ids=self.batch_token_ids,
             aggregation_batch=self.aggregation_batch,
             contract=contract,
+            max_attempts=self.max_attempts,
+            rejected_attempts=self.rejected_attempts,
             state_id=self.state_id,
             operation_id=self.operation_id,
             telemetry_emit=self.telemetry_emit,
@@ -343,6 +361,7 @@ class PluginContext:
         request_data: CallPayload,
         response_data: CallPayload | None = None,
         latency_ms: float | None = None,
+        limiter_wait_ms: float | None = None,
         source_call_id: str | None = None,
     ) -> Call:
         """Record a row call under this context's exact node state and claim."""
@@ -356,6 +375,7 @@ class PluginContext:
             request_data=request_data,
             response_data=response_data,
             latency_ms=latency_ms,
+            limiter_wait_ms=limiter_wait_ms,
             source_call_id=source_call_id,
             member_token=self.require_member_token(),
             work_item=self.require_work_item(),
@@ -423,6 +443,7 @@ class PluginContext:
         error: dict[str, Any] | None = None,
         latency_ms: float | None = None,
         *,
+        limiter_wait_ms: float | None = None,
         provider: str = "unknown",
     ) -> Call | None:
         """Record an external API call to the audit trail and emit telemetry.
@@ -440,7 +461,8 @@ class PluginContext:
             request_data: Request payload (will be hashed)
             response_data: Response payload (optional for errors)
             error: Error details if status is ERROR
-            latency_ms: Call duration in milliseconds
+            latency_ms: Provider duration in milliseconds
+            limiter_wait_ms: Time in rate-limit acquisition, if measured
             provider: Provider name for telemetry (e.g., "openrouter", "azure")
 
         Returns:
@@ -470,6 +492,7 @@ class PluginContext:
             response_data=RawCallPayload(response_data) if response_data is not None else None,
             error=RawCallPayload(error) if error is not None else None,
             latency_ms=latency_ms,
+            limiter_wait_ms=limiter_wait_ms,
             coordination_token=self.require_coordination_token(),
             token_usage=token_usage if token_usage is not None else TokenUsage.unknown(),
         )
@@ -509,6 +532,7 @@ class PluginContext:
                     provider=provider,
                     status=status,
                     latency_ms=latency_ms,
+                    limiter_wait_ms=limiter_wait_ms,
                     request_hash=recorded_call.request_hash,
                     response_hash=recorded_call.response_hash,
                     request_payload=request_payload,
@@ -655,6 +679,8 @@ class PluginContext:
         row: dict[str, Any] | PipelineRow,
         error_details: TransformErrorReason,
         destination: str,
+        *,
+        recorded_reason: RecordedReason | None = None,
     ) -> TransformErrorToken:
         """Record a transform processing error for audit trail.
 
@@ -688,6 +714,7 @@ class PluginContext:
             row_data=row,
             error_details=error_details,
             destination=destination,
+            recorded_reason=recorded_reason,
         )
 
         return TransformErrorToken(

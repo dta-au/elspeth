@@ -29,10 +29,12 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Literal, final
 
+from pydantic import JsonValue
+
 from elspeth.contracts.composer_llm_audit import ComposerLLMCall, ComposerLLMCallStatus, ContextBudgetAnchorStatus, ToolContractDialect
+from elspeth.contracts.composer_messages import ComposerMessage, lower_for_provider
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.hashing import canonical_json_loads
-from elspeth.contracts.prompt_guard import detach_prompt_guard_messages
 from elspeth.core.canonical import canonical_json
 from elspeth.web.composer.context_budget import (
     CONTEXT_BUDGET_MAX_MEASURED_BYTES_PER_TOKEN,
@@ -59,8 +61,8 @@ def request_anchor(
     calls: Sequence[ComposerLLMCall],
     model: str,
     dialect: ToolContractDialect | None,
-    messages: Sequence[Mapping[str, Any]],
-    tools: Sequence[Mapping[str, Any]] | None,
+    messages: Sequence[ComposerMessage],
+    tools: Sequence[Mapping[str, JsonValue]] | None,
     mutable_positions: frozenset[int],
 ) -> ContextBudgetAnchor:
     """Reuse the newest usable same-model, same-dialect call in this exchange.
@@ -88,8 +90,8 @@ def _call_anchor(
     *,
     model: str,
     dialect: ToolContractDialect | None,
-    messages: Sequence[Mapping[str, Any]],
-    tools: Sequence[Mapping[str, Any]] | None,
+    messages: Sequence[ComposerMessage],
+    tools: Sequence[Mapping[str, JsonValue]] | None,
     mutable_positions: frozenset[int],
 ) -> ContextBudgetAnchor:
     if call.model_requested != model or call.tool_contract_dialect != dialect:
@@ -119,7 +121,7 @@ def _call_anchor(
         return ContextBudgetAnchor(wire_bytes=wire, reason="invalid_prompt_count")
     available = Counter(canonical_json(message) for message in old_messages)
     shared = 0
-    for index, message in enumerate(detach_prompt_guard_messages(messages)[0]):
+    for index, message in enumerate(lower_for_provider(messages).messages):
         encoded = canonical_json(message)
         if index not in mutable_positions and available[encoded]:
             available[encoded] -= 1

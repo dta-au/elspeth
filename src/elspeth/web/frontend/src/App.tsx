@@ -44,6 +44,7 @@ import {
   dispatchArtifactViewIntent,
 } from "./lib/composer-events";
 import { useAuthStore } from "./stores/authStore";
+import { EMAIL_VERIFICATION_RESULT, useEmailVerificationStore } from "./stores/emailVerificationStore";
 import { useMailboxStore } from "./stores/mailboxStore";
 import { initStoreSubscriptions, requestValidate } from "./stores/subscriptions";
 import { useSessionStore } from "./stores/sessionStore";
@@ -120,6 +121,9 @@ function App() {
   const [catalogOpen, setCatalogOpen] = useState(false);
   const logout = useAuthStore((s) => s.logout);
   const authUser = useAuthStore((s) => s.user);
+  const signedInAs = authUser?.username;
+  const emailVerification = useEmailVerificationStore((s) => s.outcome);
+  const dismissEmailVerification = useEmailVerificationStore((s) => s.dismiss);
   const [showPeopleAccess, setShowPeopleAccess] = useState(false);
   // Whether the account menu offers People & access. Asked of the server's
   // capability projection, once per signed-in identity: the entry must not
@@ -196,6 +200,7 @@ function App() {
   const createSession = useSessionStore((s) => s.createSession);
   const activeSessionId = useSessionStore((s) => s.activeSessionId);
   const sessionError = useSessionStore((s) => s.error);
+  const earlierReleaseConversation = useSessionStore((s) => s.earlierReleaseConversation);
   const clearSessionError = useSessionStore((s) => s.clearError);
   const compositionState = useSessionStore((s) => s.compositionState);
   const sessionsLoaded = useSessionStore((s) => s.sessionsLoaded);
@@ -637,6 +642,25 @@ function App() {
         ),
       });
     }
+    if (emailVerification !== null && signedInAs !== undefined) {
+      notices.push({
+        kind: "email-verification",
+        role: emailVerification === "verified" ? "status" : "alert",
+        tone: emailVerification === "verified" ? "success" : "error",
+        content: `${EMAIL_VERIFICATION_RESULT[emailVerification]} You are still signed in as ${signedInAs}.`,
+        action: (
+          <Button
+            variant="bare"
+            type="button"
+            className="alert-banner-action"
+            onClick={dismissEmailVerification}
+            aria-label="Dismiss"
+          >
+            Dismiss
+          </Button>
+        ),
+      });
+    }
     if (staleBuildDetected) {
       notices.push({
         kind: "stale-build",
@@ -709,11 +733,14 @@ function App() {
     sharedImportedBy,
     backendAvailable,
     checkHealth,
+    dismissEmailVerification,
+    emailVerification,
     healthChecking,
     lastHealthCheckAt,
     openSecrets,
     preferencesError,
     redirectToast,
+    signedInAs,
     staleBuildDetected,
     systemStatus,
   ]);
@@ -769,6 +796,37 @@ function App() {
           onOpenLibrary={openLibrary}
           onOpenPeopleAccess={canAdministerPeople ? openPeopleAccess : undefined}
         />
+        {/* Keep the way out visible even with the authoring pane collapsed. */}
+        {activeSessionId !== null && earlierReleaseConversation !== null && (
+          <AlertBanner
+            action={
+              <>
+                <Button
+                  variant="bare"
+                  type="button"
+                  className="alert-banner-action"
+                  onClick={() => void createSession()}
+                >
+                  Start a new session
+                </Button>
+                <Button
+                  variant="bare"
+                  type="button"
+                  className="alert-banner-action"
+                  onClick={() => dispatchArtifactViewIntent({
+                    tab: "yaml",
+                    focusMode: false,
+                    sessionId: activeSessionId,
+                  })}
+                >
+                  Export pipeline (YAML)
+                </Button>
+              </>
+            }
+          >
+            {earlierReleaseConversation}
+          </AlertBanner>
+        )}
         {/* Chat owns errors while a session is active. The landing, tutorial
             and empty workspace must also surface failures before one exists. */}
         {activeSessionId === null && sessionError && (

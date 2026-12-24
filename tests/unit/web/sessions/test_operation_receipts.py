@@ -2,26 +2,38 @@
 
 from __future__ import annotations
 
+from datetime import UTC, datetime
 from uuid import uuid4
 
 import pytest
 import structlog
 from pydantic import BaseModel, ConfigDict
-from sqlalchemy import delete, select, text
+from sqlalchemy import delete, literal, select, text
 
 from elspeth.contracts.blobs import BlobForkFenceLostError, BlobForkWriteFence
 from elspeth.contracts.errors import AuditIntegrityError
+from elspeth.contracts.literal_values import literal_values
 from elspeth.web.blobs import service as blob_service
 from elspeth.web.blobs.service import _require_live_fork_write_fence
 from elspeth.web.coordination.contracts import SessionOperationKind
 from elspeth.web.sessions.engine import create_session_engine
 from elspeth.web.sessions.models import session_operation_receipt_events_table, session_operation_receipts_table
-from elspeth.web.sessions.operation_receipts import operation_receipt_request_hash
+from elspeth.web.sessions.operation_receipts import (
+    _validate_identity,
+    _validate_row,
+    operation_receipt_request_hash,
+    read_operation_receipt,
+    reserve_operation_receipt,
+    settle_operation_receipt,
+)
 from elspeth.web.sessions.protocol import (
     OperationReceiptActive,
     OperationReceiptClaimed,
     OperationReceiptConflictError,
+    OperationReceiptFailed,
+    OperationReceiptFailureCode,
     OperationReceiptFence,
+    OperationReceiptKind,
     OperationReceiptTakenOver,
     SessionForkParentAuthority,
 )
@@ -37,6 +49,66 @@ class _Request(BaseModel):
 
     operation_id: str
     state_id: str | None = None
+
+
+@pytest.mark.parametrize("kind", (*literal_values(OperationReceiptKind), "foreign_kind"))
+def test_receipt_identity_admits_only_owned_kinds(kind):
+    if kind == "foreign_kind":
+        with pytest.raises(ValueError, match="Unsupported operation receipt kind"):
+            _validate_identity(operation_id="receipt", kind=kind, request_hash="a" * 64)
+    else:
+        assert _validate_identity(operation_id="receipt", kind=kind, request_hash="a" * 64) is None
+
+
+@pytest.mark.asyncio
+async def test_receipt_failure_codes_settle_and_replay_without_reclassification(tmp_path) -> None:
+    engine = create_session_engine(f"sqlite:///{tmp_path / 'receipt-failure-codes.db'}")
+    try:
+        initialize_session_schema(engine)
+        with engine.begin() as conn:
+            ensure_test_identity(conn, identity_id="alice")
+        service = SessionServiceImpl(engine, telemetry=build_sessions_telemetry(), log=structlog.get_logger("test.receipts"))
+        session = await service.create_session("alice", "test", "local")
+        now = datetime.now(UTC)
+        with engine.begin() as conn:
+            for code in (*literal_values(OperationReceiptFailureCode), "foreign_code"):
+                receipt = reserve_operation_receipt(
+                    conn,
+                    session_id=session.id,
+                    operation_id=code,
+                    kind="state_revert",
+                    request_hash="a" * 64,
+                    actor="test",
+                    lease_seconds=60,
+                    now=now,
+                )
+                assert isinstance(receipt, OperationReceiptClaimed)
+                if code == "foreign_code":
+                    with pytest.raises(ValueError, match="closed failure code"):
+                        settle_operation_receipt(conn, receipt.fence, now=now, actor="test", failure_code=code)
+                    row = read_operation_receipt(conn, session_id=session.id, operation_id=code)
+                    assert row is not None and row["status"] == "in_progress"
+                    continue
+                assert settle_operation_receipt(conn, receipt.fence, now=now, actor="test", failure_code=code) == OperationReceiptFailed(
+                    failure_code=code, failure_diagnostics=()
+                )
+                row = read_operation_receipt(conn, session_id=session.id, operation_id=code)
+                assert row is not None and row["failure_code"] == code
+
+            columns = session_operation_receipts_table.c
+            foreign = (
+                conn.execute(
+                    select(
+                        *(literal("foreign_code").label("failure_code") if col is columns.failure_code else col for col in columns)
+                    ).where(columns.session_id == str(session.id), columns.operation_id == "request_cancelled")
+                )
+                .mappings()
+                .one()
+            )
+            with pytest.raises(AuditIntegrityError, match="failed bundle is invalid"):
+                _validate_row(foreign, session_id=str(session.id), operation_id="request_cancelled")
+    finally:
+        engine.dispose()
 
 
 @pytest.mark.asyncio

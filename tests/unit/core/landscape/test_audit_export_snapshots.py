@@ -27,6 +27,7 @@ from elspeth.contracts.coordination import CoordinationToken
 from elspeth.contracts.enums import RunStatus
 from elspeth.contracts.errors import AuditIntegrityError, RunLeadershipLostError
 from elspeth.contracts.hashing import canonical_json
+from elspeth.contracts.rate_limit import NO_RATE_LIMIT_REGISTRY
 from elspeth.contracts.sink_effects import AuditExportFormat, AuditExportSignedManifestInput, AuditExportSigningMode
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.execution.audit_export_snapshots import (
@@ -91,6 +92,7 @@ def _insert_terminal_run(db: LandscapeDB, run_id: str = "run-export") -> None:
                 completed_at=COMPLETED_AT,
                 config_hash="0" * 64,
                 settings_json="{}",
+                rate_limit_policy_json=NO_RATE_LIMIT_REGISTRY.to_json(),
                 canonical_version="v1",
                 status="completed",
                 openrouter_catalog_sha256="1" * 64,
@@ -112,7 +114,7 @@ def _derivation_config(*, signed: bool = False) -> AuditExportDerivationConfig:
         export_format="json",
         exporter_version="landscape-exporter-auth-v2",
         compartment_id="test-compartment",
-        serialization_version="audit-export-v3",
+        serialization_version="audit-export-v4",
         chunking_algorithm_version="complete-frame-v1",
         include_raw_error_rows=False,
         per_chunk_record_limit=100,

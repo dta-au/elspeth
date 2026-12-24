@@ -9,19 +9,22 @@ can enumerate and re-fetch every sink output the run produced.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 import pytest
 from pydantic import ValidationError
-from sqlalchemy import text
+from sqlalchemy import create_engine, literal, select, text, union_all, update
 
 from elspeth.contracts import NodeType
 from elspeth.contracts.schema import SchemaConfig
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.factory import RecorderFactory
 from elspeth.core.landscape.run_coordination_repository import fenced_leader_transaction
+from elspeth.core.landscape.schema import artifacts_table
 from elspeth.web.execution.outputs import (
+    _written_again_since,
     load_run_outputs_for_settings,
     path_or_uri_to_filesystem_path,
 )
@@ -131,6 +134,19 @@ def test_load_run_outputs_returns_all_artifacts_without_preview_cap(tmp_path: Pa
         assert response.run_id == run_id
         assert response.landscape_run_id == run_id
         assert len(response.artifacts) == 25
+
+
+def test_artifact_time_read_from_sqlite_names_utc(tmp_path: Path) -> None:
+    """The output panel shows this time in the browser's zone, so the answer must name the stored zone."""
+    with LandscapeDB.from_url(f"sqlite:///{tmp_path / 'audit.db'}") as db:
+        _seed_run_with_artifacts(db, "web-run-1", [("art-1", str(tmp_path / "out.csv"), "a" * 64, 1, "sink")])
+        stored = datetime(2026, 5, 15, 13, 0, tzinfo=UTC)
+        with db.write_connection() as conn:
+            conn.execute(update(artifacts_table).values(created_at=stored))
+        (artifact,) = load_run_outputs_from_db(db, run_id="web-run-1", landscape_run_id="web-run-1").artifacts
+
+    assert artifact.created_at == stored
+    assert artifact.model_dump(mode="json")["created_at"] == "2026-05-15T13:00:00Z"
 
 
 def test_load_run_outputs_records_exists_now_filesystem_check(tmp_path: Path) -> None:
@@ -277,6 +293,28 @@ def test_downloadable_true_when_file_inside_allowlist_and_exists(tmp_path: Path)
         response = load_run_outputs_from_db(db, run_id=run_id, landscape_run_id=run_id, data_dir=data_dir)
 
     assert response.artifacts[0].downloadable is True
+
+
+def test_the_last_write_of_a_file_is_told_by_its_streams_order_and_by_nothing_else(tmp_path: Path) -> None:
+    """Rows come in the order of their time stamps, which two servers' clocks or equal stamps can turn round."""
+    plain, spaced = tmp_path / "out.csv", tmp_path / "with space.csv"
+    listed = [
+        ("later", "stream", 2, str(plain), "c"),
+        ("same content as the last", "stream", 1, plain.as_uri(), "c"),
+        ("first", "stream", 0, str(plain), "a"),
+        ("first, other spelling", "spaced", 0, str(spaced), "a"),
+        ("later, other spelling", "spaced", 1, spaced.as_uri(), "b"),
+        ("another output", "other", 0, str(plain), "x"),
+        ("no order", None, None, str(plain), "y"),
+        ("not a file", "remote", 0, "azure://box/out.csv", "a"),
+        ("not a file, later", "remote", 1, "azure://box/out.csv", "b"),
+    ]
+    names = ("artifact_id", "stream_id", "stream_sequence", "path_or_uri", "content_hash")
+    writes = [select(*(literal(value).label(name) for name, value in zip(names, write, strict=True))) for write in listed]
+    with create_engine("sqlite://").connect() as conn:
+        rows = conn.execute(union_all(*writes)).all()
+
+    assert _written_again_since(rows) == {"first", "first, other spelling"}
 
 
 def test_downloadable_false_when_file_inside_allowlist_but_missing(tmp_path: Path) -> None:

@@ -3,11 +3,14 @@
 import json
 from dataclasses import FrozenInstanceError
 from types import MappingProxyType
+from typing import cast
 
 import pytest
 
 from elspeth.contracts.errors import FrameworkBugError
+from elspeth.contracts.plugin_assistance import ComposerHint
 from elspeth.web.catalog.schemas import PluginSchemaInfo
+from elspeth.web.composer import planner_authoring_aids
 from elspeth.web.composer.planner_authoring_aids import (
     SchemaContractProjectionUnsupported,
     planner_plugin_contract,
@@ -38,7 +41,7 @@ def schema() -> PluginSchemaInfo:
                 {"name": "odd/name ☃", "kind": "text", "required": True, "label": "A label", "default": {"nested": [None, 2.5, True]}}
             ]
         },
-        composer_hints=("Use exact fields",),
+        composer_hints=(ComposerHint("Use exact fields"),),
     )
 
 
@@ -123,6 +126,23 @@ def test_valid_large_schema_keeps_projection_refusal_separate() -> None:
     assert admitted.to_wire() == original.model_dump(mode="json")
     with pytest.raises(SchemaContractProjectionUnsupported):
         planner_plugin_contract_from_snapshot(admitted.snapshot)
+
+
+def test_contract_construction_defect_is_not_a_projection_refusal() -> None:
+    original = schema()
+    with pytest.raises(TypeError) as caught:
+        planner_authoring_aids._planner_plugin_contract(
+            original.plugin_type,
+            original.name,
+            original.json_schema,
+            original.knob_schema,
+            original.composer_hints,
+            cast(tuple[str, ...], list(original.aggregation_output_modes)),
+            original.usage_when_not_to_use,
+            original.web_config_authority,
+            (),
+        )
+    assert type(caught.value) is TypeError
 
 
 def test_unknown_finite_schema_extension_is_independent_projection_refusal() -> None:

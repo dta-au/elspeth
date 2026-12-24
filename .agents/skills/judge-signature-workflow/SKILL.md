@@ -17,8 +17,9 @@ description: >
 
 The `trust_tier.tier_model` allowlist seals every judge-gated suppression with an
 **operator-held HMAC signature**. Acquiring, repairing, and rotating those
-signatures runs across a two-actor seam. This skill is how to drive it; the full
-command/flag reference is `docs/judge-signature-handoff.md`.
+signatures runs across a two-actor seam. This skill covers staging, operator
+signing and recovery. Use `elspeth-lints sign-bundle --help` or
+`elspeth-lints rekey --help` for the installed CLI's flags.
 
 ## The one rule everything follows from ([O1])
 
@@ -238,5 +239,4 @@ journal.
 
 This seam replaces the per-release signing runbooks and the one-shot
 `scripts/cicd/sign_accept_backlog.py` driver. Do not resurrect hand-edited signing
-ceremony — stage a bundle and have the operator fire it. Full detail, all flags,
-and the lane semantics: `docs/judge-signature-handoff.md`.
+ceremony — stage a bundle and have the operator fire it.

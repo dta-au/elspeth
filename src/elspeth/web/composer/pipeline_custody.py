@@ -22,9 +22,11 @@ from sqlalchemy import Engine
 
 from elspeth.contracts.blobs import (
     AllowedMimeType,
+    BlobContentMissingError,
     BlobRecord,
     InlineCustodyRequest,
 )
+from elspeth.contracts.composer_effect_receipts import EffectArgumentsDigest, EffectOrigin
 from elspeth.contracts.enums import CreationModality
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.freeze import freeze_fields
@@ -37,9 +39,10 @@ from elspeth.web.blobs.service import (
     content_hash,
     inline_custody_blob_id,
     inline_custody_storage_path,
+    open_blob_custody_content,
     sanitize_filename,
 )
-from elspeth.web.composer.authority_hashing import composer_authority_hash
+from elspeth.web.composer.authority_hashing import canonical_json_and_hash, composer_authority_hash, project_composer_authority_payload
 from elspeth.web.sessions.protocol import SessionOperationAuthority
 
 if TYPE_CHECKING:
@@ -118,8 +121,11 @@ def inline_custody_manifest_redaction_input(arguments: Mapping[str, Any]) -> dic
 
 
 def _contains_inline_blob(value: Any) -> bool:
+    """Find leftover inline content, treating a JSON null as an absent binding."""
     if type(value) is dict:
-        return "inline_blob" in value or any(_contains_inline_blob(child) for child in value.values())
+        if "inline_blob" in value and value["inline_blob"] is not None:
+            return True
+        return any(_contains_inline_blob(child) for child in value.values())
     if type(value) is list:
         return any(_contains_inline_blob(child) for child in value)
     return False
@@ -138,6 +144,8 @@ class PipelineCustodyPreparation:
     """
 
     arguments: Mapping[str, Any]
+    authority_arguments_canonical: str
+    arguments_digest: EffectArgumentsDigest
     request: InlineCustodyRequest
     blob_id: UUID
     max_storage_per_session: int
@@ -265,7 +273,7 @@ def prepare_pipeline_custody(
         if type(inline_blob) is not dict:
             raise AuditIntegrityError("Pipeline custody requires canonical source.inline_blob arguments")
         _validate_prepared_inline_blob(inline_blob, prepared)
-        if "blob_id" in source:
+        if "blob_id" in source and source["blob_id"] is not None:
             raise AuditIntegrityError("Pipeline custody refuses source arguments containing both blob_id and inline_blob")
         options = source["options"] if "options" in source else None
         if options is not None and type(options) is not dict:
@@ -321,18 +329,20 @@ def prepare_pipeline_custody(
         prompt_markers.append(marker)
     if _contains_inline_blob(safe_arguments):
         raise AuditIntegrityError("Pipeline custody rewrite left an inline_blob member in proposal arguments")
-    identity_hash = prompt_arguments_hash or composer_authority_hash(safe_arguments)
-    source_count = 1 if prepared is not None else 0
-    for index, marker in enumerate(prompt_markers):
-        request = replace(requests[source_count + index], identity_arguments_hash=identity_hash)
-        requests[source_count + index] = request
-        marker["blob_ref"] = str(inline_custody_blob_id(request))
-    safe_arguments_hash = composer_authority_hash(safe_arguments)
+    if prompt_markers:
+        identity_hash = prompt_arguments_hash or composer_authority_hash(safe_arguments)
+        source_count = 1 if prepared is not None else 0
+        for index, marker in enumerate(prompt_markers, start=source_count):
+            request = replace(requests[index], identity_arguments_hash=identity_hash)
+            requests[index] = request
+            marker["blob_ref"] = str(inline_custody_blob_id(request))
+    authority_canonical, authority_hash = canonical_json_and_hash(project_composer_authority_payload(safe_arguments))
+    arguments_digest = EffectArgumentsDigest.set_pipeline(authority_hash=authority_hash)
     rebound: list[InlineCustodyRequest] = []
     for request in requests:
         blob_id = inline_custody_blob_id(request)
         final_arguments_hash = (
-            (prompt_arguments_hash or safe_arguments_hash) if request.creation_modality is not CreationModality.VERBATIM else None
+            (prompt_arguments_hash or arguments_digest.value) if request.creation_modality is not CreationModality.VERBATIM else None
         )
         final_request = replace(request, creating_arguments_hash=final_arguments_hash)
         if inline_custody_blob_id(final_request) != blob_id:
@@ -340,6 +350,8 @@ def prepare_pipeline_custody(
         rebound.append(final_request)
     return PipelineCustodyPreparation(
         arguments=safe_arguments,
+        authority_arguments_canonical=authority_canonical,
+        arguments_digest=arguments_digest,
         request=rebound[0],
         blob_id=inline_custody_blob_id(rebound[0]),
         max_storage_per_session=max_storage_per_session,
@@ -353,6 +365,8 @@ async def finalize_pipeline_custody(
     engine: Engine,
     data_dir: str | Path,
     max_storage_per_session: int,
+    origin: EffectOrigin,
+    effect_arguments: EffectArgumentsDigest,
     session_operation_context: SessionOperationContext | None = None,
     session_operation_authority: SessionOperationAuthority | None = None,
 ) -> BlobRecord:
@@ -373,15 +387,24 @@ async def finalize_pipeline_custody(
     )
     records: list[BlobRecord] = []
     for request in (preparation.request, *preparation.additional_requests):
-        record = await service.reserve_inline_custody(request, session_operation_context=session_operation_context)
+        record = await service.reserve_inline_custody(
+            request,
+            session_operation_context=session_operation_context,
+            origin=origin,
+            effect_arguments=effect_arguments,
+        )
         blob_id = inline_custody_blob_id(request)
         if record.id != blob_id:
             raise AuditIntegrityError("Inline custody returned a blob id different from the prepared proposal")
+        # The fence proof is synchronous SQL, so it runs inside the same worker
+        # call as the comparison and read it must follow.
         await run_sync_in_worker(
             verify_finalized_pipeline_custody,
             replace(preparation, request=request, blob_id=blob_id, additional_requests=()),
             record,
             data_dir=data_dir,
+            session_operation_context=session_operation_context,
+            session_operation_authority=session_operation_authority,
         )
         records.append(record)
     return records[0]
@@ -393,6 +416,8 @@ def finalize_pipeline_custody_sync(
     engine: Engine,
     data_dir: str | Path,
     max_storage_per_session: int,
+    origin: EffectOrigin,
+    effect_arguments: EffectArgumentsDigest,
     session_operation_context: SessionOperationContext | None,
     session_operation_authority: SessionOperationAuthority | None,
 ) -> BlobRecord:
@@ -426,13 +451,19 @@ def finalize_pipeline_custody_sync(
             creating_composer_skill_hash=fields["creating_composer_skill_hash"],
             creating_arguments_hash=fields["creating_arguments_hash"],
             idempotent=True,
+            origin=origin,
+            effect_arguments=effect_arguments,
             session_operation_context=session_operation_context,
             session_operation_authority=session_operation_authority,
         )
         if type(record) is not BlobRecord:
             raise AuditIntegrityError("Fenced pipeline custody persistence returned a raw row")
         verify_finalized_pipeline_custody(
-            replace(preparation, request=request, blob_id=blob_id, additional_requests=()), record, data_dir=data_dir
+            replace(preparation, request=request, blob_id=blob_id, additional_requests=()),
+            record,
+            data_dir=data_dir,
+            session_operation_context=session_operation_context,
+            session_operation_authority=session_operation_authority,
         )
         records.append(record)
     return records[0]
@@ -443,8 +474,72 @@ def verify_finalized_pipeline_custody(
     record: BlobRecord,
     *,
     data_dir: str | Path,
+    session_operation_context: SessionOperationContext,
+    session_operation_authority: SessionOperationAuthority,
 ) -> None:
-    """Verify publication returned the exact row the preparation promised.
+    """Verify the settled row and file, then prove the caller still holds its fence.
+
+    The comparison and the byte read come first; the fence proof follows on
+    every outcome. Losing the fence is permanent (the operation epoch only
+    grows) and every writer that could change this row or file needs the
+    fence, so a fence still held after the read covers the whole read. A proof
+    taken before the read would miss a takeover that lands during it.
+
+    ``compare_and_swap`` is a fresh, locked read of the fence row against the
+    database clock. It never extends the lease.
+
+    - Fence lost: ``SessionOperationFenceLost`` propagates, even when the row
+      and file matched, and in place of any discrepancy, never chained to it:
+      a successor may legitimately have changed or removed the file. This
+      includes a lease that expired with no successor, because an owner
+      without a live lease must not settle custody.
+    - Fence held: a discrepancy is an integrity failure of our own custody and
+      raises unchanged; a match returns.
+    - Fence unknown: the proof's own failure propagates in place of any
+      discrepancy, unchained.
+    """
+    if type(preparation) is not PipelineCustodyPreparation:
+        raise TypeError("preparation must be an exact PipelineCustodyPreparation")
+    if type(record) is not BlobRecord:
+        raise TypeError("record must be an exact BlobRecord")
+    if type(session_operation_context) is not SessionOperationContext:
+        raise TypeError("session_operation_context must be an exact SessionOperationContext")
+    if session_operation_context.fence.session_id != str(preparation.request.session_id):
+        raise AuditIntegrityError("Pipeline custody operation targets a different session")
+    discrepancy = _observe_custody_discrepancy(preparation, record, data_dir=data_dir)
+    # No exception is being handled here, so a fence loss or proof failure
+    # raised by this call carries no discrepancy as its context.
+    session_operation_authority.compare_and_swap(session_operation_context)
+    if discrepancy is not None:
+        raise discrepancy
+
+
+def _observe_custody_discrepancy(
+    preparation: PipelineCustodyPreparation,
+    record: BlobRecord,
+    *,
+    data_dir: str | Path,
+) -> AuditIntegrityError | FileNotFoundError | None:
+    """Return the discrepancy the comparison found, or ``None`` on a match.
+
+    The caller decides what the discrepancy means only after it has proved its
+    fence. A successor's delete between the existence check and the read
+    surfaces as ``FileNotFoundError``, so that waits for the proof too.
+    """
+    try:
+        _compare_finalized_custody(preparation, record, data_dir=data_dir)
+    except (AuditIntegrityError, FileNotFoundError) as observed:
+        return observed
+    return None
+
+
+def _compare_finalized_custody(
+    preparation: PipelineCustodyPreparation,
+    record: BlobRecord,
+    *,
+    data_dir: str | Path,
+) -> None:
+    """Compare the settled row and file with what the preparation promised.
 
     Agreeing on the blob id shows only that the write was addressed correctly;
     it cannot show that the persisted row and the file on disk carry the bytes
@@ -460,15 +555,11 @@ def verify_finalized_pipeline_custody(
     SQLite round-trip returns it naive, so awareness is not a property this
     storage layer can promise on every backend.
 
-    The symbolic-link guard tests the settled file itself, not its ancestors:
-    ``inline_custody_storage_path`` already resolves ``data_dir``, so a link
-    planted at the blob path is the reachable case, while walking the operator's
-    configured parents would reject legitimate deployments.
+    The settled bytes are read as every blob reader reads them: the file, its
+    session directory and the blob root must not be links. The operator's
+    configured parents may be: ``inline_custody_storage_path`` resolves
+    ``data_dir``.
     """
-    if type(preparation) is not PipelineCustodyPreparation:
-        raise TypeError("preparation must be an exact PipelineCustodyPreparation")
-    if type(record) is not BlobRecord:
-        raise TypeError("record must be an exact BlobRecord")
     request = preparation.request
     fields = _normalized_inline_custody_fields(request)
     storage_path = inline_custody_storage_path(
@@ -501,10 +592,10 @@ def verify_finalized_pipeline_custody(
             raise AuditIntegrityError(f"Inline custody finalization returned mismatched {field_name}")
     if type(record.created_at) is not datetime:
         raise AuditIntegrityError("Inline custody finalization returned mismatched created_at")
-    if storage_path.is_symlink():
-        raise AuditIntegrityError("Inline custody finalization returned a symbolic-link storage path")
-    if not storage_path.is_file():
-        raise AuditIntegrityError("Inline custody finalization returned a missing storage file")
-    stored_bytes = storage_path.read_bytes()
+    try:
+        with open_blob_custody_content(storage_path, session_id=fields["session_id"], blob_id=str(preparation.blob_id)) as handle:
+            stored_bytes = handle.read()
+    except BlobContentMissingError as exc:
+        raise AuditIntegrityError("Inline custody finalization returned a missing storage file") from exc
     if not hmac.compare_digest(stored_bytes, request.content):
         raise AuditIntegrityError("Inline custody finalization returned mismatched storage bytes")

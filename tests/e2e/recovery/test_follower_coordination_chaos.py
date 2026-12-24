@@ -31,11 +31,9 @@ Cross-cutting invariants asserted for every test:
 
 from __future__ import annotations
 
-import types
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
-from unittest.mock import patch
 
 import pytest
 from sqlalchemy import select, update
@@ -58,16 +56,11 @@ from tests.e2e.recovery.harness import (
     _run_workers,
 )
 from tests.e2e.recovery.test_follower_join_and_drain import (
-    _get_db_config_hash,
     _join_follower,
-    _join_inputs,
-    _orchestrator,
     _seat_run_with_live_leader,
     _seed_ready_row,
 )
 from tests.fixtures.landscape import expire_lease, leader_token_for, member_token_for
-
-_GUARD_LIVE_SEAT_WINDOW_SECONDS = 10**9
 
 
 class _FollowerDrainFake:
@@ -106,23 +99,24 @@ def _seed_ready_row_direct(crashed: Any, *, ingest_sequence: int) -> tuple[str, 
     with no run_workers side effects.  Returns (token_id, work_item_id).
     """
     data = {"id": ingest_sequence, "value": ingest_sequence * 10}
-    row, token = crashed.factory.data_flow.create_row_with_token(
+    leader = leader_token_for(crashed.db, crashed.run_id)
+    factory = crashed.leader_factory(leader)
+    row, token = factory.data_flow.create_row_with_token(
         source_node_id=crashed.source_node_id,
         row_index=ingest_sequence,
         data=data,
         source_row_index=ingest_sequence,
         ingest_sequence=ingest_sequence,
-        coordination_token=leader_token_for(crashed.db, crashed.run_id),
+        coordination_token=leader,
     )
-    work_item = crashed.repo.enqueue_ready(
+    work_item = factory.scheduler.enqueue_ready(
         token_id=token.token_id,
         row_id=row.row_id,
         node_id=crashed.journal_node_id,
         step_index=crashed.journal_step_index,
         ingest_sequence=ingest_sequence,
         row_payload_json=TokenSchedulerRepository.serialize_row_payload(PipelineRow(data, _observed_contract(data))),
-        member_token=leader_token_for(crashed.db, crashed.run_id).membership,
-        # No worker_id → unfenced legacy enqueue (test/harness use case)
+        member_token=leader.membership,
     )
     return token.token_id, work_item.work_item_id
 
@@ -157,27 +151,13 @@ class TestFollowerIsolation:
         # Admit two followers.
         follower_a = _join_follower(crashed, leader_token)
         # Admit second follower with a second join_run call.
-        db_hash = _get_db_config_hash(crashed)
-        with (
-            patch("elspeth.engine.orchestrator.join_admission.resolve_config", return_value={}),
-            patch("elspeth.engine.orchestrator.join_admission.stable_hash", return_value=db_hash),
-        ):
-            follower_b = (
-                _orchestrator(crashed)
-                .join_run(
-                    run_id=crashed.run_id,
-                    settings=types.SimpleNamespace(),
-                    window_seconds=_GUARD_LIVE_SEAT_WINDOW_SECONDS,
-                    **_join_inputs(),
-                )
-                .worker_id
-            )
+        follower_b = _join_follower(crashed, leader_token)
 
         # Seed one READY row for follower-A to claim.
         token_id, _wid = _seed_ready_row(crashed, ingest_sequence=10)
 
         # Follower-A claims the row (now LEASED by A).
-        claimed_a = crashed.repo.claim_ready(
+        claimed_a = crashed.scheduler_for(follower_a).claim_ready(
             lease_owner=follower_a,
             lease_seconds=_DEFAULT_LEASE_SECONDS,
             member_token=member_token_for(crashed.db.engine, run_id=crashed.run_id, worker_id=follower_a),
@@ -186,7 +166,7 @@ class TestFollowerIsolation:
         assert claimed_a.lease_owner == follower_a
 
         # Follower-B tries claim_ready — no READY row available → None.
-        claimed_b = crashed.repo.claim_ready(
+        claimed_b = crashed.scheduler_for(follower_b).claim_ready(
             lease_owner=follower_b,
             lease_seconds=_DEFAULT_LEASE_SECONDS,
             member_token=member_token_for(crashed.db.engine, run_id=crashed.run_id, worker_id=follower_b),
@@ -221,6 +201,7 @@ class TestFollowerIsolation:
 
         # Seed a READY row BEFORE eviction (avoids claim collision with temp workers).
         token_id, _wid = _seed_ready_row_direct(crashed, ingest_sequence=11)
+        scheduler = crashed.scheduler_for(follower_id)
 
         # Evict the follower (simulate leader's §C.2 sweep).
         with crashed.db.engine.begin() as conn:
@@ -233,7 +214,7 @@ class TestFollowerIsolation:
         # Evicted follower tries to claim → claim_verb_fence_clause detects
         # non-active row → raises RunWorkerEvictedError (§C case (a)).
         with pytest.raises(RunMembershipLostError) as exc_info:
-            crashed.repo.claim_ready(
+            scheduler.claim_ready(
                 lease_owner=follower_id,
                 lease_seconds=_DEFAULT_LEASE_SECONDS,
                 member_token=member_token_for(crashed.db.engine, run_id=crashed.run_id, worker_id=follower_id),
@@ -264,28 +245,14 @@ class TestFollowerIsolation:
         leader_token = _seat_run_with_live_leader(crashed, leader_id=leader_id)
         follower_a = _join_follower(crashed, leader_token)
 
-        db_hash = _get_db_config_hash(crashed)
-        with (
-            patch("elspeth.engine.orchestrator.join_admission.resolve_config", return_value={}),
-            patch("elspeth.engine.orchestrator.join_admission.stable_hash", return_value=db_hash),
-        ):
-            follower_b = (
-                _orchestrator(crashed)
-                .join_run(
-                    run_id=crashed.run_id,
-                    settings=types.SimpleNamespace(),
-                    window_seconds=_GUARD_LIVE_SEAT_WINDOW_SECONDS,
-                    **_join_inputs(),
-                )
-                .worker_id
-            )
+        follower_b = _join_follower(crashed, leader_token)
 
         # Seed two READY rows using direct enqueue (safe with multiple rows).
         token_a, _wid_a = _seed_ready_row_direct(crashed, ingest_sequence=20)
         token_b, _wid_b = _seed_ready_row_direct(crashed, ingest_sequence=21)
 
         # Follower-A claims its row.
-        claimed_a = crashed.repo.claim_ready(
+        claimed_a = crashed.scheduler_for(follower_a).claim_ready(
             lease_owner=follower_a,
             lease_seconds=_DEFAULT_LEASE_SECONDS,
             member_token=member_token_for(crashed.db.engine, run_id=crashed.run_id, worker_id=follower_a),
@@ -294,7 +261,7 @@ class TestFollowerIsolation:
         token_a_claimed = claimed_a.token_id
 
         # Follower-B claims the remaining row.
-        claimed_b = crashed.repo.claim_ready(
+        claimed_b = crashed.scheduler_for(follower_b).claim_ready(
             lease_owner=follower_b,
             lease_seconds=_DEFAULT_LEASE_SECONDS,
             member_token=member_token_for(crashed.db.engine, run_id=crashed.run_id, worker_id=follower_b),
@@ -339,28 +306,14 @@ class TestFollowerIsolation:
         leader_token = _seat_run_with_live_leader(crashed, leader_id=leader_id)
         follower_a = _join_follower(crashed, leader_token)
 
-        db_hash = _get_db_config_hash(crashed)
-        with (
-            patch("elspeth.engine.orchestrator.join_admission.resolve_config", return_value={}),
-            patch("elspeth.engine.orchestrator.join_admission.stable_hash", return_value=db_hash),
-        ):
-            follower_b = (
-                _orchestrator(crashed)
-                .join_run(
-                    run_id=crashed.run_id,
-                    settings=types.SimpleNamespace(),
-                    window_seconds=_GUARD_LIVE_SEAT_WINDOW_SECONDS,
-                    **_join_inputs(),
-                )
-                .worker_id
-            )
+        follower_b = _join_follower(crashed, leader_token)
 
         # Seed two disjoint READY rows using direct enqueue (safe with multiple rows).
         token_a, _wid_a = _seed_ready_row_direct(crashed, ingest_sequence=30)
         token_b, _wid_b = _seed_ready_row_direct(crashed, ingest_sequence=31)
 
         # Follower-A claims one row.
-        claimed_a = crashed.repo.claim_ready(
+        claimed_a = crashed.scheduler_for(follower_a).claim_ready(
             lease_owner=follower_a,
             lease_seconds=_DEFAULT_LEASE_SECONDS,
             member_token=member_token_for(crashed.db.engine, run_id=crashed.run_id, worker_id=follower_a),
@@ -370,7 +323,7 @@ class TestFollowerIsolation:
         assert claimed_a.attempt == 1
 
         # Follower-B claims the remaining row.
-        claimed_b = crashed.repo.claim_ready(
+        claimed_b = crashed.scheduler_for(follower_b).claim_ready(
             lease_owner=follower_b,
             lease_seconds=_DEFAULT_LEASE_SECONDS,
             member_token=member_token_for(crashed.db.engine, run_id=crashed.run_id, worker_id=follower_b),
@@ -450,7 +403,7 @@ class TestFollowerChaos:
         token_y, _wid_y = _seed_ready_row_direct(crashed, ingest_sequence=41)
 
         # Leader claims first.
-        leader_claim = crashed.repo.claim_ready(
+        leader_claim = crashed.scheduler_for(leader_id).claim_ready(
             lease_owner=leader_id,
             lease_seconds=_DEFAULT_LEASE_SECONDS,
             member_token=member_token_for(crashed.db.engine, run_id=crashed.run_id, worker_id=leader_id),
@@ -458,7 +411,7 @@ class TestFollowerChaos:
         assert leader_claim is not None, "leader must claim one of the READY rows"
 
         # Follower claims next (the remaining READY row).
-        follower_claim = crashed.repo.claim_ready(
+        follower_claim = crashed.scheduler_for(follower_id).claim_ready(
             lease_owner=follower_id,
             lease_seconds=_DEFAULT_LEASE_SECONDS,
             member_token=member_token_for(crashed.db.engine, run_id=crashed.run_id, worker_id=follower_id),
@@ -514,7 +467,7 @@ class TestFollowerChaos:
         token_id, _wid = _seed_ready_row_direct(crashed, ingest_sequence=50)
 
         # Follower claims the row.
-        claimed = crashed.repo.claim_ready(
+        claimed = crashed.scheduler_for(follower_id).claim_ready(
             lease_owner=follower_id,
             lease_seconds=_DEFAULT_LEASE_SECONDS,
             member_token=member_token_for(crashed.db.engine, run_id=crashed.run_id, worker_id=follower_id),
@@ -534,7 +487,7 @@ class TestFollowerChaos:
         clock.advance(_DEFAULT_LEASE_SECONDS + 100)
         expire_lease(crashed.db.engine, claimed.work_item_id)
 
-        recovered = crashed.repo.recover_expired_leases(coordination_token=leader_token)
+        recovered = crashed.leader_factory(leader_token).scheduler.recover_expired_leases(coordination_token=leader_token)
         assert recovered >= 1, "reaper must recover the follower's lapsed lease"
 
         # The item is now READY with attempt bumped to 2.
@@ -617,7 +570,7 @@ class TestFollowerChaos:
         token_id, _wid = _seed_ready_row_direct(crashed, ingest_sequence=60)
 
         # Follower claims the row.
-        claimed = crashed.repo.claim_ready(
+        claimed = crashed.scheduler_for(follower_id).claim_ready(
             lease_owner=follower_id,
             lease_seconds=_DEFAULT_LEASE_SECONDS,
             member_token=member_token_for(crashed.db.engine, run_id=crashed.run_id, worker_id=follower_id),
@@ -659,7 +612,7 @@ class TestFollowerChaos:
         # Reaper is called by the leader WITH a coordination_token so the
         # liveness-aware gate (§A.5) is active.  The follower's item lease IS
         # expired, but its run_workers row is still registry-live → reaper skips it.
-        crashed.repo.recover_expired_leases(
+        crashed.leader_factory(leader_token).scheduler.recover_expired_leases(
             coordination_token=leader_token,
         )
         # The reaper skips items owned by registry-live workers.

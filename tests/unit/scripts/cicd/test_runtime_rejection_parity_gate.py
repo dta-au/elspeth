@@ -69,7 +69,15 @@ from scripts.cicd.runtime_rejection_parity import (
 # resolve_guaranteed_field_type and no structural source-type channel. Tracked as
 # elspeth-98b238bb3c (Stage-1 mirror; shares the probe-plumbing need with
 # elspeth-239500195b); ratchet back to 13 when it lands.
-UNMIRRORED_CEILING = 14  # 13->14: observed-producer declared types (elspeth-e6e552ce34); ratchet back with elspeth-98b238bb3c
+# The shared database URL parser replaced the malformed-DSN rejection
+# (e1794d62d3353207). The reviewed manifest went from 13 sites to 12.
+# 13: + builder.py::_refuse_shared_write_targets. The composer can author two
+# outputs that write to one file or object. The rule compares constructed
+# outputs, and Stage 1 constructs none, so it accepts them. The web validation
+# and the preview refuse them with outputs_share_write_target, but that is
+# Stage 2 coverage, not a mirror. Recorded for 0.8.22: composer Stage 1 mirror
+# of shared output targets; ratchet back to 12 when it lands.
+UNMIRRORED_CEILING = 13
 
 
 # --------------------------------------------------------------------------

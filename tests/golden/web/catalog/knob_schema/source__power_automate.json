@@ -31,8 +31,8 @@
         "tier": "common"
       },
       {
-        "default": 90,
-        "description": "Total wall-clock seconds from dispatch for each HTTP exchange, including DNS, connect, TLS, send, headers, body, and every redirect hop; maximum 110 seconds. Rate-limiter waits are bounded separately by the same number of seconds.",
+        "default": 90.0,
+        "description": "Total seconds per HTTP exchange from dispatch through response decoding (maximum 110). DNS lookup and credential acquisition precede dispatch. Local rate-limiter waits are excluded. These waits have no time limit unless the operator sets a default or per-service cap.",
         "kind": "number-float",
         "label": "Timeout Seconds",
         "name": "timeout_seconds",

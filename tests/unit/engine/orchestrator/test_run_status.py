@@ -33,14 +33,16 @@ from elspeth.contracts.checkpoint import ResumeRefusalCause
 from elspeth.contracts.enums import FrameKind, RunStatus, TerminalOutcome, TerminalPath
 from elspeth.contracts.errors import AuditIntegrityError, OrchestrationInvariantError
 from elspeth.contracts.events import RunCompletionStatus
+from elspeth.contracts.group_binding_view import GroupBindingView
 from elspeth.contracts.run_result import RunResult
 from elspeth.core.checkpoint.recovery import (
-    GroupBindingView,
+    GroupSatisfiabilityMode,
     GroupSatisfiabilityResumeGate,
     UnsatisfiableGroupMember,
 )
 from elspeth.core.checkpoint.recovery import ResumeCheck as _ResumeCheck
 from elspeth.core.landscape.factory import RecorderFactory
+from elspeth.core.landscape.rejected_rows import RefusedRejectedRows
 from elspeth.engine.orchestrator import run_status
 from elspeth.engine.orchestrator.run_status import (
     assert_bound_groups_settled_from_audit,
@@ -93,6 +95,9 @@ class _FakeRunStatusProjection:
 
     def count_failed_collector_groups(self, run_id: str) -> int:
         return 0
+
+    def count_refused_rejected_rows(self, run_id: str) -> RefusedRejectedRows:
+        return RefusedRejectedRows(on_fallback=0, discarded=0)
 
 
 @dataclass(frozen=True, slots=True)
@@ -332,7 +337,14 @@ class TestAssertBoundGroupsSettledFromAudit:
 
     _DB = object()
     _GRAPH = object()
-    _VIEW = GroupBindingView(fork_branch_closers={}, fork_branch_rosters={}, scope_opener_closers={})
+    _VIEW = GroupBindingView(
+        fork_branch_closers={},
+        fork_branch_rosters={},
+        scope_opener_closers={},
+        coalesce_closer_nodes={},
+        collector_closer_nodes={},
+        require_all_collectors=frozenset(),
+    )
 
     def _wire(self, monkeypatch: pytest.MonkeyPatch, gate: GroupSatisfiabilityResumeGate) -> list[tuple[object, str, object]]:
         calls: list[tuple[object, str, object]] = []
@@ -341,7 +353,10 @@ class TestAssertBoundGroupsSettledFromAudit:
             assert graph is self._GRAPH
             return self._VIEW
 
-        def fake_gate(db: object, run_id: str, bindings: object) -> GroupSatisfiabilityResumeGate:
+        def fake_gate(db: object, run_id: str, bindings: object, *, mode: GroupSatisfiabilityMode) -> GroupSatisfiabilityResumeGate:
+            # The end-of-run post-condition never accepts a member on the
+            # strength of a loss a resumed run would still stage.
+            assert mode is GroupSatisfiabilityMode.TERMINAL
             calls.append((db, run_id, bindings))
             return gate
 

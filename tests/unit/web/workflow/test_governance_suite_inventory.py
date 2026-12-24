@@ -193,7 +193,10 @@ CATALOG: Final[tuple[Item, ...]] = (
     Item(
         "R13 inline custody",
         (Pin(SITES, "test_composer_inline_custody_uses_shared_reservation_gate"),),
-        (Pin(SITES, "test_inline_settlement_admits_on_held_connection"),),
+        (
+            Pin(SITES, "test_inline_custody_admission_follows_live_storage_state"),
+            Pin(SITES, "test_inline_custody_admission_runs_in_the_reservation_transaction"),
+        ),
     ),
     Item(
         "R13 run-output finalize",

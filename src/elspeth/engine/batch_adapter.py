@@ -42,14 +42,28 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 from elspeth.contracts import ExceptionResult
-from elspeth.contracts.errors import OrchestrationInvariantError
+from elspeth.contracts import errors as contract_errors
+from elspeth.contracts.batch_runtime import BatchCompletionSink
+from elspeth.contracts.errors import BatchDeliveryTimeout, OrchestrationInvariantError
+from elspeth.contracts.limiter_wait import limiter_wait_renewal
 
 if TYPE_CHECKING:
     from elspeth.contracts import TransformResult
     from elspeth.contracts.identity import TokenInfo
+    from elspeth.contracts.limiter_wait import LimiterWaitClock
 
 # Type alias for waiter keys: (token_id, state_id)
 WaiterKey = tuple[str, str]
+
+# Cancellation must not inherit the paused admission clock or an unbounded
+# provider wait. A cooperative worker only needs time to finish its audit.
+_SHUTDOWN_DRAIN_SECONDS = 5.0
+
+
+@dataclass(frozen=True, slots=True)
+class _CompletedSuccess:
+    flight_id: str
+    replay_timeout: bool
 
 
 @dataclass
@@ -67,6 +81,8 @@ class _WaiterEntry:
 
     event: threading.Event = field(default_factory=threading.Event)
     result: TransformResult | ExceptionResult | None = None
+    completion: _CompletedSuccess | None = None
+    release_failed: bool = False
 
     def deliver(self, result: TransformResult | ExceptionResult) -> None:
         """Atomically set result and signal the event.
@@ -90,7 +106,7 @@ class RowWaiter:
         self,
         key: WaiterKey,
         entry: _WaiterEntry,
-        wait_for: Callable[[WaiterKey, threading.Event, float, threading.Event | None], TransformResult],
+        wait_for: Callable[[WaiterKey, threading.Event, float, threading.Event | None, LimiterWaitClock | None], TransformResult],
     ):
         """Initialize waiter for a specific token and attempt.
 
@@ -103,14 +119,17 @@ class RowWaiter:
         self._event = entry.event
         self._wait_for = wait_for
 
-    def wait(self, timeout: float = 300.0, shutdown_event: threading.Event | None = None) -> TransformResult:
+    def wait(
+        self, timeout: float = 300.0, shutdown_event: threading.Event | None = None, *, waits: LimiterWaitClock | None = None
+    ) -> TransformResult:
         """Block until this row's result arrives.
 
         Args:
-            timeout: Maximum seconds to wait
-            shutdown_event: Optional run-cancellation signal. When set, the
-                waiter stops waiting immediately instead of sleeping out the
-                full transform timeout.
+            timeout: Maximum seconds to wait outside local rate-limiter admission.
+            waits: This attempt's budget, including its workers' in-progress waits.
+            shutdown_event: Optional run-cancellation signal. A worker
+                interrupted during admission gets a bounded interval to
+                finish recording its calls before the row is released.
 
         Returns:
             TransformResult for this row
@@ -126,10 +145,10 @@ class RowWaiter:
                 lives in one layer (archived issue elspeth-14571961a6).
             Exception: Re-raised from worker thread if plugin bug occurred
         """
-        return self._wait_for(self._key, self._event, timeout, shutdown_event)
+        return self._wait_for(self._key, self._event, timeout, shutdown_event, waits)
 
 
-class SharedBatchAdapter:
+class SharedBatchAdapter(BatchCompletionSink):
     """Shared output port adapter for batch transforms.
 
     Allows multiple rows to be in flight concurrently while routing
@@ -196,58 +215,102 @@ class SharedBatchAdapter:
             self._entries[key] = entry
             return RowWaiter(key, entry, self._wait_for)
 
+    def record_completed_success(self, *, token_id: str, state_id: str, flight_id: str, replay_timeout: bool) -> None:
+        """Bind a finished worker to its still-waiting attempt before FIFO release."""
+        key = (token_id, state_id)
+        with self._lock:
+            if key not in self._entries:
+                return  # Expired or cancelled. A retry has its own state_id.
+            entry = self._entries[key]
+            if entry.completion is not None:
+                raise OrchestrationInvariantError("Batch worker published a second completion for one attempt")
+            if entry.event.is_set():
+                return  # Release failure or delivery already settled this entry.
+            if type(replay_timeout) is not bool or type(flight_id) is not str or not flight_id:
+                raise OrchestrationInvariantError("Invalid batch completion evidence")
+            entry.completion = _CompletedSuccess(flight_id, replay_timeout)
+
     def _wait_for(
         self,
         key: WaiterKey,
         event: threading.Event,
         timeout: float,
         shutdown_event: threading.Event | None,
+        waits: LimiterWaitClock | None,
     ) -> TransformResult:
         """Wait for a registered key and own all registry lifecycle operations."""
         token_id, state_id = key
-        deadline = time.monotonic() + timeout
+        now = time.monotonic if waits is None else waits.monotonic
+        deadline = now() + timeout
+        expired = False
+        renew_claim = limiter_wait_renewal()
         while not event.is_set():
             if shutdown_event is not None and shutdown_event.is_set():
-                self._discard_waiter(key)
+                # Releasing the row's claim now can fence out an interrupted
+                # worker between its call insert and payload materialization.
+                drain = waits is not None and waits.needs_shutdown_drain()
+                if drain and not event.wait(timeout=_SHUTDOWN_DRAIN_SECONDS):
+                    self._take_waiter(key, abandoned=True)
+                    raise OrchestrationInvariantError(
+                        f"Failed to drain interrupted workers for token {token_id} (state {state_id}) "
+                        f"within {_SHUTDOWN_DRAIN_SECONDS}s. Call evidence may be incomplete."
+                    )
+                self._take_waiter(key, abandoned=not drain)
                 raise InterruptedError(f"Shutdown requested while waiting for token {token_id} (state {state_id})")
 
-            remaining = deadline - time.monotonic()
+            if renew_claim is not None and waits is not None and waits.waiting():
+                try:
+                    renew_claim()
+                except Exception:
+                    self._take_waiter(key, abandoned=True)
+                    raise
+
+            remaining = deadline - now()
             if remaining <= 0:
-                # Clean up entry on timeout to prevent memory leak.
-                # Guarded delete: clear() can race with timeout during shutdown — the
-                # only path that removes entries we did not pop ourselves. Explicit
-                # membership check expresses the cleanup intent without R9's pop-default.
-                self._discard_waiter(key)
-                raise TimeoutError(
-                    f"No result received for token {token_id} (state {state_id}) within {timeout}s. "
-                    f"This may indicate a hung transform, rate limit exhaustion, or "
-                    f"insufficient timeout."
-                )
+                expired = True
+                break
 
             event.wait(timeout=min(remaining, 0.05))
 
-        entry = self._pop_waiter_result(key)
-
-        # Check for wrapped exception from worker thread
-        # Plugin bugs should crash - re-raise the original exception
-        if isinstance(entry.result, ExceptionResult):
-            raise entry.result.exception
-
-        # result is guaranteed non-None here: emit() sets it before signaling event
-        if entry.result is None:
+        # Removal under the publication lock freezes the receipt at expiry.
+        result, completion = self._take_waiter(key, abandoned=expired)
+        if completion is not None:
+            if result is not None and result.status == "error":
+                return result
+            if expired or (completion.replay_timeout and result is not None):
+                if shutdown_event is not None and shutdown_event.is_set():
+                    raise InterruptedError(f"Shutdown requested while waiting for token {token_id} (state {state_id})")
+                raise BatchDeliveryTimeout(token_id=token_id, state_id=state_id, flight_id=completion.flight_id)
+        if expired:
+            raise TimeoutError(
+                f"No result received for token {token_id} (state {state_id}) within {timeout}s. "
+                f"This may indicate a hung transform or insufficient timeout."
+            )
+        if result is None:
             raise OrchestrationInvariantError("BatchAdapter waiter signaled but result is None — emit() must set result before event.set()")
-        return entry.result
+        return result
 
-    def _discard_waiter(self, key: WaiterKey) -> None:
-        """Remove a waiter entry when cancellation or timeout ends the wait."""
+    def _take_waiter(self, key: WaiterKey, *, abandoned: bool) -> tuple[TransformResult | None, _CompletedSuccess | None]:
+        """Detach the attempt, retaining release failures and completed worker evidence."""
         with self._lock:
-            if key in self._entries:
-                del self._entries[key]
-
-    def _pop_waiter_result(self, key: WaiterKey) -> _WaiterEntry:
-        """Remove and return the completed waiter entry."""
-        with self._lock:
-            return self._entries.pop(key)
+            if key not in self._entries:
+                return None, None  # clear() raced shutdown.
+            entry = self._entries.pop(key)
+        if isinstance(entry.result, ExceptionResult):
+            failure = entry.result.exception
+            # A late row failure cannot displace cancellation or expiry. A
+            # failed release thread can itself raise a timeout, so its origin
+            # matters independently of the exception class.
+            if (
+                abandoned
+                and entry.completion is None
+                and not entry.release_failed
+                and not isinstance(failure, contract_errors.TIER_1_ERRORS)
+                and isinstance(failure, contract_errors.ROW_SCOPED_PLUGIN_ERRORS)
+            ):
+                return None, None
+            raise failure
+        return entry.result, entry.completion
 
     def emit(self, token: TokenInfo, result: TransformResult | ExceptionResult, state_id: str | None) -> None:
         """Receive result from batch transform's release thread.
@@ -311,6 +374,7 @@ class SharedBatchAdapter:
         with self._lock:
             for entry in self._entries.values():
                 if not entry.event.is_set():
+                    entry.release_failed = True
                     entry.deliver(exception_result)
 
     def clear(self) -> None:

@@ -2,317 +2,147 @@
 """Tests for RecorderFactory query.get_row_data() with explicit states."""
 
 import json
+from collections.abc import Iterator
+from datetime import timedelta
 from pathlib import Path
 
-from tests.fixtures.landscape import leader_coordination_token
+import pytest
+from tests.fixtures.landscape import leader_coordination_token, register_test_node
+from tests.fixtures.retention import RetentionLandscape, enrolled_landscape
 
+from elspeth.contracts.audit import Row
 from elspeth.contracts.enums import NodeType
 from elspeth.contracts.errors import AuditIntegrityError
-from elspeth.contracts.schema import SchemaConfig
+from elspeth.contracts.row_data import RowDataResult, RowDataState
+from elspeth.core.landscape.data_flow import tokens
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.factory import RecorderFactory
-from elspeth.core.landscape.row_data import RowDataResult, RowDataState
-from elspeth.core.payload_store import FilesystemPayloadStore
+from elspeth.core.payload_ledger.inspection import DiagnosticPayloadStore
 
-# Dynamic schema for tests that don't care about specific fields
-DYNAMIC_SCHEMA = SchemaConfig.from_dict({"mode": "observed"})
+
+@pytest.fixture
+def deployment(tmp_path: Path) -> Iterator[RetentionLandscape]:
+    with enrolled_landscape(tmp_path) as landscape:
+        yield landscape
+
+
+def _publish_row(deployment: RetentionLandscape) -> Row:
+    run = deployment.start("run")
+    ref = run.row(0, {"field": "value", "number": 42})
+    run.finish()
+    (row,) = run.factory.query.get_rows(run.leader.run_id)
+    assert row.source_data_ref == ref
+    return row
+
+
+def _read(deployment: RetentionLandscape, row: Row) -> RowDataResult:
+    reader = DiagnosticPayloadStore(deployment.db, deployment.store.base_path, run_id=row.run_id)
+    return RecorderFactory.read_only(deployment.db, payload_store=reader).query.get_row_data(row.row_id)
 
 
 class TestGetRowDataExplicitStates:
     """Tests for get_row_data() returning RowDataResult."""
 
-    def test_row_not_found(self, tmp_path: Path, payload_store) -> None:
+    def test_row_not_found(self, deployment: RetentionLandscape) -> None:
         """Returns ROW_NOT_FOUND when row doesn't exist."""
-        db = LandscapeDB.in_memory()
-        payload_store = FilesystemPayloadStore(tmp_path / "payloads")
-        factory = RecorderFactory(db, payload_store=payload_store)
-
-        result = factory.query.get_row_data("nonexistent-row")
+        run = deployment.start("run")
+        result = run.factory.query.get_row_data("nonexistent-row")
 
         assert isinstance(result, RowDataResult)
         assert result.state == RowDataState.ROW_NOT_FOUND
         assert result.data is None
 
-    def test_never_stored(self, tmp_path: Path) -> None:
-        """Returns NEVER_STORED when payload_store is not configured.
-
-        When RecorderFactory is created without a payload_store, rows are
-        created without payload storage (source_data_ref is None).
-        """
-        db = LandscapeDB.in_memory()
-        # No payload_store configured - payloads won't be stored
-        factory = RecorderFactory(db, payload_store=None)
-
-        # Create run and row - payload will not be stored
-        run = factory.run_lifecycle.begin_run(config={}, canonical_version="v1")
-        source = factory.data_flow.register_node(
-            coordination_token=leader_coordination_token(factory, run.run_id),
-            plugin_name="csv_source",
-            node_type=NodeType.SOURCE,
-            plugin_version="1.0",
-            config={},
-            schema_config=DYNAMIC_SCHEMA,
-        )
-        row, _ = factory.data_flow.create_row_with_token(
-            coordination_token=leader_coordination_token(factory, run.run_id),
-            source_node_id=source.node_id,
-            row_index=0,
-            data={"name": "test"},
-            # No payload_store configured - source_data_ref will be None
-            source_row_index=0,
-            ingest_sequence=0,
-        )
-
-        result = factory.query.get_row_data(row.row_id)
+    def test_never_stored(self) -> None:
+        """Without a store at write time the row has no payload reference."""
+        with LandscapeDB.in_memory() as db:
+            factory = RecorderFactory(db, payload_store=None)
+            run = factory.run_lifecycle.begin_run(config={}, canonical_version="v1")
+            register_test_node(factory.data_flow, run.run_id, "source", node_type=NodeType.SOURCE, plugin_name="csv_source")
+            row, _ = factory.data_flow.create_row_with_token(
+                "source",
+                0,
+                {"name": "test"},
+                source_row_index=0,
+                ingest_sequence=0,
+                coordination_token=leader_coordination_token(factory, run.run_id),
+            )
+            assert row.source_data_ref is None
+            result = factory.query.get_row_data(row.row_id)
 
         assert result.state == RowDataState.NEVER_STORED
         assert result.data is None
 
-    def test_store_not_configured(self, tmp_path: Path, payload_store) -> None:
-        """Returns STORE_NOT_CONFIGURED when payload_store is None."""
-        db = LandscapeDB.in_memory()
-        payload_store = FilesystemPayloadStore(tmp_path / "payloads")
-
-        # Create factory WITH payload store to store the row
-        factory_with_store = RecorderFactory(db, payload_store=payload_store)
-        run = factory_with_store.run_lifecycle.begin_run(config={}, canonical_version="v1")
-        source = factory_with_store.data_flow.register_node(
-            coordination_token=leader_coordination_token(factory_with_store, run.run_id),
-            plugin_name="csv_source",
-            node_type=NodeType.SOURCE,
-            plugin_version="1.0",
-            config={},
-            schema_config=DYNAMIC_SCHEMA,
-        )
-
-        # create_row auto-stores payload via configured payload_store
-        test_data = {"field": "value"}
-        row, _ = factory_with_store.data_flow.create_row_with_token(
-            coordination_token=leader_coordination_token(factory_with_store, run.run_id),
-            source_node_id=source.node_id,
-            row_index=0,
-            data=test_data,
-            source_row_index=0,
-            ingest_sequence=0,
-        )
-
-        # Create new factory WITHOUT payload store, using same db
-        factory_no_store = RecorderFactory(db, payload_store=None)
-
+    def test_store_not_configured(self, deployment: RetentionLandscape) -> None:
+        """A stored row needs a configured reader on the same database."""
+        row = _publish_row(deployment)
+        assert _read(deployment, row).state == RowDataState.AVAILABLE
+        factory_no_store = RecorderFactory(deployment.db, payload_store=None)
         result = factory_no_store.query.get_row_data(row.row_id)
 
         assert result.state == RowDataState.STORE_NOT_CONFIGURED
         assert result.data is None
 
-    def test_purged(self, tmp_path: Path, payload_store) -> None:
-        """Returns PURGED when payload has been deleted (PayloadNotFoundError)."""
-        db = LandscapeDB.in_memory()
-        payload_store = FilesystemPayloadStore(tmp_path / "payloads")
-        factory = RecorderFactory(db, payload_store=payload_store)
-
-        run = factory.run_lifecycle.begin_run(config={}, canonical_version="v1")
-        source = factory.data_flow.register_node(
-            coordination_token=leader_coordination_token(factory, run.run_id),
-            plugin_name="csv_source",
-            node_type=NodeType.SOURCE,
-            plugin_version="1.0",
-            config={},
-            schema_config=DYNAMIC_SCHEMA,
-        )
-
-        # create_row auto-stores payload via configured payload_store
-        test_data = {"field": "value"}
-        row, _ = factory.data_flow.create_row_with_token(
-            coordination_token=leader_coordination_token(factory, run.run_id),
-            source_node_id=source.node_id,
-            row_index=0,
-            data=test_data,
-            source_row_index=0,
-            ingest_sequence=0,
-        )
-
-        # Delete the payload (simulating retention policy purge)
-        payload_store.delete(row.source_data_ref)
-
-        result = factory.query.get_row_data(row.row_id)
+    def test_purged(self, deployment: RetentionLandscape) -> None:
+        """The managed reader reports PURGED after retention removes the payload."""
+        row = _publish_row(deployment)
+        assert _read(deployment, row).state == RowDataState.AVAILABLE
+        deployment.age(row.run_id, timedelta(days=40))
+        purge = deployment.purge(30)
+        assert purge.complete and purge.physical_removals == 1
+        assert row.source_data_ref is not None and not deployment.store.exists(row.source_data_ref)
+        result = _read(deployment, row)
 
         assert result.state == RowDataState.PURGED
         assert result.data is None
 
-    def test_available(self, tmp_path: Path, payload_store) -> None:
+    def test_available(self, deployment: RetentionLandscape) -> None:
         """Returns AVAILABLE with data when payload exists."""
-        db = LandscapeDB.in_memory()
-        payload_store = FilesystemPayloadStore(tmp_path / "payloads")
-        factory = RecorderFactory(db, payload_store=payload_store)
-
-        run = factory.run_lifecycle.begin_run(config={}, canonical_version="v1")
-        source = factory.data_flow.register_node(
-            coordination_token=leader_coordination_token(factory, run.run_id),
-            plugin_name="csv_source",
-            node_type=NodeType.SOURCE,
-            plugin_version="1.0",
-            config={},
-            schema_config=DYNAMIC_SCHEMA,
-        )
-
-        # create_row auto-stores payload via configured payload_store
-        test_data = {"field": "value", "number": 42}
-        row, _ = factory.data_flow.create_row_with_token(
-            coordination_token=leader_coordination_token(factory, run.run_id),
-            source_node_id=source.node_id,
-            row_index=0,
-            data=test_data,
-            source_row_index=0,
-            ingest_sequence=0,
-        )
-
-        result = factory.query.get_row_data(row.row_id)
+        result = _read(deployment, _publish_row(deployment))
 
         assert result.state == RowDataState.AVAILABLE
-        assert result.data == test_data
+        assert result.data == {"field": "value", "number": 42}
+
+
+def _publish_malformed(deployment: RetentionLandscape, monkeypatch: pytest.MonkeyPatch, text: str) -> Row:
+    """Inject a serializer fault before hashing the bytes, leaving publication and retrieval real."""
+    with monkeypatch.context() as patch:
+        patch.setattr(tokens, "canonical_json", lambda data: text)
+        row = _publish_row(deployment)
+    reader = DiagnosticPayloadStore(deployment.db, deployment.store.base_path, run_id=row.run_id)
+    assert row.source_data_ref is not None and reader.retrieve(row.source_data_ref) == text.encode("utf-8")
+    return row
 
 
 class TestGetRowDataTier1Corruption:
-    """Tier 1 corruption tests: get_row_data must propagate integrity failures.
+    """The reader must report corruption with row context."""
 
-    Per the Three-Tier Trust Model, corrupted audit data (Tier 1) must crash
-    immediately - no silent recovery, no coercion, no defaults.
-    """
-
-    def test_integrity_error_propagates(self, tmp_path: Path, payload_store) -> None:
-        """IntegrityError from corrupted payload must propagate as AuditIntegrityError.
-
-        When payload bytes have been tampered with (hash mismatch),
-        FilesystemPayloadStore.retrieve raises IntegrityError.
-        QueryRepository wraps this as AuditIntegrityError with row context —
-        Tier 1 data corruption is a crash-worthy event.
-        """
-        from elspeth.contracts.errors import AuditIntegrityError
-
-        db = LandscapeDB.in_memory()
-        payload_store = FilesystemPayloadStore(tmp_path / "payloads")
-        factory = RecorderFactory(db, payload_store=payload_store)
-
-        run = factory.run_lifecycle.begin_run(config={}, canonical_version="v1")
-        source = factory.data_flow.register_node(
-            coordination_token=leader_coordination_token(factory, run.run_id),
-            plugin_name="csv_source",
-            node_type=NodeType.SOURCE,
-            plugin_version="1.0",
-            config={},
-            schema_config=DYNAMIC_SCHEMA,
-        )
-
-        # create_row auto-stores payload via configured payload_store
-        test_data = {"field": "value"}
-        row, _ = factory.data_flow.create_row_with_token(
-            coordination_token=leader_coordination_token(factory, run.run_id),
-            source_node_id=source.node_id,
-            row_index=0,
-            data=test_data,
-            source_row_index=0,
-            ingest_sequence=0,
-        )
-
-        # Corrupt the payload file by tampering with its contents
-        # FilesystemPayloadStore uses hash[:2]/hash as path structure
-        payload_ref = row.source_data_ref
-        assert payload_ref is not None
-        payload_path = tmp_path / "payloads" / payload_ref[:2] / payload_ref
+    def test_integrity_error_propagates(self, deployment: RetentionLandscape) -> None:
+        row = _publish_row(deployment)
+        ref = row.source_data_ref
+        assert ref is not None
+        payload_path = deployment.store.base_path / ref[:2] / ref
         payload_path.write_bytes(b"corrupted data that won't match hash")
 
-        # get_row_data must raise AuditIntegrityError with row context
-        import pytest
+        with pytest.raises(AuditIntegrityError, match=f"Payload integrity check failed for row {row.row_id}"):
+            _read(deployment, row)
 
-        with pytest.raises(AuditIntegrityError, match="Payload integrity check failed"):
-            factory.query.get_row_data(row.row_id)
+    def test_missing_live_payload_is_not_a_purge(self, deployment: RetentionLandscape) -> None:
+        row = _publish_row(deployment)
+        assert row.source_data_ref is not None
+        assert deployment.store.delete(row.source_data_ref)
 
-    def test_invalid_json_propagates(self, tmp_path: Path, payload_store) -> None:
-        """Invalid JSON in payload must propagate as AuditIntegrityError.
+        with pytest.raises(AuditIntegrityError, match=f"Payload integrity check failed for row {row.row_id}"):
+            _read(deployment, row)
 
-        When payload bytes are valid (hash matches) but contain non-JSON,
-        QueryRepository wraps the JSONDecodeError as AuditIntegrityError
-        with row context — Tier 1 corruption is a crash-worthy event.
-        """
-        import pytest
+    def test_invalid_json_propagates(self, deployment: RetentionLandscape, monkeypatch: pytest.MonkeyPatch) -> None:
+        row = _publish_malformed(deployment, monkeypatch, "this is not valid JSON {")
 
-        from elspeth.contracts.errors import AuditIntegrityError
+        with pytest.raises(AuditIntegrityError, match=f"Corrupt payload for row {row.row_id}") as caught:
+            _read(deployment, row)
+        assert isinstance(caught.value.__cause__, json.JSONDecodeError)
 
-        db = LandscapeDB.in_memory()
-        payload_store = FilesystemPayloadStore(tmp_path / "payloads")
-        factory = RecorderFactory(db, payload_store=payload_store)
+    def test_non_object_json_raises_audit_integrity_error(self, deployment: RetentionLandscape, monkeypatch: pytest.MonkeyPatch) -> None:
+        row = _publish_malformed(deployment, monkeypatch, json.dumps([1, 2, 3]))
 
-        run = factory.run_lifecycle.begin_run(config={}, canonical_version="v1")
-        source = factory.data_flow.register_node(
-            coordination_token=leader_coordination_token(factory, run.run_id),
-            plugin_name="csv_source",
-            node_type=NodeType.SOURCE,
-            plugin_version="1.0",
-            config={},
-            schema_config=DYNAMIC_SCHEMA,
-        )
-
-        # create_row auto-stores valid canonical JSON via payload_store
-        row, _ = factory.data_flow.create_row_with_token(
-            coordination_token=leader_coordination_token(factory, run.run_id),
-            source_node_id=source.node_id,
-            row_index=0,
-            data={"placeholder": "ignored"},
-            source_row_index=0,
-            ingest_sequence=0,
-        )
-
-        # Store non-JSON bytes separately (hash-valid but not JSON)
-        bad_ref = payload_store.store(b"this is not valid JSON {")
-
-        # Point the row's source_data_ref to the bad payload
-        from elspeth.core.landscape.schema import rows_table
-
-        with db.engine.connect() as conn:
-            conn.execute(rows_table.update().where(rows_table.c.row_id == row.row_id).values(source_data_ref=bad_ref))
-            conn.commit()
-
-        # get_row_data must raise AuditIntegrityError with row context
-        with pytest.raises(AuditIntegrityError, match="Corrupt payload"):
-            factory.query.get_row_data(row.row_id)
-
-    def test_non_object_json_raises_audit_integrity_error(self, tmp_path: Path, payload_store) -> None:
-        """JSON payloads must decode to objects for AVAILABLE row data."""
-        import pytest
-
-        db = LandscapeDB.in_memory()
-        payload_store = FilesystemPayloadStore(tmp_path / "payloads")
-        factory = RecorderFactory(db, payload_store=payload_store)
-
-        run = factory.run_lifecycle.begin_run(config={}, canonical_version="v1")
-        source = factory.data_flow.register_node(
-            coordination_token=leader_coordination_token(factory, run.run_id),
-            plugin_name="csv_source",
-            node_type=NodeType.SOURCE,
-            plugin_version="1.0",
-            config={},
-            schema_config=DYNAMIC_SCHEMA,
-        )
-
-        # create_row auto-stores valid canonical JSON via payload_store
-        row, _ = factory.data_flow.create_row_with_token(
-            coordination_token=leader_coordination_token(factory, run.run_id),
-            source_node_id=source.node_id,
-            row_index=0,
-            data={"placeholder": "ignored"},
-            source_row_index=0,
-            ingest_sequence=0,
-        )
-
-        # Store non-object JSON separately (hash-valid but not a JSON object)
-        bad_ref = payload_store.store(json.dumps([1, 2, 3]).encode())
-
-        # Point the row's source_data_ref to the bad payload
-        from elspeth.core.landscape.schema import rows_table
-
-        with db.engine.connect() as conn:
-            conn.execute(rows_table.update().where(rows_table.c.row_id == row.row_id).values(source_data_ref=bad_ref))
-            conn.commit()
-
-        with pytest.raises(AuditIntegrityError, match="expected JSON object"):
-            factory.query.get_row_data(row.row_id)
+        with pytest.raises(AuditIntegrityError, match="expected JSON object, got list"):
+            _read(deployment, row)

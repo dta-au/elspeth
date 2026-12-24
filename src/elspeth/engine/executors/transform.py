@@ -1,22 +1,23 @@
 """TransformExecutor - wraps transform.process() with audit recording."""
 
+import threading
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 from pydantic import ValidationError
 
 import elspeth.contracts.errors as contract_errors
 from elspeth.contracts import (
     BatchTransformRuntime,
-    ExecutionError,
     TokenInfo,
     TransformProtocol,
     TransformResult,
 )
-from elspeth.contracts.audit import TokenRef
+from elspeth.contracts.audit import NodeAttempt, TokenRef
+from elspeth.contracts.coordination import StopCause
 from elspeth.contracts.declaration_contracts import (
     AggregateDeclarationContractViolation,
     DeclarationContractViolation,
@@ -38,36 +39,53 @@ from elspeth.contracts.errors import (
     OrchestrationInvariantError,
     PassThroughContractViolation,
     PluginContractViolation,
+    RecordedReason,
     RunLeadershipLostError,
     RunMembershipLostError,
     RunWorkerEvictedError,
     SchedulerLeaseLostError,
     ZeroEmissionSuccessContractViolation,
 )
+from elspeth.contracts.field_collision import can_overwrite_input_fields, detect_field_collisions
 from elspeth.contracts.field_spelling import DeclaredSpellings
+from elspeth.contracts.limiter_wait import cancel_limiter_waits_on, exclude_limiter_waits, renew_claim_during_limiter_waits
+from elspeth.contracts.pending_decision import PendingDecisionKind, PendingDecisionRef
 from elspeth.contracts.plugin_context import PluginContext, plugin_context_scope
 from elspeth.contracts.safe_validation_errors import safe_validation_error_text
-from elspeth.contracts.secret_scrub import scrub_transform_error_reason
+from elspeth.contracts.scheduler import GroupLossSpec
 from elspeth.contracts.types import NodeID, StepResolver
 from elspeth.core.canonical import stable_hash
+from elspeth.core.landscape.data_flow.serialization import record_transform_reason
 from elspeth.core.landscape.data_flow_repository import DataFlowRepository
 from elspeth.core.landscape.errors import LandscapeRecordError
 from elspeth.core.landscape.execution_repository import ExecutionRepository
+from elspeth.core.landscape.lease_deadlines import LeaseDeadlineExpiredError
 from elspeth.engine._error_hash import compute_error_hash
-from elspeth.engine.admission import AdmissionPermit, WorkAdmissionRefused, admit_work
+from elspeth.engine.admission import (
+    AdmissionPermit,
+    WorkAdmissionRefused,
+    admit_work,
+    confirm_user_stop,
+    hand_back_on_host_stop,
+    shutdown_requested,
+)
 from elspeth.engine.executors.declaration_dispatch import (
     run_post_emission_checks,
     run_pre_emission_checks,
 )
 from elspeth.engine.executors.declared_input_miss import classify_declared_input_miss, declared_input_proof_entry
 from elspeth.engine.executors.declared_output_types import verify_produced_output_types
+from elspeth.engine.executors.evidence_limit import require_bounded_evidence
 from elspeth.engine.executors.non_canonical_output import non_canonical_output_violation, output_validation_violation
+from elspeth.engine.executors.payload_scope import payload_row_scope
 from elspeth.engine.executors.state_guard import NodeStateGuard
 from elspeth.engine.spans import SpanFactory
 
 if TYPE_CHECKING:
     from elspeth.contracts import TransformErrorReason
-    from elspeth.contracts.schema_contract import PipelineRow
+    from elspeth.contracts.coordination import WorkerMembershipToken
+    from elspeth.contracts.evidence_fields_complete import CompleteFields
+    from elspeth.contracts.schema_contract import PipelineRow, SchemaContract
     from elspeth.engine.batch_adapter import SharedBatchAdapter
 
 
@@ -95,31 +113,33 @@ def record_transform_error_with_routing(
     ctx: PluginContext,
     execution: ExecutionRepository,
     error_edge_ids: dict[NodeID, str],
+    decision_kind: Literal[PendingDecisionKind.TRANSFORM_ERROR, PendingDecisionKind.TRANSFORM_EXCEPTION],
     state_id: str | None,
     token: TokenInfo,
     transform: TransformProtocol,
     row: "dict[str, Any] | PipelineRow",
     error_details: "TransformErrorReason",
     on_error: str,
-) -> None:
+    complete_fields: "CompleteFields | None" = None,
+) -> tuple[RecordedReason, PendingDecisionRef | None]:
     """Record a transform error + its DIVERT routing_event (audit trail).
 
     Shared, sequencing-agnostic error-audit routine (elspeth-aeb0a8f756):
     used by TransformExecutor's error-result branch (which records BEFORE
-    terminal completion) and by RowProcessor's retryable-exception
-    conversion (which records AFTER the guard already auto-failed the
-    state). It therefore must NOT complete node states — each caller owns
-    its own completion sequencing.
+    terminal completion) and by RowProcessor's exception conversions
+    (which record AFTER the failed attempt has closed its state).
+    Each caller owns completion sequencing and identifies its decision
+    explicitly so replay can check the corresponding state evidence.
 
     ``row`` accepts a plain dict or a PipelineRow: canonicalization
     normalizes PipelineRow via ``.to_dict()``, so the persisted row_hash /
     row_data_json are identical either way.
+
+    Return the recorded reason and the exact error/attempt pair for a DIVERT.
     """
     node_id = transform.node_id
     if node_id is None:
         raise OrchestrationInvariantError(f"Transform '{transform.name}' executed without node_id - orchestrator bug")
-
-    scrubbed_error_details = scrub_transform_error_reason(error_details)
 
     # Validate the complete DIVERT envelope before writing either half. A
     # transform_error without its required routing_event is contradictory
@@ -145,25 +165,48 @@ def record_transform_error_with_routing(
             ) from exc
         divert = (state_id, error_edge_id)
 
-    ctx.record_transform_error(
+    recorded_reason = record_transform_reason(error_details, complete_fields=complete_fields)
+    receipt = ctx.record_transform_error(
         token_id=token.token_id,
         transform_id=node_id,
         row=row,
-        error_details=scrubbed_error_details,
+        error_details=recorded_reason.reason,
         destination=on_error,
+        recorded_reason=recorded_reason,
     )
 
     # Record DIVERT routing_event for audit trail (AUD-002), co-located with
     # the transform_error record. 'discard' has no destination edge.
     if divert is not None:
         divert_state_id, error_edge_id = divert
+        if receipt.error_id is None:
+            raise OrchestrationInvariantError(f"Transform '{node_id}' DIVERT requires a recorded transform error")
+        decision = PendingDecisionRef(decision_kind, receipt.error_id, divert_state_id)
         execution.record_routing_event(
             member_token=ctx.require_member_token(),
             state_id=divert_state_id,
             edge_id=error_edge_id,
             mode=RoutingMode.DIVERT,
-            reason=scrubbed_error_details,
+            reason=recorded_reason.reason,
+            recorded_reason=recorded_reason,
         )
+        return recorded_reason, decision
+    return recorded_reason, None
+
+
+def _no_bound_member(token: TokenInfo, reason: str) -> tuple[GroupLossSpec, ...]:
+    """The loss resolver of an executor built without group bindings: only an unbound token has no loss."""
+    if token.lineage_path:
+        raise OrchestrationInvariantError(
+            f"Token {token.token_id!r} belongs to a group, but this executor was built without a way to name the member "
+            f"lost with it (reason {reason!r})."
+        )
+    return ()
+
+
+# Contracts of one node that a worker remembers as recorded. Rows with ever
+# different field sets go past it: their further contracts are recorded again.
+_MAX_RECORDED_CONTRACTS = 64
 
 
 class TransformExecutor:
@@ -201,6 +244,10 @@ class TransformExecutor:
         error_edge_ids: dict[NodeID, str] | None = None,
         before_terminal_audit: Callable[[], None] | None = None,
         declared_input_proof: Mapping[NodeID, frozenset[str]] = MappingProxyType({}),
+        member_loss_specs: Callable[[TokenInfo, str], tuple[GroupLossSpec, ...]] = _no_bound_member,
+        *,
+        check_coordination_latch: Callable[[], None] | None,
+        stop_cause: Callable[[], StopCause] | None,
     ) -> None:
         """Initialize executor.
 
@@ -221,6 +268,16 @@ class TransformExecutor:
                 executors built for transforms that declare no input; a
                 transform that declares one and has no entry is refused on its
                 first row (``OrchestrationInvariantError``).
+            member_loss_specs: Names the group member lost with a token, for the
+                outcome this executor records itself
+                (``RowProcessor.member_loss_specs``). The default serves
+                executors whose tokens belong to no group and refuses any other.
+            check_coordination_latch: The caller's authority check, asked when
+                a stop is in hand and before it refuses a transform
+                (``engine.admission.confirm_user_stop``).
+            stop_cause: Names the cause of a stop in hand
+                (``contracts.coordination.StopCause``); None for a run
+                whose stops are all its user's.
         """
         self._execution = execution
         self._data_flow = data_flow
@@ -229,15 +286,20 @@ class TransformExecutor:
         self._max_workers = max_workers
         self._error_edge_ids = error_edge_ids or {}
         self._before_terminal_audit = before_terminal_audit
+        self._member_loss_specs = member_loss_specs
+        self._check_coordination_latch = check_coordination_latch
+        self._stop_cause = stop_cause
         # Adapter storage keyed by node_id — one SharedBatchAdapter per
         # row-pipelined batch transform, owned by the executor (not monkey-patched
         # onto the transform instance).
-        self._batch_adapters: dict[str, "SharedBatchAdapter"] = {}  # noqa: UP037 — forward ref, no __future__ annotations
+        self._batch_adapters: dict[str, SharedBatchAdapter] = {}
         # The field-name spelling rule's per-node surface, keyed by node_id and
         # computed on a node's first row: its declarations are a pure function
         # of the transform's config, fixed once construction finishes, so the
         # preflight pays only the predicate's membership legs per row.
         self._spelling_surfaces: dict[str, _NodeSpellingSurface] = {}
+        # The output contracts this worker has recorded for each node of its run.
+        self._recorded_contracts: dict[tuple[WorkerMembershipToken, str], set[SchemaContract]] = {}
         # The build's declared-input proof, and each node's verified entry,
         # resolved on the node's first row (a pure function of the build).
         self._declared_input_proof = declared_input_proof
@@ -247,15 +309,10 @@ class TransformExecutor:
         # Both this executor and the processor's batch-flush cross-check share
         # the same instrument without needing constructor plumbing.
 
-    def _verify_ownership_before_terminal_audit(self, guard: NodeStateGuard) -> None:
+    def _verify_ownership_before_terminal_audit(self) -> None:
         """Fence terminal audit writes after a potentially long plugin call."""
-        if self._before_terminal_audit is None:
-            return
-        try:
+        if self._before_terminal_audit is not None:
             self._before_terminal_audit()
-        except (SchedulerLeaseLostError, RunWorkerEvictedError):
-            guard.abandon_open_state()
-            raise
 
     def _record_terminal_contract_failure(
         self,
@@ -270,7 +327,8 @@ class TransformExecutor:
         The declaration-contract hierarchy is Tier 1 (elspeth-82d4c5146c): the
         run crashes, so nothing downstream will ever describe the token's fate
         and run accounting would otherwise report a pending token on a finished
-        run. This method writes that missing terminal record.
+        run. This method writes that missing terminal record, and with it the
+        loss of the token's group member: resume settles the group from it.
 
         THE PARAMETER TYPE IS THE GATE, and the question it answers is "does
         this violation END THE RUN?" — not "is it Tier 1?". The two are close
@@ -324,6 +382,7 @@ class TransformExecutor:
                 path=TerminalPath.UNROUTED,
                 error_hash=error_hash,
                 context=audit_context,
+                group_losses=self._member_loss_specs(token, "contract_violation"),
             )
         except LandscapeRecordError as record_failure:
             raise AuditIntegrityError(
@@ -432,8 +491,6 @@ class TransformExecutor:
         # would reach process() and write a second key beside the field it
         # names. Raised as a Tier-2 PluginContractViolation, so it routes via
         # on_error with one stable, value-free reason.
-        from elspeth.contracts.field_collision import can_overwrite_input_fields
-
         if node_id not in self._spelling_surfaces:
             self._spelling_surfaces[node_id] = _NodeSpellingSurface(
                 spellings=DeclaredSpellings.of(reads=transform.declared_read_fields, creates=transform.declared_created_fields),
@@ -469,14 +526,9 @@ class TransformExecutor:
         # dict (select_only field_mapper) consumes-and-replaces rather than
         # overwrites — arming on the declaration alone was a 100% row-loss
         # false positive (elspeth-6ea3619737). See can_overwrite_input_fields.
-        if transform.declared_output_fields and can_overwrite_input_fields(
-            passes_through_input=transform.passes_through_input,
-            forwards_input_fields=transform.forwards_input_fields,
-        ):
-            from elspeth.contracts.field_collision import detect_field_collisions
-
+        if transform.declared_output_fields and surface.forwards_input:
             collisions = detect_field_collisions(
-                set(input_dict.keys()),
+                set(input_dict),
                 transform.declared_output_fields,
             )
             if collisions is not None:
@@ -524,7 +576,7 @@ class TransformExecutor:
                 miss_kind = classify_declared_input_miss(
                     missing=missing_input,
                     proven=self._declared_input_proven[node_id],
-                    payload_keys=frozenset(token.row_data.keys()),
+                    payload_keys=frozenset(input_dict),
                 )
                 if miss_kind == "absent":
                     raise DeclaredInputFieldAbsentViolation(
@@ -602,29 +654,20 @@ class TransformExecutor:
             # stale results from the previous attempt.
             waiter = adapter.register(token.token_id, state_id)
 
-            # Snapshot claim authority: a timed-out worker can finish after the
-            # scheduler restores this context or starts another claim.
-            batch_runtime.accept(token.row_data, ctx.for_contract(ctx.contract))
-
-            # Block until THIS row's result arrives.
-            #
-            # DESIGN DECISION: Sequential row processing
-            # The orchestrator processes rows one at a time, blocking here
-            # until each row completes. This is intentional:
-            # - Concurrency happens WITHIN each row (multi-query transforms
-            #   make 10+ LLM calls concurrently for a single row)
-            # - Across rows, processing is sequential for:
-            #   1. Simpler audit ordering (deterministic state progression)
-            #   2. Natural backpressure (no unbounded queue growth)
-            #   3. Single-threaded orchestrator (easier to reason about)
-            #
-            # For true cross-row parallelism, the orchestrator would need
-            # to be async/await or multi-threaded, which adds complexity.
-            #
-            # Timeout is derived from transform's batch_wait_timeout config
-            # (default 3600s = 1 hour) to allow for sustained rate limiting
-            # and AIMD backoff during capacity errors.
-            result = waiter.wait(timeout=batch_runtime.batch_wait_timeout, shutdown_event=ctx.shutdown_event)
+            # The engine waits for this row. Its worker can fan out into many
+            # queries, so establish the shared budget before submitting work.
+            # Provider time and AIMD backoff still count toward the timeout.
+            wait_ended = threading.Event()
+            with exclude_limiter_waits() as waits, cancel_limiter_waits_on(wait_ended):
+                try:
+                    # Snapshot claim authority. A timed-out worker can finish after
+                    # the scheduler restores this context or starts another claim.
+                    batch_runtime.accept(token.row_data, ctx.for_contract(ctx.contract))
+                    result = waiter.wait(timeout=batch_runtime.batch_wait_timeout, shutdown_event=ctx.shutdown_event, waits=waits)
+                finally:
+                    # Nobody takes this attempt's result any more. A worker that
+                    # still waits for the limiter ends there and sends nothing.
+                    wait_ended.set()
         else:
             # Regular transform: synchronous process()
             result = transform.process(token.row_data, ctx)
@@ -801,15 +844,29 @@ class TransformExecutor:
             output_contract = result.rows[0].contract
 
         if output_contract is not None and output_contract is not token.row_data.contract:
-            if self._data_flow is None:
-                raise OrchestrationInvariantError("TransformExecutor.data_flow is None but contract evolution requires DataFlowRepository")
-            self._data_flow.update_node_output_contract(
-                member_token=ctx.require_member_token(),
-                node_id=node_id,
-                contract=output_contract,
-            )
+            self._record_output_contract(ctx.require_member_token(), node_id, output_contract)
 
         return output_data
+
+    def _record_output_contract(self, member_token: WorkerMembershipToken, node_id: str, contract: SchemaContract) -> None:
+        """Fold an emitted contract into the node's record, once for each contract that this worker emits there.
+
+        The record only grows by such folds, whichever worker makes them, and
+        folding a contract a second time changes nothing. So what this worker
+        has recorded need not be recorded again for every row. Only its own
+        record counts: a worker that joined the run and emits another contract
+        meets the record with its own first emission and is refused there if
+        the types differ. A worker that is no longer a member of the run is
+        refused by the completion of the node state, which follows at once.
+        """
+        if self._data_flow is None:
+            raise OrchestrationInvariantError("TransformExecutor.data_flow is None but contract evolution requires DataFlowRepository")
+        recorded = self._recorded_contracts.setdefault((member_token, node_id), set())
+        if contract in recorded:
+            return
+        self._data_flow.update_node_output_contract(member_token=member_token, node_id=node_id, contract=contract)
+        if len(recorded) < _MAX_RECORDED_CONTRACTS:
+            recorded.add(contract)
 
     def execute_transform(
         self,
@@ -817,7 +874,7 @@ class TransformExecutor:
         token: TokenInfo,
         ctx: PluginContext,
         *,
-        attempt: int,
+        attempt: NodeAttempt,
     ) -> tuple[TransformResult, TokenInfo, str | None]:
         """Execute a transform with full audit recording and error routing.
 
@@ -834,7 +891,7 @@ class TransformExecutor:
         Error Routing:
         - TransformResult.error() is a LEGITIMATE processing failure
         - Routes to configured sink via transform.on_error
-        - RuntimeError if transform errors without on_error config
+        - OrchestrationInvariantError if transform errors without on_error config
         - A raised ``PluginContractViolation`` that is not registered Tier 1 —
           the preflight collision and input-schema checks, the output checks
           including the ADR-050 declared-type check, a plugin's own raise — is
@@ -856,7 +913,7 @@ class TransformExecutor:
             token: Current token with row data; token.resume_attempt_offset and
                 token.resume_checkpoint_id carry the resume state for this token.
             ctx: Plugin context
-            attempt: Attempt number for retry tracking (0-indexed, default 0)
+            attempt: Attempt within the token's work, with the one at which this claim began
 
         Returns:
             Tuple of (TransformResult with audit fields, updated TokenInfo, error_sink)
@@ -867,10 +924,14 @@ class TransformExecutor:
 
         Raises:
             Exception: Re-raised from transform.process() after recording failure
-            RuntimeError: Transform returned error but has no on_error configured
+            OrchestrationInvariantError: Transform returned an error without on_error configured
         """
         permit = admit_work(ctx.shutdown_event)
         if permit is None:
+            # This refusal can decide the row. A caller that lost its
+            # authority raises the same signal as a user's stop, so the
+            # latch says which it is first.
+            confirm_user_stop(self._check_coordination_latch)
             raise WorkAdmissionRefused("shutdown requested before transform admission")
         if transform.node_id is None:
             raise OrchestrationInvariantError(f"Transform '{transform.name}' executed without node_id - orchestrator bug")
@@ -915,8 +976,8 @@ class TransformExecutor:
                 step_index=step,
                 input_data=input_dict,
                 # resume_attempt_offset is the generation base (run-1 max+1 for a re-driven token;
-                # 0 for run-1 tokens); `attempt` is the tenacity retry index within this generation.
-                attempt=token.resume_attempt_offset + attempt,
+                # 0 for run-1 tokens); `attempt` counts the claim and its retries within this generation.
+                attempt=attempt.raised_by(token.resume_attempt_offset),
                 resume_checkpoint_id=token.resume_checkpoint_id,
                 auto_fail_phase="transform_execution",
             ) as guard,
@@ -937,63 +998,70 @@ class TransformExecutor:
             # shared context is reused across plugin calls, so these fields
             # must restore even when transform execution or post-processing
             # raises.
-            with plugin_context_scope(
-                ctx,
-                state_id=guard.state_id,
-                node_id=node_id,
-                contract=token.row_data.contract,
-                token=token,
+            with (
+                plugin_context_scope(
+                    ctx,
+                    state_id=guard.state_id,
+                    operation_id=None,
+                    node_id=node_id,
+                    contract=token.row_data.contract,
+                    token=token,
+                ),
+                payload_row_scope(ctx, (token,)),
             ):
                 start = time.perf_counter()
                 try:
                     # Invocation-mode selection (sync process() vs batch-runtime
                     # accept()+wait) lives in _invoke_transform; timing, FAILED
                     # completion, and timeout eviction stay here with the guard.
-                    result = self._invoke_transform(
-                        permit=permit,
-                        transform=transform,
-                        batch_runtime=batch_runtime,
-                        token=token,
-                        ctx=ctx,
-                        state_id=guard.state_id,
-                    )
+                    with renew_claim_during_limiter_waits(self._before_terminal_audit):
+                        result = self._invoke_transform(
+                            permit=permit,
+                            transform=transform,
+                            batch_runtime=batch_runtime,
+                            token=token,
+                            ctx=ctx,
+                            state_id=guard.state_id,
+                        )
                     duration_ms = (time.perf_counter() - start) * 1000
-                except (RunLeadershipLostError, RunMembershipLostError):
+                except SchedulerLeaseLostError:
+                    # A renewal during a limiter wait can find the claim gone.
+                    # This worker goes on with other rows then, and they must not
+                    # wait behind this row's FIFO slot.
+                    if batch_runtime is not None:
+                        batch_runtime.evict_submission(token.token_id, guard.state_id)
+                    raise
+                except (RunWorkerEvictedError, RunLeadershipLostError, RunMembershipLostError, LeaseDeadlineExpiredError):
                     raise
                 except contract_errors.TIER_1_ERRORS:
-                    self._verify_ownership_before_terminal_audit(guard)
+                    self._verify_ownership_before_terminal_audit()
                     raise  # Tier 1 errors must crash — never record as row FAILED
+                except PluginContractViolation:
+                    self._verify_ownership_before_terminal_audit()
+                    raise  # The guard records the violation's structured evidence.
                 except Exception as e:
                     duration_ms = (time.perf_counter() - start) * 1000
-                    self._verify_ownership_before_terminal_audit(guard)
-                    # Record failure
-                    error = ExecutionError(
-                        exception=str(e),
-                        exception_type=type(e).__name__,
-                    )
-                    guard.complete(
-                        NodeStateStatus.FAILED,
-                        duration_ms=duration_ms,
-                        error=error,
-                    )
-
-                    # For TimeoutError on batch transforms, evict the buffer entry
-                    # to prevent FIFO blocking on retry attempts.
-                    #
-                    # The eviction flow:
-                    # 1. First attempt times out at waiter.wait()
-                    # 2. We call evict_submission() to remove buffer entry
-                    # 3. Retry attempt gets new sequence number and can proceed
-                    # 4. Original worker may still complete, but result is discarded
-                    if isinstance(e, TimeoutError) and batch_runtime is not None:
-                        try:
+                    try:
+                        # The waiter has gone. Retire its local FIFO slot before a
+                        # heartbeat or audit write can refuse the old claim.
+                        if isinstance(e, TimeoutError) and batch_runtime is not None:
                             batch_runtime.evict_submission(token.token_id, guard.state_id)
-                        except Exception as evict_err:
-                            raise RuntimeError(f"Failed to evict timed-out submission for token {token.token_id}") from evict_err
-
+                    except Exception as evict_err:
+                        raise RuntimeError(f"Failed to evict timed-out submission for token {token.token_id}") from evict_err
+                    finally:
+                        self._verify_ownership_before_terminal_audit()
+                        guard.complete_failed_exception(e, duration_ms=duration_ms, phase=None)
                     raise
 
-                self._verify_ownership_before_terminal_audit(guard)
+                self._verify_ownership_before_terminal_audit()
+                if result.status == "error" and shutdown_requested(ctx.shutdown_event):
+                    # A plugin that sees the stop while it waits returns it as
+                    # an error result. This row's error is about to be
+                    # recorded, and a lost authority is never a row error.
+                    # Nor is a host's stop: the attempt ends here, as failed,
+                    # and the row stays undecided.
+                    confirm_user_stop(self._check_coordination_latch)
+                    hand_back_on_host_stop(ctx.shutdown_event, stop_cause=self._stop_cause)
 
                 # -- Post-processing (GUARDED by NodeStateGuard) --
                 # If any of the following steps raise before guard.complete() is
@@ -1003,6 +1071,13 @@ class TransformExecutor:
                 # validation. Runs BEFORE output hashing below so declaration
                 # violations keep attribution over canonicalization failures.
                 if result.status == "success":
+                    # A batch worker received its own context. Carry its
+                    # rejected calls back before a later output check can
+                    # replace the accepted result with a routed violation.
+                    if result.success_reason is not None and "metadata" in result.success_reason:
+                        metadata = result.success_reason["metadata"]
+                        if "rejected_attempts" in metadata:
+                            ctx.rejected_attempts = tuple(metadata["rejected_attempts"])
                     self._verify_success_emissions(
                         result=result,
                         transform=transform,
@@ -1020,6 +1095,9 @@ class TransformExecutor:
                     transform=transform,
                     input_hash=guard.state.input_hash,
                     duration_ms=duration_ms,
+                )
+                completion_metadata = require_bounded_evidence(
+                    result, producer=f"Transform '{transform.name}'", input_rows=(token.row_data,)
                 )
 
                 # Initialize error_sink - will be set if transform errors with on_error configured
@@ -1043,8 +1121,7 @@ class TransformExecutor:
                         NodeStateStatus.COMPLETED,
                         output_data=output_data,
                         duration_ms=duration_ms,
-                        success_reason=result.success_reason,
-                        context_after=result.context_after,
+                        serialized_metadata=completion_metadata,
                     )
 
                     # Update token with new PipelineRow, preserving all lineage metadata
@@ -1054,7 +1131,8 @@ class TransformExecutor:
                         updated_token = token.with_updated_data(result.row)
                     else:
                         # Multi-row result: keep original row_data (engine will expand tokens later)
-                        updated_token = token.with_updated_data(token.row_data)
+                        result.opener_state_id = guard.state_id
+                        updated_token = token
                 else:
                     # Transform returned error status (not exception)
                     # This is a LEGITIMATE processing failure, not a bug
@@ -1078,9 +1156,6 @@ class TransformExecutor:
                             f"Transform '{transform.name}' returned error but reason is None. "
                             'Use TransformResult.error({{"reason": "...", ...}}) to create error results.'
                         )
-                    sanitized_reason = scrub_transform_error_reason(result.reason)
-                    result.reason = sanitized_reason
-
                     # Record transform_error + DIVERT routing_event BEFORE terminal
                     # completion (record-before-complete, elspeth-2d65e04912 —
                     # same B1 doctrine as the success path above): once
@@ -1090,7 +1165,8 @@ class TransformExecutor:
                     # (phase='transform_execution', carrying the audit-write
                     # error rather than result.reason) and the error propagates —
                     # fail-closed, never completed-then-crashed.
-                    record_transform_error_with_routing(
+                    result.recorded_reason, result.pending_decision = record_transform_error_with_routing(
+                        decision_kind=PendingDecisionKind.TRANSFORM_ERROR,
                         ctx=ctx,
                         execution=self._execution,
                         error_edge_ids=self._error_edge_ids,
@@ -1098,14 +1174,17 @@ class TransformExecutor:
                         token=token,
                         transform=transform,
                         row=input_dict,  # Use extracted dict for Landscape recording
-                        error_details=sanitized_reason,
+                        error_details=result.reason,
                         on_error=on_error,
+                        complete_fields=result.complete_fields,
                     )
+                    result.reason = result.recorded_reason.reason
 
                     guard.complete(
                         NodeStateStatus.FAILED,
                         duration_ms=duration_ms,
-                        error=sanitized_reason,
+                        error=result.recorded_reason.reason,
+                        recorded_reason=result.recorded_reason,
                         context_after=result.context_after,
                     )
 

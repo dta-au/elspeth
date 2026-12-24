@@ -18,7 +18,7 @@ from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.session_operation import SessionOperationKind
 from elspeth.web import async_workers
 from elspeth.web.coordination import lifecycle
-from elspeth.web.coordination.contracts import SessionOperationLeaseDisposition
+from elspeth.web.coordination.contracts import FenceLossReason, SessionOperationFenceLost, SessionOperationLeaseDisposition
 from elspeth.web.required_sql_outcomes import RequiredSQLRaised, RequiredSQLReturned
 from elspeth.web.required_work import (
     RequiredAuthorityKind,
@@ -50,15 +50,15 @@ async def _actual_scope(tmp_path):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("required", "expiry_known", "expected_attempts"),
+    ("required", "expiry_known", "tried_again"),
     (
-        pytest.param(False, True, 5, id="plain-lease-retries-to-the-cap"),
-        pytest.param(True, True, 1, id="required-work-never-retries"),
-        pytest.param(False, False, 1, id="adopted-lease-never-retries"),
+        pytest.param(False, True, True, id="plain-lease-retries-to-its-end"),
+        pytest.param(True, True, False, id="required-work-never-retries"),
+        pytest.param(False, False, False, id="adopted-lease-never-retries"),
     ),
 )
 async def test_transient_renewal_retry_needs_a_plain_lease_that_knows_its_expiry(
-    tmp_path, monkeypatch, required: bool, expiry_known: bool, expected_attempts: int
+    tmp_path, monkeypatch, required: bool, expiry_known: bool, tried_again: bool
 ) -> None:
     _service, engine, authority, context, coordinator = await _actual_scope(tmp_path)
     transient = OperationalError("transient renewal contention", {}, RuntimeError("owned driver fault"))
@@ -75,22 +75,29 @@ async def test_transient_renewal_retry_needs_a_plain_lease_that_knows_its_expiry
         lease_seconds=30,
         renew_interval_seconds=0.01,
         required_work=coordinator if required else None,
-        lease_extended_at=time.monotonic() if expiry_known else None,
+        # One second is left of a lease whose expiry is known.
+        lease_extended_at=time.monotonic() - 28.0 if expiry_known else None,
     )
     try:
         async with asyncio.timeout(10):
             loss = await lease.wait_until_lost()
-        assert loss is transient and lease.renewal_error is transient
-        assert len(attempts) == expected_attempts
-        with pytest.raises(OperationalError) as closing:
+        assert lease.renewal_error is loss
+        if tried_again:
+            assert type(loss) is SessionOperationFenceLost and loss.reason is FenceLossReason.LEASE_EXPIRED
+            assert loss.__cause__ is transient
+            assert len(attempts) > 1
+        else:
+            assert loss is transient
+            assert len(attempts) == 1
+        with pytest.raises(type(loss)) as closing:
             await lease.close()
-        assert closing.value is transient
+        assert closing.value is loss
         # The driver refused the renewal with a known outcome, so the close
         # still gives up this lease's own fence.
         assert _read_actual_fence(engine, context).released_at is not None
     finally:
         if not lease.closed:
-            with suppress(OperationalError):
+            with suppress(OperationalError, SessionOperationFenceLost):
                 await lease.close()
         engine.dispose()
 
@@ -104,7 +111,7 @@ async def test_a_fault_logging_a_renewal_retry_records_the_loss_before_it_escape
     def transient_renew(actual_context, *, lease_seconds):
         raise transient
 
-    def failing_retry_log(self, error, *, consecutive_failures, seconds_since_renewal):
+    def failing_retry_log(self, error, *, consecutive_failures):
         raise log_fault
 
     monkeypatch.setattr(authority, "renew", transient_renew)

@@ -706,6 +706,22 @@ class SummaryTransform(BaseTransform):
 - The engine decides when to batch based on pipeline configuration
 - `declared_input_fields` is a single-row precondition surface; batch-aware transforms must leave it empty. A batch transform states the columns every buffered row must carry through `schema.required_fields` (`schema_required_input_fields()`), and the flush's input check classifies a miss with the per-row rule (ADR-013 Amendment 2026-09-27): a field the build never proved present and the row does not carry fails the batch through `on_error` (`missing_field`); a proven field missing, or one the payload carries while the contract lost it, aborts (Tier 1)
 
+#### Collector output counts
+
+Set `flush_may_emit_multiple_rows` on the configured transform when a
+successful batch flush can produce more than one row. For example, a
+summary that groups by a column can emit one row per distinct group.
+`BaseTransform` defaults this flag to `False`. Plugins implementing the
+protocol directly must supply it. Use `flush_emits_one_row_per_buffered_row`
+for a flush that always returns one row per input in order.
+
+A collector inside another scope or a branch that ends at a coalesce or
+row union must return exactly one row for its enclosing member on success.
+Validation rejects either declaration above in that position. The engine
+also checks the actual count before releasing any rows. To keep a single
+summary, leave `group_by` unset on `batch_stats` and move replication after
+the merge. A top-level collector can emit multiple rows.
+
 #### Error Routing (`on_error`)
 
 ```yaml
@@ -959,6 +975,11 @@ on_complete(ctx)
 close()
 ```
 
+A transform that an aggregation or a collector runs has the same lifecycle.
+The run starts and closes the plugin once, and each `process()` call receives
+one batch or one group. A follower that joins a run never flushes a collector,
+so it does not start the collector's plugin.
+
 #### Audit Records
 
 - Each `process()` call: input_hash, output_hash, duration_ms, status
@@ -1167,6 +1188,36 @@ Every inspect, commit, and reconcile call records intent before external I/O.
 After a response-lost commit or expired-lease takeover, recovery reuses the
 stored plan and reconciles before it may commit.
 
+Sinks with `MemberSinkEffectCapability` reconcile and commit each member
+separately. For sinks that also opt into `FreshMemberReconcileCapability`, the
+coordinator calls `reconcile_fresh_member_effect()` instead of
+`reconcile_member_effect()` for a member with no recorded commit attempt and no
+recorded reconcile verdict; a recorded verdict is reused as it stands. The
+fresh method returns `NOT_APPLIED` for a single differing record to permit the
+declared first write, returns `APPLIED_WITH_EXACT_DESCRIPTOR` for an exact
+match, and leaves two matching records `UNKNOWN`. An answer that says nothing
+about the member raises `SinkEffectTargetUnavailableError` with `answer`, the
+adapter's own name for it; the next resume asks again. Once a commit
+attempt is recorded, the coordinator uses ordinary member reconciliation when
+a new lookup is needed, with one exception: the record proves that no attempt
+was applied. For that, every commit attempt of the member must either have sent
+nothing or have an HTTP error answer for every request it sent, and
+`write_was_refused(statuses)` of the adapter must confirm that these answers
+mean nothing was applied. The default says no. Confirm only statuses with which
+the target refuses a write before it acts.
+
+A client reports each try of a member's write with `record_member_call_timing`.
+It sets `unsent` only where the failure arose before the request was handed to
+a connection. The attempt is then recorded as not sent. A client that reports
+nothing proves nothing: its failed write counts as possibly applied.
+
+A verdict needs an answer. When the target could not be asked (no connection, a
+timeout, no access, a busy or locked target), reconciliation raises
+`SinkEffectTargetUnavailableError` with the plugin name and the cause. The
+coordinator records the attempt as `response-lost`, the run ends resumable, and
+the next resume asks again. `UNKNOWN` is for an answer that contradicts the plan;
+it is kept.
+
 #### Effect identity and target authority
 
 The deterministic effect ID, plan hash, member effect IDs, and predecessor
@@ -1180,20 +1231,20 @@ data mutation. A timeout is never proof that the target was not changed.
 
 #### Resume Capability
 
-`supports_resume` describes whether a pipeline configuration may reuse an
-existing output target. It is separate from crash recovery, which always uses
-the sink-effect protocol:
+`supports_resume` says whether the command line resumes a run that writes to
+this sink. It is separate from crash recovery, which always uses the
+sink-effect protocol:
 
 ```python
-supports_resume: bool   # Can this sink append to existing output on resume?
+supports_resume: bool   # May the command line resume a run that writes to this sink?
 ```
 
 Sinks that support resume implement three additional methods:
 
 | Method | Purpose |
 |--------|---------|
-| `configure_for_resume()` | Switch to append mode (called by engine on resume) |
-| `validate_output_target()` | Validate existing output matches configured schema |
+| `configure_for_resume()` | Called by the command line before a resume. It must not change the write mode or the collision policy: the run's effect chain already carries the rows it delivered |
+| `validate_output_target()` | Validate existing output matches configured schema (applied on resume to a sink that appends) |
 | `set_resume_field_resolution(mapping)` | Set source field resolution mapping before validation |
 
 Sinks that don't support resume (`supports_resume=False`) will never have these methods called — the CLI rejects resume before execution.
@@ -1798,11 +1849,18 @@ External call rate limits are engine configuration:
 
 ```yaml
 rate_limit:
-  calls_per_second: 10
-  burst: 20
+  default_requests_per_minute: 120
+  services:
+    openrouter:
+      limiter_wait_seconds: 10
 ```
 
-Plugins make calls; the engine throttles them.
+Use the registry's service limiter through the audited client. Here
+`openrouter` inherits the default rate and waits up to ten seconds for
+capacity. The provider timeout starts separately. If the client raises
+`LimiterWaitExceeded`, return a nonretryable `TransformResult.error` with
+the exception's `to_transform_error_reason()` so the executor can apply
+`on_error`. The refused request was never sent.
 
 ---
 

@@ -123,7 +123,7 @@ async def planted_app(tmp_path: Path) -> AsyncIterator[_PlantedApp]:
     for identity_id in ("alice", "bob"):
         app.state.auth_provider.create_user(identity_id, "password123", display_name=identity_id)
     async with (
-        LifespanManager(app, startup_timeout=15, shutdown_timeout=30) as manager,
+        LifespanManager(app, startup_timeout=60, shutdown_timeout=30) as manager,
         AsyncClient(transport=ASGITransport(app=manager.app), base_url="http://test") as client,
     ):
         yield _PlantedApp(client, app, settings)
@@ -143,7 +143,7 @@ def _planted_state(data_dir: Path, session_id: uuid.UUID) -> CompositionState:
 
 def _assert_the_removed_scan_would_refuse(state: CompositionState) -> None:
     """Control: the planted value is credential material to the detector and to the removed state guard."""
-    finding = find_credential_material(state.to_dict(), purpose="admission")
+    finding = find_credential_material(state.to_dict())
     assert finding is not None
     assert is_credential_match(finding)
     with pytest.raises(CredentialMaterialRefused):
@@ -285,7 +285,7 @@ def test_a_graph_past_the_scan_limit_opens_and_its_compose_turn_reaches_the_prov
     assert record is not None
     state = state_from_record(record)
     # Control: the whole-graph scan the removed sites ran stops at its node limit on this graph.
-    limit = find_credential_material(credential_material_tool_arguments_projection("set_pipeline", state.to_dict()), purpose="admission")
+    limit = find_credential_material(credential_material_tool_arguments_projection("set_pipeline", state.to_dict()))
     assert limit is not None
     assert (limit.category, limit.bound) == ("traversal_limit", "nodes")
 

@@ -25,7 +25,7 @@ Existing material:
 - [guarantees.md § 12 Secret-reference handling](../release/guarantees.md#12-secret-reference-handling-rc-52)
 - [Configure Key Vault secrets runbook](../runbooks/configure-keyvault-secrets.md)
 - [Environment variables reference](../reference/environment-variables.md)
-- [Judge signature handoff](../judge-signature-handoff.md) — operator-held
+- [Judge-signature workflow](../../.agents/skills/judge-signature-workflow/SKILL.md) — operator-held
   signing key custody
 - [Sharing pipelines guide](../guides/sharing-pipelines.md) — shareable-link
   key and its recovery procedure
@@ -273,7 +273,10 @@ Further controls on this path:
   blocks cannot be edited or omitted. Opaque encrypted reasoning data, native
   signatures and redacted-thinking data are not pattern-scanned [EV-227].
 
-These controls are not a general data-loss-prevention system. Recognised token
+These controls are not a general data-loss-prevention system. The detector
+looks for known credential formats, best effort. A word such as "password"
+beside a value, or a shape of personal data such as an e-mail address or a
+phone number, is not a finding. Recognised token
 shapes are detected even under ordinary control-field names, but arbitrary
 encoded, low-entropy or cross-field values under an unrecognised name may not
 be. Pipeline rows, inline blob bodies, runtime model data, telemetry content
@@ -295,7 +298,7 @@ fingerprint key — in place of the value
 |---|---|
 | `secret_resolutions` table (`src/elspeth/core/landscape/schema.py`) | For Key Vault loads: target variable, vault URL, secret name, time, latency and fingerprint. For web references: the reference name, its scope (`user` or `env`) and fingerprint. The fingerprint column only accepts a 64-character lower-case hex value [EV-209] [EV-216] |
 | Stored run and node configuration | Each credential-named option is replaced by `<name>_fingerprint` (`_fingerprint_config_for_audit` and `sanitize_node_config_for_audit` in `src/elspeth/core/config.py`). Every free-form mapping in the settings model is covered, and a test discovers those mappings from the model rather than from a list (`TestAuditRedactionSectionCoverage`). A configuration that supplies both a secret and its `_fingerprint` field is refused, so a forged fingerprint cannot be injected [EV-208] |
-| Database URLs | The password (in the URL, in query parameters or inside `odbc_connect`) is removed and fingerprinted; an unparsable URL that looks as if it carries credentials is refused [EV-208] |
+| Database URLs | ELSPETH accepts [SQLite and PostgreSQL URLs](../reference/configuration.md#database-urls). Recorded URLs retain only public parameters from the driver's connection arguments. The stored configuration keeps a separate fingerprint for recognised credentials, including PostgreSQL passwords [EV-208] |
 | Outbound HTTP calls | Sensitive request headers (authorisation, API keys, tokens) are replaced by fingerprints (`src/elspeth/plugins/infrastructure/clients/fingerprinting.py`) [EV-210] |
 
 If no fingerprint key is available, a run whose configuration contains a
@@ -388,8 +391,7 @@ its key-strength and generation controls in § 7.1.
   pattern-based scrubber first (`src/elspeth/contracts/secret_scrub.py`): it
   replaces the whole string on a match for common key formats (AWS, OpenAI,
   OpenRouter, GitHub, Google, Slack, JWT, PEM private keys, Azure storage
-  keys and SAS signatures) and for credential-bearing connection strings and
-  URLs. Mapping and legacy container subclasses are traversed with fixed
+  keys and SAS signatures) and for credential-bearing URLs. Mapping and legacy container subclasses are traversed with fixed
   resource bounds and fail to value-free sentinels on hostile traversal. It
   is a last line of defence behind typed payloads [EV-218] [EV-227].
 - The exporter serialises `secret_resolution` records with the resolution
@@ -412,11 +414,8 @@ its key-strength and generation controls in § 7.1.
   [EV-215] [EV-227].
 - Internal storage paths and blob locations are removed from state sent to
   the model by the redaction manifest (`src/elspeth/web/composer/redaction.py`).
-  A committed snapshot holds a hash per manifest entry, and the
-  [composer redaction gate](../../.github/workflows/composer-redaction-gate.yml)
-  classifies any pull request that changes it as weakening or strengthening
-  and requires the matching label, with a written rationale for a weakening
-  ([policy guide](../guides/redaction-policy-changes.md)) [EV-014] [EV-220].
+  The adequacy guard compares the live manifest hashes against a committed
+  snapshot ([policy guide](../guides/redaction-policy-changes.md)) [EV-014] [EV-220].
 - Raw stored blob bodies and inline blob bodies at tool admission are
   data-plane content, so the credential detector does not rewrite or scan
   those bodies. Blob excerpts and source facts promoted into Composer/provider
@@ -460,7 +459,7 @@ The `trust_tier.tier_model` lint allowlist seals each approved suppression
 with an HMAC signature. Because an HMAC is symmetric, anyone holding the key
 could forge an approval, so the key is held by the **operator only** — never
 by CI, never by an AI agent
-([custody rule \[O1\]](../judge-signature-handoff.md#the-custody-rule-o1),
+([custody rule \[O1\]](../../.agents/skills/judge-signature-workflow/SKILL.md#the-one-rule-everything-follows-from-o1),
 [AGENTS.md](../../AGENTS.md#operator-signature-verification-tier-model-allowlist-signing))
 [EV-221] [EV-222].
 
@@ -469,27 +468,27 @@ by CI, never by an AI agent
 | No workflow references the key | Test parses every workflow and fails on the key's name | `tests/unit/test_ci_workflow_xdist.py::test_no_workflow_references_the_operator_hmac_key` |
 | CI never signs | Test fails if a signing verb appears in a `run:` step of the judge-gate workflow | `tests/unit/elspeth_lints/test_meta_ci_never_signs.py` |
 | Agent tooling is key-free | The `elspeth-judge` MCP server refuses to start if the key is in its environment, and none of its tools signs; the judge's read-only tool server likewise refuses to start if the key, the judge override tokens or provider API keys are in its environment | `elspeth-lints/src/elspeth_lints/mcp/server.py`, `elspeth-lints/src/elspeth_lints/mcp/codex_judge_tools.py` |
-| Agents stage, the operator signs | Agents stage an unsigned worklist; the operator's keyed `sign-bundle` / `rekey` step re-derives every binding from the tree and aborts on any staleness before writing | [Judge signature handoff](../judge-signature-handoff.md) |
+| Agents stage, the operator signs | Agents stage an unsigned worklist; the operator's keyed `sign-bundle` / `rekey` step re-derives every binding from the tree and aborts on any staleness before writing | [Judge-signature workflow](../../.agents/skills/judge-signature-workflow/SKILL.md) |
 
 CI does not verify these signatures, so a green CI run makes no claim about
 them; verification is an operator step in a trusted context [EV-221].
 
 ### 5.2 CI secrets
 
-Secret names referenced by `.github/workflows/*` at
-`487ac85a377f135e012bb206e3769cd65f6fadb8` (names only) [EV-223]:
+Secret names for the workflows listed below were measured at
+`487ac85a377f135e012bb206e3769cd65f6fadb8` (names only) [EV-223]. The `ci.yaml`
+row reflects the current workflow.
 
-| Workflow | Trigger at snapshot (current hold noted) | Secrets referenced | Use |
+| Workflow | Trigger | Secrets referenced | Use |
 |---|---|---|---|
-| `ci.yaml` | Push and pull request to protected branches | `OPENROUTER_API_KEY` | Integration tests that call a live model |
+| `ci.yaml` | Eligible pushes and pull requests | None | Integration tests run without provider credentials |
 | `enforce-allowlist-judge-gates.yaml` | Push and pull request | `OPENROUTER_API_KEY` | Judge-quality policy check (no signing) |
 | `build-push.yaml` | After CI on `main` (automatic publication now held), version tags, manual | `GITHUB_TOKEN`, `ACR_REGISTRY`, `AZURE_CLIENT_ID`, `AZURE_CLIENT_SECRET` | Push images to GHCR and Azure Container Registry; images are signed keyless with cosign through the workflow's OIDC token [EV-626] |
 | `state-engine-live-provider.yml` | Manual only | `OPENROUTER_API_KEY`, `AZURE_API_KEY`, `AZURE_CLIENT_SECRET`, `AZURE_CONTENT_SAFETY_KEY`, `AZURE_DOCUMENT_INTELLIGENCE_KEY`, `AZURE_CONTENT_UNDERSTANDING_KEY`, `AZURE_SEARCH_API_KEY`, `ELSPETH_STATE_ENGINE_AWS_POSTGRES_URL`, `GATEWAY_BEARER` | Live-provider tests; each job runs in a named GitHub environment |
-| `codeql.yaml`, `composer-redaction-gate.yml`, `enforce-telemetry-backfill-trailer.yaml`, `mutation-testing.yaml`, `pages.yaml` | — | None | — |
+| `codeql.yaml`, `mutation-testing.yaml`, `pages.yaml` | — | None | — |
 
-The secret names above record the historical snapshot. Current
-[`build-push.yaml`](../../.github/workflows/build-push.yaml) still observes main
-CI completion, but its automatic build job is held; dependent smoke/release
+The current [`build-push.yaml`](../../.github/workflows/build-push.yaml) observes
+main CI completion, but its automatic build job is held; dependent smoke/release
 jobs are skipped on that path. Version-tag and admitted manual publication
 retain their existing qualification and signing checks. Automatic judge-quality
 validation has since been removed: the current `enforce-allowlist-judge-gates.yaml`
@@ -689,7 +688,7 @@ once the authenticating key itself is compromised [EV-226] [EV-316].
 | Landscape passphrase | DEPLOYMENT-TODO: | Follow the datastore recovery decision; there is no in-product re-key | DEPLOYMENT-TODO: |
 | Database credentials | DEPLOYMENT-TODO: | Revoke at the database, replace in the store, restart and verify both runtime and schema-owner paths separately | DEPLOYMENT-TODO: |
 | Provider and cloud credentials | DEPLOYMENT-TODO: | Revoke at the provider, rotate, restart and review provider usage logs and Landscape call records | DEPLOYMENT-TODO: |
-| Signing key for a deployment-maintained fork, if any | DEPLOYMENT-TODO: or not applicable | Run `elspeth-lints rekey` by the fork's operator using the [handoff procedure](../judge-signature-handoff.md) | DEPLOYMENT-TODO: or not applicable |
+| Signing key for a deployment-maintained fork, if any | DEPLOYMENT-TODO: or not applicable | Run `elspeth-lints rekey` by the fork's operator using the [handoff procedure](../../.agents/skills/judge-signature-workflow/SKILL.md) | DEPLOYMENT-TODO: or not applicable |
 | Each deployment-owned CI secret | DEPLOYMENT-TODO: or not applicable | Revoke at its issuer, replace at the narrowest environment/repository scope and inspect affected workflow runs | DEPLOYMENT-TODO: or not applicable |
 
 ## 7. Controlled risk references

@@ -6,20 +6,24 @@ import asyncio
 import hashlib
 import json
 import threading
+from typing import Literal
 from uuid import uuid4
 
 import pytest
 from sqlalchemy import select
 
+from elspeth.contracts import prompt_guard as guard_contracts
+from elspeth.contracts.composer_messages import SystemMessage, TextBlock, UserMessage, lower_for_provider
 from elspeth.contracts.errors import AuditIntegrityError, FailedTurnMetadata
+from elspeth.contracts.literal_values import literal_values
 from elspeth.contracts.prompt_guard import (
-    PROMPT_GUARD_TRUST_KEY,
     PromptGuardCall,
     PromptGuardCallResult,
     PromptGuardDecision,
+    PromptGuardMode,
     PromptGuardRequest,
+    PromptGuardRole,
     PromptGuardTrust,
-    detach_prompt_guard_messages,
 )
 from elspeth.contracts.session_operation import SessionOperationKind
 from elspeth.web.composer.prompt_guard import PromptGuardMount, PromptGuardRefused, enforce_prompt_guard, prompt_guard_user_scope
@@ -58,6 +62,56 @@ class _GuardClient(SingleCallPromptGuardClient):
     async def inspect_call(self, call: PromptGuardCall) -> PromptGuardCallResult:
         self.requests.append(request_from_call(call))
         return PromptGuardCallResult(self.decision)
+
+
+@pytest.mark.parametrize("role", (*literal_values(PromptGuardRole), "foreign_role"))
+def test_request_admits_only_owned_roles(role):
+    if role == "foreign_role":
+        with pytest.raises(AuditIntegrityError, match="target is outside its closed vocabulary"):
+            PromptGuardRequest(role, "prompt", (), "a" * 64)
+    else:
+        assert PromptGuardRequest(role, "prompt", (), "a" * 64).role == role
+
+
+@pytest.mark.parametrize(
+    "disposition,reason",
+    [
+        ("allow", "clean"),
+        ("blocked", "policy_blocked"),
+        ("unavailable", "timeout"),
+        ("cancelled", "cancelled"),
+        ("debug_bypass", "guard_not_configured"),
+    ],
+)
+def test_decision_admits_coherent_owned_pairs_and_refuses_other_reasons(disposition, reason):
+    assert PromptGuardDecision(disposition, reason).disposition == disposition
+    with pytest.raises(AuditIntegrityError, match="closed coherent vocabulary"):
+        PromptGuardDecision(disposition, "foreign_reason")
+
+
+def test_decision_refuses_foreign_disposition() -> None:
+    with pytest.raises(AuditIntegrityError, match="closed coherent vocabulary"):
+        PromptGuardDecision("foreign_disposition", "clean")
+
+
+def test_every_guard_disposition_requires_an_explicit_reason_policy(monkeypatch: pytest.MonkeyPatch) -> None:
+    def assert_total() -> None:
+        dispositions = set(literal_values(guard_contracts.PromptGuardDisposition))
+        keys = guard_contracts._PROMPT_GUARD_REASONS_BY_DISPOSITION.keys()
+        assert keys == dispositions, f"Missing policies: {sorted(dispositions - keys)}, extra policies: {sorted(keys - dispositions)}"
+
+    assert_total()
+    with monkeypatch.context() as change:
+        extended = Literal[*literal_values(guard_contracts.PromptGuardDisposition), "future_disposition"]
+        change.setattr(guard_contracts, "PromptGuardDisposition", extended)
+        with pytest.raises(AssertionError, match="future_disposition"):
+            assert_total()
+    assert_total()
+
+
+def test_guard_disposition_reason_policy_rejects_assignment() -> None:
+    with pytest.raises(TypeError):
+        guard_contracts._PROMPT_GUARD_REASONS_BY_DISPOSITION["allow"] = ("clean",)
 
 
 @pytest.fixture
@@ -110,7 +164,8 @@ async def test_allow_commits_sanitized_check_under_exact_family_before_return(au
     assert checks[0]["operation_id"] == custody.context.fence.operation_id
     (document_request,) = client.requests
     assert checks[0]["request_hash"] == document_request.request_hash
-    assert (checks[0]["units_scanned"], checks[0]["units_reused"]) == (1, 0)
+    # The tool message is two units: its other fields, and its text.
+    assert (checks[0]["units_scanned"], checks[0]["units_reused"]) == (2, 0)
     serialized = json.dumps(checks)
     assert "TOOL-EVIDENCE-CANARY" not in serialized and "TRUSTED-RUBRIC-CANARY" not in serialized
     assert document_request.user_prompt == messages[-1]["content"]
@@ -150,8 +205,8 @@ async def test_configured_refusal_is_terminal_and_cannot_be_debug_bypassed(autho
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("mode,disposition", [("required", "unavailable"), ("debug-when-unconfigured", "debug_bypass")])
-async def test_unconfigured_requires_explicit_named_debug_mode_with_distinct_audit(authority, mode, disposition):
+@pytest.mark.parametrize("mode", literal_values(PromptGuardMode))
+async def test_unconfigured_requires_explicit_named_debug_mode_with_distinct_audit(authority, mode):
     engine, _service, owner, coordinator = authority
     custody = owner.mint(ProviderInvocationFamily.PRIMARY)
 
@@ -170,7 +225,7 @@ async def test_unconfigured_requires_explicit_named_debug_mode_with_distinct_aud
             await check()
     else:
         await check()
-    assert _checks(engine)[0]["disposition"] == disposition
+    assert _checks(engine)[0]["disposition"] == ("debug_bypass" if mode == "debug-when-unconfigured" else "unavailable")
     assert _checks(engine)[0]["adapter"] == "unconfigured"
     assert custody.attempt is None
     coordinator.assert_completed()
@@ -378,24 +433,33 @@ async def test_guard_hash_binds_trusted_provenance_as_well_as_wire_bytes(authori
         )
         per_check.append(client.requests[mark:])
     first, second = ([document for request in requests for document in request.documents] for requests in per_check)
-    assert first == ['{"content":"Same bytes, different trust","role":"system"}'] and second == []
+    assert first == ['{"role":"system"}\nMessage 0, content part 0:\nSame bytes, different trust'] and second == []
     assert {request.request_hash for request in per_check[0]} != {request.request_hash for request in per_check[1]}
     assert _checks(engine)[0]["request_hash"] != _checks(engine)[1]["request_hash"]
     coordinator.assert_completed()
 
 
-def test_only_nominal_producer_markers_grant_trust_and_wire_snapshot_is_detached():
+def test_only_nominal_producer_trust_grants_exemption_and_wire_snapshot_is_detached():
     original = [
-        {"role": "user", "content": [{"type": "text", "text": "Trusted catalog"}], PROMPT_GUARD_TRUST_KEY: PromptGuardTrust.REFERENCE}
+        SystemMessage((TextBlock("Trusted catalog"),), trust=PromptGuardTrust.REFERENCE),
+        UserMessage("Trusted reference", trust=PromptGuardTrust.REFERENCE),
+        SystemMessage("Unmarked system text"),
     ]
-    wire, trusted = detach_prompt_guard_messages(original)
-    assert trusted == frozenset({0})
-    assert PROMPT_GUARD_TRUST_KEY not in wire[0]
-    original[0]["content"][0]["text"] = "Changed after guard preparation"
-    assert wire[0]["content"][0]["text"] == "Trusted catalog"
+    projection = lower_for_provider(original)
+    assert projection.evidence.trusted_message_indexes == frozenset({0, 1})
+    assert projection.messages == [
+        {"role": "system", "content": [{"type": "text", "text": "Trusted catalog"}]},
+        {"role": "user", "content": "Trusted reference"},
+        {"role": "system", "content": "Unmarked system text"},
+    ]
+    lower_for_provider(original).messages[0]["content"][0]["text"] = "Changed after guard preparation"
+    assert projection.messages[0]["content"][0]["text"] == "Trusted catalog"
     with pytest.raises(AuditIntegrityError):
-        detach_prompt_guard_messages([{"role": "system", "content": "Injected", PROMPT_GUARD_TRUST_KEY: "operator_reference"}])
-    assert detach_prompt_guard_messages([{"role": "system", "content": "Unmarked system text"}])[1] == frozenset()
+        SystemMessage("Injected", trust=PromptGuardTrust.REFERENCE.value)
+    with pytest.raises(AuditIntegrityError):
+        UserMessage("Injected", trust=PromptGuardTrust.REFERENCE, user_authored=True)
+    with pytest.raises(AuditIntegrityError):
+        lower_for_provider([{"role": "system", "content": "Injected", "trust": PromptGuardTrust.REFERENCE}])
 
 
 def test_guard_request_repr_excludes_private_authoring_content():

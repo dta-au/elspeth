@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import threading
+from datetime import UTC, datetime
 from types import SimpleNamespace
 from typing import cast
 
@@ -11,8 +12,10 @@ import pytest
 from tests.fixtures.factories import make_context
 
 from elspeth.contracts import AuditCharacteristic, CallType, Determinism, RunMode
+from elspeth.contracts.audit import NodeStateCompleted
 from elspeth.contracts.aws_textract import TextractProfiledAuditIdentity, textract_profiled_binding_fingerprint
 from elspeth.contracts.call_mode import CallModeSession, SourceCallParentIdentity
+from elspeth.contracts.enums import NodeStateStatus
 from elspeth.contracts.errors import FrameworkBugError, PluginRetryableError
 from elspeth.contracts.plugin_capabilities import WebConfigAuthority
 from elspeth.contracts.schema_contract import PipelineRow
@@ -26,8 +29,10 @@ from elspeth.plugins.transforms.aws.textract_bucket_region import (
 )
 from elspeth.plugins.transforms.aws.textract_client import (
     AnalysisResultPage,
+    ParsedAnalysisPage,
     StartAnalysisReceipt,
     TextractIdempotencyInvariantError,
+    TextractPoll,
     TextractResponseError,
     TextractServiceError,
 )
@@ -342,12 +347,14 @@ class FakeTextractClient:
             raise self.start_result
         return self.start_result
 
-    def get_document_analysis(self, **kwargs: object) -> AnalysisResultPage:
+    def get_document_analysis(self, *, poll: TextractPoll, **kwargs: object) -> ParsedAnalysisPage:
         self.get_calls.append(kwargs)
         result = self.pages.pop(0)
         if isinstance(result, Exception):
             raise result
-        return result
+        job_id = kwargs["job_id"]
+        assert isinstance(job_id, str)
+        return ParsedAnalysisPage(result.semantic_response, result.next_token, poll.admit(result, job_id=job_id))
 
 
 class FakeBucketRegionCoordinator:
@@ -357,11 +364,12 @@ class FakeBucketRegionCoordinator:
             source="response_header",
             http_status=200,
             cache_status="live",
+            flight_id="state-1",
         )
         self.calls: list[str] = []
 
-    def verify(self, bucket: str, live_verify: object) -> BucketRegionVerification:
-        del live_verify
+    def verify(self, bucket: str, live_verify: object, *, flight_id: str) -> BucketRegionVerification:
+        del live_verify, flight_id
         self.calls.append(bucket)
         if isinstance(self.outcome, Exception):
             raise self.outcome
@@ -455,14 +463,14 @@ def test_close_discards_bucket_region_cache_before_restart() -> None:
         source="response_header",
         http_status=200,
     )
-    assert original.verify("docs", lambda: proof).cache_status == "live"
+    assert original.verify("docs", lambda: proof, flight_id="state-before-close").cache_status == "live"
 
     transform.close()
 
     refreshed = transform._bucket_region_coordinator
     assert refreshed is not original
     live_calls: list[str] = []
-    verification = refreshed.verify("docs", lambda: live_calls.append("called") or proof)
+    verification = refreshed.verify("docs", lambda: live_calls.append("called") or proof, flight_id="state-after-close")
     assert verification.cache_status == "live"
     assert live_calls == ["called"]
 
@@ -566,6 +574,7 @@ def test_in_progress_then_succeeded_enriches() -> None:
         "proof_source": "response_header",
         "http_status": 200,
         "cache_status": "live",
+        "flight_id": "state-1",
     }
     assert len(client.get_calls) == 2
 
@@ -579,6 +588,7 @@ def test_bucket_region_mismatch_stops_before_request_token_or_textract() -> None
             source="error_header",
             http_status=403,
             cache_status="cached",
+            flight_id="state-1",
             provider_code="PermanentRedirect",
         )
     )
@@ -598,6 +608,7 @@ def test_bucket_region_mismatch_stops_before_request_token_or_textract() -> None
             "proof_source": "error_header",
             "http_status": 403,
             "cache_status": "cached",
+            "flight_id": "state-1",
             "provider_code": "PermanentRedirect",
         },
     }
@@ -617,6 +628,7 @@ def test_cached_bucket_region_verification_survives_submit_error() -> None:
             source="response_header",
             http_status=200,
             cache_status="cached",
+            flight_id="state-1",
         )
     )
 
@@ -630,6 +642,7 @@ def test_cached_bucket_region_verification_survives_submit_error() -> None:
         "proof_source": "response_header",
         "http_status": 200,
         "cache_status": "cached",
+        "flight_id": "state-1",
     }
 
 
@@ -644,6 +657,7 @@ def test_cached_bucket_region_verification_survives_poll_error_with_safe_provide
             source="error_header",
             http_status=403,
             cache_status="cached",
+            flight_id="state-1",
             provider_code="AccessDenied",
         )
     )
@@ -659,6 +673,7 @@ def test_cached_bucket_region_verification_survives_poll_error_with_safe_provide
         "proof_source": "error_header",
         "http_status": 403,
         "cache_status": "cached",
+        "flight_id": "state-1",
         "provider_code": "AccessDenied",
     }
     assert len(evidence["provider_code"]) <= 128
@@ -674,6 +689,7 @@ def test_semantic_403_region_proof_is_safe_success_metadata() -> None:
             source="error_header",
             http_status=403,
             cache_status="live",
+            flight_id="state-1",
             provider_code="AccessDenied",
         )
     )
@@ -687,6 +703,7 @@ def test_semantic_403_region_proof_is_safe_success_metadata() -> None:
         "proof_source": "error_header",
         "http_status": 403,
         "cache_status": "live",
+        "flight_id": "state-1",
         "provider_code": "AccessDenied",
     }
 
@@ -696,7 +713,7 @@ def test_unverified_bucket_region_stops_textract_and_routes_retryability_to_the_
     client = FakeTextractClient(pages=[])
     transform = _transform_for_client(client)
     transform._bucket_region_coordinator = FakeBucketRegionCoordinator(  # type: ignore[assignment]
-        BucketRegionUnverifiedError(code="transport_error" if retryable else "NoSuchBucket", retryable=retryable)
+        BucketRegionUnverifiedError(code="transport_error" if retryable else "NoSuchBucket", retryable=retryable, flight_id="state-1")
     )
     transform._client_request_token = lambda **_kwargs: (_ for _ in ()).throw(AssertionError("token computed too early"))  # type: ignore[method-assign]
 
@@ -707,7 +724,7 @@ def test_unverified_bucket_region_stops_textract_and_routes_retryability_to_the_
     else:
         result = _run(transform)
         assert result.status == "error"
-        assert result.reason == {"reason": "bucket_region_unverified", "error_type": "NoSuchBucket"}
+        assert result.reason == {"reason": "bucket_region_unverified", "error_type": "NoSuchBucket", "flight_id": "state-1"}
         assert result.retryable is False
     assert client.start_calls == []
 
@@ -830,6 +847,24 @@ def test_start_lookup_fingerprint_uses_source_run_parent_and_token() -> None:
                 source_token_id="source-token",
             )
 
+        def source_node_state(self, *, current_state_id: str) -> NodeStateCompleted:
+            assert current_state_id == "state-1"
+            now = datetime.now(UTC)
+            return NodeStateCompleted(
+                state_id="source-state",
+                token_id="source-token",
+                node_id="source-node",
+                step_index=1,
+                attempt=0,
+                claim_first_attempt=0,
+                status=NodeStateStatus.COMPLETED,
+                input_hash="a" * 64,
+                started_at=now,
+                output_hash="b" * 64,
+                completed_at=now,
+                duration_ms=0.0,
+            )
+
     context = make_context(run_id="run-1")
     context.call_mode_session = cast(CallModeSession, SourceIdentitySession())
     result = transform._process_single_with_state(_row(), "state-1", ctx=context, token_id="token-1")
@@ -911,19 +946,19 @@ def test_successful_get_returning_after_total_deadline_is_rejected(monkeypatch: 
     assert result.retryable is False
 
 
-def test_shutdown_requested_during_successful_get_is_rejected() -> None:
+def test_shutdown_requested_during_successful_get_is_rejected(monkeypatch: pytest.MonkeyPatch) -> None:
     client = FakeTextractClient(pages=[_page(blocks=_basic_blocks())])
     transform = _transform_for_client(client)
     shutdown = threading.Event()
     transform._shutdown = shutdown
     original_get = client.get_document_analysis
 
-    def get_and_cancel(**kwargs: object) -> AnalysisResultPage:
-        page = original_get(**kwargs)
+    def get_and_cancel(*, poll: TextractPoll, **kwargs: object) -> ParsedAnalysisPage:
+        page = original_get(poll=poll, **kwargs)
         shutdown.set()
         return page
 
-    client.get_document_analysis = get_and_cancel  # type: ignore[method-assign]
+    monkeypatch.setattr(client, "get_document_analysis", get_and_cancel)
 
     result = _run(transform)
 
@@ -1163,7 +1198,9 @@ def test_on_start_builds_with_resolved_secrets_and_close_closes_sdk_once(monkeyp
         return s3_sdk
 
     limiter = object()
-    registry = SimpleNamespace(get_limiter=lambda name: limiter if name == "aws_textract_document_analysis" else None)
+    registry = SimpleNamespace(
+        get_limiter=lambda name: limiter if name == "aws_textract_document_analysis" else None,
+    )
     monkeypatch.setattr(
         "elspeth.plugins.transforms.aws.textract_document_analysis.build_textract_sdk_client",
         build_textract,
@@ -1637,3 +1674,73 @@ def test_preflight_binder_binds_every_profiled_textract_transform_or_refuses() -
             plugin_snapshot=unprofiled_snapshot,  # type: ignore[arg-type]
             profiled_textract_audit_identities=(("textract_1", identity),),
         )
+
+
+@pytest.mark.parametrize(
+    ("status", "expected", "reason"),
+    [
+        ("missing_blocks", "malformed_response", "result.invalid_page"),
+        ("FAILED", "service_error", None),
+        ("PARTIAL_SUCCESS", "service_reported_failure", "job.partial_success"),
+        ("SUCCEEDED", None, None),
+    ],
+)
+def test_terminal_poll_records_usability_before_row_output(status: str, expected: str | None, reason: str | None) -> None:
+    import json
+    from unittest.mock import patch
+
+    from botocore.stub import Stubber
+    from tests.unit.plugins.clients.test_http import recorded_row
+    from tests.unit.plugins.transforms.aws.test_textract_client_botocore import _metadata, _sdk
+
+    from elspeth.contracts import CallStatus
+    from elspeth.plugins.transforms.aws.textract_bucket_region import build_s3_head_bucket_sdk_client
+
+    transform = AWSTextractDocumentAnalysis(_config())
+    sdk = _sdk()
+    s3 = build_s3_head_bucket_sdk_client(
+        region="ap-southeast-2", aws_access_key_id="test", aws_secret_access_key="test", aws_session_token=None
+    )
+    terminal: dict[str, object] = {
+        "JobStatus": "SUCCEEDED" if status == "missing_blocks" else status,
+        "DocumentMetadata": {"Pages": 1},
+        "AnalyzeDocumentModelVersion": "1.0",
+        "ResponseMetadata": _metadata(),
+    }
+    if status == "SUCCEEDED":
+        terminal["Blocks"] = _basic_blocks()
+    with (
+        recorded_row() as (ctx, factory),
+        Stubber(s3) as bucket,
+        Stubber(sdk) as stub,
+        patch("elspeth.plugins.transforms.aws.textract_document_analysis.build_s3_head_bucket_sdk_client", return_value=s3),
+        patch("elspeth.plugins.transforms.aws.textract_document_analysis.build_textract_sdk_client", return_value=sdk),
+    ):
+        bucket.add_response("head_bucket", {"ResponseMetadata": {**_metadata(), "HTTPHeaders": {"x-amz-bucket-region": "ap-southeast-2"}}})
+        stub.add_response("start_document_analysis", {"JobId": "job-1", "ResponseMetadata": _metadata()})
+        stub.add_response("get_document_analysis", terminal)
+        try:
+            transform.on_start(ctx)
+            result = transform._process_single_with_state(_row(), "state-1", ctx=ctx, token_id="tok-1")
+        finally:
+            transform.close()
+        stub.assert_no_pending_responses()
+        calls = factory.execution.get_all_calls_for_run(ctx.run_id)
+        call = max(calls, key=lambda call: call.call_index)
+        assert call.call_type is CallType.HTTP
+        if expected is None:
+            assert call.status is CallStatus.SUCCESS and result.row is not None
+            assert result.row["textract_text"] == "Document text"
+        else:
+            assert call.status is CallStatus.ERROR and call.error_json is not None
+            assert result.status == "error" and result.row is None and result.reason is not None
+            error = json.loads(call.error_json)
+            if status == "FAILED":
+                assert error == {"type": "service_error", "code": "unknown", "retryable": False}
+                assert result.reason["reason"] == "analysis_failed"
+            else:
+                assert error == {"type": expected, "reason": reason, "retryable": False}
+                if status == "missing_blocks":
+                    assert result.reason["error_type"] == "blocks"
+                else:
+                    assert result.reason["reason"] == "partial_success"

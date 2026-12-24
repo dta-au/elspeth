@@ -10,7 +10,9 @@ from uuid import UUID, uuid4
 import pytest
 from sqlalchemy import Engine, select
 
+from elspeth.contracts.composer_messages import AssistantMessage, SystemMessage, UserMessage
 from elspeth.contracts.errors import AuditIntegrityError
+from elspeth.web.blobs import service as blob_service_module
 from elspeth.web.blobs.protocol import BlobIntegrityError
 from elspeth.web.composer.discovery_response import admit_discovery_result
 from elspeth.web.composer.state import CompositionState
@@ -171,6 +173,7 @@ def test_nonready_claim_never_reads_paths_or_integrity(
         raise AssertionError("Nonready proof accessed a storage path")
 
     with _blob_operation(engine, session_id) as (authority, operation):
+        monkeypatch.setattr(blob_service_module, "_open_custody_content", forbidden)
         monkeypatch.setattr(Path, "read_bytes", forbidden)
         monkeypatch.setattr(Path, "exists", forbidden)
         proof = compute_proof_diagnostics(state, context=ComposerProofContext(engine, session_id, str(tmp_path), operation, authority))
@@ -664,7 +667,10 @@ async def test_unavailable_preview_stops_issued_suffix_after_saving_completed_pr
     assert reloaded.version == record.version
     assert replace(reloaded, version=result.state.version) == result.state
     history = _composer_chat_history(messages)
-    assert all(row["role"] != "tool" and "tool_calls" not in row for row in history)
+    for row in history:
+        assert isinstance(row, (UserMessage, AssistantMessage, SystemMessage))
+        if isinstance(row, AssistantMessage):
+            assert row.tool_calls is None
     next_calls = 0
 
     async def next_request(**kwargs: Any) -> Any:

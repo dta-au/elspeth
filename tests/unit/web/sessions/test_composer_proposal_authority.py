@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from uuid import UUID, uuid4
 
 import pytest
@@ -10,10 +11,13 @@ from sqlalchemy import func, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.pool import StaticPool
 
+from elspeth.contracts.composer_admission import AdmittedOperation
+from elspeth.contracts.errors import AuditIntegrityError
+from elspeth.contracts.literal_values import literal_values
 from elspeth.contracts.session_operation import SessionOperationKind
 from elspeth.core.canonical import stable_hash
 from elspeth.web.composer.pipeline_planner import PipelinePlanResult
-from elspeth.web.composer.pipeline_proposal import AbsentBase, PipelineProposal
+from elspeth.web.composer.pipeline_proposal import AbsentBase, PipelineProposal, PresentBase
 from elspeth.web.composer.redaction import redact_tool_call_arguments
 from elspeth.web.composer.redaction_telemetry import NoopRedactionTelemetry
 from elspeth.web.coordination.contracts import SessionOperationContext, SessionOperationFenceLost
@@ -26,18 +30,56 @@ from elspeth.web.sessions.models import (
     proposal_events_table,
     session_operation_fences_table,
 )
+from elspeth.web.sessions.proposal_authority import _validated_pipeline_rejection_reason
 from elspeth.web.sessions.proposal_blob_effects import blob_row_snapshot_payload
+from elspeth.web.sessions.proposal_decoder import _pipeline_creation_reference, _tool_proposal_created_payload
 from elspeth.web.sessions.protocol import (
+    CompositionProposalRecord,
     CompositionStateData,
     CompositionStateProvenance,
     CompositionStateRecord,
+    PipelineProposalRejectionReason,
     StaleComposeStateError,
 )
 from elspeth.web.sessions.schema import initialize_session_schema
 from elspeth.web.sessions.service import SessionServiceImpl
 from elspeth.web.sessions.telemetry import build_sessions_telemetry
 from tests.fixtures.identities import ensure_test_identity
+from tests.helpers.proposal_admission import current_staged_admission, stand_in_admission
 from tests.unit.web.sessions.session_test_authority import FencedSessionServiceHarness
+
+
+@pytest.mark.parametrize("reason", literal_values(PipelineProposalRejectionReason))
+def test_rejection_authority_admits_each_owned_reason(reason: str) -> None:
+    try:
+        admitted = _validated_pipeline_rejection_reason(reason)
+    except AuditIntegrityError:
+        pytest.fail(f"Declared proposal rejection reason was refused: {reason}")
+    assert admitted == reason
+
+
+def test_rejection_authority_refuses_a_foreign_reason() -> None:
+    with pytest.raises(AuditIntegrityError, match="closed vocabulary"):
+        _validated_pipeline_rejection_reason("foreign_reason")
+
+
+@pytest.mark.parametrize("candidate", [None, "candidate-evidence"], ids=["composer", "planner"])
+@pytest.mark.parametrize("difference", [None, "tool", "session", "base"])
+def test_a_pipeline_proposal_is_created_only_with_its_own_admission(candidate: str | None, difference: str | None) -> None:
+    session_id = uuid4()
+    own, other = ("set_pipeline", "emit_pipeline_proposal") if candidate is None else ("emit_pipeline_proposal", "set_pipeline")
+    operation = stand_in_admission(other if difference == "tool" else own, uuid4() if difference == "session" else session_id)
+    content_hash = "f" * 64 if difference == "base" else operation.scope.content_hash
+    base = PresentBase(state_id=uuid4(), composition_content_hash=content_hash)
+
+    def create() -> str:
+        return _pipeline_creation_reference(operation, session_id=session_id, candidate_evidence_id=candidate, base=base)
+
+    if difference is None:
+        assert create() == operation.reference
+    else:
+        with pytest.raises(AuditIntegrityError, match=f"names another {difference}"):
+            create()
 
 
 async def _save_composition_state(
@@ -481,16 +523,27 @@ async def _create_ordinary_accept_proposal(
         await service._run_sync(service.session_operation_authority.release, compose_context)
 
 
-def _retag_as_blob_only_proposal(service: SessionServiceImpl, proposal_id) -> None:
+def _created_admission(service: SessionServiceImpl, proposal_id: UUID) -> object:
+    """The admission recorded when the proposal was created."""
+    with service._engine.connect() as conn:
+        return conn.execute(
+            select(proposal_events_table.c.payload)
+            .where(proposal_events_table.c.proposal_id == str(proposal_id))
+            .where(proposal_events_table.c.event_type == "proposal.created")
+        ).scalar_one()["admission"]
+
+
+async def _retag_as_blob_only_proposal(service: SessionServiceImpl, proposal: CompositionProposalRecord) -> None:
+    proposal_id = proposal.id
+    blob_id = uuid4()
+    arguments = {"blob_id": str(blob_id), "content": "approved content"}
+    admission = await current_staged_admission(service, "update_blob", arguments, session_id=proposal.session_id)
     with service._engine.begin() as conn:
-        proposal = conn.execute(select(composition_proposals_table).where(composition_proposals_table.c.id == str(proposal_id))).one()
-        blob_id = uuid4()
         now = datetime.now(UTC)
-        arguments = {"blob_id": str(blob_id), "content": "approved content"}
         conn.execute(
             blobs_table.insert().values(
                 id=str(blob_id),
-                session_id=proposal.session_id,
+                session_id=str(proposal.session_id),
                 filename="approved.txt",
                 mime_type="text/plain",
                 size_bytes=len(b"approved content"),
@@ -517,12 +570,13 @@ def _retag_as_blob_only_proposal(service: SessionServiceImpl, proposal_id) -> No
             .where(proposal_events_table.c.proposal_id == str(proposal_id))
             .where(proposal_events_table.c.event_type == "proposal.created")
             .values(
-                payload={
-                    "schema": "tool_proposal_created.v1",
-                    "tool_call_id": "call_accept_authorized",
-                    "tool_name": "update_blob",
-                    "status": "pending",
-                }
+                payload=_tool_proposal_created_payload(
+                    tool_call_id="call_accept_authorized",
+                    tool_name="update_blob",
+                    base_state_id=proposal.base_state_id,
+                    arguments=arguments,
+                    admission=admission.to_record(),
+                )
             )
         )
         blob_row = conn.execute(select(blobs_table).where(blobs_table.c.id == str(blob_id))).one()
@@ -530,7 +584,7 @@ def _retag_as_blob_only_proposal(service: SessionServiceImpl, proposal_id) -> No
         conn.execute(
             proposal_blob_effect_receipts_table.insert().values(
                 proposal_id=str(proposal_id),
-                session_id=proposal.session_id,
+                session_id=str(proposal.session_id),
                 tool_name="update_blob",
                 blob_id=str(blob_id),
                 arguments_hash=stable_hash(arguments),
@@ -598,11 +652,52 @@ async def test_accept_ordinary_proposal_atomically_inserts_state_event_and_pendi
     assert state_row.id == str(committed.committed_state_id)
     assert accepted_row.proposal_id == str(proposal.id)
     assert accepted_row.actor == "user:alice"
-    assert accepted_row.payload == {"committed_state_id": state_row.id}
+    assert accepted_row.payload == {"committed_state_id": state_row.id, "admission": _created_admission(service, proposal.id)}
     assert committed_row.committed_state_id == state_row.id
     assert committed_row.audit_event_id == accepted_row.id
     assert committed_row.status == "committed"
     assert committed_row.updated_at == accepted_row.created_at == state_row.created_at
+
+
+@pytest.mark.asyncio
+async def test_acceptance_settles_only_the_operation_the_proposal_recorded(tmp_path: Path) -> None:
+    """The writer compares for itself, whatever the caller already checked."""
+    engine = create_session_engine(f"sqlite:///{tmp_path / 'sessions.db'}")
+    initialize_session_schema(engine)
+    with engine.begin() as conn:
+        ensure_test_identity(conn, identity_id="alice")
+    service = FencedSessionServiceHarness(
+        engine, telemetry=build_sessions_telemetry(), log=structlog.get_logger("test.composer-proposal-operation")
+    )
+    session_id = (await service.create_session("alice", "Another operation", "local")).id
+    proposal = await _create_ordinary_accept_proposal(service, session_id=session_id)
+    created = AdmittedOperation.from_session_record(
+        _created_admission(service, proposal.id), tool_name=proposal.tool_name, session_id=str(session_id)
+    )
+    context = await service._run_sync(
+        lambda: service.session_operation_authority.acquire(
+            session_id=session_id,
+            operation_kind=SessionOperationKind.PROPOSAL,
+            owner_instance_id=service.session_operation_owner_instance_id,
+            lease_seconds=service.session_operation_lease_seconds,
+        )
+    )
+    try:
+        with pytest.raises(AuditIntegrityError):
+            await service.accept_composition_proposal(
+                session_id=session_id,
+                proposal_id=proposal.id,
+                expected_current_state_id=None,
+                state=CompositionStateData(metadata_={"name": "accepted"}, is_valid=True),
+                actor="user:alice",
+                admission=replace(created, arguments_hash="0" * 64),
+                session_operation_context=context,
+            )
+    finally:
+        await service._run_sync(service.session_operation_authority.release, context)
+    with engine.connect() as conn:
+        assert conn.execute(select(composition_states_table.c.id)).first() is None
+        assert conn.execute(select(composition_proposals_table.c.status)).scalar_one() == "pending"
 
 
 @pytest.mark.asyncio
@@ -838,7 +933,7 @@ async def test_accept_ordinary_proposal_rejects_tool_state_shape_mismatch(case: 
     state = None
     expected_message = "non-blob ordinary proposal acceptance requires a new state"
     if case == "blob_existing_with_new_state":
-        _retag_as_blob_only_proposal(service, proposal.id)
+        await _retag_as_blob_only_proposal(service, proposal)
         state = CompositionStateData(metadata_={"name": "must not be inserted"}, is_valid=True)
         expected_message = "blob-only ordinary proposal with an existing state must bind that state"
 
@@ -904,7 +999,7 @@ async def test_accept_blob_only_proposal_binds_existing_or_inserts_initial_snaps
         session_id=session_id,
         base_state_id=current.id if current is not None else None,
     )
-    _retag_as_blob_only_proposal(service, proposal.id)
+    await _retag_as_blob_only_proposal(service, proposal)
     initial_state = None if current is not None else CompositionStateData(metadata_={"name": "initial"}, is_valid=True)
     proposal_context = await service._run_sync(
         lambda: service.session_operation_authority.acquire(
@@ -937,7 +1032,7 @@ async def test_accept_blob_only_proposal_binds_existing_or_inserts_initial_snaps
     assert committed.committed_state_id == UUID(state_rows[0].id)
     if current is not None:
         assert committed.committed_state_id == current.id
-    assert accepted_event.payload == {"committed_state_id": state_rows[0].id}
+    assert accepted_event.payload == {"committed_state_id": state_rows[0].id, "admission": _created_admission(service, proposal.id)}
     assert committed.audit_event_id == UUID(accepted_event.id)
 
 

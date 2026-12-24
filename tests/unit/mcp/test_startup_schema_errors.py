@@ -46,8 +46,8 @@ def _create_stale_landscape_url(tmp_path: Path) -> str:
 def test_database_descriptor_does_not_swallow_unexpected_url_parser_errors(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Only SQLAlchemy parse errors should become the safe invalid-URL marker."""
-    import sqlalchemy.engine.url as url_module
+    """Only owned parse errors should become the invalid-URL marker."""
+    import elspeth.contracts.database_url as url_module
 
     def fail_unexpectedly(database_url: str) -> object:
         raise RuntimeError(f"unexpected parser failure for {database_url}")
@@ -111,7 +111,7 @@ async def test_stale_schema_status_tool_returns_mcp_error_result(tmp_path: Path)
     assert "Landscape MCP server cannot open the configured audit database" in message
     assert "Landscape database schema is outdated" in message
     assert "token_outcomes.completed" in message
-    assert "docs/operator/migrations/adr-019.md" in message
+    assert "docs/runbooks/staging-session-db-recreation.md#current-procedure" in message
 
 
 @pytest.mark.asyncio

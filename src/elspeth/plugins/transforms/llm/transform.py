@@ -32,12 +32,15 @@ from elspeth.contracts import Determinism, RunMode, TransformErrorReason, Transf
 from elspeth.contracts.audit_protocols import PluginAuditWriter
 from elspeth.contracts.call_governance import LLMCallGovernance
 from elspeth.contracts.chat_parts import ChatMessage, ContentPart, ImagePart, TextPart, parts_hash
+from elspeth.contracts.completion_verdict import CompletionCheck
 from elspeth.contracts.contexts import LifecycleContext, TransformContext
 from elspeth.contracts.coordination import CoordinationToken
-from elspeth.contracts.errors import FrameworkBugError, RuntimePreflightFailedError
+from elspeth.contracts.enums import CallType
+from elspeth.contracts.errors import FrameworkBugError, LimiterWaitExceeded, RejectedAttempt, RuntimePreflightFailedError
 from elspeth.contracts.events import TelemetryEvent
 from elspeth.contracts.freeze import freeze_fields
-from elspeth.contracts.plugin_assistance import PluginAssistance, PluginAssistanceExample
+from elspeth.contracts.limiter_wait import exclude_limiter_waits
+from elspeth.contracts.plugin_assistance import ComposerHint, PluginAssistance, PluginAssistanceExample
 from elspeth.contracts.plugin_capabilities import CapabilityDeclaration, ContentTrust, PluginCapability, WebConfigAuthority
 from elspeth.contracts.schema import FieldDefinition
 from elspeth.contracts.schema_contract import FieldContract, PipelineRow, SchemaContract
@@ -49,11 +52,19 @@ from elspeth.core.llm_provider_validation import LLM_PROVIDER_NAMES
 from elspeth.plugins.infrastructure.base import BaseTransform
 from elspeth.plugins.infrastructure.batching import BatchTransformMixin, OutputPort
 from elspeth.plugins.infrastructure.batching.mixin import DEFAULT_BATCH_WAIT_TIMEOUT_SECONDS
-from elspeth.plugins.infrastructure.clients.llm import ContextLengthError, LLMClientError
+from elspeth.plugins.infrastructure.clients.base import CallTiming
+from elspeth.plugins.infrastructure.clients.llm import ContextLengthError, EmptyCompletionError, LLMClientError, MalformedGenerationError
 from elspeth.plugins.infrastructure.pooling import PooledExecutor, RowContext
+from elspeth.plugins.infrastructure.row_time_limit import RowTimeLimit
 from elspeth.plugins.infrastructure.schema_factory import create_schema_from_config
 from elspeth.plugins.infrastructure.telemetry import make_warn_telemetry_before_start
-from elspeth.plugins.infrastructure.templates import RowProjection, TemplateError, TemplateRow, declared_row_projection
+from elspeth.plugins.infrastructure.templates import (
+    RowProjection,
+    TemplateError,
+    TemplateRow,
+    TemplateWorkerLostError,
+    declared_row_projection,
+)
 from elspeth.plugins.transforms.llm import (
     _OUTPUT_FIELD_TYPE_TO_SCHEMA,
     _build_augmented_output_schema,
@@ -77,13 +88,14 @@ from elspeth.plugins.transforms.llm.provider import (
     LLMQueryResult,
     ParsedFinishReason,
     UnrecognizedFinishReason,
+    check_generation_finish,
     classify_finish_reason_failure,
 )
 from elspeth.plugins.transforms.llm.providers.azure import AzureLLMProvider, AzureOpenAIConfig, _configure_azure_monitor
 from elspeth.plugins.transforms.llm.providers.bedrock import BedrockConfig, BedrockLLMProvider
 from elspeth.plugins.transforms.llm.providers.gateway import GatewayConfig, GatewayLLMProvider
 from elspeth.plugins.transforms.llm.providers.openrouter import OpenRouterConfig, OpenRouterLLMProvider
-from elspeth.plugins.transforms.llm.templates import PromptTemplate
+from elspeth.plugins.transforms.llm.templates import PromptTemplate, RenderedPrompt
 from elspeth.plugins.transforms.llm.tracing import AzureAITracingConfig, TracingConfig, parse_tracing_config
 from elspeth.plugins.transforms.llm.validation import (
     build_structured_response_directive,
@@ -189,6 +201,64 @@ def _blank_required_input_result(
                 },
                 retryable=False,
             )
+    return None
+
+
+def _record_rejections(result: TransformResult, rejected: Sequence[RejectedAttempt]) -> TransformResult:
+    """Attach query evidence before the executor persists the row outcome."""
+    if rejected:
+        if result.reason is not None:
+            result.reason["rejected_attempts"] = list(rejected)
+        elif result.success_reason is not None:
+            result.success_reason["metadata"]["rejected_attempts"] = list(rejected)
+    return result
+
+
+@dataclass(slots=True, repr=False)
+class _StructuredCompletion:
+    """Parse a single provider reply once for both the semantic call and the emitted row."""
+
+    output_fields: tuple[OutputFieldConfig, ...]
+    _raw: str | None = field(default=None, init=False)
+    _failure: TransformErrorReason | None = field(default=None, init=False)
+    content: str = field(init=False)
+    extracted: dict[str, str | bool | int | float | None] = field(init=False)
+
+    def __call__(self, content: str) -> TransformErrorReason | None:
+        if self._raw is None:
+            self.content = strip_markdown_fences(content)
+            self.extracted, self._failure = extract_structured_fields(self.content, self.output_fields)
+            self._raw = content
+        elif self._raw != content:
+            raise FrameworkBugError("The provider returned different content from the audited completion")
+        return self._failure
+
+
+def _check_completion(
+    result: LLMQueryResult,
+    check: _StructuredCompletion | None,
+    *,
+    query_name: str | None = None,
+    query_index: int | None = None,
+) -> _FinishReasonError | None:
+    """Honor terminal decisions before evaluating a structured generation for retry."""
+    check_generation_finish(result.finish_reason, structured=check is not None, call_id=result.call_id)
+    terminal = _finish_reason_error(
+        result.finish_reason,
+        query_name=query_name,
+        query_index=query_index,
+        content_length=len(result.content) if query_name is None else None,
+    )
+    if terminal is not None or check is None:
+        return terminal
+    failure = check(result.content)
+    if failure is not None:
+        details = failure.copy()
+        if query_name is not None:
+            details["query_name"] = query_name
+        if query_index is not None:
+            details["query_index"] = query_index
+        raise MalformedGenerationError(failure["reason"], details=details, call_id=result.call_id)
     return None
 
 
@@ -379,7 +449,8 @@ class SingleQueryStrategy:
         trace_parent = LLMAuditParent.for_row(
             state_id=state_id, token_id=token_id, member_token=ctx.require_member_token(), work_item=ctx.require_work_item()
         )
-        start_time = time.monotonic()
+        completion_check = _StructuredCompletion(self.output_fields) if self.output_fields else None
+        timing = CallTiming()
         try:
             result = provider.execute_query(
                 messages,
@@ -388,35 +459,28 @@ class SingleQueryStrategy:
                 max_tokens=self.max_tokens,
                 audit_parent=trace_parent,
                 response_format=response_format,
+                completion_check=completion_check,
+                timing=timing,
             )
-        except ContextLengthError as e:
-            latency_ms = (time.monotonic() - start_time) * 1000
+            finish_reason_error = _check_completion(result, completion_check)
+        except (LLMClientError, LimiterWaitExceeded) as e:
             tracer.record_error(
                 parent=trace_parent,
                 query_name="single",
                 prompt=provider_prompt,
                 error_message=str(e),
                 model=self.model,
-                latency_ms=latency_ms,
+                latency_ms=timing.latency_ms,
+                limiter_wait_ms=timing.limiter_wait_ms,
                 extra_metadata=tracer_extra_metadata,
                 system_prompt=tracer_system_prompt,
             )
-            return TransformResult.error(
-                {"reason": "context_length_exceeded", "error": str(e)},
-                retryable=False,
-            )
-        except LLMClientError as e:
-            latency_ms = (time.monotonic() - start_time) * 1000
-            tracer.record_error(
-                parent=trace_parent,
-                query_name="single",
-                prompt=provider_prompt,
-                error_message=str(e),
-                model=self.model,
-                latency_ms=latency_ms,
-                extra_metadata=tracer_extra_metadata,
-                system_prompt=tracer_system_prompt,
-            )
+            if isinstance(e, LimiterWaitExceeded):
+                return TransformResult.error(e.to_transform_error_reason(), retryable=False)
+            if isinstance(e, ContextLengthError):
+                return TransformResult.error({"reason": "context_length_exceeded", "error": str(e)}, retryable=False)
+            if isinstance(e, EmptyCompletionError) and self.output_fields:
+                raise MalformedGenerationError("response_truncated", call_id=e.call_id) from e
             if e.retryable:
                 raise
             return TransformResult.error(
@@ -424,13 +488,7 @@ class SingleQueryStrategy:
                 retryable=False,
             )
 
-        latency_ms = (time.monotonic() - start_time) * 1000
-
         # 4. Fail closed on provider-signaled terminal finish reasons.
-        finish_reason_error = _finish_reason_error(
-            result.finish_reason,
-            content_length=len(result.content),
-        )
         if finish_reason_error is not None:
             tracer.record_error(
                 parent=trace_parent,
@@ -438,14 +496,15 @@ class SingleQueryStrategy:
                 prompt=provider_prompt,
                 error_message=finish_reason_error.error_message,
                 model=self.model,
-                latency_ms=latency_ms,
+                latency_ms=timing.latency_ms,
+                limiter_wait_ms=timing.limiter_wait_ms,
                 extra_metadata=tracer_extra_metadata,
                 system_prompt=tracer_system_prompt,
             )
             return finish_reason_error.result
 
         # 5. Strip markdown fences
-        content = strip_markdown_fences(result.content)
+        content = completion_check.content if completion_check is not None else strip_markdown_fences(result.content)
 
         # Record success in tracer
         tracer.record_success(
@@ -455,22 +514,18 @@ class SingleQueryStrategy:
             response_content=content,
             model=result.model,
             usage=result.usage,
-            latency_ms=latency_ms,
+            latency_ms=timing.latency_ms,
+            limiter_wait_ms=timing.limiter_wait_ms,
             extra_metadata=tracer_extra_metadata,
             system_prompt=tracer_system_prompt,
         )
 
         # 6. Build output row — operational fields plus any declared
-        # structured fields. LLM response content is Tier 3 — parse and
-        # validate immediately (shared with multi-query mode); extracted
-        # fields land unprefixed, raw content stays in response_field for
-        # audit traceability.
+        # structured fields. Extracted fields land unprefixed and the
+        # original response stays in response_field for audit traceability.
         output = row.to_dict()
-        if self.output_fields:
-            extracted, extraction_error = extract_structured_fields(content, self.output_fields)
-            if extraction_error is not None:
-                return TransformResult.error(extraction_error, retryable=False)
-            output.update(extracted)
+        if completion_check is not None:
+            output.update(completion_check.extracted)
         output[self.response_field] = content
         populate_llm_operational_fields(
             output,
@@ -597,11 +652,23 @@ class MultiQueryStrategy:
             state_id=state_id, token_id=token_id, member_token=ctx.require_member_token(), work_item=ctx.require_work_item()
         )
 
-        if self.executor is not None:
-            return self._execute_parallel(
-                row, state_id, token_id, provider, tracer, shutdown_event, payload_store, audit_parent=audit_parent
-            )
-        return self._execute_sequential(row, state_id, token_id, provider, tracer, shutdown_event, payload_store, audit_parent=audit_parent)
+        # One writer per query. Flatten only after all workers have finished.
+        rejected: list[list[RejectedAttempt]] = [[] for _ in self.query_specs]
+        execute = self._execute_parallel if self.executor is not None else self._execute_sequential
+        result = execute(
+            row,
+            state_id,
+            token_id,
+            provider,
+            tracer,
+            shutdown_event,
+            payload_store,
+            audit_parent=audit_parent,
+            max_attempts=ctx.max_attempts,
+            rejected=rejected,
+            call_mode_session=ctx.call_mode_session,
+        )
+        return _record_rejections(result, [attempt for query in rejected for attempt in query])
 
     @dataclass(frozen=True, slots=True)
     class _QuerySuccess:
@@ -623,31 +690,29 @@ class MultiQueryStrategy:
         def __post_init__(self) -> None:
             freeze_fields(self, "fields", "audit_metadata")
 
-    def _execute_one_query(
+    @dataclass(slots=True, repr=False)
+    class _PreparedQuery:
+        """Row-local request shared by successive dispatches of one query."""
+
+        rendered: RenderedPrompt
+        provider_prompt: str
+        messages: list[ChatMessage]
+        response_format: dict[str, object] | None
+        content_hash: str | None
+        tracer_extra_metadata: dict[str, list[dict[str, str | int | None]]] | None
+
+    def _prepare_query(
         self,
         query_idx: int,
         spec: QuerySpec,
         row: PipelineRow,
-        state_id: str,
-        token_id: str,
-        provider: LLMProvider,
-        tracer: LangfuseTracer,
         shutdown_event: threading.Event | None = None,
         payload_store: PayloadStore | None = None,
         *,
-        audit_parent: LLMAuditParent,
+        max_attempts: int,
         binding_row: PipelineRow | None = None,
-    ) -> _QuerySuccess | TransformResult:
-        """Execute a single query within a multi-query row.
-
-        Returns:
-            _QuerySuccess: Partial output fields on success
-            TransformResult: Error result on failure
-
-        Raises:
-            LLMClientError: Retryable errors propagate to caller for retry
-                handling (PooledExecutor AIMD or sequential error capture).
-        """
+    ) -> _PreparedQuery | TransformResult:
+        """Bind and render once, retrying a lost worker independently of provider attempts."""
         if _shutdown_event_is_set(shutdown_event):
             return _shutdown_requested_result(query_name=spec.name, query_index=query_idx)
 
@@ -675,22 +740,41 @@ class MultiQueryStrategy:
         # Render template — contract=None because template_ctx is a synthetic
         # dict (keys are template variable names from input_fields, not source
         # column names); its source_row is already the projected row.
-        try:
-            rendered = query_template.render_with_metadata(
-                template_ctx,
-                contract=None,
-            )
-        except TemplateError as e:
-            return TransformResult.error(
-                {
-                    "reason": "template_rendering_failed",
-                    "query_name": spec.name,
-                    "query_index": query_idx,
-                    "error": str(e),
-                    "template_hash": query_template.template_hash,
-                },
-                retryable=False,
-            )
+        render_attempt = 0
+        while True:
+            render_attempt += 1
+            try:
+                rendered = query_template.render_with_metadata(template_ctx, contract=None)
+                break
+            except TemplateWorkerLostError as e:
+                # A new worker can render the same inputs. Propagating this
+                # to the row processor would repeat completed siblings.
+                if _shutdown_event_is_set(shutdown_event):
+                    return _shutdown_requested_result(query_name=spec.name, query_index=query_idx)
+                if render_attempt >= max_attempts:
+                    return TransformResult.error(
+                        {
+                            "reason": "retry_exhausted",
+                            "failed_query_name": spec.name,
+                            "failed_query_index": query_idx,
+                            "attempts": render_attempt,
+                            "error_type": type(e).__name__,
+                            "error": str(e),
+                            "template_hash": query_template.template_hash,
+                        },
+                        retryable=False,
+                    )
+            except TemplateError as e:
+                return TransformResult.error(
+                    {
+                        "reason": "template_rendering_failed",
+                        "query_name": spec.name,
+                        "query_index": query_idx,
+                        "error": str(e),
+                        "template_hash": query_template.template_hash,
+                    },
+                    retryable=False,
+                )
 
         # Resolve config-declared image inputs (THEIR DATA — wrap). Resolved
         # from the full row, not the synthetic template_ctx above — image
@@ -708,8 +792,6 @@ class MultiQueryStrategy:
             if isinstance(resolved, TransformResult):
                 return resolved
             image_parts = resolved
-        tracer_extra_metadata: dict[str, Any] | None = {"image_parts": [p.audit_view() for p in image_parts]} if image_parts else None
-
         # Build the provider response constraint and exact prompt sent for
         # this query (shared with single-prompt mode and the LLM source).
         response_format, provider_prompt = build_structured_response_directive(
@@ -731,9 +813,30 @@ class MultiQueryStrategy:
             user_content = (TextPart(text=provider_prompt), *image_parts)
             content_hash = parts_hash(user_content)
         messages.append(ChatMessage(role="user", content=user_content))
-        # Langfuse reconstructs the outbound messages from these separate
-        # values. Match the provider's truthy inclusion rule so an explicitly
-        # empty system prompt is omitted from both records.
+        return self._PreparedQuery(
+            rendered=rendered,
+            provider_prompt=provider_prompt,
+            messages=messages,
+            response_format=response_format,
+            content_hash=content_hash,
+            tracer_extra_metadata={"image_parts": [p.audit_view() for p in image_parts]} if image_parts else None,
+        )
+
+    def _execute_one_query(
+        self,
+        query_idx: int,
+        spec: QuerySpec,
+        request: _PreparedQuery,
+        provider: LLMProvider,
+        tracer: LangfuseTracer,
+        shutdown_event: threading.Event | None,
+        *,
+        audit_parent: LLMAuditParent,
+    ) -> _QuerySuccess | TransformResult:
+        """Dispatch one request. Only provider failures consume its generation or capacity budget."""
+        rendered = request.rendered
+        provider_prompt = request.provider_prompt
+        tracer_extra_metadata = request.tracer_extra_metadata
         tracer_system_prompt = self.system_prompt or None
 
         if _shutdown_event_is_set(shutdown_event):
@@ -743,69 +846,50 @@ class MultiQueryStrategy:
         query_max_tokens = spec.max_tokens or self.max_tokens
 
         trace_parent = audit_parent
-        start_time = time.monotonic()
+        completion_check = _StructuredCompletion(spec.output_fields) if spec.output_fields else None
+        timing = CallTiming()
         try:
             result = provider.execute_query(
-                messages,
+                request.messages,
                 model=self.model,
                 temperature=self.temperature,
                 max_tokens=query_max_tokens,
                 audit_parent=trace_parent,
-                response_format=response_format,
+                response_format=request.response_format,
+                completion_check=completion_check,
+                timing=timing,
             )
-        except ContextLengthError as e:
-            latency_ms = (time.monotonic() - start_time) * 1000
+            finish_reason_error = _check_completion(result, completion_check, query_name=spec.name, query_index=query_idx)
+        except (LLMClientError, LimiterWaitExceeded) as e:
             tracer.record_error(
                 parent=trace_parent,
                 query_name=spec.name,
                 prompt=provider_prompt,
                 error_message=str(e),
                 model=self.model,
-                latency_ms=latency_ms,
+                latency_ms=timing.latency_ms,
+                limiter_wait_ms=timing.limiter_wait_ms,
                 extra_metadata=tracer_extra_metadata,
                 system_prompt=tracer_system_prompt,
             )
-            return TransformResult.error(
-                {
-                    "reason": "context_length_exceeded",
-                    "failed_query_name": spec.name,
-                    "failed_query_index": query_idx,
-                    "error": str(e),
-                },
-                retryable=False,
-            )
-        except LLMClientError as e:
-            latency_ms = (time.monotonic() - start_time) * 1000
-            tracer.record_error(
-                parent=trace_parent,
-                query_name=spec.name,
-                prompt=provider_prompt,
-                error_message=str(e),
-                model=self.model,
-                latency_ms=latency_ms,
-                extra_metadata=tracer_extra_metadata,
-                system_prompt=tracer_system_prompt,
-            )
+            if isinstance(e, LimiterWaitExceeded):
+                # The retry owner routes this refusal without feeding AIMD.
+                raise
+            if isinstance(e, EmptyCompletionError) and spec.output_fields:
+                raise MalformedGenerationError("response_truncated", call_id=e.call_id) from e
             if e.retryable:
-                raise  # Pool catches with AIMD; sequential catches and returns error
+                raise
             return TransformResult.error(
                 {
-                    "reason": "multi_query_failed",
+                    "reason": "context_length_exceeded" if isinstance(e, ContextLengthError) else "multi_query_failed",
                     "failed_query_name": spec.name,
                     "failed_query_index": query_idx,
                     "error": str(e),
                 },
                 retryable=False,
             )
-
-        latency_ms = (time.monotonic() - start_time) * 1000
 
         # Fail closed on provider-signaled terminal finish reasons.
-        finish_reason_error = _finish_reason_error(
-            result.finish_reason,
-            query_name=spec.name,
-            query_index=query_idx,
-        )
         if finish_reason_error is not None:
             tracer.record_error(
                 parent=trace_parent,
@@ -813,14 +897,15 @@ class MultiQueryStrategy:
                 prompt=provider_prompt,
                 error_message=finish_reason_error.error_message,
                 model=self.model,
-                latency_ms=latency_ms,
+                latency_ms=timing.latency_ms,
+                limiter_wait_ms=timing.limiter_wait_ms,
                 extra_metadata=tracer_extra_metadata,
                 system_prompt=tracer_system_prompt,
             )
             return finish_reason_error.result
 
         # Strip fences and store content
-        content = strip_markdown_fences(result.content)
+        content = completion_check.content if completion_check is not None else strip_markdown_fences(result.content)
 
         tracer.record_success(
             parent=trace_parent,
@@ -829,7 +914,8 @@ class MultiQueryStrategy:
             response_content=content,
             model=result.model,
             usage=result.usage,
-            latency_ms=latency_ms,
+            latency_ms=timing.latency_ms,
+            limiter_wait_ms=timing.limiter_wait_ms,
             extra_metadata=tracer_extra_metadata,
             system_prompt=tracer_system_prompt,
         )
@@ -837,23 +923,11 @@ class MultiQueryStrategy:
         # Build partial output for this query
         partial: dict[str, Any] = {}
 
-        # JSON parsing + field extraction when output_fields configured.
-        # LLM response content is Tier 3 — parse and validate immediately
-        # (shared with single-prompt mode and the LLM source).
-        if spec.output_fields:
-            extracted, extraction_error = extract_structured_fields(content, spec.output_fields)
-            if extraction_error is not None:
-                extraction_error["query_name"] = spec.name
-                extraction_error["query_index"] = query_idx
-                return TransformResult.error(extraction_error, retryable=False)
+        if completion_check is not None:
             # Publish typed fields under the spec's resolved row names.
-            for suffix, value in extracted.items():
+            for suffix, value in completion_check.extracted.items():
                 partial[spec.structured_field_name(suffix)] = value
-            # Also store raw content for audit traceability
-            partial[f"{spec.name}_{self.response_field}"] = content
-        else:
-            # Unstructured: store raw content only
-            partial[f"{spec.name}_{self.response_field}"] = content
+        partial[f"{spec.name}_{self.response_field}"] = content
 
         populate_llm_operational_fields(
             partial,
@@ -870,7 +944,7 @@ class MultiQueryStrategy:
             lookup_hash=rendered.lookup_hash,
             lookup_source=rendered.lookup_source,
             system_prompt_source=self.system_prompt_source,
-            parts_hash=content_hash,
+            parts_hash=request.content_hash,
         )
         # Record finish_reason so audit trail distinguishes None (absent) from
         # STOP (confirmed completion). See Bug elspeth-393d2459aa.
@@ -886,7 +960,7 @@ class MultiQueryStrategy:
         last_error: LLMClientError,
         query_idx: int,
         query_name: str,
-        started_at: float,
+        limit: RowTimeLimit,
         discarded_successful_queries: int,
     ) -> TransformResult:
         """Build the bounded-retry-exhausted row result for sequential mode.
@@ -895,18 +969,19 @@ class MultiQueryStrategy:
         downstream audit code see the same reason/elapsed_seconds/max_seconds
         fields regardless of provider.
         """
-        elapsed = time.monotonic() - started_at
-        return TransformResult.error(
-            {
-                "reason": "retry_timeout",
-                "failed_query_name": query_name,
-                "failed_query_index": query_idx,
-                "error": str(last_error),
-                "elapsed_seconds": elapsed,
-                "max_seconds": self.max_capacity_retry_seconds,
-                "discarded_successful_queries": discarded_successful_queries,
-            },
-            retryable=False,
+        return limit.confirm(
+            TransformResult.error(
+                {
+                    "reason": "retry_timeout",
+                    "failed_query_name": query_name,
+                    "failed_query_index": query_idx,
+                    "error": str(last_error),
+                    "elapsed_seconds": limit.spent(),
+                    "max_seconds": self.max_capacity_retry_seconds,
+                    "discarded_successful_queries": discarded_successful_queries,
+                },
+                retryable=False,
+            )
         )
 
     def _sequential_retry_shutdown_result(
@@ -939,6 +1014,9 @@ class MultiQueryStrategy:
         payload_store: PayloadStore | None = None,
         *,
         audit_parent: LLMAuditParent,
+        max_attempts: int,
+        rejected: list[list[RejectedAttempt]],
+        call_mode_session: CallModeSession | None,
     ) -> TransformResult:
         """Execute queries sequentially (pool_size=1 fallback).
 
@@ -952,7 +1030,14 @@ class MultiQueryStrategy:
         accumulated_audit: dict[str, object] = {}
 
         retry_budget_started_at = time.monotonic()
-        retry_deadline = retry_budget_started_at + float(self.max_capacity_retry_seconds)
+        limit = RowTimeLimit(
+            lambda: time.monotonic() - retry_budget_started_at,
+            session=call_mode_session,
+            state_id=state_id,
+            # Each query has one such call, whether or not its provider records what it sent too.
+            call_type=CallType.LLM,
+            added_later=frozenset({"rejected_attempts"}),
+        )
 
         for query_idx, spec in enumerate(self.query_specs):
             retry_delay = _SEQUENTIAL_RETRY_INITIAL_DELAY_SECONDS
@@ -963,22 +1048,45 @@ class MultiQueryStrategy:
                 prior_contract = self.apply_declared_output_field_contracts(prior_contract)
                 prior_view = PipelineRow(prior_output, prior_contract)
 
+            attempts = 0
+            generation_failure: TransformErrorReason | None = None
+            result: MultiQueryStrategy._QuerySuccess | TransformResult
+            request = self._prepare_query(
+                query_idx,
+                spec,
+                row,
+                shutdown_event,
+                payload_store,
+                max_attempts=max_attempts,
+                binding_row=prior_view if self.ordered_plan is not None else None,
+            )
             while True:
+                if isinstance(request, TransformResult):
+                    result = request
+                    break
+                attempts += 1
                 try:
-                    result = self._execute_one_query(
-                        query_idx,
-                        spec,
-                        row,
-                        state_id,
-                        token_id,
-                        provider,
-                        tracer,
-                        shutdown_event,
-                        payload_store,
-                        audit_parent=audit_parent,
-                        binding_row=prior_view if self.ordered_plan is not None else None,
-                    )
+                    with exclude_limiter_waits() as waits:
+                        try:
+                            result = self._execute_one_query(
+                                query_idx,
+                                spec,
+                                request,
+                                provider,
+                                tracer,
+                                shutdown_event,
+                                audit_parent=audit_parent,
+                            )
+                        finally:
+                            # The sequential budget spans earlier successful queries too.
+                            retry_budget_started_at += waits.waited_seconds()
                     break  # success or non-retryable error result - exit retry loop
+                except LimiterWaitExceeded as refusal:
+                    reason = refusal.to_transform_error_reason()
+                    reason["failed_query_name"] = spec.name
+                    reason["failed_query_index"] = query_idx
+                    result = TransformResult.error(reason, retryable=False)
+                    break
                 except LLMClientError as e:
                     if not e.retryable:
                         # Non-retryable (ContextLength, ContentPolicy) - fail immediately
@@ -993,26 +1101,37 @@ class MultiQueryStrategy:
                             retryable=False,
                         )
 
-                    # Retryable (RateLimit/Server/Network) - apply bounded local retry
+                    if isinstance(e, MalformedGenerationError):
+                        rejected[query_idx].append(e.rejection())
+                        generation_failure = e.exhausted(attempts)
                     if _shutdown_event_is_set(shutdown_event):
                         return self._sequential_retry_shutdown_result(query_idx, spec.name, retry_budget_started_at)
 
-                    now = time.monotonic()
-                    if now >= retry_deadline:
-                        return self._sequential_retry_timeout_result(e, query_idx, spec.name, retry_budget_started_at, query_idx)
+                    # A generation rejection caps the query's total dispatches,
+                    # even if a later retry encounters a capacity error.
+                    retry_budget = self.max_capacity_retry_seconds
+                    capped = generation_failure is not None and attempts >= max_attempts
+                    if not capped and not isinstance(e, MalformedGenerationError):
+                        limit.reached(retry_budget)
+                        sleep_seconds = limit.pause(retry_delay, retry_budget)
+                        if sleep_seconds > 0:
+                            if isinstance(shutdown_event, threading.Event):
+                                if shutdown_event.wait(timeout=sleep_seconds):
+                                    return self._sequential_retry_shutdown_result(query_idx, spec.name, retry_budget_started_at)
+                            else:
+                                time.sleep(sleep_seconds)
+                        retry_delay = min(retry_delay * 2.0, _SEQUENTIAL_RETRY_MAX_DELAY_SECONDS)
 
-                    sleep_seconds = min(retry_delay, retry_deadline - now)
-                    if sleep_seconds > 0:
-                        if isinstance(shutdown_event, threading.Event):
-                            if shutdown_event.wait(timeout=sleep_seconds):
-                                return self._sequential_retry_shutdown_result(query_idx, spec.name, retry_budget_started_at)
-                        else:
-                            time.sleep(sleep_seconds)
-
-                    if time.monotonic() >= retry_deadline:
-                        return self._sequential_retry_timeout_result(e, query_idx, spec.name, retry_budget_started_at, query_idx)
-
-                    retry_delay = min(retry_delay * 2.0, _SEQUENTIAL_RETRY_MAX_DELAY_SECONDS)
+                    if capped or limit.reached(retry_budget):
+                        if generation_failure is None:
+                            return self._sequential_retry_timeout_result(e, query_idx, spec.name, limit, query_idx)
+                        generation_failure["attempts"] = attempts
+                        generation_failure["failed_query_name"] = spec.name
+                        generation_failure["failed_query_index"] = query_idx
+                        result = TransformResult.error(generation_failure, retryable=False)
+                        if not capped:
+                            limit.confirm(result)
+                        break
 
             # Error from template/JSON/validation/non-retryable LLM
             if isinstance(result, TransformResult):
@@ -1082,6 +1201,9 @@ class MultiQueryStrategy:
         payload_store: PayloadStore | None = None,
         *,
         audit_parent: LLMAuditParent,
+        max_attempts: int,
+        rejected: list[list[RejectedAttempt]],
+        call_mode_session: CallModeSession | None,
     ) -> TransformResult:
         """Execute queries in parallel via PooledExecutor with AIMD retry.
 
@@ -1091,6 +1213,8 @@ class MultiQueryStrategy:
         """
         if self.executor is None:
             raise RuntimeError("_execute_parallel called without executor")
+        if call_mode_session is not None:
+            raise FrameworkBugError("Replay and verify admit several queries only with pool_size=1")
 
         # Side channel for audit metadata — _process_fn writes here, outer scope reads after pool.
         # Protected by lock: PooledExecutor runs _process_fn across ThreadPoolExecutor
@@ -1117,24 +1241,45 @@ class MultiQueryStrategy:
                 },
                 state_id=state_id,
                 row_index=i,
+                max_attempts=max_attempts,
             )
             for i, spec in enumerate(self.query_specs)
         ]
 
+        # Each index belongs to one worker across its local retries. Drop
+        # completed requests so images do not live until the last sibling.
+        requests: list[MultiQueryStrategy._PreparedQuery | None] = [None] * len(self.query_specs)
+
         def _process_fn(work: Mapping[str, Any], _work_state_id: str) -> TransformResult:
             """Pool process function — wraps _execute_one_query for pool interface."""
-            result = self._execute_one_query(
-                work["query_idx"],
-                work["spec"],
-                work["original_row"],
-                work["state_id"],
-                work["token_id"],
-                work["provider"],
-                work["tracer"],
-                shutdown_event,
-                work["payload_store"],
-                audit_parent=audit_parent,
-            )
+            index = work["query_idx"]
+            request = requests[index]
+            if request is None:
+                prepared = self._prepare_query(
+                    index,
+                    work["spec"],
+                    work["original_row"],
+                    shutdown_event,
+                    work["payload_store"],
+                    max_attempts=max_attempts,
+                )
+                if isinstance(prepared, TransformResult):
+                    return prepared
+                requests[index] = request = prepared
+            try:
+                result = self._execute_one_query(
+                    index,
+                    work["spec"],
+                    request,
+                    work["provider"],
+                    work["tracer"],
+                    shutdown_event,
+                    audit_parent=audit_parent,
+                )
+            except MalformedGenerationError as error:
+                rejected[index].append(error.rejection())
+                raise
+            requests[index] = None
             if isinstance(result, TransformResult):
                 return result  # Error passthrough
             # Stash audit metadata in side channel before wrapping in TransformResult.
@@ -1275,7 +1420,7 @@ class LLMTransform(BaseTransform, BatchTransformMixin):
     policy_capabilities = frozenset({CapabilityDeclaration(PluginCapability.LLM)})
     requires_runtime_preflight = True
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:a6d5802b42ad44f0"
+    source_file_hash: str | None = "sha256:b0399df75a11f5c3"
     determinism: Determinism = Determinism.NON_DETERMINISTIC
     config_model = LLMConfig  # Base; get_config_model dispatches to provider-specific
     passes_through_input = True
@@ -1451,8 +1596,10 @@ class LLMTransform(BaseTransform, BatchTransformMixin):
                 max_tokens: int | None,
                 audit_parent: LLMAuditParent,
                 response_format: object | None = None,
+                completion_check: CompletionCheck | None = None,
+                timing: CallTiming | None = None,
             ) -> LLMQueryResult:
-                del messages, model, temperature, max_tokens, audit_parent, response_format
+                del messages, model, temperature, max_tokens, audit_parent, response_format, completion_check, timing
                 return LLMQueryResult(
                     content="probe response",
                     usage=TokenUsage.known(1, 1),
@@ -1847,7 +1994,7 @@ class LLMTransform(BaseTransform, BatchTransformMixin):
             output=output,
             name=self.name,
             max_workers=max_pending,
-            batch_wait_timeout=self._effective_batch_wait_timeout_seconds(),
+            batch_wait_timeout=self.longest_call_seconds,
         )
         self._batch_initialized = True
 
@@ -1861,7 +2008,8 @@ class LLMTransform(BaseTransform, BatchTransformMixin):
             return _BEDROCK_LITELLM_REQUEST_TIMEOUT_SECONDS
         raise RuntimeError(f"Unknown config type: {type(self._config).__name__}")
 
-    def _effective_batch_wait_timeout_seconds(self) -> float:
+    @property
+    def longest_call_seconds(self) -> float:
         """Engine wait that the plugin's structured retry_timeout result always beats.
 
         After the retry deadline each query gets at most one further provider
@@ -2078,6 +2226,7 @@ class LLMTransform(BaseTransform, BatchTransformMixin):
             tracer=self._tracer,
             payload_store=self._payload_store,
         )
+        _record_rejections(result, ctx.rejected_attempts)
         if result.status == "error" or not self._result_checks:
             return result
         if result.row is None or result.rows is not None:
@@ -2085,6 +2234,8 @@ class LLMTransform(BaseTransform, BatchTransformMixin):
         for check in self._result_checks:
             failure = check.failure_for(result.row)
             if failure is not None:
+                if result.success_reason is not None and "rejected_attempts" in result.success_reason["metadata"]:
+                    failure["rejected_attempts"] = result.success_reason["metadata"]["rejected_attempts"]
                 return TransformResult.error(failure, retryable=False, context_after=result.context_after)
         return result
 
@@ -2210,56 +2361,214 @@ class LLMTransform(BaseTransform, BatchTransformMixin):
                     ),
                 ),
                 composer_hints=(
-                    "Call list_models before pinning 'model:' — deployments don't all ship the same providers.",
-                    "Interpolate every row field your prompt needs with `{{ row.<field> }}`. A template naming no varying field sends identical input to every row and identical output; to score, classify, or summarize content, inject the content field (e.g. `{{ row.content }}`), not an identifier.",
-                    "Never ask the model to judge a page or record from its URL or identifier alone — with no content interpolated it fabricates a plausible answer instead of reading anything. When the judgement needs fetched text, interpolate the fetch/scrape field into the prompt_template.",
-                    "Identical answers across rows are only wrong when the inputs genuinely differ. A discriminating prompt injects the per-row data; do not pad prompts for artificial variety. The defect to avoid is one that CANNOT discriminate because it never interpolated the per-row field.",
-                    "The backend automatically stages and surfaces llm_prompt_template reviews; do not author or request that review. Keep the authored prompt exact for user review.",
-                    "When you author LLM judgment semantics — a scoring scale, rubric, category meaning, threshold, signal weighting, cutoff, comparison set, or subjective criterion definition — stage a vague_term review on the LLM node before set_pipeline.",
-                    "Measurable adjectives are not exempt: if the user gives the metric/cutoff, use it; if you choose a cutoff such as 'over 6 ft' or a ranking rule such as 'top quartile', review that authored threshold semantics.",
-                    "Prompt-template review is not enough for authored judgment semantics: put the vague_term requirement in interpretation_requirements before set_pipeline for the rubric, definition, threshold, or category semantics; the backend owns the raw-prompt review.",
-                    "Use a stable user_term preserving the user's criterion phrase, not the whole task phrase; for an adjective embedded in prose, use the adjective or noun phrase that names the criterion.",
-                    "llm_draft must equal the semantics you wrote; only an llm_prompt_template review is incomplete.",
-                    "When repairing or upserting an LLM node, repeat the review preflight; carry forward existing pending LLM interpretation requirements and add missing vague_term or prompt shield requirements before stopping.",
-                    "Do not stop by saying the rubric is part of the reviewed prompt. If you wrote the scale, label meanings, thresholds, cutoff, comparison rule, tie break, or signals, add the separate vague_term requirement and request its review.",
-                    "If the prompt asks the model to return a score, rating, rank, class, or pass/fail result, that output shape is authored judgement semantics when you chose the scale, class meaning, threshold, or ranking rule.",
-                    "Objective extraction such as identifying primary colours used does not by itself need a vague_term review unless you add subjective scoring, ranking, thresholds, or category semantics.",
-                    "For how <adjective> phrasing, use the adjective itself as user_term unless the user supplied a more specific criterion phrase; do not use the whole how-phrase.",
-                    "Token-usage and model-ID fields are appended automatically as <response_field>_usage / _model — don't hand-add them.",
-                    "required_input_fields names upstream columns and bounds template visibility (ADR-051). Never require this node's generated fields as upstream inputs. options.schema.fields may declare output types (ADR-050); it does not extract fields from the reply.",
-                    "Declared inputs reject empty/whitespace strings before provider dispatch by default. For a prompt that must classify unavailable text, set allow_blank_input_fields to only the relevant required_input_fields.",
-                    "allow_blank_input_fields preserves the original string, declared visibility, field presence and types; non-nullable nulls and other blank fields still fail. It does not generate an unavailable result or waive input/result checks.",
-                    "The plugin derives generated outputs from response_field and output_fields; pass-through guarantees come from upstream.",
-                    "Optional input_checks are named strict-Boolean expressions on the entry row, before any per-row model request. False/non-Boolean/evaluation errors route a nonretryable failure via on_error without widening prompt visibility.",
-                    "input_checks do not replace operation startup preflight. Keep detailed admission causes in the incoming row for error-sink row_json retention.",
-                    "Multi-query input_fields maps variables to upstream columns by default. Explicit query_input_mode=ordered needs list-form named queries and pool_size=1; exact bindings may name earlier validated generated fields, never self/forward.",
-                    "Per-query output_fields default to <queryname>_<suffix>.",
-                    "Per-query structured_output_prefix: null/omitted retains the query-name stem; empty string emits bare suffixes; a nonempty ASCII identifier (at most 64 characters) emits <stem>_<suffix>.",
-                    "structured_output_prefix leaves JSON response keys and raw/usage/model names unchanged. Final generated names, including raw/usage/model fields, must be unique across every query in every query_input_mode.",
-                    "A separate semantic reviewer query must bind the actual earlier generated fields and relevant original evidence explicitly. A Boolean verdict plus result_checks can reject before downstream release.",
-                    "Separate model calls are not a certification of semantic correctness; both prompts and authored judgment semantics still need ordinary review.",
-                    "Ordered mode preserves original-only source_row/images and atomic final output. Later failure routes the original entry row; prior calls/charges remain. Node-level restart may repeat calls; no durable mid-node resume or exactly-once guarantee.",
-                    "Optional chain compaction is an operator choice. Inspect all consumers, exact output names/types, rendered prompts, effective provider/profile/settings, intermediate shields/gates/mappers/branches and failure policies.",
-                    "For optional chain compaction, independent entry-row queries can qualify; dependent queries require ordered mode. Never promise fewer calls/tokens. Disclose changed quarantine/audit/checkpoint boundaries.",
-                    "Before optional chain compaction, obtain the operator's choice before ordinary provider-authored node/edge mutations; decline changes nothing. Preserve interpretation tokens and prompt/semantics review.",
-                    "For the colour example, require colour on the LLM and good_colour_pair_answer / approximate_hex_answer downstream.",
-                    "Single-query LLM output is written to response_field as raw text. Prompt wording alone does not create separate JSON fields; preserve response_field through cleanup when no output_fields are configured.",
-                    "Configure single-query output_fields to parse JSON into typed, unprefixed row fields within the LLM transform; no downstream parser is needed. The raw response_field and automatic usage/model fields remain available.",
-                    "Each output_fields type is the row type downstream nodes receive: integer -> int (5.0 arrives as 5; 5.5 fails the row), number -> float (7 arrives as 7.0), boolean -> bool, string and enum -> str.",
-                    "An authored node schema output type must admit the bound model type; number cannot narrow to int. If you declare <response_field>_usage, type it any.",
-                    "Keep downstream requirements for every field the consumer uses. Do not erase them or widen to any/flexible to silence a contradictory plugin output contract; report that contradiction.",
-                    "Read declared template fields by carried name; use get, row | list for names, row | items for pairs, and dict(row) or row | tojson for the whole row. Read a method-named column with row['keys']. Source header aliases resolve only when that header reaches the node.",
-                    "The LLM transform preserves upstream row fields while adding response_field; it does not remove raw scrape fields. If a web_scrape-to-LLM workflow must save results without raw HTML or fingerprints, put a field_mapper cleanup node between the LLM and the sink.",
-                    "The prompt-injection shield advisory covers LLM nodes consuming externally-fetched remote content (a web_scrape-family producer upstream) without an authorized shield between them; it is always advisory (never blocking).",
-                    "Recommend an available authorized prompt-injection shield before the LLM; use azure_prompt_shield only when discovery lists it.",
-                    "Use the deployment's equivalent when available; recommendation is not permission to add a node, so do not insert it automatically unless requested, policy-required, or explicitly high-risk.",
-                    "Stage a pipeline_decision review on the LLM node with user_term prompt_injection_shield_recommendation whenever no authorized shield is upstream (State B/C). Skip it only when an authorized shield is already wired upstream (State A).",
-                    "Pick the state-appropriate draft: State B (an authorized shield is available in this deployment) recommends wiring it in; State C (no shield available) is the high-risk reconsider advisory. Default to the State-C draft when availability is unknown.",
-                    "LLM-node reviews stack: an authored web-content scoring prompt can need llm_prompt_template, vague_term, and prompt_injection_shield_recommendation requirements on the same LLM node.",
-                    "Interpretation reviews are not transform stages. Do not create passthrough, review, recommendation, or placeholder nodes for LLM reviews; put caller-owned review objects in this LLM node's interpretation_requirements list.",
-                    "For prompt-injection shielding recommendations, do not add passthrough, placeholder, no-op, or renamed utility nodes to imply protection; recommendation prose is not a graph step.",
-                    "This is prompt-injection defense; do not substitute azure_content_safety. Use azure_content_safety only for harmful-content moderation or safety classification.",
-                    "Concurrency is pool_size (1 = sequential, no pooling). Tune dispatch pacing with min_dispatch_delay_ms / max_dispatch_delay_ms and bound capacity retries with max_capacity_retry_seconds; there is no max_concurrency or per_minute_rate_limit field.",
+                    ComposerHint(
+                        "Call list_models before pinning 'model:' — deployments don't all ship the same providers.",
+                        frozenset({"list_models"}),
+                    ),
+                    ComposerHint(
+                        "Interpolate every row field your prompt needs with `{{ row.<field> }}`. A template naming no varying field sends identical input to every row and identical output; to score, classify, or summarize content, inject the content field (e.g. `{{ row.content }}`), not an identifier.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "Never ask the model to judge a page or record from its URL or identifier alone — with no content interpolated it fabricates a plausible answer instead of reading anything. When the judgement needs fetched text, interpolate the fetch/scrape field into the prompt_template.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "Identical answers across rows are only wrong when the inputs genuinely differ. A discriminating prompt injects the per-row data; do not pad prompts for artificial variety. The defect to avoid is one that CANNOT discriminate because it never interpolated the per-row field.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "The backend automatically stages and surfaces llm_prompt_template reviews; do not author or request that review. Keep the authored prompt exact for user review.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "When you author LLM judgment semantics — a scoring scale, rubric, category meaning, threshold, signal weighting, cutoff, comparison set, or subjective criterion definition — stage a vague_term review on the LLM node before you submit the pipeline.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "Measurable adjectives are not exempt: if the user gives the metric/cutoff, use it; if you choose a cutoff such as 'over 6 ft' or a ranking rule such as 'top quartile', review that authored threshold semantics.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "Prompt-template review is not enough for authored judgment semantics: put the vague_term requirement in interpretation_requirements before you submit the pipeline for the rubric, definition, threshold, or category semantics; the backend owns the raw-prompt review.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "Use a stable user_term preserving the user's criterion phrase, not the whole task phrase; for an adjective embedded in prose, use the adjective or noun phrase that names the criterion.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "llm_draft must equal the semantics you wrote; only an llm_prompt_template review is incomplete.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "When repairing or upserting an LLM node, repeat the review preflight; carry forward existing pending LLM interpretation requirements and add missing vague_term or prompt shield requirements before stopping.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "Do not stop by saying the rubric is part of the reviewed prompt. If you wrote the scale, label meanings, thresholds, cutoff, comparison rule, tie break, or signals, add the separate vague_term requirement.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "Then request its review.",
+                        frozenset({"request_interpretation_review"}),
+                    ),
+                    ComposerHint(
+                        "If the prompt asks the model to return a score, rating, rank, class, or pass/fail result, that output shape is authored judgement semantics when you chose the scale, class meaning, threshold, or ranking rule.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "Objective extraction such as identifying primary colours used does not by itself need a vague_term review unless you add subjective scoring, ranking, thresholds, or category semantics.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "For how <adjective> phrasing, use the adjective itself as user_term unless the user supplied a more specific criterion phrase; do not use the whole how-phrase.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "Token-usage and model-ID fields are appended automatically as <response_field>_usage / _model — don't hand-add them.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "required_input_fields names upstream columns and bounds template visibility (ADR-051). Never require this node's generated fields as upstream inputs. options.schema.fields may declare output types (ADR-050); it does not extract fields from the reply.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "Declared inputs reject empty/whitespace strings before provider dispatch by default. For a prompt that must classify unavailable text, set allow_blank_input_fields to only the relevant required_input_fields.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "allow_blank_input_fields preserves the original string, declared visibility, field presence and types; non-nullable nulls and other blank fields still fail. It does not generate an unavailable result or waive input/result checks.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "The plugin derives generated outputs from response_field and output_fields; pass-through guarantees come from upstream.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "Optional input_checks are named strict-Boolean expressions on the entry row, before any per-row model request. False/non-Boolean/evaluation errors route a nonretryable failure via on_error without widening prompt visibility.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "input_checks do not replace operation startup preflight. Keep detailed admission causes in the incoming row for error-sink row_json retention.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "Multi-query input_fields maps variables to upstream columns by default. Explicit query_input_mode=ordered needs list-form named queries and pool_size=1; exact bindings may name earlier validated generated fields, never self/forward.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "Per-query output_fields default to <queryname>_<suffix>.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "Per-query structured_output_prefix: null/omitted retains the query-name stem; empty string emits bare suffixes; a nonempty ASCII identifier (at most 64 characters) emits <stem>_<suffix>.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "structured_output_prefix leaves JSON response keys and raw/usage/model names unchanged. Final generated names, including raw/usage/model fields, must be unique across every query in every query_input_mode.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "A separate semantic reviewer query must bind the actual earlier generated fields and relevant original evidence explicitly. A Boolean verdict plus result_checks can reject before downstream release.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "Separate model calls are not a certification of semantic correctness; both prompts and authored judgment semantics still need ordinary review.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "Ordered mode preserves original-only source_row/images and atomic final output. Later failure routes the original entry row; prior calls/charges remain. Node-level restart may repeat calls; no durable mid-node resume or exactly-once guarantee.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "Optional chain compaction is an operator choice. Inspect all consumers, exact output names/types, rendered prompts, effective provider/profile/settings, intermediate shields/gates/mappers/branches and failure policies.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "For optional chain compaction, independent entry-row queries can qualify; dependent queries require ordered mode. Never promise fewer calls/tokens. Disclose changed quarantine/audit/checkpoint boundaries.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "Before optional chain compaction, obtain the operator's choice before ordinary provider-authored node/edge mutations; decline changes nothing. Preserve interpretation tokens and prompt/semantics review.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "For the colour example, require colour on the LLM and good_colour_pair_answer / approximate_hex_answer downstream.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "Single-query LLM output is written to response_field as raw text. Prompt wording alone does not create separate JSON fields; preserve response_field through cleanup when no output_fields are configured.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "Configure single-query output_fields to parse JSON into typed, unprefixed row fields within the LLM transform; no downstream parser is needed. The raw response_field and automatic usage/model fields remain available.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "Each output_fields type is the row type downstream nodes receive: integer -> int (5.0 arrives as 5; 5.5 fails the row), number -> float (7 arrives as 7.0), boolean -> bool, string and enum -> str.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "An authored node schema output type must admit the bound model type; number cannot narrow to int. If you declare <response_field>_usage, type it any.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "Keep downstream requirements for every field the consumer uses. Do not erase them or widen to any/flexible to silence a contradictory plugin output contract; report that contradiction.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "Read declared template fields by carried name; use get, row | list for names, row | items for pairs, and dict(row) or row | tojson for the whole row. Read a method-named column with row['keys']. Source header aliases resolve only when that header reaches the node.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "The LLM transform preserves upstream row fields while adding response_field; it does not remove raw scrape fields. If a web_scrape-to-LLM workflow must save results without raw HTML or fingerprints, put a field_mapper cleanup node between the LLM and the sink.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "The prompt-injection shield advisory covers LLM nodes consuming externally-fetched remote content (a web_scrape-family producer upstream) without an authorized shield between them; it is always advisory (never blocking).",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "Recommend an available authorized prompt-injection shield before the LLM.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "Use azure_prompt_shield only when discovery lists it.",
+                        frozenset({"list_transforms"}),
+                    ),
+                    ComposerHint(
+                        "Use the deployment's equivalent when available; recommendation is not permission to add a node, so do not insert it automatically unless requested, policy-required, or explicitly high-risk.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "Stage a pipeline_decision review on the LLM node with user_term prompt_injection_shield_recommendation whenever no authorized shield is upstream (State B/C). Skip it only when an authorized shield is already wired upstream (State A).",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "Pick the state-appropriate draft: State B (an authorized shield is available in this deployment) recommends wiring it in; State C (no shield available) is the high-risk reconsider advisory. Default to the State-C draft when availability is unknown.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "LLM-node reviews stack: an authored web-content scoring prompt can need llm_prompt_template (the server stages llm_prompt_template), vague_term, and prompt_injection_shield_recommendation requirements on the same LLM node.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "Interpretation reviews are not transform stages. Do not create passthrough, review, recommendation, or placeholder nodes for LLM reviews; put caller-owned review objects in this LLM node's interpretation_requirements list.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "For prompt-injection shielding recommendations, do not add passthrough, placeholder, no-op, or renamed utility nodes to imply protection; recommendation prose is not a graph step.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "This is prompt-injection defense; do not substitute azure_content_safety. Use azure_content_safety only for harmful-content moderation or safety classification.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "Concurrency is pool_size (1 = sequential, no pooling). Tune dispatch pacing with min_dispatch_delay_ms / max_dispatch_delay_ms and bound capacity retries with max_capacity_retry_seconds; there is no max_concurrency or per_minute_rate_limit field.",
+                        frozenset(),
+                    ),
                 ),
             )
         return None
@@ -2284,7 +2593,7 @@ class LLMTransform(BaseTransform, BatchTransformMixin):
         *,
         tool_name: str,
         config_snapshot: Mapping[str, object],
-    ) -> tuple[str, ...]:
+    ) -> tuple[ComposerHint, ...]:
         # Manual _usage / _model field declared by hand → tell them it's automatic.
         if "response_field" not in config_snapshot:
             return ()
@@ -2295,7 +2604,7 @@ class LLMTransform(BaseTransform, BatchTransformMixin):
         # The first schema alias that carries a `fields` member is the one the
         # author wrote; every read stays inside this loop body so the snapshot
         # is parsed where it is still the boundary's own input.
-        for schema_key, fields_location in (("schema", "schema.fields"), ("output_schema", "output_schema.fields")):
+        for schema_key in ("schema", "output_schema"):
             if schema_key not in config_snapshot:
                 continue
             schema_snapshot = config_snapshot[schema_key]
@@ -2306,7 +2615,10 @@ class LLMTransform(BaseTransform, BatchTransformMixin):
                 declared = {field.split(":", 1)[0].strip() if isinstance(field, str) else "" for field in fields}
                 if manual_appendix & declared:
                     return (
-                        f"You declared {sorted(manual_appendix & declared)!r} in the schema, but token-usage and model-ID fields are appended automatically. Remove them from {fields_location}.",
+                        ComposerHint(
+                            "The _usage and _model fields are appended automatically to the response field; remove any you declared by hand from the schema's fields.",
+                            requires_tools=frozenset(),
+                        ),
                     )
             return ()
         return ()

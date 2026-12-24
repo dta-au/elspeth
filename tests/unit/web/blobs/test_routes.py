@@ -20,6 +20,9 @@ import structlog
 from fastapi import FastAPI
 from sqlalchemy.pool import StaticPool
 
+from elspeth.contracts.composer_effect_receipts import UserRequest
+from elspeth.contracts.errors import AuditIntegrityError
+from elspeth.contracts.session_operation import SessionOperationKind
 from elspeth.web.auth.middleware import get_current_user
 from elspeth.web.auth.models import UserIdentity
 from elspeth.web.blobs import routes as blob_routes
@@ -28,6 +31,7 @@ from elspeth.web.blobs.protocol import BlobPendingProposalError
 from elspeth.web.blobs.routes import create_blobs_router
 from elspeth.web.blobs.service import BlobServiceImpl
 from elspeth.web.config import WebSettings
+from elspeth.web.coordination.quota_authority import begin_provider_attempt_on_connection
 from elspeth.web.sessions.engine import create_session_engine
 from elspeth.web.sessions.models import session_operation_receipts_table, sessions_table
 from elspeth.web.sessions.routes import create_session_router
@@ -35,6 +39,7 @@ from elspeth.web.sessions.schema import initialize_session_schema
 from elspeth.web.sessions.service import SessionServiceImpl
 from elspeth.web.sessions.telemetry import build_sessions_telemetry
 from tests.fixtures.identities import ensure_test_identity, wire_test_pipeline_user_authority
+from tests.helpers.stage_entry import require_stage_entry
 from tests.unit.web._sync_asgi_client import SyncASGITestClient as TestClient
 from tests.unit.web.sessions.session_test_authority import FencedSessionServiceHarness
 
@@ -327,6 +332,9 @@ class TestDownloadBlob:
         cd = resp.headers.get("content-disposition", "")
         assert "attachment" in cd
         assert "data.csv" in cd
+        response = app.openapi()["paths"]["/api/sessions/{session_id}/blobs/{blob_id}/content"]["get"]["responses"]["200"]
+        assert resp.headers["content-type"].split(";")[0] in response["content"]
+        assert all(name in resp.headers for name in response["headers"])
 
 
 # ---------------------------------------------------------------------------
@@ -358,6 +366,42 @@ class TestPreviewBlob:
 
 
 class TestDeleteBlob:
+    def test_live_delete_requires_human_archive_custody(self, tmp_path, monkeypatch) -> None:
+        """blobs/routes.py:543 and sessions/composer_effect_receipts.py:103 bind a human delete."""
+        app, sessions, service = _make_app(tmp_path)
+        client = TestClient(app)
+        sid = _create_session(client)
+        blob = _upload_blob(client, sid)
+        url = f"/api/sessions/{sid}/blobs/{blob['id']}"
+        delete = service.delete_blob
+        fences = []
+
+        async def observe(blob_id, *, session_operation_context, origin):
+            assert type(origin) is UserRequest
+            assert session_operation_context.operation_kind is SessionOperationKind.ARCHIVE
+            assert session_operation_context.fence.session_id == sid
+            fences.append(session_operation_context.fence)
+            if len(fences) == 1:
+                with service._engine.begin() as conn:
+                    begin_provider_attempt_on_connection(
+                        conn,
+                        session_operation_context=session_operation_context,
+                        source="composer",
+                        policy=sessions._chargeable_admission_policy,
+                    )
+            await delete(blob_id, session_operation_context=session_operation_context, origin=origin)
+
+        monkeypatch.setattr(service, "delete_blob", observe)
+        try:
+            with pytest.raises(AuditIntegrityError, match="User effect origin has Composer provider custody"):
+                client.delete(url)
+        finally:
+            assert len(fences) == 1
+        assert client.get(f"{url}/content").content == b"col1,col2,col3\na,b,c"
+        assert client.delete(url).status_code == 204
+        assert len(fences) == 2 and fences[1].operation_epoch > fences[0].operation_epoch
+        assert client.get(f"{url}/content").status_code == 404
+
     @pytest.mark.parametrize(
         ("fork_status", "expected_status"),
         [("in_progress", 409), ("completed", 204), ("failed", 204)],
@@ -384,13 +428,16 @@ class TestDeleteBlob:
         session_id = _create_session(client)
         blob = _upload_blob(client, session_id)
 
-        async def reject_pending_proposal(blob_id, *, session_operation_context) -> None:
+        async def reject_pending_proposal(blob_id, *, session_operation_context, origin) -> None:
+            entered()
+            assert type(origin) is UserRequest
             del session_operation_context
             raise BlobPendingProposalError(str(blob_id), proposal_id="proposal-pending")
 
         monkeypatch.setattr(blob_service, "delete_blob", reject_pending_proposal)
 
-        response = client.delete(f"/api/sessions/{session_id}/blobs/{blob['id']}")
+        with require_stage_entry() as entered:
+            response = client.delete(f"/api/sessions/{session_id}/blobs/{blob['id']}")
 
         assert response.status_code == 409
         assert "proposal-pending" in response.json()["detail"]

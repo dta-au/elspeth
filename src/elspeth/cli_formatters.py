@@ -16,12 +16,14 @@ from collections.abc import Callable
 
 import typer
 
+from elspeth.cli_output import machine_document
 from elspeth.contracts.cli import ProgressEvent
 from elspeth.contracts.events import (
     PhaseCompleted,
     PhaseError,
     PhaseStarted,
     RunCompletionStatus,
+    RunStarted,
     RunSummary,
 )
 from elspeth.core.events import EventBusProtocol
@@ -33,6 +35,16 @@ def create_console_formatters(prefix: str = "Run") -> dict[type, Callable[..., N
     Args:
         prefix: Label for the summary line (e.g. "Run" or "Resume").
     """
+
+    def _format_run_started(event: RunStarted) -> None:
+        policy = event.rate_limit_policy
+        if not policy.enabled:
+            typer.echo("Rate limits: disabled")
+            return
+        cap = policy.default_limiter_wait_seconds
+        wait = "no wait cap" if cap is None else f"{cap}s wait cap"
+        noun = "service" if policy.service_count == 1 else "services"
+        typer.echo(f"Rate limits: {policy.default_requests_per_minute}/min default, {wait}; {policy.service_count} {noun} configured")
 
     def _format_phase_started(event: PhaseStarted) -> None:
         target_info = f" → {event.target}" if event.target else ""
@@ -97,6 +109,7 @@ def create_console_formatters(prefix: str = "Run") -> dict[type, Callable[..., N
         )
 
     return {
+        RunStarted: _format_run_started,
         PhaseStarted: _format_phase_started,
         PhaseCompleted: _format_phase_completed,
         PhaseError: _format_phase_error,
@@ -107,9 +120,16 @@ def create_console_formatters(prefix: str = "Run") -> dict[type, Callable[..., N
 
 def create_json_formatters() -> dict[type, Callable[..., None]]:
     """Create JSON formatters for structured CLI output."""
+    # Event handlers can run on workers outside the command's context.
+    document = machine_document()
+
+    def _format_run_started_json(event: RunStarted) -> None:
+        document.write(
+            json.dumps({"event": "run_started", "run_id": event.run_id, "rate_limit_policy": event.to_dict()["rate_limit_policy"]})
+        )
 
     def _format_phase_started_json(event: PhaseStarted) -> None:
-        typer.echo(
+        document.write(
             json.dumps(
                 {
                     "event": "phase_started",
@@ -121,7 +141,7 @@ def create_json_formatters() -> dict[type, Callable[..., None]]:
         )
 
     def _format_phase_completed_json(event: PhaseCompleted) -> None:
-        typer.echo(
+        document.write(
             json.dumps(
                 {
                     "event": "phase_completed",
@@ -148,7 +168,7 @@ def create_json_formatters() -> dict[type, Callable[..., None]]:
     def _format_run_summary_json(event: RunSummary) -> None:
         known = event.outcome_counts_known
         # Unknown counts serialize as null, never as a confirmed zero.
-        typer.echo(
+        document.write(
             json.dumps(
                 {
                     "event": "run_completed",
@@ -175,7 +195,7 @@ def create_json_formatters() -> dict[type, Callable[..., None]]:
         # both rows_routed_success (MOVE) and rows_routed_failure (DIVERT)
         # are emitted on every streaming progress event so a tail-following
         # JSON consumer sees the same taxonomy in-flight as it does at end.
-        typer.echo(
+        document.write(
             json.dumps(
                 {
                     "event": "progress",
@@ -192,6 +212,7 @@ def create_json_formatters() -> dict[type, Callable[..., None]]:
         )
 
     return {
+        RunStarted: _format_run_started_json,
         PhaseStarted: _format_phase_started_json,
         PhaseCompleted: _format_phase_completed_json,
         PhaseError: _format_phase_error_json,

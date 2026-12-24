@@ -5,15 +5,16 @@ from __future__ import annotations
 import functools
 import json
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 from uuid import UUID
 
 from elspeth.contracts.composer_audit import ToolArgumentErrorCategory
 from elspeth.contracts.composer_interpretation import InterpretationKind
+from elspeth.contracts.composer_messages import ComposerMessage, ToolResultMessage
+from elspeth.contracts.composer_result_origin import ToolResultOrigin, ToolResultVariant
 from elspeth.contracts.errors import AuditIntegrityError
-from elspeth.contracts.prompt_guard import PROMPT_GUARD_CONTENT_PARTS_KEY
 from elspeth.contracts.session_operation import SessionOperationContext
 from elspeth.contracts.trust_boundary import trust_boundary
 from elspeth.web.catalog.policy_view import PolicyCatalogView
@@ -31,6 +32,7 @@ from elspeth.web.composer.tools import (
     ToolResult,
     normalize_tool_result_validation,
 )
+from elspeth.web.composer.tools._common import _saved_graph_rejection_result
 from elspeth.web.composer.tools._dispatch import require_schema_valid_arguments
 from elspeth.web.composer.tools._registry import resolve_tool_effects
 from elspeth.web.composer.tools.declarations import EffectDomain
@@ -39,6 +41,16 @@ from elspeth.web.execution.schemas import ValidationResult
 if TYPE_CHECKING:
     from elspeth.web.sessions.protocol import SessionServiceProtocol
     from elspeth.web.sessions.telemetry import _SessionsTelemetry
+
+# A review requested while the runtime preflight still has errors is refused.
+# The code is both the refusal entry's error_code and the data's ``_kind``, and
+# one message serves both, so the planner, the redacted tool row and the
+# rejection record all name the same refusal.
+_INTERPRETATION_REVIEW_BLOCKED = "interpretation_review_blocked"
+_INTERPRETATION_REVIEW_BLOCKED_MESSAGE = (
+    "No review card was created because runtime preflight still has errors (see runtime_preflight). "
+    "Repair those errors, then request the interpretation review again."
+)
 
 
 @trust_boundary(
@@ -75,7 +87,7 @@ class _SessionAwareDispatchOutcome:
     Carries the post-dispatch signals the compose loop needs to update
     its loop-local accounting:
 
-    - ``result``: the SUCCESS ``ToolResult`` when the handler returned
+    - ``result``: the completed ``ToolResult`` when the handler returned
       cleanly; ``None`` when the dispatch ended in an ARG_ERROR path
       (rate cap or generic) — the audit record was already written and
       the LLM-facing tool message already appended to ``llm_messages``.
@@ -136,7 +148,7 @@ class SessionToolOwner:
         session_operation_context: SessionOperationContext | None = None,
         current_state_id: str | None,
         composer_model_version: str,
-        llm_messages: list[dict[str, Any]],
+        llm_messages: list[ComposerMessage],
         anti_anchor: AntiAnchorTracker,
         policy_catalog: PolicyCatalogView,
         review_preflight: ValidationResult | None = None,
@@ -210,6 +222,7 @@ class SessionToolOwner:
                     "then call request_interpretation_review"
                 ),
                 actual_type="missing current_state_id",
+                code="semantic_rule",
             )
             error_message = str(exc.args[0] if exc.args else "ToolArgumentError")
             arg_error_payload = _arg_error_payload(exc, tool_name)
@@ -222,15 +235,15 @@ class SessionToolOwner:
                     error_payload=arg_error_payload,
                 )
             )
-            anti_anchor.record_failure(tool_name, audit.arguments_hash, category=exc.category)
+            anti_anchor.record_failure(tool_name, audit.retry_hash, category=exc.category)
             tool_feedback_json = json.dumps(arg_error_payload)
             llm_messages.append(
-                {
-                    "role": "tool",
-                    "tool_call_id": tool_call_id,
-                    "content": tool_feedback_json,
-                    PROMPT_GUARD_CONTENT_PARTS_KEY: json_content_parts(tool_feedback_json),
-                }
+                ToolResultMessage(
+                    tool_call_id,
+                    tool_feedback_json,
+                    json_content_parts(tool_feedback_json),
+                    ToolResultOrigin(tool_name, ToolResultVariant.ARGUMENT_ERROR),
+                )
             )
             return _SessionAwareDispatchOutcome(
                 result=None,
@@ -260,19 +273,27 @@ class SessionToolOwner:
             # the handler's pydantic model, like every execute_tool dispatch.
             require_schema_valid_arguments(tool_name, arguments)
             if review_preflight is not None:
-                result = ToolResult(
-                    success=False,
-                    updated_state=state,
-                    validation=policy_catalog.validate_composition_state(state).validation,
-                    affected_nodes=(),
+                # A refusal on the saved graph: the coded refusal leads
+                # validation.errors and the standing findings follow it
+                # (normalize_tool_result_validation below re-validates them
+                # under the request's policy view and keeps the refusal first).
+                # The rejection record reads that leading entry, so the
+                # refusal, not a standing error, is what gets recorded.
+                result = replace(
+                    _saved_graph_rejection_result(
+                        state,
+                        _INTERPRETATION_REVIEW_BLOCKED_MESSAGE,
+                        error_code=_INTERPRETATION_REVIEW_BLOCKED,
+                        rejected_component=None,
+                    ),
                     runtime_preflight=review_preflight,
                     data={
-                        "_kind": "interpretation_review_blocked",
-                        "message": "Repair the runtime validation errors before requesting interpretation review cards.",
+                        "_kind": _INTERPRETATION_REVIEW_BLOCKED,
+                        "message": _INTERPRETATION_REVIEW_BLOCKED_MESSAGE,
                     },
                 )
             else:
-                result = await handler(**kwargs)
+                result = await handler(**kwargs, admission=audit.admission)
         except ToolArgumentError as exc:
             # Two sub-paths: rate-cap (write F-6 row + emit F-15 telemetry
             # BEFORE raising the LLM-facing ARG_ERROR) vs. generic
@@ -304,6 +325,7 @@ class SessionToolOwner:
                 await sessions_service.record_auto_interpreted_no_surfaces_event(
                     session_id=UUID(session_id),
                     session_operation_context=session_operation_context,
+                    tool_call_id=tool_call_id,
                     # ``audit.actor`` is the loop-local ``composer-web:user-…``
                     # actor string assembled at the top of ``_compose_loop``;
                     # it is the truthful caller identity for this dispatch
@@ -330,15 +352,15 @@ class SessionToolOwner:
                     error_payload=arg_error_payload,
                 )
             )
-            anti_anchor.record_failure(tool_name, audit.arguments_hash, category=exc.category)
+            anti_anchor.record_failure(tool_name, audit.retry_hash, category=exc.category)
             tool_feedback_json = json.dumps(arg_error_payload)
             llm_messages.append(
-                {
-                    "role": "tool",
-                    "tool_call_id": tool_call_id,
-                    "content": tool_feedback_json,
-                    PROMPT_GUARD_CONTENT_PARTS_KEY: json_content_parts(tool_feedback_json),
-                }
+                ToolResultMessage(
+                    tool_call_id,
+                    tool_feedback_json,
+                    json_content_parts(tool_feedback_json),
+                    ToolResultOrigin(tool_name, ToolResultVariant.ARGUMENT_ERROR),
+                )
             )
             # Session-aware tools currently all carry composition-state
             # mutation intent (interpretation review stages a future
@@ -356,16 +378,16 @@ class SessionToolOwner:
 
         result = normalize_tool_result_validation(result, policy_catalog)
 
-        # SUCCESS path. The handler returned a clean ToolResult; record
-        # ``finish_success`` and serialise the result for the LLM. The
-        # ``result_payload`` matches the sync path's ToolResult.to_dict()
-        # so the audit table's ``result_canonical`` column is shape-
-        # consistent across dispatch paths.
+        # Prepare the reply before recording the completed operation. The
+        # caller records serialization exceptions as plugin crashes.
+        tool_feedback_json = _serialize_tool_result(result)
+        feedback_parts = tool_result_content_parts(result, tool_feedback_json)
         recorder.record(
             finish_success(
                 audit,
                 result_payload=result.to_dict(),
                 version_after=result.updated_state.version,
+                refused_before_admission=review_preflight is not None,
             )
         )
         # Don't claim mutation success when the handler intentionally
@@ -374,16 +396,15 @@ class SessionToolOwner:
         # resolve-time, not at staging-time). Treat as a structural
         # success for anti-anchor tracking but not as a version-advance
         # mutation.
-        if result.updated_state.version > state.version:
+        if result.success and result.updated_state.version > state.version:
             anti_anchor.record_success()
-        tool_feedback_json = _serialize_tool_result(result)
         llm_messages.append(
-            {
-                "role": "tool",
-                "tool_call_id": tool_call_id,
-                "content": tool_feedback_json,
-                PROMPT_GUARD_CONTENT_PARTS_KEY: tool_result_content_parts(result, tool_feedback_json),
-            }
+            ToolResultMessage(
+                tool_call_id,
+                tool_feedback_json,
+                feedback_parts,
+                ToolResultOrigin(tool_name, ToolResultVariant.COMPLETED),
+            )
         )
         return _SessionAwareDispatchOutcome(
             result=result,

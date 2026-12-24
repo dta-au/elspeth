@@ -1,12 +1,18 @@
 # Runbook: Backup And Recovery
 
-Current as of 2026-10-01.
-
 Back up and restore ELSPETH as a recovery set. Landscape audit data is the
 legal record, but a Web deployment also has independent Sessions metadata,
 managed blobs, payload objects and, for local authentication, `auth.db`.
 Restoring only one member can produce a structurally valid but semantically
 inconsistent service.
+
+For an [enrolled deployment](database-maintenance.md#payload-retention),
+drain all clients and storage requests before taking a matched backup or
+restoring it. Keep the permanent control directory and operator generation
+pin outside the recovery set. **Before moving any installed component**,
+follow [Restore an enrolled SQLite deployment](#restore-an-enrolled-sqlite-deployment).
+Keep the deployment offline until all matching components have been verified
+and activated together. Never re-enroll restored stores.
 
 This runbook supplies safe local SQLite and filesystem mechanics. Managed
 PostgreSQL snapshots, object storage, secret stores and cross-service recovery
@@ -19,6 +25,7 @@ recovery points in the controlled deployment copy of the
 | Component | Runtime location | Restore relationship |
 |-----------|------------------|----------------------|
 | Landscape | CLI `landscape.url`; Web `landscape_url` or `<data_dir>/runs/audit.db` | Payload references and run evidence must agree with the payload store |
+| CLI JSONL change journals | Each explicit `landscape.dump_to_jsonl_path` or derived destination | Match the files to Landscape's receipts and pending batches at the same offline recovery point |
 | Payload store | CLI `payload_store.base_path`; Web `payload_store_path` or `<data_dir>/payloads`, including its `shares/` and `library/` subtrees | Content-addressed run bytes referenced by Landscape, share snapshots/files and published library YAML referenced by Sessions; restore `library/` to keep published entries forkable |
 | Sessions | Web `session_db_url` or `<data_dir>/sessions.db` | Blob metadata, identities, sessions and Composer state |
 | Managed blobs | `<data_dir>/blobs` | Files whose paths, sizes and hashes are held in Sessions |
@@ -43,9 +50,14 @@ the live configuration. For a CLI settings file:
 python - <<'PY'
 from pathlib import Path
 from elspeth.config_loading import load_settings
+from elspeth.contracts.database_url import parse_database_url
 
 settings = load_settings(Path("settings.yaml"))
-print(f"landscape_url={settings.landscape.url}")
+target = parse_database_url(settings.landscape.url)
+if target.get_backend_name() == "sqlite":
+    print(f"landscape_db={Path(target.database).resolve()}")
+else:
+    print(f"landscape_host={target.host} port={target.port} database={target.database}")
 print(f"payload_root={Path(settings.payload_store.base_path).resolve()}")
 PY
 ```
@@ -57,30 +69,77 @@ that each local path is absolute and each database dialect matches the command
 you are about to run. Use distinct shell variables such as:
 
 ```bash
-export LANDSCAPE_DB=/var/lib/elspeth/runs/audit.db
-export SESSION_DB=/var/lib/elspeth/sessions.db
+export PROFILE=web-local
 export DATA_DIR=/var/lib/elspeth
+export LANDSCAPE_DB=/var/lib/elspeth/runs/audit.db
 export PAYLOAD_ROOT=/var/lib/elspeth/payloads
+# Web only
+export SESSION_DB=/var/lib/elspeth/sessions.db
 export BLOB_ROOT=/var/lib/elspeth/blobs
 ```
 
-These are operator inputs, not additional ELSPETH configuration variables.
+These shell variables are operator inputs. Set `PROFILE` in the backup
+and recovery shells to `cli`, `web-local` (local credentials) or
+`web-external` (external identity provider). For a CLI-only deployment
+omit the Web variables and stage Landscape, payloads and any change journals.
+Keep the same profile throughout recovery.
+
+## CLI Change Journal Backup And Restore
+
+If any CLI writer has used the [JSONL change journal](../reference/configuration.md#jsonl-change-journal),
+include it even if the current settings disable it. SQLite's `-journal` file
+is a different file. Neither a database backup nor a logical dump copies JSONL.
+
+1. Stop all writers and journal publishers for the entire backup. Inventory
+   each canonical destination, including earlier paths and worker files.
+   Match them against the distinct `journal_owner` values in both
+   `sidecar_journal_receipts` and `sidecar_journal_outbox`. Record the path
+   mapping, latest receipt and pending batch IDs per owner with the backup.
+2. Copy each file byte for byte and record its size and SHA-256. Protect
+   these plaintext copies as sensitive data. Record an absent file explicitly
+   if publication has never completed. A receipt requires its file even
+   when the outbox is empty. Stop on missing evidence or an unknown owner.
+3. On restore, stage the matching copies offline. Preserve all outgoing
+   files, including newer or extra worker journals, in separate protected
+   quarantine before replacement. Restore each original path or recorded
+   absence. Never merge, truncate or reuse a newer file with older Landscape.
+   Restore owner-only access for the writer and sync files and directories.
+4. Before opening a writer, verify each installed file against the full
+   backup digest and size, and compare the restored receipts and pending
+   IDs with the inventory. Check each receipt's SHA-256 over its byte range
+   (`start_offset` inclusive, `end_offset` exclusive) against `payload_sha256`.
+   Account for any trailing bytes against the pending batches. Keep the
+   deployment offline on a mismatch. Preserve the originals for investigation.
+
+After [recovery validation](#recovery-validation) and any required activation,
+allow controlled writer recovery at each original destination with pending
+work before accepting new CLI jobs. Verify delivery
+by matching those batch IDs to receipts for the same owner and checking
+their file ranges before admitting new work. A new worker path cannot drain
+an old one. Never edit the outbox or receipts to force recovery.
 
 ## SQLite Backup
 
-SQLite's online backup command creates a self-contained database while the
-source is running. Back up Landscape and Sessions independently, and back up
+SQLite's backup command creates a self-contained database. Keep enrolled
+deployments offline for the entire recovery set. Back up Landscape and Sessions
+independently, and back up
 `auth.db` when local authentication is enabled:
 
 ```bash
 set -euo pipefail
+case "$PROFILE" in
+  cli|web-local|web-external) ;;
+  *) echo 'Select the deployment profile before backup' >&2; exit 1 ;;
+esac
 BACKUP_DIR=/backups/elspeth/20261001T020000Z
-mkdir -m 0700 -p "$BACKUP_DIR"
+mkdir -m 0700 "$BACKUP_DIR"
 
-sqlite3 "$LANDSCAPE_DB" ".backup '$BACKUP_DIR/landscape.db'"
-sqlite3 "$SESSION_DB" ".backup '$BACKUP_DIR/sessions.db'"
-if [[ -f "$DATA_DIR/auth.db" ]]; then
-  sqlite3 "$DATA_DIR/auth.db" ".backup '$BACKUP_DIR/auth.db'"
+sqlite3 -readonly "$LANDSCAPE_DB" ".backup '$BACKUP_DIR/landscape.db'"
+if [[ "$PROFILE" != cli ]]; then
+  sqlite3 -readonly "$SESSION_DB" ".backup '$BACKUP_DIR/sessions.db'"
+fi
+if [[ "$PROFILE" == web-local ]]; then
+  sqlite3 -readonly "$DATA_DIR/auth.db" ".backup '$BACKUP_DIR/auth.db'"
 fi
 
 for backup in "$BACKUP_DIR"/*.db; do
@@ -133,7 +192,9 @@ archive_tree() {
 }
 
 archive_tree "$PAYLOAD_ROOT" "$BACKUP_DIR/payloads.tar.gz" "$BACKUP_DIR/payloads.manifest.sha256"
-archive_tree "$BLOB_ROOT" "$BACKUP_DIR/blobs.tar.gz" "$BACKUP_DIR/blobs.manifest.sha256"
+if [[ "$PROFILE" != cli ]]; then
+  archive_tree "$BLOB_ROOT" "$BACKUP_DIR/blobs.tar.gz" "$BACKUP_DIR/blobs.manifest.sha256"
+fi
 ```
 
 Copy settings and non-secret configuration separately. Store secret-bearing
@@ -148,7 +209,9 @@ two-database inventory:
 
 ```bash
 pg_dump --format=custom --dbname="$LANDSCAPE_DATABASE_URL" --file="$BACKUP_DIR/landscape.dump"
-pg_dump --format=custom --dbname="$SESSION_DATABASE_URL" --file="$BACKUP_DIR/sessions.dump"
+if [[ "$PROFILE" != cli ]]; then
+  pg_dump --format=custom --dbname="$SESSION_DATABASE_URL" --file="$BACKUP_DIR/sessions.dump"
+fi
 ```
 
 Use managed-service snapshots or WAL/PITR when they are the deployment's
@@ -160,6 +223,111 @@ deployment-specific procedure proves both targets and their cross-store data;
 this generic runbook cannot choose provider snapshots, roles or encryption
 keys.
 
+## Restore an enrolled SQLite deployment
+
+This procedure covers file-backed SQLite only. The activation API refuses
+PostgreSQL restore. Keep an enrolled PostgreSQL installation offline if it
+requires recovery and consult the deployment's recovery authority.
+
+1. Stop every managed client and exclude all other access. Keep the outgoing
+   Landscape, sidecars, payload root and control directory in place. Restore
+   checks both the outgoing and incoming Landscape for outstanding requests
+   and unclosed purge epochs. An OPEN epoch can require operator investigation
+   even without an issuance ID. A later successful purge does not prove drain.
+2. Select one verified offline backup. Check its provenance, database integrity
+   and archive manifests. [Stage the trees](#restore-file-trees-safely) without
+   moving installed files. Keep a separate, unchanged copy of the selected
+   files and extracted trees for verification and retries. The example uses
+   an unencrypted Web deployment with local authentication. Omit `auth` for
+   other providers. For CLI only, keep just `landscape` and `payloads` in
+   the `BackupSet` members below. Stage any JSONL files separately.
+3. Use the release interpreter with the independently retained outgoing
+   activation environment. The offline operator needs control-directory
+   write access and access to the stores. For managed Web keep the control
+   directory and record under the enrollment operator's ownership. Arrange
+   temporary offline access to the data for that operator and restore the
+   [Web ownership and access checks](../../deploy/linux-systemd/README.md#enroll-once-and-start)
+   before launching clients. Use an authorised installer to
+   preserve original ownership and modes. For SQLCipher, supply the approved
+   passphrase privately and use SQLCipher-aware verification and installation.
+
+Prepare the selection from the verified backup copies. Set `BACKUP_DIR` to
+the directory containing the self-contained database files and the extracted
+`payloads` and `blobs` trees and export it to the interpreter. Use the same
+backup ID and digests on every retry.
+
+```python
+import os
+from pathlib import Path
+
+from elspeth.core.payload_ledger.activation import BackupSet, component_digest
+from elspeth.managed import activation_target
+
+outgoing = activation_target()
+passphrase = None
+base = Path(os.environ["BACKUP_DIR"])
+members = {
+    "landscape": base / "landscape.db",
+    "payloads": base / "payloads",
+    "sessions": base / "sessions.db",
+    "blobs": base / "blobs",
+    "auth": base / "auth.db",
+}
+backup = BackupSet(
+    backup_id="20261001T020000Z",
+    **{role: component_digest(path) for role, path in members.items()},
+)
+```
+
+Keep this Python process running throughout replacement. Wait for the first
+prompt before touching any destination. A refusal before that prompt means
+stop and investigate. At each prompt have the installer preserve the old
+component in quarantine, install the selected copy at its enrolled path,
+restore ownership and modes, and sync files and parent directories. Use
+the [SQLite](#restore-sqlite-safely) and [tree](#restore-file-trees-safely)
+instructions below one component at a time. Type the role only after durable
+installation. At the Landscape prompt, also
+[restore and verify the CLI change journals](#cli-change-journal-backup-and-restore)
+before confirming Landscape. The API checks each listed component on
+completion and again before activation. JSONL has no separate activation
+role. Repeat the journal checks on retries and after a lost reply before
+opening any writer.
+
+```python
+with outgoing.restore(backup, passphrase=passphrase) as operation:
+    for role in members:
+        if input(f"Confirm durable installation of {role} by typing its name: ") != role:
+            raise SystemExit("Keep the deployment offline")
+        operation.complete(role)
+    successor = operation.activate()
+print(successor.generation)
+```
+
+**Interrupted before activation.** Keep all clients stopped. Reopen
+`outgoing.restore` with the original pin and identical backup. For a component
+already installed and synced, confirm it in place with `complete(role)`.
+Finish only missing or interrupted installations under the lock. Preserve
+earlier quarantine copies. Never switch backups mid-restore.
+
+**Activation may have succeeded but its reply was lost.** Leave all files
+in place. Reconstruct only the selection above with the outgoing pin and
+original backup, then run the following before any clients start.
+
+```python
+successor = outgoing.confirm_restored(backup, passphrase=passphrase)
+print(successor.generation)
+```
+
+Confirmation rechecks the exact transition and installed components without
+reinstalling them. On refusal keep everything offline. Only if you establish
+that activation has not occurred may you resume the same interrupted restore
+as described above. Investigate any mismatch before proceeding.
+
+After a successful activation or confirmation, update the independent
+`ELSPETH_ACTIVATION_GENERATION` to the returned value. Never derive the pin
+from the activation record or restored files. Recheck ownership and access,
+then continue with [recovery validation](#recovery-validation).
+
 ## Restore SQLite Safely
 
 Stop every application, worker and maintenance process that can write any
@@ -167,6 +335,10 @@ member of the recovery set. Verify no process holds the target database or its
 sidecars open. Treat `<db>`, `<db>-wal`, `<db>-shm` and `<db>-journal` as one
 artifact set: committed rows can exist only in the WAL, and a stale WAL can be
 validly replayed into an older copied main file.
+
+For enrolled deployments call the function only for the requested role
+inside the active restore context. Use the approved installation tool for
+SQLCipher. The sequence after the function is for unenrolled deployments only.
 
 The following function preserves the complete old artifact set, verifies the
 selected self-contained backup in a fresh path and publishes it only after the
@@ -222,11 +394,14 @@ restore_sqlite() {
   sync -f "$(dirname -- "$target")"
 }
 
+# Unenrolled deployments only
 RECOVERY_ID=20261001T041500Z
 QUARANTINE="$DATA_DIR/recovery-quarantine/$RECOVERY_ID"
 restore_sqlite "$LANDSCAPE_DB" "$BACKUP_DIR/landscape.db" landscape "$QUARANTINE"
-restore_sqlite "$SESSION_DB" "$BACKUP_DIR/sessions.db" sessions "$QUARANTINE"
-if [[ -f "$BACKUP_DIR/auth.db" ]]; then
+if [[ "$PROFILE" != cli ]]; then
+  restore_sqlite "$SESSION_DB" "$BACKUP_DIR/sessions.db" sessions "$QUARANTINE"
+fi
+if [[ "$PROFILE" == web-local ]]; then
   restore_sqlite "$DATA_DIR/auth.db" "$BACKUP_DIR/auth.db" auth "$QUARANTINE"
 fi
 ```
@@ -312,10 +487,13 @@ PY
 }
 
 STAGED_PAYLOADS=$(stage_tree "$BACKUP_DIR/payloads.tar.gz" "$BACKUP_DIR/payloads.manifest.sha256" "$PAYLOAD_ROOT")
-STAGED_BLOBS=$(stage_tree "$BACKUP_DIR/blobs.tar.gz" "$BACKUP_DIR/blobs.manifest.sha256" "$BLOB_ROOT")
+if [[ "$PROFILE" != cli ]]; then
+  STAGED_BLOBS=$(stage_tree "$BACKUP_DIR/blobs.tar.gz" "$BACKUP_DIR/blobs.manifest.sha256" "$BLOB_ROOT")
+fi
 ```
 
-After both staged trees pass, move the old roots into the recovery quarantine
+For enrolled deployments wait for the corresponding role prompt before each
+replacement. After all required trees pass, move the old roots into the recovery quarantine
 and rename the staged roots into the exact resolved destinations. Use one
 filesystem per rename so publication is atomic. Restore deployment ownership
 and modes, fsync both parent directories, and do not merge a restored tree with
@@ -330,12 +508,18 @@ Keep writers stopped until every applicable check succeeds:
 2. Compare the selected recovery manifest's row counts and stable identifiers
    with the restored databases. A raw count without an accepted pre-restore
    reference does not prove the recovery point.
-3. Run `elspeth explain --run <RUN_ID> --database "$LANDSCAPE_DB" --json` for
-   selected recovered runs.
-4. Retrieve and re-hash referenced payloads through
+3. Check a recovered run and one of its recorded tokens. For enrolled SQLite
+   use `elspeth --managed explain --settings settings.yaml --run "$RUN_ID" --token "$TOKEN_ID" --database "$LANDSCAPE_DB" --json`
+   in the managed launch environment with the new pin. For Web reuse the
+   [maintenance unit](../../deploy/linux-systemd/README.md#payload-maintenance)
+   with the `explain` command and the matching maintenance YAML in place
+   of the purge arguments. Omit `--managed` for
+   unenrolled installations.
+4. Retrieve and re-hash payloads with retained references through
    `FilesystemPayloadStore`; the AWS deployment's maintained equivalent is the
-   `verify-payloads` acceptance command. Missing payloads are recovery loss,
-   not a successful restore with a harmless warning.
+   `verify-payloads` acceptance command. Treat a missing required payload as
+   recovery loss. Check intentionally retired associations separately against
+   the ledger, including any still protected by another holder.
 5. Through an authorised session/service path, retrieve representative ready
    managed blobs and prove their stored paths, sizes and content hashes agree
    with Sessions. ELSPETH does not currently ship a comprehensive offline
@@ -350,23 +534,27 @@ Keep writers stopped until every applicable check succeeds:
 does not enumerate existing payloads or blobs, re-hash restored content, or
 prove a cross-store recovery point.
 
-If the restore is for an interrupted CLI run, inspect the dry-run result before
-execution:
+For an interrupted CLI run, choose an eligible, unmarked run and its original
+settings. Inspect the dry-run result before executing. For enrolled SQLite
+use the updated launch environment. Omit `--managed` for unenrolled stores.
 
 ```bash
-elspeth resume <RUN_ID> --database "$LANDSCAPE_DB"
-elspeth resume <RUN_ID> --database "$LANDSCAPE_DB" --execute
+elspeth --managed resume "$RUN_ID" --settings settings.yaml --database "$LANDSCAPE_DB"
+elspeth --managed resume "$RUN_ID" --settings settings.yaml --database "$LANDSCAPE_DB" --execute
 ```
 
 Never patch or coerce Tier-1 audit rows to make a recovery check pass. Preserve
-the failed recovery set and select another known-good point.
+the failed recovery set. For enrolled deployments an interrupted restore
+requires the same backup. A different recovery point requires a separate
+authorised restore from a verified active generation.
 
 ## Retention
 
 Set backup and quarantine retention from deployment policy, legal requirements
-and tested recovery objectives. The default payload purge-eligibility setting
-is 90 days; it does not set audit-database or backup retention and does not
-delete content automatically.
+and tested recovery objectives. The default payload retention setting is 90
+days. It governs [manual payload purge](database-maintenance.md#payload-retention)
+on enrolled local deployments. Audit data and backups have independent
+retention policies. Allow space for protected payloads and deferred cleanup.
 
 ## See Also
 

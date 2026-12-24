@@ -77,17 +77,24 @@ from sqlalchemy import create_engine, delete, event, insert, select, update
 from sqlalchemy.engine import Engine
 from sqlalchemy.exc import OperationalError
 
-from elspeth.contracts import NodeType, TerminalOutcome, TerminalPath
+from elspeth.contracts import NodeStateStatus, NodeType, RoutingMode, TerminalOutcome, TerminalPath
 from elspeth.contracts.coordination import CoordinationToken, WorkerMembershipToken
+from elspeth.contracts.enums import error_edge_label
+from elspeth.contracts.error_hash import compute_error_hash
 from elspeth.contracts.errors import (
     AuditIntegrityError,
     RunLeadershipLostError,
     RunMembershipLostError,
     SchedulerLeaseLostError,
 )
+from elspeth.contracts.pending_decision import PendingDecisionKind, PendingDecisionRef
+from elspeth.contracts.rate_limit import NO_RATE_LIMIT_REGISTRY
 from elspeth.contracts.scheduler import SchedulerEventType, TokenWorkItem, TokenWorkStatus
 from elspeth.contracts.schema_contract import PipelineRow, SchemaContract
+from elspeth.core.landscape import database
+from elspeth.core.landscape.bind_budget import BIND_BUDGET_PER_STATEMENT
 from elspeth.core.landscape.database import LandscapeDB, Tier1Engine
+from elspeth.core.landscape.factory import RecorderFactory
 from elspeth.core.landscape.scheduler.work_items import work_item_id
 from elspeth.core.landscape.scheduler_repository import TokenSchedulerRepository
 from elspeth.core.landscape.schema import (
@@ -99,6 +106,7 @@ from elspeth.core.landscape.schema import (
     run_workers_table,
     runs_table,
     scheduler_events_table,
+    token_outcomes_table,
     token_work_items_table,
     tokens_table,
 )
@@ -107,7 +115,9 @@ from tests.fixtures.landscape import (
     assert_stamped_between,
     expire_lease,
     landscape_database_now,
+    leader_token_for,
     lowered_sqlite_variable_limit,
+    register_test_node,
 )
 
 RUN_ID = "run-rc6-lease-races"
@@ -153,6 +163,7 @@ def _seed_run_rows_tokens(engine: Tier1Engine, token_ids: tuple[str, ...], *, le
                 started_at=BASE,
                 config_hash=fake_sha256("config"),
                 settings_json="{}",
+                rate_limit_policy_json=NO_RATE_LIMIT_REGISTRY.to_json(),
                 canonical_version="v1",
                 status="running",
                 openrouter_catalog_sha256="0" * 64,
@@ -196,6 +207,7 @@ def _seed_run_rows_tokens(engine: Tier1Engine, token_ids: tuple[str, ...], *, le
                     worker_id=worker_id,
                     run_id=RUN_ID,
                     role="leader" if worker_id == leader_worker_id else "follower",
+                    entry_point="run" if worker_id == leader_worker_id else "join",
                     status="active",
                     registered_at=BASE,
                     heartbeat_expires_at=landscape_database_now(engine) + timedelta(hours=1),
@@ -236,14 +248,25 @@ def _seed_run_rows_tokens(engine: Tier1Engine, token_ids: tuple[str, ...], *, le
 
 def _handoff_to_recovery_leader(engine: Tier1Engine) -> None:
     """Model takeover after the former leader's redrive claim, before the tested sweep."""
+    deadline = landscape_database_now(engine) + timedelta(hours=1)
     with engine.begin() as conn:
+        conn.execute(
+            update(run_workers_table)
+            .where(run_workers_table.c.run_id == RUN_ID, run_workers_table.c.role == "leader")
+            .values(role="follower")
+        )
+        conn.execute(
+            update(run_workers_table)
+            .where(run_workers_table.c.worker_id == _RECOVERY_TOKEN.worker_id)
+            .values(role="leader", entry_point="resume", heartbeat_expires_at=deadline)
+        )
         conn.execute(
             update(run_coordination_table)
             .where(run_coordination_table.c.run_id == RUN_ID)
             .values(
                 leader_worker_id=_RECOVERY_TOKEN.worker_id,
                 leader_epoch=_RECOVERY_TOKEN.leader_epoch,
-                leader_heartbeat_expires_at=landscape_database_now(engine) + timedelta(hours=1),
+                leader_heartbeat_expires_at=deadline,
             )
         )
 
@@ -347,6 +370,9 @@ _SINK_BUNDLE_COLUMNS = (
     "pending_path",
     "pending_error_hash",
     "pending_error_message",
+    "pending_decision_kind",
+    "pending_decision_ref",
+    "pending_decision_state_id",
     "join_group_id",
 )
 
@@ -355,13 +381,15 @@ def _is_token_work_items_update(statement: str) -> bool:
     return statement.lstrip().upper().startswith("UPDATE TOKEN_WORK_ITEMS")
 
 
-def _lower_busy_timeout(engine: Tier1Engine, ms: int = 100) -> None:
-    """Shrink the pooled connection's busy_timeout so lock-exclusion paths
-    fail fast in tests instead of polling the production 5000 ms window.
+def _lower_busy_timeout(engine: Tier1Engine, monkeypatch: pytest.MonkeyPatch, ms: int = 100) -> None:
+    """Shrink the pooled connection's busy_timeout, and the window for which a
+    write asks again, so lock-exclusion paths fail fast in tests instead of
+    waiting out the production 5000 ms and 80 s.
 
     The engine's QueuePool holds a single DBAPI connection under sequential
     single-threaded use, so adjusting it directly is deterministic.
     """
+    monkeypatch.setattr(database, "DEFAULT_RUN_LIVENESS_WINDOW_SECONDS", ms / 1000)
     raw = engine.raw_connection()
     try:
         driver = raw.driver_connection
@@ -543,37 +571,57 @@ def test_ts03_and_aux01_claim_and_heartbeat_have_exact_durable_images(
     assert _scheduler_events(engine, "token-0") == events_before_heartbeat
 
 
-def test_ts04_and_ts06_sink_redrive_claim_and_recovery_preserve_complete_bundle(
-    engines: tuple[Tier1Engine, Tier1Engine],
-) -> None:
-    engine, _ = engines
-    repo = TokenSchedulerRepository(engine)
+@pytest.fixture
+def redrive_db(tmp_path: Path) -> Iterator[LandscapeDB]:
+    with LandscapeDB.from_url(f"sqlite:///{tmp_path / 'redrive.db'}") as db:
+        yield db
+
+
+def test_ts04_and_ts06_sink_redrive_claim_and_recovery_preserve_complete_bundle(redrive_db: LandscapeDB) -> None:
+    engine = redrive_db.engine
+    factory = RecorderFactory(redrive_db)
+    repo = factory.scheduler
     _seed_run_rows_tokens(engine, ("token-0",), leader_worker_id="redriver")
+    leader = leader_token_for(redrive_db, RUN_ID)
+    producer = WorkerMembershipToken(run_id=RUN_ID, worker_id="producer")
+    sink_id = register_test_node(factory.data_flow, RUN_ID, "sink-a", node_type=NodeType.SINK, plugin_name="csv")
+    label = error_edge_label("normalize")
+    edge = factory.data_flow.register_edge("normalize", sink_id, label, RoutingMode.DIVERT, coordination_token=leader)
     original = _enqueue_tokens(repo, ("token-0",))["token-0"]
-    assert (
-        repo.claim_ready(member_token=WorkerMembershipToken(run_id=RUN_ID, worker_id="producer"), lease_owner="producer", lease_seconds=30)
-        is not None
+    assert repo.claim_ready(member_token=producer, lease_owner="producer", lease_seconds=30) is not None
+    # The transform completed before the engine refused its expansion.
+    opener = factory.execution.begin_node_state("token-0", "normalize", 1, {"id": 1}, member_token=producer)
+    factory.execution.complete_node_state(
+        opener.state_id, NodeStateStatus.COMPLETED, member_token=producer, output_data=[{"id": 1}, {"id": 2}], duration_ms=1.0
     )
+    decision = PendingDecisionRef(PendingDecisionKind.EXPANSION_REFUSAL, opener.state_id)
+    message = "Expansion width exceeded"
     repo.mark_pending_sink(
-        member_token=WorkerMembershipToken(run_id=RUN_ID, worker_id="producer"),
+        member_token=producer,
         work_item_id=original.work_item_id,
         row_payload_json=_row_payload_json(),
         sink_name="sink-a",
         outcome=TerminalOutcome.FAILURE.value,
         path=TerminalPath.ON_ERROR_ROUTED.value,
-        error_hash="a" * 16,
-        error_message="sink retry evidence",
+        error_hash=compute_error_hash(message),
+        error_message=message,
+        pending_decision=decision,
         expected_lease_owner="producer",
     )
     pending_row = _work_item_row(engine, "token-0")
     expected_bundle = {name: pending_row[name] for name in _SINK_BUNDLE_COLUMNS}
 
     claimed = repo.claim_pending_sink(
-        coordination_token=CoordinationToken(run_id=RUN_ID, worker_id="redriver", leader_epoch=1), lease_owner="redriver", lease_seconds=30
+        coordination_token=leader,
+        lease_owner="redriver",
+        lease_seconds=30,
+        sink_ids={"sink-a": sink_id},
+        edge_ids={("normalize", label): edge.edge_id},
     )
     _handoff_to_recovery_leader(engine)
 
     assert claimed is not None
+    assert claimed.pending_decision == decision
     assert claimed.status is TokenWorkStatus.LEASED
     assert claimed.work_item_id == original.work_item_id
     assert claimed.attempt == original.attempt
@@ -1095,7 +1143,7 @@ def test_ts06_recovery_cas_rechecks_bundle_and_rolls_back_same_transaction_corru
 
 
 def test_claim_ready_probing_mid_sweep_is_lock_excluded_until_recovery_commits(
-    engines: tuple[Tier1Engine, Tier1Engine],
+    engines: tuple[Tier1Engine, Tier1Engine], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Item (c), interleaving 1 — write-intent discipline: a concurrent
     claimant that probes AFTER the sweep's batch UPDATE has executed but
@@ -1116,7 +1164,7 @@ def test_claim_ready_probing_mid_sweep_is_lock_excluded_until_recovery_commits(
     _seed_run_rows_tokens(sweep_engine, ("token-0",))
     original = _enqueue_tokens(sweep_repo, ("token-0",))["token-0"]
     _expire_leases(sweep_engine, sweep_repo, ("token-0",))
-    _lower_busy_timeout(claim_engine)
+    _lower_busy_timeout(claim_engine, monkeypatch)
 
     mid_sweep_outcomes: list[TokenWorkItem | OperationalError | None] = []
 
@@ -1171,7 +1219,7 @@ def test_claim_ready_probing_mid_sweep_is_lock_excluded_until_recovery_commits(
 
 
 def test_peer_recovery_in_select_update_window_is_lock_excluded_and_loses_cleanly_after_commit(
-    engines: tuple[Tier1Engine, Tier1Engine],
+    engines: tuple[Tier1Engine, Tier1Engine], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Item (c), interleaving 2 — write-intent discipline: a second connection using the same leader token
     that tries to recover the same item inside the caller sweep's
@@ -1192,7 +1240,7 @@ def test_peer_recovery_in_select_update_window_is_lock_excluded_and_loses_cleanl
     _seed_run_rows_tokens(sweep_engine, ("token-0",))
     original = _enqueue_tokens(sweep_repo, ("token-0",))["token-0"]
     _expire_leases(sweep_engine, sweep_repo, ("token-0",))
-    _lower_busy_timeout(peer_engine)
+    _lower_busy_timeout(peer_engine, monkeypatch)
 
     peer_outcomes: list[OperationalError] = []
 
@@ -1234,7 +1282,7 @@ def test_peer_recovery_in_select_update_window_is_lock_excluded_and_loses_cleanl
 
 
 def test_peer_claim_in_select_update_window_is_lock_excluded_single_owner(
-    engines: tuple[Tier1Engine, Tier1Engine],
+    engines: tuple[Tier1Engine, Tier1Engine], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Item (c), interleaving 3 (mirror window inside claim_ready) —
     write-intent discipline: a peer claim attempted between the caller
@@ -1249,7 +1297,7 @@ def test_peer_claim_in_select_update_window_is_lock_excluded_single_owner(
     peer_repo = TokenSchedulerRepository(peer_engine)
     _seed_run_rows_tokens(claim_engine, ("token-0",))
     original = _enqueue_tokens(claim_repo, ("token-0",))["token-0"]
-    _lower_busy_timeout(peer_engine)
+    _lower_busy_timeout(peer_engine, monkeypatch)
 
     peer_outcomes: list[OperationalError] = []
 
@@ -1455,6 +1503,51 @@ def test_requeueing_many_undecided_failed_items_binds_a_bounded_count(bounded_en
     assert requeued == len(_BOUNDED_TOKENS)
     _assert_rotated_to_ready(bounded_engine, originals)
     assert _event_counts(bounded_engine)[SchedulerEventType.RESUME_REQUEUE_FAILED.value] == len(_BOUNDED_TOKENS)
+
+
+def scenario_owed_items_are_requeued_together_beside_finished_ones(engine: Tier1Engine, *, of_each: int) -> None:
+    """Several workers can each leave a FAILED item. Also driven by the PostgreSQL suite."""
+    scheduler = TokenSchedulerRepository(engine)
+    undecided, parents, finished = (tuple(f"token-{kind}-{index:04d}" for index in range(of_each)) for kind in ("open", "parent", "done"))
+    tokens = (*undecided, *parents, *finished)
+    _seed_run_rows_tokens(engine, tokens, leader_worker_id="leader")
+    originals = _enqueue_tokens(scheduler, tokens)
+    recorded = [(token_id, TerminalOutcome.TRANSIENT, TerminalPath.EXPAND_PARENT, None) for token_id in parents]
+    recorded += [(token_id, TerminalOutcome.FAILURE, TerminalPath.UNROUTED, "0" * 16) for token_id in finished]
+    with engine.begin() as conn:
+        conn.execute(update(token_work_items_table).where(token_work_items_table.c.run_id == RUN_ID).values(status="failed"))
+        conn.execute(
+            insert(token_outcomes_table),
+            [
+                {
+                    "outcome_id": f"outcome-{token_id}",
+                    "run_id": RUN_ID,
+                    "token_id": token_id,
+                    "outcome": outcome.value,
+                    "path": path.value,
+                    "completed": 1,
+                    "recorded_at": BASE,
+                    "error_hash": error_hash,
+                }
+                for token_id, outcome, path, error_hash in recorded
+            ],
+        )
+    left_alone = [_work_item_row(engine, token_id) for token_id in finished]
+
+    requeued = scheduler.leases.requeue_undecided_failed_work(
+        coordination_token=CoordinationToken(run_id=RUN_ID, worker_id="leader", leader_epoch=1)
+    )
+
+    assert requeued == 2 * of_each
+    _assert_rotated_to_ready(engine, {token_id: originals[token_id] for token_id in (*undecided, *parents)})
+    assert [_work_item_row(engine, token_id) for token_id in finished] == left_alone
+    assert _event_counts(engine)[SchedulerEventType.RESUME_REQUEUE_FAILED.value] == 2 * of_each
+
+
+@pytest.mark.parametrize("of_each", [1, 451], ids=["two-owed", "more-than-one-statement-binds"])
+def test_owed_items_are_requeued_together_beside_finished_ones(engines: tuple[Tier1Engine, Tier1Engine], of_each: int) -> None:
+    assert of_each == 1 or 2 * of_each > BIND_BUDGET_PER_STATEMENT
+    scenario_owed_items_are_requeued_together_beside_finished_ones(engines[0], of_each=of_each)
 
 
 def test_rechecking_many_raced_leases_binds_a_bounded_count(bounded_engine: Tier1Engine) -> None:

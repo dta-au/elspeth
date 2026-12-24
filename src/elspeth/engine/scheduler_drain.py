@@ -48,16 +48,26 @@ from elspeth.contracts.errors import (
     RunWorkerEvictedError,
     SchedulerLeaseLostError,
 )
+from elspeth.contracts.pending_decision import PendingDecisionKind
 from elspeth.contracts.plugin_context import plugin_context_scope
 from elspeth.contracts.results import FailureInfo
-from elspeth.contracts.scheduler import GroupLossSpec, TokenWorkItem, TokenWorkStatus
+from elspeth.contracts.scheduler import (
+    BARRIER_EMISSION_ATTEMPT,
+    FollowerResultFact,
+    GroupLossSpec,
+    RemainingWork,
+    TokenWorkItem,
+    TokenWorkStatus,
+)
+from elspeth.core.landscape.data_flow.serialization import restore_recorded_reason
 from elspeth.core.landscape.lease_deadlines import LeaseDeadlineExpiredError
+from elspeth.core.landscape.scheduler.work_items import work_item_id
 from elspeth.engine._error_hash import compute_error_hash
 from elspeth.engine._tier_1_chain import raise_keeping_own_links, tier_1_error_in_chain
-from elspeth.engine.admission import AdmissionPermit, WorkPrevented, admit_work, shutdown_requested
+from elspeth.engine.admission import AdmissionPermit, StartedWorkHandedBack, WorkPrevented, admit_work, shutdown_requested
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Mapping
     from datetime import datetime
     from typing import TypeIs
 
@@ -74,20 +84,21 @@ if TYPE_CHECKING:
     from elspeth.engine.spans import SpanFactory
     from elspeth.engine.work_items import WorkItem
 
-# Iteration guard to prevent infinite loops from bugs.
-# This counts dequeued work items, so it must exceed the largest supported
-# single-row fan-out; otherwise legal expansion trips the safety valve before
-# the final child runs.
+# How many iterations a drain runs before it must show progress in the journal,
+# and between later checks. It limits no run: work of any size that moves
+# forward passes every check. Only a loop that does not is ended.
 MAX_WORK_QUEUE_ITERATIONS = 100_000
 SCHEDULER_MAINTENANCE_INTERVAL = 64
+# While a recovery claims waiting sink rows: far below the lease of a claim, so a dead worker's row waits little longer than its lease.
+PENDING_SINK_SWEEP_SECONDS = 5.0
 logger = logging.getLogger(__name__)
 
 
 def _raise_tier_1_error_in_chain(coordination_signal: BaseException) -> None:
     """Raise a Tier-1 error carried in a coordination signal's chain as itself.
 
-    A lost claim lease, membership or leadership found while a processing
-    error propagates carries that error only in its cause or context chain.
+    A claim deadline refusal or loss of lease, membership or leadership
+    during processing can carry the original error in its cause or context chain.
     A Tier-1 error found there leaves with its own links, the signal noted on
     it. With none in the chain this returns and the caller handles the signal.
     """
@@ -95,10 +106,42 @@ def _raise_tier_1_error_in_chain(coordination_signal: BaseException) -> None:
     if tier_1_error is None:
         return
     tier_1_error.add_note(
-        "the claim's coordination was found lost while this error was propagating: "
-        f"{type(coordination_signal).__name__}: {coordination_signal}"
+        f"claim coordination raised while this error was propagating: {type(coordination_signal).__name__}: {coordination_signal}"
     )
     raise_keeping_own_links(tier_1_error)
+
+
+class _DrainProgressGuard:
+    """Ends a drain that keeps iterating while the work left in the journal does not go down.
+
+    The journal is read halfway to the limit, at the limit, and then once per
+    limit, so a drain that ends before half the limit never reads it.
+    """
+
+    def __init__(self, scheduler: TokenSchedulerRepository, *, run_id: str, caller_owner: str, message: str) -> None:
+        self._scheduler = scheduler
+        self._run_id = run_id
+        self._caller_owner = caller_owner
+        self._message = message
+        self._limit = MAX_WORK_QUEUE_ITERATIONS
+        self._iterations = 0
+        self._next_check = self._limit // 2 + 1
+        self._last: RemainingWork | None = None
+
+    def next_iteration(self) -> int:
+        """Count one iteration and return its number; raise if the drain has stopped advancing."""
+        self._iterations += 1
+        if self._iterations < self._next_check:
+            return self._iterations
+        remaining = self._scheduler.reads.remaining_work(run_id=self._run_id, caller_owner=self._caller_owner)
+        if self._last is None:
+            self._next_check = self._limit + 1
+        elif remaining.advanced_since(self._last):
+            self._next_check += self._limit
+        else:
+            raise RuntimeError(self._message.format(limit=self._limit))
+        self._last = remaining
+        return self._iterations
 
 
 class RowResultError(Exception):
@@ -112,10 +155,12 @@ class UnstartedWorkInterrupted(Exception):
 class ClaimProgress(enum.Enum):
     """How far one traversal has run when a transform is about to be attempted.
 
-    One value decides both shutdown outcomes for that transform: an
+    One value decides both outcomes of a user's stop for that transform: an
     ``UNSTARTED`` claim is handed back undecided, and a ``STARTED`` traversal
     fails the row as cancelled after partial work, because resume would
-    repeat the gate or transform that already ran.
+    repeat the gate or transform that already ran. A host's stop hands the
+    claim back in either state (``StartedWorkHandedBack``): the run goes on
+    afterwards, and the repeat is the price of not losing the row.
     """
 
     UNCLAIMED = "unclaimed"  # no scheduler claim, nothing run yet
@@ -183,6 +228,27 @@ def is_scheduler_sink_bound_result(result: RowResult) -> bool:
         TerminalPath.ON_ERROR_ROUTED,
         TerminalPath.COALESCED,
     }
+
+
+def follower_result_fact(result: RowResult | tuple[RowResult, ...] | None, claimed: TokenWorkItem) -> FollowerResultFact | None:
+    """Account only the claimed token. A sink handoff is counted later by the leader.
+
+    A fork or expansion returns its parent result. Each emitted child gets
+    its own future claim and must not be counted with that parent.
+    """
+    if result is None or (_is_result_tuple(result) and len(result) != 1):
+        raise OrchestrationInvariantError(f"Expected one follower result for work_item_id={claimed.work_item_id!r}")
+    item = result[0] if _is_result_tuple(result) else result
+    if item.token.token_id != claimed.token_id or item.token.row_id != claimed.row_id:
+        raise OrchestrationInvariantError(f"Follower result does not match work_item_id={claimed.work_item_id!r}")
+    if is_scheduler_sink_bound_result(item):
+        return None
+    if item.outcome is None or item.counts_failed_barrier or item.sink_name is not None or item.scheduler_pending_sink:
+        raise OrchestrationInvariantError(f"Unexpected follower disposition for work_item_id={claimed.work_item_id!r}")
+    try:
+        return FollowerResultFact(item.outcome, item.path)
+    except (TypeError, ValueError) as exc:
+        raise OrchestrationInvariantError(f"Unsupported follower result for work_item_id={claimed.work_item_id!r}") from exc
 
 
 def scheduler_sink_bound_result_for_claimed_token(
@@ -303,8 +369,6 @@ class SchedulerDrainHost(Protocol):
 
     def resolve_sink_step(self) -> int: ...
 
-    def _require_coordination_token(self) -> CoordinationToken: ...
-
     def _queue_key_for_blocked_item(self, item: WorkItem) -> str | None: ...
 
 
@@ -319,7 +383,6 @@ class SchedulerDrainCoordinator:
         run_id: str,
         scheduler: TokenSchedulerRepository,
         work_codec: SchedulerWorkCodec,
-        execution: ExecutionRepository,
         barrier_restore_reads: BarrierRestoreReadModel | ExecutionRepository,
         clock: Clock,
         span_factory: SpanFactory,
@@ -329,12 +392,17 @@ class SchedulerDrainCoordinator:
         scheduler_lease_owner: str,
         scheduler_lease_seconds: int,
         scheduler_heartbeat_seconds: int,
+        item_stall_seconds: float,
         resume_checkpoint_id: str | None,
         live_barrier_holds: dict[str, _LiveBarrierHold],
         pending_group_losses: list[GroupLossSpec],
         work_prevented: WorkPrevented,
+        sink_ids: Mapping[str, str],
+        edge_ids: Mapping[tuple[str, str], str],
     ) -> None:
         self._processor = processor
+        self._sink_ids = sink_ids
+        self._edge_ids = edge_ids
         self._work_prevented = work_prevented
         # Explicit role decided at construction (elspeth-577179bba1): the
         # maintenance skip below keys on THIS, never on re-deriving
@@ -343,7 +411,6 @@ class SchedulerDrainCoordinator:
         self._run_id = run_id
         self._scheduler = scheduler
         self._work_codec = work_codec
-        self._execution = execution
         self._barrier_restore_reads = barrier_restore_reads
         self._clock = clock
         self._spans = span_factory
@@ -355,6 +422,7 @@ class SchedulerDrainCoordinator:
         self._scheduler_lease_owner = scheduler_lease_owner
         self._scheduler_lease_seconds = scheduler_lease_seconds
         self._scheduler_heartbeat_seconds = scheduler_heartbeat_seconds
+        self._item_stall_seconds = item_stall_seconds
         self._resume_checkpoint_id = resume_checkpoint_id
         # SHARED references (never copy): the live-token stash is written by
         # the processor's block-deciding producers and read by both the
@@ -443,6 +511,7 @@ class SchedulerDrainCoordinator:
 
         recovered = self._scheduler.recover_expired_leases(
             coordination_token=coordination_token,
+            stall_budget_seconds=self._item_stall_seconds,
         )
         self._scheduler_drains_since_maintenance = 0
         return recovered
@@ -464,10 +533,15 @@ class SchedulerDrainCoordinator:
         ctx: PluginContext,
         pending_items: dict[str, WorkItem],
         recover_pending_sinks: bool,
+        drain_all_ready: bool = False,
         preclaimed_items: list[TokenWorkItem] | None = None,
         before_claim: Callable[[], None] | None = None,
     ) -> list[RowResult]:
         """Claim and advance scheduler work until no READY work remains.
+
+        At EOF, ``drain_all_ready`` keeps claiming after the local pending
+        map empties. A peer may have published READY children unknown to
+        this processor. Pending-sink recovery remains a separate decision.
 
         When ``recover_pending_sinks=True`` (the resume entry point), any
         PENDING_SINK rows left durable by a prior crashed worker are drained
@@ -505,7 +579,12 @@ class SchedulerDrainCoordinator:
         if recover_pending_sinks:
             self._drain_preexisting_pending_sinks(results)
 
-        iterations = 0
+        guard = _DrainProgressGuard(
+            self._scheduler,
+            run_id=self._run_id,
+            caller_owner=self._scheduler_lease_owner,
+            message="Work queue exceeded {limit} iterations and its remaining work is not going down. Possible infinite loop in pipeline.",
+        )
         maintenance_iteration = 0
         preclaimed_queue = list(preclaimed_items or ())
 
@@ -513,9 +592,7 @@ class SchedulerDrainCoordinator:
             self.run_maintenance()
 
         while True:
-            iterations += 1
-            if iterations > MAX_WORK_QUEUE_ITERATIONS:
-                raise RuntimeError(f"Work queue exceeded {MAX_WORK_QUEUE_ITERATIONS} iterations. Possible infinite loop in pipeline.")
+            iterations = guard.next_iteration()
             if before_claim is not None:
                 before_claim()
 
@@ -557,13 +634,12 @@ class SchedulerDrainCoordinator:
             # replay durable branch losses (§E.5), release late arrivals
             # (§E.3a) and evaluate count/condition triggers over post-intake
             # memory, ALL before this iteration's claim. Flush/merge outputs
-            # append to the drain's results; continuation items enqueue into
-            # the current loop (their READY rows were inserted atomically by
-            # complete_barrier; the enqueue reconciles idempotently).
+            # append to the drain's results. Remember the live payloads of
+            # continuations published atomically by complete_barrier.
             intake_results, intake_child_items = self._processor._run_barrier_intake_pass(ctx)
             results.extend(intake_results)
             for intake_child in intake_child_items:
-                self.enqueue_work_item(intake_child, pending_items)
+                self.retain_barrier_child(intake_child, pending_items)
 
             # Every scheduler decision and stamp is Landscape database time
             # (ADR-047): claim_ready decides availability on it, the intake's
@@ -591,73 +667,27 @@ class SchedulerDrainCoordinator:
                     break
                 claimed = self._claim_ready(permit)
             if claimed is None:
-                if recover_pending_sinks:
+                if recover_pending_sinks or drain_all_ready:
                     recovered = self.run_maintenance()
                     if recovered:
                         continue
                 if pending_items:
-                    # ADR-030 multi-worker: peer followers may have claimed some of
-                    # the READY children enqueued by this leader (e.g. json_explode
-                    # or per-LLM-call continuations).  Once a peer claims a child, the
-                    # leader's in-memory pending entry can no longer be claimed READY:
-                    # the peer drives it LEASED → PENDING_SINK (lease_owner kept) →
-                    # TERMINAL/FAILED.  The leader may relinquish such peer-owned
-                    # continuations, but ONLY under a discriminator that keeps the
-                    # single-worker invariant and the audit backstops intact:
-                    #
-                    #   (1) NONE of the pending items are still READY
-                    #       (count_ready_in_set == 0) — a still-READY item is a
-                    #       genuine stranded continuation and must raise; and
-                    #   (2) NONE of the pending items are FAILED
-                    #       (count_failed_in_set == 0) — FAILED is absent from
-                    #       count_active_work and from complete_run's residual-work
-                    #       arm (READY/LEASED/BLOCKED/PENDING_SINK); complete_run's
-                    #       second arm refuses success only over a FAILED item whose
-                    #       token has NO outcome. Refusing on any FAILED pending row
-                    #       keeps every self-FAILED stray loud here, earlier and
-                    #       whatever its outcome (this is the M1 residual fix, and it
-                    #       lands at N=1 where the leader's OWN item is FAILED with no
-                    #       peer); and
-                    #   (3) a peer is/was carrying work — has_peer_owned_work: some
-                    #       OTHER lease_owner holds a LEASED or PENDING_SINK row on
-                    #       this run.  PENDING_SINK is included because
-                    #       mark_pending_sink KEEPS the claimant's lease_owner, so a
-                    #       follower that has already parked all its claims as
-                    #       PENDING_SINK and let its active LEASES lapse is STILL
-                    #       detectable (the in-claim drain races AGAINST this: by the
-                    #       time the leader's claim_ready returns None, the follower
-                    #       may hold zero active leases yet own many PENDING_SINK
-                    #       rows).  An N=1 leader's own rows carry the leader's owner
-                    #       (BLOCKED rows carry none), so has_peer_owned_work is False
-                    #       for a solo leader → it never relinquishes → its
-                    #       self-stranded LEASED/BLOCKED/PENDING_SINK rows still hit
-                    #       the raise here or the run-level backstop — never silent.
-                    #
-                    # The surviving relinquish set is therefore exactly "non-READY,
-                    # non-FAILED continuations a peer is carrying" — every one of
-                    # which is covered by the run-level and quiescence backstops if
-                    # the peer somehow fails to finish it.
-                    pending_ids = list(pending_items.keys())
-                    ready_count = self._scheduler.count_ready_in_set(run_id=self._run_id, work_item_ids=pending_ids)
-                    failed_count = self._scheduler.count_failed_in_set(run_id=self._run_id, work_item_ids=pending_ids)
-                    if (
-                        ready_count == 0
-                        and failed_count == 0
-                        and self._scheduler.has_peer_owned_work(
-                            run_id=self._run_id,
-                            caller_owner=self._scheduler_lease_owner,
-                            work_item_ids=pending_ids,
-                        )
+                    # Only release the live payloads once every pending identity
+                    # has a matching journal handoff. A peer can already have
+                    # parked or finished the claim by the time we get here.
+                    pending = {
+                        work_item_id: (item.token.token_id, item.token.row_id, item.current_node_id)
+                        for work_item_id, item in pending_items.items()
+                    }
+                    if self._scheduler.reads.can_relinquish_pending(
+                        run_id=self._run_id, caller_owner=self._scheduler_lease_owner, pending=pending
                     ):
-                        relinquished = {
-                            work_item_id: f"{item.token.token_id}@{item.current_node_id}" for work_item_id, item in pending_items.items()
-                        }
                         logger.info(
-                            "Relinquishing %d non-READY/non-FAILED pending continuation(s) to a peer worker "
+                            "Relinquishing %d pending continuation(s) claimed by peer workers "
                             "(run_id=%r, work_item_ids=%r, observed_statuses=%r)",
                             len(pending_items),
                             self._run_id,
-                            list(relinquished.keys()),
+                            list(pending),
                             self._scheduler.summarize_active_work(run_id=self._run_id),
                         )
                         pending_items.clear()
@@ -746,7 +776,7 @@ class SchedulerDrainCoordinator:
                         # completion if active work remains. Staged §E.5 loss
                         # records are discarded with the abandoned claim (the
                         # peer's re-drive re-stages them with its own disposition).
-                        self._pending_group_losses.clear()
+                        self._discard_claim_state(claimed)
                         exc.add_note("scheduler lease lost during row processing; in-flight token result was abandoned")
                         # A Tier-1 error the processing raised before the lease
                         # loss was found leaves the drain as itself, still
@@ -761,7 +791,7 @@ class SchedulerDrainCoordinator:
                         # either mutate the abandoned lease through the lenient
                         # N=0 disposition fence or mask this signal behind an
                         # AuditIntegrityError when another member remains.
-                        self._pending_group_losses.clear()
+                        self._discard_claim_state(claimed)
                         exc.add_note("worker membership lost during row processing; in-flight token result was abandoned")
                         # A Tier-1 error the processing raised before the loss
                         # was found leaves the drain as itself.
@@ -772,26 +802,48 @@ class SchedulerDrainCoordinator:
                         # completion reserve. This does not establish membership
                         # or generation loss and cannot authorize a disposition
                         # or a replay of the plugin's possible external effect.
-                        self._pending_group_losses.clear()
+                        self._discard_claim_state(claimed)
                         exc.add_note("scheduler lease completion refused; in-flight token result was abandoned")
+                        _raise_tier_1_error_in_chain(exc)
                         raise
                     except UnstartedWorkInterrupted:
                         self._preserve_unstarted_claim(claimed)
                         return results
+                    except StartedWorkHandedBack:
+                        # As after a process death, only what the claim
+                        # committed stands; what it staged goes with it.
+                        self._discard_claim_state(claimed)
+                        self._return_claim_undecided(claimed)
+                        return results
                     except Exception as processing_exc:
+                        # As after a process death, only what the claim committed
+                        # stands. A member's own loss committed with its outcome.
+                        # A staged loss whose group did not finish failing must
+                        # not reach the ledger as applied: resume would apply it
+                        # and then derive it a second time.
+                        self._discard_claim_state(claimed)
                         try:
                             self._scheduler.mark_failed(
                                 work_item_id=claimed.work_item_id,
                                 expected_lease_owner=claimed_lease_owner,
-                                group_losses=self.take_claim_group_losses(claimed),
+                                group_losses=(),
                                 member_token=self._member_token,
                             )
+                        except SchedulerLeaseLostError as exc:
+                            # The leader can rotate the claim between its final
+                            # heartbeat and failure bookkeeping. A verified
+                            # handoff cannot turn this into a failed audit write.
+                            self._discard_claim_state(claimed)
+                            _raise_tier_1_error_in_chain(exc)
+                            self._spans.mark_error(row_span, exc)
+                            return results
                         except (RunMembershipLostError, RunWorkerEvictedError) as evicted_exc:
                             # The membership fence refused the failure bookkeeping:
                             # this worker was evicted mid-processing, so the peer
                             # reap path owns the item now. Propagate the eviction
                             # signal (followers exit on it) instead of wrapping it
                             # as an audit-integrity crash.
+                            self._discard_claim_state(claimed)
                             evicted_exc.add_note(
                                 f"processing exception {type(processing_exc).__name__} was superseded by the eviction refusal"
                             )
@@ -810,119 +862,151 @@ class SchedulerDrainCoordinator:
                     self._active_claim_work_item_id = None
                     self._last_heartbeat_at = None
 
-                if result is not None and is_buffered_scheduler_result(result):
-                    for child_item in child_items:
-                        self.enqueue_work_item(child_item, pending_items)
-                    self._mark_claimed_scheduler_work_blocked(claimed, item, hold=self.live_barrier_hold(claimed.token_id))
-                    if _is_result_tuple(result):
-                        results.extend(result)
-                    else:
-                        results.append(result)
-                    # §E.2: ALWAYS take another iteration — the next iteration's
-                    # journal-first intake adopts the row just marked BLOCKED (and
-                    # fires any count/condition trigger it satisfies) before the
-                    # drain may exit.
-                    continue
-
-                if result is None and not child_items:
-                    # A barrier arrival (coalesce / row_union / collector, or a
-                    # follower's aggregation hold) was recorded by the processor;
-                    # anything else is a structural queue hold.
-                    self._mark_claimed_scheduler_work_blocked(
-                        claimed,
-                        item,
-                        hold=self._live_barrier_holds[claimed.token_id] if claimed.token_id in self._live_barrier_holds else None,
-                    )
-                    # §E.2: ALWAYS take another iteration (see the buffered arm).
-                    continue
-
-                if (sink_bound_result := scheduler_sink_bound_result_for_claimed_token(result, claimed.token_id)) is not None:
-                    row_payload_json = self._scheduler.serialize_row_payload(sink_bound_result.token.row_data)
-                    sink_name = require_scheduler_sink_name(sink_bound_result)
-                    outcome = require_scheduler_outcome(sink_bound_result).value
-                    path = sink_bound_result.path.value
-                    error_hash = scheduler_error_hash(sink_bound_result)
-                    error_message = scheduler_error_message(sink_bound_result)
-                    group_losses = self.take_claim_group_losses(claimed)
+                try:
+                    # A loss can release a sibling through complete_barrier.
+                    # Retain that published identity separately from the new
+                    # children that still need the parent's fenced disposition.
+                    barrier_arrival = result is None and not child_items
                     if child_items:
-                        _, scheduled_children = self._scheduler.mark_pending_sink_with_ready_children(
-                            work_item_id=claimed.work_item_id,
-                            emitted_ready=tuple(self._work_codec.ready_emission(child_item) for child_item in child_items),
-                            row_payload_json=row_payload_json,
-                            sink_name=sink_name,
-                            outcome=outcome,
-                            path=path,
-                            error_hash=error_hash,
-                            error_message=error_message,
-                            expected_lease_owner=claimed_lease_owner,
-                            group_losses=group_losses,
-                            member_token=self._member_token,
+                        unpublished: list[WorkItem] = []
+                        for child in child_items:
+                            if child.published_by_barrier:
+                                self.retain_barrier_child(child, pending_items)
+                            else:
+                                unpublished.append(child)
+                        child_items = unpublished
+
+                    if result is not None and is_buffered_scheduler_result(result):
+                        for child_item in child_items:
+                            self.enqueue_work_item(child_item, pending_items)
+                        self._mark_claimed_scheduler_work_blocked(claimed, item, hold=self.live_barrier_hold(claimed.token_id))
+                        # Count the acceptance only when the leader adopts the
+                        # durable arrival, just as it does for a peer's holds.
+                        # §E.2: ALWAYS take another iteration — the next iteration's
+                        # journal-first intake adopts the row just marked BLOCKED (and
+                        # fires any count/condition trigger it satisfies) before the
+                        # drain may exit.
+                        continue
+
+                    if barrier_arrival:
+                        # A barrier arrival (coalesce / row_union / collector, or a
+                        # follower's aggregation hold) was recorded by the processor;
+                        # anything else is a structural queue hold.
+                        self._mark_claimed_scheduler_work_blocked(
+                            claimed,
+                            item,
+                            hold=self._live_barrier_holds[claimed.token_id] if claimed.token_id in self._live_barrier_holds else None,
                         )
-                        self._retain_scheduled_children(child_items, scheduled_children, pending_items)
-                    else:
-                        self._scheduler.mark_pending_sink(
-                            work_item_id=claimed.work_item_id,
-                            row_payload_json=row_payload_json,
-                            sink_name=sink_name,
-                            outcome=outcome,
-                            path=path,
-                            error_hash=error_hash,
-                            error_message=error_message,
-                            expected_lease_owner=claimed_lease_owner,
-                            group_losses=group_losses,
-                            member_token=self._member_token,
-                        )
-                    if sink_bound_result.outcome is TerminalOutcome.FAILURE:
+                        # §E.2: ALWAYS take another iteration (see the buffered arm).
+                        continue
+
+                    fact = follower_result_fact(result, claimed) if self._mode is ProcessorMode.FOLLOWER else None
+                    if (sink_bound_result := scheduler_sink_bound_result_for_claimed_token(result, claimed.token_id)) is not None:
+                        row_payload_json = self._scheduler.serialize_row_payload(sink_bound_result.token.row_data)
+                        sink_name = require_scheduler_sink_name(sink_bound_result)
+                        outcome = require_scheduler_outcome(sink_bound_result).value
+                        path = sink_bound_result.path.value
+                        error_hash = scheduler_error_hash(sink_bound_result)
+                        error_message = scheduler_error_message(sink_bound_result)
+                        group_losses = self.take_claim_group_losses(claimed)
+                        if child_items:
+                            _, scheduled_children = self._scheduler.mark_pending_sink_with_ready_children(
+                                work_item_id=claimed.work_item_id,
+                                emitted_ready=tuple(self._work_codec.ready_emission(child_item) for child_item in child_items),
+                                row_payload_json=row_payload_json,
+                                sink_name=sink_name,
+                                outcome=outcome,
+                                path=path,
+                                error_hash=error_hash,
+                                error_message=error_message,
+                                pending_decision=sink_bound_result.pending_decision,
+                                expected_lease_owner=claimed_lease_owner,
+                                group_losses=group_losses,
+                                member_token=self._member_token,
+                            )
+                            self._retain_scheduled_children(child_items, scheduled_children, pending_items)
+                        else:
+                            self._scheduler.mark_pending_sink(
+                                work_item_id=claimed.work_item_id,
+                                row_payload_json=row_payload_json,
+                                sink_name=sink_name,
+                                outcome=outcome,
+                                path=path,
+                                error_hash=error_hash,
+                                error_message=error_message,
+                                pending_decision=sink_bound_result.pending_decision,
+                                expected_lease_owner=claimed_lease_owner,
+                                group_losses=group_losses,
+                                member_token=self._member_token,
+                            )
+                        if sink_bound_result.outcome is TerminalOutcome.FAILURE:
+                            self._spans.mark_error(row_span, RowResultError())
+                        result = with_scheduler_pending_sink_handoff(result, claimed.token_id)
+                    elif scheduler_result_failed_claimed_token(result, claimed.token_id):
+                        group_losses = self.take_claim_group_losses(claimed)
+                        if child_items:
+                            _, scheduled_children = self._scheduler.mark_failed_with_ready_children(
+                                follower_result=fact,
+                                work_item_id=claimed.work_item_id,
+                                emitted_ready=tuple(self._work_codec.ready_emission(child_item) for child_item in child_items),
+                                expected_lease_owner=claimed_lease_owner,
+                                group_losses=group_losses,
+                                member_token=self._member_token,
+                            )
+                            self._retain_scheduled_children(child_items, scheduled_children, pending_items)
+                        else:
+                            self._scheduler.mark_failed(
+                                follower_result=fact,
+                                work_item_id=claimed.work_item_id,
+                                expected_lease_owner=claimed_lease_owner,
+                                group_losses=group_losses,
+                                member_token=self._member_token,
+                            )
                         self._spans.mark_error(row_span, RowResultError())
-                    result = with_scheduler_pending_sink_handoff(result, claimed.token_id)
-                elif scheduler_result_failed_claimed_token(result, claimed.token_id):
-                    group_losses = self.take_claim_group_losses(claimed)
-                    if child_items:
-                        _, scheduled_children = self._scheduler.mark_failed_with_ready_children(
-                            work_item_id=claimed.work_item_id,
-                            emitted_ready=tuple(self._work_codec.ready_emission(child_item) for child_item in child_items),
-                            expected_lease_owner=claimed_lease_owner,
-                            group_losses=group_losses,
-                            member_token=self._member_token,
-                        )
-                        self._retain_scheduled_children(child_items, scheduled_children, pending_items)
                     else:
-                        self._scheduler.mark_failed(
-                            work_item_id=claimed.work_item_id,
-                            expected_lease_owner=claimed_lease_owner,
-                            group_losses=group_losses,
-                            member_token=self._member_token,
-                        )
-                    self._spans.mark_error(row_span, RowResultError())
-                else:
-                    group_losses = self.take_claim_group_losses(claimed)
-                    if child_items:
-                        _, scheduled_children = self._scheduler.mark_terminal_with_ready_children(
-                            work_item_id=claimed.work_item_id,
-                            emitted_ready=tuple(self._work_codec.ready_emission(child_item) for child_item in child_items),
-                            expected_lease_owner=claimed_lease_owner,
-                            group_losses=group_losses,
-                            member_token=self._member_token,
-                        )
-                        self._retain_scheduled_children(child_items, scheduled_children, pending_items)
-                    else:
-                        self._scheduler.mark_terminal(
-                            work_item_id=claimed.work_item_id,
-                            expected_lease_owner=claimed_lease_owner,
-                            group_losses=group_losses,
-                            member_token=self._member_token,
-                        )
+                        group_losses = self.take_claim_group_losses(claimed)
+                        if child_items:
+                            _, scheduled_children = self._scheduler.mark_terminal_with_ready_children(
+                                follower_result=fact,
+                                work_item_id=claimed.work_item_id,
+                                emitted_ready=tuple(self._work_codec.ready_emission(child_item) for child_item in child_items),
+                                expected_lease_owner=claimed_lease_owner,
+                                group_losses=group_losses,
+                                member_token=self._member_token,
+                            )
+                            self._retain_scheduled_children(child_items, scheduled_children, pending_items)
+                        else:
+                            self._scheduler.mark_terminal(
+                                follower_result=fact,
+                                work_item_id=claimed.work_item_id,
+                                expected_lease_owner=claimed_lease_owner,
+                                group_losses=group_losses,
+                                member_token=self._member_token,
+                            )
 
-                if result is not None:
-                    if _is_result_tuple(result):
-                        results.extend(result)
-                    else:
-                        results.append(result)
+                    if result is not None:
+                        if _is_result_tuple(result):
+                            results.extend(result)
+                        else:
+                            results.append(result)
+                except SchedulerLeaseLostError as exc:
+                    # The disposition writer verified the leader's recovery
+                    # event after rollback. The replacement owns this result.
+                    self._discard_claim_state(claimed)
+                    _raise_tier_1_error_in_chain(exc)
+                    self._spans.mark_error(row_span, exc)
+                    return results
 
-            if not recover_pending_sinks and not pending_items:
+            if not recover_pending_sinks and not drain_all_ready and not pending_items:
                 break
 
         return results
+
+    def _discard_claim_state(self, claimed: TokenWorkItem) -> None:
+        """The replacement reconstructs its own losses and barrier arrival."""
+        self._pending_group_losses.clear()
+        if claimed.token_id in self._live_barrier_holds:
+            del self._live_barrier_holds[claimed.token_id]
 
     def _claim_ready(self, permit: AdmissionPermit) -> TokenWorkItem | None:
         permit.consume()
@@ -947,12 +1031,25 @@ class SchedulerDrainCoordinator:
         """
         if self._pending_group_losses:
             raise OrchestrationInvariantError("An unstarted scheduler claim cannot carry staged group losses")
-        self._scheduler.mark_failed(
-            work_item_id=claimed.work_item_id,
-            expected_lease_owner=self._claimed_scheduler_lease_owner(claimed),
-            group_losses=(),
-            member_token=self._member_token,
-        )
+        self._return_claim_undecided(claimed)
+
+    def _return_claim_undecided(self, claimed: TokenWorkItem) -> None:
+        """Mark a claim FAILED without a token outcome, and record that the stop prevented its work.
+
+        Resume requeues such an item and drives it again from the first node
+        of its stretch, under attempt numbers above all that were used.
+        """
+        try:
+            self._scheduler.mark_failed(
+                work_item_id=claimed.work_item_id,
+                expected_lease_owner=self._claimed_scheduler_lease_owner(claimed),
+                group_losses=(),
+                member_token=self._member_token,
+            )
+        except SchedulerLeaseLostError as exc:
+            # A verified rotation already left the replacement READY.
+            self._discard_claim_state(claimed)
+            _raise_tier_1_error_in_chain(exc)
         self._work_prevented.record()
 
     def _drain_preexisting_pending_sinks(self, results: list[RowResult]) -> None:
@@ -964,13 +1061,25 @@ class SchedulerDrainCoordinator:
         terminalization happens later via the sink-write callback
         (``mark_sink_bound_scheduler_terminal``).
 
-        ``recover_expired_leases`` is run on every iteration so that a prior
-        worker's expired sink-bound lease (recovered as PENDING_SINK by
-        scheduler_repository.recover_expired_leases) is picked up in the same
-        drain pass. Iteration is bounded by ``MAX_WORK_QUEUE_ITERATIONS``
-        because real fault-injected runs can produce hundreds of stranded
-        pending-sinks; the cap prevents an unbounded loop if some other code
-        path keeps recreating PENDING_SINK rows behind us.
+        ``recover_expired_leases`` runs before the first claim, then at most
+        every ``PENDING_SINK_SWEEP_SECONDS``, and once more when no row is left
+        and one was claimed or repaired since the last sweep. So a prior worker's
+        sink-bound lease that expires up to the last of them is recovered as PENDING_SINK and
+        picked up in the same drain pass, whatever ends the run afterwards.
+        A sweep visits every expired lease of this worker, and in a pass longer
+        than a lease those are most of the rows it has claimed, so a sweep per
+        claim would cost the square of their number.
+        Every claim checks this worker's leadership itself.
+        Any number of stranded pending sinks is recovered. The
+        progress guard ends the loop only if the number left does not go down,
+        as when some other code path keeps recreating PENDING_SINK rows behind us.
+
+        The repair of rows whose token already has a terminal outcome reads
+        every waiting row, so it runs until it finds none and again only after
+        a sweep returned expired work. Nothing else can add such a row here:
+        this leader records the outcomes of waiting rows, after this loop, and
+        a deposed leader's sink write is fenced. A dead worker's lease can
+        expire while the loop runs, with the outcome recorded and the row not.
 
         Only the resume entry point (``drain_scheduled_work``) calls into this
         path. Inside the main claim_ready loop, PENDING_SINK rows produced by
@@ -978,31 +1087,53 @@ class SchedulerDrainCoordinator:
         ``drain_claims`` docstring.
         """
         coordination_token = self._require_coordination_token()
-        iterations = 0
+        guard = _DrainProgressGuard(
+            self._scheduler,
+            run_id=self._run_id,
+            caller_owner=self._scheduler_lease_owner,
+            message="Pending-sink recovery exceeded {limit} iterations and its remaining work is not going down. "
+            "Possible infinite loop in PENDING_SINK recovery.",
+        )
+        repair_due = True
+        next_sweep = self._clock.monotonic()
+        found_since_sweep = no_row_left = False
         while True:
-            iterations += 1
-            if iterations > MAX_WORK_QUEUE_ITERATIONS:
-                raise RuntimeError(
-                    f"Pending-sink recovery exceeded {MAX_WORK_QUEUE_ITERATIONS} iterations. "
-                    "Possible infinite loop in PENDING_SINK recovery."
-                )
+            guard.next_iteration()
 
-            self._scheduler.recover_expired_leases(
-                coordination_token=coordination_token,
-            )
-            repaired = self._scheduler.terminalize_pending_sinks_with_terminal_outcomes(
-                caller_owner=self._scheduler_lease_owner,
-                coordination_token=coordination_token,
-            )
-            if repaired:
-                continue
+            if no_row_left or self._clock.monotonic() >= next_sweep:
+                if self._scheduler.recover_expired_leases(
+                    coordination_token=coordination_token,
+                    stall_budget_seconds=self._item_stall_seconds,
+                ):
+                    repair_due = True
+                elif no_row_left:
+                    return
+                next_sweep = self._clock.monotonic() + PENDING_SINK_SWEEP_SECONDS
+                found_since_sweep = no_row_left = False
+            if repair_due:
+                repaired = self._scheduler.terminalize_pending_sinks_with_terminal_outcomes(
+                    caller_owner=self._scheduler_lease_owner,
+                    coordination_token=coordination_token,
+                    sink_ids=self._sink_ids,
+                    edge_ids=self._edge_ids,
+                )
+                if repaired:
+                    found_since_sweep = True
+                    continue
+                repair_due = False
             pending_sink = self._scheduler.claim_pending_sink(
                 coordination_token=coordination_token,
                 lease_owner=self._scheduler_lease_owner,
                 lease_seconds=self._scheduler_lease_seconds,
+                sink_ids=self._sink_ids,
+                edge_ids=self._edge_ids,
             )
             if pending_sink is None:
-                return
+                if not found_since_sweep:
+                    return
+                no_row_left = True
+                continue
+            found_since_sweep = True
             results.append(self.row_result_from_pending_sink(pending_sink))
 
     def claim_attempt_offset(self, claimed: TokenWorkItem, token: TokenInfo) -> int:
@@ -1019,6 +1150,13 @@ class SchedulerDrainCoordinator:
         ``UNIQUE(token_id, step_index, attempt)``, raises Tier-1 and strands the
         token with no outcome.
 
+        **A later claim of the token starts above everything it recorded.**
+        The same holds for the first claim of a later work item of that token
+        (``claimed.earlier_claim_lost``): a claim that did not finish may have
+        taken another route and written at the steps this item runs, and the
+        token reaches them again behind a hold. Whoever reads the highest
+        attempt at a step as the last claim's relies on this order.
+
         **Token scope, not step scope.** One claim runs the token through
         every node up to its next hand-off, and the lost claim may have written
         at several of them. A single base for the whole re-drive is collision
@@ -1034,9 +1172,13 @@ class SchedulerDrainCoordinator:
         ``resume_attempt_offset = recorded max + 1``, so the recorded maximum
         is compared against the TOTAL base and only the shortfall is added
         here; a token restored with nothing written since keeps the plain
-        rotation offset. A first claim (``claimed.attempt == 1``) has nothing to
-        rise above: the token's attempts at earlier nodes (the source's
-        attempt 0 among them) are at other steps.
+        rotation offset. A first claim (``claimed.attempt == 1``) of a token
+        none of whose work items was claimed twice has nothing to rise above:
+        the token's attempts at earlier nodes (the source's attempt 0 among
+        them) are at other steps. It reads nothing.
+
+        Each node_state names the base of its claim (``claim_first_attempt``),
+        so a reader tells a row taken up again from a retried one.
 
         Reclaim provenance needs no resume checkpoint: the rotation is
         already recorded by the ``recover_expired_lease`` scheduler event, or
@@ -1044,7 +1186,7 @@ class SchedulerDrainCoordinator:
         token has no outcome (a claim that died on an exception) to READY.
         """
         rotation_offset = max(claimed.attempt - 1, 0)
-        if claimed.attempt <= 1:
+        if claimed.attempt <= 1 and not claimed.earlier_claim_lost:
             return rotation_offset
         recorded = self._barrier_restore_reads.get_max_node_state_attempts(self._run_id, [claimed.token_id])
         if claimed.token_id not in recorded:
@@ -1092,13 +1234,14 @@ class SchedulerDrainCoordinator:
             resume_attempt_offset=attempt_offset,
             resume_checkpoint_id=self._resume_checkpoint_id if attempt_offset > 0 else None,
         )
-        is_on_error_routed = scheduled.pending_path == TerminalPath.ON_ERROR_ROUTED.value
+        path = TerminalPath(scheduled.pending_path)
+        is_on_error_routed = path is TerminalPath.ON_ERROR_ROUTED
         # Error-carrying handoffs: a routed transform failure and a source
         # quarantine. Both were parked with the error hash the audit recorded
         # when the failure happened, and both replay THAT hash — never a
         # recomputed one (archived issue elspeth-d74d19f901). A source
         # quarantine carries no FailureInfo, live or replayed.
-        carries_error = is_on_error_routed or scheduled.pending_path == TerminalPath.QUARANTINED_AT_SOURCE.value
+        carries_error = is_on_error_routed or path is TerminalPath.QUARANTINED_AT_SOURCE
         if carries_error and not scheduled.pending_error_hash:
             # The parking writers always persist the originating error hash
             # for these paths, so its absence is audit corruption.
@@ -1106,18 +1249,27 @@ class SchedulerDrainCoordinator:
                 f"Scheduler pending sink work_item_id={scheduled.work_item_id!r} is {scheduled.pending_path} but carries no "
                 "pending_error_hash; the replayed outcome cannot preserve the originally-audited error hash."
             )
+        decision = scheduled.pending_decision
+        failure = None
+        if is_on_error_routed:
+            if scheduled.pending_error_message is None or decision is None:
+                raise AuditIntegrityError("Missing error decision on pending sink re-drive")
+            if decision.kind in (PendingDecisionKind.TRANSFORM_ERROR, PendingDecisionKind.TRANSFORM_EXCEPTION, PendingDecisionKind.BATCH):
+                failure = FailureInfo.from_resumed_recorded(restore_recorded_reason(scheduled.pending_error_message))
+            else:
+                failure = FailureInfo(exception_type="ResumedPendingSink", message=scheduled.pending_error_message)
         return RowResult(
             token=token,
             final_data=token.row_data,
             outcome=TerminalOutcome(scheduled.pending_outcome),
-            path=TerminalPath(scheduled.pending_path),
+            path=path,
             sink_name=scheduled.pending_sink_name,
-            error=FailureInfo(exception_type="ResumedPendingSink", message=scheduled.pending_error_message or "")
-            if is_on_error_routed
-            else None,
+            error=failure,
+            pending_decision=decision,
             scheduler_pending_sink=True,
             authoritative_error_hash=scheduled.pending_error_hash if carries_error else None,
-            join_group_id=scheduled.join_group_id,
+            # A merged token keeps its merge identity even if a later node chose the sink.
+            join_group_id=scheduled.join_group_id if path is TerminalPath.COALESCED else None,
         )
 
     # ─────────────────────────────────────────────────────────────────────────
@@ -1237,7 +1389,8 @@ class SchedulerDrainCoordinator:
     def heartbeat_active_claim(self) -> None:
         """Refresh the active scheduler lease if heartbeat interval has elapsed.
 
-        Called (via the processor's ``_heartbeat_active_claim`` delegate) from
+        Also called while this worker waits for the local rate limiter or for
+        the next attempt. Called (via the processor's ``_heartbeat_active_claim`` delegate) from
         ``_process_single_token`` on every node-iteration boundary and by the
         drain immediately after traversal returns or raises (ADR-026 RC6
         multi-worker, archived issue elspeth-ddde8144b6 and elspeth-51a4b5c771).
@@ -1264,7 +1417,8 @@ class SchedulerDrainCoordinator:
 
         **Single-plugin-call limitation.** This heartbeat fires *between* and
         *after* plugin calls, not *during* a single synchronous call. If one
-        call exceeds ``scheduler_lease_seconds`` plus the hard stall budget,
+        call exceeds ``scheduler_lease_seconds`` plus the stall budget, which
+        covers the longest call the transforms state (``item_stall_seconds``),
         a leader may rotate the attempt while it is in flight. The post-call
         heartbeat then observes lease loss and abandons the old result or
         failure before any stale scheduler disposition. It cannot roll back an
@@ -1305,6 +1459,20 @@ class SchedulerDrainCoordinator:
     # ─────────────────────────────────────────────────────────────────────────
     # READY work-item persistence
     # ─────────────────────────────────────────────────────────────────────────
+
+    def retain_barrier_child(self, item: WorkItem, pending_items: dict[str, WorkItem]) -> None:
+        """Keep the payload for the precise work ID published by complete_barrier.
+
+        A peer can already have advanced the committed READY row. Re-enqueue
+        would compare its current payload to the earlier emission. A local
+        claim takes this payload by ID. Otherwise the normal handoff check
+        must prove the peer's disposition for the same ID.
+        """
+        node = self._work_codec.resolve_node_cursor(item.current_node_id)
+        published = work_item_id(self._run_id, item.token.token_id, node, BARRIER_EMISSION_ATTEMPT)
+        if published in pending_items:
+            raise OrchestrationInvariantError(f"Duplicate barrier continuation for work_item_id={published!r}.")
+        pending_items[published] = item
 
     def _retain_scheduled_children(
         self,

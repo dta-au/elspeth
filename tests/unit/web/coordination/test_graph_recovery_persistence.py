@@ -1,21 +1,23 @@
 """Transactional recovery proofs with real session storage and no providers."""
 
+import json
 from dataclasses import replace
 from unittest.mock import patch
-from uuid import UUID, uuid4
+from uuid import UUID, uuid4, uuid5
 
 import pytest
-from sqlalchemy import func, select, text, update
+from sqlalchemy import JSON, Text, func, select, text, update
 from tests.fixtures import composer_operation_store
 from tests.fixtures.resource_identity import PARK_UUID_SPELLINGS, case_bearing_uuid, park_uuid_spelling
 from tests.unit.web.coordination.test_composer_operation_authority import response, start
 
 from elspeth.web.composer.graph_recovery import GraphRecoveryIntent
-from elspeth.web.composer.state import PipelineMetadata
+from elspeth.web.composer.state import CompositionRestoreError, NodeSpec, PipelineMetadata
 from elspeth.web.sessions.composer_operations import ComposerOperationAssistantWrite
-from elspeth.web.sessions.graph_recovery import checkpoint_data, empty_recovery_state
+from elspeth.web.sessions.converters import state_from_record
+from elspeth.web.sessions.graph_recovery import checkpoint_data, empty_recovery_state, read_editable_checkpoint
 from elspeth.web.sessions.models import chat_messages_table, composition_graph_parks_table, composition_states_table
-from elspeth.web.sessions.protocol import StaleComposeStateError
+from elspeth.web.sessions.protocol import StaleComposeStateError, StoredGraphIntegrityError
 from elspeth.web.sessions.schemas import SendMessageRequest
 
 operation_store = composer_operation_store.operation_store
@@ -118,10 +120,132 @@ async def test_park_preserves_current_unpersisted_candidate(operation_store):
     assert saved is not None and saved.metadata_["name"] == "Named draft"
 
 
+def _checkpoint_history(engine):
+    # Read SQLite's actual serialized columns to catch in-place rewrites.
+    with engine.connect() as conn:
+        return conn.execute(text("SELECT * FROM composition_states ORDER BY version")).all()
+
+
 @pytest.mark.asyncio
-async def test_malformed_head_admitted_before_json_decode_and_recovered(operation_store):
+@pytest.mark.parametrize("case", ["equal", "changed", "absent", "empty", "ineligible"])
+async def test_park_settles_exact_checkpoint_and_receipt(operation_store, case):
+    engine, repository, authority, service, sid = operation_store
+    node = NodeSpec(
+        id="draft",
+        node_type="transform",
+        plugin="llm",
+        input="unfinished_input",
+        on_success=None,
+        on_error=None,
+        options={},
+        condition=None,
+        routes=None,
+        fork_to=None,
+        branches=None,
+        policy=None,
+        merge=None,
+    )
+    draft = replace(empty_recovery_state(), nodes=(node,), metadata=PipelineMetadata(name="Original draft"))
+    previous_id = None
+    if case != "empty":
+        first, _ = await begin(operation_store)
+        saved = await service.save_composition_state(
+            sid, checkpoint_data(draft), provenance="tool_call", session_operation_context=first.session_operation_context
+        )
+        assert (await finish(operation_store, first, None)).status == "completed"
+        repository.release(first.session_operation_context)
+        previous_id = saved.id
+
+    running, admission = await begin(operation_store, previous_id)
+    before = _checkpoint_history(engine)
+    assert len(before) == (0 if case == "empty" else 1)
+    candidate = None
+    if case == "equal":
+        candidate = replace(draft)
+    elif case == "changed":
+        candidate = replace(draft, nodes=(replace(node, input="another_input"),))
+    elif case == "ineligible":
+        candidate = replace(draft, nodes=(node, node))
+
+    settlement = await service.prepare_graph_recovery(
+        sid,
+        context=admission.context,
+        intent=GraphRecoveryIntent("park", "Let's discuss.", None, "park-candidate"),
+        session_operation_context=running.session_operation_context,
+        candidate_state=candidate,
+    )
+    assert settlement.expected_state_id == previous_id
+    assert settlement.expected_version == len(before)
+    assert _checkpoint_history(engine) == before
+    with engine.connect() as conn:
+        assert conn.execute(select(composition_graph_parks_table)).first() is None
+
+    terminal = await finish(operation_store, running, settlement)
+    assert terminal.status == "completed"
+    assert authority.get(session_id=sid, operation_id=running.claim.operation_id) == terminal
+    response_body = json.loads(terminal.result_json)
+    notice = response_body["recovery_notice"]
+    assert notice["id"] == str(settlement.receipt_id)
+    assert notice["operation_id"] == running.claim.operation_id
+    with engine.connect() as conn:
+        messages = chat_messages_table.c
+        receipt = conn.execute(select(chat_messages_table).where(messages.id == notice["id"])).one()
+        assistant = conn.execute(select(chat_messages_table).where(messages.id == response_body["message"]["id"])).one()
+        audit_id = str(uuid5(settlement.receipt_id, "audit"))
+        audit = conn.execute(select(chat_messages_table).where(messages.id == audit_id)).one()
+        parks = conn.execute(select(composition_graph_parks_table)).all()
+    assert receipt.role == "system" and receipt.content == notice["content"]
+    assert notice["composition_state_id"] == receipt.composition_state_id
+    assert audit.role == "audit"
+    evidence = json.loads(audit.content)
+    assert evidence["action"] == "park"
+    after = _checkpoint_history(engine)
+    assert after[: len(before)] == before
+    current = await service.get_current_state(sid)
+    assert current is not None
+
+    if case == "ineligible":
+        assert settlement.failure_reason == evidence["failure_reason"] == "target_unavailable"
+        assert settlement.park_id is settlement.state_id is None
+        assert evidence["park_id"] is evidence["state_id"] is None
+        assert not parks and after == before
+        assert current.id == previous_id and current.version == 1
+        assert receipt.composition_state_id == audit.composition_state_id == str(previous_id)
+        assert assistant.composition_state_id is None
+        return
+
+    assert settlement.failure_reason is evidence["failure_reason"] is None
+    assert settlement.empty_fallback is (case == "empty")
+    assert settlement.target_state_id == previous_id
+    assert settlement.park_id is not None
+    (park,) = parks
+    assert park.session_id == str(sid)
+    assert park.operation_id == running.session_operation_context.fence.operation_id
+    assert park.id == evidence["park_id"] == str(settlement.park_id)
+    assert park.id in notice["content"]
+    assert current.id == settlement.state_id
+    assert park.state_id == evidence["state_id"] == str(current.id)
+    assert receipt.composition_state_id == audit.composition_state_id == assistant.composition_state_id == park.state_id
+    assert current.version == len(after) == (2 if case == "changed" else 1)
+    if case in ("equal", "absent"):
+        assert current.id == previous_id and after == before
+    else:
+        assert current.id != previous_id and current.derived_from_state_id == previous_id
+        assert after[-1].provenance == "graph_recovery"
+    expected = draft
+    if case == "empty":
+        expected = empty_recovery_state()
+    elif case == "changed":
+        expected = candidate
+    assert json.loads(after[-1].nodes)["data"] == expected.to_dict()["nodes"]
+    with engine.connect() as conn:
+        assert checkpoint_data(read_editable_checkpoint(conn, sid, current.id)) == checkpoint_data(expected)
+
+
+@pytest.mark.asyncio
+async def test_malformed_head_stops_admission_without_changing_stored_bytes(operation_store):
     engine, _repo, _authority, service, sid = operation_store
-    running, admission = await begin(operation_store)
+    running, _admission = await begin(operation_store)
     saved = await service.save_composition_state(
         sid,
         checkpoint_data(empty_recovery_state()),
@@ -131,22 +255,14 @@ async def test_malformed_head_admitted_before_json_decode_and_recovered(operatio
     with engine.begin() as conn:
         # JSON storage corruption must be caught at result decoding itself.
         conn.execute(text("UPDATE composition_states SET nodes = 'not-json' WHERE id = :id"), {"id": str(saved.id)})
-    broken = await service.load_graph_recovery_context(
-        sid,
-        turn_start_state_id=saved.id,
-        session_operation_context=running.session_operation_context,
-    )
-    assert broken.context.malformed_head and broken.record is None
-    settlement = await service.prepare_graph_recovery(
-        sid,
-        context=admission.context,
-        intent=GraphRecoveryIntent("reset_to_safe_checkpoint", "Let's recover.", None, "recover-3"),
-        session_operation_context=running.session_operation_context,
-    )
-    assert settlement.empty_fallback
-    await finish(operation_store, running, settlement)
+    with pytest.raises(StoredGraphIntegrityError) as refused:
+        await service.load_graph_recovery_context(
+            sid, turn_start_state_id=saved.id, session_operation_context=running.session_operation_context
+        )
+    assert isinstance(refused.value.__cause__, ValueError)
+    assert (await service.get_composition_head(sid)).state_id == saved.id
     with engine.connect() as conn:
-        assert conn.execute(select(func.count()).select_from(composition_states_table)).scalar_one() == 2
+        assert conn.execute(select(func.count()).select_from(composition_states_table)).scalar_one() == 1
         assert conn.execute(text("SELECT nodes FROM composition_states WHERE id = :id"), {"id": str(saved.id)}).scalar_one() == "not-json"
 
 
@@ -237,31 +353,70 @@ async def test_terminal_response_failure_rolls_back_graph_and_receipts(operation
 
 
 @pytest.mark.asyncio
-async def test_safe_checkpoint_skips_lossy_unknown_graph_fields(operation_store):
+@pytest.mark.parametrize(
+    ("node_fields", "restore_error"),
+    [
+        pytest.param(None, "metadata contains undeclared fields", id="undeclared-metadata"),
+        pytest.param({"node_type": "not_a_node"}, "node.node_type must be a known composer node kind", id="unknown-node-kind"),
+        pytest.param({"input": 47}, "node.input must be text", id="nontext-input"),
+        pytest.param({"expected_output_count": True}, "node.expected_output_count must be an integer", id="boolean-count"),
+    ],
+)
+async def test_safe_checkpoint_skips_unreadable_draft_without_rewriting_it(operation_store, node_fields, restore_error):
     from elspeth.web.sessions.state_envelope import envelope_state_column
 
     engine, _repo, _authority, service, sid = operation_store
     running, admission = await begin(operation_store)
+    draft = replace(
+        empty_recovery_state(),
+        nodes=(
+            NodeSpec(
+                id="draft",
+                node_type="transform",
+                plugin="llm",
+                input="unfinished_input",
+                on_success=None,
+                on_error=None,
+                options={},
+                condition=None,
+                routes=None,
+                fork_to=None,
+                branches=None,
+                policy=None,
+                merge=None,
+            ),
+        ),
+    )
+    data = checkpoint_data(draft)
     good = await service.save_composition_state(
         sid,
-        checkpoint_data(empty_recovery_state()),
+        data,
         provenance="tool_call",
         session_operation_context=running.session_operation_context,
     )
     bad = await service.save_composition_state(
         sid,
-        checkpoint_data(empty_recovery_state()),
+        data,
         provenance="tool_call",
         session_operation_context=running.session_operation_context,
     )
+    table = composition_states_table
+    # Compare every stored field and retain the serialized form of the JSON columns.
+    raw_checkpoint = select(*(column.cast(Text) if isinstance(column.type, JSON) else column for column in table.c)).where(
+        table.c.id == str(bad.id)
+    )
+    payload = draft.to_dict()
+    corruption = (
+        {"metadata_": envelope_state_column(payload["metadata"] | {"hidden": "must not disappear"})}
+        if node_fields is None
+        else {"nodes": envelope_state_column([payload["nodes"][0] | node_fields])}
+    )
     with engine.begin() as conn:
-        conn.execute(
-            update(composition_states_table)
-            .where(composition_states_table.c.id == str(bad.id))
-            .values(
-                metadata_=envelope_state_column({"name": "Untitled Pipeline", "description": "", "hidden": "must not disappear"}),
-            )
-        )
+        conn.execute(update(table).where(table.c.id == str(bad.id)).values(**corruption))
+        original_row = conn.execute(raw_checkpoint).one()
+        with pytest.raises(CompositionRestoreError) as exc:
+            read_editable_checkpoint(conn, sid, bad.id)
+        assert str(exc.value) == restore_error
     settlement = await service.prepare_graph_recovery(
         sid,
         context=admission.context,
@@ -273,10 +428,13 @@ async def test_safe_checkpoint_skips_lossy_unknown_graph_fields(operation_store)
     restored = await service.get_current_state(sid)
     assert restored is not None and restored.version == 3 and not restored.is_valid
     assert restored.composer_meta is None and restored.derived_from_state_id == good.id
+    assert state_from_record(restored).to_dict() == payload | {"version": 3}
+    with engine.connect() as conn:
+        assert conn.execute(raw_checkpoint).one() == original_row
 
 
 @pytest.mark.asyncio
-async def test_malformed_gate_metadata_is_quarantined(operation_store):
+async def test_malformed_gate_metadata_stops_admission_without_rewriting_the_checkpoint(operation_store):
     engine, _repo, _authority, service, sid = operation_store
     running, _admission = await begin(operation_store)
     saved = await service.save_composition_state(
@@ -289,21 +447,13 @@ async def test_malformed_gate_metadata_is_quarantined(operation_store):
         conn.execute(
             update(composition_states_table).where(composition_states_table.c.id == str(saved.id)).values(composer_meta={"_version": 999})
         )
-    admission = await service.load_graph_recovery_context(
-        sid,
-        turn_start_state_id=saved.id,
-        session_operation_context=running.session_operation_context,
-    )
-    assert admission.context.malformed_head and admission.record is None
-    settlement = await service.prepare_graph_recovery(
-        sid,
-        context=admission.context,
-        intent=GraphRecoveryIntent("reset_to_safe_checkpoint", "Let's discuss.", None, "recover-7"),
-        session_operation_context=running.session_operation_context,
-    )
-    assert settlement.target_state_id == saved.id and settlement.malformed_head
-    terminal = await finish(operation_store, running, settlement)
-    assert "historical row was preserved" in terminal.result_json
+    with pytest.raises(StoredGraphIntegrityError):
+        await service.load_graph_recovery_context(
+            sid, turn_start_state_id=saved.id, session_operation_context=running.session_operation_context
+        )
+    assert (await service.get_composition_head(sid)).state_id == saved.id
+    with engine.connect() as conn:
+        assert conn.execute(select(composition_states_table.c.composer_meta)).scalar_one() == {"_version": 999}
 
 
 @pytest.mark.asyncio

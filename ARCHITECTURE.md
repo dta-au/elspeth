@@ -57,6 +57,15 @@ executor. The exact enforced import rules and known exceptions live in
 [ADR-006](docs/architecture/adr/006-layer-dependency-remediation.md) and the
 [contributor gates](CONTRIBUTING.md#whole-tree-gates-and-conventions-you-will-hit).
 
+The public `elspeth.engine` and `elspeth.engine.orchestrator` package
+exports, the `orchestrator.core` façade and its `orchestrator.run_modes`
+adapter form an application composition boundary. A Python caller can pass
+plugin instances directly to the façade. For replay and verify, the adapter
+binds those instances to reviewed plugin classes and takes a private snapshot
+of the settings. The lower lifecycle and context services check the issued
+inputs before starting work. They import their policy from
+`orchestrator.run_mode_policy` and remain in the engine layer.
+
 ## Pipeline path
 
 1. A YAML file or persisted Composer state supplies an authored pipeline.

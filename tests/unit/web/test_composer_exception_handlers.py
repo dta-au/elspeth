@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import errno
 import json
 import uuid
@@ -25,6 +26,8 @@ from elspeth.web.config import WebSettings
 from elspeth.web.coordination.contracts import FenceLossReason, SessionOperationFenceLost
 from elspeth.web.coordination.repository import SessionOperationConflictError
 from elspeth.web.credential_guard import CredentialMaterialRefused
+from elspeth.web.execution_lease_cleanup import ExecutionLeaseReleaseRegistry
+from elspeth.web.interpretation_state import EarlierReleaseStoredDataError, UnregisteredStoredDecisionReviewError
 from elspeth.web.middleware.request_id import MAX_REQUEST_ID_LENGTH
 from elspeth.web.preferences.service import CorruptPreferencesError
 from elspeth.web.required_executor import RequiredGenerationUnavailable
@@ -127,9 +130,10 @@ def test_create_app_wires_existing_session_service_into_composer(tmp_path: Path)
 async def test_audit_integrity_error_handler_returns_degraded_body_without_failed_turn(tmp_path: Path) -> None:
     app = create_app(_settings(tmp_path))
     handler = app.exception_handlers[AuditIntegrityError]
+    canary = "sample hatch integrity detail 719"
 
     with capture_logs() as logs:
-        response = await handler(_audit_request("req-no-ft-1"), AuditIntegrityError("outside compose loop"))
+        response = await handler(_audit_request("req-no-ft-1"), AuditIntegrityError(canary))
 
     assert isinstance(response, JSONResponse)
     assert response.status_code == 500
@@ -140,12 +144,13 @@ async def test_audit_integrity_error_handler_returns_degraded_body_without_faile
     assert body["diagnostic"] == "no_failed_turn_metadata"
     assert body["reason"] == "originated outside compose-loop annotation scope"
     assert "failed_turn" not in body
+    assert canary not in response.body.decode()
     events = [log for log in logs if log["event"] == "http_audit_integrity_error"]
     assert len(events) == 1
     event = events[0]
     assert event["request_id"] == "req-no-ft-1"
     assert event["exc_class"] == "AuditIntegrityError"
-    assert event["message"] == "outside compose loop"
+    assert event["message"] == canary
     assert event["failed_turn_present"] is False
 
 
@@ -688,9 +693,23 @@ async def test_every_composer_error_envelope_carries_a_request_id(tmp_path: Path
     ]
     # Every registered handler that can render an ``error_type`` body is
     # covered; if a new one is registered, this assertion names it.
-    excluded = (StarletteHTTPException, RequestValidationError, WebSocketRequestValidationError, *_NONLEAKING_HANDLERS)
+    # The earlier-release review refusal renders through the ``HTTPException``
+    # boundary (the injector), so its request id sits inside the nested
+    # ``detail`` like every boundary envelope; it is pinned positively below.
+    excluded = (
+        StarletteHTTPException,
+        RequestValidationError,
+        WebSocketRequestValidationError,
+        EarlierReleaseStoredDataError,
+        *_NONLEAKING_HANDLERS,
+    )
     structured = {key for key in app.exception_handlers if isinstance(key, type) and issubclass(key, Exception) and key not in excluded}
     assert structured == {case[0] for case in cases} | set(_ISSUED_CARRIER_HANDLERS)
+
+    earlier_release = await app.exception_handlers[EarlierReleaseStoredDataError](
+        _audit_request("req-invariant-1"), UnregisteredStoredDecisionReviewError(component_id="node", user_term="term")
+    )
+    assert json.loads(earlier_release.body)["detail"]["request_id"] == "req-invariant-1"
 
     for exc_type, exc in cases:
         request = _audit_request("req-invariant-1")
@@ -724,6 +743,12 @@ async def test_the_nonleaking_session_operation_handlers_render_fixed_parity_bod
     appear: either would be a key the ordinary response lacks.
     """
     app = create_app(_settings(tmp_path))
+    # The lifespan gives the application its registry, which the conflict handler reads.
+    app.state.execution_lease_release_registry = ExecutionLeaseReleaseRegistry(
+        owner=app.state.application_finalizer_owner,
+        recovery=app.state.process_recovery,
+        loop=asyncio.get_running_loop(),
+    )
     http_boundary = app.exception_handlers[StarletteHTTPException]
     parity: list[tuple[type[Exception], Exception, int, str]] = [
         (SessionOperationFenceLost, SessionOperationFenceLost(FenceLossReason.TOKEN_MISMATCH), 404, "Session not found"),
@@ -732,7 +757,9 @@ async def test_the_nonleaking_session_operation_handlers_render_fixed_parity_bod
     assert tuple(case[0] for case in parity) == _NONLEAKING_HANDLERS
 
     for exc_type, exc, status_code, detail in parity:
-        response = await app.exception_handlers[exc_type](_audit_request("req-nonleaking-1"), exc)
+        request = _audit_request("req-nonleaking-1")
+        request.scope["app"] = app
+        response = await app.exception_handlers[exc_type](request, exc)
         ordinary = await http_boundary(_audit_request("req-nonleaking-2"), HTTPException(status_code=status_code, detail=detail))
 
         assert isinstance(response, JSONResponse), exc_type.__name__

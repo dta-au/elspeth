@@ -6,9 +6,11 @@ import type {
   CompositionState,
   InlineSourceSummary,
 } from "@/types/api";
-import { Button } from "@/components/ui";
+import { Button, Icon } from "@/components/ui";
 import { isComposePermanentRefusal, isComposeRefreshOnlyFailureCode } from "@/config/composer";
+import { isMessageTooLong } from "@/lib/messageLength";
 import { MarkdownRenderer } from "./MarkdownRenderer";
+import { MessageLengthNotice } from "./MessageLengthNotice";
 import { ToolCallCard } from "./ToolCallCard";
 import { InlineSourceCreatedTurn } from "./InlineSourceCreatedTurn";
 import { PENDING_REVIEW_NOTICE } from "./pendingReviewNotice";
@@ -17,6 +19,7 @@ import { PENDING_REVIEW_NOTICE } from "./pendingReviewNotice";
 interface MessageBubbleProps {
   message: ChatMessage;
   isComposing?: boolean;
+  retryDisabled?: boolean;
   onRetry?: (messageId: string) => void;
   onFork?: (messageId: string, newContent: string) => void;
   proposalsByToolCallId?: Map<string, CompositionProposal>;
@@ -44,6 +47,7 @@ interface MessageBubbleProps {
 export function MessageBubble({
   message,
   isComposing,
+  retryDisabled,
   onRetry,
   onFork,
   proposalsByToolCallId,
@@ -109,8 +113,9 @@ export function MessageBubble({
   }, [message.content]);
 
   const handleForkSubmit = useCallback(() => {
-    if (onFork && editContent.trim()) {
-      onFork(message.id, editContent.trim());
+    const edited = editContent.trim();
+    if (onFork && edited && !isMessageTooLong(edited)) {
+      onFork(message.id, edited);
       setIsEditing(false);
     }
   }, [onFork, message.id, editContent]);
@@ -168,26 +173,8 @@ export function MessageBubble({
         )}
         {/* Copy button — visible on hover via CSS, always accessible on touch.
 
-            The confirmation is a GLYPH, not the word "Copied!"
-            (elspeth-091695b241). This button is `position: absolute; right: 0`
-            over the message prose with a `min-width` of
-            --size-control-compact (chat.css .bubble-action-overlay), so a
-            label wider than that floor can only grow LEFTWARD, over the
-            prose. The word rendered ~50-56px
-            including padding, so it covered the first line of the text the
-            user had just copied — at full opacity (the inline `opacity: 1`
-            below) for the whole 2000ms confirmation window, which is long
-            enough to read as a rendering glitch rather than a confirmation.
-
-            A single glyph stays well inside that floor, so the control's
-            footprint is identical in both states. Nothing is lost for
-            assistive tech: the button's aria-label already flips to "Copied to
-            clipboard", and an aria-label overrides the element's text content,
-            so the word was never the accessible-name channel. U+2713 is the
-            product's success mark — the vocabulary audit.css documents and
-            AuditReadinessPanel / PipelineValidationSummary render. Dropping
-            the word also retires the "Copied!" vs "Copied" voice mismatch
-            against MarkdownRenderer's code-block copy affordance. */}
+            Keep both icons the same size so the confirmation cannot grow
+            over the message prose. The accessible name announces the change. */}
         {!isSystem && (
           <Button
             variant="bare"
@@ -198,7 +185,7 @@ export function MessageBubble({
               opacity: copied ? 1 : undefined,
             }}
           >
-            {copied ? "\u2713" : "\u2398"}
+            <Icon name={copied ? "check" : "copy"} width="1em" height="1em" />
           </Button>
         )}
 
@@ -225,6 +212,7 @@ export function MessageBubble({
               rows={Math.min(10, Math.max(4, editContent.split("\n").length + 1))}
               className="message-edit-textarea"
             />
+            <MessageLengthNotice text={editContent.trim()} />
             <div className="message-edit-actions">
               <Button
                 variant="bare"
@@ -236,7 +224,7 @@ export function MessageBubble({
               <Button
                 variant="bare"
                 onClick={handleForkSubmit}
-                disabled={!editContent.trim()}
+                disabled={!editContent.trim() || isMessageTooLong(editContent.trim())}
                 className="message-edit-fork"
               >
                 Fork
@@ -272,15 +260,18 @@ export function MessageBubble({
           )
         )}
 
-        {/* Edit/fork button — user messages only, not pending/failed */}
-        {isUser && !isEditing && !message.local_status && onFork && (
+        {/* Edit/fork button — user messages only, not pending/failed. The text of
+            a content check block names this button, so a stored message that was
+            blocked keeps it. */}
+        {isUser && !isEditing && onFork && (!message.local_status ||
+          (message.local_failure_code === "prompt_guard_blocked" && !message.id.startsWith("local-"))) && (
           <Button
             variant="bare"
             onClick={handleEditStart}
             aria-label="Edit and fork from this message"
             className="bubble-edit-btn bubble-action-overlay bubble-action-overlay--edit"
           >
-            &#9998;
+            <Icon name="edit" width="1em" height="1em" />
           </Button>
         )}
 
@@ -300,7 +291,7 @@ export function MessageBubble({
                 // Retry is a compose entry point: the store admission gate
                 // (elspeth-3f38ebb1b5) refuses a second compose while one is
                 // in flight, and the affordance must say so.
-                disabled={isComposing}
+                disabled={isComposing || retryDisabled}
               >
                 {isComposeRefreshOnlyFailureCode(message.local_failure_code) ? "Refresh" : "Retry"}
               </Button>
@@ -324,8 +315,8 @@ export function MessageBubble({
               aria-label={`Tool calls (${message.tool_calls.length})`}
               className="message-tools-toggle"
             >
-              {showToolCalls ? "\u25BC" : "\u25B6"} Tool calls (
-              {message.tool_calls.length})
+              <Icon name={showToolCalls ? "chevron-down" : "chevron-right"} width="1em" height="1em" />
+              Tool calls ({message.tool_calls.length})
             </Button>
             {showToolCalls && (
               <div className="message-tools-list">

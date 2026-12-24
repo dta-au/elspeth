@@ -13,6 +13,7 @@ type a raced deletion (``ENOENT`` and, on NFS, ``ESTALE``) as
 from __future__ import annotations
 
 import errno
+import os
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -23,6 +24,7 @@ from sqlalchemy import event, select, update
 from sqlalchemy.pool import StaticPool
 
 from elspeth.contracts.blobs import BlobRecord
+from elspeth.contracts.composer_effect_receipts import UserRequest
 from elspeth.contracts.enums import CreationModality
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.session_operation import SessionOperationContext, SessionOperationKind
@@ -83,7 +85,9 @@ def compose_context(db_engine, session_id) -> SessionOperationContext:
 
 
 async def _ready_blob(blob_service: BlobServiceImpl, session_id: UUID, context: SessionOperationContext, content: bytes = b"a,b\n1,2\n"):
-    return await blob_service.create_blob(session_id, "data.csv", content, "text/csv", session_operation_context=context)
+    return await blob_service.create_blob(
+        session_id, "data.csv", content, "text/csv", session_operation_context=context, origin=UserRequest()
+    )
 
 
 def _reserve_output_blob(
@@ -127,7 +131,9 @@ class TestOperationKindRefusal:
     async def test_create_refuses_a_read_context(self, blob_service, db_engine, session_id) -> None:
         read_context = seed_live_operation_context(db_engine, session_id, operation_kind=SessionOperationKind.BLOB_READ)
         with pytest.raises(ValueError, match="invalid operation kind"):
-            await blob_service.create_blob(session_id, "data.csv", b"x", "text/csv", session_operation_context=read_context)
+            await blob_service.create_blob(
+                session_id, "data.csv", b"x", "text/csv", session_operation_context=read_context, origin=UserRequest()
+            )
         assert await blob_service.list_blobs(session_id) == []
 
     @pytest.mark.asyncio
@@ -148,7 +154,7 @@ class TestOperationKindRefusal:
         record = await _ready_blob(blob_service, session_id, compose_context)
         read_context = seed_live_operation_context(db_engine, session_id, operation_kind=SessionOperationKind.BLOB_READ)
         with pytest.raises(ValueError, match="invalid operation kind"):
-            await blob_service.delete_blob(record.id, session_operation_context=read_context)
+            await blob_service.delete_blob(record.id, session_operation_context=read_context, origin=UserRequest())
         assert Path(record.storage_path).exists()
 
     @pytest.mark.asyncio
@@ -171,7 +177,9 @@ class TestSessionCustody:
         other = _insert_session(db_engine)
         other_context = seed_live_compose_context(db_engine, other)
         with pytest.raises(ValueError, match="does not own the blob session"):
-            await blob_service.create_blob(session_id, "data.csv", b"x", "text/csv", session_operation_context=other_context)
+            await blob_service.create_blob(
+                session_id, "data.csv", b"x", "text/csv", session_operation_context=other_context, origin=UserRequest()
+            )
         assert await blob_service.list_blobs(session_id) == []
 
     @pytest.mark.asyncio
@@ -184,7 +192,7 @@ class TestSessionCustody:
         with pytest.raises(BlobNotFoundError):
             await blob_service.read_blob_content(record.id, session_operation_context=other_context)
         with pytest.raises(BlobNotFoundError):
-            await blob_service.delete_blob(record.id, session_operation_context=other_context)
+            await blob_service.delete_blob(record.id, session_operation_context=other_context, origin=UserRequest())
         assert Path(record.storage_path).exists()
 
     @pytest.mark.asyncio
@@ -231,13 +239,13 @@ class TestSessionCustody:
         stale = compose_context
         seed_live_compose_context(db_engine, session_id)  # a newer operation replaced the fence
         with pytest.raises(SessionOperationFenceLost):
-            await blob_service.create_blob(session_id, "b.csv", b"x", "text/csv", session_operation_context=stale)
+            await blob_service.create_blob(session_id, "b.csv", b"x", "text/csv", session_operation_context=stale, origin=UserRequest())
         with pytest.raises(SessionOperationFenceLost):
             await blob_service.get_blob(record.id, session_operation_context=stale)
         with pytest.raises(SessionOperationFenceLost):
             await blob_service.read_blob_content(record.id, session_operation_context=stale)
         with pytest.raises(SessionOperationFenceLost):
-            await blob_service.delete_blob(record.id, session_operation_context=stale)
+            await blob_service.delete_blob(record.id, session_operation_context=stale, origin=UserRequest())
         assert Path(record.storage_path).exists()
         assert len(await blob_service.list_blobs(session_id)) == 1
 
@@ -279,6 +287,7 @@ class TestTakeoverDuringBlobMutation:
                 b"x\n1\n",
                 "text/csv",
                 session_operation_context=compose_context,
+                origin=UserRequest(),
             )
 
         assert successor is not None
@@ -310,7 +319,7 @@ class TestTakeoverDuringBlobMutation:
         monkeypatch.setattr(authority, "compare_and_swap", takeover_after_proof)
 
         with pytest.raises(SessionOperationFenceLost):
-            await blob_service.delete_blob(record.id, session_operation_context=compose_context)
+            await blob_service.delete_blob(record.id, session_operation_context=compose_context, origin=UserRequest())
 
         assert successor is not None
         assert Path(record.storage_path).exists()
@@ -493,8 +502,9 @@ class TestBoundedBlobMutationArtifacts:
             b"output",
             "text/csv",
             session_operation_context=compose_context,
+            origin=UserRequest(),
         )
-        await blob_service.delete_blob(record.id, session_operation_context=compose_context)
+        await blob_service.delete_blob(record.id, session_operation_context=compose_context, origin=UserRequest())
         assert await blob_service.list_blobs(session_id) == []
         assert list(Path(record.storage_path).parent.iterdir()) == []
 
@@ -531,61 +541,37 @@ class TestBoundedBlobMutationArtifacts:
 class TestRacedDeletionReadSeam:
     """P4-C9: ESTALE and ENOENT type as missing content; every other errno propagates."""
 
+    @staticmethod
+    def _failing_open(monkeypatch: pytest.MonkeyPatch, storage: Path, error: int) -> None:
+        original_open = os.open
+
+        def _open(path: Any, flags: int, *args: Any, **kwargs: Any) -> int:
+            if path == storage.name:
+                raise OSError(error, os.strerror(error))
+            return original_open(path, flags, *args, **kwargs)
+
+        monkeypatch.setattr(blob_service_module.os, "open", _open)
+
     @pytest.mark.asyncio
-    async def test_estale_on_read_bytes_types_as_missing_content(self, blob_service, session_id, compose_context, monkeypatch) -> None:
+    async def test_estale_types_as_missing_content(self, blob_service, session_id, compose_context, monkeypatch) -> None:
         record = await _ready_blob(blob_service, session_id, compose_context)
-
-        def _stale(self: Path) -> bytes:
-            raise OSError(errno.ESTALE, "Stale file handle")
-
-        monkeypatch.setattr(Path, "read_bytes", _stale)
+        self._failing_open(monkeypatch, Path(record.storage_path), errno.ESTALE)
         with pytest.raises(BlobContentMissingError):
             await blob_service.read_blob_content(record.id, session_operation_context=compose_context)
-
-    @pytest.mark.asyncio
-    async def test_eacces_on_read_bytes_propagates(self, blob_service, session_id, compose_context, monkeypatch) -> None:
-        record = await _ready_blob(blob_service, session_id, compose_context)
-
-        def _denied(self: Path) -> bytes:
-            raise OSError(errno.EACCES, "Permission denied")
-
-        monkeypatch.setattr(Path, "read_bytes", _denied)
-        with pytest.raises(OSError, match="Permission denied") as exc_info:
-            await blob_service.read_blob_content(record.id, session_operation_context=compose_context)
-        assert exc_info.value.errno == errno.EACCES
-
-    @pytest.mark.asyncio
-    async def test_estale_on_open_types_as_missing_for_preview_and_prefix(
-        self, blob_service, session_id, compose_context, monkeypatch
-    ) -> None:
-        record = await _ready_blob(blob_service, session_id, compose_context)
-        original_open = Path.open
-
-        def _stale_open(self: Path, *args: object, **kwargs: object):
-            if self == Path(record.storage_path):
-                raise OSError(errno.ESTALE, "Stale file handle")
-            return original_open(self, *args, **kwargs)  # type: ignore[arg-type]
-
-        monkeypatch.setattr(Path, "open", _stale_open)
         with pytest.raises(BlobContentMissingError):
             await blob_service.read_blob_preview(record.id, limit_bytes=4, session_operation_context=compose_context)
         with pytest.raises(BlobContentMissingError):
             await blob_service.read_blob_content_prefix_verified(record.id, prefix_bytes=4, session_operation_context=compose_context)
 
     @pytest.mark.asyncio
-    async def test_eacces_on_open_propagates_for_preview_and_prefix(self, blob_service, session_id, compose_context, monkeypatch) -> None:
+    async def test_eacces_propagates(self, blob_service, session_id, compose_context, monkeypatch) -> None:
         record = await _ready_blob(blob_service, session_id, compose_context)
-        original_open = Path.open
-
-        def _denied_open(self: Path, *args: object, **kwargs: object):
-            if self == Path(record.storage_path):
-                raise OSError(errno.EACCES, "Permission denied")
-            return original_open(self, *args, **kwargs)  # type: ignore[arg-type]
-
-        monkeypatch.setattr(Path, "open", _denied_open)
-        with pytest.raises(OSError, match="Permission denied"):
+        self._failing_open(monkeypatch, Path(record.storage_path), errno.EACCES)
+        with pytest.raises(PermissionError):
+            await blob_service.read_blob_content(record.id, session_operation_context=compose_context)
+        with pytest.raises(PermissionError):
             await blob_service.read_blob_preview(record.id, limit_bytes=4, session_operation_context=compose_context)
-        with pytest.raises(OSError, match="Permission denied"):
+        with pytest.raises(PermissionError):
             await blob_service.read_blob_content_prefix_verified(record.id, prefix_bytes=4, session_operation_context=compose_context)
 
 
@@ -601,7 +587,9 @@ class TestStorageMimeGuard:
     @pytest.mark.asyncio
     async def test_binary_document_reads_back_through_the_fence(self, blob_service, session_id, compose_context) -> None:
         pdf = b"%PDF-1.4\n1 0 obj\n<< /Type /Catalog >>\nendobj\n%%EOF\n"
-        record = await blob_service.create_blob(session_id, "doc.pdf", pdf, "application/pdf", session_operation_context=compose_context)
+        record = await blob_service.create_blob(
+            session_id, "doc.pdf", pdf, "application/pdf", session_operation_context=compose_context, origin=UserRequest()
+        )
         assert record.mime_type == "application/pdf"
         assert await blob_service.get_blob(record.id, session_operation_context=compose_context) == record
         assert await blob_service.read_blob_content(record.id, session_operation_context=compose_context) == pdf

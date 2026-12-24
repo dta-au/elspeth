@@ -15,8 +15,9 @@ retry budget, audit projection and failure vocabulary:
 - a document URL is recorded in the audit with credential-bearing query
   parameters (a SAS ``sig``) and userinfo fingerprinted, while the wire body
   carries the URL verbatim;
-- 429/503 capacity responses are retried inside one per-row budget, honouring
-  Azure's ``Retry-After`` but never past the budget;
+- each submit or poll call honours Azure's ``Retry-After`` within its own
+  429/503 retry budget. Poll retries also respect the remaining poll
+  deadline. Both budgets exclude local rate-limiter waits.
 - a malformed or failed analysis fails the ROW closed with a bounded reason,
   never the batch.
 
@@ -31,7 +32,7 @@ import re
 import threading
 import time
 from abc import abstractmethod
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, ClassVar, Self
 from urllib.parse import urlparse
@@ -43,25 +44,39 @@ from pydantic import Field, field_validator, model_validator
 from elspeth.contracts import Determinism
 from elspeth.contracts.audit_protocols import PluginAuditWriter
 from elspeth.contracts.contexts import LifecycleContext, TransformContext
-from elspeth.contracts.errors import FrameworkBugError, PluginRetryableError, TransformErrorReason, is_capacity_error
+from elspeth.contracts.enums import CallType
+from elspeth.contracts.errors import FrameworkBugError, LimiterWaitExceeded, PluginRetryableError, TransformErrorReason, is_capacity_error
 from elspeth.contracts.events import TelemetryEvent
 from elspeth.contracts.freeze import deep_thaw, freeze_fields
+from elspeth.contracts.http_header_values import require_http_header_value
 from elspeth.contracts.json_parser import parse_json_strict
+from elspeth.contracts.limiter_wait import exclude_limiter_waits
+from elspeth.contracts.malformed_response import (
+    MalformedResponseError,
+    MalformedResponseReason,
+    ResponseRefusedError,
+    ServiceReportedFailureError,
+    ServiceReportedFailureReason,
+)
 from elspeth.contracts.schema_contract import PipelineRow
 from elspeth.plugins.infrastructure.base import BaseTransform
 from elspeth.plugins.infrastructure.batching import BatchTransformMixin, OutputPort
-from elspeth.plugins.infrastructure.clients.fingerprinting import fingerprint_url
+from elspeth.plugins.infrastructure.clients.fingerprinting import fingerprint_url, names_second_address, safe_http_error_text
 from elspeth.plugins.infrastructure.clients.http import (
     AuditedHTTPClient,
-    HTTPResponseBodyTooLargeError,
-    HTTPResponseEncodingLimitError,
+    HTTPResponseBodyRefused,
+    ResponseClassifier,
+    ResponseParse,
 )
+from elspeth.plugins.infrastructure.clients.response_text import ResponseAdmissionError, decode_response_text
 from elspeth.plugins.infrastructure.config_base import TransformDataConfig
 from elspeth.plugins.infrastructure.results import TransformResult
+from elspeth.plugins.infrastructure.row_time_limit import RowTimeLimit
 from elspeth.plugins.infrastructure.telemetry import make_warn_telemetry_before_start
 from elspeth.plugins.transforms.azure.analyze_result import (
     AnalyzeStatus,
     MalformedPollBodyError,
+    PollOutcome,
     azure_error_codes,
     operation_location_host_matches,
     parse_poll_body,
@@ -69,6 +84,28 @@ from elspeth.plugins.transforms.azure.analyze_result import (
 
 logger = structlog.get_logger(__name__)
 _warn_telemetry_before_start = make_warn_telemetry_before_start(logger)
+
+
+@dataclass(frozen=True, slots=True)
+class AnalyzeProjection:
+    """Configured result fields and metadata admitted from a terminal poll."""
+
+    fields: Mapping[str, object]
+    reported_service_id: str | None
+    page_count: int
+    item_count: int
+    warnings: Sequence[str]
+
+    def __post_init__(self) -> None:
+        freeze_fields(self, "fields", "warnings")
+
+
+@dataclass(frozen=True, slots=True)
+class PollParse:
+    outcome: PollOutcome
+    projection: AnalyzeProjection | None
+    retry_after: float | None
+
 
 # Slack on top of the per-call request timeout when sizing the batch-mixin wait.
 _HTTP_TIMEOUT_HEADROOM_SECONDS = 30.0
@@ -154,17 +191,27 @@ class AzureAnalyzeConfig(TransformDataConfig):
     request_timeout_seconds: float = Field(
         60.0,
         gt=0,
-        description="Total wall-clock seconds from dispatch for each submit or poll HTTP call, including DNS, connect, TLS, send, headers, body, and every redirect hop. Rate-limiter waits are bounded separately by the same number of seconds.",
+        description=(
+            "Total seconds per submit or poll HTTP call, including DNS lookup, connection, TLS, sending the request "
+            "and reading the response. Local rate-limiter waits are excluded. "
+            "These waits have no time limit unless the operator sets a default or per-service cap."
+        ),
     )
     max_response_body_bytes: int = Field(50_000_000, gt=0, description="Cap on the analyze result response body.")
     max_capacity_retry_seconds: int = Field(
-        300, gt=0, description="Per-row 429/503 retry budget (default 300 bounds web-worker hold time)."
+        300,
+        gt=0,
+        description=(
+            "Seconds to retry HTTP 429 or 503 responses for each submit or poll call. "
+            "Poll retries also share the remaining poll deadline. Local rate-limiter waits are excluded."
+        ),
     )
     batch_wait_timeout_seconds: int = Field(3600, gt=0, description="Batch-mixin per-row wait timeout.")
 
     @field_validator("api_key")
     @classmethod
     def _reject_empty_api_key(cls, v: str) -> str:
+        require_http_header_value(v, "Ocp-Apim-Subscription-Key", config_field="api_key")
         if not v.strip():
             raise ValueError("api_key must not be empty")
         return v
@@ -282,7 +329,11 @@ class AzureAnalyzeTransform(BaseTransform, BatchTransformMixin):
     _MISSING_RESULT_ERROR: ClassVar[str]
 
     @abstractmethod
-    def _build_enriched_result(self, row: PipelineRow, result: Mapping[str, Any], *, operation_url: str) -> TransformResult:
+    def _project_result(self, result: Mapping[str, Any]) -> AnalyzeProjection:
+        """Admit the result fields used by this service configuration."""
+
+    @abstractmethod
+    def _build_enriched_result(self, row: PipelineRow, result: AnalyzeProjection, *, operation_url: str) -> TransformResult:
         """Enrich the row from a succeeded result."""
 
     @abstractmethod
@@ -302,6 +353,10 @@ class AzureAnalyzeTransform(BaseTransform, BatchTransformMixin):
         self._telemetry_emit = ctx.telemetry_emit
         self._limiter = ctx.rate_limit_registry.get_limiter(self.name) if ctx.rate_limit_registry is not None else None
 
+    @property
+    def longest_call_seconds(self) -> float:
+        return self._effective_batch_wait_timeout_seconds
+
     def connect_output(self, output: OutputPort, max_pending: int = 30) -> None:
         if self._batch_initialized:
             raise RuntimeError("connect_output() already called")
@@ -310,7 +365,7 @@ class AzureAnalyzeTransform(BaseTransform, BatchTransformMixin):
             output=output,
             name=self.name,
             max_workers=max_pending,
-            batch_wait_timeout=self._effective_batch_wait_timeout_seconds,
+            batch_wait_timeout=self.longest_call_seconds,
         )
         self._batch_initialized = True
 
@@ -385,19 +440,17 @@ class AzureAnalyzeTransform(BaseTransform, BatchTransformMixin):
         """
         try:
             request = self._request_for_row(row)
-            started_at = time.monotonic()
-            capacity_deadline = started_at + float(self._max_capacity_retry_seconds)
-            operation_url, retry_after = self._submit(
-                request, state_id, token_id=token_id, capacity_deadline=capacity_deadline, started_at=started_at, ctx=ctx
-            )
-            analyzed = self._poll(
-                operation_url,
-                state_id,
-                ctx=ctx,
-                token_id=token_id,
-                retry_after=retry_after,
-                started_at=started_at,
-            )
+            with exclude_limiter_waits() as waits:
+                started_at = time.monotonic()
+
+                def elapsed() -> float:
+                    return time.monotonic() - started_at - waits.waited_seconds()
+
+                limit = RowTimeLimit(elapsed, session=ctx.call_mode_session, state_id=state_id, call_type=CallType.HTTP)
+                operation_url, retry_after = self._submit(request, state_id, token_id=token_id, limit=limit, ctx=ctx)
+                analyzed = self._poll(operation_url, state_id, ctx=ctx, token_id=token_id, retry_after=retry_after, limit=limit)
+        except LimiterWaitExceeded as exc:
+            return TransformResult.error(exc.to_transform_error_reason(), retryable=False)
         except _RowFailed as failed:
             return failed.result
         return self._build_enriched_result(row, analyzed, operation_url=operation_url)
@@ -462,8 +515,12 @@ class AzureAnalyzeTransform(BaseTransform, BatchTransformMixin):
         the sub-cause within it.
         """
         reason: TransformErrorReason = {"reason": "api_error", "error_type": error_type, "status_code": response.status_code}
-        text = response.text
-        body, _parse_error = parse_json_strict(text) if type(text) is str else (None, "non_text_body")
+        try:
+            text = decode_response_text(response, media="json")
+        except (ResponseAdmissionError, MalformedResponseError, ResponseRefusedError):
+            # The HTTP status still applies without an admissible Azure error body.
+            return TransformResult.error(reason, retryable=False)
+        body, _parse_error = parse_json_strict(text)
         code, inner_code = azure_error_codes(body)
         if code is not None:
             reason["code"] = code
@@ -476,7 +533,7 @@ class AzureAnalyzeTransform(BaseTransform, BatchTransformMixin):
         do_call: Callable[[], Any],
         *,
         deadline: float,
-        started_at: float,
+        limit: RowTimeLimit,
         error_type: str,
         network_retry_deadline: float | None = None,
     ) -> Any:
@@ -503,48 +560,41 @@ class AzureAnalyzeTransform(BaseTransform, BatchTransformMixin):
         delay = self._CAPACITY_RETRY_INITIAL_DELAY_SECONDS
         while True:
             if self._shutdown.is_set():
-                raise _RowFailed(self._shutdown_result(started_at))
+                raise _RowFailed(self._shutdown_result(limit.elapsed()))
             try:
                 response = do_call()
                 response.raise_for_status()
                 return response
-            except HTTPResponseBodyTooLargeError as e:
-                # Distinct exception class (subclass of httpx.HTTPError, NOT HTTPStatusError /
-                # RequestError). AuditedHTTPClient raises it when a response body exceeds
-                # max_response_body_bytes. If it escaped here it would propagate past the
-                # executor and cancel the WHOLE batch; convert to a per-row error instead.
-                raise self._row_failure({"reason": "body_too_large", "body_size": e.body_size, "max_body_bytes": e.max_body_bytes}) from e
-            except HTTPResponseEncodingLimitError as e:
-                # Sibling of the cap above (unsupported or invalid Content-Encoding,
-                # decompression-ratio breach): also an httpx.HTTPError that is neither a
-                # status nor a request error, and equally fatal to the batch if it escaped.
-                raise self._row_failure({"reason": "malformed_response", "error_type": "response_encoding_refused"}) from e
+            except HTTPResponseBodyRefused as e:
+                # A refused body ends this row. Retrying a poll or resubmitting
+                # the document cannot change our response policy.
+                raise self._row_failure(e.as_transform_reason()) from e
             except httpx.HTTPStatusError as e:
                 status_code = e.response.status_code
                 if not is_capacity_error(status_code):
                     raise _RowFailed(self._api_error_result(error_type=error_type, response=e.response)) from e
-                now = time.monotonic()
-                if now >= deadline:
-                    raise _RowFailed(self._retry_timeout_result(status_code, started_at)) from e
+                if limit.reached(deadline):
+                    raise _RowFailed(self._retry_timeout_result(status_code, limit)) from e
                 retry_after = self._parse_retry_after(e.response.headers["retry-after"] if "retry-after" in e.response.headers else None)
                 wait = delay if retry_after is None else max(delay, retry_after)
-                if retry_after is not None and retry_after > deadline - now:
-                    raise _RowFailed(self._retry_timeout_result(status_code, started_at)) from e
-                sleep_seconds = min(wait, deadline - now)
+                if retry_after is not None and limit.exceeded_by(retry_after, deadline):
+                    raise _RowFailed(self._retry_timeout_result(status_code, limit)) from e
+                sleep_seconds = limit.pause(wait, deadline)
                 if sleep_seconds > 0 and self._shutdown.wait(timeout=sleep_seconds):
-                    raise _RowFailed(self._shutdown_result(started_at)) from e
-                if time.monotonic() >= deadline:
-                    raise _RowFailed(self._retry_timeout_result(status_code, started_at)) from e
+                    raise _RowFailed(self._shutdown_result(limit.elapsed())) from e
+                if limit.reached(deadline):
+                    raise _RowFailed(self._retry_timeout_result(status_code, limit)) from e
                 delay = min(delay * 2.0, self._CAPACITY_RETRY_MAX_DELAY_SECONDS)
             except httpx.RequestError as e:
                 if network_retry_deadline is None:
-                    raise PluginRetryableError(f"{self.service_label} network error: {e}", retryable=True) from e
-                now = time.monotonic()
-                if now >= network_retry_deadline:
-                    raise PluginRetryableError(f"{self.service_label} network error: {e}", retryable=True) from e
-                sleep_seconds = min(delay, network_retry_deadline - now)
+                    raise PluginRetryableError(f"{self.service_label} network error: {safe_http_error_text(str(e))}", retryable=True) from e
+                if limit.retryable(network_retry_deadline):
+                    raise PluginRetryableError(f"{self.service_label} network error: {safe_http_error_text(str(e))}", retryable=True) from e
+                sleep_seconds = limit.pause(delay, network_retry_deadline)
                 if sleep_seconds > 0 and self._shutdown.wait(timeout=sleep_seconds):
-                    raise _RowFailed(self._shutdown_result(started_at)) from e
+                    raise _RowFailed(self._shutdown_result(limit.elapsed())) from e
+                if limit.reached(network_retry_deadline):
+                    raise _RowFailed(self._poll_timeout_result(limit)) from e
                 delay = min(delay * 2.0, self._CAPACITY_RETRY_MAX_DELAY_SECONDS)
 
     def _submit(
@@ -554,25 +604,45 @@ class AzureAnalyzeTransform(BaseTransform, BatchTransformMixin):
         *,
         token_id: str | None,
         ctx: TransformContext,
-        capacity_deadline: float,
-        started_at: float,
+        limit: RowTimeLimit,
     ) -> tuple[str, float | None]:
         client = self._get_http_client(state_id, token_id=token_id, ctx=ctx)
         url = self._analyze_url()
         wire_body = deep_thaw(request.body)
         audit_body = deep_thaw(request.audit_body)
+        parse = ResponseParse(self._parse_submit_response)
 
         def do_call() -> Any:
-            return client.post(url, json=wire_body, audit_json=audit_body, timeout=self._request_timeout_seconds)
+            return client.post(
+                url, json=wire_body, audit_json=audit_body, timeout=self._request_timeout_seconds, response_classifier=parse.classify
+            )
 
-        resp = self._http_call_with_capacity_retry(do_call, deadline=capacity_deadline, started_at=started_at, error_type="submit_rejected")
+        resp = self._http_call_with_capacity_retry(
+            do_call, deadline=float(self._max_capacity_retry_seconds), limit=limit, error_type="submit_rejected"
+        )
+        try:
+            return parse(resp)
+        except MalformedResponseError as exc:
+            if exc.reason is MalformedResponseReason.SUBMIT_STATUS:
+                raise self._row_failure({"reason": "api_error", "error_type": "submit_rejected", "status_code": resp.status_code}) from exc
+            if exc.reason is MalformedResponseReason.LOCATION_MISSING:
+                raise self._row_failure({"reason": "operation_location_missing"}) from exc
+            if exc.reason is MalformedResponseReason.LOCATION_UNTRUSTED:
+                raise self._row_failure({"reason": "operation_location_untrusted"}) from exc
+            raise
+
+    def _parse_submit_response(self, resp: httpx.Response) -> tuple[str, float | None]:
         if resp.status_code != 202:
-            raise self._row_failure({"reason": "api_error", "error_type": "submit_rejected", "status_code": resp.status_code})
+            raise MalformedResponseError("Submit requires HTTP 202", reason=MalformedResponseReason.SUBMIT_STATUS)
         operation_url = resp.headers["operation-location"] if "operation-location" in resp.headers else None
         if not operation_url:
-            raise self._row_failure({"reason": "operation_location_missing"})
-        if not operation_location_host_matches(operation_url, self._endpoint):
-            raise self._row_failure({"reason": "operation_location_untrusted"})
+            raise MalformedResponseError("Operation location is required", reason=MalformedResponseReason.LOCATION_MISSING)
+        if len(resp.headers.get_list("operation-location")) > 1 or names_second_address(operation_url):
+            raise MalformedResponseError("Operation location must be one address", reason=MalformedResponseReason.LOCATION_UNTRUSTED)
+        # No request contains the fragment, and the record leaves it out.
+        operation_url = operation_url.partition("#")[0]
+        if not operation_url.isascii() or not operation_location_host_matches(operation_url, self._endpoint):
+            raise MalformedResponseError("Operation location must match the service", reason=MalformedResponseReason.LOCATION_UNTRUSTED)
         retry_after = self._parse_retry_after(resp.headers["retry-after"] if "retry-after" in resp.headers else None)
         return operation_url, retry_after
 
@@ -584,21 +654,20 @@ class AzureAnalyzeTransform(BaseTransform, BatchTransformMixin):
         token_id: str | None,
         ctx: TransformContext,
         retry_after: float | None,
-        started_at: float,
-    ) -> Mapping[str, Any]:
+        limit: RowTimeLimit,
+    ) -> AnalyzeProjection:
         client = self._get_http_client(state_id, token_id=token_id, ctx=ctx)
-        poll_deadline = started_at + self._poll_timeout_seconds
+        poll_deadline = self._poll_timeout_seconds
         # Wait before the first GET. Honor Azure's Retry-After when present;
         # the configured poll cap bounds our backoff, not Azure's requested delay.
         if retry_after is not None:
             retry_after = min(retry_after, _MAX_HONOURED_POLL_RETRY_AFTER_SECONDS)
         first_delay = max(retry_after or 0.0, self._poll_interval_seconds)
         if first_delay > 0:
-            now = time.monotonic()
-            if now >= poll_deadline:
-                raise _RowFailed(self._poll_timeout_result(started_at))
-            if self._shutdown.wait(timeout=min(first_delay, poll_deadline - now)):
-                raise _RowFailed(self._shutdown_result(started_at))
+            if limit.reached(poll_deadline):
+                raise _RowFailed(self._poll_timeout_result(limit))
+            if self._shutdown.wait(timeout=limit.pause(first_delay, poll_deadline)):
+                raise _RowFailed(self._shutdown_result(limit.elapsed()))
 
         # Floor subsequent intervals at poll_interval_seconds so a Tier-3
         # Retry-After: 0 cannot spin a hot poll loop; cap our backoff at poll_max.
@@ -607,70 +676,90 @@ class AzureAnalyzeTransform(BaseTransform, BatchTransformMixin):
 
         while True:
             if self._shutdown.is_set():
-                raise _RowFailed(self._shutdown_result(started_at))
-            if time.monotonic() >= poll_deadline:
-                raise _RowFailed(self._poll_timeout_result(started_at))
+                raise _RowFailed(self._shutdown_result(limit.elapsed()))
+            if limit.reached(poll_deadline):
+                raise _RowFailed(self._poll_timeout_result(limit))
 
-            def do_call() -> Any:
-                return client.get(operation_url, timeout=self._request_timeout_seconds)
+            parse = ResponseParse(self._parse_poll_response)
 
-            call_capacity_deadline = time.monotonic() + float(self._max_capacity_retry_seconds)
+            def do_call(current_parse: ResponseParse[PollParse] = parse) -> Any:
+                return client.get(operation_url, timeout=self._request_timeout_seconds, response_classifier=current_parse.classify)
+
+            call_capacity_deadline = limit.now + float(self._max_capacity_retry_seconds)
             resp = self._http_call_with_capacity_retry(
                 do_call,
                 deadline=min(call_capacity_deadline, poll_deadline),
-                started_at=started_at,
+                limit=limit,
                 error_type="poll_request_failed",
                 network_retry_deadline=poll_deadline,
             )
-            if time.monotonic() >= poll_deadline:
-                raise _RowFailed(self._poll_timeout_result(started_at))
+            if limit.reached(poll_deadline):
+                raise _RowFailed(self._poll_timeout_result(limit))
 
             try:
-                outcome, result = parse_poll_body(
-                    self._parse_json_strict(resp),
-                    statuses=self._POLL_STATUSES,
-                    result_key=self._RESULT_KEY,
-                    missing_result_error=self._MISSING_RESULT_ERROR,
-                )
+                poll = parse(resp)
+            except ResponseAdmissionError as exc:
+                raise self._row_failure(
+                    {"reason": "api_error", "error_type": "poll_request_failed", "status_code": resp.status_code}
+                ) from exc
+            except ResponseRefusedError as exc:
+                raise self._row_failure({"reason": "api_error", "error_type": exc.reason.value, "status_code": resp.status_code}) from exc
+            except ServiceReportedFailureError as failure:
+                status = AnalyzeStatus.CANCELED if failure.reason is ServiceReportedFailureReason.JOB_CANCELED else AnalyzeStatus.FAILED
+                raise self._row_failure(
+                    {"reason": "analysis_failed", "error_type": status.value, "cause": failure.cause or "unknown"}
+                ) from failure
             except MalformedPollBodyError as e:
                 raise self._row_failure({"reason": "malformed_response", "error_type": e.error_type}) from e
+            except MalformedResponseError as e:
+                raise self._row_failure({"reason": "malformed_response", "message": str(e)}) from e
+            outcome = poll.outcome
             if outcome.status is AnalyzeStatus.SUCCEEDED:
-                if result is None:
-                    raise FrameworkBugError(f"{self.name}: parse_poll_body returned a succeeded outcome without its result")
-                return result
-            if outcome.status in (AnalyzeStatus.FAILED, AnalyzeStatus.CANCELED):
-                # Carry only the bounded Azure error.code token; never the raw error.message (Tier-3 egress).
-                cause = outcome.cause if outcome.cause is not None else "unknown"
-                raise self._row_failure({"reason": "analysis_failed", "error_type": outcome.status.value, "cause": cause})
-            now = time.monotonic()
-            if now >= poll_deadline:
-                raise _RowFailed(self._poll_timeout_result(started_at))
+                if poll.projection is None:
+                    raise FrameworkBugError(f"{self.name}: succeeded poll has no result projection")
+                return poll.projection
+            if limit.reached(poll_deadline):
+                raise _RowFailed(self._poll_timeout_result(limit))
             # A running poll's own Retry-After may ask for a longer wait than our
             # backoff; honour it up to the cap (and the poll deadline), never a shorter one.
-            poll_retry_after = self._parse_retry_after(resp.headers["retry-after"] if "retry-after" in resp.headers else None)
+            poll_retry_after = poll.retry_after
             wait = interval if poll_retry_after is None else max(interval, min(poll_retry_after, _MAX_HONOURED_POLL_RETRY_AFTER_SECONDS))
-            sleep_seconds = min(wait, poll_deadline - now)
+            sleep_seconds = limit.pause(wait, poll_deadline)
             if sleep_seconds > 0 and self._shutdown.wait(timeout=sleep_seconds):
-                raise _RowFailed(self._shutdown_result(started_at))
+                raise _RowFailed(self._shutdown_result(limit.elapsed()))
             interval = min(interval * self._poll_backoff_multiplier, self._poll_max_interval_seconds)
 
-    def _parse_json_strict(self, response: Any) -> Any:
-        """The response body as strict JSON; a non-text, too-deep or invalid body ends the row."""
-        text = response.text
-        if type(text) is not str:
-            raise self._row_failure({"reason": "malformed_response", "error_type": "non_text_body"})
-        try:
-            data, parse_error = parse_json_strict(text)
-        except RecursionError as e:
-            raise self._row_failure({"reason": "malformed_response", "error_type": "json_too_deep"}) from e
+    def _parse_poll_response(self, response: httpx.Response) -> PollParse:
+        outcome, result = parse_poll_body(
+            self._parse_json_strict(response),
+            statuses=self._POLL_STATUSES,
+            result_key=self._RESULT_KEY,
+            missing_result_error=self._MISSING_RESULT_ERROR,
+        )
+        if outcome.status in (AnalyzeStatus.FAILED, AnalyzeStatus.CANCELED):
+            reason = (
+                ServiceReportedFailureReason.JOB_CANCELED
+                if outcome.status is AnalyzeStatus.CANCELED
+                else ServiceReportedFailureReason.JOB_FAILED
+            )
+            raise ServiceReportedFailureError("Analysis failed", reason=reason, cause=outcome.cause)
+        retry_after = None
+        if outcome.status is AnalyzeStatus.RUNNING and "retry-after" in response.headers:
+            retry_after = self._parse_retry_after(response.headers["retry-after"])
+        return PollParse(outcome, None if result is None else self._project_result(result), retry_after)
+
+    def _parse_json_strict(self, response: httpx.Response) -> Any:
+        """Admit the response body as strict JSON."""
+        text = decode_response_text(response, media="json")
+        data, parse_error = parse_json_strict(text)
         if parse_error is not None:
-            raise self._row_failure({"reason": "malformed_response", "error_type": "invalid_json"})
+            raise MalformedPollBodyError("invalid_json", reason=MalformedResponseReason.INVALID_JSON)
         return data
 
     @staticmethod
     def _parse_retry_after(value: str | None) -> float | None:
-        """Azure's Retry-After in seconds; None for an absent, non-numeric, negative or non-finite value."""
-        if value is None:
+        """Ignore unusable hints before float can accept Unicode digits or whitespace."""
+        if value is None or not value.isascii():
             return None
         try:
             seconds = float(value)
@@ -679,21 +768,23 @@ class AzureAnalyzeTransform(BaseTransform, BatchTransformMixin):
         # ``nan >= 0`` is False; ``inf`` is rejected explicitly so it cannot pin a wait at the deadline.
         return seconds if 0 <= seconds < float("inf") else None
 
-    def _shutdown_result(self, started_at: float) -> TransformResult:
-        return TransformResult.error({"reason": "shutdown_requested", "elapsed_seconds": time.monotonic() - started_at}, retryable=False)
+    def _shutdown_result(self, elapsed: float) -> TransformResult:
+        return TransformResult.error({"reason": "shutdown_requested", "elapsed_seconds": elapsed}, retryable=False)
 
-    def _poll_timeout_result(self, started_at: float) -> TransformResult:
-        return TransformResult.error({"reason": "poll_timeout", "elapsed_seconds": time.monotonic() - started_at}, retryable=False)
+    def _poll_timeout_result(self, limit: RowTimeLimit) -> TransformResult:
+        return limit.confirm(TransformResult.error({"reason": "poll_timeout", "elapsed_seconds": limit.spent()}, retryable=False))
 
-    def _retry_timeout_result(self, status_code: int, started_at: float) -> TransformResult:
-        return TransformResult.error(
-            {
-                "reason": "retry_timeout",
-                "status_code": status_code,
-                "elapsed_seconds": time.monotonic() - started_at,
-                "max_seconds": float(self._max_capacity_retry_seconds),
-            },
-            retryable=False,
+    def _retry_timeout_result(self, status_code: int, limit: RowTimeLimit) -> TransformResult:
+        return limit.confirm(
+            TransformResult.error(
+                {
+                    "reason": "retry_timeout",
+                    "status_code": status_code,
+                    "elapsed_seconds": limit.spent(),
+                    "max_seconds": float(self._max_capacity_retry_seconds),
+                },
+                retryable=False,
+            )
         )
 
     # ── ADR-009 forward invariant probe ──────────────────────────────────
@@ -715,26 +806,22 @@ class AzureAnalyzeTransform(BaseTransform, BatchTransformMixin):
             )
         op_url, succeeded_body = self._forward_invariant_probe_bodies()
 
-        import json as _json
-
-        class _ProbeResponse:
-            def __init__(self, status_code: int, headers: dict[str, str], payload: Mapping[str, Any]) -> None:
-                self.status_code = status_code
-                self.headers = httpx.Headers(headers)
-                self.text = _json.dumps(payload)
-                self.content = self.text.encode()
-
-            def raise_for_status(self) -> None:
-                return None
-
         class _ProbeClient:
-            def post(self, url: str, *, json: Any = None, audit_json: Any = None, timeout: float | None = None) -> Any:
-                del url, json, audit_json, timeout
-                return _ProbeResponse(202, {"operation-location": op_url}, {})
+            def post(
+                self,
+                url: str,
+                *,
+                response_classifier: ResponseClassifier,
+                json: Any = None,
+                audit_json: Any = None,
+                timeout: float | None = None,
+            ) -> httpx.Response:
+                del json, audit_json, timeout, response_classifier
+                return httpx.Response(202, headers={"operation-location": op_url}, request=httpx.Request("POST", url))
 
-            def get(self, url: str, *, timeout: float | None = None) -> Any:
-                del url, timeout
-                return _ProbeResponse(200, {}, succeeded_body)
+            def get(self, url: str, *, response_classifier: ResponseClassifier, timeout: float | None = None) -> httpx.Response:
+                del timeout, response_classifier
+                return httpx.Response(200, json=succeeded_body, request=httpx.Request("GET", url))
 
             def close(self) -> None:
                 return None

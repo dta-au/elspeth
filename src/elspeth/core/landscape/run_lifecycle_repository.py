@@ -12,7 +12,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Final, get_args
 
-from sqlalchemy import func, or_, select
+from sqlalchemy import ColumnElement, Select, func, or_, select, true
 from sqlalchemy.engine import Connection
 from sqlalchemy.exc import SQLAlchemyError
 
@@ -29,7 +29,7 @@ from elspeth.contracts import (
 )
 from elspeth.contracts.audit import TokenRef
 from elspeth.contracts.auth import AuthProviderType
-from elspeth.contracts.checkpoint import ResumeRefusalCause
+from elspeth.contracts.checkpoint import ResumeRefusalCause, check_stored_rate_limit_policy, check_stored_run_mode_resumable
 from elspeth.contracts.coordination import (
     DEFAULT_RUN_LIVENESS_WINDOW_SECONDS,
     CoordinationToken,
@@ -40,8 +40,11 @@ from elspeth.contracts.enums import RunMode, TerminalPath
 from elspeth.contracts.errors import AuditIntegrityError, OrchestrationInvariantError, RunLeadershipLostError
 from elspeth.contracts.freeze import deep_thaw, freeze_fields
 from elspeth.contracts.hashing import canonical_json_loads
+from elspeth.contracts.payload_admission import AuditOnlyAdmission, PayloadAdmissionError, RunPayloadAdmission
+from elspeth.contracts.payload_identity import PayloadAssociation, PayloadRunMode
 from elspeth.contracts.plugin_policy_audit import WebPluginPolicyEvidence, decode_admission_decision
 from elspeth.contracts.preflight import PreflightResult
+from elspeth.contracts.rate_limit import NO_RATE_LIMIT_REGISTRY, RateLimitPolicy
 from elspeth.contracts.run_prompt_input import RunPromptInputEvidence
 from elspeth.contracts.run_start import RunStartPermitBinding
 from elspeth.contracts.runtime_val_manifest import cached_frozen_runtime_val_manifest_json
@@ -66,7 +69,6 @@ from elspeth.core.landscape.run_coordination_repository import (
 )
 from elspeth.core.landscape.run_start_admission import RunStartAdmissionRepository, RunStartAdmissionState
 from elspeth.core.landscape.schema import (
-    SOURCE_COMPLETE_LIFECYCLE_STATES,
     RunSourceLifecycleState,
     calls_table,
     checkpoints_table,
@@ -87,6 +89,11 @@ from elspeth.core.landscape.schema import (
     token_work_items_table,
     tokens_table,
 )
+from elspeth.core.landscape.source_lifecycle import incomplete_sources as _incomplete_sources
+from elspeth.core.payload_ledger.admission import admit_run_on, matches_admission_on, run_header_publication_keys
+from elspeth.core.payload_ledger.admission_check import check_admission
+from elspeth.core.payload_ledger.durability import durable_transaction
+from elspeth.core.payload_ledger.publication import matches_publication_on, prepare_staging, publish_staging_on, store_staged_rows_on
 
 if TYPE_CHECKING:
     from datetime import datetime
@@ -163,6 +170,7 @@ _IMMUTABLE_SUCCESS_RUN_STATUS_VALUES = tuple(status.value for status in _IMMUTAB
 _AUTH_PROVIDER_TYPES: Final[frozenset[str]] = frozenset(get_args(AuthProviderType))
 _OPENROUTER_CATALOG_SOURCES = frozenset({"live", "bundled"})
 _NON_RESUMABLE_EFFECT_OPERATION_ERROR: Final[str] = "run finalized as non-resumable before sink effect completed"
+_AUDIT_ONLY: Final = AuditOnlyAdmission()
 
 # 64 lowercase hex chars — matches the canonical sha256 hex digest format
 # produced by ``hashlib.sha256(...).hexdigest()``. Used by the Tier-1
@@ -212,9 +220,26 @@ def _already_terminal_error(run_id: str, existing_status: str) -> AuditIntegrity
         f"Cannot complete run {run_id}: already terminal "
         f"(status={existing_status!r}). Terminal runs are immutable — "
         f"the audit record's status and completed_at timestamp cannot "
-        f"be overwritten. Resume path must transition to RUNNING via "
-        f"update_run_status() before re-completing."
+        f"be overwritten. Resume requires a successful leadership takeover."
     )
+
+
+def _clamp_marked_grade(current: ReproducibilityGrade | None, requested: ReproducibilityGrade) -> ReproducibilityGrade | None:
+    """A marked run cannot acquire evidence it no longer has."""
+    if current is None:
+        return None
+    grades = (ReproducibilityGrade.ATTRIBUTABLE_ONLY, ReproducibilityGrade.REPLAY_REPRODUCIBLE, ReproducibilityGrade.FULL_REPRODUCIBLE)
+    return min(current, requested, key=grades.index)
+
+
+def _grade_write_allowed(grade: ReproducibilityGrade) -> ColumnElement[bool]:
+    """Check the actual assignment independently of the computed clamp."""
+    ceilings = {
+        ReproducibilityGrade.FULL_REPRODUCIBLE: (ReproducibilityGrade.FULL_REPRODUCIBLE,),
+        ReproducibilityGrade.REPLAY_REPRODUCIBLE: (ReproducibilityGrade.FULL_REPRODUCIBLE, ReproducibilityGrade.REPLAY_REPRODUCIBLE),
+        ReproducibilityGrade.ATTRIBUTABLE_ONLY: tuple(ReproducibilityGrade),
+    }
+    return or_(runs_table.c.payloads_purged_at.is_(None), runs_table.c.reproducibility_grade.in_(ceilings[grade]))
 
 
 def _stored_run_prompt_inputs_on(conn: Connection, run_id: str) -> frozenset[RunPromptInputEvidence]:
@@ -304,6 +329,9 @@ class RunLifecycleRepository:
         web_plugin_policy_evidence: WebPluginPolicyEvidence | None = None,
         run_prompt_inputs: tuple[RunPromptInputEvidence, ...] = (),
         run_start_permit: RunStartPermitBinding | None = None,
+        payload_admission: RunPayloadAdmission | AuditOnlyAdmission = _AUDIT_ONLY,
+        payload_associations: tuple[PayloadAssociation, ...] = (),
+        rate_limit_policy: RateLimitPolicy = NO_RATE_LIMIT_REGISTRY,
         run_mode: RunMode = RunMode.LIVE,
         replay_from_run_id: str | None = None,
     ) -> Run:
@@ -311,6 +339,7 @@ class RunLifecycleRepository:
 
         Args:
             config: Resolved configuration dictionary
+            rate_limit_policy: Effective registry policy, independent of pipeline identity.
             canonical_version: Version of canonical hash algorithm
             run_id: Optional run ID (generated if not provided)
             reproducibility_grade: Optional grade (FULL_REPRODUCIBLE, etc.)
@@ -338,6 +367,10 @@ class RunLifecycleRepository:
                 without a read-back.
             web_plugin_policy_evidence: Optional sanitized web-policy decision.
                 Web execution supplies one row; CLI execution passes None.
+            payload_admission: A reserved generation and its exact staging
+                receipts, or an audit-only header with no payload authority.
+            payload_associations: The header's embedded fields covered by those
+                seals. Source-load declarations belong to operation records.
 
         Returns:
             Run model with generated run_id
@@ -353,12 +386,30 @@ class RunLifecycleRepository:
             the audit trail recorded contracts in one surface while resume
             validated against another.
         """
-        if status == RunStatus.COMPLETED:
-            raise AuditIntegrityError(
-                "begin_run() cannot create a COMPLETED run. Use complete_run() so completed_at is recorded in the audit trail."
-            )
+        cancelled = isinstance(payload_admission, RunPayloadAdmission) and payload_admission.mode is PayloadRunMode.CANCELLED
+        if cancelled and (
+            status is not RunStatus.INTERRUPTED
+            or run_start_permit is None
+            or leader_worker_id is not None
+            or run_prompt_inputs
+            or source_schema_json is not None
+            or reproducibility_grade is not None
+            or run_mode is not RunMode.LIVE
+        ):
+            raise AuditIntegrityError("Cancelled permit requires a terminal header without a runnable envelope")
+        if type(payload_associations) is not tuple or any(not isinstance(field, PayloadAssociation) for field in payload_associations):
+            raise AuditIntegrityError("Expected exact run payload associations")
+        if isinstance(payload_admission, AuditOnlyAdmission):
+            if run_start_permit is not None or payload_associations:
+                raise AuditIntegrityError("An audit-only header cannot consume a permit or publish payloads")
+        elif not isinstance(payload_admission, RunPayloadAdmission) or payload_admission.staging.holder.holder_id != run_id:
+            raise AuditIntegrityError("Expected a staged payload admission for this exact run ID")
+        elif cancelled and payload_associations:
+            raise AuditIntegrityError("Cancelled permit cannot publish payloads")
         if type(run_mode) is not RunMode:
             raise AuditIntegrityError("run_mode must be a RunMode")
+        if type(rate_limit_policy) is not RateLimitPolicy:
+            raise AuditIntegrityError("rate_limit_policy must be a RateLimitPolicy")
         if (run_mode is RunMode.LIVE) != (replay_from_run_id is None):
             raise AuditIntegrityError("live runs have no replay source; replay/verify runs require one")
         validate_run_attribution(initiated_by_user_id=initiated_by_user_id, auth_provider_type=auth_provider_type)
@@ -397,12 +448,62 @@ class RunLifecycleRepository:
             started_at=timestamp,
             config_hash=config_hash,
             settings_json=settings_json,
+            rate_limit_policy_json=rate_limit_policy.to_json(),
             canonical_version=canonical_version,
             status=status,
             run_mode=run_mode,
             replay_from_run_id=replay_from_run_id,
             reproducibility_grade=reproducibility_grade,
+            completed_at=timestamp if cancelled else None,
+            llm_call_count=0 if cancelled else None,
         )
+        if not cancelled and run.status is not RunStatus.RUNNING:
+            raise AuditIntegrityError("begin_run() requires RUNNING. Use complete_run() to record a terminal outcome.")
+
+        publication = None
+        if isinstance(payload_admission, RunPayloadAdmission) and not cancelled:
+            stage = payload_admission.staging
+            publication_id, operation_id = run_header_publication_keys(stage.reservation_id)
+            publication = prepare_staging(
+                payload_admission.binding,
+                stage,
+                publication_id=publication_id,
+                operation_id=operation_id,
+                owner_table="runs",
+                owner_key=run.run_id,
+                seals=payload_admission.sealed,
+                associations=payload_associations,
+            )
+
+        def observe(conn: Connection) -> Run | None:
+            current = self._observe_header_on(
+                conn,
+                run.run_id,
+                run_start_permit,
+                config_hash=config_hash,
+                rate_limit_policy_json=run.rate_limit_policy_json,
+                canonical_version=canonical_version,
+                openrouter_catalog_sha256=openrouter_catalog_sha256,
+                openrouter_catalog_source=openrouter_catalog_source,
+                initiated_by_user_id=initiated_by_user_id,
+                auth_provider_type=auth_provider_type,
+                source_schema_json=source_schema_json,
+                runtime_val_manifest_json=runtime_val_manifest_json,
+                web_plugin_policy_evidence=web_plugin_policy_evidence,
+                run_prompt_inputs=run_prompt_inputs,
+            )
+            if current is not None and (
+                current.settings_json != settings_json or current.run_mode != run_mode or current.replay_from_run_id != replay_from_run_id
+            ):
+                raise AuditIntegrityError("RUN retry changed immutable settings or replay source")
+            return current
+
+        def confirm(conn: Connection) -> bool:
+            return (
+                matches_admission_on(conn, run_id=run.run_id, admission=payload_admission, permit=run_start_permit)
+                and observe(conn) is not None
+                and (publication is None or matches_publication_on(conn, publication.receipt))
+            )
 
         # Epoch 21 (ADR-030 §B.4 closing line): "begin_run creates the
         # run_coordination row and acquires epoch 1 in the same transaction".
@@ -417,116 +518,124 @@ class RunLifecycleRepository:
         # transaction would attempt BEGIN-within-BEGIN.
         coordination = self._coordination_repo
         try:
-            with self._db.write_connection() as conn:
-                if run_start_permit is not None:
-                    existing = self._observe_permitted_run_on(
+            # Everything that grows with the payloads and cannot change any more is checked before the writer opens.
+            checked = check_admission(self._db, payload_admission, permit=run_start_permit)
+            with durable_transaction(self._db, confirm=confirm) as conn:
+                if isinstance(payload_admission, RunPayloadAdmission) and publication is not None:
+                    store_staged_rows_on(
                         conn,
-                        run_start_permit,
-                        config_hash=config_hash,
-                        canonical_version=canonical_version,
-                        openrouter_catalog_sha256=openrouter_catalog_sha256,
-                        openrouter_catalog_source=openrouter_catalog_source,
-                        initiated_by_user_id=initiated_by_user_id,
-                        auth_provider_type=auth_provider_type,
-                        source_schema_json=source_schema_json,
-                        runtime_val_manifest_json=runtime_val_manifest_json,
-                        web_plugin_policy_evidence=web_plugin_policy_evidence,
-                        run_prompt_inputs=run_prompt_inputs,
+                        payload_admission.binding,
+                        payload_admission.staging,
+                        publication,
+                        source_pin=payload_admission.source_pin,
                     )
-                    if existing is not None:
+                with admit_run_on(
+                    conn, run_id=run.run_id, admission=payload_admission, permit=run_start_permit, checked=checked
+                ) as admitted:
+                    if admitted.existing:
+                        if isinstance(payload_admission, AuditOnlyAdmission):
+                            raise LandscapeRecordError("begin_run — audit record already exists")
+                        existing = observe(conn)
+                        if existing is None or (publication is not None and not matches_publication_on(conn, publication.receipt)):
+                            raise AuditIntegrityError("RUN retry changed staged payload evidence")
                         return existing
-                conn.execute(
-                    runs_table.insert().values(
-                        run_id=run.run_id,
-                        started_at=run.started_at,
-                        config_hash=run.config_hash,
-                        settings_json=run.settings_json,
-                        canonical_version=run.canonical_version,
-                        status=run.status.value,
-                        run_mode=run.run_mode.value,
-                        replay_from_run_id=run.replay_from_run_id,
-                        reproducibility_grade=run.reproducibility_grade,
-                        source_schema_json=source_schema_json,
-                        runtime_val_manifest_json=runtime_val_manifest_json,
-                        llm_call_count=None,
-                        seeded_from_cache=False,
-                        cache_key=None,
-                        openrouter_catalog_sha256=openrouter_catalog_sha256,
-                        openrouter_catalog_source=openrouter_catalog_source,
-                    )
-                )
-                if run_start_permit is not None:
                     conn.execute(
-                        run_start_admissions_table.insert().values(
-                            run_id=run_id,
-                            permit_id=run_start_permit.permit_id,
-                            permit_epoch=run_start_permit.permit_epoch,
-                            subject_hash=run_start_permit.subject_hash,
-                            state="prepared",
-                        )
-                    )
-                if initiated_by_user_id is not None and auth_provider_type is not None:
-                    conn.execute(
-                        run_attributions_table.insert().values(
+                        runs_table.insert().values(
                             run_id=run.run_id,
-                            recorded_at=timestamp,
-                            initiated_by_user_id=initiated_by_user_id,
-                            auth_provider_type=auth_provider_type,
+                            started_at=run.started_at,
+                            config_hash=run.config_hash,
+                            settings_json=run.settings_json,
+                            rate_limit_policy_json=run.rate_limit_policy_json,
+                            canonical_version=run.canonical_version,
+                            status=run.status.value,
+                            payload_mode=admitted.mode,
+                            payload_generation=admitted.generation,
+                            payload_admission_hash=admitted.admission_hash,
+                            completed_at=run.completed_at,
+                            run_mode=run.run_mode.value,
+                            replay_from_run_id=run.replay_from_run_id,
+                            reproducibility_grade=run.reproducibility_grade,
+                            source_schema_json=source_schema_json,
+                            runtime_val_manifest_json=runtime_val_manifest_json,
+                            llm_call_count=run.llm_call_count,
+                            seeded_from_cache=False,
+                            cache_key=None,
+                            openrouter_catalog_sha256=openrouter_catalog_sha256,
+                            openrouter_catalog_source=openrouter_catalog_source,
                         )
                     )
-                if web_plugin_policy_evidence is not None:
-                    self._insert_web_plugin_policy_evidence(
-                        conn,
-                        run_id=run.run_id,
-                        evidence=web_plugin_policy_evidence,
-                    )
-                for evidence in run_prompt_inputs:
-                    conn.execute(
-                        run_prompt_inputs_table.insert().values(
+                    if run_start_permit is not None:
+                        conn.execute(
+                            run_start_admissions_table.insert().values(
+                                run_id=run_id,
+                                permit_id=run_start_permit.permit_id,
+                                permit_epoch=run_start_permit.permit_epoch,
+                                subject_hash=run_start_permit.subject_hash,
+                                state="prepared",
+                            )
+                        )
+                    if initiated_by_user_id is not None and auth_provider_type is not None:
+                        conn.execute(
+                            run_attributions_table.insert().values(
+                                run_id=run.run_id,
+                                recorded_at=timestamp,
+                                initiated_by_user_id=initiated_by_user_id,
+                                auth_provider_type=auth_provider_type,
+                            )
+                        )
+                    if web_plugin_policy_evidence is not None:
+                        self._insert_web_plugin_policy_evidence(
+                            conn,
                             run_id=run.run_id,
-                            node_id=evidence.node_id,
-                            field_path=evidence.field_path,
-                            blob_id=evidence.blob_id,
-                            content_sha256=evidence.content_sha256,
-                            review_anchor=evidence.review_anchor,
-                            effective_artifact_hash=evidence.effective_artifact_hash,
-                            admitted_at=now(),
+                            evidence=web_plugin_policy_evidence,
                         )
+                    for evidence in run_prompt_inputs:
+                        conn.execute(
+                            run_prompt_inputs_table.insert().values(
+                                run_id=run.run_id,
+                                node_id=evidence.node_id,
+                                field_path=evidence.field_path,
+                                blob_id=evidence.blob_id,
+                                content_sha256=evidence.content_sha256,
+                                review_anchor=evidence.review_anchor,
+                                effective_artifact_hash=evidence.effective_artifact_hash,
+                                admitted_at=now(),
+                            )
+                        )
+                    # Registration uses the Landscape database clock. The
+                    # forensic header timestamp never reaches the deadline.
+                    if cancelled:
+                        coordination.register_cancelled_run_on(conn, run_id=run.run_id)
+                    else:
+                        leader_token = coordination.register_run_leader_on(
+                            conn,
+                            run_id=run.run_id,
+                            worker_id=worker_id,
+                            window_seconds=DEFAULT_RUN_LIVENESS_WINDOW_SECONDS,
+                            entry_point="run",
+                        )
+                    if isinstance(payload_admission, RunPayloadAdmission) and publication is not None:
+                        publish_staging_on(
+                            conn,
+                            payload_admission.binding,
+                            payload_admission.staging,
+                            admission=admitted,
+                            publication=publication,
+                        )
+                # Promotion can wait on locks. Set the final deadline after it
+                # returns, while the same writer still owns the new seat.
+                if not cancelled:
+                    coordination._finalize_leader_registration_on(
+                        conn, token=leader_token, window_seconds=DEFAULT_RUN_LIVENESS_WINDOW_SECONDS
                     )
-                # Composes into THIS transaction (connection-accepting form):
-                # the runs row above satisfies the run_coordination FK. The
-                # seat's deadline is Landscape database time (ADR-047); the
-                # forensic ``timestamp`` above never reaches it.
-                leader_token = coordination.register_run_leader_on(
-                    conn,
-                    run_id=run.run_id,
-                    worker_id=worker_id,
-                    window_seconds=DEFAULT_RUN_LIVENESS_WINDOW_SECONDS,
-                    entry_point="run",
-                )
-                coordination._finalize_leader_registration_on(conn, token=leader_token, window_seconds=DEFAULT_RUN_LIVENESS_WINDOW_SECONDS)
-        except SQLAlchemyError as exc:
-            # A concurrent identical creator may win the unique run UUID.
-            # Observe only after our failed transaction has rolled back; never
-            # return its initial token or allocate a second leadership epoch.
+        except PayloadAdmissionError:
+            # Preserve the more specific immutable permit or evidence diagnosis
+            # after a refused admission. A reread here never grants authority.
             if run_start_permit is not None:
-                with self._db.engine.connect() as conn:
-                    existing = self._observe_permitted_run_on(
-                        conn,
-                        run_start_permit,
-                        config_hash=config_hash,
-                        canonical_version=canonical_version,
-                        openrouter_catalog_sha256=openrouter_catalog_sha256,
-                        openrouter_catalog_source=openrouter_catalog_source,
-                        initiated_by_user_id=initiated_by_user_id,
-                        auth_provider_type=auth_provider_type,
-                        source_schema_json=source_schema_json,
-                        runtime_val_manifest_json=runtime_val_manifest_json,
-                        web_plugin_policy_evidence=web_plugin_policy_evidence,
-                        run_prompt_inputs=run_prompt_inputs,
-                    )
-                    if existing is not None:
-                        return existing
+                with self._db.read_only_connection() as conn:
+                    observe(conn)
+            raise
+        except SQLAlchemyError as exc:
             # Preserve the pre-epoch-21 error contract: begin_run surfaced
             # constraint violations (e.g. duplicate run_id) as
             # LandscapeRecordError via DatabaseOps.execute_insert.
@@ -534,12 +643,14 @@ class RunLifecycleRepository:
 
         return run
 
-    def _observe_permitted_run_on(
+    def _observe_header_on(
         self,
         conn: Connection,
-        binding: RunStartPermitBinding,
+        run_id: str,
+        binding: RunStartPermitBinding | None,
         *,
         config_hash: str,
+        rate_limit_policy_json: str,
         canonical_version: str,
         openrouter_catalog_sha256: str,
         openrouter_catalog_source: str,
@@ -550,33 +661,47 @@ class RunLifecycleRepository:
         web_plugin_policy_evidence: WebPluginPolicyEvidence | None,
         run_prompt_inputs: tuple[RunPromptInputEvidence, ...] | None,
     ) -> Run | None:
-        """Return the existing permit-bound run, or None when no header exists.
+        """Verify immutable admission evidence without conferring a new leadership token.
 
         ``run_prompt_inputs=None`` is reserved for cancellation, which records
         no prompt evidence of its own and preserves whatever the header's
         transaction stored; every start or retry passes its exact evidence.
+
+        The operator can change the server's settings while a prepared run
+        waits, so a difference there is a refusal with its cause. Everything
+        else in the header follows from the permit, and a difference is
+        corruption.
         """
-        row = conn.execute(select(runs_table).where(runs_table.c.run_id == binding.run_id)).one_or_none()
+        from elspeth.core.checkpoint.recovery import NonResumableRunError
+
+        row = conn.execute(select(runs_table).where(runs_table.c.run_id == run_id)).one_or_none()
         if row is None:
             return None
-        if RunStartAdmissionRepository.observe_on(conn, binding) is None:
+        if row.payloads_purged_at is not None:
+            raise AuditIntegrityError("A purged run cannot be admitted again")
+        if binding is not None and RunStartAdmissionRepository.observe_on(conn, binding) is None:
             raise AuditIntegrityError("Existing legacy run has no permit-bound baseline")
-        if (row.config_hash, row.canonical_version, row.openrouter_catalog_sha256, row.openrouter_catalog_source) != (
-            config_hash,
+        if (row.canonical_version, row.openrouter_catalog_sha256, row.openrouter_catalog_source) != (
             canonical_version,
             openrouter_catalog_sha256,
             openrouter_catalog_source,
         ):
-            raise AuditIntegrityError("Permit retry changed immutable run configuration or catalog")
-        attribution = conn.execute(select(run_attributions_table).where(run_attributions_table.c.run_id == binding.run_id)).one_or_none()
+            raise AuditIntegrityError("Permit retry changed canonical version or catalog")
+        if row.config_hash != config_hash:
+            raise NonResumableRunError(
+                run_id, "The settings recorded with the run differ from the present ones.", cause=ResumeRefusalCause.RUN_SETTINGS_CHANGED
+            )
+        rate_limits = check_stored_rate_limit_policy(row.rate_limit_policy_json, RateLimitPolicy.from_json(rate_limit_policy_json))
+        if not rate_limits.can_resume:
+            assert rate_limits.reason is not None and rate_limits.cause is not None
+            raise NonResumableRunError(run_id, rate_limits.reason, cause=rate_limits.cause)
+        attribution = conn.execute(select(run_attributions_table).where(run_attributions_table.c.run_id == run_id)).one_or_none()
         actual_attribution = (None, None) if attribution is None else (attribution.initiated_by_user_id, attribution.auth_provider_type)
         if actual_attribution != (initiated_by_user_id, auth_provider_type):
             raise AuditIntegrityError("Permit retry changed run attribution")
         if row.source_schema_json != source_schema_json or row.runtime_val_manifest_json != runtime_val_manifest_json:
             raise AuditIntegrityError("Permit retry changed source schema or runtime VAL manifest")
-        policy = conn.execute(
-            select(run_web_plugin_policy_table).where(run_web_plugin_policy_table.c.run_id == binding.run_id)
-        ).one_or_none()
+        policy = conn.execute(select(run_web_plugin_policy_table).where(run_web_plugin_policy_table.c.run_id == run_id)).one_or_none()
         if web_plugin_policy_evidence is None:
             if policy is not None:
                 raise AuditIntegrityError("Permit retry removed web plugin policy evidence")
@@ -616,7 +741,7 @@ class RunLifecycleRepository:
                 evidence.admission_decision,
             ):
                 raise AuditIntegrityError("Permit retry changed web plugin policy evidence")
-        stored = _stored_run_prompt_inputs_on(conn, binding.run_id)
+        stored = _stored_run_prompt_inputs_on(conn, run_id)
         if run_prompt_inputs is not None and stored != frozenset(run_prompt_inputs):
             raise AuditIntegrityError("Permit retry changed run prompt input evidence")
         return self._run_loader.load(row)
@@ -638,6 +763,7 @@ class RunLifecycleRepository:
         config: Mapping[str, Any],
         canonical_version: str,
         *,
+        payload_admission: RunPayloadAdmission,
         openrouter_catalog_sha256: str,
         openrouter_catalog_source: str,
         initiated_by_user_id: str | None = None,
@@ -647,12 +773,18 @@ class RunLifecycleRepository:
     ) -> Run:
         """Record issued-permit cancellation without loading any pipeline plugin.
 
-        A retry observes immutable terminal truth. An incumbent live leader
-        defers through the ordinary leadership CAS; no token is refreshed.
+        A new cancellation creates an interrupted header and a vacant seat
+        with the exact staging disposition. A prepared RUN already owns its
+        generation and must pass the ordinary takeover CAS.
         """
+        if (
+            type(binding) is not RunStartPermitBinding
+            or not isinstance(payload_admission, RunPayloadAdmission)
+            or payload_admission.staging.holder.holder_id != binding.run_id
+        ):
+            raise AuditIntegrityError("Cancellation requires the exact staged RUN and permit")
         if pre_effect_guard is not None:
             pre_effect_guard()
-        worker_id = mint_worker_id(binding.run_id)
         # Cancellation does not execute under this image's runtime registry or
         # source schema. Preserve those original facts on an existing header.
         with self._db.engine.connect() as conn:
@@ -660,10 +792,12 @@ class RunLifecycleRepository:
             run = (
                 None
                 if header is None
-                else self._observe_permitted_run_on(
+                else self._observe_header_on(
                     conn,
+                    binding.run_id,
                     binding,
                     config_hash=stable_hash(config),
+                    rate_limit_policy_json=header.rate_limit_policy_json,
                     canonical_version=canonical_version,
                     openrouter_catalog_sha256=openrouter_catalog_sha256,
                     openrouter_catalog_source=openrouter_catalog_source,
@@ -677,52 +811,53 @@ class RunLifecycleRepository:
                     run_prompt_inputs=None,
                 )
             )
+            if run is not None and not matches_admission_on(conn, run_id=binding.run_id, admission=payload_admission, permit=binding):
+                raise AuditIntegrityError("Cancellation does not match the admitted payload generation")
         if run is None:
-            run = self.begin_run(
+            if payload_admission.mode is not PayloadRunMode.CANCELLED:
+                raise AuditIntegrityError("A new cancellation requires an exact staging disposition")
+            self.begin_run(
                 config,
                 canonical_version,
                 run_id=binding.run_id,
+                status=RunStatus.INTERRUPTED,
+                payload_admission=payload_admission,
                 openrouter_catalog_sha256=openrouter_catalog_sha256,
                 openrouter_catalog_source=openrouter_catalog_source,
                 initiated_by_user_id=initiated_by_user_id,
                 auth_provider_type=auth_provider_type,
                 web_plugin_policy_evidence=web_plugin_policy_evidence,
-                leader_worker_id=worker_id,
                 run_start_permit=binding,
             )
+            run = self.get_run(binding.run_id)
+            if run is None or run.status is not RunStatus.INTERRUPTED or run.completed_at is None:
+                raise AuditIntegrityError("Cancelled admission lost its terminal run record")
         if run.status in _TERMINAL_RUN_STATUSES:
             return run
         admission = RunStartAdmissionRepository(self._db).observe(binding)
         if admission is None or admission.state is not RunStartAdmissionState.PREPARED:
             raise AuditIntegrityError("Cancellation materialization requires a prepared admission")
-        leader = self._coordination_repo.seat_holder(run_id=binding.run_id)
-        if leader is not None and leader.leader_worker_id == worker_id:
-            # This invocation just minted this identity. No prior owner's
-            # token can reach this arm, including an exact duplicate retry.
-            token = CoordinationToken(binding.run_id, worker_id, leader.leader_epoch)
-        else:
-            from elspeth.core.checkpoint.recovery import NonResumableRunError
+        from elspeth.core.checkpoint.recovery import NonResumableRunError
 
-            try:
-                token = self._coordination_repo.acquire_run_leadership(
-                    run_id=binding.run_id,
-                    worker_id=worker_id,
-                    window_seconds=DEFAULT_RUN_LIVENESS_WINDOW_SECONDS,
-                    entry_point="cancel-prepared",
-                )
-            except NonResumableRunError as exc:
-                if exc.cause is not ResumeRefusalCause.RUN_NOT_RUNNING:
-                    raise
-                # The run ended on its own after the advisory read above. It
-                # keeps its own outcome; the cancellation has nothing to write.
-                ended = self.get_run(binding.run_id)
-                if ended is None:
-                    raise AuditIntegrityError("Prepared cancellation lost its run record") from exc
-                if ended.status not in _TERMINAL_RUN_STATUSES:
-                    # A resume or prepared restart revived the run in the gap.
-                    # That is a race, not corruption: the caller defers.
-                    raise
-                return ended
+        try:
+            token = self._coordination_repo.acquire_run_leadership(
+                run_id=binding.run_id,
+                worker_id=mint_worker_id(binding.run_id),
+                window_seconds=DEFAULT_RUN_LIVENESS_WINDOW_SECONDS,
+                entry_point="cancel-prepared",
+                payload_binding=payload_admission.binding,
+            )
+        except NonResumableRunError as exc:
+            if exc.cause is not ResumeRefusalCause.RUN_NOT_RUNNING:
+                raise
+            # A concurrent terminal outcome stands. Another takeover may
+            # already have revived the RUN, in which case defer as before.
+            ended = self.get_run(binding.run_id)
+            if ended is None:
+                raise AuditIntegrityError("Prepared cancellation lost its run record") from exc
+            if ended.status not in _TERMINAL_RUN_STATUSES:
+                raise
+            return ended
         try:
             if pre_effect_guard is not None:
                 pre_effect_guard()
@@ -852,15 +987,6 @@ class RunLifecycleRepository:
 
         timestamp = now()
 
-        # Only include reproducibility_grade in UPDATE when explicitly provided.
-        # Passing None would overwrite an existing grade with NULL (Bug 318f74).
-        values: dict[str, Any] = {
-            "status": status.value,
-            "completed_at": timestamp,
-        }
-        if reproducibility_grade is not None:
-            values["reproducibility_grade"] = reproducibility_grade
-
         # §D quiescence predicate: a SUCCESS terminal status asserts the
         # journal is quiescent, in the SAME statement that stamps it.
         is_success_status = status in _IMMUTABLE_SUCCESS_RUN_STATUSES
@@ -892,7 +1018,7 @@ class RunLifecycleRepository:
                     conn,
                     run_id=coordination_token.run_id,
                     status=status,
-                    values=values,
+                    reproducibility_grade=reproducibility_grade,
                     is_success_status=is_success_status,
                     residual_work_exists=residual_work_exists,
                     terminal_values=terminal_values,
@@ -935,7 +1061,7 @@ class RunLifecycleRepository:
         *,
         run_id: str,
         status: RunStatus,
-        values: Mapping[str, object],
+        reproducibility_grade: ReproducibilityGrade | None,
         is_success_status: bool,
         residual_work_exists: Any,
         terminal_values: list[str],
@@ -959,6 +1085,25 @@ class RunLifecycleRepository:
             .scalars()
             .all()
         )
+        header = conn.execute(
+            select(runs_table.c.payloads_purged_at, runs_table.c.reproducibility_grade, runs_table.c.completed_at)
+            .where(runs_table.c.run_id == run_id)
+            .with_for_update()
+        ).one_or_none()
+        if header is None:
+            raise AuditIntegrityError(f"Cannot complete run {run_id}: run not found")
+        if header.payloads_purged_at is not None:
+            if header.completed_at is not None:
+                timestamp = header.completed_at
+            if reproducibility_grade is not None:
+                stored = None if header.reproducibility_grade is None else ReproducibilityGrade(header.reproducibility_grade)
+                reproducibility_grade = _clamp_marked_grade(stored, reproducibility_grade)
+        # Omitting a grade preserves the stored value, including a marked NULL.
+        stamp = runs_table.update().values(status=status.value, completed_at=timestamp)
+        grade_allowed: ColumnElement[bool] = true()
+        if reproducibility_grade is not None:
+            stamp = stamp.values(reproducibility_grade=reproducibility_grade)
+            grade_allowed = _grade_write_allowed(reproducibility_grade)
         # Every token of a successful run has exactly one completed outcome
         # (the partial unique index caps it at one, so NOT EXISTS of a decided
         # outcome is the whole check). An undecided token is a row that never
@@ -982,18 +1127,22 @@ class RunLifecycleRepository:
             .scalar_subquery()
         )
         result = conn.execute(
-            runs_table.update()
-            .where(runs_table.c.run_id == run_id)
+            stamp.where(runs_table.c.run_id == run_id)
             .where(runs_table.c.status.notin_(terminal_values))
+            .where(grade_allowed)
             .where(*quiescence_clauses)
-            .values(**values, llm_call_count=state_llm_calls + operation_llm_calls)
+            .values(llm_call_count=state_llm_calls + operation_llm_calls)
         )
         if result.rowcount == 0:
-            existing = conn.execute(select(runs_table.c.status).where(runs_table.c.run_id == run_id)).fetchone()
+            existing = conn.execute(
+                select(runs_table.c.status, grade_allowed.label("grade_allowed")).where(runs_table.c.run_id == run_id)
+            ).fetchone()
             if existing is not None and existing.status in terminal_values:
                 raise _already_terminal_error(run_id, str(existing.status))
             if existing is None:
                 raise AuditIntegrityError(f"Cannot complete run {run_id}: run not found")
+            if not existing.grade_allowed:
+                raise AuditIntegrityError(f"Cannot raise the reproducibility grade of purged run {run_id}")
             # Run exists, not terminal ⇒ a quiescence arm refused
             # (only reachable for SUCCESS statuses).
             if conn.execute(select(residual_work_exists)).scalar_one():
@@ -1071,21 +1220,32 @@ class RunLifecycleRepository:
             ),
         )
 
+    def forecast_abandoned_token_count(self, run_id: str) -> int | None:
+        """Count new ADR-038 records for INTERRUPTED finalization, or return None if no sweep applies.
+
+        A sweep can have zero candidates. Finalization rechecks eligibility and
+        selects candidates under lock inside the fenced transaction.
+        """
+        with self._db.read_only_connection() as conn:
+            non_resumable_arms, _ = self._non_resumability_in(conn, run_id=run_id)
+            if not non_resumable_arms:
+                return None
+            candidates = self._abandonment_candidates(run_id).subquery()
+            return conn.execute(select(func.count()).select_from(candidates)).scalar_one()
+
     @staticmethod
     def _non_resumability_in(conn: Connection, *, run_id: str) -> tuple[tuple[str, ...], dict[str, str]]:
         """Compute the structural resume refusal once for all finalization sweeps."""
         source_states = conn.execute(
             select(run_sources_table.c.source_name, run_sources_table.c.lifecycle_state).where(run_sources_table.c.run_id == run_id)
         ).fetchall()
-        incomplete_sources = {
-            str(row.source_name): str(row.lifecycle_state)
-            for row in source_states
-            if str(row.lifecycle_state) not in SOURCE_COMPLETE_LIFECYCLE_STATES
-        }
-        checkpoint_exists = bool(
-            conn.execute(select(select(checkpoints_table.c.checkpoint_id).where(checkpoints_table.c.run_id == run_id).exists())).scalar()
-        )
+        incomplete_sources = _incomplete_sources({str(row.source_name): str(row.lifecycle_state) for row in source_states})
+        checkpoint = select(checkpoints_table.c.checkpoint_id).where(checkpoints_table.c.run_id == run_id).exists()
+        mode, checkpoint_exists = conn.execute(select(runs_table.c.run_mode, checkpoint).where(runs_table.c.run_id == run_id)).one()
         non_resumable_arms: list[str] = []
+        mode_check = check_stored_run_mode_resumable(run_id, RunMode(mode))
+        if mode_check.cause is not None:
+            non_resumable_arms.append(mode_check.cause.value)
         if not checkpoint_exists:
             non_resumable_arms.append("no_checkpoint")
         if not source_states:
@@ -1093,6 +1253,23 @@ class RunLifecycleRepository:
         if incomplete_sources:
             non_resumable_arms.append("incomplete_sources")
         return tuple(non_resumable_arms), incomplete_sources
+
+    @staticmethod
+    def _abandonment_candidates(run_id: str) -> Select[tuple[str]]:
+        """Select tokens in this run with neither a completed nor an abandoned outcome."""
+        decided_or_abandoned = (
+            select(token_outcomes_table.c.outcome_id)
+            .where(token_outcomes_table.c.run_id == run_id)
+            .where(token_outcomes_table.c.token_id == tokens_table.c.token_id)
+            .where(
+                or_(
+                    token_outcomes_table.c.completed == 1,
+                    token_outcomes_table.c.path == TerminalPath.ABANDONED.value,
+                )
+            )
+            .exists()
+        )
+        return select(tokens_table.c.token_id).where(tokens_table.c.run_id == run_id).where(~decided_or_abandoned)
 
     def _abandon_undecided_tokens_in(
         self,
@@ -1111,6 +1288,7 @@ class RunLifecycleRepository:
         run is non-resumable, tested arm for arm against the structural
         refusals a future resume would hit (``engine/orchestrator/resume.py``):
 
+        - non-live run mode             → no mode-aware resume exists;
         - no checkpoint rows            → no resume point exists;
         - no ``run_sources`` records    → ``EmptyResumeStateError``;
         - any source lifecycle outside ``SOURCE_COMPLETE_LIFECYCLE_STATES``
@@ -1119,23 +1297,11 @@ class RunLifecycleRepository:
         When the run IS resumable, undecided tokens keep their BUFFERED
         acceptances and accounting stays honestly ``closure='open'`` — a
         resume may yet decide them. The write is idempotent under the
-        documented re-finalize path (terminal → ``update_run_status(RUNNING)``
+        documented re-finalize path (terminal → leadership takeover
         → re-complete): tokens already bearing an ABANDONED row are excluded.
         On any other path the terminal UPDATE's already-terminal refusal is
         the single-winner gate, so the sweep cannot run twice.
         """
-        decided_or_abandoned = (
-            select(token_outcomes_table.c.outcome_id)
-            .where(token_outcomes_table.c.run_id == run_id)
-            .where(token_outcomes_table.c.token_id == tokens_table.c.token_id)
-            .where(
-                or_(
-                    token_outcomes_table.c.completed == 1,
-                    token_outcomes_table.c.path == TerminalPath.ABANDONED.value,
-                )
-            )
-            .exists()
-        )
         # PostgreSQL needs two statements under READ COMMITTED. First lock
         # every token for the dying run in stable order. A single
         # ``NOT EXISTS ... FOR UPDATE`` statement is insufficient: when it
@@ -1156,16 +1322,7 @@ class RunLifecycleRepository:
             .order_by(tokens_table.c.token_id)
             .with_for_update(of=tokens_table)
         ).fetchall()
-        undecided_token_ids = (
-            conn.execute(
-                select(tokens_table.c.token_id)
-                .where(tokens_table.c.run_id == run_id)
-                .where(~decided_or_abandoned)
-                .order_by(tokens_table.c.token_id)
-            )
-            .scalars()
-            .all()
-        )
+        undecided_token_ids = conn.execute(self._abandonment_candidates(run_id).order_by(tokens_table.c.token_id)).scalars().all()
         if not undecided_token_ids:
             return
 
@@ -1802,14 +1959,16 @@ class RunLifecycleRepository:
                 predicates stay beneath as the durable backstop.
 
         Raises:
-            AuditIntegrityError: If the run is not found or its status is COMPLETED (immutable)
+            AuditIntegrityError: If the run is missing, immutable or marked as purged.
             RunLeadershipLostError: If ``coordination_token`` is stale
 
         Note:
             COMPLETED runs are immutable — a completed run succeeded and its audit
             record is final. FAILED and INTERRUPTED runs CAN be transitioned back
-            to RUNNING during resume (orchestrator recovery path).
+            to RUNNING only by a successful leadership takeover.
         """
+        if status == RunStatus.RUNNING:
+            raise AuditIntegrityError("RUNNING requires a leadership takeover")
         if status in _IMMUTABLE_SUCCESS_RUN_STATUSES:
             raise AuditIntegrityError(
                 f"update_run_status() cannot set status to {status.value!r}. "
@@ -1823,27 +1982,24 @@ class RunLifecycleRepository:
             window_seconds=DEFAULT_RUN_LIVENESS_WINDOW_SECONDS,
             verb="update_run_status",
         ) as conn:
-            # When resuming to RUNNING, clear completed_at atomically.
-            # A run cannot be simultaneously RUNNING and completed — that's
-            # an impossible state that confuses operational tooling and auditors.
-            values: dict[str, Any] = {"status": status.value}
-            if status == RunStatus.RUNNING:
-                values["completed_at"] = None
-                values["reproducibility_grade"] = None
             result = conn.execute(
                 runs_table.update()
                 .where(runs_table.c.run_id == coordination_token.run_id)
                 .where(runs_table.c.status.notin_(_IMMUTABLE_SUCCESS_RUN_STATUS_VALUES))
-                .values(**values)
+                .where(runs_table.c.payloads_purged_at.is_(None))
+                .values(status=status.value)
             )
             if result.rowcount == 0:
-                existing = conn.execute(select(runs_table.c.status).where(runs_table.c.run_id == coordination_token.run_id)).fetchone()
+                existing = conn.execute(
+                    select(runs_table.c.status, runs_table.c.payloads_purged_at).where(runs_table.c.run_id == coordination_token.run_id)
+                ).fetchone()
+                if existing is not None and existing.payloads_purged_at is not None:
+                    raise AuditIntegrityError(f"Cannot change the status of purged run {run_id}")
                 if existing is not None and existing.status in _IMMUTABLE_SUCCESS_RUN_STATUS_VALUES:
                     existing_status = RunStatus(existing.status)
                     raise AuditIntegrityError(
                         f"Cannot transition run {run_id} from {existing_status.name} ({existing_status.value!r}) to {status.value!r}. "
-                        f"Successful terminal runs are immutable. "
-                        f"FAILED/INTERRUPTED runs can be resumed via update_run_status."
+                        f"Successful terminal runs are immutable."
                     )
                 raise AuditIntegrityError(f"Cannot update run status to {status.value!r}: run {run_id} not found")
 

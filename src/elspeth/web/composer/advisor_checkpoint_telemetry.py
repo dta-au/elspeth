@@ -13,14 +13,16 @@ failures still escape.
 
 from __future__ import annotations
 
-from typing import Literal
+from typing import Final, Literal
 
 import structlog
 from opentelemetry import metrics
 
 from elspeth.contracts import errors as contract_errors
+from elspeth.contracts.literal_values import literal_values
 
 AdvisorCheckpointPhase = Literal["early", "end"]
+ADVISOR_CHECKPOINT_PHASE_VALUES: Final = frozenset(literal_values(AdvisorCheckpointPhase))
 AdvisorCheckpointTelemetryVerdict = Literal["clean", "flagged", "unavailable", "request_rejected", "malformed"]
 # elspeth-25f7b757e7 (A2): which mechanism rendered the verdict. "prescan" is
 # the deterministic backend pre-scan (no provider call was made); "model"
@@ -31,6 +33,10 @@ AdvisorCheckpointTelemetryVerdict = Literal["clean", "flagged", "unavailable", "
 # rate — the evidence needed to defend the fail-closed posture — was
 # unmeasurable.
 AdvisorCheckpointVerdictSource = Literal["prescan", "model"]
+AdvisorPublicationVerdict = Literal["ADMIT", "WITHHOLD"]
+
+# The advisor_checkpoint.py loop allows two ordinary attempts and one size resend per pass.
+ADVISOR_PASS_MAX_PROVIDER_ATTEMPTS: Final = 3
 
 _ADVISOR_CHECKPOINT_PASSES_COUNTER = metrics.get_meter(__name__).create_counter(
     "composer.advisor_checkpoint.passes_used",
@@ -71,7 +77,6 @@ def record_advisor_checkpoint_pass(
     step_ids_kept: int | None,
     note_present: bool | None,
     url_redactions: int | None,
-    email_redactions: int | None,
 ) -> None:
     """Event and metric increment mirroring one persisted checkpoint pass.
 
@@ -99,7 +104,6 @@ def record_advisor_checkpoint_pass(
             step_ids_kept=step_ids_kept,
             note_present=note_present,
             url_redactions=url_redactions,
-            email_redactions=email_redactions,
         )
     except contract_errors.TIER_1_ERRORS:
         raise

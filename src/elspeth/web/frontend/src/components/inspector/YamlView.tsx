@@ -32,6 +32,14 @@ interface YamlFetchError {
   detail: string;
 }
 
+interface YamlExport {
+  sessionId: string;
+  yaml: string;
+  version: number | null;
+}
+
+const MAX_FILENAME_TITLE_LENGTH = 64;
+
 function describeYamlFetchError(error: unknown): YamlFetchError {
   const apiError = error as Partial<ApiError>;
   const detail =
@@ -48,6 +56,10 @@ function describeYamlFetchError(error: unknown): YamlFetchError {
 export function YamlView() {
   const compositionState = useSessionStore((s) => s.compositionState);
   const activeSessionId = useSessionStore((s) => s.activeSessionId);
+  const sessionTitle = useSessionStore(
+    (s) => s.sessions.find((session) => session.id === s.activeSessionId)?.title,
+  );
+  const earlierReleaseConversation = useSessionStore((s) => s.earlierReleaseConversation);
   const setExportedYamlBlobBinding = useSessionStore(
     (s) => s.setExportedYamlBlobBinding,
   );
@@ -69,14 +81,17 @@ export function YamlView() {
       ),
     [compositionProposals],
   );
-  const [yaml, setYaml] = useState<string | null>(null);
+  const [yamlExport, setYamlExport] = useState<YamlExport | null>(null);
+  const activeExport = yamlExport?.sessionId === activeSessionId ? yamlExport : null;
   const [yamlError, setYamlError] = useState<YamlFetchError | null>(null);
   const [isLoading, setIsLoading] = useState(false);
   const [retryAttempt, setRetryAttempt] = useState(0);
 
   // Fetch YAML from the backend whenever composition state version changes
   const version = compositionState?.version ?? null;
-  const hasPipelineContent = hasCompositionContent(compositionState);
+  // A conversation refusal can leave the graph unhydrated. The export
+  // endpoint reads the persisted pipeline independently.
+  const canFetchYaml = earlierReleaseConversation !== null || hasCompositionContent(compositionState);
 
   useEffect(() => {
     // The sidecar is valid only for the exact YAML returned by the most recent
@@ -84,8 +99,8 @@ export function YamlView() {
     // immediately, including while the replacement request is in flight.
     setExportedYamlBlobBinding(null);
 
-    if (!activeSessionId || version === null || !hasPipelineContent) {
-      setYaml(null);
+    if (!activeSessionId || !canFetchYaml) {
+      setYamlExport(null);
       setYamlError(null);
       setIsLoading(false);
       return;
@@ -93,14 +108,14 @@ export function YamlView() {
 
     let cancelled = false;
     setIsLoading(true);
-    setYaml(null);
+    setYamlExport(null);
     setYamlError(null);
 
     api
       .fetchYaml(activeSessionId)
-      .then(({ yaml: text, source_blob_ids }) => {
+      .then(({ yaml, source_blob_ids }) => {
         if (!cancelled) {
-          setYaml(text);
+          setYamlExport({ sessionId: activeSessionId, yaml, version });
           setYamlError(null);
           setIsLoading(false);
           // Preserve the export's blob-source sidecar so a same-session
@@ -111,7 +126,7 @@ export function YamlView() {
             source_blob_ids && Object.keys(source_blob_ids).length > 0
               ? {
                   sessionId: activeSessionId,
-                  yaml: text,
+                  yaml,
                   sourceBlobIds: source_blob_ids,
                 }
               : null,
@@ -120,7 +135,7 @@ export function YamlView() {
       })
       .catch((error: unknown) => {
         if (!cancelled) {
-          setYaml(null);
+          setYamlExport(null);
           setYamlError(describeYamlFetchError(error));
           setIsLoading(false);
           setExportedYamlBlobBinding(null);
@@ -130,7 +145,7 @@ export function YamlView() {
     return () => {
       cancelled = true;
     };
-  }, [activeSessionId, version, hasPipelineContent, setExportedYamlBlobBinding, retryAttempt]);
+  }, [activeSessionId, version, canFetchYaml, setExportedYamlBlobBinding, retryAttempt]);
 
   const pendingYamlProposal = pendingYamlProposals[0] ?? null;
   const pendingYamlProposalIsStale =
@@ -152,7 +167,7 @@ export function YamlView() {
     );
 
   // Empty state
-  if (!compositionState || version === null || !hasPipelineContent) {
+  if (!activeSessionId || !canFetchYaml) {
     if (pendingYamlProposal !== null) {
       return (
         <div className="yaml-view">
@@ -172,7 +187,7 @@ export function YamlView() {
   }
 
   // Loading state
-  if (isLoading && !yaml) {
+  if (isLoading && !activeExport?.yaml) {
     return (
       <div
         role="status"
@@ -184,7 +199,7 @@ export function YamlView() {
     );
   }
 
-  if (yamlError && !yaml) {
+  if (yamlError && !activeExport?.yaml) {
     return (
       <div className="yaml-view">
         {pendingYamlProposalPanel}
@@ -205,13 +220,22 @@ export function YamlView() {
   }
 
   // No YAML returned (unexpected empty response)
-  if (!yaml) {
+  if (!activeExport?.yaml) {
     return (
       <div className="empty-state">
         YAML will appear here once your pipeline has components.
       </div>
     );
   }
+
+  const titleSlug = (sessionTitle ?? "")
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-/, "")
+    .slice(0, MAX_FILENAME_TITLE_LENGTH)
+    .replace(/-$/, "");
+  const filenameStem = titleSlug || activeSessionId.slice(0, 8).toLowerCase();
+  const versionSuffix = activeExport.version === null ? "" : `-v${activeExport.version}`;
 
   return (
     <div className="yaml-view">
@@ -232,8 +256,8 @@ export function YamlView() {
         </div>
       )}
       <YamlDisplay
-        yaml={yaml}
-        filename={`pipeline-v${compositionState?.version ?? 1}.yaml`}
+        yaml={activeExport.yaml}
+        filename={`${filenameStem}${versionSuffix}.yaml`}
       />
     </div>
   );

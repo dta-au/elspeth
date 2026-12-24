@@ -10,18 +10,21 @@ from __future__ import annotations
 import json
 from copy import deepcopy
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 import pytest
 from pydantic import ValidationError
 from sqlalchemy import text
 
-from elspeth.contracts import ExecutionError, NodeStateStatus, NodeType, TerminalOutcome, TerminalPath
+from elspeth.contracts import ExecutionError, NodeStateStatus, NodeType, RunStatus, TerminalOutcome, TerminalPath
 from elspeth.contracts.audit import TokenRef
+from elspeth.contracts.errors import AuditIntegrityError, EarlierReleaseTransformVerdictError
 from elspeth.contracts.schema import SchemaConfig
+from elspeth.core.landscape.data_flow.serialization import record_transform_reason
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.factory import RecorderFactory
 from elspeth.core.landscape.run_coordination_repository import fenced_leader_transaction
+from elspeth.core.landscape.schema import node_states_table
 from elspeth.web.execution.diagnostics import (
     RunDiagnosticsAuditUnavailableError,
     llm_safe_diagnostics_snapshot,
@@ -36,7 +39,7 @@ from elspeth.web.execution.schemas import (
     RunDiagnosticSummary,
     RunDiagnosticToken,
 )
-from tests.fixtures.landscape import leader_coordination_token
+from tests.fixtures.landscape import leader_coordination_token, make_recorder_with_run, register_test_node
 
 _OBSERVED_SCHEMA = SchemaConfig.from_dict({"mode": "observed"})
 _DIAGNOSTIC_TIME = datetime(2026, 1, 1, tzinfo=UTC)
@@ -509,6 +512,95 @@ def _seed_diagnostics_run(db: LandscapeDB, tmp_path, *, web_run_id: str = "web-r
         )
 
 
+def _seed_non_canonical_failed_state(db: LandscapeDB, run_id: str) -> dict[str, object]:
+    setup = make_recorder_with_run(db=db, run_id=run_id)
+    transform_id = register_test_node(setup.data_flow, run_id, "batch")
+    leader = setup.coordination_token
+    data = {"x": 1}
+    _, token = setup.data_flow.create_row_with_token(
+        setup.source_node_id, 0, data, source_row_index=0, ingest_sequence=0, coordination_token=leader
+    )
+    state = setup.execution.begin_node_state(token.token_id, transform_id, 1, data, member_token=leader.membership)
+    recorded = record_transform_reason({"reason": "batch_failed", "elapsed_seconds": float("nan")})
+    envelope: dict[str, object] = json.loads(recorded.text)
+    assert set(envelope) == {"__non_canonical__", "representation", "serialization_error", "reason"}
+    assert envelope["reason"] == "batch_failed"
+    setup.execution.complete_node_state(
+        state.state_id,
+        NodeStateStatus.FAILED,
+        duration_ms=1.0,
+        error=recorded.reason,
+        recorded_reason=recorded,
+        member_token=leader.membership,
+    )
+    setup.data_flow.record_token_outcome_leader(
+        ref=TokenRef(token_id=token.token_id, run_id=run_id),
+        outcome=TerminalOutcome.FAILURE,
+        path=TerminalPath.UNROUTED,
+        error_hash=recorded.digest[:16],
+        coordination_token=leader,
+    )
+    setup.run_lifecycle.complete_run(RunStatus.FAILED, coordination_token=leader)
+    return envelope
+
+
+def test_diagnostics_preserves_non_canonical_transform_error() -> None:
+    run_id = "failed-batch"
+    with LandscapeDB.in_memory() as db:
+        envelope = _seed_non_canonical_failed_state(db, run_id)
+        diagnostics = load_run_diagnostics_from_db(db, run_id=run_id, landscape_run_id=run_id, run_status="failed")
+
+    (token,) = diagnostics.tokens
+    (state,) = token.states
+    assert state.status == "failed"
+    assert state.error == envelope
+
+
+_INVALID_STATE_ERRORS = [
+    pytest.param('{"reason":"batch_failed","__non_canonical__":false}', AuditIntegrityError, id="invalid-envelope"),
+    pytest.param(
+        '{"reason":"batch_failed","__non_canonical__":true,"repr":"private row","serialization_error":"private error"}',
+        EarlierReleaseTransformVerdictError,
+        id="retired-envelope",
+    ),
+    pytest.param(
+        '{"reason":"batch_failed","detail":{"__evidence_redacted__":"width","path":"wrong"}}',
+        AuditIntegrityError,
+        id="misplaced-marker",
+    ),
+    pytest.param('{"type":"RuntimeError","exception":"private row","exception":"boom"}', AuditIntegrityError, id="duplicate"),
+]
+
+
+@pytest.mark.parametrize(
+    ("raw", "refusal"),
+    [
+        *_INVALID_STATE_ERRORS,
+        pytest.param(None, AuditIntegrityError, id="missing-failed-error"),
+        pytest.param("{not valid json", AuditIntegrityError, id="undecodable"),
+    ],
+)
+def test_diagnostics_refuses_corrupt_node_error(raw: str | None, refusal: type[AuditIntegrityError]) -> None:
+    run_id = "failed-batch"
+    with LandscapeDB.in_memory() as db:
+        _seed_non_canonical_failed_state(db, run_id)
+        with db.write_connection() as conn:
+            conn.execute(node_states_table.update().where(node_states_table.c.run_id == run_id).values(error_json=raw))
+            conn.commit()
+        with pytest.raises(refusal) as caught:
+            load_run_diagnostics_from_db(db, run_id=run_id, landscape_run_id=run_id, run_status="failed")
+    assert "private row" not in str(caught.value)
+    assert "private error" not in str(caught.value)
+
+
+@pytest.mark.parametrize(("raw", "refusal"), _INVALID_STATE_ERRORS)
+def test_correlation_refuses_corrupt_node_error(raw: str, refusal: type[AuditIntegrityError]) -> None:
+    from elspeth.web.execution.diagnostics import _node_state_error_correlating_exception
+
+    with pytest.raises(refusal):
+        _node_state_error_correlating_exception(raw, "boom")
+
+
 def test_diagnostics_returns_bounded_tokens_states_operations_and_artifacts(tmp_path) -> None:
     db_url = f"sqlite:///{tmp_path / 'audit.db'}"
     db = LandscapeDB.from_url(db_url)
@@ -543,6 +635,53 @@ def test_diagnostics_returns_bounded_tokens_states_operations_and_artifacts(tmp_
         assert "context_after" not in diagnostics.model_dump_json()
     finally:
         db.close()
+
+
+def test_every_diagnostic_time_read_from_sqlite_names_utc(tmp_path) -> None:
+    """SQLite returns a stored UTC time without a zone; a browser takes such a time as its own local time."""
+    db = LandscapeDB.from_url(f"sqlite:///{tmp_path / 'audit.db'}")
+    try:
+        _seed_diagnostics_run(db, tmp_path)
+        factory = RecorderFactory(db)
+        leader = leader_coordination_token(factory, "web-run-1")
+        factory.data_flow.record_validation_error("source", {"html": 1}, "not text", "fixed", "discard", coordination_token=leader)
+        operation = factory.execution.begin_operation("extract", "runtime_preflight", coordination_token=leader)
+        factory.execution.complete_operation(
+            operation.operation_id, "failed", error="provider refused", duration_ms=1.0, coordination_token=leader
+        )
+
+        own_time = load_run_diagnostics_from_db(db, run_id="web-run-1", landscape_run_id="web-run-1", run_status="failed")
+        factory.execution.complete_node_state(
+            "state-token-1",
+            NodeStateStatus.FAILED,
+            duration_ms=1.0,
+            error=ExecutionError(exception="provider refused", exception_type="LLMClientError"),
+            member_token=leader.membership,
+        )
+        state_time = load_run_diagnostics_from_db(db, run_id="web-run-1", landscape_run_id="web-run-1", run_status="failed")
+    finally:
+        db.close()
+
+    for diagnostics in (own_time, state_time):
+        assert diagnostics.failure_detail is not None
+        assert diagnostics.summary.latest_activity_at is not None
+        states = [state for token in diagnostics.tokens for state in token.states]
+        times = {
+            "latest activity": [diagnostics.summary.latest_activity_at],
+            "token": [token.created_at for token in diagnostics.tokens],
+            "state start": [state.started_at for state in states],
+            "state end": [state.completed_at for state in states if state.completed_at is not None],
+            "operation start": [operation.started_at for operation in diagnostics.operations],
+            "operation end": [operation.completed_at for operation in diagnostics.operations if operation.completed_at is not None],
+            "artifact": [artifact.created_at for artifact in diagnostics.artifacts],
+            "discard": [discard.created_at for discard in diagnostics.discards],
+            "failure": [diagnostics.failure_detail.failed_at],
+        }
+        for name, values in times.items():
+            assert {value.utcoffset() for value in values} == {timedelta(0)}, name
+    assert state_time.failure_detail is not None
+    assert state_time.failure_detail.node_id == "extract"
+    assert state_time.failure_detail.failed_at in [state.completed_at for token in state_time.tokens for state in token.states]
 
 
 def test_diagnostics_projects_lineage_frames(tmp_path) -> None:
@@ -1480,7 +1619,7 @@ def test_diagnostics_failure_detail_does_not_correlate_two_exceptions_collapsed_
             state_id="state-token-0",
             member_token=leader_coordination_token(factory, web_run_id).membership,
         )
-        bystander_error = ExecutionError(exception="ValueError: api_key=sk-live-000 rejected by explode", exception_type="ValueError")
+        bystander_error = ExecutionError(exception=f"ValueError: sk-live-{'0' * 24} rejected by explode", exception_type="ValueError")
         assert bystander_error.exception == REDACTED_SECRET_TEXT  # the state side really collapsed
         factory.execution.complete_node_state(
             bystander_state.state_id,
@@ -1576,7 +1715,7 @@ def test_diagnostics_failure_detail_still_correlates_a_genuine_cause_beside_a_sc
             state_id="state-token-1",
             member_token=leader_coordination_token(factory, web_run_id).membership,
         )
-        bystander_error = ExecutionError(exception="ValueError: api_key=sk-live-000 rejected by explode", exception_type="ValueError")
+        bystander_error = ExecutionError(exception=f"ValueError: sk-live-{'0' * 24} rejected by explode", exception_type="ValueError")
         assert bystander_error.exception == REDACTED_SECRET_TEXT
         factory.execution.complete_node_state(
             bystander_state.state_id,

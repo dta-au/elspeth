@@ -31,6 +31,7 @@ from sqlalchemy import select, update
 
 from elspeth.contracts.composer_interpretation import InterpretationChoice, InterpretationKind, InterpretationSource
 from elspeth.contracts.errors import AuditIntegrityError
+from elspeth.web.sessions.interpretation_rows import interpretation_event_record_from_row
 from elspeth.web.sessions.models import interpretation_events_table
 from elspeth.web.sessions.protocol import CompositionStateRecord, InterpretationResolveError
 
@@ -79,7 +80,14 @@ def supersede_dead_site_pending_interpretation_events(
     blocks on it (elspeth-d73139155a). ``SUPERSEDED`` records the retirement
     honestly; ``ABANDONED`` is adjudicated wrong for supersession — the
     session continues (elspeth-dbc39dd367).
+
+    A pending pipeline_decision review whose user term this release does not
+    register is neither retired nor kept: no derivation can judge its site,
+    and retiring it would settle a review the user never decided. Meeting one
+    raises :class:`UnregisteredStoredDecisionReviewError`, which rolls back the
+    head advance in the same transaction.
     """
+    from elspeth.web.interpretation_state import refuse_unregistered_stored_decision_review
     from elspeth.web.sessions.pending_interpretation import _reviewed_content_identity
 
     pending_rows = connection.execute(
@@ -110,21 +118,23 @@ def supersede_dead_site_pending_interpretation_events(
 
     retired: list[RetiredDeadSiteReview] = []
     for pending_row in pending_rows:
-        kind_value = pending_row.kind
-        user_term = pending_row.user_term
-        affected_node_id = pending_row.affected_node_id
-        if type(kind_value) is not str or type(user_term) is not str or type(affected_node_id) is not str:
+        event = interpretation_event_record_from_row(pending_row)
+        kind = event.kind
+        user_term = event.user_term
+        affected_node_id = event.affected_node_id
+        if type(pending_row.kind) is not str or kind is None or type(user_term) is not str or type(affected_node_id) is not str:
             raise AuditIntegrityError(
                 "supersede_dead_site_pending_interpretation_events: pending user_approved row "
                 f"{pending_row.id!r} violates the row-shape contract"
             )
-        extinguished_reason = _extinguished_site_error(InterpretationKind(kind_value), affected_node_id, user_term)
+        refuse_unregistered_stored_decision_review(kind=kind, user_term=user_term, component_id=affected_node_id)
+        extinguished_reason = _extinguished_site_error(kind, affected_node_id, user_term)
         if extinguished_reason is None:
             continue
         retired.append(
             RetiredDeadSiteReview(
                 event_id=pending_row.id,
-                kind=kind_value,
+                kind=kind.value,
                 affected_node_id=affected_node_id,
                 reason=extinguished_reason,
             )

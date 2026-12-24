@@ -74,14 +74,16 @@ database restore is a separate controlled recovery operation.
    project. In the sanitized test environment, run the canonical detached script:
 
    ```bash
+   cd "$HOTFIX_WORKTREE" && mkdir -p "$HOTFIX_TEST_RUN/logs"
    cd "$HOTFIX_WORKTREE" && \
-     mkdir -p "$HOTFIX_TEST_RUN/logs" "$HOTFIX_TEST_RUN/tmp"
-   cd "$HOTFIX_WORKTREE" && TMPDIR="$HOTFIX_TEST_RUN/tmp" \
      scripts/full-suite-gate.sh --execute --detach --root "$HOTFIX_WORKTREE" \
      --log-dir "$HOTFIX_TEST_RUN/logs" \
-     --pytest-args "--basetemp '$HOTFIX_TEST_RUN/pytest-temp'" \
      --workers 1 --stages ruff,mypy,contracts,lints,pytest
    ```
+
+   The gate exports `TMPDIR` and gives each pytest stage a basetemp inside its
+   run directory under `$HOTFIX_TEST_RUN/logs`; it deletes a stage's basetemp
+   when the stage passes.
 
    Wait for the recorded completion marker. Read all stage exit codes and the
    frozen-tree result; do not infer success from a running process or partial

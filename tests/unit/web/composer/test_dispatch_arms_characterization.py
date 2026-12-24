@@ -77,8 +77,7 @@ Arms characterised here (all in ``tool_batch.py``):
   #2  — non-dict arguments, valid JSON, canonicalization succeeds →
         ToolArgumentError / wire_not_object (``ARG_ERROR pre-dispatch site (2/3)``)
   #4  — discovery cache-hit (``cache_hit=True`` branch; second identical cacheable call)
-  #5  — required-paths missing → ToolArgumentError / missing_required_path
-        (``ARG_ERROR pre-dispatch site (3/3)``)
+  #5  — missing required fields → ToolArgumentError / schema_shape
   #7  — advisor disabled (defense-in-depth arm)
   #8  — advisor budget exhausted (``Advisor budget exhausted`` arm)
   #9  — advisor arg-error (``_validate_advisor_arguments`` rejects) →
@@ -101,7 +100,8 @@ import pytest
 
 from elspeth.contracts.composer_audit import ComposerToolStatus, ToolArgumentErrorCategory
 from elspeth.contracts.composer_llm_audit import ToolContractDialect
-from elspeth.contracts.prompt_guard import PromptGuardContentPart, PromptGuardToolArgumentParts
+from elspeth.contracts.composer_messages import AssistantMessage, ComposerMessage, ToolCallRecord
+from elspeth.contracts.prompt_guard import DetachedPromptGuardEvidence
 from elspeth.web.composer.provider_gateway import composer_loop_tool_definitions
 from elspeth.web.composer.service import ComposerServiceImpl
 from elspeth.web.composer.tools._common import normalize_tool_result_validation
@@ -142,7 +142,7 @@ def _raw_tool_call_llm(*, name: str, raw_arguments: str) -> _FakeComposeLLM:
 
 
 def test_server_rewrite_keeps_set_pipeline_wrapped_in_provider_transcript() -> None:
-    from elspeth.web.composer.tool_batch import _replace_llm_tool_call_arguments
+    from elspeth.web.composer.tool_batch import _BatchAssistant, _replace_llm_tool_call_arguments
 
     semantic_arguments = {
         "source": {"plugin": "csv", "on_success": "rows"},
@@ -150,58 +150,28 @@ def test_server_rewrite_keeps_set_pipeline_wrapped_in_provider_transcript() -> N
         "edges": [],
         "outputs": [],
     }
-    messages: list[dict[str, Any]] = [
-        {
-            "role": "assistant",
-            "content": None,
-            "tool_calls": [
-                {
-                    "id": "call_pipeline",
-                    "type": "function",
-                    "function": {"name": "set_pipeline", "arguments": json.dumps({"pipeline": {}})},
-                }
-            ],
-        }
-    ]
-
-    _replace_llm_tool_call_arguments(
+    assistant = AssistantMessage(content=None, tool_calls=(ToolCallRecord("call_pipeline", "set_pipeline", json.dumps({"pipeline": {}})),))
+    messages: list[ComposerMessage] = [assistant]
+    active = _replace_llm_tool_call_arguments(
         messages,
+        active=_BatchAssistant(0, assistant, None),
+        call_index=0,
+        tool_name="set_pipeline",
         tool_call_id="call_pipeline",
         arguments=semantic_arguments,
         dialect=ToolContractDialect.NONE,
         semantic=True,
     )
-
-    encoded = messages[0]["tool_calls"][0]["function"]["arguments"]
+    assert messages[0] is active.message and active.message.tool_calls
+    encoded = active.message.tool_calls[0].arguments
     assert json.loads(encoded) == {"pipeline": semantic_arguments}
 
 
 def test_server_rewrite_rejects_owned_function_envelope_without_name() -> None:
     from elspeth.contracts.errors import AuditIntegrityError
-    from elspeth.web.composer.tool_batch import _replace_llm_tool_call_arguments
 
-    messages: list[dict[str, Any]] = [
-        {
-            "role": "assistant",
-            "content": None,
-            "tool_calls": [
-                {
-                    "id": "call_pipeline",
-                    "type": "function",
-                    "function": {"arguments": json.dumps({"pipeline": {}})},
-                }
-            ],
-        }
-    ]
-
-    with pytest.raises(AuditIntegrityError, match="malformed function envelope"):
-        _replace_llm_tool_call_arguments(
-            messages,
-            tool_call_id="call_pipeline",
-            arguments={"source": {}, "nodes": [], "edges": [], "outputs": []},
-            dialect=ToolContractDialect.NONE,
-            semantic=True,
-        )
+    with pytest.raises(AuditIntegrityError, match="Invalid Composer tool call"):
+        ToolCallRecord("call_pipeline", "", json.dumps({"pipeline": {}}))
 
 
 @pytest.mark.parametrize(
@@ -350,12 +320,10 @@ async def test_invalid_json_arg_error_sends_replayable_tool_call_history(
             *,
             provider_custody: object | None = None,
             credential_state: object | None = None,
-            prompt_guard_trusted_message_indexes: frozenset[int] = frozenset(),
-            prompt_guard_content_parts: tuple[tuple[PromptGuardContentPart, ...] | None, ...] | None = None,
-            prompt_guard_tool_argument_parts: tuple[tuple[PromptGuardToolArgumentParts, ...] | None, ...] | None = None,
+            prompt_guard_evidence: DetachedPromptGuardEvidence,
         ) -> Any:
             self.requests.append(deepcopy(messages))
-            return await super().__call__(messages, tools)
+            return await super().__call__(messages, tools, prompt_guard_evidence=prompt_guard_evidence)
 
     llm = CapturingLLM()
     result = await fake_composer_service._run_one_turn_for_test(llm=llm, session_id=result_session_id)
@@ -436,44 +404,24 @@ async def test_arm_required_paths_missing_records_arg_error(
     fake_composer_service: ComposerServiceImpl,
     result_session_id: str,
 ) -> None:
-    """Arm #5: required paths missing → ARG_ERROR, ToolArgumentError / missing_required_path.
-
-    tool_batch.py — ARG_ERROR pre-dispatch site (3/3).
-    ``set_source`` declares required: ["plugin", "on_success", "options",
-    "on_validation_failure"] in its JSON schema.  Passing ``{}`` means all
-    four are missing.  The loop records ``finish_arg_error`` with
-    the ``ToolArgumentError`` it builds and category
-    ``missing_required_path`` before entering the handler (S0 pin move: the
-    site used to write ``"MissingRequiredPaths"``, a class that does not exist).
-
-    Empirically verified: ``_TOOL_REQUIRED_PATHS["set_source"]`` is non-empty
-    (auto-computed from the tool declaration's json_schema; the
-    ``sources.py:375`` comment about the "deleted entry" refers to a prior
-    hand-maintained dict, not the current auto-computed index).  Running:
-        ``_TOOL_REQUIRED_PATHS.get("set_source")`` returns 4 compiled paths.
-    So ``{}`` hits the required-paths arm, not the Pydantic handler.
-
-    Pinning: exactly 1 invocation, ARG_ERROR status, and the outcome carries
-    category ``missing_required_path`` (not the ``model_validation`` category
-    the Pydantic handler would produce on fallthrough).
-    """
+    """Missing fields produce one schema refusal in declaration order before model admission."""
     llm = _raw_tool_call_llm(name="set_source", raw_arguments=json.dumps({}))
     result = await fake_composer_service._run_one_turn_for_test(llm=llm, session_id=result_session_id)
 
-    assert len(result.tool_invocations) == 1, (
-        f"Expected exactly 1 invocation (one missing-required-paths tool call), got {len(result.tool_invocations)}"
-    )
-    statuses = [inv.status for inv in result.tool_invocations]
-    assert ComposerToolStatus.ARG_ERROR in statuses, (
-        f"ARG_ERROR not in recorded statuses {statuses!r}; audit trail did not record the missing-paths failure"
-    )
+    (invocation,) = result.tool_invocations
+    assert invocation.status is ComposerToolStatus.ARG_ERROR
+    assert invocation.error_category is ToolArgumentErrorCategory.SCHEMA_SHAPE
+    assert invocation.version_after is None
+    assert json.loads(invocation.result_canonical) == {
+        "success": False,
+        "error_code": "schema_validation",
+        "error": "Tool 'set_source' arguments do not match the declared schema.",
+        "validation_errors": [
+            {"loc": [name], "msg": "Required value is missing", "type": "missing"} for name in ("plugin", "on_success", "options")
+        ],
+    }
     outcomes = [(o.error_class, o.error_category) for o in result.tool_outcomes]
-    assert outcomes == [("ToolArgumentError", ToolArgumentErrorCategory.MISSING_REQUIRED_PATH)], (
-        f"Unexpected outcome classification {outcomes!r}. "
-        "Either the required-paths arm was not reached (set_source not in _TOOL_REQUIRED_PATHS) "
-        "or the classification changed — inspect tool_batch.py "
-        "(ARG_ERROR pre-dispatch site 3/3)."
-    )
+    assert outcomes == [("ToolArgumentError", ToolArgumentErrorCategory.SCHEMA_SHAPE)]
 
 
 # ---------------------------------------------------------------------------

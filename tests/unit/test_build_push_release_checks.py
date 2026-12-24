@@ -291,7 +291,7 @@ def test_build_push_verifies_ruleset_required_checks_for_image_sha() -> None:
     assert "scripts/cicd/check_release_required_checks.py" in run
     assert '--sha "$IMAGE_SHA"' in run
     assert '--repo "$GITHUB_REPOSITORY"' in run
-    assert "--target-branch main" in run
+    assert "--ruleset-name main" in run
     assert "check_name=CI%20Success" not in run
     assert "Workflow run trigger already supplied successful CI conclusion" not in run
 
@@ -300,10 +300,9 @@ def test_build_push_grants_read_permissions_for_required_check_verifier() -> Non
     """The verifier must be able to read rulesets, check runs, and statuses."""
     job = _build_push_job()
 
-    assert job["permissions"]["actions"] == "read"
+    assert job["permissions"]["contents"] == "read"
     assert job["permissions"]["checks"] == "read"
     assert job["permissions"]["statuses"] == "read"
-    assert job["permissions"]["pull-requests"] == "read"
 
 
 def test_image_metadata_binds_oci_revision_to_the_checked_out_image_sha() -> None:
@@ -369,6 +368,8 @@ def test_smoke_test_image_selection_is_registry_aware() -> None:
     step = _step(job, "Determine smoke-test images")
     run = step["run"]
 
+    assert step["env"]["PUSH_GHCR"] == "${{ needs.build-push.outputs.push_ghcr }}"
+    assert step["env"]["PUSH_ACR"] == "${{ needs.build-push.outputs.push_acr }}"
     assert step["env"]["GHCR_DIGEST"] == "${{ needs.build-push.outputs.ghcr_digest }}"
     assert step["env"]["ACR_DIGEST"] == "${{ needs.build-push.outputs.acr_digest }}"
     assert step["env"]["ACR_REGISTRY"] == "${{ secrets.ACR_REGISTRY }}"
@@ -699,7 +700,7 @@ def test_release_dockerfile_keeps_builder_os_packages_out_of_the_runtime() -> No
 
     assert (
         "FROM gcr.io/distroless/cc-debian13:debug-nonroot"
-        "@sha256:36978857457484568ebc541e7b47b291c30ffa2ae292d3d15ea5d294c0247f27 AS runtime"
+        "@sha256:c366020d90478ea2a9deee4bc99aac7517a43728d717cf3b5e1c9b61a996b68f AS runtime"
     ) in runtime
     # Distroless ships no Python 3.14, so the uv-managed interpreter the venv
     # records travels with it, at the same /opt/python path as in the builder.
@@ -709,6 +710,17 @@ def test_release_dockerfile_keeps_builder_os_packages_out_of_the_runtime() -> No
     assert "RUN " not in runtime
     assert 'ENTRYPOINT ["/opt/venv/bin/elspeth"]' in runtime
     assert "ln -s /busybox/sh /runtime-root/usr/bin/sh" in dockerfile
+
+
+def test_release_dockerfile_stages_system_xml_libraries_and_notices() -> None:
+    builder = _stage_instructions("builder")
+    packages = next(instruction for instruction in builder if "apt-get install" in instruction)
+    assert {"libxml2-dev", "libxslt1-dev", "zlib1g-dev"} <= set(packages.split())
+    stage = next(instruction for instruction in builder if "dpkg-query -L" in instruction)
+    assert "for pkg in libxml2 libxslt1.1 liblzma5 libgcrypt20 libgpg-error0;" in stage
+    assert "cp -a --parents -t /runtime-root" in stage
+    assert '"/usr/share/doc/$pkg/copyright"' in stage
+    assert '"/runtime-root/var/lib/dpkg/status.d/$pkg"' in stage
 
 
 def test_registry_smoke_checks_runtime_identity_and_web_directories() -> None:
@@ -815,7 +827,7 @@ def _canonical_extras_validation_block(install_mode: str) -> str:
         set -- "$@" --extra "$e"; \\
     done && \\
     test "$#" -gt 0 && \\
-    uv sync --frozen "$@" {install_mode} --active"""
+    uv sync --frozen "$@" {install_mode} --active --no-binary-package lxml"""
 
 
 def _assert_canonical_extras_validation_blocks(blocks: list[str]) -> None:
@@ -842,6 +854,7 @@ def test_release_dockerfile_defaults_to_all_extras_and_validates_both_sync_layer
         ('set -- "$@" --extra "$e"', 'set -- "$@" --group "$e"'),
         ('test "$#" -gt 0', 'test "$#" -ge 0'),
         ('uv sync --frozen "$@" --no-install-project --active', 'uv sync --frozen "$@" --active'),
+        (" --no-binary-package lxml", ""),
     ],
 )
 def test_extras_validator_canonical_comparison_rejects_behavior_mutations(original: str, replacement: str) -> None:
@@ -867,7 +880,7 @@ def test_extras_validator_canonical_comparison_rejects_guard_reordering() -> Non
 
 def test_extras_validator_extraction_preserves_trailing_behavior_for_canonical_rejection() -> None:
     dockerfile = DOCKERFILE.read_text(encoding="utf-8")
-    original = '    uv sync --frozen "$@" --no-install-project --active'
+    original = '    uv sync --frozen "$@" --no-install-project --active --no-binary-package lxml'
     mutated = original + " && \\\n    false"
 
     blocks = _extras_validation_blocks(dockerfile.replace(original, mutated, 1))
@@ -903,7 +916,20 @@ def test_release_workflow_proves_lean_postgres_image_before_registry_push() -> N
     assert "postgresql://" in run
     assert "postgresql+psycopg://" in run
     step_names = [step.get("name") for step in job["steps"]]
-    assert step_names.index("Verify lean PostgreSQL image contract") < step_names.index("Build and push to GHCR")
+    verify = step_names.index("Verify lean PostgreSQL image contract")
+    assert step_names[verify + 1 : verify + 3] == ["Check shipped licence texts in the lean image", "Remove the lean image"]
+    for index, step in enumerate(job["steps"]):
+        if step.get("uses", "").startswith(("docker/login-action@", "docker/build-push-action@")) or step.get("id") == "acr-copy":
+            assert verify + 2 < index, step["name"]
+
+
+def test_lean_image_tag_is_private_to_each_run_attempt() -> None:
+    job = _build_push_job()
+    run = _step_run(job, "Verify lean PostgreSQL image contract")
+    assert 'LEAN_IMAGE="elspeth-lean-postgres:${IMAGE_SHA}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"' in run.splitlines()
+    assert 'echo "LEAN_IMAGE=$LEAN_IMAGE" >> "$GITHUB_ENV"' in run.splitlines()
+    assert '--tag "$LEAN_IMAGE"' in run
+    assert _step_run(job, "Remove the lean image") == 'docker image rm "$LEAN_IMAGE"'
 
 
 def test_generic_registry_builds_explicitly_select_all_extras() -> None:
@@ -956,7 +982,7 @@ def test_release_image_bakes_the_reviewed_rds_trust_root() -> None:
     assert "!deploy/aws-ecs/trust/global-bundle.pem" in dockerignore
     assert "COPY deploy/aws-ecs/trust/global-bundle.pem " in dockerfile
     assert "/runtime-root/etc/elspeth/rds/global-bundle.pem" in dockerfile
-    assert "chmod 0444" in dockerfile
+    assert "find /runtime-root/etc/elspeth -type f -exec chmod 0444 {} +" in dockerfile
     assert RDS_BUNDLE_SHA256 in dockerfile
     assert "chown -R 0:0 /runtime-root/etc/elspeth" in dockerfile
     assert "find /runtime-root/etc/elspeth -type d -exec chmod 0755 {} +" in dockerfile
@@ -979,7 +1005,47 @@ def test_release_workflow_verifies_trust_root_under_read_only_rootfs() -> None:
         assert "rds-ca-rsa2048-g1" in script
         assert "deploy/aws-ecs/trust/global-bundle.pem.sha256" in script
         assert "verify_aws_rds_trust_bundle" in script
-        assert "docker run --rm --read-only" in script
-        assert "stat -c" in script
-        assert "0:0:444" in script
+        # Pin both trust files and their permissions within each verification
+        # step. Other checks in these steps also run read-only containers.
+        assert 'docker run --rm --read-only --entrypoint python "$image" -c' in script
+        assert 'docker run --rm --read-only --entrypoint /bin/sh "$image" -c' in script
+        for path in ("/etc/elspeth/rds/global-bundle.pem", "/etc/elspeth/rds/global-bundle.pem.sha256"):
+            assert f'test "$(stat -c "%u:%g:%a" {path})" = "0:0:444"' in script
         assert "sha256sum -c global-bundle.pem.sha256" in script
+
+
+# Each release image's licence check is a step of its own whose whole run is
+# the call, so nothing in the step's shell can pass the check over. What this
+# claims, and no more: each such step runs the script unconditionally, and its
+# failure fails the job. An edit that sets out to defeat the wiring is for
+# code review, as for any workflow.
+LICENCE_CHECK_SCRIPT = REPO_ROOT / "scripts" / "cicd" / "check_shipped_licences.sh"
+LICENCE_CHECK_STEPS = [
+    (
+        "build-push",
+        "Check shipped licence texts in the lean image",
+        'bash scripts/cicd/check_shipped_licences.sh "$LEAN_IMAGE"',
+    ),
+    (
+        "smoke-test",
+        "Check shipped licence texts in the published images",
+        'bash scripts/cicd/check_shipped_licences.sh "$GHCR_IMAGE" "$ACR_IMAGE"',
+    ),
+]
+
+
+@pytest.mark.parametrize(("job_name", "step_name", "call"), LICENCE_CHECK_STEPS)
+def test_release_image_licence_step_is_the_whole_call(job_name: str, step_name: str, call: str) -> None:
+    assert LICENCE_CHECK_SCRIPT.is_file()
+    job = _job(job_name)
+    step = _step(job, step_name)
+    run = step.get("run", "")
+    # Exactly the call: a plain scalar, or a block scalar with its one newline.
+    assert isinstance(run, str) and run in (call, call + "\n")
+    # Only a name and the call: any other key (if, continue-on-error, shell,
+    # env, working-directory, ...) could change what runs or what a failure does.
+    assert set(step) == {"name", "run"}
+    # Nor may the job or the workflow ignore the failure or change the shell.
+    assert "continue-on-error" not in job
+    assert "shell" not in job.get("defaults", {}).get("run", {})
+    assert "shell" not in _workflow().get("defaults", {}).get("run", {})

@@ -13,14 +13,15 @@ from pydantic import Field, field_validator, model_validator
 
 from elspeth.contracts import Determinism
 from elspeth.contracts.contexts import TransformContext
-from elspeth.contracts.errors import RowErrorEntry, TransformErrorReason
-from elspeth.contracts.plugin_assistance import PluginAssistance
+from elspeth.contracts.errors import TransformErrorReason
+from elspeth.contracts.evidence_excerpt import evidence_count, evidence_field, evidence_index, evidence_type, excerpt_text
+from elspeth.contracts.plugin_assistance import ComposerHint, PluginAssistance
 from elspeth.contracts.schema import FieldDefinition, SchemaConfig
 from elspeth.contracts.schema_contract import PipelineRow
 from elspeth.plugins.infrastructure.base import BaseTransform
 from elspeth.plugins.infrastructure.config_base import TransformDataConfig
 from elspeth.plugins.infrastructure.results import TransformResult
-from elspeth.plugins.transforms._batch_row_types import MAX_BATCH_ROWS, BatchRowTypeError, require_scalar_group_key
+from elspeth.plugins.transforms._batch_row_types import MAX_BATCH_ROWS, BatchRowTypeError, batch_key_error, require_scalar_group_key
 from elspeth.plugins.transforms._scalar_buckets import (
     ConfiguredScalarLabel,
     append_unique_bucket_value,
@@ -185,12 +186,13 @@ class BatchPairedPreference(BaseTransform):
     name = "batch_paired_preference"
     determinism = Determinism.DETERMINISTIC
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:6558016bd881b03c"
+    source_file_hash: str | None = "sha256:9cafdc462f4f1667"
     config_model = BatchPairedPreferenceConfig
     is_batch_aware = True
     max_batch_rows: int = MAX_BATCH_ROWS
     # Not passthrough-capable: a flush reduces the batch to summary rows, not one row per buffered row.
     flush_emits_one_row_per_buffered_row = False
+    flush_may_emit_multiple_rows = True
     usage_when_to_use: str = (
         "Use when a pair ID identifies matched baseline and candidate rows in the same flushed window and you "
         "need win, loss, tie, and score-delta summaries."
@@ -226,14 +228,26 @@ class BatchPairedPreference(BaseTransform):
                 issue_code=None,
                 summary="Compares paired variant scores and emits win/loss/tie preference metrics.",
                 composer_hints=(
-                    "Use output_mode: transform; passthrough requires one emitted row per buffered row. A failed batch applies on_error to every buffered input; discard records quarantine outcomes.",
-                    "Use batch_paired_preference under aggregations with a trigger; it compares variants within pair_field groups.",
-                    f"An aggregation trigger count above {MAX_BATCH_ROWS} is refused before the run; a flush over "
-                    f"{MAX_BATCH_ROWS} buffered rows fails the whole batch (batch_too_large), so do not rely on an "
-                    "end-of-source flush (omitted trigger) when the input can exceed it.",
-                    "pair_field, variant_field, and score_field must be three distinct fields.",
-                    "baseline_variant defaults to the first-seen variant; incomplete pairs are counted but not compared.",
-                    "Output is paired preference metrics, not the original rows.",
+                    ComposerHint(
+                        "Use output_mode: transform; passthrough requires one emitted row per buffered row. A failed batch applies on_error to every buffered input; discard records quarantine outcomes.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        "Use batch_paired_preference under aggregations with a trigger; it compares variants within pair_field groups.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        f"An aggregation trigger count above {MAX_BATCH_ROWS} is refused before the run; a flush over "
+                        f"{MAX_BATCH_ROWS} buffered rows fails the whole batch (batch_too_large), so do not rely on an "
+                        "end-of-source flush (omitted trigger) when the input can exceed it.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint("pair_field, variant_field, and score_field must be three distinct fields.", requires_tools=frozenset()),
+                    ComposerHint(
+                        "baseline_variant defaults to the first-seen variant; incomplete pairs are counted but not compared.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint("Output is paired preference metrics, not the original rows.", requires_tools=frozenset()),
                 ),
             )
         return None
@@ -311,7 +325,7 @@ class BatchPairedPreference(BaseTransform):
         if raw_score is None:
             return _ScoreEntry(variant=variant, row_index=row_index, score=None, missing=True)
 
-        if type(raw_score) not in (int, float):
+        if type(raw_score) is not int and type(raw_score) is not float:
             # BATCH-level failure, not a skip. The branches around this one
             # skip-and-report deliberately (a missing score and a non-finite
             # float are counted as incomplete pairs); a wrong TYPE is not, and
@@ -324,7 +338,7 @@ class BatchPairedPreference(BaseTransform):
                 field=self._score_field,
                 row_index=row_index,
                 expected="numeric (int or float)",
-                found=type(raw_score).__name__,
+                found=evidence_type(raw_score),
             )
 
         if type(raw_score) is float and not math.isfinite(raw_score):
@@ -342,19 +356,12 @@ class BatchPairedPreference(BaseTransform):
 
     def _non_finite_variant_error(self, rows: list[PipelineRow]) -> TransformResult | None:
         """Return an error if any row carries a non-finite variant key (B4.5-d)."""
-        row_errors: list[RowErrorEntry] = []
-        for row_index, row in enumerate(rows):
-            if self._is_non_finite_variant(row[self._variant_field]):
-                row_errors.append({"row_index": row_index, "reason": "non_finite_variant"})
-        if not row_errors:
-            return None
-        reason: TransformErrorReason = {
-            "reason": "validation_failed",
-            "cause": "non_finite_variant",
-            "field": self._variant_field,
-            "row_errors": row_errors,
-        }
-        return TransformResult.error(reason, retryable=False)
+        field = self._variant_field
+        return batch_key_error(
+            field=field,
+            cause="non_finite_variant",
+            indices=(i for i, row in enumerate(rows) if self._is_non_finite_variant(row[field])),
+        )
 
     def _collect_pairs(self, rows: list[PipelineRow]) -> tuple[list[tuple[Any, list[_ScoreEntry]]], list[Any]]:
         pairs: list[tuple[Any, list[_ScoreEntry]]] = []
@@ -391,32 +398,20 @@ class BatchPairedPreference(BaseTransform):
     def _duplicate_variant_in_pair_error(self, pairs: list[tuple[Any, list[_ScoreEntry]]]) -> TransformResult | None:
         """Return an error if any pair contains two entries with the same variant (B4.5-e).
 
-        The reason names the batch row INDEX of each repeated entry, never the
+        The reason samples batch row indices of repeated entries, never the
         pair id: a pair id is row content, and the audit reason records where
         the fault is, not what the row said.
         """
-        row_errors: list[RowErrorEntry] = []
-        for _pair_id, entries in pairs:
-            for entry in self._duplicate_variant_entries(entries):
-                row_errors.append({"row_index": entry.row_index, "reason": "duplicate_variant_in_pair"})
-        if not row_errors:
-            return None
-        row_errors.sort(key=lambda row_error: row_error["row_index"])
-        reason: TransformErrorReason = {
-            "reason": "validation_failed",
-            "cause": "duplicate_variant_in_pair",
-            "field": self._variant_field,
-            "row_errors": row_errors,
-        }
-        return TransformResult.error(reason, retryable=False)
+        indices = sorted(entry.row_index for _, entries in pairs for entry in self._duplicate_variant_entries(entries))
+        return batch_key_error(field=self._variant_field, cause="duplicate_variant_in_pair", indices=indices)
 
     @staticmethod
     def _error_for_batch_too_large(*, batch_size: int, max_batch_rows: int) -> TransformResult:
         reason: TransformErrorReason = {
             "reason": "validation_failed",
             "cause": "batch_too_large",
-            "batch_size": batch_size,
-            "expected": f"at most {max_batch_rows} rows",
+            "batch_size": evidence_count(batch_size),
+            "expected": f"at most {evidence_count(max_batch_rows)} rows",
         }
         return TransformResult.error(reason, retryable=False)
 
@@ -483,10 +478,10 @@ class BatchPairedPreference(BaseTransform):
                 overflow_reason: TransformErrorReason = {
                     "reason": "float_overflow",
                     "operation": str(exc) or "paired_delta",
-                    "field": self._score_field,
+                    "field": evidence_field(self._score_field),
                     "row_errors": [
-                        {"row_index": baseline.row_index, "reason": "float_overflow"},
-                        {"row_index": candidate.row_index, "reason": "float_overflow"},
+                        {"row_index": evidence_index(baseline.row_index), "reason": "float_overflow"},
+                        {"row_index": evidence_index(candidate.row_index), "reason": "float_overflow"},
                     ],
                 }
                 return {}, TransformResult.error(overflow_reason, retryable=False)
@@ -506,9 +501,9 @@ class BatchPairedPreference(BaseTransform):
             no_complete_pairs_reason: TransformErrorReason = {
                 "reason": "validation_failed",
                 "cause": "no_complete_pairs",
-                "field": self._variant_field,
-                "batch_size": batch_size,
-                "count": len(pairs),
+                "field": evidence_field(self._variant_field),
+                "batch_size": evidence_count(batch_size),
+                "count": evidence_count(len(pairs)),
             }
             return {}, TransformResult.error(no_complete_pairs_reason, retryable=False)
 
@@ -536,7 +531,7 @@ class BatchPairedPreference(BaseTransform):
             aggregate_overflow_reason: TransformErrorReason = {
                 "reason": "float_overflow",
                 "operation": str(exc) or "paired_preference",
-                "field": self._score_field,
+                "field": evidence_field(self._score_field),
             }
             return {}, TransformResult.error(aggregate_overflow_reason, retryable=False)
 
@@ -616,9 +611,9 @@ class BatchPairedPreference(BaseTransform):
                 {
                     "reason": "validation_failed",
                     "cause": "baseline_variant_missing",
-                    "field": self._variant_field,
-                    "expected": str(baseline_variant),
-                    "count": len(variants),
+                    "field": evidence_field(self._variant_field),
+                    "expected": excerpt_text(str(baseline_variant)),
+                    "count": evidence_count(len(variants)),
                 },
                 retryable=False,
             )
@@ -629,7 +624,7 @@ class BatchPairedPreference(BaseTransform):
                 {
                     "reason": "validation_failed",
                     "cause": "insufficient_variants",
-                    "count": len(variants),
+                    "count": evidence_count(len(variants)),
                 },
                 retryable=False,
             )

@@ -229,16 +229,20 @@ The checkpoint was corrupted or source data changed. Options:
 ### A row raised an unexpected error
 
 The run stopped with a traceback from a transform (a plugin bug or an ELSPETH
-failure, on the leader or on an `elspeth join` follower), not with a routed
-row error. The row's work item is left `failed` with no outcome, and the run
-cannot be recorded as completed while it is: a finalization over it is
-refused with `FAILED scheduler work whose token has no terminal outcome`.
+failure), not with a routed row error. The row's work item is left `failed`
+with no outcome, and the run cannot be recorded as completed while it is.
+
+When this happens on an `elspeth join` follower, only that follower stops. The
+leader goes on with the other rows. At the end of its input it takes the row
+back and processes it, as soon as the follower has left the run. If the row
+fails there too, the run stops with that error, and the steps below apply. If
+you stop the run before that, it ends interrupted, and a resume processes the
+row.
 
 In ordinary streaming mode (`snapshot_for_resume: false`), resume can process
 the row again only if the run had finished reading its source before it
 stopped. For example, the error came after an aggregation or
-collector that holds rows until the end of the source, or on a follower while
-the leader finished reading. If the source was still being read, as in a
+collector that holds rows until the end of the source. If the source was still being read, as in a
 single-process run where a transform raised mid-stream, resume refuses with
 `source lifecycle is incomplete (…) — resume replays only persisted row
 payloads, so unread source rows may exist; start a fresh run`. That refusal
@@ -257,19 +261,26 @@ Otherwise:
    the queue, records a `resume_requeue_failed` scheduler event for it, and
    processes it again from the node where its work started, under a new
    attempt number. A row that already has an outcome, including one routed to
-   `on_error`, is not processed again.
+   `on_error`, is not processed again. The one exception is a row that had
+   split into several rows, described below.
 
 Notes:
 
 - The row is processed at least once more: an external call the failed
   attempt made before it raised may be made again, as when a crashed worker's
   row is taken over.
+- The error can come just after a row was split (a `fork` or a transform that
+  returns several rows) and before the new rows were queued. The original row
+  then already has a `fork_parent` or `expand_parent` outcome, and resume
+  still returns it to the queue. Resume queues the rows that were recorded and
+  creates no second set. A transform that returned several rows is not called
+  again. For a fork, the gate and any transform that ran before it in the same
+  claim can be called again, as after a process that died at that point.
 - If the cause is not fixed, resume fails the same way, the run stays
   `failed` and nothing is recorded as completed. Resume again after the fix.
-  If that failed resume had already taken a row waiting for its sink, the row
-  is held until its item lease (300 seconds) lapses; a resume before then
-  processes the requeued row but stops with `residual scheduler work`, and a
-  later resume finishes the run.
+  You can resume again at once: rows that the failed resume had taken are
+  free again when it ends. If it stopped while it wrote an output, the next
+  resume first waits for that write's own lease, up to 5 minutes.
 - `elspeth abandon` refuses a `failed` run as resumable. To give up on the
   run instead, start a fresh one.
 
@@ -293,19 +304,152 @@ elspeth abandon <RUN_ID> --settings pipeline.yaml --database ./runs/audit.db --e
 
 Undecided tokens are recorded as `abandoned` (ADR-038), followers are
 departed, and the seat is vacated. Reprocess the source with a fresh run. If
-the dry run reports `Resumable: yes`, use `elspeth resume` instead.
+the dry run reports `Resumable: yes`, use `elspeth resume` instead, unless a
+web server started the run (see the next section).
+
+### "this run was started by the web service and is still running there"
+
+The refusal has the reason `run_owned_by_admitting_service`. A web server
+continues such a run by itself, also after a restart, so there is normally
+nothing to do. To take the run over from the command line, wait until its
+leader seat has expired, end the run, then resume it:
+
+```bash
+elspeth abandon <RUN_ID> --settings pipeline.yaml --database ./runs/audit.db --execute
+elspeth resume <RUN_ID> --settings pipeline.yaml --database ./runs/audit.db --execute
+```
+
+A web run that is already `failed` or `interrupted` needs no `abandon`.
 
 ---
+
+### "The storage has not shown this file yet"
+
+On shared network storage (`payload_store.shared: true`), a file that one
+server wrote can become visible to another server late. ELSPETH looks again
+for up to a second. If the file still does not show, the step that reads it
+fails for that row only. The row follows the step's `on_error`, and the error
+names the file and the row field. The run continues with the other rows.
+
+Wait a few minutes, then run the affected rows again. A resume or a replay of
+the same run gives the step the same error, also if the file shows by then.
+
+There is one exception. If an earlier step split one row into several, and the
+file was late for only some of them, a replay refuses the file to all of them.
+The run itself is right, but its replay ends with exit code 4 and reports a
+difference from the source run. If you need a run that can be replayed, start
+the pipeline again as a new run once the file shows. Do not edit the audit
+record.
+
+- A `blob_rows` source checks its files before its first row. If one is not
+  visible, the run stops before any row. Start it again.
+- If a row names a late file that no step reads, the output contains the row
+  with its reference unchanged. This run then does not protect that file from
+  retention.
+- A late file that holds the run's own records, or that is late when another
+  worker or a resume takes over a recorded row, still stops the run. Resume the
+  run after a few minutes.
+- If the same file is late in every run, it is probably gone. Look for it on
+  the storage server itself. If it is not there, store the same file again, for
+  example with a new upload, and run the rows again. If it is there, check the
+  mount.
+- A file that is missing from local storage, or that holds other bytes, still
+  stops the run.
+
+---
+
+### "Payload reference is absent from source-run audit evidence" in a replay
+
+A run cannot be replayed or verified if a step such as `value_transform`,
+`type_coerce` or `reference_join` sets the field that holds a file reference,
+and a later step reads that file. The same holds for other steps that declare
+the field as new output. The run itself and its output are right, but the
+replay or verification ends with exit code 4. To copy a reference into another
+field, use `field_mapper`. Then start the pipeline again as a new run. That run
+can be replayed and verified.
+
+---
+
+### The database was slow or stuck
+
+A payload ledger step that meets a lock wait, a time limit or a lost
+connection before its commit is repeated in a new transaction, for up to 30
+seconds per operation. The first wait of a step is logged once as a warning:
+
+```text
+The payload ledger is waiting for the Landscape database (<dialect> <host> <database>) in its <step> step: <reason>. It repeats the step within its time budget.
+```
+
+If the budget runs out, the run fails with the last database error, and a
+note on that error says how long and how often the ledger waited, on which
+database, and in which step. The note also says what is known about the
+step:
+
+- `This step saved nothing.` The step never sent its commit.
+- `This step saved nothing. The claim before it is saved; ...` The step was
+  a seal or an abort. The claim that it follows is saved, and its attempt
+  stays pending until a takeover or a resume settles it.
+- `It is not known whether the step that this read confirms was saved.` The
+  commit was sent and the read that confirms it ran out of time. The run
+  ends with `PayloadCommitUnknown`. A resume reads the ledger and decides.
+
+In each case a resume is safe: it writes nothing twice.
+
+1. Check the database for a long-held lock, a long transaction or heavy load
+   (PostgreSQL: `pg_stat_activity` and `pg_locks`; SQLite: another process
+   that holds the file's write lock, or storage that is slow to complete a
+   commit).
+2. When the database answers again, resume the run with `elspeth resume`.
+
+Where a metrics exporter is installed, the counters
+`payload_ledger_phase_waits_total`, `payload_ledger_phase_retries_total` and
+`payload_ledger_phase_budget_exhausted_total` show such waits by step and
+reason before a run fails. The reason `removal` is a run that waits for
+content which `purge` or `reconcile-payloads` is removing; see
+[Interpret progress and retry](database-maintenance.md#interpret-progress-and-retry).
+
+On SQLite, every other write of a run to the Landscape database also waits
+when another connection holds the file's write lock: it asks for the lock
+again for up to the run liveness window (80 seconds). The first refusal is
+logged once as a warning:
+
+```text
+A Landscape write is waiting for the SQLite write lock. It asks again for up to 80 s.
+```
+
+With `--format json` the warning is a log record on stderr, separate from the
+error event that may follow
+([Errors in JSON Mode](../guides/user-manual.md#errors-in-json-mode)).
+
+A write that is still refused at the end of the window fails the run with
+`database is locked`, and a note on that error says how long it waited and
+that nothing was written. Check as in step 1, then resume the run. A run
+that failed this way while its source was still being read, or before it
+recorded any work, is refused by the resume check with the reason, as for
+any other failure at that point: start a fresh run. The
+heartbeat of a run, best-effort coordination events and the web sign-in
+audit do not wait this long: they ask once, with the 5-second timeout of the
+connection.
+
+If the web service is stopped while the database has been stuck for more
+than about 30 seconds, the service is ended hard, because it gets 30 seconds
+to stop. A Landscape write that was waiting for the lock had written
+nothing. A ledger step that was waiting to be repeated had saved nothing;
+a step that was waiting for its confirmation may or may not be saved, and
+the takeover or resume reads the ledger and decides. The run continues by
+takeover or resume, as after any other process death, and the rules above
+for a run whose source was not read to its end apply.
 
 ## Prevention
 
 To reduce resume scenarios:
 
-1. **Use frequent checkpoints** for critical pipelines:
+1. **Keep checkpoints enabled.** A resume needs one. The frequency does not
+   decide which rows a resume repeats, because finished rows are recorded with
+   the output write itself:
    ```yaml
    checkpoint:
      enabled: true
-     frequency: every_row
    ```
 
 2. **Monitor pipeline processes** with health checks

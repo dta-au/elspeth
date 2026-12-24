@@ -41,6 +41,7 @@ from elspeth.contracts.composer_interpretation import InterpretationKind
 from elspeth.contracts.enums import CreationModality
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.freeze import freeze_fields
+from elspeth.contracts.plugin_capabilities import ControlRole, PluginCapability
 from elspeth.contracts.trust_boundary import observation_boundary, trust_boundary
 from elspeth.core.config import RuntimeNodeName, validate_runtime_node_name
 from elspeth.web.composer.authority_hashing import composer_authority_hash
@@ -177,6 +178,10 @@ _SAFE_PUBLIC_RESPONSE_TEXT_BY_FIELD: Mapping[str, frozenset[str]] = MappingProxy
         # server-authored identifier. Only codes in the emitted-code registry
         # survive; any other value is summarized like free text.
         "error_code": REGISTERED_ERROR_CODES,
+        # A required-control refusal's ``missing_controls[]`` entries name the
+        # control by closed enum values; the selected plugin name is summarized.
+        "control_capability": frozenset(capability.value for capability in PluginCapability),
+        "control_role": frozenset(role.value for role in ControlRole),
     }
 )
 _SAFE_PUBLIC_RESPONSE_INTEGER_FIELDS = frozenset(
@@ -194,6 +199,7 @@ _SAFE_PUBLIC_RESPONSE_INTEGER_FIELDS = frozenset(
         "start_char",
         "end_char",
         "next_offset_chars",
+        "uncovered_llm_steps",
     }
 )
 # Exactly the classes the web ARG_ERROR producers raise, pinned by the
@@ -351,6 +357,58 @@ def _summarize_external_response_value(value: object) -> str:
     if value is None:
         return _REDACTED_RESPONSE_NULL
     return _REDACTED_RESPONSE_VALUE
+
+
+def _hidden_response_field(position: int) -> str:
+    """The name written in place of the ``position``-th field name that is not shown."""
+    return f"_redacted_response_field_{position}"
+
+
+def hidden_response_field_names(count: int) -> frozenset[str]:
+    """The names a projected mapping carries when it has ``count`` fields and shows none of their names."""
+    return frozenset(_hidden_response_field(position) for position in range(1, count + 1))
+
+
+def projected_response_field_names(names: AbstractSet[str]) -> frozenset[str]:
+    """The names ``_project_untrusted_response_structure`` writes for a mapping with these field names."""
+    shown = _SAFE_UNTRUSTED_RESPONSE_STRUCTURE_KEYS & names
+    return shown | hidden_response_field_names(len(names) - len(shown))
+
+
+def is_response_projection_limit(value: JsonValue) -> bool:
+    """Whether a stored value is the text that stands in for one value over the projection budget."""
+    return value == _REDACTED_RESPONSE_PROJECTION_LIMIT
+
+
+def is_withheld_response_mapping(value: JsonValue) -> bool:
+    """Whether a stored value is one of the two texts that stand in for a whole mapping."""
+    return is_response_projection_limit(value) or value == _REDACTED_RESPONSE_MAPPING
+
+
+def is_withheld_response_sequence(value: JsonValue) -> bool:
+    """Whether a stored value is one of the two texts that stand in for a whole list."""
+    return is_response_projection_limit(value) or value == _REDACTED_RESPONSE_SEQUENCE
+
+
+def is_projected_response_structure(value: JsonValue, *, depth: int = 0) -> bool:
+    """Whether a stored value has exactly the form ``_project_untrusted_response_structure`` writes.
+
+    Such a value holds shape only: shown or numbered field names, null,
+    booleans and the fixed summary texts. Integers do not occur, because no
+    shown field name is a public counter. Any other text, number or field name
+    means that the value is not a projection.
+    """
+    if depth > RESPONSE_PROJECTION_MAX_DEPTH:
+        return False
+    if type(value) is dict:
+        return value.keys() == projected_response_field_names(value.keys()) and all(
+            is_projected_response_structure(child, depth=depth + 1) for child in value.values()
+        )
+    if type(value) is list:
+        return all(is_projected_response_structure(child, depth=depth + 1) for child in value)
+    if value is None or type(value) is bool:
+        return True
+    return value in _STABLE_RESPONSE_SENTINELS
 
 
 def _summarize_arg_error_text(value: str | None, *, label: str) -> str | None:
@@ -531,7 +589,7 @@ def _project_untrusted_response_structure(
                 projected_key = key
             else:
                 hidden_index += 1
-                projected_key = f"_redacted_response_field_{hidden_index}"
+                projected_key = _hidden_response_field(hidden_index)
             projected[projected_key] = _project_untrusted_response_structure(
                 child,
                 path=(*path, projected_key),
@@ -1572,14 +1630,13 @@ class SetSourceFromBlobArgumentsModel(BaseModel):
     -------------------
     The JSON schema for ``set_source_from_blob`` does NOT list
     ``options`` as required; the handler at
-    :func:`_execute_set_source_from_blob` reads it via
-    ``arguments.get("options", {})``.  We mirror that absent-equals-empty
-    semantics with ``Field(default_factory=dict)`` rather than declaring
-    ``options: dict | None = None``.  Reason: the summarizer needs to
-    handle a real mapping value and should record an absent slot as an
-    empty option shape, not as a separate ``None`` shape.  Defaulting to
-    ``{}`` preserves "absent = no options" at the argument boundary AND
-    records it accurately on the audit side as an empty-options dict.
+    :func:`_execute_set_source_from_blob` tells an absent slot from a
+    supplied one through ``model_fields_set``: absent keeps the stored
+    options of a same-plugin source, supplied replaces them whole. The slot
+    is declared with ``Field(default_factory=dict)`` rather than
+    ``options: dict | None = None`` because the summarizer needs a real
+    mapping value. The audit side omits an absent slot and records a supplied
+    empty mapping as an empty option shape, so the two stay distinguishable.
 
     ``plugin`` omission triggers MIME-type-based inference. Failure-choice
     omission is tracked by model_fields_set and preserves only an existing
@@ -1858,10 +1915,9 @@ class _SetPipelineNamedSourceModel(BaseModel):
 class _SetPipelineSourceModel(_SetPipelineNamedSourceModel):
     """Nested model for ``set_pipeline.source``.
 
-    Mirrors the JSON schema's ``source`` sub-object declared at
-    ``tools.py:949-1012``.  Required: ``plugin``, ``on_success`` (matching
-    the inner ``required: ["plugin", "on_success"]`` of the JSON schema).
-    All other fields are optional at the boundary; the runtime handler in
+    Mirrors the ``source`` schema in ``tools/sessions.py``. It requires
+    ``plugin``, ``on_success`` and ``on_validation_failure``.
+    All other fields are optional at the boundary. The runtime handler in
     :func:`_execute_set_pipeline` resolves them (``blob_id`` →
     :func:`_resolve_source_blob`; ``inline_blob`` →
     :func:`_prepare_blob_create`; ``options.path`` →
@@ -1889,15 +1945,10 @@ class _SetPipelineSourceModel(_SetPipelineNamedSourceModel):
 
     ``blob_id`` / ``inline_blob`` exclusivity
     ------------------------------------------
-    The JSON schema does NOT encode "exactly one of (blob_id, inline_blob)
-    or neither" (JSON Schema's ``oneOf`` is not used here); the handler at
-    :func:`_execute_set_pipeline` (``tools.py:4039``) rejects the
-    both-supplied case at runtime.  We deliberately do NOT replicate the
-    exclusivity at the Pydantic model layer — the handler's existing check
-    produces a recoverable ``_failure_result`` with a repair hint that the
-    LLM can act on, whereas a Pydantic-level rejection would surface as a
-    bare ARG_ERROR with no repair guidance.  Two channels for two failure
-    shapes (type vs semantic).
+    For each field, null means absent. Both may be absent.
+    ``build_set_pipeline_candidate`` rejects two non-null bindings with
+    ``source_binding_ambiguous``. Keeping this check in semantic admission
+    lets the LLM receive a repair hint instead of a bare ARG_ERROR.
     """
 
     blob_id: str | None = None
@@ -2332,13 +2383,6 @@ class PromptPartSubstringTarget(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
 
-class BlobSubstringTarget(BaseModel):
-    kind: Literal["blob"]
-    blob_id: str
-
-    model_config = ConfigDict(extra="forbid", strict=True)
-
-
 class SubstringEditModel(BaseModel):
     old: Annotated[str, Sensitive(summarizer=_summarize_inline_blob_content)]
     replacement: Annotated[str, Sensitive(summarizer=_summarize_inline_blob_content)]
@@ -2348,7 +2392,7 @@ class SubstringEditModel(BaseModel):
 
 
 class ChangeSubstringArgumentsModel(BaseModel):
-    target: Annotated[NodeOptionSubstringTarget | PromptPartSubstringTarget | BlobSubstringTarget, Field(discriminator="kind")]
+    target: Annotated[NodeOptionSubstringTarget | PromptPartSubstringTarget, Field(discriminator="kind")]
     expected_sha256: str
     expected_state_id: str | None = None
     edits: list[SubstringEditModel] = Field(min_length=1, max_length=32)
@@ -2532,6 +2576,12 @@ def _redact_via_policy(
     redacted: dict[str, Any] = dict(arguments)
     if policy_closes_unknown_arguments(policy):
         known_argument_keys = set(policy.known_argument_keys)
+        # Failed listing calls can reach audit before argument validation.
+        # Only a valid numeric position may survive under the offset key.
+        if tool_name in {"list_blobs", "list_composer_blobs"} and "offset" in arguments:
+            offset = arguments["offset"]
+            if type(offset) is not int or not 0 <= offset <= 2**53 - 1:
+                known_argument_keys.discard("offset")
         unknown_keys = [key for key in arguments if key not in known_argument_keys]
         for key in unknown_keys:
             # ``redacted`` is a fresh copy of ``arguments`` and ``unknown_keys``
@@ -3063,9 +3113,8 @@ _LIST_BLOBS_REASON = HandlesNoSensitiveDataReason(
         "session blob inventory — id/filename/mime_type/size_bytes/created_by/creation_modality per blob, no raw content",
     ),
     why_arguments_safe=(
-        "list_blobs accepts no arguments — the JSON schema declares an empty properties "
-        "object with additionalProperties=false, and redaction strips any unknown keys "
-        "before persistence; the handler enumerates the session inventory directly."
+        "list_blobs accepts only a nonnegative safe integer offset into the session inventory. "
+        "Redaction strips malformed offsets and unknown keys before persistence."
     ),
     why_responses_safe=(
         "Response is the blob-inventory list — operator-uploaded filenames, mime_types, "
@@ -3080,10 +3129,8 @@ _LIST_BLOBS_REASON = HandlesNoSensitiveDataReason(
 _LIST_COMPOSER_BLOBS_REASON = HandlesNoSensitiveDataReason(
     sensitive_data_locations=("session blob inventory — id/filename/mime_type/size_bytes/content_hash per ready blob, no raw content",),
     why_arguments_safe=(
-        "list_composer_blobs accepts no arguments — its JSON schema declares an "
-        "empty properties object with additionalProperties=false, and redaction strips "
-        "any unknown keys before persistence; the handler enumerates ready blobs from "
-        "the session-scoped inventory."
+        "list_composer_blobs accepts only a nonnegative safe integer offset into the ready session files. "
+        "Redaction strips malformed offsets and unknown keys before persistence."
     ),
     why_responses_safe=(
         "Response is the ADR-034 H4 visibility shape — blob_id, mime_type, "
@@ -3123,30 +3170,15 @@ def _summarize_blob_content(content: str) -> str:
     return "<redacted-blob-content>"
 
 
-class _AffectedConsumerShadowModel(BaseModel):
-    """Redaction shadow for ``_AffectedConsumer`` (tools/_common.py).
-
-    One pipeline-structural scalar string, the consumer's node id; it carries
-    no operator payload.
-    """
-
-    id: str
-
-    model_config = ConfigDict(extra="forbid")
-
-
 class _GraphRepairSuggestionShadowModel(BaseModel):
     """Redaction shadow for ``_GraphRepairSuggestion`` (tools/_common.py).
 
-    Mirrors a serialized ``graph_repair_suggestions[*]`` dict: the facts of one
-    duplicate consumer. Every field is a structural scalar or a list of
-    :class:`_AffectedConsumerShadowModel`; there is no open-carrier leaf.
+    Mirrors a serialized ``graph_repair_suggestions[*]`` dict. Both fields
+    are scalar strings. Only validation errors name connections and readers.
     """
 
     code: str
-    connection: str
     reason: str
-    affected_consumers: list[_AffectedConsumerShadowModel]
 
     model_config = ConfigDict(extra="forbid")
 
@@ -3237,6 +3269,22 @@ class _CoalesceUnionTypeDetailShadowModel(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
 
+class _MissingRequiredControlShadowModel(BaseModel):
+    """Redaction shadow for ``MissingRequiredControl.to_dict()`` (state.py).
+
+    ``control_capability`` and ``control_role`` are closed enum values that the
+    scalar projection keeps; ``control_plugin`` is summarized like any text;
+    ``uncovered_llm_steps`` is a public count.
+    """
+
+    control_capability: str
+    control_role: str
+    control_plugin: str
+    uncovered_llm_steps: int
+
+    model_config = ConfigDict(extra="forbid")
+
+
 class _ValidationEntryShadowModel(BaseModel):
     """Redaction shadow for ``ValidationEntry.to_dict()`` (state.py).
 
@@ -3269,6 +3317,7 @@ class _ValidationEntryShadowModel(BaseModel):
     row_union_schema: _RowUnionSchemaDetailShadowModel | None = None
     coalesce_union_type: _CoalesceUnionTypeDetailShadowModel | None = None
     rejected_component: str | None = None
+    missing_controls: list[_MissingRequiredControlShadowModel] | None = None
 
     model_config = ConfigDict(extra="forbid")
 
@@ -4056,6 +4105,7 @@ MANIFEST: Mapping[str, ToolRedaction] = MappingProxyType(
         # _BLOB_DISCOVERY_TOOLS, 5 entries (4 declarative + 1 type-driven).
         "list_blobs": ToolRedaction(
             policy=ToolRedactionPolicy(
+                known_argument_keys=("offset",),
                 redact_unknown_argument_keys=True,
                 handles_no_sensitive_data=True,
                 handles_no_sensitive_data_reason_struct=_LIST_BLOBS_REASON,
@@ -4063,6 +4113,7 @@ MANIFEST: Mapping[str, ToolRedaction] = MappingProxyType(
         ),
         "list_composer_blobs": ToolRedaction(
             policy=ToolRedactionPolicy(
+                known_argument_keys=("offset",),
                 redact_unknown_argument_keys=True,
                 handles_no_sensitive_data=True,
                 handles_no_sensitive_data_reason_struct=_LIST_COMPOSER_BLOBS_REASON,
@@ -4224,6 +4275,10 @@ def _redact_declarative_known_response_value(
     telemetry: RedactionTelemetry,
 ) -> Any:
     """Apply a type/value disposition after declarative key admission."""
+    if field_name == "post_call_hints":
+        # Match the typed envelope's opaque sequence summary. Redacting the
+        # individual fields would leave unreadable hint records in history.
+        return _summarize_external_response_value(value)
     if field_name == "success":
         return value if type(value) is bool else _summarize_external_response_value(value)
     if field_name in _SAFE_PUBLIC_RESPONSE_INTEGER_FIELDS:

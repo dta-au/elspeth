@@ -32,6 +32,7 @@ from elspeth.engine.token_traversal import _TransformTerminal
 from elspeth.engine.work_items import WorkItem
 from elspeth.testing import make_contract, make_row, make_token_info
 from tests.fixtures.factories import make_context
+from tests.fixtures.group_bindings import collector_binding
 from tests.fixtures.landscape import (
     RecorderSetup,
     claim_test_work_item,
@@ -40,6 +41,7 @@ from tests.fixtures.landscape import (
     register_test_node,
 )
 from tests.unit.engine.test_processor import (
+    _claim_processor_token,
     _make_factory,
     _make_mock_transform,
     _make_processor,
@@ -88,7 +90,6 @@ def _build(
     mode: ProcessorMode,
     executor: _HoldingCollectorExecutor | None,
     with_union_before_collector: bool = False,
-    group_bindings: GroupBindingRegistry | None = None,
 ) -> tuple[RowProcessor, RecorderSetup, MockClock]:
     """Real RowProcessor over a real scheduler DB, one collector node in the traversal.
 
@@ -137,6 +138,27 @@ def _build(
             coalesce_node_map={},
             collector_node_map={STITCH: NodeID(COLLECTOR_NODE)},
         )
+    bindings: tuple[GroupBinding, ...] = (
+        collector_binding(
+            opener_node_id=NodeID("explode"),
+            closer_node_id=NodeID(COLLECTOR_NODE),
+            closer_name=STITCH,
+            policy="require_all",
+        ),
+    )
+    if with_union_before_collector:
+        bindings += (
+            GroupBinding(
+                kind=FrameKind.FORK,
+                opener_node_id=NodeID("gate::variants"),
+                opener_name="variants",
+                closer_node_id=NodeID(UNION_NODE),
+                closer_name="variants",
+                closer_kind=CloserKind.ROW_UNION,
+                policy="require_all",
+                member_roster=("control", "treatment"),
+            ),
+        )
     processor = RowProcessor(
         execution=setup.execution,
         data_flow=setup.data_flow,
@@ -145,7 +167,7 @@ def _build(
         source_node_id=NodeID(SOURCE_NODE),
         source_on_success="default",
         traversal=traversal,
-        group_bindings=group_bindings,
+        group_bindings=GroupBindingRegistry(bindings=bindings),
         scheduler=setup.factory.scheduler,
         barrier_restore_reads=setup.factory.barrier_restore,
         scheduler_lease_owner=LEADER_OWNER if leader else "follower-1",
@@ -154,6 +176,8 @@ def _build(
         clock=clock,
         mode=mode,
         collector_executor=cast(Any, executor),
+        check_coordination_latch=None,
+        stop_cause=None,
     )
     return processor, setup, clock
 
@@ -353,7 +377,6 @@ class TestOpenerChildrenCarryTheCollectorCursor:
             success_reason={"action": "expand"},
         )
         token = make_token_info(data={"value": 42})
-        _persist_token_for_scheduler(factory, token)
         child_items: list[WorkItem] = []
 
         with patch.object(processor._transform_executor, "execute_transform", side_effect=lambda **kw: (multi, kw["token"], None)):
@@ -361,11 +384,13 @@ class TestOpenerChildrenCarryTheCollectorCursor:
                 transform=transform,
                 current_token=token,
                 ctx=make_context(
-                    run_id="test-run", landscape=factory.data_flow, coordination_token=leader_coordination_token(factory, "test-run")
+                    run_id="test-run",
+                    landscape=factory.data_flow,
+                    coordination_token=leader_coordination_token(factory, "test-run"),
+                    work_item=_claim_processor_token(factory, token, node_id=opener_node),
                 ),
                 node_id=opener_node,
                 child_items=child_items,
-                coalesce_node_id=None,
                 coalesce_name=None,
                 current_on_success_sink="default",
                 attempt_offset=0,
@@ -702,10 +727,9 @@ class TestNestedReleaseCursor:
         _db, factory = _make_factory()
         processor = self._processor(factory)
         merged = make_token_info(data={"v": 1}, lineage_path=(self.OUTER_EXPAND,) if in_scope else ())
-        captured: list[WorkItem] = []
         with (
             patch.object(processor, "_complete_coalesce_fire"),
-            patch.object(processor, "_drain_work_queue", side_effect=lambda item, ctx: captured.append(item) or []),
+            patch.object(processor, "drain_released_continuations", return_value=[]) as drain,
         ):
             processor.complete_coalesce_merge(
                 coalesce_name=CoalesceName("merge"),
@@ -717,7 +741,8 @@ class TestNestedReleaseCursor:
                     run_id="test-run", landscape=factory.data_flow, coordination_token=leader_coordination_token(factory, "test-run")
                 ),
             )
-        [item] = captured
+        drain.assert_called_once()
+        [item] = drain.call_args.args[0]
         if in_scope:
             assert (item.collector_name, item.coalesce_name, item.coalesce_node_id) == (CollectorName("outer_stitch"), None, None)
         else:
@@ -772,26 +797,10 @@ class TestDepthTwoReleaseHoldsAtTheCollector:
         token a union releases inside a scope must reach the collector node
         and hold there (durable BLOCKED row under the compound key), driven
         through the real drain from the release's own continuation item."""
-        registry = GroupBindingRegistry(
-            bindings=(
-                GroupBinding(
-                    kind=FrameKind.EXPAND,
-                    opener_node_id=NodeID("explode"),
-                    opener_name="explode",
-                    closer_node_id=NodeID(COLLECTOR_NODE),
-                    closer_name="stitch",
-                    closer_kind=CloserKind.COLLECTOR,
-                    policy="require_all",
-                    member_roster=(),
-                ),
-            )
-        )
         executor = _HoldingCollectorExecutor()
-        processor, setup, _clock = _build(
-            mode=ProcessorMode.LEADER, executor=executor, with_union_before_collector=True, group_bindings=registry
-        )
+        processor, setup, _clock = _build(mode=ProcessorMode.LEADER, executor=executor, with_union_before_collector=True)
         released = _expand_member(setup, sequence=11)
-        registry.register_expand_group(_group_of(released), opener_name="explode")
+        processor._group_bindings.register_expand_group(_group_of(released), opener_name="explode")
 
         [item] = processor.released_row_union_items(row_union_name=RowUnionName("variants"), released_tokens=(released,))
         assert (item.current_node_id, item.collector_name) == (NodeID(AFTER_UNION), STITCH)

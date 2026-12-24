@@ -2,21 +2,28 @@
 
 from __future__ import annotations
 
+import time
 import urllib.parse
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import httpx
 import pytest
+import respx
 
 from elspeth.contracts import CallStatus
+from elspeth.contracts.call_data import HTTPCallError
 from elspeth.contracts.coordination import CoordinationToken
-from elspeth.contracts.enums import RunMode
-from elspeth.contracts.errors import AuditIntegrityError
+from elspeth.contracts.enums import CallType, RunMode
+from elspeth.contracts.errors import AuditIntegrityError, LimiterWaitExceeded, LimiterWaitInterrupted, VerificationMismatchError
+from elspeth.contracts.row_data import CallDataResult, CallDataState
+from elspeth.core.canonical import canonical_json
+from elspeth.core.landscape.factory import RecorderFactory
 from elspeth.core.security.web import SSRFBlockedError, SSRFSafeRequest
+from elspeth.engine.orchestrator.call_mode_session import AuditedCallModeSession
 from elspeth.plugins.infrastructure.clients.dataverse import (
     DataverseClient,
     DataverseClientError,
@@ -24,6 +31,7 @@ from elspeth.plugins.infrastructure.clients.dataverse import (
 )
 from elspeth.plugins.infrastructure.clients.fingerprinting import fingerprint_url
 from elspeth.plugins.infrastructure.config_base import PluginConfigError
+from tests.fixtures.deployment_options import DATAVERSE_OPTIONS
 
 
 @pytest.mark.parametrize("consumption", ["not_started", "partial", "closed", "empty", "discarded"])
@@ -139,7 +147,7 @@ VALID_AUTH = {
 }
 
 # Valid environment URL
-VALID_ENV_URL = "https://myorg.crm.dynamics.com"
+VALID_ENV_URL = DATAVERSE_OPTIONS["environment_url"]
 
 
 def _base_config(**overrides: Any) -> dict[str, Any]:
@@ -183,7 +191,7 @@ def test_discovery_query_guidance_matches_accepted_configuration() -> None:
 
     assistance = DataverseSource.get_agent_assistance()
     assert assistance is not None
-    hints = " ".join(assistance.composer_hints)
+    hints = " ".join(hint.text for hint in assistance.composer_hints)
     assert "query_mode" not in hints
     assert "exactly one of entity (structured OData) or fetch_xml (FetchXML)" in hints
     assert "select/filter/orderby/top require entity" in hints
@@ -397,6 +405,268 @@ def _make_source(config: dict[str, Any]) -> Any:
     from elspeth.plugins.sources.dataverse import DataverseSource
 
     return DataverseSource(config)
+
+
+@pytest.mark.parametrize("refused_attempt", [1, 2], ids=["metadata", "odata-page"])
+def test_source_records_limiter_refusal_before_failing_load(monkeypatch: pytest.MonkeyPatch, refused_attempt: int) -> None:
+    source = _make_source(_base_config(include_formatted_values=True))
+    ctx = _mock_source_context()
+    attempts = 0
+    now = 0.0
+
+    def acquire(**_kwargs: Any) -> None:
+        nonlocal attempts, now
+        attempts += 1
+        if attempts == refused_attempt:
+            now += 1.375
+            raise LimiterWaitExceeded("dataverse_source", 1.25)
+
+    def metadata(*_args: Any, **_kwargs: Any) -> httpx.Response:
+        assert attempts == 1 and refused_attempt == 2
+        return httpx.Response(200, json={"LogicalName": "contact", "EntitySetName": "contacts"})
+
+    with patch("azure.identity.ClientSecretCredential", new=_client_secret_credential_factory):
+        source.on_start(_mock_lifecycle_context())
+    monkeypatch.setattr(time, "perf_counter", lambda: now)
+    monkeypatch.setattr(source._client, "_limiter", SimpleNamespace(acquire=acquire))
+    monkeypatch.setattr(source._client, "_validate_url_ssrf", _make_ssrf_safe)
+    monkeypatch.setattr(source._client._client, "get", metadata)
+    try:
+        with pytest.raises(LimiterWaitExceeded) as raised:
+            list(source.load(ctx))
+    finally:
+        source.close()
+    assert raised.value.service == "dataverse_source" and raised.value.wait_budget_seconds == 1.25
+    assert attempts == ctx.record_call.call_count == refused_attempt
+    call = ctx.record_call.call_args.kwargs
+    assert call["status"] is CallStatus.ERROR
+    assert call["latency_ms"] is None and call["limiter_wait_ms"] == 1375.0
+    assert call["error"]["request_sent"] is False and call["error"]["refusal_category"] == "rate_limiter"
+    assert LimiterWaitExceeded.from_audit_dict(call["error"]).service == "dataverse_source"
+    assert "Authorization" not in call["request_data"]["headers"]
+    if refused_attempt == 2:
+        assert "FormattedValue" in call["request_data"]["headers"]["Prefer"]
+
+
+def _read_dataverse_page(*, refuse_token: bool, session: AuditedCallModeSession | None = None) -> list[dict[str, Any]]:
+    source = _make_source(_base_config(include_formatted_values=True))
+    lifecycle = _mock_lifecycle_context()
+    ctx = _mock_source_context()
+    lifecycle.call_mode_session = ctx.call_mode_session = session
+    ctx.record_call = _CallRecorder(side_effect=iter(SimpleNamespace(call_index=i, call_id=f"live-{i}") for i in range(2)))
+    with (
+        patch("azure.identity.ClientSecretCredential") as credential,
+        patch.object(DataverseClient, "_validate_url_ssrf", side_effect=_make_ssrf_safe) as dns,
+        respx.mock,
+    ):
+        credential.return_value.get_token.side_effect = [
+            _CredentialToken(),
+            _CredentialToken("example\tvalue" if refuse_token else "valid"),
+        ]
+        route = respx.route().mock(
+            side_effect=[
+                httpx.Response(200, json={"LogicalName": "contact", "EntitySetName": "contacts"}),
+                httpx.Response(200, json={"value": []}),
+            ]
+        )
+        source.on_start(lifecycle)
+        try:
+            if refuse_token:
+                with pytest.raises(DataverseClientError, match="Outbound HTTP header value rejected"):
+                    list(source.load(ctx))
+            else:
+                assert list(source.load(ctx)) == []
+        finally:
+            source.close()
+        assert dns.call_count == route.call_count == (1 if refuse_token else 2)
+    assert ctx.record_call.call_count == 2
+    return [item.kwargs for item in ctx.record_call.call_args_list]
+
+
+@pytest.mark.parametrize("archive_refused", [False, True])
+@pytest.mark.parametrize("live_refused", [False, True])
+def test_verify_dataverse_page_header_refusal(monkeypatch: pytest.MonkeyPatch, archive_refused: bool, live_refused: bool) -> None:
+    """Use the source's own recorded metadata and page calls as the verify archive."""
+    monkeypatch.setenv("ELSPETH_FINGERPRINT_KEY", "dataverse-test-key")
+    monkeypatch.delenv("ELSPETH_ALLOW_RAW_SECRETS", raising=False)
+    archive = _read_dataverse_page(refuse_token=archive_refused)
+    factory = Mock(spec=RecorderFactory)
+    calls = [
+        SimpleNamespace(
+            call_id=f"source-{i}",
+            call_index=i,
+            state_id=None,
+            operation_id="source-operation",
+            call_type=CallType.HTTP,
+            status=record["status"],
+            error_json=canonical_json(record["error"]) if "error" in record else None,
+            latency_ms=record["latency_ms"],
+            limiter_wait_ms=record["limiter_wait_ms"],
+        )
+        for i, record in enumerate(archive)
+    ]
+    requests = {
+        call.call_id: CallDataResult(state=CallDataState.AVAILABLE, data=record["request_data"])
+        for call, record in zip(calls, archive, strict=True)
+    }
+    responses = {
+        call.call_id: CallDataResult(state=CallDataState.AVAILABLE, data=record["response_data"])
+        if "response_data" in record
+        else CallDataResult(state=CallDataState.NEVER_STORED, data=None)
+        for call, record in zip(calls, archive, strict=True)
+    }
+    factory.query.get_all_calls_for_run.return_value = []
+    factory.execution.superseded_call_ids.return_value = frozenset()
+    factory.execution.get_all_operation_calls_for_run.return_value = calls
+    factory.execution.get_operation.return_value = SimpleNamespace(operation_type="source_load")
+    factory.execution.list_source_calls_for_current_parent.return_value = calls
+    factory.execution.get_call_request_data.side_effect = requests.__getitem__
+    factory.execution.get_call_response_data.side_effect = responses.__getitem__
+    factory.execution.find_call_for_current_parent.side_effect = lambda **kwargs: calls[kwargs["current_call_index"]]
+    session = AuditedCallModeSession(
+        factory,
+        current_run_id="test-run-123",
+        source_run_id="source",
+        mode=RunMode.VERIFY,
+        coordination_token=CoordinationToken(run_id="test-run-123", worker_id="worker:test", leader_epoch=1),
+    )
+    live = _read_dataverse_page(refuse_token=live_refused, session=session)
+    for record, refused in ((archive[1], archive_refused), (live[1], live_refused)):
+        headers = record["request_data"]["headers"]
+        assert "FormattedValue" in headers["Prefer"]
+        if refused:
+            assert "Authorization" not in headers
+            assert record["status"] is CallStatus.ERROR and record["latency_ms"] is None
+            assert record["error"] == HTTPCallError.invalid_header().to_dict()
+            assert "response_data" not in record
+        else:
+            assert headers["Authorization"].startswith("<fingerprint:")
+    decisions = [result.kwargs for result in factory.execution.record_verification_decision.call_args_list]
+    assert [(d["source_call_id"], d["current_call_id"], d["is_match"]) for d in decisions] == [
+        ("source-0", "live-0", True),
+        ("source-1", "live-1", archive_refused == live_refused),
+    ]
+    if archive_refused == live_refused:
+        session.assert_complete()
+    else:
+        with pytest.raises(VerificationMismatchError, match="1 mismatches"):
+            session.assert_complete()
+
+
+@pytest.mark.parametrize(
+    ("throttled", "status", "refusal"),
+    [(0, 429, None), (1, 503, None), (1, 429, "header"), (1, 503, "limiter")],
+    ids=["metadata", "page", "header-refused-page-retry", "limiter-refused-page-retry"],
+)
+def test_verify_dataverse_throttle_attempts(monkeypatch: pytest.MonkeyPatch, throttled: int, status: int, refusal: str | None) -> None:
+    """Each GET attempt has its own position, including one refused before a retry."""
+    from contextlib import closing
+
+    from elspeth.contracts.audit import decode_call_error
+    from elspeth.contracts.enums import NodeType
+    from elspeth.contracts.hashing import CANONICAL_VERSION
+    from elspeth.contracts.plugin_context import PluginContext
+    from tests.fixtures.landscape import leader_coordination_token, make_recorder_with_run, register_test_node
+
+    monkeypatch.setenv("ELSPETH_FINGERPRINT_KEY", "dataverse-test-key")
+    monkeypatch.delenv("ELSPETH_ALLOW_RAW_SECRETS", raising=False)
+    setup = make_recorder_with_run(run_id="source", source_plugin_name="dataverse")
+    execution = setup.execution
+    with closing(setup.db):
+        for mode in (RunMode.LIVE, RunMode.VERIFY):
+            run_id = setup.run_id if mode is RunMode.LIVE else "verify"
+            if mode is RunMode.VERIFY:
+                setup.run_lifecycle.begin_run(
+                    config={},
+                    canonical_version=CANONICAL_VERSION,
+                    run_id=run_id,
+                    run_mode=mode,
+                    replay_from_run_id=setup.run_id,
+                    openrouter_catalog_sha256="0" * 64,
+                    openrouter_catalog_source="bundled",
+                )
+                register_test_node(setup.data_flow, run_id, setup.source_node_id, node_type=NodeType.SOURCE, plugin_name="dataverse")
+            token = leader_coordination_token(setup.factory, run_id)
+            operation = execution.begin_operation(setup.source_node_id, "source_load", coordination_token=token)
+            session = None
+            if mode is RunMode.VERIFY:
+                session = AuditedCallModeSession(
+                    setup.factory, current_run_id=run_id, source_run_id=setup.run_id, mode=mode, coordination_token=token
+                )
+            ctx = PluginContext(
+                run_id=run_id,
+                config={},
+                landscape=setup.factory.plugin_audit_writer(),
+                node_id=setup.source_node_id,
+                operation_id=operation.operation_id,
+                coordination_token=token,
+                telemetry_emit=lambda _event: None,
+                run_mode=mode,
+                replay_from=setup.run_id if session else None,
+                call_mode_session=session,
+            )
+            source = _make_source(_base_config(include_formatted_values=True))
+            lifecycle = _mock_lifecycle_context(run_id)
+            lifecycle.call_mode_session = session
+            wait = _CallRecorder(return_value=False)
+            lifecycle.shutdown_event = SimpleNamespace(wait=wait)
+            if refusal == "limiter":
+                acquire = _CallRecorder(side_effect=iter([None, None, LimiterWaitExceeded("dataverse_source", 0.5)]))
+                lifecycle.rate_limit_registry = SimpleNamespace(get_limiter=_CallRecorder(return_value=SimpleNamespace(acquire=acquire)))
+            replies = [
+                httpx.Response(200, json={"LogicalName": "contact", "EntitySetName": "contacts"}),
+                httpx.Response(200, json={"value": []}),
+            ]
+            replies.insert(throttled, httpx.Response(status, headers={"Retry-After": "2"}))
+            with (
+                patch("azure.identity.ClientSecretCredential") as credential,
+                patch.object(DataverseClient, "_validate_url_ssrf", side_effect=_make_ssrf_safe),
+                respx.mock,
+                closing(source),
+            ):
+                credential.return_value.get_token.side_effect = [
+                    _CredentialToken(run_id),
+                    _CredentialToken(run_id),
+                    _CredentialToken("invalid\ttoken" if refusal == "header" else run_id),
+                ]
+                route = respx.route().mock(side_effect=replies)
+                source.on_start(lifecycle)
+                if refusal == "header":
+                    with pytest.raises(DataverseClientError, match="Outbound HTTP header value rejected"):
+                        list(source.load(ctx))
+                elif refusal == "limiter":
+                    with pytest.raises(LimiterWaitExceeded):
+                        list(source.load(ctx))
+                else:
+                    assert list(source.load(ctx)) == []
+                assert route.call_count == (2 if refusal else 3)
+            wait.assert_called_once()
+            assert wait.call_args.kwargs["timeout"] == 2.0
+            calls = sorted(execution.get_operation_calls(operation.operation_id), key=lambda call: call.call_index)
+            assert [call.call_index for call in calls] == [0, 1, 2]
+            error = decode_call_error(calls[throttled].error_json)
+            assert error and error["status_code"] == status and error["retry_wait_ms"] == 2000
+            if refusal is not None:
+                expected = (
+                    HTTPCallError.invalid_header().to_dict()
+                    if refusal == "header"
+                    else LimiterWaitExceeded("dataverse_source", 0.5).to_audit_dict()
+                )
+                assert decode_call_error(calls[-1].error_json) == expected
+                assert calls[-1].latency_ms is None
+            else:
+                assert calls[throttled].request_hash == calls[throttled + 1].request_hash
+                assert calls[throttled + 1].status is CallStatus.SUCCESS
+            if session is None:
+                archived = calls
+            else:
+                session.assert_complete()
+                decisions = execution.get_verification_decisions_for_run(run_id)
+                assert archived[throttled].request_hash != calls[throttled].request_hash
+                assert len(decisions) == len(calls)
+                assert {(d.source_call_id, d.current_call_id, d.is_match) for d in decisions} == {
+                    (previous.call_id, current.call_id, True) for previous, current in zip(archived, calls, strict=True)
+                }
 
 
 def _make_source_unlocked(config: dict[str, Any]) -> Any:
@@ -1117,7 +1387,7 @@ class TestBuildQueryUrl:
         """URL with entity only, no query params."""
         source = _make_source(_base_config())
         url = source._build_query_url("contacts")
-        assert url == "https://myorg.crm.dynamics.com/api/data/v9.2/contacts"
+        assert url == f"{VALID_ENV_URL}/api/data/v9.2/contacts"
 
     def test_with_select(self) -> None:
         """URL includes $select parameter."""
@@ -1167,7 +1437,7 @@ class TestBuildQueryUrl:
 
     def test_trailing_slash_on_env_url(self) -> None:
         """Trailing slash on environment_url is stripped."""
-        source = _make_source(_base_config(environment_url="https://myorg.crm.dynamics.com/"))
+        source = _make_source(_base_config(environment_url=f"{VALID_ENV_URL}/"))
         url = source._build_query_url("contacts")
         assert "//api" not in url
         assert "/api/data/" in url
@@ -1180,6 +1450,56 @@ class TestBuildQueryUrl:
 
 class TestDataverseSourceLoadStructured:
     """Tests for load() with structured OData queries."""
+
+    @pytest.mark.parametrize("interrupted", [False, True])
+    def test_verify_matches_unsent_metadata_before_credentials(self, interrupted: bool) -> None:
+        source = _make_source(_base_config())
+        refusal = LimiterWaitExceeded("dataverse_source", 3.0)
+        preflights: list[dict[str, Any]] = []
+        verified: list[str] = []
+
+        class Verify:
+            mode = RunMode.VERIFY
+
+            def preflight_verify_operation_http_managed_identity(self, **kwargs: Any) -> Any:
+                preflights.append(kwargs["request_data"])
+                return SimpleNamespace(source_call_id="source-refused")
+
+            def admit_verify_operation_http_managed_identity(self, **kwargs: Any) -> str:
+                assert kwargs["refusal"] is refusal
+                assert kwargs["request_data"] == preflights[-1]
+                assert "Authorization" not in kwargs["request_data"]["headers"]
+                return "source-refused"
+
+            def verify_call(self, **kwargs: Any) -> None:
+                assert kwargs["live_status"] is CallStatus.ERROR and kwargs["live_response_data"] is None
+                assert kwargs["live_error_data"] == refusal.to_audit_dict()
+                assert kwargs["request_data"] == preflights[-1]
+                verified.append(kwargs["current_call_id"])
+
+        def refuse(**_kwargs: Any) -> None:
+            if interrupted:
+                raise InterruptedError("shutdown")
+            raise refusal
+
+        lifecycle = _mock_lifecycle_context()
+        ctx = _mock_source_context()
+        lifecycle.call_mode_session = ctx.call_mode_session = Verify()
+        lifecycle.rate_limit_registry = SimpleNamespace(get_limiter=lambda service: SimpleNamespace(acquire=refuse))
+        ctx.record_call = _CallRecorder(return_value=SimpleNamespace(call_index=0, call_id="live-refused"))
+        with patch("azure.identity.ClientSecretCredential") as credential:
+            source.on_start(lifecycle)
+            try:
+                with pytest.raises(LimiterWaitInterrupted if interrupted else LimiterWaitExceeded) as raised:
+                    list(source.load(ctx))
+            finally:
+                source.close()
+            credential.return_value.get_token.assert_not_called()
+        if interrupted:
+            assert verified == []
+        else:
+            assert raised.value is refusal
+            assert verified == ["live-refused"]
 
     @pytest.mark.parametrize("reason", ["missing", "ambiguous"])
     def test_verify_refuses_metadata_before_credential_or_client(self, reason: str) -> None:
@@ -1558,7 +1878,7 @@ class TestDataverseSourceLoadStructured:
         pages = [
             _make_page(
                 [{"contactid": "1", "fullname": "Alice"}],
-                next_link="https://myorg.crm.dynamics.com/api/data/v9.2/contacts?$skiptoken=1",
+                next_link=f"{VALID_ENV_URL}/api/data/v9.2/contacts?$skiptoken=1",
             ),
             _make_page([{"contactid": "2", "fullname": "Bob"}]),
         ]
@@ -1597,15 +1917,17 @@ class TestDataverseSourceLoadStructured:
         pages = [
             _make_page(
                 [{"contactid": "1"}],
-                next_link="https://myorg.crm.dynamics.com/next",
+                next_link=f"{VALID_ENV_URL}/next",
             ),
-            _make_page([{"contactid": "2"}]),
+            replace(_make_page([{"contactid": "2"}]), limiter_wait_ms=125.0),
         ]
         source = _make_source_for_load(pages, _base_config())
         ctx = _mock_source_context()
 
         list(source.load(ctx))
         assert ctx.record_call.call_count == 3
+        assert ctx.record_call.call_args.kwargs["limiter_wait_ms"] == 125.0
+        assert "limiter_wait_ms" not in ctx.record_call.call_args.kwargs["response_data"]
 
     def test_load_records_entity_metadata_probe_before_structured_page_fetch(self) -> None:
         """Structured load records the startup entity metadata probe inside load()."""
@@ -2093,7 +2415,7 @@ class TestSchemaContractLocking:
         pages = [
             _make_page(
                 [{"contactid": "1", "fullname": "Alice"}],
-                next_link="https://myorg.crm.dynamics.com/next",
+                next_link=f"{VALID_ENV_URL}/next",
             ),
             _make_page([{"contactid": "2", "fullname": "Bob"}]),
         ]
@@ -2432,7 +2754,7 @@ class TestRecordPageCallUrlFingerprinting:
             latency_ms=1.0,
             headers={},
             request_headers={},
-            request_url="https://myorg.crm.dynamics.com/api/data/v9.2/contacts",
+            request_url=f"{VALID_ENV_URL}/api/data/v9.2/contacts",
             next_link=None,
             paging_cookie=None,
             more_records=False,
@@ -2647,7 +2969,7 @@ class TestUnmappedFieldsRebuildResolution:
         pages = [
             _make_page(
                 [{"contactid": "1", "fullname": "Alice"}],
-                next_link="https://myorg.crm.dynamics.com/api/data/v9.2/contacts?$skiptoken=1",
+                next_link=f"{VALID_ENV_URL}/api/data/v9.2/contacts?$skiptoken=1",
             ),
             _make_page(
                 [{"contactid": "2", "fullname": "Bob", "jobtitle": "Engineer"}],
@@ -2682,7 +3004,7 @@ class TestUnmappedFieldsRebuildResolution:
         pages = [
             _make_page(
                 [{"contactid": "1", "fullname": "Alice"}],
-                next_link="https://myorg.crm.dynamics.com/next",
+                next_link=f"{VALID_ENV_URL}/next",
             ),
             _make_page(
                 [{"contactid": "2", "fullname": "Bob", "Job Title": "Engineer"}],
@@ -2714,7 +3036,7 @@ class TestUnmappedFieldsRebuildResolution:
         pages = [
             _make_page(
                 [{"contactid": "1", "fullname": "Alice"}],
-                next_link="https://myorg.crm.dynamics.com/next",
+                next_link=f"{VALID_ENV_URL}/next",
             ),
             _make_page(
                 [{"contactid": "2", "fullname": "Bob"}],
@@ -2778,7 +3100,7 @@ class TestFieldResolutionUnion:
         pages = [
             _make_page(
                 [{"contactid": "1", "fullname": "Alice"}],
-                next_link="https://myorg.crm.dynamics.com/api/data/v9.2/contacts?$skiptoken=1",
+                next_link=f"{VALID_ENV_URL}/api/data/v9.2/contacts?$skiptoken=1",
             ),
             _make_page([{"contactid": "2", "jobtitle": "Engineer"}]),
         ]

@@ -261,9 +261,10 @@ class InterpretationEventRecord:
         row is born resolved with choice='opted_out'.
 
     auto_interpreted_no_surfaces rows — rate cap exhausted; LLM baked it in:
-        composition_state_id, affected_node_id, tool_call_id, user_term,
+        composition_state_id, affected_node_id, user_term,
         llm_draft are NULL (no surfacing occurred — the rejected request
-        never produced a draft or a composition-state binding)
+        never produced a draft or a composition-state binding).
+        tool_call_id MUST identify the rejected request.
         kind MUST be populated (the rejected review request still had a
         closed interpretation class)
         model_identifier, model_version, provider, composer_skill_hash MUST be
@@ -293,7 +294,7 @@ class InterpretationEventRecord:
     session_id: UUID
     composition_state_id: UUID | None  # None for opted_out rows
     affected_node_id: str | None  # None for opted_out rows
-    tool_call_id: str | None  # None for opted_out rows
+    tool_call_id: str | None  # None for session-wide opt-out markers
     user_term: str | None  # None for opted_out rows
     kind: InterpretationKind | None
     llm_draft: str | None  # None for opted_out rows
@@ -342,7 +343,6 @@ class InterpretationEventRecord:
         surface_fields = (
             ("composition_state_id", self.composition_state_id),
             ("affected_node_id", self.affected_node_id),
-            ("tool_call_id", self.tool_call_id),
             ("user_term", self.user_term),
             ("llm_draft", self.llm_draft),
         )
@@ -356,7 +356,8 @@ class InterpretationEventRecord:
         origin_field = (("surface_origin", self.surface_origin),)
         # LLM provenance is not a per-source requirement for surfaced rows: it
         # follows surface_origin, checked once below.
-        surfaced_fields = (*surface_fields, *kind_field, *origin_field)
+        tool_call_field = (("tool_call_id", self.tool_call_id),)
+        surfaced_fields = (*surface_fields, *tool_call_field, *kind_field, *origin_field)
 
         if self.interpretation_source is InterpretationSource.USER_APPROVED:
             missing_required_fields = [name for name, value in surfaced_fields if value is None]
@@ -364,6 +365,7 @@ class InterpretationEventRecord:
             if self.kind is None:
                 marker_null_fields = (
                     *surface_fields,
+                    *tool_call_field,
                     *origin_field,
                     *llm_provenance_fields,
                     ("accepted_value", self.accepted_value),
@@ -374,6 +376,7 @@ class InterpretationEventRecord:
             else:
                 surface_opt_out_required_fields = (
                     *surface_fields,
+                    *tool_call_field,
                     *origin_field,
                     ("accepted_value", self.accepted_value),
                     ("arguments_hash", self.arguments_hash),
@@ -383,6 +386,8 @@ class InterpretationEventRecord:
         elif self.interpretation_source is InterpretationSource.AUTO_INTERPRETED_NO_SURFACES:
             non_null_fields = [name for name, value in (*surface_fields, *origin_field) if value is not None]
             missing_required_fields = [name for name, value in (*kind_field, *llm_provenance_fields) if value is None]
+            if type(self.tool_call_id) is not str or not self.tool_call_id.strip():
+                missing_required_fields.insert(0, "tool_call_id")
 
         if missing_required_fields or non_null_fields:
             raise ValueError(
@@ -432,6 +437,8 @@ class InterpretationEventRecord:
             )
 
     def _validate_hash_domain_pair(self) -> None:
+        if self.choice is InterpretationChoice.PENDING and (self.arguments_hash is not None or self.hash_domain_version is not None):
+            raise ValueError("Pending InterpretationEventRecord cannot carry resolution arguments_hash or hash_domain_version")
         if (self.arguments_hash is None) != (self.hash_domain_version is None):
             raise ValueError(
                 "InterpretationEventRecord arguments_hash/hash_domain_version invariant violated: "

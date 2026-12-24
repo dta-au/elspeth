@@ -29,10 +29,12 @@ from elspeth.web.composer.state import CompositionState, PipelineMetadata
 from elspeth.web.composer.tools import sources, transforms
 from elspeth.web.composer.tools._common import ToolContext
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
+from tests.helpers.composer_tool_calls import call_declared_tool
 
-# Actual handler captures from clean a6c58c68fe99c726805937f297a156af8f2cd3ef.
+# Actual handler captures from clean a6c58c68fe99c726805937f297a156af8f2cd3ef; the inventory capture was
+# re-measured when list rows stopped carrying composer_hints (only that key left the witness).
 # JSON spacing, escaping, object order and array order are part of this witness.
-_GOLDEN_INVENTORY = r"""{"available": [{"name": "example", "description": "Example \u00e9", "plugin_type": "source", "config_fields": [{"name": "options", "type": "object", "required": false, "description": null, "default": {"z": [null, true, 1, 1.5], "a": "\u00e9"}}], "usage_when_to_use": null, "usage_when_not_to_use": null, "example_use": null, "capability_tags": [], "aggregation_output_modes": [], "web_config_authority": "user_configurable", "policy_capabilities": [], "audit_characteristics": [], "composer_hints": [], "secret_requirements": []}], "prohibited": [{"name": "example", "reason": "plugin_not_allowed_on_web", "explanation": "the plugin is installed and authorized for this deployment's runtime but prohibited on the web authoring surface by security policy"}]}"""
+_GOLDEN_INVENTORY = r"""{"available": [{"name": "example", "description": "Example \u00e9", "plugin_type": "source", "config_fields": [{"name": "options", "type": "object", "required": false, "description": null, "default": {"z": [null, true, 1, 1.5], "a": "\u00e9"}}], "usage_when_to_use": null, "usage_when_not_to_use": null, "example_use": null, "capability_tags": [], "aggregation_output_modes": [], "web_config_authority": "user_configurable", "policy_capabilities": [], "audit_characteristics": [], "secret_requirements": []}], "prohibited": [{"name": "example", "reason": "plugin_not_allowed_on_web", "explanation": "the plugin is installed and authorized for this deployment's runtime but prohibited on the web authoring surface by security policy"}]}"""
 _GOLDEN_INSPECTION = r"""{"source_kind": "csv", "redacted_identity": {"filename": "data.csv", "mime_type": "text/csv", "byte_size": "11", "blob_id": "00000000-0000-0000-0000-000000000001", "content_hash_prefix": "0528fb34"}, "byte_range_inspected": [0, 11], "sample_row_count": 1, "observed_headers": ["z", "a"], "inferred_types": {"z": "int", "a": "bool"}, "url_candidates": [], "warnings": ["csv_lexical_types_advisory: 2 column(s) have int/float/bool inferred_types \u2014 these are lexical observations of CSV text. At runtime every csv value arrives as str unless the SOURCE schema declares the field's type (declared source fields are coerced at ingestion). Do not copy an inferred type into a downstream node's schema without declaring it on the source or inserting a type_coerce."], "runtime_headers": ["z", "a"], "field_name_mapping": {"z": "z", "a": "a"}}"""
 
 
@@ -67,7 +69,7 @@ def test_inventory_real_handlers_preserve_baseline_bytes(tool: str, kind: str) -
     }
     declaration = declarations[tool]
     assert declaration.response_contract is PLUGIN_INVENTORY_RESPONSE_CONTRACT
-    result = declaration.handler({}, _state(), _context(catalog))
+    result = call_declared_tool(tool, {}, _state(), _context(catalog))
     assert result.success
     admitted = PLUGIN_INVENTORY_RESPONSE_CONTRACT.admit(result.data)
     expected = _GOLDEN_INVENTORY.replace('"plugin_type": "source"', f'"plugin_type": "{kind}"')
@@ -78,26 +80,25 @@ def test_inventory_real_handlers_preserve_baseline_bytes(tool: str, kind: str) -
 
 
 def test_inspection_real_handler_preserves_baseline_bytes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    path = tmp_path / "data.csv"
-    path.write_bytes(b"z,a\n1,true\n")
+    content = b"z,a\n1,true\n"
     blob_id = "00000000-0000-0000-0000-000000000001"
     blob = {
         "id": blob_id,
         "status": "ready",
-        "storage_path": str(path),
+        "storage_path": str(tmp_path / "data.csv"),
         "filename": "data.csv",
         "mime_type": "text/csv",
-        "content_hash": hashlib.sha256(path.read_bytes()).hexdigest(),
+        "content_hash": hashlib.sha256(content).hexdigest(),
         "size_bytes": 11,
     }
-    monkeypatch.setattr(sources, "_sync_get_blob", lambda *args: blob)
+    monkeypatch.setattr(sources, "_locked_read_ready_blob", lambda *args, **kwargs: (blob, content))
     context = ToolContext(
         catalog=MagicMock(spec=PolicyCatalogView),
         plugin_snapshot=MagicMock(spec=PluginAvailabilitySnapshot),
         session_engine=MagicMock(spec=Engine),
         session_id="00000000-0000-0000-0000-000000000002",
     )
-    result = sources._INSPECT_SOURCE_DECLARATION.handler({"blob_id": blob_id}, _state(), context)
+    result = call_declared_tool("inspect_source", {"blob_id": blob_id}, _state(), context)
     assert result.success
     assert sources._INSPECT_SOURCE_DECLARATION.response_contract is SOURCE_INSPECTION_RESPONSE_CONTRACT
     admitted = SOURCE_INSPECTION_RESPONSE_CONTRACT.admit(result.data)
@@ -193,7 +194,13 @@ def test_actual_builtin_catalog_summaries_have_closed_inventory_contract() -> No
         assert summaries
         raw = {"available": summaries, "prohibited": []}
         actual = PLUGIN_INVENTORY_RESPONSE_CONTRACT.admit(raw).to_wire()
-        assert json.dumps(actual) == json.dumps(raw, default=pydantic_default)
+        expected = json.loads(json.dumps(raw, default=pydantic_default))
+        for row in expected["available"]:
+            del row["composer_hints"]
+        assert json.dumps(actual) == json.dumps(expected)
+        expected["available"][0]["composer_hints"] = []
+        with pytest.raises(FrameworkBugError):
+            PLUGIN_INVENTORY_RESPONSE_CONTRACT.admit(expected)
 
 
 def test_corrupt_catalog_item_from_actual_handler_fails_closed() -> None:
@@ -203,7 +210,7 @@ def test_corrupt_catalog_item_from_actual_handler_fails_closed() -> None:
     catalog = MagicMock(spec=PolicyCatalogView)
     catalog.list_sources.return_value = [summary]
     catalog.list_prohibited_sources.return_value = []
-    result = sources._handle_list_sources({}, _state(), _context(catalog))
+    result = call_declared_tool("list_sources", {}, _state(), _context(catalog))
     with pytest.raises(FrameworkBugError, match="Plugin inventory producer returned malformed data"):
         PLUGIN_INVENTORY_RESPONSE_CONTRACT.admit(result.data)
 
@@ -264,13 +271,13 @@ def test_impostor_model_or_serializer_is_not_admitted(contract) -> None:
 @pytest.mark.parametrize("value", [float("inf"), float("nan"), b"bytes", {1: "value"}, object()])
 def test_dynamic_json_leaf_refuses_non_json(value) -> None:
     with pytest.raises(FrameworkBugError):
-        parse_response_json(value)
+        parse_response_json(value, label="Discovery response")
 
 
 def test_dynamic_json_alias_isolation_and_fresh_encoding() -> None:
     mutable_values: list[JsonValue] = [None, True, 1, 1.5]
     raw = {"z": mutable_values, "a": "é"}
-    parsed = parse_response_json(raw)
+    parsed = parse_response_json(raw, label="Discovery response")
     wire = encode_response_json(parsed)
     mutable_values.append("private mutation")
     assert encode_response_json(parsed) == wire
@@ -282,5 +289,5 @@ def test_dynamic_json_cycles_fail_with_safe_framework_error() -> None:
     frozen_cycle = MappingProxyType(backing)
     backing["self"] = frozen_cycle
     for parser in (parse_response_json, parse_frozen_response_json):
-        with pytest.raises(FrameworkBugError, match="JSON nesting is invalid"):
-            parser(frozen_cycle)
+        with pytest.raises(FrameworkBugError, match=r"^Discovery response JSON nesting is invalid$"):
+            parser(frozen_cycle, label="Discovery response")

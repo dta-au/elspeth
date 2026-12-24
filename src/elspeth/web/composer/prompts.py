@@ -15,23 +15,16 @@ from collections.abc import Mapping
 from functools import lru_cache
 from typing import Any, Final
 
-from elspeth.contracts.prompt_guard import (
-    PROMPT_GUARD_CONTENT_PARTS_KEY,
-    PROMPT_GUARD_TRUST_KEY,
-    PromptGuardContentPart,
-    PromptGuardTextMessage,
-    PromptGuardTrust,
-)
+from elspeth.contracts.composer_messages import AssistantMessage, ComposerMessage, SystemMessage, UserMessage
+from elspeth.contracts.composer_state import CompositionStatePayload
+from elspeth.contracts.prompt_guard import PromptGuardContentPart, PromptGuardTrust
 from elspeth.contracts.trust_boundary import observation_boundary
 from elspeth.web.catalog.policy_view import PolicyCatalogView
 from elspeth.web.composer.capability_skill import render_with_pipeline_capabilities
+from elspeth.web.composer.invariants import InvariantError
 from elspeth.web.composer.planner_authoring_aids import build_planner_authoring_aids, build_schema_contract_evidence
 from elspeth.web.composer.prompt_guard_rendering import json_content_parts
-from elspeth.web.composer.protocol import (
-    COMPOSER_HISTORY_USER_AUTHORED_KEY,
-    COMPOSER_HISTORY_USER_MESSAGE_ID_KEY,
-    ComposerHistoryMessage,
-)
+from elspeth.web.composer.protocol import ComposerHistoryMessage
 from elspeth.web.composer.redaction import redact_source_storage_path
 from elspeth.web.composer.skills import load_deployment_skill, load_skill_with_hash
 from elspeth.web.composer.state import CompositionState
@@ -319,7 +312,7 @@ def _project_component_options(options: Any) -> Any:
     invariant="returns a projected copy; any component whose shape is not the expected mapping/list is "
     "carried through unprojected rather than dropped or coerced — never raises",
 )
-def project_server_owned_option_metadata(serialized: dict[str, Any]) -> dict[str, Any]:
+def project_server_owned_option_metadata(serialized: CompositionStatePayload) -> dict[str, Any]:
     """Project server-owned option metadata out of a serialized state dict.
 
     Applied between ``CompositionState.to_dict()`` and any planner-facing
@@ -348,8 +341,10 @@ def project_server_owned_option_metadata(serialized: dict[str, Any]) -> dict[str
             )
             for name, source in sources.items()
         }
-    for component_key in ("nodes", "outputs"):
-        components = serialized[component_key] if component_key in serialized else None
+    for component_key, components in (
+        ("nodes", serialized["nodes"] if "nodes" in serialized else None),
+        ("outputs", serialized["outputs"] if "outputs" in serialized else None),
+    ):
         if isinstance(components, list):
             projected[component_key] = [
                 (
@@ -373,7 +368,7 @@ def build_context_string(
     """Build the session-varying context message: state, progress, evidence.
 
     The deployment-constant catalog blocks (available plugins, policy, and
-    the authoring aids that carry the per-plugin composer hints) live in
+    authoring aids for plugin selection) live in
     ``build_catalog_context_string`` — this message carries only what
     changes within a session, and
     ``build_messages`` places it AFTER the chat history so the cacheable
@@ -418,12 +413,11 @@ def build_context_string(
         user message under ``STATE_CONTEXT_PREFIX``'s untrusted framing
         (the payload embeds user-authored strings).
     """
-    serialized = state.to_dict()
     # Round-trippability (elspeth-c67fbbbd83): drop/reduce server-owned option
     # metadata BEFORE the storage-path redaction so what the planner reads can
     # be written back through set_pipeline without tripping the reserved-key
     # gates.
-    serialized = project_server_owned_option_metadata(serialized)
+    serialized = project_server_owned_option_metadata(state.to_dict())
     serialized = redact_source_storage_path(serialized)  # B4: hide blob storage paths
     validation = catalog.validate_composition_state(state).validation
     serialized["validation"] = {
@@ -527,7 +521,7 @@ def build_state_context_message(
     plugin_snapshot: PluginAvailabilitySnapshot,
     schemas_loaded: frozenset[tuple[str, str]] = _SCHEMAS_LOADED_UNSET,
     conversation_omissions: Mapping[str, int] | None = None,
-) -> dict[str, Any]:
+) -> UserMessage:
     """Build the state context user message, with its prompt-guard content parts."""
     context_str = build_context_string(
         state,
@@ -537,10 +531,9 @@ def build_state_context_message(
         conversation_omissions=conversation_omissions,
     )
     prefix = STATE_CONTEXT_PREFIX + "\n"
-    return {
-        "role": "user",
-        "content": context_str,
-        PROMPT_GUARD_CONTENT_PARTS_KEY: (
+    return UserMessage(
+        context_str,
+        content_parts=(
             PromptGuardContentPart(prefix),
             *json_content_parts(
                 context_str[len(prefix) :],
@@ -548,13 +541,15 @@ def build_state_context_message(
                 separators=_COMPACT_JSON_SEPARATORS,
             ),
         ),
-    }
+    )
 
 
 def _is_emitted_history_message(history_message: ComposerHistoryMessage) -> bool:
+    if type(history_message) not in (UserMessage, AssistantMessage, SystemMessage):
+        raise InvariantError("composer chat history entries must be owned messages")
     # Persisted tool turns can have no assistant prose, but history has no
     # tool-call blocks to accompany those empty messages.
-    return not (history_message["role"] == "assistant" and history_message["content"] == "")
+    return not (isinstance(history_message, AssistantMessage) and history_message.content == "")
 
 
 def history_message_indices(chat_history: list[ComposerHistoryMessage]) -> tuple[int, ...]:
@@ -572,7 +567,7 @@ def build_messages(
     plugin_snapshot: PluginAvailabilitySnapshot,
     rendered_skill: str | None = None,
     schemas_loaded: frozenset[tuple[str, str]] = _SCHEMAS_LOADED_UNSET,
-) -> list[dict[str, Any]]:
+) -> list[ComposerMessage]:
     """Build the full message list for the LLM.
 
     IMPORTANT: Returns a NEW list on every call. Never returns a cached
@@ -599,9 +594,8 @@ def build_messages(
     and keeps the full UNTRUSTED labeling.
 
     Args:
-        chat_history: Chat history as dicts with role/content keys and an
-            optional route-owned internal authorship marker. The marker is
-            removed before any provider message is built.
+        chat_history: Immutable history with route-owned attribution retained
+            until provider lowering.
         state: Current CompositionState.
         user_message: The user's current message.
         catalog: CatalogService for context injection.
@@ -621,9 +615,9 @@ def build_messages(
             ``frozenset()`` explicitly.
 
     Returns:
-        A new list of message dicts for the LLM.
+        A new list of Composer messages.
     """
-    messages: list[dict[str, Any]] = []
+    messages: list[ComposerMessage] = []
 
     # 1. Stable system prompt only.
     # F1: route through build_system_prompt unconditionally so the
@@ -631,31 +625,16 @@ def build_messages(
     # ``data_dir is None → SYSTEM_PROMPT`` fast path bypassed it. The
     # @lru_cache on build_system_prompt makes repeat calls free.
     prompt = rendered_skill if rendered_skill is not None else build_system_prompt(data_dir)
-    messages.append({"role": "system", "content": prompt, PROMPT_GUARD_TRUST_KEY: PromptGuardTrust.INSTRUCTION})
+    messages.append(SystemMessage(prompt, trust=PromptGuardTrust.INSTRUCTION))
 
     # 2. Deployment-constant catalog context. Stored plugin-authored data,
     # so it must not be elevated to system-role instructions; byte-stable
     # per deployment so the cache marker transform can breakpoint it.
-    messages.append(
-        {
-            "role": "user",
-            "content": build_catalog_context_string(catalog, plugin_snapshot=plugin_snapshot),
-            PROMPT_GUARD_TRUST_KEY: PromptGuardTrust.REFERENCE,
-        }
-    )
+    messages.append(UserMessage(build_catalog_context_string(catalog, plugin_snapshot=plugin_snapshot), trust=PromptGuardTrust.REFERENCE))
 
     # 3. Chat history, without the empty assistant rows of persisted tool
     # turns (see ``history_message_indices``).
-    if chat_history:
-        messages.extend(
-            {
-                key: value
-                for key, value in history_message.items()
-                if key not in {COMPOSER_HISTORY_USER_AUTHORED_KEY, COMPOSER_HISTORY_USER_MESSAGE_ID_KEY}
-            }
-            for history_message in chat_history
-            if _is_emitted_history_message(history_message)
-        )
+    messages.extend(message for message in chat_history if _is_emitted_history_message(message))
 
     # 4. Session-varying state context — after history so per-turn state
     # changes never invalidate the cached prefix over messages 1-3.
@@ -669,7 +648,7 @@ def build_messages(
     )
 
     # 5. Current user message
-    messages.append({"role": "user", "content": user_message})
+    messages.append(UserMessage(user_message))
 
     return messages
 
@@ -677,7 +656,7 @@ def build_messages(
 def build_run_diagnostics_messages(
     snapshot: Mapping[str, object],
     data_dir: str | None = None,
-) -> list[PromptGuardTextMessage]:
+) -> list[ComposerMessage]:
     """Build messages for run diagnostics explanation.
 
     Uses the same composer skill pack stack as normal composition so every
@@ -698,14 +677,6 @@ def build_run_diagnostics_messages(
     )
     snapshot_json = json.dumps(snapshot, indent=2, sort_keys=True, allow_nan=False)
     return [
-        {
-            "role": "system",
-            "content": prompt + "\n\n" + diagnostics_instructions,
-            PROMPT_GUARD_TRUST_KEY: PromptGuardTrust.INSTRUCTION,
-        },
-        {
-            "role": "user",
-            "content": snapshot_json,
-            PROMPT_GUARD_CONTENT_PARTS_KEY: json_content_parts(snapshot_json, indent=2, sort_keys=True),
-        },
+        SystemMessage(prompt + "\n\n" + diagnostics_instructions, trust=PromptGuardTrust.INSTRUCTION),
+        UserMessage(snapshot_json, content_parts=json_content_parts(snapshot_json, indent=2, sort_keys=True)),
     ]

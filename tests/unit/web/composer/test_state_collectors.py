@@ -7,10 +7,16 @@ small builders, never imported from test_state.py).
 
 from __future__ import annotations
 
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
 import pytest
 
 from elspeth.config_loading import load_settings_from_yaml_string
 from elspeth.contracts.enums import NodeType as RuntimeNodeType
+from elspeth.web.composer import yaml_generator
+from elspeth.web.composer.protocol import ToolArgumentError
 from elspeth.web.composer.state import (
     CompositionState,
     NodeSpec,
@@ -25,6 +31,85 @@ from elspeth.web.composer.yaml_importer import (
     RuntimeYamlImportError,
     composition_state_from_runtime_yaml,
 )
+from elspeth.web.dependencies import create_catalog_service
+from elspeth.web.execution.schemas import ValidationResult
+from elspeth.web.execution.validation import validate_pipeline_for_trained_operator
+from tests.unit.web.composer.test_fork_relay_real_config import _gate
+from tests.unit.web.composer.test_set_pipeline_candidate import _linear_args
+from tests.unit.web.composer.test_state_bound_regions import _coalesce, _fork_gate, _row_union
+from tests.unit.web.composer.test_tools import _empty_state, execute_tool
+
+
+def _unscoped_expansion_args(tmp_path: Path) -> dict[str, Any]:
+    args = _linear_args(tmp_path)
+    source_path = Path(args["source"]["options"]["path"])
+    source_path.parent.mkdir(parents=True)
+    source_path.write_text("content\nhello\n", encoding="utf-8")
+    args["source"]["options"]["schema"] = {"mode": "flexible", "fields": ["content: str"]}
+    args["edges"] = []
+    args["nodes"] = [
+        _gate("split_rows", "rows", ["expand_arm", "control_arm"]),
+        {
+            "id": "explode",
+            "node_type": "transform",
+            "plugin": "line_explode",
+            "input": "expand_arm",
+            "on_success": "lines",
+            "on_error": "discard",
+            "options": {"source_field": "content", "schema": {"mode": "observed"}},
+        },
+        {
+            "id": "merge_rows",
+            "node_type": "coalesce",
+            "input": "lines",
+            "branches": {"expand_arm": "lines", "control_arm": "control_arm"},
+            "policy": "require_all",
+            # Keep schema comparisons from masking the region check at preflight.
+            "merge": "nested",
+            "on_success": "main",
+        },
+    ]
+    return args
+
+
+def _scope_runtime_validation(state: CompositionState, tmp_path: Path) -> ValidationResult:
+    return validate_pipeline_for_trained_operator(state, SimpleNamespace(data_dir=tmp_path), yaml_generator, session_id="test-session")
+
+
+def _line_collector(on_success: str) -> dict[str, Any]:
+    return {
+        "id": "collect_lines",
+        "node_type": "collector",
+        "plugin": "batch_stats",
+        "input": "lines",
+        "on_success": on_success,
+        "scope_name": "lines_scope",
+        "scope_opener": "explode",
+        "scope_policy": "require_all",
+        "options": {"value_field": "line_index", "schema": {"mode": "observed"}},
+    }
+
+
+def test_scope_is_authored_on_a_collector_node_and_closes_inside_the_fork(tmp_path: Path) -> None:
+    args = _unscoped_expansion_args(tmp_path)
+    catalog = create_catalog_service()
+    state = _empty_state()
+    original = execute_tool("set_pipeline", args, state, catalog, data_dir=str(tmp_path))
+    assert original.success, original.validation.errors
+
+    scopes = {"lines_scope": {"opener": "explode", "closer": "collect_lines", "policy": "require_all"}}
+    with pytest.raises(ToolArgumentError):
+        execute_tool("set_pipeline", args | {"scopes": scopes}, original.updated_state, catalog, data_dir=str(tmp_path))
+
+    fork, explode, merge = args["nodes"]
+    collector = _line_collector("collected")
+    merge = merge | {"input": "collected", "branches": {"expand_arm": "collected", "control_arm": "control_arm"}}
+    repaired = execute_tool(
+        "set_pipeline", args | {"nodes": [fork, explode, collector, merge]}, original.updated_state, catalog, data_dir=str(tmp_path)
+    )
+    assert repaired.success, repaired.validation.errors
+    result = _scope_runtime_validation(repaired.updated_state, tmp_path)
+    assert result.is_valid, result.errors
 
 
 def _make_source(on_success: str) -> SourceSpec:
@@ -102,6 +187,54 @@ def _errors_for(state: CompositionState, code: str) -> list[ValidationEntry]:
     return [entry for entry in state.validate().errors if entry.error_code == code]
 
 
+@pytest.mark.parametrize("kind", ["coalesce", "row_union"])
+def test_nested_replication_reports_the_offending_collector(kind: str) -> None:
+    from elspeth.web.composer.pipeline_planner import _allowlisted_candidate_feedback
+    from elspeth.web.composer.tools import ToolResult
+
+    closer = _coalesce if kind == "coalesce" else _row_union
+    state = _state(
+        _fork_gate("split", "rows", ("left", "right")),
+        _transform("explode", "left", "pages", plugin="json_explode"),
+        _collector(plugin="batch_replicate", on_success="copies", options={"schema": {"mode": "observed"}, "copies_field": "copies"}),
+        closer("join_rows", branches={"left": "copies", "right": "right"}, on_success="out"),
+    )
+    validation = state.validate()
+    [entry] = [error for error in validation.errors if error.error_code == "collector_nested_output_invalid"]
+    assert "page_stitcher" in entry.message
+    assert "Move replication after the merge" in entry.message
+    result = ToolResult(success=False, updated_state=state, validation=validation, affected_nodes=())
+    feedback = _allowlisted_candidate_feedback(result)
+    [repair] = [error for error in feedback["validation"]["errors"] if error["error_code"] == entry.error_code]
+    assert "exactly one row per enclosing member" in repair["explanation"]
+    assert "Move replication after the merge" in repair["suggested_fix"]
+    assert repair["component"] == "node:page_stitcher"
+    assert "message" not in repair
+    assert entry.message not in repr(feedback)
+
+    top_level = _state(
+        _transform("explode", "rows", "pages", plugin="json_explode"),
+        _collector(plugin="batch_replicate", options={"schema": {"mode": "observed"}, "copies_field": "copies"}),
+    )
+    assert not _errors_for(top_level, "collector_config_invalid")
+    assert not _errors_for(top_level, "collector_nested_output_invalid")
+
+
+@pytest.mark.parametrize("grouped", [False, True])
+def test_collector_inside_scope_uses_configured_summary_shape(grouped: bool) -> None:
+    options: dict[str, Any] = {"schema": {"mode": "observed"}, "value_field": "score"}
+    if grouped:
+        options["group_by"] = "category"
+    state = _state(
+        _transform("documents", "rows", "docs", plugin="json_explode"),
+        _transform("explode", "docs", "pages", plugin="json_explode"),
+        _collector(on_success="summaries", options=options),
+        _collector("outer", input_name="summaries", scope_opener="documents", scope_name="all_documents"),
+    )
+    errors = _errors_for(state, "collector_nested_output_invalid")
+    assert [error.component for error in errors] == (["node:page_stitcher"] if grouped else [])
+
+
 _COLLECTOR_FAMILY_CODES = (
     "collector_missing_scope",
     "collector_scope_policy_invalid",
@@ -112,6 +245,7 @@ _COLLECTOR_FAMILY_CODES = (
     "collector_missing_plugin",
     "collector_plugin_not_batch_aware",
     "collector_config_invalid",
+    "collector_nested_output_invalid",
     "collector_on_success_dangling",
     "scope_name_duplicate",
     "scope_opener_duplicate",
@@ -242,6 +376,8 @@ class TestCollectorIntrinsics:
         state = _state(_transform("explode", "rows", "pages"), _collector(condition="True"))
         [entry] = _errors_for(state, "collector_config_invalid")
         assert "condition" in entry.message
+        guidance = explain_validation_code("collector_config_invalid")
+        assert guidance is not None and "fields outside its shape" in guidance[0]
 
     def test_timeout_seconds_is_owned_by_the_shared_check(self) -> None:
         state = _state(_transform("explode", "rows", "pages"), _collector(timeout_seconds=5.0))

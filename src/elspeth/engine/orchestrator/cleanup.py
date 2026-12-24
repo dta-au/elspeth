@@ -44,7 +44,7 @@ _MAX_DIAGNOSTIC_SOURCE_BYTES = 1024 * 1024
 
 
 @lru_cache(maxsize=16)
-def _trusted_source_codes(path: Path, fingerprint: tuple[int, int, int, int, int]) -> frozenset[CodeType]:
+def _trusted_source_codes(path: Path, _fingerprint: tuple[int, int, int, int, int]) -> frozenset[CodeType]:
     """Compile bounded trusted source without executing it; cache by file identity.
 
     The caller admits paths inside the installed package before this read.
@@ -282,9 +282,9 @@ def cleanup_plugins(
             masking it. Pass None when the boundary is returning normally.
         started_sources: Optional subset of sources whose on_start() completed.
             Defaults to all configured sources for steady-state run cleanup.
-        started_transforms: Optional subset of transforms whose on_start()
-            completed. Defaults to all configured transforms for steady-state
-            run cleanup.
+        started_transforms: Transforms whose on_start() completed. A run
+            passes ``RunContext.transforms``, which includes the collectors'
+            plugins. Defaults to the configured transforms.
         started_sinks: Optional subset of sinks whose on_start() completed.
             Defaults to all configured sinks for steady-state run cleanup.
 

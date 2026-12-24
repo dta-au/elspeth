@@ -5,14 +5,10 @@ Extracted from ``Orchestrator.run`` / ``Orchestrator._initialize_database_phase`
 facade keeps thin delegators; this coordinator owns the ordering.
 
 CRASH-BEHAVIOUR CONTRACT (do not reorder):
-- The heartbeat thread starts AFTER the seat is minted + token bound, BEFORE
-  the run body's try block (ADR-030 §A.3).
-- ``_heartbeat.stop()`` is the FIRST statement of every except arm that
-  releases the seat, and runs just before ``release_seat`` on the success
-  path; the ``finally`` stop is the idempotent safety net.
-- Seat release happens only AFTER the terminal finalize for that arm
-  succeeded (inside the same ``best_effort`` block), so a finalize failure
-  leaves the seat to lapse rather than vacating an unfinalized run.
+- Startup and the run body share failure handling after the seat is minted.
+  The heartbeat starts before the first plugin effect (ADR-030 §A.3).
+- Stop the heartbeat before releasing the seat. Cleanup releases a confirmed
+  terminal run or a caller's relinquished seat, even if reporting fails.
 - Terminal status is derived from the audit trail on ALL paths (ADR-030 §D);
   live loop counters are demoted to a parity cross-check.
 
@@ -29,16 +25,22 @@ import json
 import sys
 import time
 from collections.abc import Mapping
-from contextlib import ExitStack, nullcontext
+from contextlib import ExitStack, contextmanager, suppress
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, Protocol
 
 from elspeth.contracts import (
     ExportStatus,
+    RunStatus,
     SecretResolutionInput,
 )
 from elspeth.contracts.checkpoint import ResumeRefusalCause
-from elspeth.contracts.coordination import DEFAULT_RUN_LIVENESS_WINDOW_SECONDS, CoordinationToken, mint_worker_id
+from elspeth.contracts.coordination import (
+    DEFAULT_RUN_LIVENESS_WINDOW_SECONDS,
+    CoordinationToken,
+    StoreUnansweredPolicy,
+    mint_worker_id,
+)
 from elspeth.contracts.enums import RunMode
 from elspeth.contracts.errors import (
     GracefulShutdownError,
@@ -50,23 +52,39 @@ from elspeth.contracts.events import (
     PhaseCompleted,
     PhaseStarted,
     PipelinePhase,
+    RateLimitSummary,
     RunStarted,
 )
+from elspeth.contracts.payload_admission import AuditOnlyAdmission, PayloadAdmissionError, RunPayloadAdmission
+from elspeth.contracts.payload_identity import PayloadRunMode
+from elspeth.contracts.payload_policy import RunPayloadPolicy
+from elspeth.contracts.payload_store import EphemeralPayloadStore
+from elspeth.contracts.rate_limit import NO_RATE_LIMIT_REGISTRY, RateLimitPolicy
 from elspeth.contracts.run_prompt_input import RunPromptInputEvidence
+from elspeth.contracts.run_start import RunStartPermitBinding
 from elspeth.core.checkpoint.recovery import NonResumableRunError
 from elspeth.core.ids import generate_id
 from elspeth.core.landscape.factory import RecorderFactory
 from elspeth.core.landscape.run_start_admission import RunStartAdmissionRepository, RunStartAdmissionState
+from elspeth.core.payload_ledger.admission import matches_admission_on
+from elspeth.core.payload_ledger.dependencies import PayloadDependencyPlan
+from elspeth.core.payload_ledger.durability import PayloadCommitUnknown
+from elspeth.core.payload_ledger.inheritance import check_ephemeral_source, prepare_source_pin, release_source_pin
+from elspeth.core.payload_ledger.runtime import RunPayloadContext
+from elspeth.core.payload_store import FilesystemPayloadStore
 from elspeth.engine._best_effort import best_effort
+from elspeth.engine._tier_1_chain import raise_keeping_own_links
 from elspeth.engine.orchestrator.authority_guard import CallerAuthorityGuard
 from elspeth.engine.orchestrator.bootstrap import prepare_for_run
 from elspeth.engine.orchestrator.export import (
+    _close_failed_export_binding,
     _validate_audit_export_binding_provenance,
     export_landscape,
     prepare_audit_export_binding,
 )
 from elspeth.engine.orchestrator.heartbeat import RunHeartbeatThread
-from elspeth.engine.orchestrator.run_modes import admit_source_run, resolve_runtime_run_mode
+from elspeth.engine.orchestrator.run_finalization import RunFinalization
+from elspeth.engine.orchestrator.run_mode_policy import AdmittedRun, admit_source_run, require_runtime_run_mode
 from elspeth.engine.orchestrator.run_state import _RunFailedWithPartialResultError
 from elspeth.engine.orchestrator.run_status import (
     assert_bound_groups_settled_from_audit,
@@ -74,20 +92,23 @@ from elspeth.engine.orchestrator.run_status import (
     cli_completion_for,
     derive_terminal_status_from_audit,
 )
-from elspeth.engine.orchestrator.shutdown import shutdown_handler_context
+from elspeth.engine.orchestrator.shutdown import stop_signal_context
 from elspeth.engine.orchestrator.source_compatibility import admit_source_configuration
+from elspeth.engine.orchestrator.source_lifecycle_recorder import SourceReadProgress
 from elspeth.engine.orchestrator.source_replay import prepare_audited_sources
+from elspeth.engine.orchestrator.unanswered_ending import leaves_run_for_successor
+from elspeth.engine.spans import _canonical_trace_started_at
 
 if TYPE_CHECKING:
     import threading
-    from collections.abc import Callable
+    from collections.abc import Callable, Iterator
 
-    from elspeth.contracts import RunStatus
     from elspeth.contracts.audit_export import AuditExportContentStore, AuditExportContentStoreResolver
+    from elspeth.contracts.coordination import StopCause
+    from elspeth.contracts.payload_identity import PayloadAssociation
     from elspeth.contracts.payload_store import PayloadStore
     from elspeth.contracts.plugin_policy_audit import WebPluginPolicyEvidence
     from elspeth.contracts.preflight import PreflightResult
-    from elspeth.contracts.run_start import RunStartPermitBinding
     from elspeth.contracts.sink_effects import SinkEffectRuntimeBinding
     from elspeth.core.config import ElspethSettings
     from elspeth.core.dag import ExecutionGraph
@@ -95,8 +116,38 @@ if TYPE_CHECKING:
     from elspeth.core.landscape import LandscapeDB
     from elspeth.engine.orchestrator.ceremony import RunCeremony
     from elspeth.engine.orchestrator.checkpointing import CheckpointCoordinator
+    from elspeth.engine.orchestrator.source_replay import AuditedSource
     from elspeth.engine.orchestrator.types import PipelineConfig, RunResult
     from elspeth.engine.spans import SpanFactory
+
+
+def resolve_new_run_id(
+    run_id: str | None,
+    permit: RunStartPermitBinding | None,
+    admission: RunPayloadAdmission | AuditOnlyAdmission | None,
+    context: RunPayloadContext | None,
+) -> str:
+    """Choose one ID before preflight, including for an exact retry."""
+    identities = [] if run_id is None else [run_id]
+    if permit is not None:
+        if type(permit) is not RunStartPermitBinding:
+            raise PayloadAdmissionError("Expected an exact RUN start permit")
+        identities.append(permit.run_id)
+    if context is not None:
+        if type(context) is not RunPayloadContext:
+            raise PayloadAdmissionError("Expected a staged RUN payload context")
+        identities.append(context.run_id)
+    if type(admission) is RunPayloadAdmission:
+        if admission.mode is not PayloadRunMode.RUNNABLE:
+            raise PayloadAdmissionError("Only a runnable staging request may execute")
+        identities.append(admission.staging.holder.holder_id)
+    elif admission is not None and type(admission) is not AuditOnlyAdmission:
+        raise PayloadAdmissionError("Expected a typed RUN admission")
+    if not identities:
+        return generate_id()
+    if any(type(value) is not str or not 1 <= len(value) <= 64 or value != identities[0] for value in identities):
+        raise PayloadAdmissionError("Run ID, start permit and staged payloads must identify the same RUN")
+    return identities[0]
 
 
 class InitializeDatabasePhase(Protocol):
@@ -116,6 +167,10 @@ class InitializeDatabasePhase(Protocol):
         web_plugin_policy_evidence: WebPluginPolicyEvidence | None = None,
         run_prompt_inputs: tuple[RunPromptInputEvidence, ...] = (),
         run_start_permit: RunStartPermitBinding | None = None,
+        payload_admission: RunPayloadAdmission | AuditOnlyAdmission | None = None,
+        payload_associations: tuple[PayloadAssociation, ...] = (),
+        payload_context: RunPayloadContext | None = None,
+        payload_dependencies: PayloadDependencyPlan | None = None,
         pre_effect_guard: Callable[[], None] | None = None,
     ) -> tuple[RecorderFactory, Any, CoordinationToken]: ...
 
@@ -131,11 +186,13 @@ class ExecuteRun(Protocol):
         graph: ExecutionGraph,
         settings: ElspethSettings | None = None,
         *,
+        admitted_run: AdmittedRun | None = None,
         payload_store: PayloadStore,
-        shutdown_event: threading.Event | None = None,
+        shutdown_event: threading.Event,
         coordination_token: CoordinationToken,
-        check_coordination_latch: Callable[[], None] | None = None,
-        before_plugin_effects: Callable[[], None] | None = None,
+        check_coordination_latch: Callable[[], None] | None,
+        stop_cause: Callable[[], StopCause] | None,
+        before_plugin_effects: Callable[[], RecorderFactory | None] | None = None,
     ) -> RunResult: ...
 
 
@@ -151,13 +208,144 @@ class RunLifecycleCoordinator:
         checkpoints: CheckpointCoordinator,
         span_factory: SpanFactory,
         canonical_version: str,
+        rate_limit_policy: RateLimitPolicy = NO_RATE_LIMIT_REGISTRY,
+        issued_runs: Mapping[int, AdmittedRun] | None = None,
+        source_progress: SourceReadProgress | None = None,
     ) -> None:
+        self._issued_runs = issued_runs if issued_runs is not None else {}
+        self._source_progress = source_progress if source_progress is not None else SourceReadProgress()
         self._db = db
         self._events = events
         self._ceremony = ceremony
         self._checkpoints = checkpoints
         self._span_factory = span_factory
         self._canonical_version = canonical_version
+        self._rate_limit_policy = rate_limit_policy
+
+    def _payload_context(
+        self,
+        payload_store: PayloadStore,
+        *,
+        run_id: str,
+        permit: RunStartPermitBinding | None,
+        admission: RunPayloadAdmission | AuditOnlyAdmission | None,
+        associations: tuple[PayloadAssociation, ...],
+        context: RunPayloadContext | None,
+        policy: RunPayloadPolicy | None = None,
+    ) -> RunPayloadContext | None:
+        """Accept only a bound staging request or an explicitly transient port."""
+        if type(associations) is not tuple:
+            raise PayloadAdmissionError("Expected exact run payload associations")
+        if policy is not None and type(policy) is not RunPayloadPolicy:
+            raise PayloadAdmissionError("Expected a typed RUN payload policy")
+        if context is not None:
+            if policy is not None and policy != context.store.policy:
+                raise PayloadAdmissionError("Payload policy differs from the staged RUN")
+            if (
+                context.db is not self._db
+                or context.store is not payload_store
+                or context.run_id != run_id
+                or context.admission.mode is not PayloadRunMode.RUNNABLE
+                or (admission is not None and context.admission != admission)
+                or (associations and context.associations != associations)
+            ):
+                raise PayloadAdmissionError("Payload context does not match this RUN, store and staging selection")
+            return context
+        if isinstance(payload_store, FilesystemPayloadStore):
+            if admission is None and permit is None and not associations:
+                return RunPayloadContext.stage(self._db, root=payload_store.base_path, run_id=run_id, policy=policy)
+            if type(admission) is not RunPayloadAdmission or admission.binding.root != payload_store.base_path:
+                raise PayloadAdmissionError("Filesystem execution requires its exact staged RUN request")
+            return RunPayloadContext.from_admission(self._db, admission=admission, associations=associations, permit=permit, policy=policy)
+        if (
+            not isinstance(payload_store, EphemeralPayloadStore)
+            or permit is not None
+            or policy is not None
+            or associations
+            or (admission is not None and type(admission) is not AuditOnlyAdmission)
+        ):
+            raise PayloadAdmissionError("Only an ephemeral store without payload obligations can use audit-only admission")
+        return None
+
+    def _retire_failed_staging(self, context: RunPayloadContext) -> None:
+        """Withdraw only this invocation's abandoned pre-header reservation."""
+        with best_effort("Retire uncommitted RUN staging", run_id=context.run_id):
+            if RecorderFactory.read_only(self._db).run_lifecycle.get_run(context.run_id) is None:
+                context.retire_staging()
+
+    @contextmanager
+    def _source_payloads(
+        self,
+        context: RunPayloadContext | None,
+        *,
+        mode: RunMode,
+        source_run_id: str | None,
+        permit: RunStartPermitBinding | None = None,
+        locally_staged: bool = False,
+    ) -> Iterator[tuple[RunPayloadContext | None, bool]]:
+        """Keep pins through activation. A committed retry hydrates under its new seat."""
+        if context is None:
+            if mode is not RunMode.LIVE:
+                if source_run_id is None:
+                    raise OrchestrationInvariantError("Replay/verify source run ID is missing")
+                check_ephemeral_source(self._db, source_run_id=source_run_id)
+            yield None, False
+            return
+        admission = context.admission
+        pin = None
+        committed = False
+        try:
+            if mode is not RunMode.LIVE:
+                if source_run_id is None:
+                    raise OrchestrationInvariantError("Replay/verify source run ID is missing")
+                with self._db.read_only_connection() as conn:
+                    committed = matches_admission_on(conn, run_id=context.run_id, admission=admission, permit=permit)
+                if committed:
+                    # The promoted RUN already owns the inherited publications.
+                    # Do not issue another pin or read with stale staging authority.
+                    pin = admission.source_pin
+                else:
+                    pin = prepare_source_pin(self._db, admission=admission, source_run_id=source_run_id, mode=mode)
+                    if pin is not None:
+                        context = context.inherit(pin)
+            yield context, committed
+        except PayloadCommitUnknown:
+            # A retry must establish whether the exact promotion committed.
+            raise
+        except BaseException:
+            if locally_staged:
+                self._retire_failed_staging(context)
+            if pin is not None and not committed and admission.source_pin is None:
+                with best_effort("Release source pin after refused RUN", run_id=context.run_id):
+                    release_source_pin(self._db, admission=admission, pin=pin)
+            raise
+        if pin is not None:
+            release_source_pin(self._db, admission=admission, pin=pin)
+
+    @staticmethod
+    def _release_startup_seat(factory: RecorderFactory, token: CoordinationToken) -> None:
+        with best_effort("Release run seat after pre-effect refusal", run_id=token.run_id):
+            factory.run_coordination.release_seat(token=token)
+
+    @staticmethod
+    @contextmanager
+    def _seat_kept_during_activation(factory: RecorderFactory, token: CoordinationToken) -> Iterator[None]:
+        """Renew the new run's seat while it takes over its payloads.
+
+        That lasts as long as there are payloads, and the heartbeat of the run
+        starts only after it. However this block is left, the thread is told to
+        end. If its last beat waits for the database longer than the stop does,
+        it ends after that beat. A beat renews only this worker's own seat, so
+        the caller may release the seat, and a start that succeeded goes on.
+        """
+        heartbeat = RunHeartbeatThread(factory.run_coordination, member_token=token.membership)
+        heartbeat.start()
+        try:
+            yield
+        finally:
+            with suppress(TimeoutError):
+                heartbeat.stop()
+        heartbeat.check_and_raise()
 
     def initialize_database_phase(
         self,
@@ -173,6 +361,10 @@ class RunLifecycleCoordinator:
         web_plugin_policy_evidence: WebPluginPolicyEvidence | None = None,
         run_prompt_inputs: tuple[RunPromptInputEvidence, ...] = (),
         run_start_permit: RunStartPermitBinding | None = None,
+        payload_admission: RunPayloadAdmission | AuditOnlyAdmission | None = None,
+        payload_associations: tuple[PayloadAssociation, ...] = (),
+        payload_context: RunPayloadContext | None = None,
+        payload_dependencies: PayloadDependencyPlan | None = None,
         pre_effect_guard: Callable[[], None] | None = None,
     ) -> tuple[RecorderFactory, Any, CoordinationToken]:
         """Execute the DATABASE phase: create factory, begin run, record secrets.
@@ -197,6 +389,7 @@ class RunLifecycleCoordinator:
         """
 
         phase_start = time.perf_counter()
+        locally_staged = payload_context is None and payload_admission is None
         try:
             self._events.emit(PhaseStarted(phase=PipelinePhase.DATABASE, action=PhaseAction.CONNECTING))
 
@@ -216,19 +409,28 @@ class RunLifecycleCoordinator:
             first_source = config.sources[first_source_name]
             source_schema_json = json.dumps(first_source.output_schema.model_json_schema())
 
-            factory = RecorderFactory(self._db, payload_store=payload_store)
-
-            # Epoch 21 (ADR-030 §A.1/§B.4): hoist run-id generation so the
-            # leader worker identity can embed it, then let begin_run mint
-            # the run_coordination seat (epoch 1) atomically with the runs
-            # row. The token is constructed locally — epoch 1 is a constant
-            # on the fresh path, no read-back.
-            run_id = run_id or (run_start_permit.run_id if run_start_permit is not None else generate_id())
+            run_id = resolve_new_run_id(run_id, run_start_permit, payload_admission, payload_context)
+            payload_context = self._payload_context(
+                payload_store,
+                run_id=run_id,
+                permit=run_start_permit,
+                admission=payload_admission,
+                associations=payload_associations,
+                context=payload_context,
+            )
+            if payload_context is not None:
+                payload_store = payload_context.store
+                payload_admission = payload_context.admission
+                payload_associations = payload_context.associations
+            elif payload_admission is None:
+                payload_admission = AuditOnlyAdmission()
+            header_factory = RecorderFactory(self._db, payload_store=payload_store)
             worker_id = mint_worker_id(run_id)
             configured_mode = config.config["run_mode"] if "run_mode" in config.config else RunMode.LIVE
             replay_from_run_id = config.config["replay_from"] if "replay_from" in config.config else None
-            run = factory.run_lifecycle.begin_run(
+            run = header_factory.run_lifecycle.begin_run(
                 config=config.config,
+                rate_limit_policy=self._rate_limit_policy,
                 run_mode=RunMode(configured_mode),
                 replay_from_run_id=replay_from_run_id,
                 canonical_version=self._canonical_version,
@@ -242,11 +444,11 @@ class RunLifecycleCoordinator:
                 web_plugin_policy_evidence=web_plugin_policy_evidence,
                 run_prompt_inputs=run_prompt_inputs,
                 run_start_permit=run_start_permit,
+                payload_admission=payload_admission,
+                payload_associations=payload_associations,
             )
-            if run_start_permit is None:
-                coordination_token = CoordinationToken(run_id=run.run_id, worker_id=worker_id, leader_epoch=1)
-            else:
-                admissions = RunStartAdmissionRepository(self._db)
+            admissions = RunStartAdmissionRepository(self._db)
+            if run_start_permit is not None:
                 admission = admissions.observe(run_start_permit)
                 if admission is None or admission.state is not RunStartAdmissionState.PREPARED:
                     raise NonResumableRunError(
@@ -254,42 +456,71 @@ class RunLifecycleCoordinator:
                         "run has crossed its first-effect boundary; checkpoint resume is required",
                         cause=ResumeRefusalCause.FIRST_EFFECT_BOUNDARY_CROSSED,
                     )
-                leader = factory.run_coordination.seat_holder(run_id=run.run_id)
-                if leader is not None and leader.leader_worker_id == worker_id:
-                    coordination_token = CoordinationToken(run_id=run.run_id, worker_id=worker_id, leader_epoch=leader.leader_epoch)
+            # An observed admission (including lost-reply readback) confers no
+            # token. Only this invocation's fresh identity can claim epoch one.
+            leader = header_factory.run_coordination.seat_holder(run_id=run.run_id)
+            if leader is not None and leader.leader_worker_id == worker_id and leader.leader_epoch == 1 and leader.seat_live:
+                coordination_token = CoordinationToken(run_id=run.run_id, worker_id=worker_id, leader_epoch=1)
+            elif run_start_permit is not None:
+                if payload_context is None:
+                    raise PayloadAdmissionError("Prepared restart requires the promoted payload generation")
+                coordination_token = header_factory.run_coordination.acquire_run_leadership(
+                    run_id=run.run_id,
+                    worker_id=worker_id,
+                    window_seconds=DEFAULT_RUN_LIVENESS_WINDOW_SECONDS,
+                    entry_point="prepared-restart",
+                    payload_binding=payload_context.admission.binding,
+                )
+            else:
+                raise PayloadAdmissionError(f"Run {run.run_id!r} already committed. Inspect or resume the existing run.")
+            try:
+                if run_start_permit is not None and pre_effect_guard is not None:
+                    pre_effect_guard()
+                if payload_context is not None:
+                    # Activation resolves the promoted generation under the leader
+                    # fence before a prepared restart resets initialization state.
+                    with self._seat_kept_during_activation(header_factory, coordination_token):
+                        active = payload_context.activate(
+                            token=coordination_token, prepared_permit=run_start_permit, dependencies=payload_dependencies
+                        )
+                    factory = RecorderFactory(self._db, payload_store=active)
                 else:
-                    coordination_token = factory.run_coordination.acquire_run_leadership(
-                        run_id=run.run_id,
-                        worker_id=worker_id,
-                        window_seconds=DEFAULT_RUN_LIVENESS_WINDOW_SECONDS,
-                        entry_point="prepared-restart",
-                    )
-                try:
-                    if pre_effect_guard is not None:
-                        pre_effect_guard()
+                    factory = header_factory
+                if run_start_permit is not None:
                     admissions.reset_prepared_initialization(run_start_permit, coordination_token=coordination_token)
-                except BaseException:
-                    factory.run_coordination.release_seat(token=coordination_token)
-                    raise
+            except BaseException:
+                self._release_startup_seat(header_factory, coordination_token)
+                raise
 
-            # Record secret resolutions in audit trail (deferred from pre-run loading)
-            # Resolutions already contain pre-computed fingerprints (no plaintext values)
-            self._record_deferred_secret_resolutions(factory, secret_resolutions, coordination_token=coordination_token)
-
-            # Emit telemetry AFTER Landscape succeeds - Landscape is the legal record
-            self._ceremony.emit_telemetry(
-                RunStarted(
-                    # Bind telemetry identity to the timestamp committed with
-                    # the Landscape run, not a later process-local clock read.
-                    timestamp=run.started_at,
+            # Until the caller receives the token this phase owns the seat.
+            try:
+                self._record_deferred_secret_resolutions(factory, secret_resolutions, coordination_token=coordination_token)
+                started = RunStarted(
+                    timestamp=_canonical_trace_started_at(run.started_at),
                     run_id=run.run_id,
                     config_hash=run.config_hash,
                     source_plugin=first_source.name,
+                    rate_limit_policy=RateLimitSummary.from_policy(self._rate_limit_policy),
                 )
-            )
-
-            self._events.emit(PhaseCompleted(phase=PipelinePhase.DATABASE, duration_seconds=time.perf_counter() - phase_start))
-        except Exception as e:
+                self._ceremony.emit_telemetry(started)
+                self._events.emit(started)
+                self._events.emit(PhaseCompleted(phase=PipelinePhase.DATABASE, duration_seconds=time.perf_counter() - phase_start))
+            except BaseException:
+                # No source has been read in this phase, so nothing could
+                # continue this run: it is recorded as failed whatever the
+                # caller asked for when the audit database gives no answer.
+                finalization = RunFinalization()
+                try:
+                    with best_effort("Finalize failed database initialization", run_id=run.run_id):
+                        self._ceremony.emit_failed_ceremony(
+                            run.run_id, factory, phase_start, finalization=finalization, coordination_token=coordination_token
+                        )
+                finally:
+                    finalization.release(factory, coordination_token=coordination_token)
+                raise
+        except BaseException as e:
+            if locally_staged and payload_context is not None and not isinstance(e, PayloadCommitUnknown):
+                self._retire_failed_staging(payload_context)
             self._ceremony.emit_phase_error(PipelinePhase.DATABASE, e)
             raise  # CRITICAL: Always re-raise - database connection failure is fatal
 
@@ -316,16 +547,6 @@ class RunLifecycleCoordinator:
         """Forward the leader token by value into the deferred pre-flight write (ADR-048 §3)."""
         if preflight_results is not None:
             factory.run_lifecycle.record_preflight_results(preflight_results, coordination_token=coordination_token)
-
-    @staticmethod
-    def _finalize_led_run(
-        factory: RecorderFactory,
-        terminal_status: RunStatus,
-        *,
-        coordination_token: CoordinationToken,
-    ) -> None:
-        """Finalize the run the token leads; the epoch fence is the terminal transaction's first statement."""
-        factory.run_lifecycle.finalize_run(terminal_status, coordination_token=coordination_token)
 
     def _delete_checkpoints_after_success(self, *, coordination_token: CoordinationToken) -> None:
         """Purge the finalized run's resume anchors under the leader token (ADR-048 §3).
@@ -363,59 +584,63 @@ class RunLifecycleCoordinator:
 
         export_config = settings.landscape.export
         binding, sink_effect_admission = prepare_audit_export_binding(settings, sink_factory)
-        _validate_audit_export_binding_provenance(settings, binding)
-        factory.run_lifecycle.set_export_status(
-            status=ExportStatus.PENDING,
-            export_format=export_config.format,
-            export_sink=export_config.sink,
-            coordination_token=coordination_token,
-        )
-
-        phase_start = time.perf_counter()
-        try:
-            self._events.emit(PhaseStarted(phase=PipelinePhase.EXPORT, action=PhaseAction.EXPORTING, target=export_config.sink))
-
-            # Emit telemetry PhaseChanged for EXPORT
-            self._ceremony.emit_telemetry(
-                PhaseChanged(
-                    timestamp=datetime.now(UTC),
-                    run_id=run_id,
-                    phase=PipelinePhase.EXPORT,
-                    action=PhaseAction.EXPORTING,
-                )
-            )
-
-            export_landscape(
-                self._db,
-                run_id,
-                settings,
-                sink_factory,
-                prepared_binding=binding,
-                sink_effect_admission=sink_effect_admission,
-                payload_store=payload_store,
-                audit_export_content_store=audit_export_content_store,
-                audit_export_content_store_resolver=audit_export_content_store_resolver,
-                worker_id=worker_id,
+        with ExitStack() as prepared_sink:
+            prepared_sink.callback(_close_failed_export_binding, binding)
+            _validate_audit_export_binding_provenance(settings, binding)
+            factory.run_lifecycle.set_export_status(
+                status=ExportStatus.PENDING,
+                export_format=export_config.format,
+                export_sink=export_config.sink,
                 coordination_token=coordination_token,
             )
 
-            factory.run_lifecycle.set_export_status(status=ExportStatus.COMPLETED, coordination_token=coordination_token)
-            self._events.emit(PhaseCompleted(phase=PipelinePhase.EXPORT, duration_seconds=time.perf_counter() - phase_start))
-        except Exception as export_error:
-            self._ceremony.emit_phase_error(PipelinePhase.EXPORT, export_error, target=export_config.sink)
-            with best_effort(
-                "Export status FAILED recording",
-                run_id=run_id,
-                original_error=type(export_error).__name__,
-            ):
-                factory.run_lifecycle.set_export_status(
-                    status=ExportStatus.FAILED,
-                    error=str(export_error),
+            phase_start = time.perf_counter()
+            try:
+                self._events.emit(PhaseStarted(phase=PipelinePhase.EXPORT, action=PhaseAction.EXPORTING, target=export_config.sink))
+
+                # Emit telemetry PhaseChanged for EXPORT
+                self._ceremony.emit_telemetry(
+                    PhaseChanged(
+                        timestamp=datetime.now(UTC),
+                        run_id=run_id,
+                        phase=PipelinePhase.EXPORT,
+                        action=PhaseAction.EXPORTING,
+                    )
+                )
+
+                # From this call onwards the export operation owns sink teardown.
+                prepared_sink.pop_all()
+                export_landscape(
+                    self._db,
+                    run_id,
+                    settings,
+                    sink_factory,
+                    prepared_binding=binding,
+                    sink_effect_admission=sink_effect_admission,
+                    payload_store=payload_store,
+                    audit_export_content_store=audit_export_content_store,
+                    audit_export_content_store_resolver=audit_export_content_store_resolver,
+                    worker_id=worker_id,
                     coordination_token=coordination_token,
                 )
-            # Re-raise so caller knows export failed
-            # (run is still "completed" in Landscape)
-            raise
+
+                factory.run_lifecycle.set_export_status(status=ExportStatus.COMPLETED, coordination_token=coordination_token)
+                self._events.emit(PhaseCompleted(phase=PipelinePhase.EXPORT, duration_seconds=time.perf_counter() - phase_start))
+            except BaseException as export_error:
+                self._ceremony.emit_phase_error(PipelinePhase.EXPORT, export_error, target=export_config.sink)
+                with best_effort(
+                    "Export status FAILED recording",
+                    run_id=run_id,
+                    original_error=type(export_error).__name__,
+                ):
+                    factory.run_lifecycle.set_export_status(
+                        status=ExportStatus.FAILED,
+                        error=str(export_error),
+                        coordination_token=coordination_token,
+                    )
+                # Re-raise so caller knows export failed
+                # (run is still "completed" in Landscape)
+                raise
 
     def run(
         self,
@@ -423,7 +648,9 @@ class RunLifecycleCoordinator:
         graph: ExecutionGraph | None = None,
         settings: ElspethSettings | None = None,
         *,
+        admitted_run: AdmittedRun | None = None,
         payload_store: PayloadStore,
+        payload_policy: RunPayloadPolicy | None = None,
         audit_export_content_store: AuditExportContentStore | None = None,
         audit_export_content_store_resolver: AuditExportContentStoreResolver | None = None,
         secret_resolutions: list[SecretResolutionInput] | None = None,
@@ -437,10 +664,15 @@ class RunLifecycleCoordinator:
         openrouter_catalog_source: str | None = None,
         web_plugin_policy_evidence: WebPluginPolicyEvidence | None = None,
         run_prompt_inputs: tuple[RunPromptInputEvidence, ...] = (),
-        check_coordination_latch: Callable[[], None] | None = None,
+        check_coordination_latch: Callable[[], None] | None,
+        stop_cause: Callable[[], StopCause] | None,
         initialize_database_phase: InitializeDatabasePhase,
         pre_effect_guard: Callable[[], None] | None = None,
         run_start_permit: RunStartPermitBinding | None = None,
+        payload_admission: RunPayloadAdmission | AuditOnlyAdmission | None = None,
+        payload_associations: tuple[PayloadAssociation, ...] = (),
+        payload_context: RunPayloadContext | None = None,
+        store_unanswered: StoreUnansweredPolicy = StoreUnansweredPolicy.FAIL,
         execute_run: ExecuteRun,
     ) -> RunResult:
         """Execute a pipeline run (see ``Orchestrator.run`` for the public contract).
@@ -457,24 +689,19 @@ class RunLifecycleCoordinator:
         if payload_store is None:
             raise OrchestrationInvariantError("PayloadStore is required for audit compliance.")
 
-        runtime_mode = resolve_runtime_run_mode(config, settings)
+        run_id = resolve_new_run_id(run_id, run_start_permit, payload_admission, payload_context)
+        runtime_mode = require_runtime_run_mode(config, settings, admitted_run, self._issued_runs)
         admit_source_run(self._db, runtime_mode, current_run_id=run_id)
-        audited_sources: Mapping[str, object] | None = None
+        audited_sources: Mapping[str, AuditedSource] | None = None
+        source_run_id = runtime_mode.replay_from if runtime_mode.mode is not RunMode.LIVE else None
         if runtime_mode.mode is not RunMode.LIVE:
-            source_run_id = runtime_mode.replay_from
             if source_run_id is None:
                 raise OrchestrationInvariantError("Replay/verify source run ID is missing")
-            source_factory = RecorderFactory.read_only(self._db, payload_store=payload_store)
             admit_source_configuration(
-                source_factory,
+                RecorderFactory.read_only(self._db),
                 source_run_id=source_run_id,
                 config=config,
                 canonical_version=self._canonical_version,
-            )
-            audited_sources = prepare_audited_sources(
-                source_factory,
-                source_run_id,
-                config.sources,
             )
 
         # Fail fast on missing export resources (elspeth-749e75a59b): when
@@ -530,72 +757,107 @@ class RunLifecycleCoordinator:
         # leader seat — ADR-030 uniformity rule)
         if check_coordination_latch is not None:
             check_coordination_latch()
-        factory, run, coordination_token = initialize_database_phase(
-            config,
+        locally_staged = payload_context is None and payload_admission is None
+        dependencies = (
+            PayloadDependencyPlan.from_graph(graph)
+            if isinstance(payload_store, FilesystemPayloadStore) or payload_context is not None
+            else None
+        )
+        staged = self._payload_context(
             payload_store,
-            secret_resolutions,
             run_id=run_id,
-            initiated_by_user_id=initiated_by_user_id,
-            auth_provider_type=auth_provider_type,
-            openrouter_catalog_sha256=openrouter_catalog_sha256,
-            openrouter_catalog_source=openrouter_catalog_source,
-            web_plugin_policy_evidence=web_plugin_policy_evidence,
-            run_prompt_inputs=run_prompt_inputs,
-            run_start_permit=run_start_permit,
-            pre_effect_guard=pre_effect_guard if run_start_permit is not None else None,
+            permit=run_start_permit,
+            admission=payload_admission,
+            associations=payload_associations,
+            context=payload_context,
+            policy=payload_policy,
         )
-        factory.audited_sources = audited_sources
-
-        # Record pre-flight results (deferred from bootstrap_and_run)
-        if pre_effect_guard is not None:
-            try:
+        with ExitStack() as startup_failure:
+            with self._source_payloads(
+                staged,
+                mode=runtime_mode.mode,
+                source_run_id=source_run_id,
+                permit=run_start_permit,
+                locally_staged=locally_staged,
+            ) as (payload_context, committed):
+                if payload_context is not None:
+                    payload_store = payload_context.store
+                if source_run_id is not None and not committed:
+                    audited_sources = prepare_audited_sources(
+                        RecorderFactory.read_only(self._db, payload_store=payload_store),
+                        source_run_id,
+                        config.sources,
+                        source_store=payload_store,
+                    )
+                if payload_context is not None:
+                    payload_admission = payload_context.admission
+                    payload_associations = payload_context.associations
+                elif payload_admission is None:
+                    payload_admission = AuditOnlyAdmission()
+                factory, run, coordination_token = initialize_database_phase(
+                    config,
+                    payload_store,
+                    secret_resolutions,
+                    run_id=run_id,
+                    initiated_by_user_id=initiated_by_user_id,
+                    auth_provider_type=auth_provider_type,
+                    openrouter_catalog_sha256=openrouter_catalog_sha256,
+                    openrouter_catalog_source=openrouter_catalog_source,
+                    web_plugin_policy_evidence=web_plugin_policy_evidence,
+                    run_prompt_inputs=run_prompt_inputs,
+                    run_start_permit=run_start_permit,
+                    payload_admission=payload_admission,
+                    payload_associations=payload_associations,
+                    payload_context=payload_context,
+                    payload_dependencies=dependencies,
+                    pre_effect_guard=pre_effect_guard if run_start_permit is not None else None,
+                )
+                startup_failure.callback(self._release_startup_seat, factory, coordination_token)
+            if payload_context is not None:
+                if factory.payload_store is None:
+                    raise PayloadAdmissionError("RUN admission did not activate a payload store")
+                payload_store = factory.payload_store
+            if source_run_id is not None and committed:
+                audited_sources = prepare_audited_sources(
+                    RecorderFactory.read_only(self._db, payload_store=payload_store),
+                    source_run_id,
+                    config.sources,
+                    source_store=payload_store,
+                )
+            factory.audited_sources = audited_sources
+            if pre_effect_guard is not None:
                 pre_effect_guard()
-            except BaseException:
-                factory.run_coordination.release_seat(token=coordination_token)
-                raise
-        self._record_preflight_results(factory, preflight_results, coordination_token=coordination_token)
-
-        # The token reaches every fenced collaborator (checkpoint writes,
-        # finalize, ceremonies) as a parameter of the call that performs the
-        # write — carried by value, never re-read mid-run (ADR-048 §3).
-
-        # Option-c design §A.3 (slice 4), see
-        # docs/architecture/design-notes/option-c-multi-worker-coordination-design-2026-06-11.md:
-        # start the dedicated heartbeat thread AFTER the seat is minted and the
-        # token is bound, BEFORE the run body's try/except block.  The thread
-        # beats both the run_workers row and the run_coordination seat in ONE
-        # BEGIN IMMEDIATE transaction so the two liveness clocks can never skew.
-        #
-        # Sequencing invariant (option-c design §A.3): the thread must be joined
-        # before release_seat vacates the seat, and must NOT beat it after — a beat
-        # on a vacant seat would re-set leader_heartbeat_expires_at and fool
-        # the entry guard's liveness check.  So stop() is called as the FIRST
-        # statement of every except arm that calls release_seat and in the
-        # success path just before release_seat; the finally block calls stop()
-        # again as an idempotent safety net for any path that exits without an
-        # explicit stop.
-        _heartbeat = RunHeartbeatThread(
-            factory.run_coordination,
-            member_token=coordination_token.membership,
-        )
-        _heartbeat.start()
-
+            startup_failure.pop_all()
+        _heartbeat: RunHeartbeatThread | None = None
         caller_authority = CallerAuthorityGuard(check_coordination_latch)
-
-        def _check_combined_coordination_latch() -> None:
-            """Require both the engine seat and optional caller authority."""
-            _heartbeat.check_and_raise()
-            caller_authority.check()
-
-        def begin_plugin_effects() -> None:
-            _check_combined_coordination_latch()
-            if run_start_permit is not None:
-                RunStartAdmissionRepository(self._db).mark_executing(run_start_permit, coordination_token=coordination_token)
-
-        run_completed = False
+        finalization = RunFinalization()
+        left_for_successor = False
+        completed_result: RunResult | None = None
         run_start_time = time.perf_counter()
         run_span_stack = ExitStack()
         try:
+            self._record_preflight_results(factory, preflight_results, coordination_token=coordination_token)
+            _heartbeat = RunHeartbeatThread(factory.run_coordination, member_token=coordination_token.membership)
+            _heartbeat.start()
+
+            def _check_combined_coordination_latch() -> None:
+                """Require both the engine seat and optional caller authority."""
+                _heartbeat.check_and_raise()
+                caller_authority.check()
+
+            def begin_plugin_effects() -> RecorderFactory | None:
+                nonlocal factory, payload_store
+                _check_combined_coordination_latch()
+                if run_start_permit is not None:
+                    if payload_context is None:
+                        raise PayloadAdmissionError("RUN start permit requires the promoted payload generation")
+                    RunStartAdmissionRepository(self._db).mark_executing(run_start_permit, coordination_token=coordination_token)
+                    payload_store = payload_context.activate(token=coordination_token, dependencies=dependencies)
+                    factory = RecorderFactory(self._db, payload_store=payload_store)
+                    factory.audited_sources = audited_sources
+                    return factory
+                return None
+
             _check_combined_coordination_latch()
             run_span_stack.enter_context(
                 self._span_factory.run_span(
@@ -603,16 +865,14 @@ class RunLifecycleCoordinator:
                     trace_started_at=run.started_at,
                 )
             )
-            # When shutdown_event is provided (testing), skip signal handler
-            # installation and use the caller's event directly.
-            shutdown_ctx = nullcontext(shutdown_event) if shutdown_event is not None else shutdown_handler_context()
-            with shutdown_ctx as active_event:
+            with stop_signal_context(shutdown_event, stop_cause) as (active_event, active_cause):
                 result = execute_run(
                     factory,
                     run.run_id,
                     config,
                     graph,
                     settings,
+                    admitted_run=admitted_run,
                     payload_store=payload_store,
                     shutdown_event=active_event,
                     coordination_token=coordination_token,
@@ -623,6 +883,7 @@ class RunLifecycleCoordinator:
                     # epoch/membership fences — both independently refuse the same
                     # writes — but the latch surfaces the condition proactively.
                     check_coordination_latch=_check_combined_coordination_latch,
+                    stop_cause=active_cause,
                     before_plugin_effects=begin_plugin_effects,
                 )
 
@@ -647,9 +908,9 @@ class RunLifecycleCoordinator:
 
             # Complete run with reproducibility grade computation
             _check_combined_coordination_latch()
-            self._finalize_led_run(factory, terminal_status, coordination_token=coordination_token)
             result = audit_counters.to_run_result(run.run_id, terminal_status)
-            run_completed = True
+            completed_result = result
+            finalization.finalize(factory, terminal_status, coordination_token=coordination_token)
 
             # Delete checkpoints on successful completion (checkpoints are
             # for recovery, not needed after success). LEADER WORK: the
@@ -700,15 +961,14 @@ class RunLifecycleCoordinator:
 
             # ADR-030 §A.3: stop the heartbeat thread BEFORE releasing the
             # seat — the thread must not beat the seat after it is vacated.
-            _heartbeat.stop()
+            finalization.stop_heartbeat(_heartbeat)
 
             # Seat hygiene (ADR-030 §D): the leader releases its seat AFTER
             # the terminal finalize succeeds AND after the export phase, whose
             # status writes are leader-fenced (ADR-048): a vacated seat would
             # refuse them. Best-effort — a failed release leaves the seat to
             # lapse on its liveness window; it must never un-complete a run.
-            with best_effort("Seat release after finalize", run_id=run.run_id):
-                factory.run_coordination.release_seat(token=coordination_token)
+            finalization.release(factory, coordination_token=coordination_token)
 
             _heartbeat.raise_fatal_failure()
 
@@ -735,80 +995,61 @@ class RunLifecycleCoordinator:
 
             return result
 
-        except GracefulShutdownError as shutdown_exc:
-            # ADR-030 §A.3: stop the heartbeat thread before the seat is released.
-            _heartbeat.stop()
-            caller_authority.release_on_loss(lambda: factory.run_coordination.release_seat(token=coordination_token))
-            with best_effort("Interrupted ceremony on graceful shutdown", run_id=run.run_id):
-                self._ceremony.emit_interrupted_ceremony(
-                    run.run_id, factory, shutdown_exc, run_start_time, coordination_token=coordination_token
+        except BaseException as exc:
+            with best_effort("Stop fresh run heartbeat during failure", run_id=run.run_id):
+                finalization.stop_heartbeat(_heartbeat)
+            pending = exc.original_error if isinstance(exc, _RunFailedWithPartialResultError) else exc
+            caller_authority.raise_on_loss(pending)
+            if finalization.status is RunStatus.RUNNING:
+                # An ending is about to be recorded. The caller is asked once
+                # more first. Then an audit database that gave no answer may
+                # leave the run for a successor (unanswered_ending.py); the
+                # states are this process's own, since that database is away.
+                caller_authority.ask_before_stamp(pending)
+                left_for_successor = leaves_run_for_successor(
+                    store_unanswered,
+                    pending,
+                    self._source_progress.states(run.run_id, config.sources),
+                    run_id=run.run_id,
+                    heartbeat_failure=finalization.heartbeat_failure(_heartbeat),
                 )
-                # Seat hygiene: released only AFTER the INTERRUPTED finalize
-                # succeeded (same best_effort block), so a finalize failure
-                # leaves the seat to lapse rather than vacating a run whose
-                # terminal status was never recorded.
-                factory.run_coordination.release_seat(token=coordination_token)
-            raise  # Propagate to CLI
-        except _RunFailedWithPartialResultError as failed_exc:
-            # ADR-030 §A.3: stop the heartbeat thread before the seat is released.
-            _heartbeat.stop()
-            caller_authority.release_on_loss(lambda: factory.run_coordination.release_seat(token=coordination_token))
-            with best_effort(
-                "Failed/partial-result ceremony on run failure",
-                run_id=run.run_id,
-                run_completed=run_completed,
-            ):
-                if run_completed:
-                    # Export failed after successful run — emit PARTIAL status.
-                    # RunFinished was already emitted before the export attempt,
-                    # so only emit the EventBus RunSummary here. The seat was
-                    # still held for the fenced export writes: vacate it now.
-                    self._ceremony.emit_partial_summary(run_id=run.run_id, result=result, start_time=run_start_time)
-                    factory.run_coordination.release_seat(token=coordination_token)
-                else:
-                    self._ceremony.emit_failed_ceremony(
-                        run.run_id,
-                        factory,
-                        run_start_time,
-                        failed_exc.partial_result,
-                        coordination_token=coordination_token,
-                    )
-                    # Seat hygiene: after the FAILED finalize succeeded.
-                    factory.run_coordination.release_seat(token=coordination_token)
-            raise failed_exc.original_error.with_traceback(failed_exc.original_traceback) from None
-        except Exception:
-            # Outer broad-except: any unhandled exception type is a run failure
-            # requiring a RunSummary. The inner ceremony is best-effort and must
-            # not mask the original; the outer catch re-raises after.
-            # ADR-030 §A.3: stop the heartbeat thread before the seat is released.
-            _heartbeat.stop()
-            caller_authority.release_on_loss(lambda: factory.run_coordination.release_seat(token=coordination_token))
-            with best_effort(
-                "Generic failure ceremony on run failure",
-                run_id=run.run_id,
-                run_completed=run_completed,
-            ):
-                if run_completed:
-                    # Export failed after successful run — emit PARTIAL status.
-                    # RunFinished was already emitted before the export attempt,
-                    # so only emit the EventBus RunSummary here. The seat was
-                    # still held for the fenced export writes: vacate it now.
-                    self._ceremony.emit_partial_summary(run_id=run.run_id, result=result, start_time=run_start_time)
-                    factory.run_coordination.release_seat(token=coordination_token)
-                else:
-                    self._ceremony.emit_failed_ceremony(run.run_id, factory, run_start_time, coordination_token=coordination_token)
-                    # Seat hygiene: after the FAILED finalize succeeded.
-                    factory.run_coordination.release_seat(token=coordination_token)
-            raise  # CRITICAL: Always re-raise - observability doesn't suppress errors
+            if not left_for_successor:
+                with best_effort("Report fresh run failure", run_id=run.run_id):
+                    if finalization.status is RunStatus.RUNNING:
+                        if isinstance(exc, GracefulShutdownError):
+                            self._ceremony.emit_interrupted_ceremony(
+                                run.run_id, factory, exc, run_start_time, finalization=finalization, coordination_token=coordination_token
+                            )
+                        else:
+                            self._ceremony.emit_failed_ceremony(
+                                run.run_id,
+                                factory,
+                                run_start_time,
+                                exc.partial_result if isinstance(exc, _RunFailedWithPartialResultError) else None,
+                                finalization=finalization,
+                                coordination_token=coordination_token,
+                            )
+                    elif finalization.status is not None and completed_result is not None and not finalization.release_attempted:
+                        self._ceremony.emit_partial_summary(run_id=run.run_id, result=completed_result, start_time=run_start_time)
+            if isinstance(exc, _RunFailedWithPartialResultError):
+                raise_keeping_own_links(exc.original_error.with_traceback(exc.original_traceback))
+            raise
         finally:
-            # ADR-030 §A.3: safety-net stop (idempotent) — covers any exit
-            # path that did not already stop the thread (e.g. an exception
-            # raised before any except handler ran release_seat).
-            _heartbeat.stop()
             try:
-                run_span_stack.__exit__(*sys.exc_info())
+                with best_effort("Stop fresh run heartbeat during cleanup", run_id=run.run_id):
+                    finalization.stop_heartbeat(_heartbeat)
+                finalization.release(
+                    factory,
+                    coordination_token=coordination_token,
+                    authority_lost=caller_authority.lost,
+                    left_for_successor=left_for_successor,
+                )
             finally:
+                self._source_progress.forget(run.run_id)
                 try:
-                    self._ceremony.safe_flush_telemetry()
+                    run_span_stack.__exit__(*sys.exc_info())
                 finally:
-                    _heartbeat.raise_fatal_failure()
+                    try:
+                        self._ceremony.safe_flush_telemetry()
+                    finally:
+                        finalization.check_final_heartbeat(_heartbeat)

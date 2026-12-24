@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Any
 
 from elspeth.contracts import Determinism
-from elspeth.contracts.plugin_assistance import PluginAssistance
+from elspeth.contracts.plugin_assistance import ComposerHint, PluginAssistance
 from elspeth.contracts.plugin_capabilities import CapabilityDeclaration, ControlRole, PluginCapability, WebConfigAuthority
 from elspeth.plugins.transforms.aws._guardrail_transform import BedrockGuardrailTransformBase, BedrockGuardrailTransformConfig
 from elspeth.plugins.transforms.aws.guardrails_client import PROMPT_ATTACK_FILTERS, GuardrailSource
@@ -31,7 +31,7 @@ class AWSBedrockPromptShield(BedrockGuardrailTransformBase):
         }
     )
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:b391e6dc564071b9"
+    source_file_hash: str | None = "sha256:90f0aaa8cfa51eb7"
     config_model = AWSBedrockPromptShieldConfig
     _required_filters = PROMPT_ATTACK_FILTERS
     _detected_reason = "prompt_injection_detected"
@@ -70,10 +70,13 @@ class AWSBedrockPromptShield(BedrockGuardrailTransformBase):
                 issue_code=None,
                 summary="Block prompt attacks using an operator-approved Bedrock Guardrail profile.",
                 composer_hints=(
-                    "Select only an opaque operator profile in web-authored pipelines.",
-                    "List every untrusted prompt field that must be checked before an LLM call.",
-                    "A field-scoped shield proves coverage only for declared model inputs; required_input_fields omitted or [] is unprovable unless a dominating all-fields shield scans every field.",
-                    "Both detect-only positives and Guardrail interventions are blocked.",
+                    ComposerHint("Select only an opaque operator profile in web-authored pipelines.", requires_tools=frozenset()),
+                    ComposerHint("List every untrusted prompt field that must be checked before an LLM call.", requires_tools=frozenset()),
+                    ComposerHint(
+                        "A field-scoped shield proves coverage only for declared model inputs; required_input_fields omitted or [] is unprovable unless a dominating all-fields shield scans every field.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint("Both detect-only positives and Guardrail interventions are blocked.", requires_tools=frozenset()),
                 ),
             )
         return None

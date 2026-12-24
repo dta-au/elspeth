@@ -15,6 +15,7 @@ from sqlalchemy.exc import IntegrityError
 from tests.fixtures.audit_hashing import fake_sha256
 
 from elspeth.contracts import Determinism, NodeType, RunStatus
+from elspeth.contracts.rate_limit import NO_RATE_LIMIT_REGISTRY
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.schema import checkpoints_table
 
@@ -89,6 +90,7 @@ class TestSchemaNotNullConstraints:
                     started_at=now,
                     config_hash=fake_sha256("test_hash"),
                     settings_json="{}",
+                    rate_limit_policy_json=NO_RATE_LIMIT_REGISTRY.to_json(),
                     canonical_version="v1",
                     status=RunStatus.RUNNING,
                     openrouter_catalog_sha256="0" * 64,

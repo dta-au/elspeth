@@ -23,7 +23,7 @@ the corresponding phase.
 
 Re-exports for the stable legacy import path ``…orchestrator.core``:
 - prepare_for_run (bootstrap.py)
-- _RunFailedWithPartialResultError (types.py)
+- _RunFailedWithPartialResultError (run_state.py)
 """
 
 from __future__ import annotations
@@ -31,10 +31,14 @@ from __future__ import annotations
 import threading
 from typing import TYPE_CHECKING, Any
 
-import elspeth.engine.executors.declaration_contract_bootstrap  # noqa: F401
 from elspeth.contracts import hashing
 from elspeth.contracts.call_governance import LLMCallGovernance
+from elspeth.contracts.coordination import StoreUnansweredPolicy
+from elspeth.contracts.enums import RunMode
+from elspeth.contracts.errors import OrchestrationInvariantError
+from elspeth.contracts.rate_limit import NO_RATE_LIMIT_REGISTRY
 from elspeth.contracts.sink_effects import SinkEffectInputKind
+from elspeth.core.landscape.unanswered import watch_engine_errors
 from elspeth.engine.orchestrator.bootstrap import prepare_for_run as prepare_for_run
 from elspeth.engine.orchestrator.ceremony import RunCeremony
 from elspeth.engine.orchestrator.checkpointing import CheckpointCoordinator
@@ -45,13 +49,15 @@ from elspeth.engine.orchestrator.preflight import require_sink_effect_admission
 from elspeth.engine.orchestrator.processor_factory import ProcessorFactory
 from elspeth.engine.orchestrator.resume import ResumeCoordinator
 from elspeth.engine.orchestrator.run_context_factory import RunContextFactory
-from elspeth.engine.orchestrator.run_lifecycle import RunLifecycleCoordinator
-from elspeth.engine.orchestrator.run_modes import RuntimeRunMode, resolve_runtime_run_mode
+from elspeth.engine.orchestrator.run_lifecycle import RunLifecycleCoordinator, resolve_new_run_id
+from elspeth.engine.orchestrator.run_modes import RunModeAdmissions, RuntimeRunMode, resolve_runtime_run_mode
 from elspeth.engine.orchestrator.run_state import (
     _RunFailedWithPartialResultError as _RunFailedWithPartialResultError,
 )
+from elspeth.engine.orchestrator.shutdown import refuse_cause_without_stop_signal
 from elspeth.engine.orchestrator.sink_flush import SinkFlushCoordinator
 from elspeth.engine.orchestrator.source_iteration import SourceIterationDriver
+from elspeth.engine.orchestrator.source_lifecycle_recorder import SourceReadProgress
 from elspeth.engine.spans import SpanFactory
 
 if TYPE_CHECKING:
@@ -64,7 +70,10 @@ if TYPE_CHECKING:
     from elspeth.contracts.audit_export import AuditExportContentStore, AuditExportContentStoreResolver
     from elspeth.contracts.call_mode import CallModeSession
     from elspeth.contracts.config.runtime import RuntimeCheckpointConfig, RuntimeConcurrencyConfig
-    from elspeth.contracts.coordination import CoordinationToken, WorkerMembershipToken
+    from elspeth.contracts.coordination import CoordinationToken, StopCause, WorkerMembershipToken
+    from elspeth.contracts.payload_admission import AuditOnlyAdmission, RunPayloadAdmission
+    from elspeth.contracts.payload_identity import PayloadAssociation, PayloadBinding
+    from elspeth.contracts.payload_policy import RunPayloadPolicy
     from elspeth.contracts.payload_store import PayloadStore
     from elspeth.contracts.plugin_policy_audit import WebPluginPolicyEvidence
     from elspeth.contracts.preflight import PreflightResult
@@ -77,9 +86,12 @@ if TYPE_CHECKING:
     from elspeth.core.events import EventBusProtocol
     from elspeth.core.landscape import LandscapeDB
     from elspeth.core.landscape.factory import RecorderFactory
+    from elspeth.core.payload_ledger.dependencies import PayloadDependencyPlan
+    from elspeth.core.payload_ledger.runtime import RunPayloadContext
     from elspeth.core.rate_limit import RateLimitRegistry
     from elspeth.engine.clock import Clock
     from elspeth.engine.orchestrator.ports import TelemetryManagerProtocol
+    from elspeth.engine.orchestrator.run_mode_policy import AdmittedRun
     from elspeth.engine.orchestrator.run_state import GraphArtifacts
     from elspeth.engine.orchestrator.types import (
         PipelineConfig,
@@ -130,13 +142,19 @@ class Orchestrator:
         self._checkpoint_manager = checkpoint_manager
         self._clock = clock if clock is not None else DEFAULT_CLOCK
         self._rate_limit_registry = rate_limit_registry
+        rate_limit_policy = rate_limit_registry.policy() if rate_limit_registry is not None else NO_RATE_LIMIT_REGISTRY
         self._concurrency_config = concurrency_config
         self._coalesce_completed_keys_limit = coalesce_completed_keys_limit
         self._call_mode_session_factory = call_mode_session_factory
         self._telemetry = telemetry_manager  # Optional, disabled by default
         self._ceremony = RunCeremony(events=self._events, telemetry=self._telemetry)
         self._checkpoints = CheckpointCoordinator(checkpoint_manager=checkpoint_manager, checkpoint_config=checkpoint_config)
-        self._source_driver = SourceIterationDriver(events=self._events, span_factory=self._span_factory, ceremony=self._ceremony)
+        # What this process has recorded about each source's reading, kept for
+        # the ending that cannot ask the audit database (unanswered_ending.py).
+        self._source_progress = SourceReadProgress()
+        self._source_driver = SourceIterationDriver(
+            events=self._events, span_factory=self._span_factory, ceremony=self._ceremony, source_progress=self._source_progress
+        )
         self._processor_factory = ProcessorFactory(
             span_factory=self._span_factory,
             clock=self._clock,
@@ -144,7 +162,9 @@ class Orchestrator:
             telemetry=self._telemetry,
             coalesce_completed_keys_limit=self._coalesce_completed_keys_limit,
         )
+        self._run_mode_admissions = RunModeAdmissions()
         self._context_factory = RunContextFactory(
+            issued_runs=self._run_mode_admissions.issued,
             llm_call_governance=llm_call_governance,
             ceremony=self._ceremony,
             rate_limit_registry=self._rate_limit_registry,
@@ -159,6 +179,7 @@ class Orchestrator:
         )
         self._resume_coordinator = ResumeCoordinator(
             db=self._db,
+            rate_limit_policy=rate_limit_policy,
             events=self._events,
             ceremony=self._ceremony,
             checkpoints=self._checkpoints,
@@ -179,14 +200,17 @@ class Orchestrator:
             source_driver=self._source_driver,
         )
         self._run_lifecycle = RunLifecycleCoordinator(
+            rate_limit_policy=rate_limit_policy,
+            issued_runs=self._run_mode_admissions.issued,
             db=self._db,
             events=self._events,
             ceremony=self._ceremony,
             checkpoints=self._checkpoints,
             span_factory=self._span_factory,
             canonical_version=self._canonical_version,
+            source_progress=self._source_progress,
         )
-        self._join_admission = JoinAdmissionService(db=self._db)
+        self._join_admission = JoinAdmissionService(db=self._db, rate_limit_policy=rate_limit_policy)
 
     def _initialize_database_phase(
         self,
@@ -202,6 +226,10 @@ class Orchestrator:
         web_plugin_policy_evidence: WebPluginPolicyEvidence | None = None,
         run_prompt_inputs: tuple[RunPromptInputEvidence, ...] = (),
         run_start_permit: RunStartPermitBinding | None = None,
+        payload_admission: RunPayloadAdmission | AuditOnlyAdmission | None = None,
+        payload_associations: tuple[PayloadAssociation, ...] = (),
+        payload_context: RunPayloadContext | None = None,
+        payload_dependencies: PayloadDependencyPlan | None = None,
         pre_effect_guard: Callable[[], None] | None = None,
     ) -> tuple[RecorderFactory, Any, CoordinationToken]:
         """DATABASE-phase delegator (test seam — see RunLifecycleCoordinator)."""
@@ -217,6 +245,10 @@ class Orchestrator:
             web_plugin_policy_evidence=web_plugin_policy_evidence,
             run_prompt_inputs=run_prompt_inputs,
             run_start_permit=run_start_permit,
+            payload_admission=payload_admission,
+            payload_associations=payload_associations,
+            payload_context=payload_context,
+            payload_dependencies=payload_dependencies,
             pre_effect_guard=pre_effect_guard,
         )
 
@@ -227,6 +259,7 @@ class Orchestrator:
         settings: ElspethSettings | None = None,
         *,
         payload_store: PayloadStore,
+        payload_policy: RunPayloadPolicy | None = None,
         audit_export_content_store: AuditExportContentStore | None = None,
         audit_export_content_store_resolver: AuditExportContentStoreResolver | None = None,
         secret_resolutions: list[SecretResolutionInput] | None = None,
@@ -241,8 +274,13 @@ class Orchestrator:
         web_plugin_policy_evidence: WebPluginPolicyEvidence | None = None,
         run_prompt_inputs: tuple[RunPromptInputEvidence, ...] = (),
         check_coordination_latch: Callable[[], None] | None = None,
+        stop_cause: Callable[[], StopCause] | None = None,
         pre_effect_guard: Callable[[], None] | None = None,
         run_start_permit: RunStartPermitBinding | None = None,
+        payload_admission: RunPayloadAdmission | AuditOnlyAdmission | None = None,
+        payload_associations: tuple[PayloadAssociation, ...] = (),
+        payload_context: RunPayloadContext | None = None,
+        store_unanswered: StoreUnansweredPolicy = StoreUnansweredPolicy.FAIL,
     ) -> RunResult:
         """Execute a pipeline run.
 
@@ -256,6 +294,8 @@ class Orchestrator:
             graph: Pre-validated execution graph (required)
             settings: Full settings (for post-run hooks like export)
             payload_store: PayloadStore for persisting source row payloads.
+            payload_policy: Storage and retry limits for this RUN. If a context
+                is supplied, its policy must match.
             secret_resolutions: Optional secret resolution records from
                 load_secrets_from_config(). Recorded in audit trail after run creation.
             preflight_results: Optional pre-flight results (dependency runs and
@@ -266,8 +306,11 @@ class Orchestrator:
             sink_factory: Creates a fresh sink instance by name. Required when
                 landscape export is enabled (the pipeline's sinks are already
                 closed by the time export runs).
-            run_id: Optional caller-supplied Landscape run ID. When omitted,
-                Landscape generates a run ID.
+            run_id: Optional caller-supplied Landscape run ID. Resolve the
+                reserved ID or allocate one once before any run preflight.
+            payload_admission: A staged RUN request or explicit zero-obligation admission.
+            payload_associations: Header fields covered by the staged receipts.
+            payload_context: A caller-prepared staging context owning payload_store.
             initiated_by_user_id: Optional authenticated web user that initiated the run.
             auth_provider_type: Optional auth provider namespace for the initiating user.
             run_start_permit: Immutable admission binding. An exact prepared
@@ -276,11 +319,29 @@ class Orchestrator:
                 Landscape authority and before plugin effects.
             check_coordination_latch: Revalidates caller ownership at execution
                 admission points throughout the run.
+            stop_cause: Names the cause of the stop in hand, for a caller that
+                sets ``shutdown_event`` for more than one reason (see
+                ``StopCause``). The engine asks it only after it has seen the
+                event set. Without it every stop is a user's stop. It is
+                refused without ``shutdown_event``: the process's own signals
+                name their cause themselves.
+            store_unanswered: What this leader does when the audit database
+                gives no answer. ``FAIL`` (the default) records the run as
+                failed, as any other error does. ``LEAVE`` records nothing and
+                gives up the seat, so the run stays RUNNING for a successor
+                that the caller provides; it applies only once every source
+                has been read to its end, and a run that is still reading is
+                recorded as failed. Pass ``LEAVE`` only if you continue your
+                own runs.
 
         Raises:
             OrchestrationInvariantError: If graph or payload_store is not provided
         """
-        runtime_mode = resolve_runtime_run_mode(config, settings)
+        refuse_cause_without_stop_signal(shutdown_event, stop_cause)
+        run_id = resolve_new_run_id(run_id, run_start_permit, payload_admission, payload_context)
+        runtime_mode, admitted_run = self._run_mode_admissions.admit(config, settings)
+        if admitted_run is not None:
+            settings = admitted_run.settings
 
         require_sink_effect_admission(
             config.sinks,
@@ -290,11 +351,15 @@ class Orchestrator:
             runtime_bindings=config.sink_effect_bindings,
             run_mode=runtime_mode.mode,
         )
+        if store_unanswered is StoreUnansweredPolicy.LEAVE:
+            watch_engine_errors(self._db.engine)
         return self._run_lifecycle.run(
             config,
             graph,
             settings,
+            admitted_run=admitted_run,
             payload_store=payload_store,
+            payload_policy=payload_policy,
             audit_export_content_store=audit_export_content_store,
             audit_export_content_store_resolver=audit_export_content_store_resolver,
             secret_resolutions=secret_resolutions,
@@ -309,8 +374,13 @@ class Orchestrator:
             web_plugin_policy_evidence=web_plugin_policy_evidence,
             run_prompt_inputs=run_prompt_inputs,
             check_coordination_latch=check_coordination_latch,
+            stop_cause=stop_cause,
             pre_effect_guard=pre_effect_guard,
             run_start_permit=run_start_permit,
+            payload_admission=payload_admission,
+            payload_associations=payload_associations,
+            payload_context=payload_context,
+            store_unanswered=store_unanswered,
             # Bound AT CALL TIME (not construction) so monkeypatch.setattr on
             # the class and patch.object on this instance keep intercepting.
             initialize_database_phase=self._initialize_database_phase,
@@ -336,30 +406,38 @@ class Orchestrator:
         graph: ExecutionGraph,
         settings: ElspethSettings | None = None,
         *,
+        admitted_run: AdmittedRun | None = None,
         payload_store: PayloadStore,
-        shutdown_event: threading.Event | None = None,
+        shutdown_event: threading.Event,
         coordination_token: CoordinationToken,
         check_coordination_latch: Callable[[], None] | None = None,
-        before_plugin_effects: Callable[[], None] | None = None,
+        stop_cause: Callable[[], StopCause] | None = None,
+        before_plugin_effects: Callable[[], RecorderFactory | None] | None = None,
     ) -> RunResult:
         """Run-body delegator (test seam — see LeaderDrainCoordinator).
 
         Returns RunStatus.RUNNING — the public run() wrapper transitions to
         COMPLETED after finalize_run().
         """
-        return self._leader_drain.execute_run(
-            factory,
-            run_id,
-            config,
-            graph,
-            settings,
-            payload_store=payload_store,
-            shutdown_event=shutdown_event,
-            coordination_token=coordination_token,
-            check_coordination_latch=check_coordination_latch,
-            before_plugin_effects=before_plugin_effects,
-            register_graph_nodes_and_edges=self._register_graph_nodes_and_edges,
-        )
+        try:
+            self._checkpoints.set_active_graph(graph)
+            return self._leader_drain.execute_run(
+                factory,
+                run_id,
+                config,
+                graph,
+                settings,
+                admitted_run=admitted_run,
+                payload_store=payload_store,
+                shutdown_event=shutdown_event,
+                coordination_token=coordination_token,
+                check_coordination_latch=check_coordination_latch,
+                stop_cause=stop_cause,
+                before_plugin_effects=before_plugin_effects,
+                register_graph_nodes_and_edges=self._register_graph_nodes_and_edges,
+            )
+        finally:
+            self._checkpoints.set_active_graph(None)
 
     def resume(
         self,
@@ -368,10 +446,14 @@ class Orchestrator:
         graph: ExecutionGraph,
         *,
         payload_store: PayloadStore,
+        payload_policy: RunPayloadPolicy | None = None,
         settings: ElspethSettings | None = None,
         shutdown_event: threading.Event | None = None,
         pre_effect_guard: Callable[[], None] | None = None,
         check_coordination_latch: Callable[[], None] | None = None,
+        stop_cause: Callable[[], StopCause] | None = None,
+        resumed_by_admitting_service: bool = False,
+        store_unanswered: StoreUnansweredPolicy = StoreUnansweredPolicy.FAIL,
     ) -> RunResult:
         """Resume a failed run from a checkpoint.
 
@@ -383,24 +465,43 @@ class Orchestrator:
         repair writes. ``check_coordination_latch`` checks caller authority
         throughout processing. Refusal releases the seat without declaring
         the pipeline failed.
+
+        ``resumed_by_admitting_service`` is passed as True only by the service
+        that admitted the run with a start permit. Without it, a resume of
+        such a run that is still RUNNING is refused: the service continues
+        that run by itself, and ``elspeth abandon`` ends it first for anyone else.
+
+        ``stop_cause`` names the cause of the stop in hand, and
+        ``store_unanswered`` says what this leader does when the audit
+        database gives no answer: see ``run``.
         """
+        refuse_cause_without_stop_signal(shutdown_event, stop_cause)
+        runtime_mode = resolve_runtime_run_mode(config, settings)
+        if runtime_mode.mode is not RunMode.LIVE:
+            raise OrchestrationInvariantError(f"Resume requires live mode, received {runtime_mode.mode.value}")
         require_sink_effect_admission(
             config.sinks,
             configured_modes=config.sink_effect_modes,
             required_input_kind=SinkEffectInputKind.PIPELINE_MEMBERS,
             admission=config.sink_effect_admission,
             runtime_bindings=config.sink_effect_bindings,
-            run_mode=resolve_runtime_run_mode(config, settings).mode,
+            run_mode=runtime_mode.mode,
         )
+        if store_unanswered is StoreUnansweredPolicy.LEAVE:
+            watch_engine_errors(self._db.engine)
         return self._resume_coordinator.resume(
             resume_point,
             config,
             graph,
             payload_store=payload_store,
+            payload_policy=payload_policy,
             settings=settings,
             shutdown_event=shutdown_event,
             pre_effect_guard=pre_effect_guard,
             check_coordination_latch=check_coordination_latch,
+            stop_cause=stop_cause,
+            resumed_by_admitting_service=resumed_by_admitting_service,
+            store_unanswered=store_unanswered,
         )
 
     def join_run(
@@ -411,6 +512,7 @@ class Orchestrator:
         config: PipelineConfig,
         graph: ExecutionGraph,
         window_seconds: float | None = None,
+        payload_binding: PayloadBinding | None = None,
     ) -> WorkerMembershipToken:
         """§B.1: atomic follower admission — public entry point (ADR-030).
 
@@ -426,4 +528,5 @@ class Orchestrator:
             config=config,
             graph=graph,
             window_seconds=window_seconds,
+            payload_binding=payload_binding,
         )

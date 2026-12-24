@@ -31,13 +31,16 @@ from elspeth.contracts.coordination import (
     WorkerMembershipToken,
 )
 from elspeth.contracts.enums import FrameKind
+from elspeth.contracts.group_binding_view import GroupBindingView
 from elspeth.contracts.identity import LineageFrame
+from elspeth.contracts.pending_decision import PendingDecisionRef
 from elspeth.contracts.scheduler import (
     BarrierEmission,
     BarrierTerminalOutcomeSpec,
     BatchMembershipSpec,
     BlockedPendingSinkHandoff,
     BufferedOutcomeSpec,
+    FollowerResultFact,
     GroupLossSpec,
     SchedulerEventType,
     SourceIngestSpec,
@@ -59,16 +62,19 @@ from elspeth.core.landscape.scheduler import (
     token_from_journal_item,
 )
 from elspeth.core.landscape.scheduler.payload_codec import deserialize_row_payload, serialize_row_payload
+from elspeth.core.landscape.scheduler.payloads import SchedulerPayloads
 from elspeth.core.landscape.scheduler.work_items import ready_work_item_values
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
     from datetime import datetime
 
-    from elspeth.contracts.audit import RoutingEvent, Row, Token
+    from elspeth.contracts.audit import Row, Token
     from elspeth.contracts.errors import ExecutionError
+    from elspeth.contracts.payload_store import PayloadStore
     from elspeth.contracts.schema_contract import PipelineRow
     from elspeth.core.landscape.data_flow_repository import DataFlowRepository
+    from elspeth.core.landscape.execution.node_payloads import PreparedRoutingEvent
     from elspeth.core.landscape.execution_repository import ExecutionRepository
 
 __all__ = [
@@ -97,7 +103,7 @@ class TokenSchedulerRepository:
     seam. Construction runs the Tier-1 PRAGMA probe once, here.
     """
 
-    def __init__(self, engine: Tier1Engine) -> None:
+    def __init__(self, engine: Tier1Engine, *, payload_store: PayloadStore | None = None) -> None:
         # Runtime SQLite PRAGMA probe — defence in depth against a caller that
         # slips a bare SQLite engine past the type checker. Non-SQLite Tier-1
         # engines skip this SQLite-only syntax. Probed ONCE at the composition
@@ -105,10 +111,11 @@ class TokenSchedulerRepository:
         verify_sqlite_tier1_pragmas(engine, owner="TokenSchedulerRepository")
         self._engine = engine
         self.events = SchedulerEventStore()
-        self.leases = SchedulerLeaseRepository(engine, events=self.events)
-        self.queue = SchedulerQueueRepository(engine, events=self.events, leases=self.leases)
-        self.dispositions = SchedulerDispositionRepository(engine, events=self.events)
-        self.barriers = BarrierJournalRepository(engine, events=self.events)
+        payloads = SchedulerPayloads(payload_store)
+        self.leases = SchedulerLeaseRepository(engine, events=self.events, payloads=payloads)
+        self.queue = SchedulerQueueRepository(engine, events=self.events, leases=self.leases, payloads=payloads)
+        self.dispositions = SchedulerDispositionRepository(engine, events=self.events, payloads=payloads)
+        self.barriers = BarrierJournalRepository(engine, events=self.events, payloads=payloads)
         self.group_losses = GroupLossRepository(engine)
         self.reads = SchedulerReadModel(engine)
 
@@ -258,7 +265,7 @@ class TokenSchedulerRepository:
         validation_error_id: str | None,
         source_state_id: str,
         failure: ExecutionError,
-        divert_event: RoutingEvent,
+        divert_event: PreparedRoutingEvent,
         pending_sink: BarrierEmission,
     ) -> tuple[Row, Token, TokenWorkItem]:
         """Fenced leader QUARANTINE INGEST (see :meth:`SchedulerQueueRepository.ingest_quarantine_row_with_pending_sink`)."""
@@ -352,9 +359,17 @@ class TokenSchedulerRepository:
         coordination_token: CoordinationToken,
         lease_owner: str,
         lease_seconds: int,
+        sink_ids: Mapping[str, str] | None = None,
+        edge_ids: Mapping[tuple[str, str], str] | None = None,
     ) -> TokenWorkItem | None:
         """Claim a sink-bound token whose transform work is already durable."""
-        return self.leases.claim_pending_sink(coordination_token=coordination_token, lease_owner=lease_owner, lease_seconds=lease_seconds)
+        return self.leases.claim_pending_sink(
+            coordination_token=coordination_token,
+            lease_owner=lease_owner,
+            lease_seconds=lease_seconds,
+            sink_ids=sink_ids,
+            edge_ids=edge_ids,
+        )
 
     def recover_expired_leases(
         self,
@@ -426,9 +441,11 @@ class TokenSchedulerRepository:
         work_item_id: str,
         expected_lease_owner: str,
         group_losses: tuple[GroupLossSpec, ...] = (),
+        follower_result: FollowerResultFact | None = None,
     ) -> TokenWorkItem:
         """Mark a leased work item terminal."""
         return self.dispositions.mark_terminal(
+            follower_result=follower_result,
             member_token=member_token,
             work_item_id=work_item_id,
             expected_lease_owner=expected_lease_owner,
@@ -443,9 +460,11 @@ class TokenSchedulerRepository:
         emitted_ready: Sequence[BarrierEmission],
         expected_lease_owner: str,
         group_losses: tuple[GroupLossSpec, ...] = (),
+        follower_result: FollowerResultFact | None = None,
     ) -> tuple[TokenWorkItem, tuple[TokenWorkItem, ...]]:
         """Atomically enqueue child continuations and terminalize their parent."""
         return self.dispositions.mark_terminal_with_ready_children(
+            follower_result=follower_result,
             member_token=member_token,
             work_item_id=work_item_id,
             emitted_ready=emitted_ready,
@@ -460,9 +479,11 @@ class TokenSchedulerRepository:
         work_item_id: str,
         expected_lease_owner: str,
         group_losses: tuple[GroupLossSpec, ...] = (),
+        follower_result: FollowerResultFact | None = None,
     ) -> TokenWorkItem:
         """Mark a leased work item failed after retries are exhausted."""
         return self.dispositions.mark_failed(
+            follower_result=follower_result,
             member_token=member_token,
             work_item_id=work_item_id,
             expected_lease_owner=expected_lease_owner,
@@ -477,9 +498,11 @@ class TokenSchedulerRepository:
         emitted_ready: Sequence[BarrierEmission],
         expected_lease_owner: str,
         group_losses: tuple[GroupLossSpec, ...] = (),
+        follower_result: FollowerResultFact | None = None,
     ) -> tuple[TokenWorkItem, tuple[TokenWorkItem, ...]]:
         """Atomically enqueue child continuations and fail their parent."""
         return self.dispositions.mark_failed_with_ready_children(
+            follower_result=follower_result,
             member_token=member_token,
             work_item_id=work_item_id,
             emitted_ready=emitted_ready,
@@ -499,6 +522,7 @@ class TokenSchedulerRepository:
         error_hash: str | None,
         error_message: str | None,
         expected_lease_owner: str,
+        pending_decision: PendingDecisionRef | None = None,
         group_losses: tuple[GroupLossSpec, ...] = (),
     ) -> TokenWorkItem:
         """Move a claimed item to a durable sink handoff state."""
@@ -511,6 +535,7 @@ class TokenSchedulerRepository:
             path=path,
             error_hash=error_hash,
             error_message=error_message,
+            pending_decision=pending_decision,
             expected_lease_owner=expected_lease_owner,
             group_losses=group_losses,
         )
@@ -528,6 +553,7 @@ class TokenSchedulerRepository:
         error_hash: str | None,
         error_message: str | None,
         expected_lease_owner: str,
+        pending_decision: PendingDecisionRef | None = None,
         group_losses: tuple[GroupLossSpec, ...] = (),
     ) -> tuple[TokenWorkItem, tuple[TokenWorkItem, ...]]:
         """Atomically enqueue children and durably park their parent for a sink."""
@@ -541,6 +567,7 @@ class TokenSchedulerRepository:
             path=path,
             error_hash=error_hash,
             error_message=error_message,
+            pending_decision=pending_decision,
             expected_lease_owner=expected_lease_owner,
             group_losses=group_losses,
         )
@@ -578,11 +605,15 @@ class TokenSchedulerRepository:
         *,
         caller_owner: str,
         coordination_token: CoordinationToken,
+        sink_ids: Mapping[str, str] | None = None,
+        edge_ids: Mapping[tuple[str, str], str] | None = None,
     ) -> int:
         """Repair PENDING_SINK work whose terminal token outcome is already durable."""
         return self.dispositions.terminalize_pending_sinks_with_terminal_outcomes(
             caller_owner=caller_owner,
             coordination_token=coordination_token,
+            sink_ids=sink_ids,
+            edge_ids=edge_ids,
         )
 
     # ------------------------------------------------------------------
@@ -707,18 +738,31 @@ class TokenSchedulerRepository:
     # Group-loss ledger (GroupLossRepository)
     # ------------------------------------------------------------------
 
-    def list_unadopted_group_losses(self, *, run_id: str) -> list[GroupLoss]:
+    def list_unadopted_group_losses(
+        self, *, run_id: str, verify_lineage: bool = False, bindings: GroupBindingView | None = None
+    ) -> list[GroupLoss]:
         """Group-loss rows not yet replayed into leader memory (SE.5 intake read)."""
-        return self.group_losses.list_unadopted_group_losses(run_id=run_id)
+        return self.group_losses.list_unadopted_group_losses(run_id=run_id, verify_lineage=verify_lineage, bindings=bindings)
 
     def list_group_losses(
         self,
         *,
         run_id: str,
         closer_names: frozenset[str] | None = None,
+        group_id: str | None = None,
+        verify_lineage: bool = False,
+        frame_kind: FrameKind | Mapping[str, FrameKind] | None = None,
+        bindings: GroupBindingView | None = None,
     ) -> list[GroupLoss]:
-        """ALL group-loss rows, adopted or not (SE.4 takeover restore read)."""
-        return self.group_losses.list_group_losses(run_id=run_id, closer_names=closer_names)
+        """ALL group-loss rows, adopted or not (SE.4 takeover restore read); ``group_id`` narrows it to one group."""
+        return self.group_losses.list_group_losses(
+            run_id=run_id,
+            closer_names=closer_names,
+            group_id=group_id,
+            verify_lineage=verify_lineage,
+            frame_kind=frame_kind,
+            bindings=bindings,
+        )
 
     def adopt_group_losses(
         self,

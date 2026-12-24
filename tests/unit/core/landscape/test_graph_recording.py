@@ -8,7 +8,7 @@ from typing import Literal
 import pytest
 from sqlalchemy import event, select
 
-from elspeth.contracts import Determinism, NodeType, RoutingMode, RunStatus
+from elspeth.contracts import Determinism, Node, NodeType, RoutingMode, RunStatus
 from elspeth.contracts.errors import AuditIntegrityError, ContractMergeError, FrameworkBugError
 from elspeth.contracts.schema import SchemaConfig
 from elspeth.contracts.schema_contract import FieldContract, SchemaContract
@@ -77,6 +77,32 @@ class TestRegisterNodeDsnSanitization:
             config=config,
             schema_config=_DYNAMIC_SCHEMA,
         )
+
+    @pytest.mark.parametrize(
+        "url",
+        [
+            "bad-driver://role:AuditNeedleT3/part@host/db",  # secret-scan: allow-this-line
+            "role:AuditNeedleT3@host/db",  # secret-scan: allow-this-line
+        ],
+    )
+    def test_database_node_records_rejection_category(self, url: str) -> None:
+        from elspeth.core.config import _sanitize_dsn, sanitize_node_config_for_audit
+
+        _db, factory = _setup()
+        config = {"url": url, "table": "results"}
+        sanitized = _sanitize_dsn(url)
+        audit_config = sanitize_node_config_for_audit(config, plugin_name="database")
+        node = self._register_database_node(factory, dict(config))
+        assert isinstance(node, Node)
+        recorded = factory.data_flow.get_node(node.node_id, "run-1")
+        assert recorded is not None
+        assert "AuditNeedleT3" not in recorded.config_json
+        assert "AuditNeedleT3" not in node.config_json
+        assert "AuditNeedleT3" not in repr((sanitized, audit_config))
+        marker = "<invalid database URL (malformed)>"
+        assert sanitized == (marker, None, False)
+        assert audit_config == {"url": marker, "table": "results"}
+        assert json.loads(node.config_json) == json.loads(recorded.config_json) == audit_config
 
     def test_database_node_dsn_password_fingerprinted(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setenv("ELSPETH_FINGERPRINT_KEY", "test-key")

@@ -29,6 +29,7 @@ from elspeth.core.landscape.schema import runs_table, token_outcomes_table, toke
 from tests.integration.pipeline.quarantine_resume_matrix import (
     KINDS,
     scenario_crash_then_resume,
+    scenario_cut_resumes_then_resume,
     scenario_mid_ingest_death_is_refused_then_abandoned,
     scenario_quarantine_storm_resumes_every_parked_handoff,
     write_settings,
@@ -62,6 +63,27 @@ def test_finalized_effect_with_open_handoff_is_terminalized_without_republicatio
 ) -> None:
     scenario_crash_then_resume(
         tmp_path, monkeypatch, kind_name=kind_name, window_name="W4", process_death=False, db_url=_sqlite_url(tmp_path)
+    )
+
+
+@pytest.mark.parametrize("kind_name", sorted(KINDS))
+def test_every_kind_resumes_after_a_run_and_two_resumes_were_cut(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind_name: str) -> None:
+    scenario_cut_resumes_then_resume(
+        tmp_path,
+        monkeypatch,
+        kind_name=kind_name,
+        window_names=("W1", "W2", "W3"),
+        process_death=False,
+        db_url=_sqlite_url(tmp_path),
+    )
+
+
+@pytest.mark.parametrize("window_names", [("W1", "W1"), ("W2", "W2", "W3"), ("W3", "W4")], ids="-".join)
+def test_a_rejected_row_survives_the_death_of_the_resumes_that_held_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, window_names: tuple[str, ...]
+) -> None:
+    scenario_cut_resumes_then_resume(
+        tmp_path, monkeypatch, kind_name="csv_parse", window_names=window_names, process_death=True, db_url=_sqlite_url(tmp_path)
     )
 
 

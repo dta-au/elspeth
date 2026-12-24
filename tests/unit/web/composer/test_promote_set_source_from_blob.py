@@ -27,6 +27,7 @@ from pydantic import ValidationError as PydanticValidationError
 from sqlalchemy import insert
 from sqlalchemy.pool import StaticPool
 
+from elspeth.contracts.composer_effect_receipts import UserRequest
 from elspeth.contracts.enums import CreationModality
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.session_operation import SessionOperationKind
@@ -41,13 +42,6 @@ from elspeth.web.composer.redaction import (
 )
 from elspeth.web.composer.redaction_telemetry import NoopRedactionTelemetry
 from elspeth.web.composer.state import CompositionState, PipelineMetadata
-from elspeth.web.composer.tools import (
-    _execute_create_blob,
-    _execute_patch_source_options,
-    _execute_set_source_from_blob,
-    _execute_update_blob,
-    execute_tool,
-)
 from elspeth.web.composer.tools._common import ToolContext as _ToolContext
 from elspeth.web.coordination.sqlite_authority import SQLiteLocalSessionOperationAuthority
 from elspeth.web.interpretation_state import INTERPRETATION_REQUIREMENTS_KEY, SOURCE_AUTHORING_KEY
@@ -56,7 +50,11 @@ from elspeth.web.sessions.engine import create_session_engine
 from elspeth.web.sessions.models import chat_messages_table, sessions_table
 from elspeth.web.sessions.schema import initialize_session_schema
 from tests.fixtures.identities import ensure_test_identity
+from tests.helpers.composer_tool_calls import call_declared_tool
 from tests.helpers.session_fences import fenced_operation_context
+from tests.helpers.tool_calls import execute_tool
+from tests.unit.web.composer.test_tools import _mock_catalog as _mock_graph_catalog
+from tests.unit.web.composer.test_tools import execute_tool as execute_graph_tool
 
 
 @pytest.fixture
@@ -180,7 +178,8 @@ class TestPromoteSetSourceFromBlobArgErrorRouting:
         """A bare ``{}`` is missing both required fields (blob_id, on_success)."""
         engine, session_id = _session_engine_with_session()
         with pytest.raises(ToolArgumentError) as exc_info:
-            _execute_set_source_from_blob(
+            call_declared_tool(
+                "set_source_from_blob",
                 {},
                 _empty_state(),
                 ToolContext(
@@ -195,7 +194,8 @@ class TestPromoteSetSourceFromBlobArgErrorRouting:
         """Pydantic rejects ``options: str`` before the blob lookup."""
         engine, session_id = _session_engine_with_session()
         with pytest.raises(ToolArgumentError) as exc_info:
-            _execute_set_source_from_blob(
+            call_declared_tool(
+                "set_source_from_blob",
                 {
                     "blob_id": "anything",
                     "on_success": "out",
@@ -213,7 +213,8 @@ class TestPromoteSetSourceFromBlobArgErrorRouting:
     def test_missing_on_success_raises_tool_argument_error(self) -> None:
         engine, session_id = _session_engine_with_session()
         with pytest.raises(ToolArgumentError) as exc_info:
-            _execute_set_source_from_blob(
+            call_declared_tool(
+                "set_source_from_blob",
                 {"blob_id": "anything"},
                 _empty_state(),
                 ToolContext(
@@ -228,7 +229,8 @@ class TestPromoteSetSourceFromBlobArgErrorRouting:
         """extra='forbid' rejects fields belonging to neighbouring tools."""
         engine, session_id = _session_engine_with_session()
         with pytest.raises(ToolArgumentError) as exc_info:
-            _execute_set_source_from_blob(
+            call_declared_tool(
+                "set_source_from_blob",
                 {
                     "blob_id": "anything",
                     "on_success": "out",
@@ -246,7 +248,8 @@ class TestPromoteSetSourceFromBlobArgErrorRouting:
     def test_placeholder_blob_id_returns_boundary_failure(self) -> None:
         """Invalid placeholder ids are rejected before blob lookup."""
         engine, session_id = _session_engine_with_session()
-        result = _execute_set_source_from_blob(
+        result = call_declared_tool(
+            "set_source_from_blob",
             {
                 "blob_id": "__missing__",
                 "on_success": "out",
@@ -289,7 +292,8 @@ class TestPromoteSetSourceFromBlobArgErrorRouting:
             ctx = replace(
                 ctx, session_operation_context=operation, session_operation_authority=SQLiteLocalSessionOperationAuthority(engine)
             )
-            create_result = _execute_create_blob(
+            create_result = call_declared_tool(
+                "create_blob",
                 {"filename": "seed.txt", "mime_type": "text/plain", "content": "hello"},
                 _empty_state(),
                 ctx,
@@ -297,7 +301,8 @@ class TestPromoteSetSourceFromBlobArgErrorRouting:
             assert create_result.success is True
             blob_id = create_result.data["blob_id"]
 
-            bind_result = _execute_set_source_from_blob(
+            bind_result = call_declared_tool(
+                "set_source_from_blob",
                 {
                     "blob_id": blob_id,
                     "on_success": "out",
@@ -328,14 +333,16 @@ class TestPromoteSetSourceFromBlobArgErrorRouting:
             ctx = replace(
                 ctx, session_operation_context=operation, session_operation_authority=SQLiteLocalSessionOperationAuthority(engine)
             )
-            create_result = _execute_create_blob(
+            create_result = call_declared_tool(
+                "create_blob",
                 {"filename": "seed.txt", "mime_type": "text/plain", "content": "hello"},
                 _empty_state(),
                 ctx,
             )
             assert create_result.success is True
 
-            bind_result = _execute_set_source_from_blob(
+            bind_result = call_declared_tool(
+                "set_source_from_blob",
                 {
                     "blob_id": create_result.data["blob_id"],
                     "on_success": "out",
@@ -399,14 +406,16 @@ class TestPromoteSetSourceFromBlobArgErrorRouting:
             ctx = replace(
                 ctx, session_operation_context=operation, session_operation_authority=SQLiteLocalSessionOperationAuthority(engine)
             )
-            create_result = _execute_create_blob(
+            create_result = call_declared_tool(
+                "create_blob",
                 {"filename": "generated.txt", "mime_type": "text/plain", "content": "generated row text"},
                 _empty_state(),
                 ctx,
             )
             assert create_result.success is True
 
-            bind_result = _execute_set_source_from_blob(
+            bind_result = call_declared_tool(
+                "set_source_from_blob",
                 {
                     "blob_id": create_result.data["blob_id"],
                     "on_success": "out",
@@ -439,7 +448,8 @@ class TestPromoteSetSourceFromBlobArgErrorRouting:
             "resolved_prompt_template_hash": None,
         }
 
-        forged_authoring_patch = _execute_patch_source_options(
+        forged_authoring_patch = call_declared_tool(
+            "patch_source_options",
             {
                 "patch": {
                     SOURCE_AUTHORING_KEY: {
@@ -456,7 +466,8 @@ class TestPromoteSetSourceFromBlobArgErrorRouting:
         assert forged_authoring_patch.success is False
         assert SOURCE_AUTHORING_KEY in forged_authoring_patch.validation.errors[0].message
 
-        patch_result = _execute_patch_source_options(
+        patch_result = call_declared_tool(
+            "patch_source_options",
             {"patch": {"path": str(tmp_path / "other.txt")}},
             bind_result.updated_state,
             ctx,
@@ -555,13 +566,15 @@ class TestSetSourceFromBlobTsvDelimiter:
             ctx = replace(
                 ctx, session_operation_context=operation, session_operation_authority=SQLiteLocalSessionOperationAuthority(engine)
             )
-            create_result = _execute_create_blob(
+            create_result = call_declared_tool(
+                "create_blob",
                 {"filename": filename, "mime_type": "text/csv", "content": content},
                 _empty_state(),
                 ctx,
             )
             assert create_result.success is True, create_result.data
-            bind_result = _execute_set_source_from_blob(
+            bind_result = call_declared_tool(
+                "set_source_from_blob",
                 {
                     "blob_id": create_result.data["blob_id"],
                     "on_success": "out",
@@ -657,13 +670,15 @@ class TestSetSourceFromBlobDerivedGuarantees:
             ctx = replace(
                 ctx, session_operation_context=operation, session_operation_authority=SQLiteLocalSessionOperationAuthority(engine)
             )
-            create_result = _execute_create_blob(
+            create_result = call_declared_tool(
+                "create_blob",
                 {"filename": filename, "mime_type": mime_type, "content": content},
                 _empty_state(),
                 ctx,
             )
             assert create_result.success is True, create_result.data
-            bind_result = _execute_set_source_from_blob(
+            bind_result = call_declared_tool(
+                "set_source_from_blob",
                 {
                     "blob_id": create_result.data["blob_id"],
                     "on_success": "out",
@@ -805,10 +820,10 @@ class TestSetSourceFromBlobDerivedGuarantees:
             "token_id": "token-1",
         }
         # Empty-string values: every key present — the guarantee holds.
-        verify_source_guaranteed_fields(row_data={"a": "", "b": ""}, **common)
+        verify_source_guaranteed_fields(row_field_names={"a": "", "b": ""}.keys(), **common)
         # Absent key: the guarantee is violated regardless of sibling values.
         with pytest.raises(SourceGuaranteedFieldsViolation) as excinfo:
-            verify_source_guaranteed_fields(row_data={"a": ""}, **common)
+            verify_source_guaranteed_fields(row_field_names={"a": ""}.keys(), **common)
         assert list(excinfo.value.payload["missing"]) == ["b"]
 
     def test_all_empty_values_row_is_data_not_absence(self, tmp_path: Path) -> None:
@@ -889,6 +904,48 @@ class TestSetSourceFromBlobDerivedGuarantees:
         schema = self._schema(bind_result)
         assert "guaranteed_fields" not in schema
 
+    def test_explicit_jsonl_fields_supply_both_sink_and_node_contracts(self, tmp_path: Path) -> None:
+        bound = self._bind_blob(
+            filename="data.jsonl",
+            content='{"a": "first"}\n',
+            mime_type="application/x-jsonlines",
+            tmp_path=tmp_path,
+            options={"schema": {"mode": "flexible", "fields": ["a: str"]}},
+        )
+        assert bound.success, bound.validation.errors
+        catalog = _mock_graph_catalog()
+        sink = execute_graph_tool(
+            "set_output",
+            {
+                "sink_name": "out",
+                "plugin": "csv",
+                "options": {"path": "outputs/checked.csv", "schema": {"mode": "observed", "required_fields": ["a"]}},
+                "on_write_failure": "discard",
+            },
+            bound.updated_state,
+            catalog,
+        )
+        node = execute_graph_tool(
+            "upsert_node",
+            {
+                "id": "check_fields",
+                "node_type": "transform",
+                "plugin": "passthrough",
+                "input": "out",
+                "on_success": "results",
+                "on_error": "discard",
+                "options": {"schema": {"mode": "observed"}, "required_input_fields": ["a"]},
+            },
+            bound.updated_state,
+            catalog,
+        )
+        for consumer, result in (("output:out", sink), ("check_fields", node)):
+            assert result.success, result.validation.errors
+            [edge] = [edge for edge in result.validation.edge_contracts if edge.from_id == "source" and edge.to_id == consumer]
+            assert edge.satisfied
+            assert edge.consumer_requires == ("a",)
+            assert "a" in edge.producer_guarantees
+
     def test_columns_configured_csv_still_binds_green_and_unstamped(self, tmp_path: Path) -> None:
         """Bind-regression pin: ``columns`` replaces the observed header as the
         row-key authority, so a header-derived guarantee could be unreachable
@@ -959,6 +1016,7 @@ class TestSetSourceFromBlobDerivedGuarantees:
                     created_by="user",
                     source_description="uploaded",
                     session_operation_context=create_context,
+                    origin=UserRequest(),
                 )
             )
         ctx = ToolContext(
@@ -969,7 +1027,8 @@ class TestSetSourceFromBlobDerivedGuarantees:
             session_operation_context=operation_scopes.enter_context(fenced_operation_context(engine, session_id)),
             session_operation_authority=SQLiteLocalSessionOperationAuthority(engine),
         )
-        bind_result = _execute_set_source_from_blob(
+        bind_result = call_declared_tool(
+            "set_source_from_blob",
             {
                 "blob_id": str(record.id),
                 "on_success": "out",
@@ -1020,13 +1079,15 @@ class TestEchoedServerOwnedMetadata:
         )
         operation = operation_scopes.enter_context(fenced_operation_context(engine, session_id))
         ctx = replace(ctx, session_operation_context=operation, session_operation_authority=SQLiteLocalSessionOperationAuthority(engine))
-        create = _execute_create_blob(
+        create = call_declared_tool(
+            "create_blob",
             {"filename": "generated.csv", "mime_type": "text/csv", "content": "name,score\nada,42\n"},
             _empty_state(),
             ctx,
         )
         assert create.success is True
-        bind = _execute_set_source_from_blob(
+        bind = call_declared_tool(
+            "set_source_from_blob",
             {
                 "blob_id": create.data["blob_id"],
                 "on_success": "rows",
@@ -1068,7 +1129,8 @@ class TestEchoedServerOwnedMetadata:
     def test_patch_echoing_stored_pending_rows_is_accepted_and_preserved(self, tmp_path: Path, operation_scopes: ExitStack) -> None:
         ctx, state, options = self._bound_source(tmp_path, operation_scopes)
 
-        result = _execute_patch_source_options(
+        result = call_declared_tool(
+            "patch_source_options",
             {"patch": {INTERPRETATION_REQUIREMENTS_KEY: options[INTERPRETATION_REQUIREMENTS_KEY]}},
             state,
             ctx,
@@ -1115,7 +1177,7 @@ class TestEchoedServerOwnedMetadata:
                     require_data_dir_for_paths=True,
                 )
             else:
-                result = _execute_set_source_from_blob(arguments, state, ctx)
+                result = call_declared_tool("set_source_from_blob", arguments, state, ctx)
             assert result.success, result.data
             source = result.updated_state.sources["source"]
             assert source.on_validation_failure == "retained_failures"
@@ -1132,7 +1194,8 @@ class TestEchoedServerOwnedMetadata:
     ) -> None:
         ctx, state, options = self._bound_source(tmp_path, operation_scopes)
         state, resolved_options = self._resolved_state(state, options)
-        created = _execute_create_blob(
+        created = call_declared_tool(
+            "create_blob",
             {
                 "filename": "replacement.csv",
                 "mime_type": "text/csv",
@@ -1162,7 +1225,7 @@ class TestEchoedServerOwnedMetadata:
                     require_data_dir_for_paths=True,
                 )
             else:
-                result = _execute_set_source_from_blob(arguments, state, ctx)
+                result = call_declared_tool("set_source_from_blob", arguments, state, ctx)
             assert result.success, result.data
             source_options = result.updated_state.sources["source"].options
             (requirement,) = deep_thaw(source_options[INTERPRETATION_REQUIREMENTS_KEY])
@@ -1181,11 +1244,16 @@ class TestEchoedServerOwnedMetadata:
         approved_state, resolved_options = self._resolved_state(approved_state, options)
         # A referenced blob cannot be replaced. Replace it while unbound, then
         # present the old approval snapshot to the binding boundary.
-        updated = _execute_update_blob({"blob_id": options["blob_ref"], "content": "name,score\nada,43\n"}, _empty_state(), ctx)
+        updated = call_declared_tool(
+            "update_blob", {"blob_id": options["blob_ref"], "content": "name,score\nada,43\n"}, _empty_state(), ctx
+        )
         assert updated.success, updated.data
         assert updated.data["blob_id"] == options["blob_ref"]
-        result = _execute_set_source_from_blob(
-            {"blob_id": options["blob_ref"], "on_success": "rows", "options": {"schema": {"mode": "observed"}}}, approved_state, ctx
+        result = call_declared_tool(
+            "set_source_from_blob",
+            {"blob_id": options["blob_ref"], "on_success": "rows", "options": {"schema": {"mode": "observed"}}},
+            approved_state,
+            ctx,
         )
         assert result.success, result.data
         source_options = result.updated_state.sources["source"].options
@@ -1202,7 +1270,8 @@ class TestEchoedServerOwnedMetadata:
         ctx, state, options = self._bound_source(tmp_path, operation_scopes)
         state, _resolved_options = self._resolved_state(state, options)
         caller_options = {"schema": {"mode": "observed"}, **({"column": "line"} if "plugin" in change else {})}
-        result = _execute_set_source_from_blob(
+        result = call_declared_tool(
+            "set_source_from_blob",
             {"blob_id": options["blob_ref"], "on_success": "rows", "on_validation_failure": "discard", "options": caller_options, **change},
             state,
             ctx,
@@ -1219,8 +1288,11 @@ class TestEchoedServerOwnedMetadata:
         state, resolved_options = self._resolved_state(state, options)
         resolved_options[INTERPRETATION_REQUIREMENTS_KEY][0]["accepted_artifact_hash"] = "f" * 64
         state = state.with_named_source("source", replace(state.sources["source"], options=resolved_options))
-        result = _execute_set_source_from_blob(
-            {"blob_id": options["blob_ref"], "on_success": "rows", "options": {"schema": {"mode": "observed"}}}, state, ctx
+        result = call_declared_tool(
+            "set_source_from_blob",
+            {"blob_id": options["blob_ref"], "on_success": "rows", "options": {"schema": {"mode": "observed"}}},
+            state,
+            ctx,
         )
         assert not result.success
         assert result.updated_state == state
@@ -1236,7 +1308,8 @@ class TestEchoedServerOwnedMetadata:
         context_projection = {field: stored_row[field] for field in ("id", "kind", "user_term", "status")}
         context_projection["historical_draft"] = stored_row["draft"]
 
-        result = _execute_patch_source_options(
+        result = call_declared_tool(
+            "patch_source_options",
             {"patch": {INTERPRETATION_REQUIREMENTS_KEY: [context_projection]}},
             state,
             ctx,
@@ -1255,7 +1328,8 @@ class TestEchoedServerOwnedMetadata:
         tampered = {field: stored_row[field] for field in ("id", "kind", "user_term", "draft", "status")}
         tampered["draft"] = "tampered draft"
 
-        result = _execute_patch_source_options(
+        result = call_declared_tool(
+            "patch_source_options",
             {"patch": {INTERPRETATION_REQUIREMENTS_KEY: [tampered]}},
             state,
             ctx,
@@ -1267,7 +1341,8 @@ class TestEchoedServerOwnedMetadata:
     def test_rebind_echoing_stored_source_authoring_is_accepted_with_note(self, tmp_path: Path, operation_scopes: ExitStack) -> None:
         ctx, state, options = self._bound_source(tmp_path, operation_scopes)
 
-        result = _execute_set_source_from_blob(
+        result = call_declared_tool(
+            "set_source_from_blob",
             {
                 "blob_id": options["blob_ref"],
                 "on_success": "rows",
@@ -1288,7 +1363,8 @@ class TestEchoedServerOwnedMetadata:
         ctx, state, options = self._bound_source(tmp_path, operation_scopes)
         tampered = {**options[SOURCE_AUTHORING_KEY], "review_event_id": "forged-event"}
 
-        result = _execute_set_source_from_blob(
+        result = call_declared_tool(
+            "set_source_from_blob",
             {
                 "blob_id": options["blob_ref"],
                 "on_success": "rows",

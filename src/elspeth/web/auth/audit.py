@@ -740,8 +740,8 @@ class AuthAuditRecorder:
     stopped. Individual writes keep their own repository transactions.
     """
 
-    landscape_url: str
-    landscape_passphrase: str | None
+    landscape_url: str = field(repr=False)
+    landscape_passphrase: str | None = field(repr=False)
     create_tables: bool
     compartment_id: str | None = None
     _db: LandscapeDB | None = field(default=None, init=False, repr=False)

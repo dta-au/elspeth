@@ -29,9 +29,9 @@ from elspeth.web.catalog.schemas import (
 )
 from elspeth.web.composer.protocol import ToolArgumentError
 from elspeth.web.composer.state import CompositionState, PipelineMetadata
-from elspeth.web.composer.tools import _execute_set_source
 from elspeth.web.composer.tools._common import ToolContext as _ToolContext
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
+from tests.helpers.composer_tool_calls import call_declared_tool
 
 
 def _empty_state() -> CompositionState:
@@ -81,7 +81,7 @@ class TestPromoteSetSourceArgErrorRouting:
     def test_empty_arguments_raise_tool_argument_error(self) -> None:
         """A bare ``{}`` is missing all four required fields."""
         with pytest.raises(ToolArgumentError) as exc_info:
-            _execute_set_source({}, _empty_state(), ToolContext(catalog=_mock_catalog()))
+            call_declared_tool("set_source", {}, _empty_state(), ToolContext(catalog=_mock_catalog()))
         # __cause__ chain MUST preserve the underlying ValidationError
         # so auditors can inspect missing fields without the LLM-facing
         # message exposing the raw Tier-3 argument values.
@@ -89,7 +89,8 @@ class TestPromoteSetSourceArgErrorRouting:
 
     def test_wrong_type_raises_tool_argument_error(self) -> None:
         with pytest.raises(ToolArgumentError) as exc_info:
-            _execute_set_source(
+            call_declared_tool(
+                "set_source",
                 {
                     "plugin": 42,
                     "options": {},
@@ -104,7 +105,8 @@ class TestPromoteSetSourceArgErrorRouting:
     def test_extra_field_raises_tool_argument_error(self) -> None:
         """extra='forbid' on the model rejects stray fields at Tier-3."""
         with pytest.raises(ToolArgumentError) as exc_info:
-            _execute_set_source(
+            call_declared_tool(
+                "set_source",
                 {
                     "plugin": "csv",
                     "options": {"path": "/tmp/x.csv"},
@@ -118,7 +120,8 @@ class TestPromoteSetSourceArgErrorRouting:
         assert isinstance(exc_info.value.__cause__, PydanticValidationError)
 
     def test_valid_arguments_dispatch_normally(self) -> None:
-        result = _execute_set_source(
+        result = call_declared_tool(
+            "set_source",
             {
                 "plugin": "csv",
                 "options": {"path": "/tmp/x.csv", "schema": {"mode": "observed"}},
@@ -137,7 +140,8 @@ class TestPromoteSetSourceArgErrorRouting:
         """A blank choice is a recoverable refusal, never an implicit discard."""
         state = _empty_state()
         private_path = "/tmp/source-choice-private-canary.csv"
-        result = _execute_set_source(
+        result = call_declared_tool(
+            "set_source",
             {
                 "plugin": "csv",
                 "options": {"path": private_path, "schema": {"mode": "observed"}},

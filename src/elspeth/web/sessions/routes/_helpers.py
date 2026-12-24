@@ -18,6 +18,7 @@ from dataclasses import dataclass
 from dataclasses import replace as _replace
 from datetime import UTC, datetime
 from enum import StrEnum
+from types import MappingProxyType
 from typing import Any, Final, Literal, cast, overload
 from uuid import UUID, uuid4
 from weakref import WeakValueDictionary
@@ -41,6 +42,8 @@ from elspeth.contracts.composer_interpretation import (
     InterpretationSource,
 )
 from elspeth.contracts.composer_llm_audit import ComposerLLMCall
+from elspeth.contracts.composer_messages import AssistantMessage, SystemMessage, UserMessage
+from elspeth.contracts.composer_planner_audit import ComposerPlannerCode
 from elspeth.contracts.composer_progress import (
     CONTEXT_BUDGET_REFUSAL_DETAIL,
     ComposerProgressEvent,
@@ -51,6 +54,7 @@ from elspeth.contracts.composer_progress import (
 from elspeth.contracts.errors import AuditIntegrityError, FailedTurnMetadata
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.secret_scrub import scrub_text_for_audit
+from elspeth.contracts.secrets import DeferredSecretValueValidation
 from elspeth.contracts.session_operation import SessionOperationContext, SessionOperationKind
 from elspeth.contracts.trust_boundary import trust_boundary
 from elspeth.core.canonical import stable_hash
@@ -69,7 +73,6 @@ from elspeth.web.composer import yaml_generator
 from elspeth.web.composer.advisor_decision import AdvisorGateDecision
 from elspeth.web.composer.audit import (
     BufferingRecorder,
-    audit_envelope,
     llm_call_audit_envelope,
     llm_call_audit_summary,
 )
@@ -80,10 +83,11 @@ from elspeth.web.composer.audit_storage import (
 )
 from elspeth.web.composer.control_messages import replay_composer_control_message
 from elspeth.web.composer.error_codes import REGISTERED_ERROR_CODES
+from elspeth.web.composer.graph_recovery import qualify_editable_checkpoint
 from elspeth.web.composer.implicit_decisions import merge_implicit_decisions_meta
 from elspeth.web.composer.invariants import InvariantError
 from elspeth.web.composer.no_tool_policy import visible_message_segments
-from elspeth.web.composer.pipeline_commit import PipelineDispatchAuditBinding
+from elspeth.web.composer.pipeline_commit import PipelineDispatchAuditBinding, persisted_dispatch_binding
 from elspeth.web.composer.pipeline_planner import PipelinePlannerError
 from elspeth.web.composer.progress import (
     ComposerProgressRegistry,
@@ -101,7 +105,7 @@ from elspeth.web.composer.protocol import (
     ComposerService,
     ComposerServiceError,
 )
-from elspeth.web.composer.provider_errors import classify_provider_failure
+from elspeth.web.composer.provider_errors import PROVIDER_REQUEST_FAILURES, classify_provider_failure, public_provider_error_class
 from elspeth.web.composer.provider_gateway import _BadRequestLLMError
 from elspeth.web.composer.provider_telemetry import (
     begin_composer_request_metrics,
@@ -129,6 +133,7 @@ from elspeth.web.execution.completion_gates import (
 )
 from elspeth.web.execution.schemas import RunAccounting, RunStatusResponse, ValidationResult
 from elspeth.web.execution.validation import validate_pipeline
+from elspeth.web.interpretation_state import EarlierReleaseStoredDataError
 from elspeth.web.middleware.rate_limit import WebRateLimiter, get_rate_limiter
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot, PluginId, PluginUnavailableReason
 from elspeth.web.plugin_policy.profiles import OperatorProfileRegistry
@@ -140,7 +145,7 @@ from elspeth.web.sessions._persist_payload import AuditMessageDraft
 from elspeth.web.sessions.audit_story_models import RunAuditStoryResponse
 from elspeth.web.sessions.audit_story_service import AuditStoryIntegrityError, AuditStoryService
 from elspeth.web.sessions.composer_operations import CONTEXT_BUDGET_FAILURE_CODE, ComposerRequiredRecoveryFailure
-from elspeth.web.sessions.converters import state_from_record as _state_from_record
+from elspeth.web.sessions.converters import state_from_committed_record as _state_from_record
 from elspeth.web.sessions.models import composer_completion_events_table
 from elspeth.web.sessions.proposal_projection import project_composition_proposal
 from elspeth.web.sessions.protocol import (
@@ -172,6 +177,7 @@ from elspeth.web.sessions.protocol import (
     RunDiagnosticsAuditDraft,
     RunDiagnosticsAuthorityLostError,
     RunRecord,
+    SessionNotFoundError,
     SessionRecord,
     SessionServiceProtocol,
     TransitionAssistantDraft,
@@ -372,13 +378,19 @@ def _composition_proposal_response(record: CompositionProposalRecord) -> Composi
 
 
 def _proposal_event_response(record: ProposalEventRecord) -> ProposalEventResponse:
+    # The admission is private evidence for the audit record, not for the browser.
+    payload = {
+        name: value
+        for name, value in deep_thaw(record.payload).items()
+        if name not in {"admission", "admission_reference", "candidate_evidence_id"}
+    }
     return ProposalEventResponse(
         id=str(record.id),
         session_id=str(record.session_id),
         proposal_id=str(record.proposal_id) if record.proposal_id else None,
         event_type=record.event_type,
         actor=record.actor,
-        payload=deep_thaw(record.payload),
+        payload=payload,
         created_at=record.created_at,
     )
 
@@ -404,8 +416,7 @@ class _ToolCallOutcomeKind(StrEnum):
     """The call durably created a composition-state version."""
 
     REJECTED = "rejected"
-    """Dispatch completed but the tool reported ``success=False`` — validation
-    refused the mutation and nothing persisted."""
+    """The completed operation was refused without advancing the draft."""
 
     FAILED = "failed"
     """Arg-error or plugin crash."""
@@ -415,6 +426,10 @@ class _ToolCallOutcomeKind(StrEnum):
 
     COMPLETED = "completed"
     """Everything else (lookups, advisor hints)."""
+
+
+class EarlierReleaseConversationError(EarlierReleaseStoredDataError):
+    """This conversation contains a tool receipt from an earlier release."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -439,6 +454,22 @@ class _ToolCallOutcome:
     rejection: _ToolCallRejection | None = None
 
 
+def _tool_call_rejection(content: object) -> _ToolCallRejection | None:
+    if type(content) is not dict:
+        return None
+    # The producer puts the rejected operation first. Later findings can
+    # describe the unchanged graph and are not reasons for this refusal.
+    validation = content["validation"] if "validation" in content else None
+    errors = validation["errors"] if type(validation) is dict and "errors" in validation else None
+    leading = errors[0] if type(errors) is list and errors else None
+    code = leading["error_code"] if type(leading) is dict and "error_code" in leading else None
+    if type(code) is str and code in REGISTERED_ERROR_CODES:
+        guidance = explain_validation_code(code)
+        if guidance is not None:
+            return _ToolCallRejection(code, guidance)
+    return None
+
+
 def _tool_call_outcomes_by_call_id(
     messages: Sequence[ChatMessageRecord],
     *,
@@ -461,10 +492,16 @@ def _tool_call_outcomes_by_call_id(
     and was refused must not render as applied, which is exactly the
     dishonesty class this projection exists to remove.
     """
+    from elspeth.web.composer.stored_tool_invocation import is_stored_tool_invocation_envelope, read_stored_tool_outcome
     from elspeth.web.composer.visible_tool_event import VISIBLE_TOOL_EVENT_KIND, VisibleToolEvent
 
     outcomes: dict[str, _ToolCallOutcome] = {}
     for row in messages:
+        if row.role == "audit":
+            for audit_envelope in row.tool_calls or ():
+                if is_stored_tool_invocation_envelope(audit_envelope):
+                    read_stored_tool_outcome(audit_envelope)
+            continue
         if row.role != "tool" or row.tool_call_id is None:
             continue
         envelope = row.tool_calls[0] if row.tool_calls else None
@@ -488,40 +525,15 @@ def _tool_call_outcomes_by_call_id(
                 applied_state_version=state_versions_by_id[state_key] if state_key in state_versions_by_id else None,
             )
             continue
+        status: ComposerToolStatus | None = None
+        version_before = version_after = None
         if envelope is not None and not primary_row:
-            # The per-call delta lives one level DOWN, under ``invocation``:
-            # the fallback writer stores exactly
-            # ``redacted_tool_invocation_content_and_envelope(...)[1]``, which
-            # is ``{"_kind": "audit", "invocation": {...}}`` — the fixed
-            # legacy contract. Primary companions were handled above.
-            # Reading these keys off the top level found nothing
-            # on every real row, so an applied mutation fell through to
-            # COMPLETED and rendered as a lookup (elspeth-f5e6723133's own
-            # failure mode). The DB round-trip does not demote authorship
-            # (rows come back as ``mappingproxy`` after the freeze in
-            # ``ChatMessageRecord.__post_init__``), so this is a Tier-1
-            # direct read: a missing or non-mapping ``invocation`` is
-            # corruption and crashes here instead of defaulting to an empty
-            # delta that would silently reclassify the call.
-            delta: Mapping[str, Any] = envelope["invocation"]
-            # Absence is a legitimate envelope shape, not a damaged row, so the
-            # membership read is the honest form.
-            version_before = delta["version_before"] if "version_before" in delta else None
-            version_after = delta["version_after"] if "version_after" in delta else None
-            # Exact ``int`` rather than ``isinstance``: the envelope round-trips
-            # through the session DB's JSON column, so a real version is an exact
-            # ``int`` and a JSON ``true`` must not be admitted as version 1.
-            if type(version_before) is int and type(version_after) is int and version_after > version_before:
-                outcomes[row.tool_call_id] = _ToolCallOutcome(
-                    outcome=_ToolCallOutcomeKind.APPLIED,
-                    applied_state_version=version_after,
-                )
-                continue
-            status = delta["status"] if "status" in delta else None
-            if status == ComposerToolStatus.CANCELLED.value:
+            delta = read_stored_tool_outcome(envelope)
+            status, version_before, version_after = delta.status, delta.version_before, delta.version_after
+            if status is ComposerToolStatus.CANCELLED:
                 outcomes[row.tool_call_id] = _ToolCallOutcome(outcome=_ToolCallOutcomeKind.CANCELLED, applied_state_version=None)
                 continue
-            if status in (ComposerToolStatus.ARG_ERROR.value, ComposerToolStatus.PLUGIN_CRASH.value):
+            if status in (ComposerToolStatus.ARG_ERROR, ComposerToolStatus.PLUGIN_CRASH):
                 outcomes[row.tool_call_id] = _ToolCallOutcome(outcome=_ToolCallOutcomeKind.FAILED, applied_state_version=None)
                 continue
         # Tool-row ``content`` is first-party JSON on BOTH writer paths: the
@@ -534,10 +546,20 @@ def _tool_call_outcomes_by_call_id(
             content = json.loads(row.content)
         except json.JSONDecodeError as exc:
             raise AuditIntegrityError("tool-row content is not the first-party JSON both tool-row writers guarantee") from exc
+        if status is ComposerToolStatus.FAILED:
+            outcomes[row.tool_call_id] = _ToolCallOutcome(
+                outcome=_ToolCallOutcomeKind.REJECTED,
+                applied_state_version=None,
+                rejection=_tool_call_rejection(content),
+            )
+            continue
         # ``content`` is freshly decoded by ``json.loads`` above — never a value
         # read off a ``deep_freeze``d owner — so a JSON object is an exact
         # ``dict`` here and the exact-type form is the accurate check.
         if type(content) is dict:
+            refused = "success" in content and content["success"] is False
+            if status is ComposerToolStatus.SUCCESS and refused:
+                raise EarlierReleaseConversationError
             if "error_class" in content and content["error_class"]:
                 cancelled = "_redaction_status" in content and content["_redaction_status"] == ComposerToolStatus.CANCELLED.value
                 outcomes[row.tool_call_id] = _ToolCallOutcome(
@@ -545,25 +567,19 @@ def _tool_call_outcomes_by_call_id(
                     applied_state_version=None,
                 )
                 continue
-            if "success" in content and content["success"] is False:
-                # The failure producer puts the rejected mutation first; later
-                # errors can describe the unchanged baseline, so never search
-                # them for a replacement diagnosis. Only registered codes with
-                # public catalogue guidance cross into the conversation. Raw
-                # messages remain confined to the audit opt-in below.
-                validation = content["validation"] if "validation" in content else None
-                errors = validation["errors"] if type(validation) is dict and "errors" in validation else None
-                leading_error = errors[0] if type(errors) is list and errors else None
-                code = leading_error["error_code"] if type(leading_error) is dict and "error_code" in leading_error else None
-                rejection: _ToolCallRejection | None = None
-                if type(code) is str and code in REGISTERED_ERROR_CODES:
-                    guidance = explain_validation_code(code)
-                    if guidance is not None:
-                        rejection = _ToolCallRejection(code, guidance)
+            if primary_row and refused:
                 outcomes[row.tool_call_id] = _ToolCallOutcome(
-                    outcome=_ToolCallOutcomeKind.REJECTED, applied_state_version=None, rejection=rejection
+                    outcome=_ToolCallOutcomeKind.REJECTED, applied_state_version=None, rejection=_tool_call_rejection(content)
                 )
                 continue
+        if (
+            status is ComposerToolStatus.SUCCESS
+            and type(version_before) is int
+            and type(version_after) is int
+            and 0 <= version_before < version_after
+        ):
+            outcomes[row.tool_call_id] = _ToolCallOutcome(outcome=_ToolCallOutcomeKind.APPLIED, applied_state_version=version_after)
+            continue
         outcomes[row.tool_call_id] = _ToolCallOutcome(outcome=_ToolCallOutcomeKind.COMPLETED, applied_state_version=None)
     return outcomes
 
@@ -623,10 +639,16 @@ def _message_response(
         raise AuditIntegrityError("Private Composer evidence cannot be projected into a public message")
     from elspeth.web.composer.visible_tool_event import VISIBLE_TOOL_EVENT_KIND, VisibleToolEvent
 
-    for envelope in msg.tool_calls or ():
-        if "_kind" in envelope and envelope["_kind"] == VISIBLE_TOOL_EVENT_KIND:
-            VisibleToolEvent.from_envelope(envelope)
+    content = msg.content
     tool_calls = deep_thaw(msg.tool_calls) if msg.tool_calls is not None else None
+    for envelope in tool_calls or ():
+        visible = None
+        if "_kind" in envelope and envelope["_kind"] == VISIBLE_TOOL_EVENT_KIND:
+            visible = VisibleToolEvent.from_envelope(envelope)
+        if msg.role == "tool":
+            from elspeth.web.composer.hint_projection import project_listed_tool_result
+
+            content = project_listed_tool_result(content, envelope, visible)
     if tool_calls is not None and tool_outcomes:
         stamped: list[Any] = []
         for entry in tool_calls:
@@ -675,12 +697,12 @@ def _message_response(
         session_id=str(msg.session_id),
         operation_id=str(msg.operation_id) if msg.operation_id is not None else None,
         role=msg.role,
-        content=msg.content,
+        content=content,
         raw_content=msg.raw_content if include_raw_content else None,
         segments=[
             ChatMessageSegmentResponse(kind=segment.kind, content=segment.content)
             for segment in visible_message_segments(
-                content=msg.content,
+                content=content,
                 raw_content=msg.raw_content if msg.role == "assistant" else None,
             )
         ],
@@ -765,9 +787,9 @@ def _litellm_error_detail(
     """
     detail: dict[str, object] = {
         "error_type": error_type,
-        "detail": type(exc).__name__,
+        "detail": public_provider_error_class(exc),
     }
-    if not expose_provider_error:
+    if not expose_provider_error or isinstance(exc, PROVIDER_REQUEST_FAILURES):
         return detail
 
     # Exact-type dispatch on our own ``_BadRequestLLMError`` carrier (raised
@@ -1044,25 +1066,20 @@ def _plugin_policy_findings(
 
     components: list[tuple[str, PluginId]] = []
 
-    # ``source`` is the documented bridge for rows written before the
-    # multi-source ``sources`` column. New writers always persist ``sources``;
-    # accepting both at once would make the source of truth ambiguous.
     sources = state.sources
-    if sources is None:
-        sources = {}
-        if state.source is not None:
-            sources = {"source": state.source}
-    elif state.source is not None:
-        raise AuditIntegrityError("persisted plugin policy source projection has both source and sources")
-    for source_name, source in sources.items():
+    if sources is not None and type(sources) is not MappingProxyType:
+        raise AuditIntegrityError("persisted plugin policy sources must be a mapping")
+    for source_name, source in sources.items() if sources is not None else ():
         if type(source_name) is not str or source_name == "":
             raise AuditIntegrityError("persisted plugin policy source name must be a non-empty string")
+        if type(source) is not MappingProxyType:
+            raise AuditIntegrityError(f"persisted plugin policy source {source_name!r} must be a mapping")
         if "plugin" not in source:
             raise AuditIntegrityError(f"persisted plugin policy source {source_name!r} has no plugin")
-        plugin_name = source["plugin"]
-        if type(plugin_name) is not str or plugin_name == "":
+        source_plugin_name: object = source["plugin"]
+        if type(source_plugin_name) is not str or source_plugin_name == "":
             raise AuditIntegrityError(f"persisted plugin policy source {source_name!r} plugin must be a non-empty string")
-        components.append((source_name, PluginId("source", plugin_name)))
+        components.append((source_name, PluginId("source", source_plugin_name)))
 
     nodes = state.nodes
     if nodes is None:
@@ -1298,20 +1315,7 @@ _ComposerPreflightTelemetrySource = Literal[
 class _RuntimePreflightFailed:
     """Sentinel for internal preflight failure during composer state persistence.
 
-    Carries structured diagnostic fields so the persisted state's
-    ``validation_errors`` row attributes the failure (exception class,
-    first line of the message, ``file:line:function`` frames) instead of
-    the legacy opaque ``["runtime_preflight_failed"]`` sentinel — which
-    forced operators to ``/state/revert`` because the audit row had
-    nowhere to record triage data (slog deliberately omits ``exc_info``
-    to avoid leaking secret-bearing ``__cause__`` chains; the OTel
-    counter only carries the bounded exception_class bucket).
-
-    Frame strings are ``file:line:function`` only — never source-line
-    text or local-variable repr — so secret-bearing values that may
-    live in plugin config dicts, DB connection strings, or bound SQL
-    parameters do not enter the audit row. See
-    :func:`_safe_frame_strings` for the capture rule.
+    Records the exception class and bounded file:line:function frames.
 
     The fields are optional (with empty defaults) so the ``with no
     diagnostics captured`` legacy path — preserved for the
@@ -1321,7 +1325,6 @@ class _RuntimePreflightFailed:
     """
 
     exception_class: str | None = None
-    exception_message_first_line: str = ""
     frames: tuple[str, ...] = ()
 
 
@@ -1332,23 +1335,6 @@ _RuntimePreflightOutcome = ValidationResult | _RuntimePreflightFailed | None
 # the audit row, structured response body, and slog event size predictable
 # regardless of how deep the failing call stack is.
 _RUNTIME_PREFLIGHT_FRAME_LIMIT = 6
-_RUNTIME_PREFLIGHT_MESSAGE_LIMIT = 240
-
-
-def _first_message_line(text: str) -> str:
-    """Return the first non-empty line of an exception's str(), trimmed.
-
-    ``str(exc)`` may contain newlines, embedded SQL fragments, or
-    Pydantic-style multi-line dumps. The audit row only retains the
-    leading message line so a bounded, scannable signal lands in
-    ``validation_errors`` even when the underlying exception's repr is
-    sprawling.
-    """
-    for line in text.splitlines():
-        stripped = line.strip()
-        if stripped:
-            return stripped
-    return ""
 
 
 def _safe_frame_strings(
@@ -1397,7 +1383,6 @@ def _safe_frame_strings(
 
 def _runtime_preflight_failure_errors(
     exception_class: str,
-    exception_message_first_line: str,
     frames: Sequence[str],
 ) -> list[CompositionValidationError]:
     """Preserve bounded diagnostics with a directly owned failure code.
@@ -1405,11 +1390,9 @@ def _runtime_preflight_failure_errors(
     The sentinel has a known code. Other permitted diagnostic strings remain
     message-only records; no identity is inferred from their prose.
     """
-    truncated_msg = exception_message_first_line[:_RUNTIME_PREFLIGHT_MESSAGE_LIMIT]
     return [
         CompositionValidationError(message="runtime_preflight_failed", error_code="runtime_preflight_failed", component=None),
         CompositionValidationError(message=f"exception_class={exception_class}", error_code=None, component=None),
-        CompositionValidationError(message=f"exception_message={truncated_msg}", error_code=None, component=None),
         *(CompositionValidationError(message=frame, error_code=None, component=None) for frame in frames),
     ]
 
@@ -1424,7 +1407,6 @@ def _capture_runtime_preflight_failure(exc: BaseException) -> _RuntimePreflightF
     """
     return _RuntimePreflightFailed(
         exception_class=type(exc).__name__,
-        exception_message_first_line=_first_message_line(str(exc)),
         frames=_safe_frame_strings(exc),
     )
 
@@ -1805,21 +1787,7 @@ def _is_composer_audit_tool_message(message: ChatMessageRecord) -> bool:
     replaying them without the assistant's tool-call request would create
     orphan OpenAI tool messages.
     """
-    if message.role == "audit":
-        return True
-    if message.role != "tool":
-        return False
-    if message.tool_calls is None:
-        return True
-    for tool_call in message.tool_calls:
-        if "_kind" not in tool_call:
-            continue
-        kind = tool_call["_kind"]
-        if kind in {"audit", "llm_call_audit"}:
-            return True
-        if kind is not None:
-            return True
-    return True
+    return message.role in {"audit", "tool"}
 
 
 def _is_composer_llm_audit_tool_message(message: ChatMessageRecord) -> bool:
@@ -1878,8 +1846,8 @@ def _composer_chat_history(messages: Sequence[ChatMessageRecord]) -> list[Compos
 
     Provider-visible composer control rows are persisted as ``role="audit"``
     with a closed envelope; they are decoded back to their exact provider role
-    here. Exact human-user rows receive a route-owned internal authorship
-    marker; ``prompts.build_messages`` strips it before provider dispatch.
+    here. Only authenticated human rows retain the user message ID and
+    authorship in process. Neither field is part of the provider wire.
     Composer tool-call audit rows are persisted as ``role="tool"`` messages so
     the session record retains the dispatch trail. They are not prior LLM
     dialogue turns: replaying them without the in-loop assistant tool-call
@@ -1901,13 +1869,16 @@ def _composer_chat_history(messages: Sequence[ChatMessageRecord]) -> list[Compos
             tool_calls=message.tool_calls,
         )
         if control is not None:
-            history.append(ComposerHistoryMessage(role=control["role"], content=control["content"]))
+            history.append(control)
+        elif message.role == "user":
+            authored = message.writer_principal in {"route_user_message", "session_fork"}
+            history.append(UserMessage(message.content, user_authored=authored, user_message_id=str(message.id) if authored else None))
+        elif message.role == "assistant":
+            history.append(AssistantMessage(_composer_history_content(message)))
+        elif message.role == "system":
+            history.append(SystemMessage(message.content))
         elif not _is_composer_audit_tool_message(message):
-            history_message = ComposerHistoryMessage(role=message.role, content=_composer_history_content(message))
-            if message.role == "user" and message.writer_principal in {"route_user_message", "session_fork"}:
-                history_message["_elspeth_user_authored"] = True
-                history_message["_elspeth_user_message_id"] = str(message.id)
-            history.append(history_message)
+            raise AuditIntegrityError("Unsupported Composer history role")
     return history
 
 
@@ -1944,7 +1915,6 @@ def _composer_persisted_validation(
             ]
         return False, _runtime_preflight_failure_errors(
             runtime_preflight.exception_class,
-            runtime_preflight.exception_message_first_line,
             runtime_preflight.frames,
         )
     if type(runtime_preflight) is ValidationResult:
@@ -1973,6 +1943,7 @@ async def _runtime_preflight_for_state(
     profile_registry: OperatorProfileRegistry,
     catalog: CatalogServiceProtocol,
     blob_get_content: Callable[[UUID], tuple[BlobRecord, bytes]] | None = None,
+    deferred_secret_values: DeferredSecretValueValidation | None = None,
 ) -> ValidationResult:
     def blob_get_metadata(blob_id: UUID) -> BlobRecord | None:
         if blob_get_content is None:
@@ -1990,6 +1961,7 @@ async def _runtime_preflight_for_state(
             settings,
             yaml_generator,
             secret_service=secret_service,
+            deferred_secret_values=deferred_secret_values,
             secret_wiring_policy=runtime_secret_wiring_policy(settings.secret_wiring_allowlist),
             user_id=user_id,
             session_id=str(session_id),
@@ -2033,12 +2005,15 @@ async def _persist_tool_invocations(
 
     ``content`` shape per status:
 
-    - SUCCESS or ARG_ERROR with payload: the redacted projection of
+    - SUCCESS, FAILED or ARG_ERROR with payload: the redacted projection of
       ``invocation.result_canonical`` for manifest-declared tools, or the
       original canonical payload for tools with no redaction surface.
     - PLUGIN_CRASH (no payload): synthetic JSON with ``error_class`` only.
       The LLM never saw a result on this path; the tool row records that
       a crash occurred at this position in the dispatch sequence.
+
+    Return rebound pipeline dispatch bindings for SUCCESS invocations only.
+    A completed refusal is persisted without a settlement binding.
 
     ``composition_state_id`` is the post-compose state id when this turn
     advanced state, else ``None``. All tool rows from one turn share this
@@ -2107,8 +2082,9 @@ async def _persist_tool_invocations(
                     parent_assistant_id=str(parent_assistant_id) if role == "tool" and parent_assistant_id is not None else None,
                 )
             )
-            if invocation.tool_name == "set_pipeline" and invocation.status is ComposerToolStatus.SUCCESS:
-                pipeline_bindings.append(PipelineDispatchAuditBinding.from_persisted_envelope(envelope))
+            binding = persisted_dispatch_binding(invocation, envelope)
+            if binding is not None:
+                pipeline_bindings.append(binding)
     except BaseException as error:
         if producer is not None and sql is not None and projection is not None:
             producer.complete_owned(error)
@@ -2401,8 +2377,9 @@ async def _persist_turn_audit_cohort(
                     composition_state_id=tool_csid,
                 )
             )
-            if invocation.tool_name == "set_pipeline" and invocation.status is ComposerToolStatus.SUCCESS:
-                pipeline_bindings.append(PipelineDispatchAuditBinding.from_persisted_envelope(envelope))
+            binding = persisted_dispatch_binding(invocation, envelope)
+            if binding is not None:
+                pipeline_bindings.append(binding)
         for call in llm_calls:
             drafts.extend(private_diagnostic_drafts(call, context=session_operation_context, composition_state_id=llm_csid))
             drafts.append(
@@ -2931,6 +2908,8 @@ async def _state_data_from_composer_state(
                 catalog=catalog,
             )
         except Exception as exc:
+            if contract_errors.carries_audit_integrity_failure(exc):
+                raise
             # Telemetry MUST fire on both policy branches. Emitting before
             # the policy split preserves originating-route attribution
             # (source=compose|recompose|...) on the raise path, which would
@@ -2952,13 +2931,7 @@ async def _state_data_from_composer_state(
                     state=state,
                     initial_version=initial_version if initial_version is not None else state.version,
                 ) from exc
-            # persist_invalid path: capture structured diagnostics
-            # (exception class + first message line + bounded frames)
-            # so the persisted state's validation_errors row is
-            # self-describing instead of the opaque legacy sentinel.
-            # Frames are file:line:function only — no source text, no
-            # local-variable repr — so secrets in plugin config dicts
-            # / DB URLs / bound SQL params do not enter the audit row.
+            # Persist only the exception class and bounded file:line:function frames.
             runtime = _capture_runtime_preflight_failure(exc)
     # Exact-type dispatch on our own ``_RuntimePreflightOutcome`` union:
     # ``runtime`` is a passing/failing ``ValidationResult`` only when the
@@ -3021,7 +2994,7 @@ async def _verify_session_ownership(
     service: SessionServiceProtocol = request.app.state.session_service
     try:
         session = await service.get_session(session_id)
-    except ValueError:
+    except SessionNotFoundError:
         raise HTTPException(status_code=404, detail="Session not found") from None
 
     settings = request.app.state.settings
@@ -3066,16 +3039,15 @@ async def _failed_turn_response_body(
 # forbids this", so the detail-code test runs first.
 _FREEFORM_PLANNER_INVALID_PROVIDER_CODES: Final[frozenset[str]] = frozenset(
     {
-        "COMPLETION_TOKENS_EXCEEDED",
-        "COMPOSITION_EXHAUSTED",
-        "DISCOVERY_CYCLE",
-        "DISCOVERY_EXHAUSTED",
-        "DISCOVERY_ONLY",
-        "MALFORMED_RESPONSE",
-        "PROVIDER_CALLS_EXHAUSTED",
-        "RESPONSE_TRUNCATED",
-        "TOOL_CALLS_EXHAUSTED",
-        "VALIDATION_FAILED",
+        ComposerPlannerCode.COMPLETION_TOKENS_EXCEEDED.value,
+        ComposerPlannerCode.COMPOSITION_EXHAUSTED.value,
+        ComposerPlannerCode.DISCOVERY_CYCLE.value,
+        ComposerPlannerCode.DISCOVERY_EXHAUSTED.value,
+        ComposerPlannerCode.MALFORMED_RESPONSE.value,
+        ComposerPlannerCode.PROVIDER_CALLS_EXHAUSTED.value,
+        ComposerPlannerCode.RESPONSE_TRUNCATED.value,
+        ComposerPlannerCode.TOOL_CALLS_EXHAUSTED.value,
+        ComposerPlannerCode.VALIDATION_FAILED.value,
     }
 )
 # The closed validation codes that mean "a deployment policy categorically
@@ -3103,7 +3075,9 @@ PLANNER_POLICY_DETAIL_CODES: Final[frozenset[str]] = frozenset(
 # the provider's rejection of a sent request as too large, for the model's
 # context limit or as a request (HTTP 413);
 # ``REQUEST_BYTES_EXHAUSTED`` is the final byte guard behind it.
-_FREEFORM_PLANNER_CONTEXT_BUDGET_CODES: Final[frozenset[str]] = frozenset({"CONTEXT_BUDGET_EXHAUSTED", "REQUEST_BYTES_EXHAUSTED"})
+_FREEFORM_PLANNER_CONTEXT_BUDGET_CODES: Final[frozenset[str]] = frozenset(
+    {ComposerPlannerCode.CONTEXT_BUDGET_EXHAUSTED.value, ComposerPlannerCode.REQUEST_BYTES_EXHAUSTED.value}
+)
 # ``failure_code -> (http_status, safe static detail)``. The detail text is
 # provider-safe (no exception message, no provider content).
 _FREEFORM_PLANNER_FAILURE_HTTP: Final[dict[str, tuple[int, str]]] = {
@@ -3162,14 +3136,14 @@ def planner_failure_is_policy_blocked(exc: PipelinePlannerError) -> bool:
 # that vocabulary is a frontend/contract change rather than an attribution fix. It therefore
 # still reads ``provider_unavailable`` — a known residual, not an oversight.
 _FREEFORM_PLANNER_PROGRESS_REASONS: Final[dict[str, ComposerProgressReason]] = {
-    "COST_UNAVAILABLE": "service_setup_failed",
-    "REPAIR_EXHAUSTED": "planner_repair_exhausted",
-    "COMPOSITION_EXHAUSTED": "convergence_composition_budget",
-    "DISCOVERY_EXHAUSTED": "convergence_discovery_budget",
-    "TOOL_CALLS_EXHAUSTED": "tool_call_cap_exceeded",
-    "TIMEOUT": "convergence_wall_clock_timeout",
-    "CONTEXT_BUDGET_EXHAUSTED": "context_budget_exceeded",
-    "REQUEST_BYTES_EXHAUSTED": "context_budget_exceeded",
+    ComposerPlannerCode.COST_UNAVAILABLE.value: "service_setup_failed",
+    ComposerPlannerCode.REPAIR_EXHAUSTED.value: "planner_repair_exhausted",
+    ComposerPlannerCode.COMPOSITION_EXHAUSTED.value: "convergence_composition_budget",
+    ComposerPlannerCode.DISCOVERY_EXHAUSTED.value: "convergence_discovery_budget",
+    ComposerPlannerCode.TOOL_CALLS_EXHAUSTED.value: "tool_call_cap_exceeded",
+    ComposerPlannerCode.TIMEOUT.value: "convergence_wall_clock_timeout",
+    ComposerPlannerCode.CONTEXT_BUDGET_EXHAUSTED.value: "context_budget_exceeded",
+    ComposerPlannerCode.REQUEST_BYTES_EXHAUSTED.value: "context_budget_exceeded",
 }
 
 
@@ -3187,13 +3161,13 @@ def _freeform_planner_failure_code(exc: PipelinePlannerError) -> str:
     """
     if planner_failure_is_policy_blocked(exc):
         return "policy_blocked"
-    if exc.code == "TIMEOUT":
+    if exc.code == ComposerPlannerCode.TIMEOUT.value:
         return "provider_timeout"
-    if exc.code == "PROVIDER_ERROR":
+    if exc.code == ComposerPlannerCode.PROVIDER_ERROR.value:
         return "provider_unavailable"
-    if exc.code == "COST_UNAVAILABLE":
+    if exc.code == ComposerPlannerCode.COST_UNAVAILABLE.value:
         return "cost_unavailable"
-    if exc.code == "REPAIR_EXHAUSTED":
+    if exc.code == ComposerPlannerCode.REPAIR_EXHAUSTED.value:
         # The provider answered every repair turn; the planner loop could not
         # converge.
         return "planner_repair_exhausted"
@@ -3381,7 +3355,7 @@ async def _handle_convergence_error(
         response_body["failed_turn"] = await _failed_turn_response_body(service, session_id, exc.failed_turn)
     required_state_failure: SQLAlchemyError | None = None
     persisted_state_id: UUID | None = None
-    if exc.partial_state is not None:
+    if exc.partial_state is not None and qualify_editable_checkpoint(exc.partial_state).eligible:
         # Persistence guard: DB write failure should not upgrade the
         # response from 422 (convergence error) to 500 (internal).
         #
@@ -3567,7 +3541,7 @@ async def _handle_plugin_crash(
 
     required_state_failure: SQLAlchemyError | None = None
     persisted_state_id_pc: UUID | None = None
-    if exc.partial_state is not None:
+    if exc.partial_state is not None and qualify_editable_checkpoint(exc.partial_state).eligible:
         # Persistence guard: DB write failure MUST NOT mask the original
         # plugin crash (response stays as the 500 below, the save failure
         # is recorded as a separate audit-system-failure slog event).
@@ -3663,15 +3637,15 @@ async def _handle_plugin_crash(
     # is the LAST entry in tool_invocations with status=PLUGIN_CRASH;
     # earlier entries are the calls that successfully ran before the
     # plugin bug fired.
-    # Compose-loop plugin-crash rows commit before the carrier is raised.
-    # Retain this drain only for older/non-loop carriers with no failed_turn.
+    # The carrier distinguishes committed rows from the unpublished
+    # suffix of a turn whose audit transaction rolled back.
     # Tool rows and LLM sidecars settle as ONE cohort in a single
     # transaction (elspeth-90231248dc) despite their differing state ids.
     try:
         await _persist_turn_audit_cohort(
             service,
             session_id,
-            exc.tool_invocations if exc.failed_turn is None else (),
+            exc.pending_tool_invocations,
             exc.llm_calls,
             tool_composition_state_id=persisted_state_id_pc,
             llm_composition_state_id=llm_composition_state_id,
@@ -3826,7 +3800,7 @@ async def _handle_runtime_preflight_failure(
         # exc_info to avoid leaking secret-bearing __cause__ chains. The
         # diagnostic surface is now the persisted state's
         # validation_errors row (see :func:`_runtime_preflight_failure_errors`
-        # — exception_class + first-line message + bounded
+        # — exception_class + bounded
         # file:line:function frames) plus the OTel
         # ``composer.runtime_preflight.total`` counter, bucketed by
         # ``exception_class``.
@@ -3842,7 +3816,7 @@ async def _handle_runtime_preflight_failure(
 
     required_state_failure: SQLAlchemyError | None = None
     persisted_state_id_rpf: UUID | None = None
-    if exc.partial_state is not None:
+    if exc.partial_state is not None and qualify_editable_checkpoint(exc.partial_state).eligible:
         # Persistence guard: DB write failure MUST NOT mask the original
         # runtime-preflight failure (response stays as the 500 below; the
         # save failure is recorded as a separate audit-system-failure
@@ -3909,9 +3883,8 @@ async def _handle_runtime_preflight_failure(
             response_body["partial_state_save_failed"] = True
             response_body["partial_state_save_error"] = type(save_err).__name__
     else:
-        # Recovery acknowledgment (elspeth-0891e8da73). When no partial
-        # state is captured (the path-1 cached re-raise with no LLM
-        # mutation case), the persist_invalid re-call above is skipped,
+        # Recovery acknowledgment (elspeth-0891e8da73). When there is no
+        # editable partial state, the persist_invalid re-call above is skipped,
         # so its source=runtime_preflight emission inside
         # _state_data_from_composer_state never fires. The no-silent-failures
         # rule (the logging-telemetry-policy skill §Telemetry (Operational
@@ -3989,7 +3962,6 @@ __all__ = [
     "_REDACTED_SECRET_DETAIL",
     "_RUNTIME_PREFLIGHT_FAILED",
     "_RUNTIME_PREFLIGHT_FRAME_LIMIT",
-    "_RUNTIME_PREFLIGHT_MESSAGE_LIMIT",
     "APIRouter",
     "AcceptProposalRequest",
     "Any",
@@ -4112,7 +4084,6 @@ __all__ = [
     "_composition_proposal_response",
     "_extract_runtime_model_snapshot",
     "_failed_turn_response_body",
-    "_first_message_line",
     "_get_composer_progress_registry",
     "_get_session_compose_lock_registry",
     "_handle_composer_chargeable_refusal",
@@ -4153,7 +4124,6 @@ __all__ = [
     "_verify_session_ownership",
     "annotations",
     "asyncio",
-    "audit_envelope",
     "cast",
     "client_cancelled_progress_event",
     "composer_completion_events_table",

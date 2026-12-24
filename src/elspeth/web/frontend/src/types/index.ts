@@ -106,6 +106,8 @@ export interface ToolCall {
    * tool name. Absent on live-streamed envelopes and historical rows the
    * projection could not classify; the UI then falls back to the
    * conservative "Looked up" ribbon.
+   * A completed refusal projects as "rejected". "failed" denotes an
+   * argument error or a crash.
    */
   outcome?: "applied" | "rejected" | "failed" | "cancelled" | "completed";
   /** Composition-state version this call created; only with outcome "applied". */
@@ -283,8 +285,8 @@ export interface CompositionState {
 /**
  * A version history entry for CompositionState.
  *
- * The wire payload from GET /sessions/{id}/state/versions is a full
- * CompositionStateResponse row, so fetched entries carry the content
+ * A readable row from GET /sessions/{id}/state/versions is a full
+ * CompositionStateResponse row, so readable entries carry the content
  * fields below. They are optional only because HeaderVersionSelector
  * synthesizes a slim "current" entry when the live version is not in the
  * fetched window; `node_count` exists solely for that synthesized entry
@@ -303,6 +305,18 @@ export interface CompositionStateVersion {
   metadata?: PipelineMetadata | null;
   derived_from_state_id?: string | null;
 }
+
+/** A retained historical identity with no graph or milestone verdict. */
+export interface UnavailableCompositionVersion {
+  id: string;
+  session_id: string;
+  version: number;
+  created_at: string;
+  error_type: "composition_state_unavailable" | "session_conversation_earlier_release";
+  is_milestone?: never;
+}
+
+export type CompositionHistoryEntry = CompositionStateVersion | UnavailableCompositionVersion;
 
 // ── Composer Proposal Lifecycle ────────────────────────────────────────────
 
@@ -459,6 +473,7 @@ export interface PluginSummary {
   example_use: string | null;
   capability_tags: string[];
   audit_characteristics: AuditCharacteristicFlag[];
+  composer_hints: string[];
 }
 
 export type CatalogKnobField = {
@@ -476,6 +491,7 @@ export interface PluginSchemaInfo {
   /** Lowered composer knob schema — already on the wire (catalog/schemas.py),
    *  now typed so pluginCatalogStore exposes it to the inspector. */
   knob_schema: { fields: CatalogKnobField[] };
+  composer_hints: string[];
 }
 
 export type PluginPolicyCapability = "llm" | "prompt_shield" | "content_safety";
@@ -664,12 +680,17 @@ export type PipelineStatus = "valid" | "valid-with-warnings" | "invalid";
 // ── Execution ───────────────────────────────────────────────────────────────
 
 /** Counts routed to the virtual discard sink. */
+export interface TransformDiscardStageSummary {
+  stage: "transform_validation";
+  node_id: string;
+  count: number;
+  reason: string;
+  reason_text: string;
+  rows: { row_id: string; source_row_index: number; token_id: string }[];
+}
+
 export interface DiscardStageSummary {
-  stage:
-    | "source_validation"
-    | "transform_validation"
-    | "gate_evaluation"
-    | "sink_discard";
+  stage: "source_validation" | "gate_evaluation" | "sink_discard";
   node_id: string | null;
   count: number;
 }
@@ -680,7 +701,8 @@ export interface DiscardSummary {
   transform_errors: number;
   gate_errors: number;
   sink_discards: number;
-  stages?: DiscardStageSummary[];
+  stages?: (DiscardStageSummary | TransformDiscardStageSummary)[];
+  transform_details_error?: { error_type: "AuditIntegrityError"; message: string } | null;
 }
 
 /**
@@ -839,6 +861,15 @@ export interface Run {
   finished_at: string | null;
   composition_version: number;
   discard_summary?: DiscardSummary | null;
+}
+
+/** The server's message for an unfinished run whose stored record is damaged,
+ * else null. Its last stored status still says pending or running; no surface
+ * may present that as live, because nothing works on the run until its record
+ * is repaired. */
+export function damagedRunMessage(run: Run): string | null {
+  if (!isLiveRunStatus(run.status) || !run.accounting_corruption) return null;
+  return run.accounting_corruption.violations.join(" ");
 }
 
 /**
@@ -1194,6 +1225,14 @@ export interface ExecutionSecretAck {
 
 // ── API Error Envelope ──────────────────────────────────────────────────────
 
+/** One required control a refusal names (backend `MissingRequiredControl.to_dict()`). */
+export interface MissingRequiredControl {
+  control_capability: "prompt_shield" | "content_safety";
+  control_role: "input" | "output";
+  control_plugin: string;
+  uncovered_llm_steps: number;
+}
+
 /**
  * Typed API error response.
  *
@@ -1211,8 +1250,16 @@ export interface ApiError {
   status: number;
   detail: string;
   error_type?: string;
+  /** The controls a `proposal_required_controls_changed` refusal names; decoded exactly or rejected. */
+  missing_controls?: MissingRequiredControl[];
+  /** Message from the typed 409 refusing an earlier-release conversation. */
+  earlier_release_conversation?: string;
   /** Scalar identity of an unreadable graph; never a replacement empty graph. */
-  unavailable_state_head?: { state_id: string; version: number };
+  unavailable_state_head?: {
+    state_id: string;
+    version: number;
+    revert_target: "empty" | { state_id: string; version: number };
+  };
   /** The server's current approval state when another approver won the decision race. */
   current_state?: string;
   /** Server-measured identity storage refusal, distinct from a file-size 413. */

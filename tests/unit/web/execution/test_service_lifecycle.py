@@ -6,7 +6,8 @@ import asyncio
 import contextlib
 import json
 import threading
-from collections.abc import Coroutine
+import time
+from collections.abc import Callable, Coroutine
 from concurrent.futures import Future
 from datetime import UTC, datetime
 from functools import partial
@@ -17,6 +18,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 from uuid import UUID, uuid4
 
 import pytest
+import structlog
 from sqlalchemy.exc import (
     DBAPIError,
     DisconnectionError,
@@ -28,14 +30,20 @@ from sqlalchemy.exc import (
 )
 from sqlalchemy.exc import TimeoutError as SQLAlchemyTimeoutError
 
+from elspeth.contracts.coordination import StopCause
 from elspeth.contracts.enums import RunStatus
 from elspeth.contracts.hashing import stable_hash
 from elspeth.contracts.plugin_policy_audit import WebPluginPolicyEvidence
+from elspeth.contracts.secrets import AdmittedSecretSites
 from elspeth.contracts.session_operation import SessionOperationContext
 from elspeth.core.config import LandscapeExportSettings, load_bounded_pipeline_yaml
+from elspeth.web import async_workers
 from elspeth.web.auth.models import UserIdentity
 from elspeth.web.composer.advisor_decision import AdvisorBlockCause, AdvisorSignoffGateFact
+from elspeth.web.coordination.contracts import FenceLossReason, SessionOperationFenceLost
+from elspeth.web.coordination.lifecycle import SessionOperationLease
 from elspeth.web.dependencies import create_catalog_service
+from elspeth.web.execution import service as service_module
 from elspeth.web.execution.envelope import RunExecutionInput, validate_run_execution_input
 from elspeth.web.execution.errors import CompletionGateIntegrityError, ExecutionReadinessError, PipelineValidationError
 from elspeth.web.execution.progress import ProgressBroadcaster
@@ -46,8 +54,16 @@ from elspeth.web.execution.validation import validate_pipeline as _real_validate
 from elspeth.web.execution.validation_memo import BlobReadLog
 from elspeth.web.interpretation_state import INTERPRETATION_REQUIREMENTS_KEY, prompt_review_anchor_hash_from_options
 from elspeth.web.plugin_policy.models import PluginAvailability, PluginAvailabilitySnapshot, PluginId, PluginUnavailableReason
+from elspeth.web.required_executor import RequiredGenerationUnavailable
 from elspeth.web.sessions.converters import state_from_record
-from elspeth.web.sessions.protocol import LEGAL_RUN_TRANSITIONS, IllegalRunTransitionError, RunAlreadyActiveError, SessionRunStatus
+from elspeth.web.sessions.protocol import (
+    LEGAL_RUN_TRANSITIONS,
+    IllegalRunTransitionError,
+    RunAlreadyActiveError,
+    RunNotFoundError,
+    SessionRunStatus,
+)
+from elspeth.web.sessions.service import SessionServiceImpl
 from elspeth.web.sessions.telemetry import build_sessions_telemetry, observed_value
 from tests.helpers.execution_custody import ExecutionTestCustody
 from tests.helpers.session_fences import make_blob_read_context
@@ -186,6 +202,7 @@ class TestExecutionFlow:
             plugin_snapshot=with_generation("generation-before-queue"),
             executable_config={},
             audit_safe_config={},
+            admitted_secret_sites=AdmittedSecretSites(()),
         )
         service._plugin_snapshot_factory = lambda _user_id: with_generation("generation-after-queue")
 
@@ -208,6 +225,44 @@ class TestExecutionFlow:
 
         with pytest.raises(TypeError, match="must return str"):
             await _execute(service, session_id=uuid4(), execution_fixture=execution_fixture)
+
+    @pytest.mark.asyncio
+    async def test_restore_refuses_a_run_judged_under_another_secret_wiring_allowlist(
+        self, service: ExecutionServiceImpl, mock_session_service: MagicMock, execution_fixture: ExecutionTestCustody
+    ) -> None:
+        """A run's secret sites were judged under one wiring allowlist; it never restores under another."""
+        from elspeth.web.execution.envelope import EnvelopeRecoveryReason, ExecutionEnvelopeRefused
+        from elspeth.web.secrets.wiring_policy import (
+            EMPTY_SECRET_WIRING_POLICY,
+            SecretWiringRuleSettings,
+            runtime_secret_wiring_policy,
+        )
+
+        judged_under = runtime_secret_wiring_policy(
+            (SecretWiringRuleSettings(secret="ACCESS", component_type="transform", plugin="llm", option_key="api_key"),)
+        )
+        service._secret_wiring_policy = judged_under
+        session_id = uuid4()
+        authority = execution_fixture.observe_authority(session_id)
+        with patch.object(service, "_run_pipeline"):
+            await _execute(service, session_id=session_id, authority=authority, execution_fixture=execution_fixture)
+        execution_input = mock_session_service.create_run.await_args.kwargs["execution_input"]
+        # The run records the allowlist its sites were judged under, not some other one.
+        assert judged_under.canonical_hash != EMPTY_SECRET_WIRING_POLICY.canonical_hash
+        assert json.loads(execution_input.envelope_json)["secret_wiring_hash"] == judged_under.canonical_hash
+        mock_session_service.get_run_execution_input = AsyncMock(
+            spec=SessionServiceImpl.get_run_execution_input, return_value=execution_input
+        )
+        run = mock_session_service.create_run.return_value
+        (context,) = [context for name, context in authority.calls if name == "acquire"]
+
+        # Control: under the allowlist it was judged by, the run restores.
+        await service._restore_admitted_run(run, user_id=None, auth_provider_type=None, session_operation_context=context)
+
+        service._secret_wiring_policy = EMPTY_SECRET_WIRING_POLICY
+        with pytest.raises(ExecutionEnvelopeRefused) as refused:
+            await service._restore_admitted_run(run, user_id=None, auth_provider_type=None, session_operation_context=context)
+        assert refused.value.reason is EnvelopeRecoveryReason.POLICY_CHANGED
 
     @pytest.mark.asyncio
     async def test_execute_creates_run_via_session_service(
@@ -235,6 +290,7 @@ class TestExecutionFlow:
             "state_id": state_record.id,
             "pipeline_yaml": _RESOLVED_TEST_PIPELINE_YAML,
             "execution_input": execution_input,
+            "requested_run_id": None,
             # The exact context of the EXECUTE lease execute() was handed.
             "session_operation_context": acquired[0],
         }
@@ -589,13 +645,14 @@ class TestExecutionFlow:
     ) -> None:
         endpoint_sentinel = "https://provider-canary.attacker.invalid/private"
         state_record = mock_session_service.get_current_state.return_value
-        state_record.source = {
-            "plugin": "aws_s3",
-            "on_success": "out",
-            "options": {"endpoint_url": endpoint_sentinel},
-            "on_validation_failure": "discard",
+        state_record.sources = {
+            "source": {
+                "plugin": "aws_s3",
+                "on_success": "out",
+                "options": {"endpoint_url": endpoint_sentinel},
+                "on_validation_failure": "discard",
+            },
         }
-        state_record.sources = None
         state_record.nodes = []
         state_record.edges = []
         state_record.outputs = [
@@ -1010,7 +1067,7 @@ class TestB2ShutdownEvent:
     @patch("elspeth.web.execution.preflight.instantiate_plugins_from_config")
     @patch("elspeth.web.execution.preflight.ExecutionGraph")
     @patch("elspeth.web.execution.service.open_landscape_db")
-    @patch("elspeth.web.execution.service.FilesystemPayloadStore")
+    @patch("elspeth.web.execution.service._stage_web_payloads")
     def test_shutdown_event_passed_to_orchestrator_run(
         self,
         mock_payload: MagicMock,
@@ -1063,7 +1120,7 @@ class TestB2ShutdownEvent:
     @patch("elspeth.web.execution.preflight.instantiate_plugins_from_config")
     @patch("elspeth.web.execution.preflight.ExecutionGraph")
     @patch("elspeth.web.execution.service.open_landscape_db")
-    @patch("elspeth.web.execution.service.FilesystemPayloadStore")
+    @patch("elspeth.web.execution.service._stage_web_payloads")
     def test_enabled_web_export_constructs_and_threads_production_store(
         self,
         mock_payload: MagicMock,
@@ -1108,6 +1165,13 @@ class TestB2ShutdownEvent:
         assert mock_orch.run.call_args.kwargs["audit_export_content_store_resolver"] is resolver
 
 
+def _cancelled_by_its_user(service: ExecutionServiceImpl, run_id: str, shutdown_event: threading.Event) -> None:
+    """Stop a live run as its user's stored cancel does."""
+    with service._shutdown_events_lock:
+        service._shutdown_events[run_id] = shutdown_event
+    service._stop_for_its_user(run_id, shutdown_event)
+
+
 @pytest.mark.usefixtures("mock_pipeline_config_assembly")
 class TestCancelMechanism:
     @pytest.mark.asyncio
@@ -1119,6 +1183,24 @@ class TestCancelMechanism:
         await service.cancel(run_id, user=UserIdentity(user_id="peer-user", username="peer-user"))
 
         assert event.is_set(), "cancel() must set the threading.Event so the Orchestrator detects it during row processing"
+        assert service._stop_cause(str(run_id)) is StopCause.USER
+
+    @pytest.mark.asyncio
+    async def test_a_servers_stop_is_the_hosts_and_a_users_cancel_beside_it_stays_the_users(self, service: ExecutionServiceImpl) -> None:
+        cancelled, live = uuid4(), uuid4()
+        events = {str(cancelled): threading.Event(), str(live): threading.Event()}
+        service._shutdown_events.update(events)
+        await service.cancel(cancelled, user=UserIdentity(user_id="peer-user", username="peer-user"))
+
+        service.stop_live_runs()
+
+        assert all(event.is_set() for event in events.values())
+        assert service._stop_cause(str(cancelled)) is StopCause.USER
+        assert service._stop_cause(str(live)) is StopCause.HOST
+
+    def test_a_cancel_for_a_run_whose_worker_has_ended_is_not_kept(self, service: ExecutionServiceImpl) -> None:
+        service._stop_for_its_user("a run that ended", threading.Event())
+        assert service._cancelled_by_their_user == set()
 
     @pytest.mark.asyncio
     async def test_get_status_reads_durable_cancel_without_local_event(
@@ -1199,7 +1281,7 @@ class TestCancelMechanism:
     @patch("elspeth.web.execution.preflight.instantiate_plugins_from_config")
     @patch("elspeth.web.execution.preflight.ExecutionGraph")
     @patch("elspeth.web.execution.service.open_landscape_db")
-    @patch("elspeth.web.execution.service.FilesystemPayloadStore")
+    @patch("elspeth.web.execution.service._stage_web_payloads")
     def test_cancelled_run_broadcasts_cancelled_event(
         self,
         mock_payload: MagicMock,
@@ -1234,8 +1316,8 @@ class TestCancelMechanism:
         )
 
         shutdown_event = threading.Event()
-        shutdown_event.set()
         run_id = str(uuid4())
+        _cancelled_by_its_user(service, run_id, shutdown_event)
 
         with patch(
             "elspeth.web.execution.service.load_run_accounting_from_db",
@@ -1243,7 +1325,7 @@ class TestCancelMechanism:
         ):
             service._run_pipeline(run_id, "source:\n  plugin: csv", shutdown_event, session_operation_lease=_execute_lease())
 
-        # The test sets shutdown_event BEFORE _run_pipeline, so the early
+        # The cancel comes BEFORE _run_pipeline, so the early
         # shutdown check (line 534) fires — no orchestrator runs, no row counts.
         # Verify status updated to "cancelled" via the early-exit path.
         status_calls = mock_session_service.update_run_status.call_args_list
@@ -1255,7 +1337,7 @@ class TestCancelMechanism:
     @patch("elspeth.web.execution.preflight.instantiate_plugins_from_config")
     @patch("elspeth.web.execution.preflight.ExecutionGraph")
     @patch("elspeth.web.execution.service.open_landscape_db")
-    @patch("elspeth.web.execution.service.FilesystemPayloadStore")
+    @patch("elspeth.web.execution.service._stage_web_payloads")
     def test_graceful_shutdown_forwards_row_counts(
         self,
         mock_payload: MagicMock,
@@ -1282,20 +1364,23 @@ class TestCancelMechanism:
             mock_orch_cls=mock_orch_cls,
         )
         assert mock_orch is not None
-        mock_orch.run.side_effect = GracefulShutdownError(
-            rows_processed=50,
-            run_id="test-run-gse",
-            rows_succeeded=48,
-            rows_failed=2,
-            rows_routed_success=0,
-            rows_routed_failure=0,
-            rows_quarantined=0,
-        )
-
-        # Do NOT set shutdown_event — let _run_pipeline proceed past the
-        # early check so orchestrator.run() fires and raises the GSE.
+        # The cancel arrives while the engine runs, past the early check.
         shutdown_event = threading.Event()
         run_id = str(uuid4())
+
+        def run_until_cancelled(*_args: object, **_kwargs: object) -> None:
+            _cancelled_by_its_user(service, run_id, shutdown_event)
+            raise GracefulShutdownError(
+                rows_processed=50,
+                run_id="test-run-gse",
+                rows_succeeded=48,
+                rows_failed=2,
+                rows_routed_success=0,
+                rows_routed_failure=0,
+                rows_quarantined=0,
+            )
+
+        mock_orch.run.side_effect = run_until_cancelled
 
         with patch(
             "elspeth.web.execution.service.load_run_accounting_from_db",
@@ -1314,12 +1399,205 @@ class TestCancelMechanism:
         assert gse_call.kwargs["rows_routed_failure"] == 0
         assert gse_call.kwargs["rows_quarantined"] == 0
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("ended", [False, True])
+    async def test_a_runs_call_to_the_loop_passes_the_servers_stop_only_when_the_run_has_ended(self, ended: bool) -> None:
+        async def the_calls_mark() -> async_workers.RunWorkerCall | None:
+            return async_workers._RUN_WORKER_CALL.get()
+
+        def on_the_pipeline_thread() -> async_workers.RunWorkerCall | None:
+            service_module._BRIDGED_RUN.set(service_module._BridgedRun("run", ended=ended))
+            return service_module._run_on_loop(the_calls_mark(), loop, MagicMock(spec=["add"]))
+
+        loop = asyncio.get_running_loop()
+        assert await asyncio.to_thread(on_the_pipeline_thread) == async_workers.RunWorkerCall(passes_the_drain=ended)
+        assert await the_calls_mark() is None
+
+    @pytest.mark.parametrize(
+        ("ends", "passes"),
+        [("completed", {True}), ("failed", {True}), ("cancelled by its user", {True}), ("stopped by the server", set())],
+    )
+    def test_only_a_run_that_has_ended_is_recorded_past_the_servers_stop(
+        self, service: ExecutionServiceImpl, ends: str, passes: set[bool]
+    ) -> None:
+        """Its progress and set-up never are. A run that the server stopped has not ended: nothing is recorded for it."""
+        from elspeth.contracts.errors import GracefulShutdownError
+
+        run_id, stop_signal = str(uuid4()), threading.Event()
+        service._shutdown_events[run_id] = stop_signal
+        orchestrator = _orchestrator_stub()
+        result = orchestrator.run.return_value
+        before: set[bool] = set()
+        after: set[bool] = set()
+        seen = before
+
+        bridge = service._call_async
+
+        def seen_by_the_bridge(coro: Coroutine[Any, Any, Any]) -> Any:
+            run = service_module._BRIDGED_RUN.get()
+            assert run is not None
+            seen.add(run.ended)
+            return bridge(coro)
+
+        cast(Any, service)._call_async = seen_by_the_bridge
+
+        def the_engine_ends(*_args: object, **_kwargs: object) -> Any:
+            nonlocal seen
+            seen = after
+            if ends == "completed":
+                return result
+            if ends == "failed":
+                raise RuntimeError("a plugin failed")
+            if ends == "cancelled by its user":
+                service._stop_for_its_user(run_id, stop_signal)
+            else:
+                service.stop_live_runs()
+            raise GracefulShutdownError(rows_processed=1, run_id=run_id, rows_succeeded=1)
+
+        orchestrator.run.side_effect = the_engine_ends
+        with (
+            _admitted_runtime_setup(),
+            patch("elspeth.web.execution.service.open_landscape_db"),
+            patch("elspeth.web.execution.service._stage_web_payloads"),
+            patch("elspeth.web.execution.service.read_audit_run_status", return_value=RunStatus.FAILED),
+            patch(
+                "elspeth.web.execution.service.load_run_accounting_from_db",
+                return_value=_run_accounting_for_status(RunStatus.COMPLETED),
+            ),
+            patch("elspeth.web.execution.service.Orchestrator", return_value=orchestrator),
+            pytest.raises(RuntimeError) if ends == "failed" else contextlib.nullcontext(),
+        ):
+            service._run_pipeline(run_id, _TEST_PIPELINE_YAML, stop_signal, session_operation_lease=_execute_lease())
+
+        assert before == {False}
+        assert after == passes
+
+    def test_drain_refusal_does_not_report_a_second_illegal_transition(
+        self, service: ExecutionServiceImpl, mock_session_service: MagicMock
+    ) -> None:
+        original = IllegalRunTransitionError("completed", "running", frozenset())
+        mock_session_service.update_run_status.side_effect = [original, RequiredGenerationUnavailable("generation draining")]
+        mock_session_service.get_run.side_effect = [_run_record_stub(status="completed"), OSError("probe unavailable")]
+        run_id = str(uuid4())
+        with (
+            _admitted_runtime_setup(),
+            patch("elspeth.web.execution.service.slog") as log,
+            pytest.raises(IllegalRunTransitionError) as raised,
+        ):
+            service._run_pipeline(run_id, _TEST_PIPELINE_YAML, threading.Event(), session_operation_lease=_execute_lease())
+
+        assert raised.value is original
+        log.warning.assert_any_call(
+            "run_recording_deferred_during_drain", run_id=run_id, step="failure_status", refusal_class="RequiredGenerationUnavailable"
+        )
+        assert [call.args[0] for call in log.error.call_args_list] == [
+            "run_status_transition_refused",
+            "post_exception_run_state_probe_failed",
+        ]
+
+    @pytest.mark.parametrize("target", ["running", "completed"])
+    def test_cancel_race_settlement_refusal_preserves_transition(
+        self, service: ExecutionServiceImpl, mock_session_service: MagicMock, target: str
+    ) -> None:
+        original = IllegalRunTransitionError("cancelled", target, frozenset())
+        mock_session_service.update_run_status.side_effect = [original] if target == "running" else [None, original]
+        mock_session_service.get_run.return_value = _run_record_stub(status="cancelled")
+        mock_session_service.session_operation_authority.mutate.side_effect = RequiredGenerationUnavailable("generation draining")
+        run_id = str(uuid4())
+        with (
+            _admitted_runtime_setup(),
+            patch("elspeth.web.execution.service.open_landscape_db"),
+            patch("elspeth.web.execution.service._stage_web_payloads"),
+            patch("elspeth.web.execution.service.Orchestrator", return_value=_orchestrator_stub()),
+            patch("elspeth.web.execution.service.slog") as log,
+            pytest.raises(IllegalRunTransitionError) as raised,
+        ):
+            service._run_pipeline(run_id, _TEST_PIPELINE_YAML, threading.Event(), session_operation_lease=_execute_lease())
+
+        assert raised.value is original
+        assert [call.args[0] for call in log.error.call_args_list] == ["run_status_transition_refused"]
+        log.warning.assert_any_call(
+            "run_recording_deferred_during_drain",
+            run_id=run_id,
+            step="recovery_output_settlement",
+            refusal_class="RequiredGenerationUnavailable",
+        )
+
+    def test_early_shutdown_settlement_does_not_raise_callers_exception(
+        self, service: ExecutionServiceImpl, mock_session_service: MagicMock
+    ) -> None:
+        shutdown = threading.Event()
+        run_id = str(uuid4())
+        _cancelled_by_its_user(service, run_id, shutdown)
+        refusal = RequiredGenerationUnavailable("generation draining")
+        mock_session_service.session_operation_authority.mutate.side_effect = refusal
+        try:
+            raise ValueError("unrelated caller failure")
+        except ValueError:
+            with pytest.raises(RequiredGenerationUnavailable) as raised:
+                service._run_pipeline(run_id, _TEST_PIPELINE_YAML, shutdown, session_operation_lease=_execute_lease())
+        assert raised.value is refusal
+
+    @pytest.mark.parametrize("step", ["shutdown_status", "shutdown_event", "recovery_output_settlement"])
+    def test_drain_during_shutdown_recording_preserves_shutdown(
+        self, service: ExecutionServiceImpl, mock_session_service: MagicMock, step: str
+    ) -> None:
+        from elspeth.contracts.errors import GracefulShutdownError
+
+        run_id = str(uuid4())
+        shutdown = GracefulShutdownError(
+            rows_processed=1,
+            run_id=run_id,
+            rows_succeeded=1,
+            rows_failed=0,
+            rows_routed_success=0,
+            rows_routed_failure=0,
+            rows_quarantined=0,
+        )
+        cause, context = OSError("source"), ValueError("context")
+        shutdown.__cause__, shutdown.__context__, shutdown.__suppress_context__ = cause, context, False
+        orchestrator = _orchestrator_stub()
+        stop_signal = threading.Event()
+
+        def run_until_cancelled(*_args: object, **_kwargs: object) -> None:
+            _cancelled_by_its_user(service, run_id, stop_signal)
+            raise shutdown
+
+        orchestrator.run.side_effect = run_until_cancelled
+        refusal = RequiredGenerationUnavailable("generation draining")
+        if step == "shutdown_status":
+            mock_session_service.update_run_status.side_effect = [None, refusal]
+        elif step == "shutdown_event":
+            mock_session_service.append_run_event.side_effect = refusal
+        else:
+            mock_session_service.session_operation_authority.mutate.side_effect = refusal
+
+        with (
+            _admitted_runtime_setup(),
+            patch("elspeth.web.execution.service.open_landscape_db"),
+            patch("elspeth.web.execution.service._stage_web_payloads"),
+            patch("elspeth.web.execution.service.Orchestrator", return_value=orchestrator),
+            patch("elspeth.web.execution.service.slog") as log,
+            pytest.raises(GracefulShutdownError) as raised,
+        ):
+            service._run_pipeline(run_id, _TEST_PIPELINE_YAML, stop_signal, session_operation_lease=_execute_lease())
+
+        assert raised.value is shutdown
+        assert shutdown.__cause__ is cause
+        assert shutdown.__context__ is context
+        assert shutdown.__suppress_context__ is False
+        assert [call.args[0] for call in log.error.call_args_list] == ["run_pipeline_graceful_shutdown"]
+        assert log.error.call_args.kwargs["traceback_frames"]
+        log.warning.assert_any_call(
+            "run_recording_deferred_during_drain", run_id=run_id, step=step, refusal_class="RequiredGenerationUnavailable"
+        )
+
     @patch("elspeth.web.execution.service.Orchestrator")
     @patch("elspeth.web.execution.service.load_settings_from_yaml_string")
     @patch("elspeth.web.execution.preflight.instantiate_plugins_from_config")
     @patch("elspeth.web.execution.preflight.ExecutionGraph")
     @patch("elspeth.web.execution.service.open_landscape_db")
-    @patch("elspeth.web.execution.service.FilesystemPayloadStore")
+    @patch("elspeth.web.execution.service._stage_web_payloads")
     def test_completed_run_not_misclassified_when_event_set_late(
         self,
         mock_payload: MagicMock,
@@ -1379,7 +1657,7 @@ class TestCancelMechanism:
     # ── Race condition: cancel() before _run_pipeline starts ──────────
 
     @patch("elspeth.web.execution.service.open_landscape_db")
-    @patch("elspeth.web.execution.service.FilesystemPayloadStore")
+    @patch("elspeth.web.execution.service._stage_web_payloads")
     def test_run_pipeline_exits_gracefully_when_already_cancelled(
         self,
         mock_payload: MagicMock,
@@ -1408,7 +1686,7 @@ class TestCancelMechanism:
         assert mock_session_service.update_run_status.call_count == 1
 
     @patch("elspeth.web.execution.service.open_landscape_db")
-    @patch("elspeth.web.execution.service.FilesystemPayloadStore")
+    @patch("elspeth.web.execution.service._stage_web_payloads")
     def test_run_pipeline_early_shutdown_skips_setup(
         self,
         mock_payload: MagicMock,
@@ -1416,12 +1694,12 @@ class TestCancelMechanism:
         service: ExecutionServiceImpl,
         mock_session_service: MagicMock,
     ) -> None:
-        """If shutdown_event is already set when _run_pipeline starts,
+        """If its user has cancelled the run when _run_pipeline starts,
         skip all setup and immediately transition to cancelled."""
         run_id = str(uuid4())
 
         shutdown_event = threading.Event()
-        shutdown_event.set()
+        _cancelled_by_its_user(service, run_id, shutdown_event)
 
         service._run_pipeline(run_id, "source:\n  plugin: csv", shutdown_event, session_operation_lease=_execute_lease())
 
@@ -1435,7 +1713,7 @@ class TestCancelMechanism:
         assert "cancelled" in str(status_calls[0])
 
     @patch("elspeth.web.execution.service.open_landscape_db")
-    @patch("elspeth.web.execution.service.FilesystemPayloadStore")
+    @patch("elspeth.web.execution.service._stage_web_payloads")
     def test_run_pipeline_reraises_valueerror_when_not_cancelled(
         self,
         mock_payload: MagicMock,
@@ -1450,11 +1728,116 @@ class TestCancelMechanism:
         mock_session_service.update_run_status.side_effect = IllegalRunTransitionError("completed", "running", frozenset())
         mock_session_service.get_run.return_value = _run_record_stub(status="completed")
 
-        with _admitted_runtime_setup(), pytest.raises(ValueError, match="completed"):
+        with _admitted_runtime_setup(), pytest.raises(IllegalRunTransitionError, match="completed"):
             service._run_pipeline(run_id, _TEST_PIPELINE_YAML, threading.Event(), session_operation_lease=_execute_lease())
 
     @patch("elspeth.web.execution.service.open_landscape_db")
-    @patch("elspeth.web.execution.service.FilesystemPayloadStore")
+    @patch("elspeth.web.execution.service._stage_web_payloads")
+    def test_running_transition_refusal_is_diagnosed_once_before_its_probe(
+        self,
+        mock_payload: MagicMock,
+        mock_landscape: MagicMock,
+        service: ExecutionServiceImpl,
+        mock_session_service: MagicMock,
+    ) -> None:
+        """The full diagnostic precedes the arm's first guarded step and is not repeated by the broad handler."""
+        order: list[str] = []
+        original = IllegalRunTransitionError("completed", "running", frozenset())
+        mock_session_service.update_run_status.side_effect = original
+
+        async def probe_run(*_args: Any, **_kwargs: Any) -> Any:
+            order.append("probe")
+            return _run_record_stub(status="completed")
+
+        mock_session_service.get_run.side_effect = probe_run
+
+        def record_error(event: str, **fields: Any) -> None:
+            order.append(event)
+            if event == "run_status_transition_refused":
+                assert fields["exc_class"] == "IllegalRunTransitionError"
+                assert fields["traceback_frames"]
+
+        with _admitted_runtime_setup(), patch("elspeth.web.execution.service.slog") as mock_slog:
+            mock_slog.error.side_effect = record_error
+            with pytest.raises(IllegalRunTransitionError) as raised:
+                service._run_pipeline(str(uuid4()), _TEST_PIPELINE_YAML, threading.Event(), session_operation_lease=_execute_lease())
+
+        assert raised.value is original
+        assert order.count("run_status_transition_refused") == 1, order
+        assert order.index("run_status_transition_refused") < order.index("probe")
+        assert "run_pipeline_failed" not in order
+
+    @patch("elspeth.web.execution.service.open_landscape_db")
+    @patch("elspeth.web.execution.service._stage_web_payloads")
+    @pytest.mark.parametrize("recovers", [False, True])
+    def test_running_transition_refusal_leaves_alone_when_drain_refuses_its_probe(
+        self,
+        mock_payload: MagicMock,
+        mock_landscape: MagicMock,
+        service: ExecutionServiceImpl,
+        mock_session_service: MagicMock,
+        recovers: bool,
+    ) -> None:
+        """On the drain refusal path the diagnostic still comes first and the original leaves unchanged."""
+        order: list[str] = []
+        original = IllegalRunTransitionError("completed", "running", frozenset())
+        mock_session_service.update_run_status.side_effect = original
+
+        async def refused_probe(*_args: Any, **_kwargs: Any) -> Any:
+            order.append("probe")
+            if recovers and order.count("probe") > 1:
+                return _run_record_stub(status="completed")
+            raise RequiredGenerationUnavailable("generation draining")
+
+        mock_session_service.get_run.side_effect = refused_probe
+
+        with _admitted_runtime_setup(), patch("elspeth.web.execution.service.slog") as mock_slog:
+            mock_slog.error.side_effect = lambda event, **_fields: order.append(event)
+            mock_slog.warning.side_effect = lambda event, **_fields: order.append(event)
+            with pytest.raises(IllegalRunTransitionError) as raised:
+                service._run_pipeline(str(uuid4()), _TEST_PIPELINE_YAML, threading.Event(), session_operation_lease=_execute_lease())
+
+        assert raised.value is original
+        assert not isinstance(raised.value, BaseExceptionGroup)
+        assert order.count("run_status_transition_refused") == 1, order
+        assert order.index("run_status_transition_refused") < order.index("probe") < order.index("run_recording_deferred_during_drain")
+        assert order.count("probe") == order.count("run_recording_deferred_during_drain") == 1, order
+        mock_session_service.update_run_status.assert_awaited_once()
+        assert "run_pipeline_failed" not in order
+
+    @patch("elspeth.web.execution.service.open_landscape_db")
+    @patch("elspeth.web.execution.service._stage_web_payloads")
+    def test_stored_absence_is_diagnosed_and_leaves_unchanged(
+        self,
+        mock_payload: MagicMock,
+        mock_landscape: MagicMock,
+        service: ExecutionServiceImpl,
+        mock_session_service: MagicMock,
+    ) -> None:
+        """The named absence arm writes the full diagnostic, then re-raises the same object."""
+        run_id = uuid4()
+        original = RunNotFoundError(f"Run not found: {run_id}")
+        mock_session_service.update_run_status.side_effect = original
+        diagnostics: list[dict[str, Any]] = []
+
+        def record_error(event: str, **fields: Any) -> None:
+            if event == "run_pipeline_failed":
+                diagnostics.append(fields)
+
+        with _admitted_runtime_setup(), patch("elspeth.web.execution.service.slog") as mock_slog:
+            mock_slog.error.side_effect = record_error
+            with pytest.raises(RunNotFoundError) as raised:
+                service._run_pipeline(str(run_id), _TEST_PIPELINE_YAML, threading.Event(), session_operation_lease=_execute_lease())
+
+        assert raised.value is original
+        assert not isinstance(raised.value, BaseExceptionGroup)
+        assert len(diagnostics) == 1
+        assert diagnostics[0]["exc_class"] == "RunNotFoundError"
+        assert diagnostics[0]["exc_class_chain"][0] == "RunNotFoundError"
+        assert diagnostics[0]["traceback_frames"]
+
+    @patch("elspeth.web.execution.service.open_landscape_db")
+    @patch("elspeth.web.execution.service._stage_web_payloads")
     def test_running_transition_does_not_swallow_non_illegal_value_errors(
         self,
         mock_payload: MagicMock,
@@ -1541,11 +1924,13 @@ class TestCancelMechanism:
         # path must equal blob.storage_path to satisfy the Tier 1 read
         # guard for blob-backed sources.
         state = mock_session_service.get_current_state.return_value
-        state.source = {
-            "plugin": "csv",
-            "on_success": "continue",
-            "options": {"blob_ref": blob_ref, "path": canonical_path},
-            "on_validation_failure": "quarantine",
+        state.sources = {
+            "source": {
+                "plugin": "csv",
+                "on_success": "continue",
+                "options": {"blob_ref": blob_ref, "path": canonical_path},
+                "on_validation_failure": "quarantine",
+            },
         }
 
         with patch.object(service, "_run_pipeline"):
@@ -1576,11 +1961,13 @@ class TestCancelMechanism:
         # path must equal blob.storage_path to satisfy the Tier 1 read
         # guard for blob-backed sources.
         state = mock_session_service.get_current_state.return_value
-        state.source = {
-            "plugin": "csv",
-            "on_success": "continue",
-            "options": {"blob_ref": blob_ref, "path": canonical_path},
-            "on_validation_failure": "quarantine",
+        state.sources = {
+            "source": {
+                "plugin": "csv",
+                "on_success": "continue",
+                "options": {"blob_ref": blob_ref, "path": canonical_path},
+                "on_validation_failure": "quarantine",
+            },
         }
 
         with pytest.raises(RuntimeError, match="blob storage unavailable"):
@@ -1600,7 +1987,7 @@ class TestCompletionPathExternalCancellation:
     @patch("elspeth.web.execution.preflight.instantiate_plugins_from_config")
     @patch("elspeth.web.execution.service.load_settings_from_yaml_string")
     @patch("elspeth.web.execution.service.open_landscape_db")
-    @patch("elspeth.web.execution.service.FilesystemPayloadStore")
+    @patch("elspeth.web.execution.service._stage_web_payloads")
     def test_run_pipeline_exits_gracefully_when_completed_but_db_cancelled(
         self,
         mock_payload: MagicMock,
@@ -1657,7 +2044,7 @@ class TestCompletionPathExternalCancellation:
     @patch("elspeth.web.execution.preflight.instantiate_plugins_from_config")
     @patch("elspeth.web.execution.service.load_settings_from_yaml_string")
     @patch("elspeth.web.execution.service.open_landscape_db")
-    @patch("elspeth.web.execution.service.FilesystemPayloadStore")
+    @patch("elspeth.web.execution.service._stage_web_payloads")
     def test_cancelled_compensating_event_broadcast_on_external_cancel(
         self,
         mock_payload: MagicMock,
@@ -1720,7 +2107,7 @@ class TestCompletionPathExternalCancellation:
     @patch("elspeth.web.execution.preflight.instantiate_plugins_from_config")
     @patch("elspeth.web.execution.service.load_settings_from_yaml_string")
     @patch("elspeth.web.execution.service.open_landscape_db")
-    @patch("elspeth.web.execution.service.FilesystemPayloadStore")
+    @patch("elspeth.web.execution.service._stage_web_payloads")
     def test_external_cancel_finalizes_output_blobs_as_error(
         self,
         mock_payload: MagicMock,
@@ -1784,7 +2171,7 @@ class TestCompletionPathExternalCancellation:
     @patch("elspeth.web.execution.preflight.instantiate_plugins_from_config")
     @patch("elspeth.web.execution.service.load_settings_from_yaml_string")
     @patch("elspeth.web.execution.service.open_landscape_db")
-    @patch("elspeth.web.execution.service.FilesystemPayloadStore")
+    @patch("elspeth.web.execution.service._stage_web_payloads")
     def test_completion_guard_reraises_for_non_cancelled_status(
         self,
         mock_payload: MagicMock,
@@ -1820,7 +2207,7 @@ class TestCompletionPathExternalCancellation:
         # DB says "completed" (not "cancelled") — this should re-raise
         mock_session_service.get_run.return_value = _run_record_stub(status="completed")
 
-        with pytest.raises(ValueError, match="completed"):
+        with pytest.raises(IllegalRunTransitionError, match="completed"):
             service._run_pipeline(run_id, "source:\n  plugin: csv", threading.Event(), session_operation_lease=_execute_lease())
 
     @patch("elspeth.web.execution.service.Orchestrator")
@@ -1828,7 +2215,122 @@ class TestCompletionPathExternalCancellation:
     @patch("elspeth.web.execution.preflight.instantiate_plugins_from_config")
     @patch("elspeth.web.execution.service.load_settings_from_yaml_string")
     @patch("elspeth.web.execution.service.open_landscape_db")
-    @patch("elspeth.web.execution.service.FilesystemPayloadStore")
+    @patch("elspeth.web.execution.service._stage_web_payloads")
+    def test_completion_transition_refusal_is_diagnosed_once_before_its_probe(
+        self,
+        mock_payload: MagicMock,
+        mock_landscape: MagicMock,
+        mock_load: MagicMock,
+        mock_instantiate: MagicMock,
+        mock_graph_cls: MagicMock,
+        mock_orch_cls: MagicMock,
+        service: ExecutionServiceImpl,
+        mock_session_service: MagicMock,
+    ) -> None:
+        """The completion arm diagnoses first, once, and its re-raise leaves the original unchanged."""
+        _configure_runtime_success(
+            mock_load=mock_load,
+            mock_instantiate=mock_instantiate,
+            mock_graph_cls=mock_graph_cls,
+            mock_orch_cls=mock_orch_cls,
+            result=_orchestrator_result_stub(run_id="landscape-run-789"),
+        )
+        order: list[str] = []
+        original = IllegalRunTransitionError("completed", "completed", frozenset())
+        call_count = 0
+
+        async def status_side_effect(*args: Any, **kwargs: Any) -> None:
+            nonlocal call_count
+            call_count += 1
+            if call_count == 2:
+                raise original
+
+        async def probe_run(*_args: Any, **_kwargs: Any) -> Any:
+            order.append("probe")
+            return _run_record_stub(status="completed")
+
+        mock_session_service.update_run_status.side_effect = status_side_effect
+        mock_session_service.get_run.side_effect = probe_run
+
+        def record_error(event: str, **_fields: Any) -> None:
+            order.append(event)
+
+        with patch("elspeth.web.execution.service.slog") as mock_slog:
+            mock_slog.error.side_effect = record_error
+            with pytest.raises(IllegalRunTransitionError) as raised:
+                service._run_pipeline(str(uuid4()), "source:\n  plugin: csv", threading.Event(), session_operation_lease=_execute_lease())
+
+        assert raised.value is original
+        assert order.count("run_status_transition_refused") == 1, order
+        assert order.index("run_status_transition_refused") < order.index("probe")
+        assert "run_pipeline_failed" not in order
+
+    @patch("elspeth.web.execution.service.Orchestrator")
+    @patch("elspeth.web.execution.preflight.ExecutionGraph")
+    @patch("elspeth.web.execution.preflight.instantiate_plugins_from_config")
+    @patch("elspeth.web.execution.service.load_settings_from_yaml_string")
+    @patch("elspeth.web.execution.service.open_landscape_db")
+    @patch("elspeth.web.execution.service._stage_web_payloads")
+    @pytest.mark.parametrize("recovers", [False, True])
+    def test_completion_transition_refusal_leaves_alone_when_drain_refuses_its_probe(
+        self,
+        mock_payload: MagicMock,
+        mock_landscape: MagicMock,
+        mock_load: MagicMock,
+        mock_instantiate: MagicMock,
+        mock_graph_cls: MagicMock,
+        mock_orch_cls: MagicMock,
+        service: ExecutionServiceImpl,
+        mock_session_service: MagicMock,
+        recovers: bool,
+    ) -> None:
+        """On the drain refusal path the completion arm still diagnoses first and the original leaves unchanged."""
+        _configure_runtime_success(
+            mock_load=mock_load,
+            mock_instantiate=mock_instantiate,
+            mock_graph_cls=mock_graph_cls,
+            mock_orch_cls=mock_orch_cls,
+            result=_orchestrator_result_stub(run_id="landscape-run-790"),
+        )
+        order: list[str] = []
+        original = IllegalRunTransitionError("completed", "completed", frozenset())
+        call_count = 0
+
+        async def status_side_effect(*args: Any, **kwargs: Any) -> None:
+            nonlocal call_count
+            call_count += 1
+            if call_count == 2:
+                raise original
+
+        async def refused_probe(*_args: Any, **_kwargs: Any) -> Any:
+            order.append("probe")
+            if recovers and order.count("probe") > 1:
+                return _run_record_stub(status="completed")
+            raise RequiredGenerationUnavailable("generation draining")
+
+        mock_session_service.update_run_status.side_effect = status_side_effect
+        mock_session_service.get_run.side_effect = refused_probe
+
+        with patch("elspeth.web.execution.service.slog") as mock_slog:
+            mock_slog.error.side_effect = lambda event, **_fields: order.append(event)
+            mock_slog.warning.side_effect = lambda event, **_fields: order.append(event)
+            with pytest.raises(IllegalRunTransitionError) as raised:
+                service._run_pipeline(str(uuid4()), "source:\n  plugin: csv", threading.Event(), session_operation_lease=_execute_lease())
+
+        assert raised.value is original
+        assert not isinstance(raised.value, BaseExceptionGroup)
+        assert order.count("run_status_transition_refused") == 1, order
+        assert order.index("run_status_transition_refused") < order.index("probe") < order.index("run_recording_deferred_during_drain")
+        assert order.count("probe") == order.count("run_recording_deferred_during_drain") == 1, order
+        assert call_count == 2
+        assert "run_pipeline_failed" not in order
+
+    @patch("elspeth.web.execution.service.Orchestrator")
+    @patch("elspeth.web.execution.preflight.ExecutionGraph")
+    @patch("elspeth.web.execution.preflight.instantiate_plugins_from_config")
+    @patch("elspeth.web.execution.service.load_settings_from_yaml_string")
+    @patch("elspeth.web.execution.service.open_landscape_db")
+    @patch("elspeth.web.execution.service._stage_web_payloads")
     def test_completion_guard_does_not_swallow_non_illegal_value_errors(
         self,
         mock_payload: MagicMock,
@@ -1992,7 +2494,7 @@ class TestPostCompletionExceptionRecovery:
     @patch("elspeth.web.execution.preflight.instantiate_plugins_from_config")
     @patch("elspeth.web.execution.service.load_settings_from_yaml_string")
     @patch("elspeth.web.execution.service.open_landscape_db")
-    @patch("elspeth.web.execution.service.FilesystemPayloadStore")
+    @patch("elspeth.web.execution.service._stage_web_payloads")
     def test_post_completion_broadcast_crash_skips_failed_status_update(
         self,
         mock_payload: MagicMock,
@@ -2083,7 +2585,7 @@ class TestPostCompletionExceptionRecovery:
     @patch("elspeth.web.execution.preflight.instantiate_plugins_from_config")
     @patch("elspeth.web.execution.service.load_settings_from_yaml_string")
     @patch("elspeth.web.execution.service.open_landscape_db")
-    @patch("elspeth.web.execution.service.FilesystemPayloadStore")
+    @patch("elspeth.web.execution.service._stage_web_payloads")
     def test_post_completion_with_failures_also_skips_failed_status_update(
         self,
         mock_payload: MagicMock,
@@ -2150,7 +2652,7 @@ class TestPostCompletionExceptionRecovery:
     @patch("elspeth.web.execution.preflight.instantiate_plugins_from_config")
     @patch("elspeth.web.execution.service.load_settings_from_yaml_string")
     @patch("elspeth.web.execution.service.open_landscape_db")
-    @patch("elspeth.web.execution.service.FilesystemPayloadStore")
+    @patch("elspeth.web.execution.service._stage_web_payloads")
     def test_post_completion_get_run_probe_failure_falls_through(
         self,
         mock_payload: MagicMock,
@@ -2227,7 +2729,7 @@ class TestPostCompletionExceptionRecovery:
     @patch("elspeth.web.execution.preflight.instantiate_plugins_from_config")
     @patch("elspeth.web.execution.service.load_settings_from_yaml_string")
     @patch("elspeth.web.execution.service.open_landscape_db")
-    @patch("elspeth.web.execution.service.FilesystemPayloadStore")
+    @patch("elspeth.web.execution.service._stage_web_payloads")
     def test_post_completion_probe_failure_with_legal_transitions_preserves_original_exception(
         self,
         mock_payload: MagicMock,
@@ -2348,7 +2850,7 @@ class TestPostCompletionExceptionRecovery:
     @patch("elspeth.web.execution.preflight.instantiate_plugins_from_config")
     @patch("elspeth.web.execution.service.load_settings_from_yaml_string")
     @patch("elspeth.web.execution.service.open_landscape_db")
-    @patch("elspeth.web.execution.service.FilesystemPayloadStore")
+    @patch("elspeth.web.execution.service._stage_web_payloads")
     def test_post_completion_get_run_probe_value_error_propagates(
         self,
         mock_payload: MagicMock,
@@ -2388,10 +2890,10 @@ class TestPostCompletionExceptionRecovery:
             result=self._make_completed_orchestrator(RunStatus.COMPLETED).run.return_value,
         )
 
-        # Probe raises ValueError — the canonical Tier 1 signal from get_run
-        # ("Run not found", malformed UUID, or non-UTC datetime).  All three
-        # share this exception class and must surface, not be absorbed.
-        mock_session_service.get_run.side_effect = ValueError("Run not found: simulated Tier 1 corruption")
+        # Probe raises ValueError from simulated stored-row hydration.
+        # Absence has its own owned exception class; this unrelated
+        # construction failure must surface, not be absorbed.
+        mock_session_service.get_run.side_effect = ValueError("stored run hydration failure")
 
         self._wrap_broadcaster_to_raise(
             service,
@@ -2400,8 +2902,8 @@ class TestPostCompletionExceptionRecovery:
         )
 
         run_id = str(uuid4())
-        # The visible exception MUST be the probe's ValueError (Tier 1
-        # corruption surfaces as itself).  The original RuntimeError is
+        # The visible exception MUST be the probe's ValueError (stored-row
+        # corruption surfaces as itself). The original RuntimeError is
         # preserved on ``__context__`` by Python's normal exception chaining.
         with (
             patch("elspeth.web.execution.service.slog") as mock_slog,
@@ -2409,7 +2911,7 @@ class TestPostCompletionExceptionRecovery:
                 "elspeth.web.execution.service.load_run_accounting_from_db",
                 return_value=_run_accounting_for_status(RunStatus.COMPLETED),
             ),
-            pytest.raises(ValueError, match="Run not found") as exc_info,
+            pytest.raises(ValueError, match="stored run hydration") as exc_info,
         ):
             service._run_pipeline(run_id, "source:\n  plugin: csv", threading.Event(), session_operation_lease=_execute_lease())
 
@@ -2442,7 +2944,7 @@ class TestPostCompletionExceptionRecovery:
     @patch("elspeth.web.execution.preflight.instantiate_plugins_from_config")
     @patch("elspeth.web.execution.service.load_settings_from_yaml_string")
     @patch("elspeth.web.execution.service.open_landscape_db")
-    @patch("elspeth.web.execution.service.FilesystemPayloadStore")
+    @patch("elspeth.web.execution.service._stage_web_payloads")
     def test_running_state_exception_still_records_failed(
         self,
         mock_payload: MagicMock,
@@ -2660,6 +3162,38 @@ class TestEventBusBridge:
         assert call.kwargs["event_type"] == "progress"
         assert call.kwargs["data"]["source_rows_processed"] == 100
 
+    @pytest.mark.parametrize("process_is_ending", [True, False], ids=["the process is ending", "the worker pool was lost"])
+    def test_a_refused_progress_event_is_dropped_only_while_the_process_is_ending(
+        self, service: ExecutionServiceImpl, mock_session_service: MagicMock, process_is_ending: bool
+    ) -> None:
+        """The refusal can come before the run itself is told to stop."""
+        from elspeth.contracts.cli import ProgressEvent
+
+        mock_session_service.append_run_event.side_effect = RequiredGenerationUnavailable("generation unavailable")
+        lease = _execute_lease()
+        draining = service.execution_lease_release_registry.recovery.instance_draining
+        assert not draining.is_set()
+        if process_is_ending:
+            draining.set()
+        refused = contextlib.nullcontext() if process_is_ending else pytest.raises(RequiredGenerationUnavailable)
+        with structlog.testing.capture_logs() as logs, refused:
+            service._broadcast_progress_event(
+                "4a8ebbb1-dc97-4875-8b3d-1890ec7ead87",
+                ProgressEvent(
+                    rows_processed=1,
+                    rows_succeeded=1,
+                    rows_failed=0,
+                    rows_quarantined=0,
+                    rows_routed_success=0,
+                    rows_routed_failure=0,
+                    elapsed_seconds=0.1,
+                ),
+                session_operation_lease=lease,
+            )
+
+        mock_session_service.append_run_event.assert_awaited_once()
+        assert [entry["event"] for entry in logs] == (["run_progress_dropped_during_drain"] if process_is_ending else [])
+
     def test_progress_broadcast_closed_loop_records_drop_telemetry(self, service: ExecutionServiceImpl) -> None:
         """Loop-closed progress drops are operational telemetry, not slog-only."""
         from elspeth.contracts.cli import ProgressEvent
@@ -2855,19 +3389,24 @@ class TestAsyncShutdown:
 class TestRunningStatusFailure:
     """W15: What happens when the initial status update to 'running' fails."""
 
+    @pytest.mark.parametrize("drain_at_settlement", [False, True])
     @patch("elspeth.web.execution.service.open_landscape_db")
-    @patch("elspeth.web.execution.service.FilesystemPayloadStore")
+    @patch("elspeth.web.execution.service._stage_web_payloads")
     def test_running_status_failure_marks_run_failed(
         self,
         mock_payload: MagicMock,
         mock_landscape: MagicMock,
         service: ExecutionServiceImpl,
         mock_session_service: MagicMock,
+        drain_at_settlement: bool,
     ) -> None:
         """If update_run_status('running') fails, the except BaseException
         block attempts to set 'failed'. Run stays 'pending' if both fail."""
         # Fail the running-status write, after the independent admission call.
-        mock_session_service.update_run_status.side_effect = [ConnectionError("DB connection lost"), None]
+        original = ConnectionError("DB connection lost")
+        mock_session_service.update_run_status.side_effect = [original, None]
+        if drain_at_settlement:
+            mock_session_service.session_operation_authority.mutate.side_effect = RequiredGenerationUnavailable("generation draining")
         original_call_async = service._call_async
         call_count = 0
 
@@ -2878,8 +3417,18 @@ class TestRunningStatusFailure:
 
         cast(Any, service)._call_async = failing_call_async
 
-        with _admitted_runtime_setup(), pytest.raises(ConnectionError):
-            service._run_pipeline(str(uuid4()), _TEST_PIPELINE_YAML, threading.Event(), session_operation_lease=_execute_lease())
+        run_id = str(uuid4())
+        with _admitted_runtime_setup(), patch("elspeth.web.execution.service.slog") as log, pytest.raises(ConnectionError) as raised:
+            service._run_pipeline(run_id, _TEST_PIPELINE_YAML, threading.Event(), session_operation_lease=_execute_lease())
+
+        assert raised.value is original
+        if drain_at_settlement:
+            log.warning.assert_any_call(
+                "run_recording_deferred_during_drain",
+                run_id=run_id,
+                step="recovery_output_settlement",
+                refusal_class="RequiredGenerationUnavailable",
+            )
 
         # The except block tried to set "failed" after the running write failed.
         assert call_count >= 2
@@ -2901,7 +3450,7 @@ class TestTerminalOrderingInvariant:
     @patch("elspeth.web.execution.preflight.instantiate_plugins_from_config")
     @patch("elspeth.web.execution.preflight.ExecutionGraph")
     @patch("elspeth.web.execution.service.open_landscape_db")
-    @patch("elspeth.web.execution.service.FilesystemPayloadStore")
+    @patch("elspeth.web.execution.service._stage_web_payloads")
     def test_single_terminal_when_finalize_raises_blob_not_found(
         self,
         mock_payload: MagicMock,
@@ -2968,7 +3517,7 @@ class TestTerminalOrderingInvariant:
     @patch("elspeth.web.execution.preflight.instantiate_plugins_from_config")
     @patch("elspeth.web.execution.preflight.ExecutionGraph")
     @patch("elspeth.web.execution.service.open_landscape_db")
-    @patch("elspeth.web.execution.service.FilesystemPayloadStore")
+    @patch("elspeth.web.execution.service._stage_web_payloads")
     def test_externally_cancelled_run_emits_single_cancelled_terminal(
         self,
         mock_payload: MagicMock,
@@ -3060,6 +3609,16 @@ class TestSessionLockCleanup:
         service.cleanup_session_lock(session_a)
         assert session_a not in service._session_locks
         assert session_b in service._session_locks
+
+
+def _store_fault_a_second_poll_may_not_mend() -> SQLAlchemyError:
+    # PostgreSQL wording: SQLite reports a missing column as an OperationalError.
+    return ProgrammingError("SELECT runs", {}, Exception("column runs.cancel_requested_at does not exist"))
+
+
+def _unflagged_driver_fault() -> SQLAlchemyError:
+    # A DBAPI error that SQLAlchemy did not flag as a disconnect.
+    return DBAPIError("SELECT runs", {}, Exception("unclassified driver error"), connection_invalidated=False)
 
 
 class TestLossWatcherPollResilience:
@@ -3223,41 +3782,305 @@ class TestLossWatcherPollResilience:
             ),
         ],
     )
-    def test_non_transient_poll_error_is_logged_and_raised_without_cancelling(
+    def test_a_poll_error_that_a_second_poll_may_not_mend_is_logged_and_polled_again(
         self,
         service: ExecutionServiceImpl,
         mock_session_service: MagicMock,
         real_loop: asyncio.AbstractEventLoop,
+        monkeypatch: pytest.MonkeyPatch,
         non_transient_error: SQLAlchemyError,
         exc_class: str,
     ) -> None:
+        """A fault of the session store is not this run's: the watcher goes on, and a later stored cancel still arrives."""
+        monkeypatch.setattr("elspeth.web.execution.service._LOSS_WATCHER_POLL_SECONDS", 0.001)
+        monkeypatch.setattr("elspeth.web.execution.service._LOSS_WATCHER_MAX_BACKOFF_SECONDS", 0.004)
         run_id = uuid4()
         shutdown_event = threading.Event()
         polls: list[UUID] = []
 
         async def get_run(requested: UUID) -> SimpleNamespace:
             polls.append(requested)
-            if len(polls) == 1:
+            assert not shutdown_event.is_set(), "a poll failure must not stop the run"
+            if len(polls) <= 3:
                 raise non_transient_error
-            # Reached only if the watcher swallowed the error and polled again:
-            # the watcher then returns normally and pytest.raises goes red
-            # promptly instead of spinning until the hang guard.
             return _run_record_stub(id=run_id, status="running", cancel_requested_at=datetime.now(UTC))
 
         mock_session_service.get_run.side_effect = get_run
 
-        with patch("elspeth.web.execution.service.slog") as mock_slog, pytest.raises(SQLAlchemyError) as raised:
+        with patch("elspeth.web.execution.service.slog") as mock_slog:
             self._watch(service, real_loop, shutdown_event, run_id)
 
-        assert raised.value is non_transient_error
-        assert polls == [run_id]
-        assert not shutdown_event.is_set()
+        assert shutdown_event.is_set(), "the stored cancel after the store's fault must still reach the worker"
+        assert polls == [run_id] * 4
         mock_slog.warning.assert_not_called()
-        mock_slog.error.assert_called_once()
-        event_name, *_ = mock_slog.error.call_args.args
-        assert event_name == "execution_loss_watcher_poll_failed"
+        # One line for the streak, not one for each poll of it, and one when the store answers again.
         # Class names only: SQLAlchemy messages carry SQL and connection detail.
-        assert mock_slog.error.call_args.kwargs == {"run_id": str(run_id), "exc_class": exc_class}
+        assert [(call.args, call.kwargs) for call in mock_slog.error.call_args_list] == [
+            (("execution_loss_watcher_poll_failed",), {"run_id": str(run_id), "exc_class": exc_class, "consecutive_failures": 1})
+        ]
+        assert [(call.args, call.kwargs) for call in mock_slog.info.call_args_list] == [
+            (("execution_loss_watcher_poll_answers_again",), {"run_id": str(run_id), "failed_polls": 3})
+        ]
+
+    @pytest.mark.parametrize("fault", [_store_fault_a_second_poll_may_not_mend, _unflagged_driver_fault], ids=["programming", "dbapi"])
+    def test_a_stored_cancel_arrives_with_the_first_poll_after_the_store_answers_again(
+        self,
+        service: ExecutionServiceImpl,
+        mock_session_service: MagicMock,
+        real_loop: asyncio.AbstractEventLoop,
+        monkeypatch: pytest.MonkeyPatch,
+        fault: Callable[[], SQLAlchemyError],
+    ) -> None:
+        monkeypatch.setattr("elspeth.web.execution.service._LOSS_WATCHER_POLL_SECONDS", 0.01)
+        monkeypatch.setattr("elspeth.web.execution.service._LOSS_WATCHER_MAX_BACKOFF_SECONDS", 0.08)
+        run_id = uuid4()
+        shutdown_event = threading.Event()
+        failed: list[float] = []
+        answered: list[float] = []
+        answers_at: list[float] = []
+
+        async def get_run(_requested: UUID) -> SimpleNamespace:
+            now = time.monotonic()
+            if not failed or now - failed[0] < 0.4:
+                failed.append(now)
+                raise fault()
+            if not answers_at:
+                answers_at.append(now)
+            answered.append(now)
+            # The cancel was stored while the store's fault lasted.
+            return _run_record_stub(id=run_id, status="running", cancel_requested_at=datetime.now(UTC))
+
+        mock_session_service.get_run.side_effect = get_run
+
+        with patch("elspeth.web.execution.service.slog"):
+            self._watch(service, real_loop, shutdown_event, run_id)
+        returned_at = time.monotonic()
+
+        assert shutdown_event.is_set()
+        assert len(failed) >= 5, "the fault must have lasted past the cap of the interval"
+        assert len(answered) == 1, "the first poll that is answered carries the cancel"
+        # The store answered again at some time after the last failed poll: the
+        # next poll, one interval later at most, is the one that carries the cancel.
+        assert answers_at[0] - failed[-1] <= 0.08 + 2.0
+        assert returned_at - answers_at[0] <= 2.0
+
+    @pytest.mark.parametrize("fault", [_store_fault_a_second_poll_may_not_mend, _unflagged_driver_fault], ids=["programming", "dbapi"])
+    @pytest.mark.parametrize("lost", ["after the store answers again", "while the fault lasts"])
+    def test_the_leases_loss_arrives_within_one_interval_around_a_fault_of_the_store(
+        self,
+        service: ExecutionServiceImpl,
+        mock_session_service: MagicMock,
+        real_loop: asyncio.AbstractEventLoop,
+        monkeypatch: pytest.MonkeyPatch,
+        fault: Callable[[], SQLAlchemyError],
+        lost: str,
+    ) -> None:
+        monkeypatch.setattr("elspeth.web.execution.service._LOSS_WATCHER_POLL_SECONDS", 0.01)
+        monkeypatch.setattr("elspeth.web.execution.service._LOSS_WATCHER_MAX_BACKOFF_SECONDS", 30.0)
+        run_id = uuid4()
+        shutdown_event = threading.Event()
+        lease_lost = asyncio.Event()
+        lost_at: list[float] = []
+
+        async def wait_until_lost(
+            _lease: SessionOperationLease, *, cancellation_observations: list[asyncio.CancelledError] | None = None
+        ) -> BaseException:
+            await lease_lost.wait()
+            return SessionOperationFenceLost(FenceLossReason.LEASE_EXPIRED)
+
+        monkeypatch.setattr(SessionOperationLease, "wait_until_lost", wait_until_lost)
+
+        def lose_the_lease() -> None:
+            lost_at.append(time.monotonic())
+            lease_lost.set()
+
+        polls: list[str] = []
+
+        async def get_run(_requested: UUID) -> SimpleNamespace:
+            assert not shutdown_event.is_set(), "a poll failure must not stop the run"
+            if len(polls) < 6:
+                polls.append("failed")
+                if len(polls) == 6 and lost == "while the fault lasts":
+                    # Six failures in a row: the next poll is 0.64 s away.
+                    asyncio.get_running_loop().call_later(0.05, lose_the_lease)
+                raise fault()
+            polls.append("answered")
+            if polls.count("answered") == 1:
+                asyncio.get_running_loop().call_later(0.05, lose_the_lease)
+            return _run_record_stub(id=run_id, status="running", cancel_requested_at=None)
+
+        mock_session_service.get_run.side_effect = get_run
+
+        with patch("elspeth.web.execution.service.slog"):
+            self._watch(service, real_loop, shutdown_event, run_id)
+        returned_at = time.monotonic()
+
+        assert shutdown_event.is_set(), "the lease's loss must reach the worker"
+        assert polls[:6] == ["failed"] * 6
+        if lost == "while the fault lasts":
+            assert polls == ["failed"] * 6, "the loss is seen in the middle of the long interval, before the next poll"
+        else:
+            assert polls[6] == "answered"
+        # Seen in the wait itself, not at the end of an interval: a loaded host gets 2 s.
+        assert returned_at - lost_at[0] <= 2.0
+
+    def test_a_lasting_fault_is_reported_at_its_first_poll_then_once_an_interval_and_once_when_it_ends(
+        self,
+        service: ExecutionServiceImpl,
+        mock_session_service: MagicMock,
+        real_loop: asyncio.AbstractEventLoop,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        monkeypatch.setattr("elspeth.web.execution.service._LOSS_WATCHER_POLL_SECONDS", 0.001)
+        monkeypatch.setattr("elspeth.web.execution.service._LOSS_WATCHER_MAX_BACKOFF_SECONDS", 0.004)
+        monkeypatch.setattr("elspeth.web.execution.service._LOSS_WATCHER_FAULT_REPORT_SECONDS", 0.1)
+        run_id = uuid4()
+        shutdown_event = threading.Event()
+        failed: list[float] = []
+
+        async def get_run(_requested: UUID) -> SimpleNamespace:
+            now = time.monotonic()
+            if not failed or now - failed[0] < 0.35:
+                failed.append(now)
+                raise _store_fault_a_second_poll_may_not_mend()
+            return _run_record_stub(id=run_id, status="running", cancel_requested_at=datetime.now(UTC))
+
+        mock_session_service.get_run.side_effect = get_run
+
+        with patch("elspeth.web.execution.service.slog") as mock_slog:
+            self._watch(service, real_loop, shutdown_event, run_id)
+
+        assert shutdown_event.is_set()
+        assert len(failed) >= 20
+        reports = mock_slog.error.call_args_list
+        assert {call.args for call in reports} == {("execution_loss_watcher_poll_failed",)}
+        assert reports[0].kwargs == {"run_id": str(run_id), "exc_class": "ProgrammingError", "consecutive_failures": 1}
+        # 0.35 s of failed polls, a report interval of 0.1 s: the first line and three more at most.
+        assert 2 <= len(reports) <= 4, [call.kwargs for call in reports]
+        assert [(call.args, call.kwargs) for call in mock_slog.info.call_args_list] == [
+            (("execution_loss_watcher_poll_answers_again",), {"run_id": str(run_id), "failed_polls": len(failed)})
+        ]
+        mock_slog.warning.assert_not_called()
+        # Neither the statement nor the driver's text, which can name the database's address.
+        logged = repr([call.kwargs for call in (*reports, *mock_slog.info.call_args_list)])
+        assert "SELECT" not in logged and "does not exist" not in logged
+
+    def test_a_fault_that_comes_back_after_an_answer_is_reported_as_a_new_one(
+        self,
+        service: ExecutionServiceImpl,
+        mock_session_service: MagicMock,
+        real_loop: asyncio.AbstractEventLoop,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """An answered poll ends a fault for the log: one line says so, and the next fault is reported at its first poll."""
+        monkeypatch.setattr("elspeth.web.execution.service._LOSS_WATCHER_POLL_SECONDS", 0.001)
+        monkeypatch.setattr("elspeth.web.execution.service._LOSS_WATCHER_MAX_BACKOFF_SECONDS", 0.004)
+        # Far longer than the test: only an answered poll can make room for a second report.
+        monkeypatch.setattr("elspeth.web.execution.service._LOSS_WATCHER_FAULT_REPORT_SECONDS", 600.0)
+        run_id = uuid4()
+        shutdown_event = threading.Event()
+        polls = iter(["fault", "fault", "answer", "answer", "answer", "fault", "fault", "cancel"])
+
+        async def get_run(_requested: UUID) -> SimpleNamespace:
+            poll = next(polls)
+            if poll == "fault":
+                raise _store_fault_a_second_poll_may_not_mend()
+            return _run_record_stub(id=run_id, status="running", cancel_requested_at=datetime.now(UTC) if poll == "cancel" else None)
+
+        mock_session_service.get_run.side_effect = get_run
+
+        with patch("elspeth.web.execution.service.slog") as mock_slog:
+            self._watch(service, real_loop, shutdown_event, run_id)
+
+        assert shutdown_event.is_set()
+        assert next(polls, None) is None
+        first_of_a_fault = {"run_id": str(run_id), "exc_class": "ProgrammingError", "consecutive_failures": 1}
+        assert [(call.args, call.kwargs) for call in mock_slog.error.call_args_list] == [
+            (("execution_loss_watcher_poll_failed",), first_of_a_fault),
+            (("execution_loss_watcher_poll_failed",), first_of_a_fault),
+        ]
+        answered = {"run_id": str(run_id), "failed_polls": 2}
+        assert [(call.args, call.kwargs) for call in mock_slog.info.call_args_list] == [
+            (("execution_loss_watcher_poll_answers_again",), answered),
+            (("execution_loss_watcher_poll_answers_again",), answered),
+        ]
+
+    def test_a_close_ends_a_watcher_between_two_failing_polls_at_once(
+        self,
+        service: ExecutionServiceImpl,
+        mock_session_service: MagicMock,
+        real_loop: asyncio.AbstractEventLoop,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """A stopping server waits for no watcher's long interval: the close is seen within one healthy interval."""
+        monkeypatch.setattr("elspeth.web.execution.service._LOSS_WATCHER_POLL_SECONDS", 0.01)
+        monkeypatch.setattr("elspeth.web.execution.service._LOSS_WATCHER_MAX_BACKOFF_SECONDS", 60.0)
+        run_id = uuid4()
+        shutdown_event = threading.Event()
+        close_requested = asyncio.Event()
+        asked_at: list[float] = []
+        polls: list[float] = []
+
+        def ask_to_close() -> None:
+            asked_at.append(time.monotonic())
+            close_requested.set()
+
+        async def get_run(_requested: UUID) -> SimpleNamespace:
+            polls.append(time.monotonic())
+            if len(polls) == 9:
+                # Nine failures in a row: the next poll is 5.12 s away.
+                asyncio.get_running_loop().call_later(0.05, ask_to_close)
+            raise _store_fault_a_second_poll_may_not_mend()
+
+        mock_session_service.get_run.side_effect = get_run
+
+        with patch("elspeth.web.execution.service.slog"):
+            real_loop.run_until_complete(
+                asyncio.wait_for(
+                    service._signal_shutdown_on_operation_loss(
+                        _execute_lease(), shutdown_event, run_id=run_id, close_requested=close_requested
+                    ),
+                    timeout=60,
+                )
+            )
+        returned_at = time.monotonic()
+
+        assert len(polls) == 9
+        assert not shutdown_event.is_set(), "a close is no stop of the run"
+        assert returned_at - asked_at[0] <= 2.0, "the watcher waited out its long interval before it saw the close"
+
+    def test_a_close_that_comes_while_the_watcher_waits_is_followed_by_no_further_poll(
+        self,
+        service: ExecutionServiceImpl,
+        mock_session_service: MagicMock,
+        real_loop: asyncio.AbstractEventLoop,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        run_id = uuid4()
+        shutdown_event = threading.Event()
+        close_requested = asyncio.Event()
+        polls: list[UUID] = []
+        real_wait_for = asyncio.wait_for
+
+        async def wait_during_which_the_close_comes(awaitable: Any, timeout: float | None) -> Any:
+            try:
+                return await real_wait_for(awaitable, timeout)
+            finally:
+                close_requested.set()
+
+        async def get_run(requested: UUID) -> SimpleNamespace:
+            polls.append(requested)
+            return _run_record_stub(id=run_id, status="running", cancel_requested_at=None)
+
+        mock_session_service.get_run.side_effect = get_run
+        monkeypatch.setattr(asyncio, "wait_for", wait_during_which_the_close_comes)
+
+        real_loop.run_until_complete(
+            service._signal_shutdown_on_operation_loss(_execute_lease(), shutdown_event, run_id=run_id, close_requested=close_requested)
+        )
+
+        assert polls == [], "the interval was over when the close had come: the watcher must not read the store once more"
+        assert not shutdown_event.is_set()
 
     def test_done_callback_logs_a_failed_loss_watcher_instead_of_discarding_it(
         self,

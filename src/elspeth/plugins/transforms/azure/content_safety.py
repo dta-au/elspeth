@@ -15,23 +15,30 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Any, TypedDict
 
-from pydantic import BaseModel, Field, ValidationError
+import httpx
+from pydantic import BaseModel, Field, ValidationError, field_validator
 
 from elspeth.contracts import Determinism
 from elspeth.contracts.contexts import TransformContext
-from elspeth.contracts.plugin_assistance import PluginAssistance
+from elspeth.contracts.malformed_response import MalformedResponseReason
+from elspeth.contracts.plugin_assistance import ComposerHint, PluginAssistance
 from elspeth.contracts.plugin_capabilities import (
     CapabilityDeclaration,
     ControlRole,
     PluginCapability,
     WebConfigAuthority,
 )
+from elspeth.plugins.infrastructure.clients.http import ResponseClassifier, ResponseParse
 from elspeth.plugins.infrastructure.results import TransformResult
+from elspeth.plugins.infrastructure.sample_connection_options import require_deployment_connection_value
 from elspeth.plugins.transforms.azure.base import (
     BaseAzureSafetyConfig,
     BaseAzureSafetyTransform,
 )
 from elspeth.plugins.transforms.azure.errors import MalformedResponseError
+
+_EXAMPLE_ENDPOINT = "https://catalogue-safety.cognitiveservices.azure.com"
+SAMPLE_CONNECTION_VALUES = frozenset({_EXAMPLE_ENDPOINT})
 
 
 class ContentSafetyThresholds(BaseModel):
@@ -66,22 +73,13 @@ class AzureContentSafetyConfig(BaseAzureSafetyConfig):
         max_capacity_retry_seconds: Timeout for capacity error retries (default 3600)
         batch_wait_timeout_seconds: Timeout for receiving a completed row result (default 3600)
 
-    Example YAML:
-        transforms:
-          - plugin: azure_content_safety
-            options:
-              endpoint: https://my-resource.cognitiveservices.azure.com
-              api_key: ${AZURE_CONTENT_SAFETY_KEY}
-              fields: [content, title]
-              thresholds:
-                hate: 2
-                violence: 2
-                sexual: 2
-                self_harm: 0
-              on_error: quarantine_sink
-              schema:
-                mode: observed
+    Use the endpoint the user supplied for this deployment or ask for it.
     """
+
+    @field_validator("endpoint")
+    @classmethod
+    def require_deployment_endpoint(cls, value: str) -> str:
+        return require_deployment_connection_value(value, field_name="endpoint", samples=SAMPLE_CONNECTION_VALUES)
 
     thresholds: ContentSafetyThresholds = Field(
         ...,
@@ -117,6 +115,10 @@ class _ContentSafetyProbeCategory(TypedDict):
 
 class _ContentSafetyProbeResponseBody(TypedDict):
     categoriesAnalysis: list[_ContentSafetyProbeCategory]
+
+
+class _UnknownCategoryError(MalformedResponseError):
+    """A category outside the Content Safety taxonomy."""
 
 
 class AzureContentSafety(BaseAzureSafetyTransform):
@@ -163,7 +165,7 @@ class AzureContentSafety(BaseAzureSafetyTransform):
 
     determinism = Determinism.EXTERNAL_CALL
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:20e51c74725215d4"
+    source_file_hash: str | None = "sha256:1ee1ba28cbb8697c"
     config_model = AzureContentSafetyConfig
     passes_through_input = True
     capability_tags: tuple[str, ...] = ("azure", "content-safety", "moderation")
@@ -180,7 +182,7 @@ class AzureContentSafety(BaseAzureSafetyTransform):
         "transform:\n"
         "  plugin: azure_content_safety\n"
         "  options:\n"
-        "    endpoint: https://catalogue-safety.cognitiveservices.azure.com\n"
+        f"    endpoint: {_EXAMPLE_ENDPOINT}\n"
         "    api_key: {secret_ref: AZURE_CONTENT_SAFETY_KEY}\n"
         "    fields: [generated_text]\n"
         "    thresholds:\n"
@@ -229,35 +231,19 @@ class AzureContentSafety(BaseAzureSafetyTransform):
     ) -> TransformResult:
         """Exercise the real single-row validation path with a local fake client."""
 
-        class _ProbeResponse:
-            text = (
-                '{"categoriesAnalysis":[{"category":"Hate","severity":0},'
-                '{"category":"Violence","severity":0},{"category":"Sexual","severity":0},'
-                '{"category":"SelfHarm","severity":0}]}'
-            )
-            content = text.encode("utf-8")
-
-            def raise_for_status(self) -> None:
-                return None
-
-            def json(self) -> _ContentSafetyProbeResponseBody:
-                return {
-                    "categoriesAnalysis": [
-                        {"category": "Hate", "severity": 0},
-                        {"category": "Violence", "severity": 0},
-                        {"category": "Sexual", "severity": 0},
-                        {"category": "SelfHarm", "severity": 0},
-                    ]
-                }
-
         class _ProbeClient:
             def post(
                 self,
                 url: str,
+                *,
+                response_classifier: ResponseClassifier,
                 json: _ContentSafetyProbeRequestBody,
-            ) -> _ProbeResponse:
-                del url, json
-                return _ProbeResponse()
+            ) -> httpx.Response:
+                del json, response_classifier
+                body: _ContentSafetyProbeResponseBody = {
+                    "categoriesAnalysis": [{"category": name, "severity": 0} for name in _AZURE_CATEGORY_MAP]
+                }
+                return httpx.Response(200, json=body, request=httpx.Request("POST", url))
 
             def close(self) -> None:
                 return None
@@ -280,7 +266,7 @@ class AzureContentSafety(BaseAzureSafetyTransform):
         """Analyze field via Content Safety API and check thresholds."""
         try:
             analysis = self._analyze_content(value, state_id, token_id=token_id, ctx=ctx)
-        except ValueError as e:
+        except _UnknownCategoryError as e:
             # Unknown category from Azure — fail CLOSED (security transform).
             # Not retryable: the API response is structurally valid but contains
             # categories we can't assess. Requires code update to handle.
@@ -323,60 +309,54 @@ class AzureContentSafety(BaseAzureSafetyTransform):
 
         url = f"{self._endpoint}/contentsafety/text:analyze?api-version={self.API_VERSION}"
 
-        # Make HTTP call - AuditedHTTPClient records to Landscape and emits telemetry
-        response = http_client.post(url, json={"text": text})
+        parse = ResponseParse(self._parse_analysis)
+        response = http_client.post(url, json={"text": text}, response_classifier=parse.classify)
         response.raise_for_status()
+        return parse(response)
 
-        # Parse response into category -> severity mapping
-        # Azure API responses are external data (Tier 3: Zero Trust) — validate immediately
+    def _parse_analysis(self, response: httpx.Response) -> dict[str, int]:
         data = self._parse_external_json_response(response, label="Content Safety response")
 
-        try:
-            result: dict[str, int] = dict.fromkeys(_EXPECTED_CATEGORIES, 0)
-            seen_categories: set[str] = set()
-
-            for item in data["categoriesAnalysis"]:
-                azure_category = item["category"]
-                internal_name = _AZURE_CATEGORY_MAP.get(azure_category)
-                if internal_name is None:
-                    # Fail CLOSED: unknown category means Azure updated their taxonomy.
-                    # We cannot assess content safety with unknown categories — reject.
-                    raise ValueError(
-                        f"Unknown Azure Content Safety category: {azure_category!r}. "
-                        f"Known categories: {sorted(_AZURE_CATEGORY_MAP.keys())}. "
-                        f"Update _AZURE_CATEGORY_MAP to handle this category."
-                    )
-                if internal_name in seen_categories:
-                    raise MalformedResponseError(
-                        f"Duplicate Azure Content Safety category: {azure_category!r} "
-                        f"(internal: {internal_name!r}). A malformed response with duplicate "
-                        f"categories could downgrade a previously flagged severity."
-                    )
-                seen_categories.add(internal_name)
-                severity = item["severity"]
-                if type(severity) is not int or not (0 <= severity <= 6):
-                    raise MalformedResponseError(f"severity for {azure_category!r} must be int in [0, 6], got {severity!r}")
-                result[internal_name] = severity
-
-            # Fail CLOSED: verify all expected categories were returned by Azure.
-            # If Azure changes to only returning flagged categories, absent ones
-            # would silently default to 0 (safe) — that's a fail-open path.
-            returned_categories = {
-                _AZURE_CATEGORY_MAP[item["category"]] for item in data["categoriesAnalysis"] if item["category"] in _AZURE_CATEGORY_MAP
-            }
-            missing = _EXPECTED_CATEGORIES - returned_categories
-            if missing:
+        if not isinstance(data, dict) or not isinstance(items := data.get("categoriesAnalysis"), list):
+            raise MalformedResponseError(
+                "Malformed Content Safety response: expected categoriesAnalysis list", reason=MalformedResponseReason.CONTENT_SAFETY_SHAPE
+            )
+        result: dict[str, int] = {}
+        for item in items:
+            if not isinstance(item, dict) or not isinstance(azure_category := item.get("category"), str):
                 raise MalformedResponseError(
-                    f"Azure Content Safety response missing expected categories: "
-                    f"{sorted(missing)}. Returned: {sorted(returned_categories)}. "
-                    f"Cannot assess content safety without all categories."
+                    "Malformed Content Safety response: expected category name", reason=MalformedResponseReason.CONTENT_SAFETY_SHAPE
                 )
+            internal_name = _AZURE_CATEGORY_MAP.get(azure_category)
+            if internal_name is None:
+                raise _UnknownCategoryError(
+                    f"Unknown Azure Content Safety category: {azure_category!r}. "
+                    f"Known categories: {sorted(_AZURE_CATEGORY_MAP)}. "
+                    "Update _AZURE_CATEGORY_MAP to handle this category.",
+                    reason=MalformedResponseReason.CONTENT_SAFETY_SHAPE,
+                )
+            if internal_name in result:
+                raise MalformedResponseError(
+                    f"Duplicate Azure Content Safety category: {azure_category!r}",
+                    reason=MalformedResponseReason.CONTENT_SAFETY_SHAPE,
+                )
+            severity = item.get("severity")
+            if type(severity) is not int or not 0 <= severity <= 6:
+                raise MalformedResponseError(
+                    f"severity for {azure_category!r} must be int in [0, 6], got {severity!r}",
+                    reason=MalformedResponseReason.CONTENT_SAFETY_SHAPE,
+                )
+            result[internal_name] = severity
 
-            return result
-
-        except (KeyError, TypeError) as e:
-            # Malformed response structure — non-retryable
-            raise MalformedResponseError(f"Malformed Content Safety response: {e}") from e
+        missing = _EXPECTED_CATEGORIES - result.keys()
+        if missing:
+            raise MalformedResponseError(
+                f"Azure Content Safety response missing expected categories: "
+                f"{sorted(missing)}. Returned: {sorted(result)}. "
+                "Cannot assess content safety without all categories.",
+                reason=MalformedResponseReason.CONTENT_SAFETY_SHAPE,
+            )
+        return result
 
     def _check_thresholds(
         self,
@@ -408,10 +388,22 @@ class AzureContentSafety(BaseAzureSafetyTransform):
                 issue_code=None,
                 summary="Score text against Azure Content Safety categories (hate, violence, sexual, self_harm). 0-6 severity scale; rows flagged when any threshold is exceeded.",
                 composer_hints=(
-                    "Thresholds use OR logic: a row is flagged when ANY category exceeds its threshold. Tighten thresholds individually, not globally.",
-                    "Every category threshold (hate, violence, sexual, self_harm) is required, with no default — set each one from the audit policy. Lower values are stricter.",
-                    "Category moderation can block remote text that exceeds configured severity thresholds, but remote content remains untrusted; apply prompt-injection defenses before sending it to an LLM.",
-                    "The transform records the full per-category response in audit, not just the flag — verify this is visible before declaring success.",
+                    ComposerHint(
+                        "Thresholds use OR logic: a row is flagged when ANY category exceeds its threshold. Tighten thresholds individually, not globally.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        "Every category threshold (hate, violence, sexual, self_harm) is required, with no default — set each one from the audit policy. Lower values are stricter.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        "Category moderation can block remote text that exceeds configured severity thresholds, but remote content remains untrusted; apply prompt-injection defenses before sending it to an LLM.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        "The transform records the full per-category response in audit, not just the flag — verify this is visible before declaring success.",
+                        requires_tools=frozenset(),
+                    ),
                 ),
             )
         return None

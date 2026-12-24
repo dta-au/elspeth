@@ -1,0 +1,137 @@
+"""Standalone Python discovery through one frozen request context per sequence."""
+
+from __future__ import annotations
+
+import json
+from dataclasses import replace
+from pathlib import Path
+
+import pytest
+
+from elspeth.contracts.composer_audit import SchemaViolation, SchemaViolationCode, ToolArgumentErrorCategory
+from elspeth.contracts.freeze import deep_thaw
+from elspeth.web.composer.protocol import ToolArgumentError
+from elspeth.web.composer.state import CompositionState, PipelineMetadata
+from elspeth.web.composer.tool_dictionary.checker import RegistrarSnapshot
+from elspeth.web.composer.tool_dictionary.eligibility import EntryPath, Reach, SurfaceCapability, SurfaceKey, eligibility_for
+from elspeth.web.composer.tool_dictionary.owners import ToolId
+from elspeth.web.composer.tool_dictionary.records import ObservationRef
+from elspeth.web.composer.tools._common import ToolContext, ToolResult
+from elspeth.web.composer.tools._registry import _DECLARATIONS_BY_NAME
+from elspeth.web.composer.tools.binding import BoundToolCall, ReceivedToolArguments, ToolArgumentBinding
+from elspeth.web.composer.tools.declarations import ToolEffects
+from tests.helpers.tool_calls import execute_discovery_tool_with_context
+from tests.unit.web.composer.test_output_rejection_contracts import _context
+from tests.unit.web.composer.test_prompt_patch_reviews import _amended_approved_state
+from tests.unit.web.composer.test_tools import _empty_state
+from tests.unit.web.composer.tool_dictionary.observations import VariantObservation
+from tests.unit.web.composer.tool_dictionary.reference_cases import _INPUTS, _REVISION, DirectExecution, assert_direct_meaning
+
+_DISCOVERY_INPUTS = {
+    **_INPUTS,
+    ("inspect_prompt_targets", "empty"): "{}",
+    ("inspect_prompt_targets", "malformed"): '{"node_id":42}',
+}
+_VIOLATIONS = {
+    "extra": SchemaViolation((), SchemaViolationCode.UNEXPECTED),
+    "empty": SchemaViolation(("node_id",), SchemaViolationCode.MISSING),
+    "malformed": SchemaViolation(("node_id",), SchemaViolationCode.INVALID_TYPE),
+}
+
+
+def _execute(ref: ObservationRef, surface: SurfaceKey, before: CompositionState, request: ToolContext) -> DirectExecution:
+    name = ref.tool.value
+    raw = _DISCOVERY_INPUTS[name, ref.case_id]
+    original = ToolArgumentBinding.admit
+    calls: list[ReceivedToolArguments] = []
+    admissions: list[str] = []
+
+    def observe(
+        self: ToolArgumentBinding,
+        tool_name: str,
+        received: ReceivedToolArguments,
+        state: CompositionState,
+        context: ToolContext,
+        *,
+        default_effects: ToolEffects,
+    ) -> BoundToolCall:
+        assert self is _DECLARATIONS_BY_NAME[name].binding and tool_name == name
+        assert state is before and context is request and deep_thaw(received.value) == json.loads(raw)
+        calls.append(received)
+        bound = original(self, tool_name, received, state, context, default_effects=default_effects)
+        assert bound.tool_name == name and bound.effects == ToolEffects()
+        assert bound.arguments is not None and type(bound.arguments) is self.model
+        admissions.append(bound.arguments.model_dump_json(exclude_unset=True))
+        return bound
+
+    actual: ToolResult | ToolArgumentError
+    prior = before.to_dict()
+    with pytest.MonkeyPatch.context() as observer:
+        observer.setattr(ToolArgumentBinding, "admit", observe)
+        try:
+            actual = execute_discovery_tool_with_context(name, json.loads(raw), before, request)
+        except ToolArgumentError as error:
+            actual = error
+    assert before.to_dict() == prior and len(calls) <= 1
+    admitted = admissions[0] if admissions else None
+    fields = tuple(json.loads(admitted)) if admitted is not None else ()
+    return DirectExecution(ref, surface, before, actual, raw, bool(calls), admitted, fields)
+
+
+def run_discovery_case(snapshot: RegistrarSnapshot, tool: ToolId, case_id: str, data_dir: Path) -> tuple[DirectExecution, ...]:
+    name = tool.value
+    if (name, case_id) not in _DISCOVERY_INPUTS:
+        raise ValueError(f"unknown discovery case: {name}/{case_id}")
+    (row,) = (
+        row
+        for row in eligibility_for(snapshot, name).rows
+        if row.surface.member.path is EntryPath.DISCOVERY and row.capability is SurfaceCapability.CALLABLE
+    )
+    assert row.reach is (Reach.EXCLUDED if name == "set_metadata" else Reach.ELIGIBLE)
+    before = (
+        _amended_approved_state(literal_prefix="Ω ")
+        if name == "inspect_prompt_targets"
+        else replace(_empty_state(), version=7, metadata=PipelineMetadata(name="Orders", description="Saved description"))
+    )
+    request = _context(current_state_id=_REVISION, data_dir=str(data_dir))
+    first = _execute(ObservationRef(tool, case_id, "discovery"), row.surface, before, request)
+    if name == "set_metadata" or case_id in ("multipart", "read"):
+        return (first,)
+    repair = "multipart" if name == "inspect_prompt_targets" else "read"
+    return first, _execute(ObservationRef(tool, repair, "discovery.repair"), row.surface, before, request)
+
+
+def discovery_observation(runs: tuple[DirectExecution, ...]) -> VariantObservation:
+    return VariantObservation(runs[0].ref, runs[0].surface, tuple(run.observation().steps[0] for run in runs))
+
+
+def assert_discovery_meaning(runs: tuple[DirectExecution, ...]) -> None:
+    """Check refusals before binding and admitted reads against independent Python expectations."""
+    first = runs[0]
+    name, case = first.ref.tool.value, first.ref.case_id
+    assert first.received == _DISCOVERY_INPUTS[name, case]
+    if name == "set_metadata" or case in _VIOLATIONS:
+        assert not first.binding_reached and first.admitted is None and not first.meaningful_fields
+        error = first.actual
+        assert type(error) is ToolArgumentError
+        if name == "set_metadata":
+            assert len(runs) == 1 and not error.schema_violations
+            assert error.code == "discovery_only" and error.category is ToolArgumentErrorCategory.DISCOVERY_ONLY
+            return
+        assert error.code == "schema_validation" and error.category is ToolArgumentErrorCategory.SCHEMA_SHAPE
+        expected = (
+            SchemaViolation((), SchemaViolationCode.UNEXPECTED, remove_root_extras=True)
+            if case == "extra" and name == "get_expression_grammar"
+            else _VIOLATIONS[case]
+        )
+        assert error.schema_violations == (expected,)
+    else:
+        assert_direct_meaning(first)
+        if case != "missing":
+            assert len(runs) == 1
+            return
+    _, corrected = runs
+    expected = "multipart" if name == "inspect_prompt_targets" else "read"
+    assert corrected.ref == ObservationRef(first.ref.tool, expected, "discovery.repair")
+    assert corrected.surface == first.surface and corrected.before is first.before
+    assert_direct_meaning(corrected)

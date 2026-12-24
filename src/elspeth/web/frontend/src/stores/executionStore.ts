@@ -31,13 +31,16 @@ import type {
   ExecutionSecretGuard,
 } from "@/types/index";
 import type { InterpretationEvent } from "@/types/interpretation";
-import { isLiveRunStatus, isTerminalRunStatus } from "@/types/index";
+import { damagedRunMessage, isLiveRunStatus, isTerminalRunStatus } from "@/types/index";
 import * as api from "@/api/client";
+import { currentAuthGeneration, isCurrentAuthGeneration } from "@/api/authSession";
 import { connectToRun, type WebSocketConnection } from "@/api/websocket";
 import { useAuthStore } from "./authStore";
 import { useBlobStore } from "./blobStore";
 import { useInterpretationEventsStore } from "./interpretationEventsStore";
 import { useSessionStore } from "./sessionStore";
+import { composerCustodyScope } from "./composerOperationCustody";
+import { executionStorageKey, keyedRunId, reconcileExecutionKeys, retainExecutionKey, retireExecutionKey } from "@/utils/executionKeys";
 
 const MAX_RECENT_ERRORS = 50;
 const STALE_FANOUT_READINESS_ERROR =
@@ -88,6 +91,7 @@ interface ExecutionState {
   diagnosticsExplanationByRunId: Record<string, string>;
   diagnosticsWorkingViewByRunId: Record<string, RunDiagnosticsWorkingView>;
   validationResult: ValidationResult | null;
+  pendingGuardLaunch: { stateId: string | undefined; authGeneration: number } | null;
   pendingFanoutGuard: ExecutionFanoutGuard | null;
   pendingFanoutSessionId: string | null;
   /**
@@ -121,6 +125,7 @@ interface ExecutionState {
    */
   wsStreamEnded: boolean;
   error: string | null;
+  uncertainLaunch: { runId: string; sessionId: string; message: string } | null;
   /** Last exact-state approval refusal from execute; also shown beside readiness. */
   pendingApproval: string | null;
   /**
@@ -273,15 +278,26 @@ function shouldApplyValidationResult(
 function shouldApplyExecutionResult(
   sessionId: string,
   requestSeq: number,
+  authGeneration: number,
 ): boolean {
   return (
+    isCurrentAuthGeneration(authGeneration) &&
     requestSeq === executionRequestSeq &&
     useSessionStore.getState().activeSessionId === sessionId
   );
 }
 
-function shouldApplyRunListResult(sessionId: string, requestSeq: number): boolean {
+function canConfirmExecution(state: ExecutionState, sessionId: string): boolean {
+  const session = useSessionStore.getState();
+  const launch = state.pendingGuardLaunch;
+  return launch !== null && isCurrentAuthGeneration(launch.authGeneration) &&
+    session.activeSessionId === sessionId && session.compositionState?.id === launch.stateId &&
+    state.validationResult?.readiness?.execution_ready === true;
+}
+
+function shouldApplyRunListResult(sessionId: string, requestSeq: number, authGeneration: number): boolean {
   return (
+    isCurrentAuthGeneration(authGeneration) &&
     requestSeq > runListAppliedSeq &&
     useSessionStore.getState().activeSessionId === sessionId
   );
@@ -562,21 +578,42 @@ function projectRunList(
   const runs = mergeRunListRows(
     state, incoming, terminalRevisionAtRead, reconciliationRunId, conflicts,
   );
+  const pending = state.uncertainLaunch;
+  const history: Partial<ExecutionState> = { runs };
+  if (pending && incoming.some(run => run.id === pending.runId && run.session_id === pending.sessionId)) {
+    history.uncertainLaunch = null;
+    if (state.error === pending.message) history.error = null;
+  }
   const activeRow = state.activeRunId !== null
     ? runs.find((run) => run.id === state.activeRunId)
     : undefined;
+  if (activeRow && damagedRunMessage(activeRow) !== null) {
+    // Nothing works on this run until its stored record is repaired, so its
+    // last progress is not live. The next poll attaches it again once it is.
+    wsConnectionSeq += 1;
+    wsConnection?.close();
+    wsConnection = null;
+    return {
+      ...history,
+      activeRunId: null,
+      activeRunSessionId: null,
+      progress: null,
+      wsDisconnected: false,
+      wsStreamEnded: false,
+    };
+  }
   if (activeRow?.status === "running" && state.progress?.status === "pending") {
-    return { runs, progress: { ...state.progress, status: "running" } };
+    return { ...history, progress: { ...state.progress, status: "running" } };
   }
   if (!activeRow || !isTerminalRunStatus(activeRow.status) || state.progress === null) {
-    return { runs };
+    return history;
   }
   const wasTerminal = isTerminalRunStatus(state.progress.status);
   if (!wasTerminal || state.progress.status !== activeRow.status) {
     runTerminalRevision += 1;
   }
   return {
-    runs,
+    ...history,
     progress: {
       ...state.progress,
       status: activeRow.status,
@@ -703,7 +740,51 @@ function confirmTerminalReconciliation(
   }
 }
 
+// Refresh and explanation can overlap. An integrity refusal invalidates both
+// results, including any response still in flight for the same run.
+const diagnosticsGenerations = new Map<string, symbol>();
+
+function diagnosticsGeneration(runId: string): symbol {
+  const current = diagnosticsGenerations.get(runId);
+  if (current) return current;
+  const next = Symbol();
+  diagnosticsGenerations.set(runId, next);
+  return next;
+}
+
+function diagnosticsFailure(
+  state: ExecutionState,
+  runId: string,
+  error: ApiError,
+  action: "load" | "explain",
+): Partial<ExecutionState> {
+  const refused = error.error_type === "audit_integrity_error";
+  const changes: Partial<ExecutionState> = {
+    diagnosticsErrorByRunId: {
+      ...state.diagnosticsErrorByRunId,
+      [runId]: error.detail ?? `Failed to ${action} run diagnostics.`,
+    },
+  };
+  if (refused || action === "load") {
+    changes.diagnosticsLoadingByRunId = { ...state.diagnosticsLoadingByRunId, [runId]: false };
+  }
+  if (refused || action === "explain") {
+    changes.diagnosticsEvaluatingByRunId = { ...state.diagnosticsEvaluatingByRunId, [runId]: false };
+  }
+  if (refused) {
+    diagnosticsGenerations.delete(runId);
+    changes.diagnosticsByRunId = { ...state.diagnosticsByRunId };
+    changes.diagnosticsExplanationByRunId = { ...state.diagnosticsExplanationByRunId };
+    changes.diagnosticsWorkingViewByRunId = { ...state.diagnosticsWorkingViewByRunId };
+    delete changes.diagnosticsByRunId[runId];
+    delete changes.diagnosticsExplanationByRunId[runId];
+    delete changes.diagnosticsWorkingViewByRunId[runId];
+  }
+  return changes;
+}
+
 const initialExecutionState = {
+  pendingGuardLaunch: null,
   runs: [] as Run[],
   activeRunId: null as string | null,
   activeRunSessionId: null as string | null,
@@ -727,6 +808,7 @@ const initialExecutionState = {
   wsDisconnected: false,
   wsStreamEnded: false,
   error: null as string | null,
+  uncertainLaunch: null,
   pendingApproval: null as string | null,
   lastRunOutcome: null as RunOutcome | null,
   runDisclosureAckBySession: {} as Record<string, boolean>,
@@ -804,24 +886,45 @@ export const useExecutionStore = create<ExecutionState>((set, get) => ({
     }
     const requestSeq = ++executionRequestSeq;
     const stateId = useSessionStore.getState().compositionState?.id;
-    set({ isExecuting: true, error: null, pendingApproval: null });
+    const authGeneration = currentAuthGeneration();
+    const scope = composerCustodyScope();
+    if (stateId && !scope) {
+      set({ isExecuting: false, error: "Sign in before running this revision." });
+      return null;
+    }
+    // Save only the key before dispatch. A replay after a lost response or
+    // reload can request fresh acknowledgements for the same pinned revision.
+    const storageKey = stateId && scope
+      ? executionStorageKey(scope, sessionId, stateId)
+      : null;
+    let executionKey: string | undefined;
+    if (storageKey) {
+      try {
+        executionKey = retainExecutionKey(storageKey);
+      } catch {
+        set({ isExecuting: false, error: "Could not save the execution key in this tab. Enable browser session storage and try again." });
+        return null;
+      }
+    }
+    set({ isExecuting: true, error: null, uncertainLaunch: null, pendingApproval: null });
     try {
       const { run_id } =
         fanoutAck === undefined && secretAck === undefined && stateId === undefined
           ? await api.executePipeline(sessionId)
-          : await api.executePipeline(sessionId, fanoutAck, secretAck, stateId);
-      if (!shouldApplyExecutionResult(sessionId, requestSeq)) {
+          : await api.executePipeline(sessionId, fanoutAck, secretAck, stateId, executionKey);
+      let cleanupError: string | null = null;
+      if (storageKey && executionKey && !retireExecutionKey(storageKey, executionKey)) {
+        cleanupError = "Run confirmed. Browser storage could not clear its execution key; another attempt in this tab may reopen this run.";
+      }
+      if (!shouldApplyExecutionResult(sessionId, requestSeq, authGeneration)) {
         if (requestSeq === executionRequestSeq) {
           set({ isExecuting: false });
         }
         return null;
       }
-      set({
-        activeRunId: run_id,
-        // The launch session travels with the run: it is the routing key
-        // every outcome record stamps (see the activeRunSessionId doc
-        // comment).
-        activeRunSessionId: sessionId,
+      const confirmed = {
+        error: cleanupError,
+        pendingGuardLaunch: null,
         isExecuting: false,
         pendingFanoutGuard: null,
         pendingFanoutSessionId: null,
@@ -829,6 +932,16 @@ export const useExecutionStore = create<ExecutionState>((set, get) => ({
         pendingSecretGuard: null,
         pendingSecretSessionId: null,
         pendingSecretFanoutAck: null,
+      };
+      if (get().activeRunId === run_id) {
+        // History already owns this run's progress, socket, and completion notification.
+        set(confirmed);
+        return run_id;
+      }
+      set({
+        ...confirmed,
+        activeRunId: run_id,
+        activeRunSessionId: sessionId,
         // A fresh launch supersedes any unacknowledged prior outcome: the
         // Run-tab badge switches to the live pulse and the toast retires.
         lastRunOutcome: null,
@@ -853,13 +966,17 @@ export const useExecutionStore = create<ExecutionState>((set, get) => ({
       get().connectWebSocket(run_id);
       return run_id;
     } catch (err) {
-      if (!shouldApplyExecutionResult(sessionId, requestSeq)) {
+      const apiErr = err as ApiError;
+      if (apiErr.status === 409 && apiErr.error_type === "execution_key_conflict" && storageKey && executionKey) {
+        // The server bound this key to another revision. Retrying it here cannot recover a run.
+        retireExecutionKey(storageKey, executionKey);
+      }
+      if (!shouldApplyExecutionResult(sessionId, requestSeq, authGeneration)) {
         if (requestSeq === executionRequestSeq) {
           set({ isExecuting: false });
         }
         return null;
       }
-      const apiErr = err as ApiError;
       if (
         apiErr.status === 428 &&
         apiErr.error_type === "execution_secret_approval_required" &&
@@ -868,6 +985,7 @@ export const useExecutionStore = create<ExecutionState>((set, get) => ({
         set({
           isExecuting: false,
           pendingSecretGuard: apiErr.secret_guard,
+          pendingGuardLaunch: { stateId, authGeneration },
           pendingSecretSessionId: sessionId,
           // A fanout token already acquired on this attempt rides along so
           // the approved re-send carries both tokens.
@@ -891,6 +1009,7 @@ export const useExecutionStore = create<ExecutionState>((set, get) => ({
         set({
           isExecuting: false,
           pendingFanoutGuard: apiErr.fanout_guard,
+          pendingGuardLaunch: { stateId, authGeneration },
           pendingFanoutSessionId: sessionId,
           // The secret guard fires first, so a secret token approved on
           // this attempt must survive into the fanout confirm re-send.
@@ -901,16 +1020,28 @@ export const useExecutionStore = create<ExecutionState>((set, get) => ({
       }
       // A conflict can mean operation contention or review drift without a
       // run existing. Only the active-run discriminator establishes that fact.
+      const unknownOutcome = executionKey
+        ? "Could not confirm whether the run started. Retry this revision in this tab to recover the run."
+        : "Could not confirm whether the run started. Check Run history before you run it again.";
       const message =
         apiErr.status === 409 && apiErr.error_type === "run_already_active"
-          ? "A run is already in progress for this pipeline."
-          : apiErr.detail ??
-            // No server answer (e.g. a lost connection): the run may or may
-            // not have started, and no run id was returned to look up.
-            "Could not confirm whether the run started. Check Run history before you run it again.";
+          ? get().runs.flatMap((run) => run.session_id === sessionId ? damagedRunMessage(run) ?? [] : [])[0]
+            ?? "A run is already in progress for this pipeline."
+          : apiErr.status >= 500 || apiErr.status === 408
+            ? [apiErr.detail, unknownOutcome].filter(Boolean).join(" ")
+            : apiErr.detail ?? unknownOutcome;
+      const ambiguous = apiErr.status === undefined || apiErr.status >= 500 || apiErr.status === 408 ||
+        (apiErr.status === 409 && apiErr.error_type === "execution_admission_busy");
+      const runId = ambiguous && executionKey ? keyedRunId(sessionId, executionKey) : null;
+      if (runId && get().runs.some(run => run.id === runId && run.session_id === sessionId)) {
+        // History already confirmed admission while the POST was outstanding.
+        set({ isExecuting: false, error: null });
+        return runId;
+      }
       set({
         isExecuting: false,
         error: message,
+        uncertainLaunch: runId ? { runId, sessionId, message } : null,
       });
       return null;
     }
@@ -922,7 +1053,7 @@ export const useExecutionStore = create<ExecutionState>((set, get) => ({
     if (!pendingGuard || !pendingSessionId) {
       return null;
     }
-    if (get().validationResult?.readiness?.execution_ready !== true) {
+    if (!canConfirmExecution(get(), pendingSessionId)) {
       set({
         isExecuting: false,
         pendingFanoutGuard: null,
@@ -974,7 +1105,7 @@ export const useExecutionStore = create<ExecutionState>((set, get) => ({
     if (!pendingGuard || !pendingSessionId) {
       return null;
     }
-    if (get().validationResult?.readiness?.execution_ready !== true) {
+    if (!canConfirmExecution(get(), pendingSessionId)) {
       set({
         isExecuting: false,
         pendingSecretGuard: null,
@@ -1261,6 +1392,7 @@ export const useExecutionStore = create<ExecutionState>((set, get) => ({
   },
 
   async loadRuns(sessionId: string, reconciliationRunId?: string, signal?: AbortSignal) {
+    const authGeneration = currentAuthGeneration();
     const requestSeq = ++runListReadSeq;
     const terminalRevisionAtRead = runTerminalRevision;
     const conflicts = new Set<string>();
@@ -1269,7 +1401,8 @@ export const useExecutionStore = create<ExecutionState>((set, get) => ({
         ? await api.fetchRuns(sessionId, signal)
         : await api.fetchRuns(sessionId);
       if (signal?.aborted) return "stale";
-      if (!shouldApplyRunListResult(sessionId, requestSeq)) return "stale";
+      if (!shouldApplyRunListResult(sessionId, requestSeq, authGeneration)) return "stale";
+      reconcileExecutionKeys(composerCustodyScope(), sessionId, runs);
       runListAppliedSeq = requestSeq;
       // This projection also performs degraded-path reconciliation when REST
       // finds a terminal run whose WebSocket terminal event was lost.
@@ -1298,6 +1431,7 @@ export const useExecutionStore = create<ExecutionState>((set, get) => ({
    * snapshot, and re-open the WebSocket so ProgressView reattaches.
    */
   async rehydrateActiveRun(sessionId: string) {
+    const authGeneration = currentAuthGeneration();
     const requestSeq = ++runListReadSeq;
     const terminalRevisionAtRead = runTerminalRevision;
     const conflicts = new Set<string>();
@@ -1309,7 +1443,8 @@ export const useExecutionStore = create<ExecutionState>((set, get) => ({
       // and the next session activation retry.
       return;
     }
-    if (!shouldApplyRunListResult(sessionId, requestSeq)) return;
+    if (!shouldApplyRunListResult(sessionId, requestSeq, authGeneration)) return;
+    reconcileExecutionKeys(composerCustodyScope(), sessionId, runs);
     runListAppliedSeq = requestSeq;
     set((state) => projectRunList(state, runs, terminalRevisionAtRead, undefined, conflicts));
     confirmTerminalReconciliation(runs, conflicts, requestSeq);
@@ -1327,7 +1462,7 @@ export const useExecutionStore = create<ExecutionState>((set, get) => ({
    */
   attachLiveRunIfUnattached(sessionId: string, runs: Run[]) {
     const liveRun = runs.find(
-      (run) => isLiveRunStatus(run.status),
+      (run) => isLiveRunStatus(run.status) && damagedRunMessage(run) === null,
     );
     if (!liveRun) return;
     const { activeRunId, progress } = get();
@@ -1357,6 +1492,7 @@ export const useExecutionStore = create<ExecutionState>((set, get) => ({
   },
 
   async loadRunDiagnostics(runId: string) {
+    const generation = diagnosticsGeneration(runId);
     set((state) => ({
       diagnosticsLoadingByRunId: {
         ...state.diagnosticsLoadingByRunId,
@@ -1369,6 +1505,7 @@ export const useExecutionStore = create<ExecutionState>((set, get) => ({
     }));
     try {
       const diagnostics = await api.fetchRunDiagnostics(runId);
+      if (diagnosticsGenerations.get(runId) !== generation) return;
       set((state) => ({
         diagnosticsByRunId: {
           ...state.diagnosticsByRunId,
@@ -1384,21 +1521,13 @@ export const useExecutionStore = create<ExecutionState>((set, get) => ({
         },
       }));
     } catch (err) {
-      const apiErr = err as ApiError;
-      set((state) => ({
-        diagnosticsLoadingByRunId: {
-          ...state.diagnosticsLoadingByRunId,
-          [runId]: false,
-        },
-        diagnosticsErrorByRunId: {
-          ...state.diagnosticsErrorByRunId,
-          [runId]: apiErr.detail ?? "Failed to load run diagnostics.",
-        },
-      }));
+      if (diagnosticsGenerations.get(runId) !== generation) return;
+      set((state) => diagnosticsFailure(state, runId, err as ApiError, "load"));
     }
   },
 
   async evaluateRunDiagnostics(runId: string) {
+    const generation = diagnosticsGeneration(runId);
     set((state) => ({
       diagnosticsEvaluatingByRunId: {
         ...state.diagnosticsEvaluatingByRunId,
@@ -1411,6 +1540,7 @@ export const useExecutionStore = create<ExecutionState>((set, get) => ({
     }));
     try {
       const result = await api.evaluateRunDiagnostics(runId);
+      if (diagnosticsGenerations.get(runId) !== generation) return;
       set((state) => ({
         diagnosticsExplanationByRunId: {
           ...state.diagnosticsExplanationByRunId,
@@ -1430,17 +1560,8 @@ export const useExecutionStore = create<ExecutionState>((set, get) => ({
         },
       }));
     } catch (err) {
-      const apiErr = err as ApiError;
-      set((state) => ({
-        diagnosticsEvaluatingByRunId: {
-          ...state.diagnosticsEvaluatingByRunId,
-          [runId]: false,
-        },
-        diagnosticsErrorByRunId: {
-          ...state.diagnosticsErrorByRunId,
-          [runId]: apiErr.detail ?? "Failed to explain run diagnostics.",
-        },
-      }));
+      if (diagnosticsGenerations.get(runId) !== generation) return;
+      set((state) => diagnosticsFailure(state, runId, err as ApiError, "explain"));
     }
   },
 
@@ -1449,6 +1570,7 @@ export const useExecutionStore = create<ExecutionState>((set, get) => ({
   },
 
   reset() {
+    diagnosticsGenerations.clear();
     validationRequestSeq += 1;
     executionRequestSeq += 1;
     runListReadSeq += 1;

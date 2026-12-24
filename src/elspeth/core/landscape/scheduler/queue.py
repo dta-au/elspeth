@@ -14,15 +14,19 @@ from sqlalchemy import select
 from sqlalchemy.engine import Connection, RowMapping
 
 from elspeth.contracts.coordination import DEFAULT_RUN_LIVENESS_WINDOW_SECONDS, CoordinationToken, WorkerMembershipToken
-from elspeth.contracts.enums import TerminalOutcome, TerminalPath
+from elspeth.contracts.enums import RoutingMode, TerminalOutcome, TerminalPath
 from elspeth.contracts.errors import AuditIntegrityError, RunWorkerEvictedError
+from elspeth.contracts.hashing import is_lower_sha256_hex
 from elspeth.contracts.identity import LineageFrame
+from elspeth.contracts.pending_decision import PendingDecisionKind, PendingDecisionRef
 from elspeth.contracts.scheduler import BarrierEmission, SchedulerEventType, SourceIngestSpec, TokenWorkItem, TokenWorkStatus
 from elspeth.core.landscape.database import Tier1Engine
 from elspeth.core.landscape.database_clock import read_landscape_transaction_time
+from elspeth.core.landscape.payload_fencing import leader_payload_preparation
 from elspeth.core.landscape.run_coordination_repository import fenced_leader_transaction, fenced_member_transaction
 from elspeth.core.landscape.scheduler.events import SchedulerEventStore
 from elspeth.core.landscape.scheduler.leases import SchedulerLeaseRepository
+from elspeth.core.landscape.scheduler.payloads import SchedulerPayloads
 from elspeth.core.landscape.scheduler.work_items import (
     insert_work_item_idempotent,
     insert_work_items,
@@ -37,19 +41,29 @@ from elspeth.core.landscape.scheduler.work_items import (
 from elspeth.core.landscape.schema import active_worker_fence_clause, pending_sink_bundle_clause, token_work_items_table
 
 if TYPE_CHECKING:
-    from elspeth.contracts.audit import RoutingEvent, Row, Token
+    from elspeth.contracts.audit import Row, Token
     from elspeth.contracts.errors import ExecutionError
     from elspeth.core.landscape.data_flow_repository import DataFlowRepository
+    from elspeth.core.landscape.execution.node_payloads import PreparedRoutingEvent
     from elspeth.core.landscape.execution_repository import ExecutionRepository
+    from elspeth.core.payload_ledger.runtime import RunPayloadPublication
 
 
 class SchedulerQueueRepository:
     """Persists READY token continuations into the scheduler queue."""
 
-    def __init__(self, engine: Tier1Engine, *, events: SchedulerEventStore, leases: SchedulerLeaseRepository) -> None:
+    def __init__(
+        self,
+        engine: Tier1Engine,
+        *,
+        events: SchedulerEventStore,
+        leases: SchedulerLeaseRepository,
+        payloads: SchedulerPayloads | None = None,
+    ) -> None:
         self._engine = engine
         self._events = events
         self._leases = leases
+        self._payloads = payloads if payloads is not None else SchedulerPayloads()
 
     def enqueue_ready(
         self,
@@ -82,6 +96,16 @@ class SchedulerQueueRepository:
         """
         run_id = member_token.run_id
         work_item_id = make_work_item_id(run_id, token_id, node_id, attempt)
+        prepared = self._payloads.for_member(member_token).prepare(
+            run_id=run_id,
+            token_id=token_id,
+            row_id=row_id,
+            node_id=node_id,
+            step_index=step_index,
+            row_payload_json=row_payload_json,
+            attempt=attempt,
+            on_success_sink=on_success_sink,
+        )
         with fenced_member_transaction(self._engine, member_token=member_token, verb="enqueue_ready") as conn:
             # The row becomes available at Landscape database time (ADR-047):
             # claim_ready admits it against that same clock, so a caller clock
@@ -135,6 +159,7 @@ class SchedulerQueueRepository:
                     recorded_at=available_at,
                 )
             row = conn.execute(select(token_work_items_table).where(token_work_items_table.c.work_item_id == work_item_id)).mappings().one()
+            self._payloads.publish_on(conn, prepared, work_item=row, replay=not inserted)
         return item_from_mapping(row)
 
     def enqueue_ready_claimed(
@@ -216,9 +241,20 @@ class SchedulerQueueRepository:
         run_id = member_token.run_id
         if lease_owner != member_token.worker_id:
             raise ValueError("enqueue lease owner must match membership token")
+        prepared = self._payloads.for_member(member_token).prepare(
+            run_id=run_id,
+            token_id=token_id,
+            row_id=row_id,
+            node_id=node_id,
+            step_index=step_index,
+            row_payload_json=row_payload_json,
+            attempt=attempt,
+            on_success_sink=on_success_sink,
+        )
         with fenced_member_transaction(self._engine, member_token=member_token, verb="enqueue_ready_claimed") as conn:
             row = self.enqueue_ready_claimed_on(
                 conn,
+                prepared_scheduler=prepared,
                 run_id=run_id,
                 token_id=token_id,
                 row_id=row_id,
@@ -246,6 +282,7 @@ class SchedulerQueueRepository:
         self,
         conn: Connection,
         *,
+        prepared_scheduler: RunPayloadPublication | None,
         run_id: str,
         token_id: str,
         row_id: str,
@@ -348,6 +385,7 @@ class SchedulerQueueRepository:
             )
             if claimed is not None:
                 row = claimed
+        self._payloads.publish_on(conn, prepared_scheduler, work_item=row, replay=not inserted)
         return row
 
     def ingest_row_with_initial_claim(
@@ -409,24 +447,25 @@ class SchedulerQueueRepository:
         if lease_owner != coordination_token.worker_id:
             raise ValueError("ingest lease owner must match coordination token")
         run_id = coordination_token.run_id
+        with leader_payload_preparation(self._engine, coordination_token=coordination_token, verb="ingest_row_with_initial_claim"):
+            prepared = data_flow.prepare_source_row(coordination_token=coordination_token, source=source)
+            prepared_scheduler = self._payloads.prepare(
+                run_id=run_id,
+                token_id=source.token_id,
+                row_id=source.row_id,
+                node_id=node_id,
+                step_index=step_index,
+                row_payload_json=row_payload_json,
+                attempt=1,
+                on_success_sink=on_success_sink,
+            )
         with fenced_leader_transaction(
             self._engine,
             token=coordination_token,
             window_seconds=DEFAULT_RUN_LIVENESS_WINDOW_SECONDS,
             verb="ingest_row_with_initial_claim",
         ) as conn:
-            row_record, token_record = data_flow.insert_row_with_token_on(
-                conn,
-                coordination_token=coordination_token,
-                source_node_id=source.source_node_id,
-                row_index=source.row_index,
-                data=source.data,
-                source_contract_json=source.source_contract_json,
-                source_row_index=source.source_row_index,
-                ingest_sequence=source.ingest_sequence,
-                row_id=source.row_id,
-                token_id=source.token_id,
-            )
+            row_record, token_record = data_flow.insert_row_with_token_on(conn, coordination_token=coordination_token, prepared=prepared)
             if row_record.row_id != source.row_id or token_record.token_id != source.token_id:
                 raise AuditIntegrityError(
                     f"Fenced ingest for run_id={run_id!r} returned row/token identities that differ from its SourceIngestSpec"
@@ -443,6 +482,7 @@ class SchedulerQueueRepository:
             )
             scheduled = self.enqueue_ready_claimed_on(
                 conn,
+                prepared_scheduler=prepared_scheduler,
                 run_id=run_id,
                 token_id=source.token_id,
                 row_id=source.row_id,
@@ -474,7 +514,7 @@ class SchedulerQueueRepository:
         validation_error_id: str | None,
         source_state_id: str,
         failure: ExecutionError,
-        divert_event: RoutingEvent,
+        divert_event: PreparedRoutingEvent,
         pending_sink: BarrierEmission,
     ) -> tuple[Row, Token, TokenWorkItem]:
         """Fenced leader QUARANTINE INGEST: a rejected source row's whole audit record in ONE transaction.
@@ -519,29 +559,29 @@ class SchedulerQueueRepository:
             raise AuditIntegrityError(
                 "Quarantine ingest pending-sink image does not describe this source row's (FAILURE, QUARANTINED_AT_SOURCE) handoff"
             )
-        if divert_event.state_id != source_state_id:
+        if divert_event.event.state_id != source_state_id:
             raise AuditIntegrityError("Quarantine ingest DIVERT event does not belong to the source state it records")
+        if divert_event.event.mode is not RoutingMode.DIVERT or pending_sink.pending_decision != PendingDecisionRef(
+            PendingDecisionKind.SOURCE_QUARANTINE, divert_event.event.event_id
+        ):
+            raise AuditIntegrityError("Quarantine ingest pending decision does not identify the source DIVERT event")
+        source_reason_hash = divert_event.event.reason_hash
+        if not is_lower_sha256_hex(source_reason_hash):
+            raise AuditIntegrityError("Quarantine ingest DIVERT event requires a valid reason hash")
         run_id = coordination_token.run_id
+        # Rejected external data may need repr serialization and has no runnable consumers.
+        with leader_payload_preparation(
+            self._engine, coordination_token=coordination_token, verb="ingest_quarantine_row_with_pending_sink"
+        ):
+            prepared = data_flow.prepare_source_row(coordination_token=coordination_token, source=source, quarantined=True)
+            prepared_scheduler = self._payloads.prepare_emission(run_id=run_id, emission=pending_sink)
         with fenced_leader_transaction(
             self._engine,
             token=coordination_token,
             window_seconds=DEFAULT_RUN_LIVENESS_WINDOW_SECONDS,
             verb="ingest_quarantine_row_with_pending_sink",
         ) as conn:
-            # quarantined=True: the rejected data is Tier-3 and may not be
-            # canonically hashable (the row hash takes the repr fallback).
-            row_record, token_record = data_flow.insert_row_with_token_on(
-                conn,
-                coordination_token=coordination_token,
-                source_node_id=source.source_node_id,
-                row_index=source.row_index,
-                data=source.data,
-                source_row_index=source.source_row_index,
-                ingest_sequence=source.ingest_sequence,
-                row_id=source.row_id,
-                token_id=source.token_id,
-                quarantined=True,
-            )
+            row_record, token_record = data_flow.insert_row_with_token_on(conn, coordination_token=coordination_token, prepared=prepared)
             if row_record.row_id != source.row_id or token_record.token_id != source.token_id:
                 raise AuditIntegrityError(
                     f"Quarantine ingest for run_id={run_id!r} returned row/token identities that differ from its SourceIngestSpec"
@@ -572,8 +612,10 @@ class SchedulerQueueRepository:
                 conn,
                 run_id=run_id,
                 emission=pending_sink,
+                source_reason_hash=source_reason_hash,
                 parked_lease_owner=coordination_token.worker_id,
             )
+            self._payloads.publish_on(conn, prepared_scheduler, work_item=parked)
         return row_record, token_record, item_from_mapping(parked)
 
     def _park_source_quarantine_on(
@@ -582,6 +624,7 @@ class SchedulerQueueRepository:
         *,
         run_id: str,
         emission: BarrierEmission,
+        source_reason_hash: str,
         parked_lease_owner: str,
     ) -> RowMapping:
         """Insert the born-parked PENDING_SINK handoff of a source-quarantined row, and its event, on ``conn``.
@@ -596,7 +639,7 @@ class SchedulerQueueRepository:
             conn,
             run_id=run_id,
             emission=emission,
-            context={"reason": "source_quarantine_ingest"},
+            context={"reason": "source_quarantine_ingest", "source_reason_hash": source_reason_hash},
             database_now=read_landscape_transaction_time(conn),
             parked_lease_owner=parked_lease_owner,
             refusal_prefix=f"Source-quarantine ingest for run_id={run_id!r}",

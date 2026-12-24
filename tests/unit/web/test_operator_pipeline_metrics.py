@@ -128,6 +128,7 @@ def _external_call(
     call_type: CallType,
     status: CallStatus,
     latency_ms: float | None,
+    limiter_wait_ms: float | None = None,
     token_usage: TokenUsage | None = None,
 ) -> ExternalCallCompleted:
     return ExternalCallCompleted(
@@ -140,6 +141,7 @@ def _external_call(
         provider="high-cardinality-provider",
         status=status,
         latency_ms=latency_ms,
+        limiter_wait_ms=limiter_wait_ms,
         token_usage=token_usage,
     )
 
@@ -152,6 +154,7 @@ def test_aws_operator_projects_audited_run_call_and_token_metrics_without_dimens
         "run.duration",
         "external_call.failure",
         "external_call.latency",
+        "external_call.limiter_wait",
         "llm.prompt_tokens",
         "llm.completion_tokens",
     }
@@ -169,8 +172,10 @@ def test_aws_operator_projects_audited_run_call_and_token_metrics_without_dimens
                 call_type=CallType.HTTP,
                 status=CallStatus.ERROR,
                 latency_ms=31_000,
+                limiter_wait_ms=0.0,
             )
         )
+        record_event(_external_call(call_type=CallType.HTTP, status=CallStatus.ERROR, latency_ms=None, limiter_wait_ms=250))
         record_event(
             _external_call(
                 call_type=CallType.LLM,
@@ -184,8 +189,11 @@ def test_aws_operator_projects_audited_run_call_and_token_metrics_without_dimens
 
         assert _single_point_value(collected["run.failure"]) == 1
         assert _single_point_value(collected["run.duration"]) == 301
-        assert _single_point_value(collected["external_call.failure"]) == 1
+        assert _single_point_value(collected["external_call.failure"]) == 2
         assert _single_point_value(collected["external_call.latency"]) == 31
+        assert collected["external_call.latency"].data.data_points[0].count == 1
+        assert _single_point_value(collected["external_call.limiter_wait"]) == 0.25
+        assert collected["external_call.limiter_wait"].data.data_points[0].count == 2
         assert _single_point_value(collected["llm.prompt_tokens"]) == 11
         assert _single_point_value(collected["llm.completion_tokens"]) == 7
         assert "llm.cost" not in collected
@@ -201,15 +209,15 @@ def test_pipeline_metric_observer_runs_before_lifecycle_granularity_filter() -> 
     assert "event_observers" in inspect.signature(TelemetryManager).parameters
     observed: list[object] = []
     exporter = TelemetryTestExporter()
-    manager = TelemetryManager(
-        MockTelemetryConfig(granularity=TelemetryGranularity.LIFECYCLE),
-        exporters=[exporter],
-        event_observers=[observed.append],
-    )
     event = _external_call(
         call_type=CallType.HTTP,
         status=CallStatus.ERROR,
         latency_ms=31_000,
+    )
+    manager = TelemetryManager(
+        MockTelemetryConfig(granularity=TelemetryGranularity.LIFECYCLE),
+        exporters=[exporter],
+        event_observers=[observed.append],
     )
     try:
         manager.handle_event(event)

@@ -3,8 +3,8 @@
 **E**xtensible **L**ayered **S**ystem for **P**rocessing, **E**valuation, **T**ransformation and **H**andling
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Python 3.14+](https://img.shields.io/badge/python-3.14+-blue.svg)](https://www.python.org/downloads/)
-![Status: 0.8.20](https://img.shields.io/badge/status-0.8.20-green.svg)
+[![Python 3.14](https://img.shields.io/badge/python-3.14-blue.svg)](https://www.python.org/downloads/)
+![Status: 0.8.21](https://img.shields.io/badge/status-0.8.21-green.svg)
 
 ELSPETH builds, validates, runs, and audits data and LLM workflows whose
 outputs need to be reviewed and explained. You can author a pipeline in
@@ -50,7 +50,7 @@ yet run a shared, persisted compiled-pipeline artifact. The
 
 ## Try a YAML pipeline
 
-You need Python 3.14 or newer and [uv](https://docs.astral.sh/uv/). From a
+You need Python 3.14 and [uv](https://docs.astral.sh/uv/). From a
 source checkout:
 
 ```bash
@@ -89,26 +89,63 @@ ELSPETH supports audit export and optional signing. The
 [export settings and limits](docs/reference/configuration.md#export-settings)
 describe what is exported and how to configure it.
 
-## What changed in 0.8.20
+## What changed in 0.8.21
 
-0.8.20 removes the per-row input cost estimate on LLM nodes and fixes web
-run recovery, cancellation and coalesce paths. The `/validate` response no
-longer carries `known_costs`. See the [release notes](CHANGELOG.md) for the
-specific behaviour and upgrade actions.
+In 0.8.21 the Web Composer no longer adds a required prompt-shield or
+content-safety control for you: an edit that would leave an LLM step without
+a control the deployment requires is refused and changes nothing. In an
+admitted Sessions store, Composer conversations with tool calls recorded by an
+earlier release cannot show their transcript or continue; the pipeline, its
+YAML export and its runs stay readable. Composer reads saved graphs only in the
+current snapshot format. Payload purge requires an enrolled single-host Linux deployment.
+There is no automatic cleanup. Before first use, review the
+[enrollment and purge procedure](docs/runbooks/database-maintenance.md#payload-retention).
+Once purge marks a run, you cannot resume it, copy its payloads for replay
+or restart its audit export, even if another run keeps the same bytes.
+See the [release notes](CHANGELOG.md) for the specific behaviour and upgrade
+actions.
 
-Session epoch 79 and Landscape epoch 51 are unchanged from 0.8.19; this release
-adds no schema-epoch cutover, and existing 0.8.19 session and Landscape stores
-open unchanged. Resuming a run across a release is not supported: finish or
-abandon interrupted runs before upgrading. After this upgrade every interrupted
-web run is refused, and so is a CLI run with an LLM step, a config gate, a
-coalesce, a queue or a row union. Upgrading from 0.8.18 or earlier means
-applying the 0.8.19 and 0.8.18 upgrade notes first; the upgrading section below
-lists what each earlier release requires. There is no backwards compatibility
-before 1.0; 1.0 will carry full backwards compatibility.
-This release authorizes no in-place migration, reset or downgrade. Package
-metadata is 0.8.20; the package version alone does not establish qualification
-or image publication. Automatic image publication from main is held; verify
-the release tag and image digest before installing a published image.
+Before upgrading, use the earlier application to finish interrupted runs and
+export what you need, including pipeline YAML. Sessions epoch 85 records
+the version of the credential check as 3 and stores advisor checkpoint records
+without `email_redactions`. Epoch 84 records
+the operation that every completed web Composer tool call was admitted as.
+Epoch 83 records the tools required by each post-call hint and omits hints
+from stored source and sink inventories.
+Epoch 82 records shared pipeline imports,
+their files and publication attempts. The current schema retains the Composer
+tool effect receipt table introduced in epoch 80 and the two indexed keys
+for replaying private Composer evidence introduced in epoch 81.
+ELSPETH refuses Sessions stores from earlier releases on open. It also
+refuses epoch-80, epoch-81, epoch-82, epoch-83 and epoch-84 stores from earlier 0.8.21 builds.
+Preserve the old store and provision a new epoch-85 Sessions store.
+There is no migration.
+
+ELSPETH refuses epoch-51 Landscape stores, including those from 0.8.20.
+It also refuses epoch-52, epoch-53 and epoch-54 stores from earlier 0.8.21 builds.
+Preserve the old Landscape store and provision a new epoch-55 Landscape store.
+Epoch 55 lets a run that is being prepared hold stored payloads while it makes progress.
+Epoch 54 records which decision routed a failed row to a sink.
+Epoch 53 introduced the payload ledger. Keep the old payload store with its
+original database and use a fresh, empty payload directory for the new one.
+Old share links stop working and library entries do not carry over.
+Finish pending audit exports with the earlier application and retain it to
+verify existing bundles. New exports use `audit-export-v4` and record the run's
+rate limit policy and each call's wait separately from provider latency.
+See [Rate Limit Settings](docs/reference/configuration.md#rate-limit-settings)
+to bound waits or override an inherited service rate.
+
+Earlier releases refuse stores created by 0.8.21. Resuming
+a run across a release is not supported; finish or abandon interrupted runs
+before upgrading. Upgrading from 0.8.19 or earlier means applying the 0.8.20
+and 0.8.19 upgrade notes first; the upgrading section below lists what each
+earlier release requires. There is no
+backwards compatibility before 1.0; 1.0 will carry full backwards
+compatibility. This release authorizes no in-place migration, reset or
+downgrade. Package metadata
+is 0.8.21; the package version alone does not establish qualification or image
+publication. Automatic image publication from main is held; verify the release
+tag and image digest before installing a published image.
 
 ## Upgrading from earlier releases
 
@@ -119,6 +156,16 @@ carry each release's full upgrade notes, and the
 no backwards compatibility before 1.0; 1.0 will carry full backwards
 compatibility. None of these releases authorizes an in-place migration,
 reset or downgrade.
+
+### 0.8.20
+
+0.8.20 changed no schema epoch; 0.8.19 session and Landscape stores open
+unchanged. Finish or abandon interrupted runs before upgrading: every
+interrupted web run is refused on resume, and so is a CLI run with an LLM
+step, a config gate, a coalesce, a queue or a row union. Upgrading from
+0.8.18 or earlier means applying the 0.8.19 and 0.8.18 upgrade notes first.
+
+- The `/validate` response no longer carries `known_costs`.
 
 ### 0.8.19
 

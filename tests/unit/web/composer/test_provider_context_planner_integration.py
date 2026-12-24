@@ -12,7 +12,7 @@ from uuid import UUID, uuid4
 
 import pytest
 
-from elspeth.contracts.prompt_guard import detach_prompt_guard_evidence
+from elspeth.contracts.composer_messages import UserMessage, lower_for_provider
 from elspeth.core.canonical import canonical_json
 from elspeth.web.catalog.policy_view import PolicyCatalogView
 from elspeth.web.composer.audit import BufferingRecorder
@@ -51,12 +51,12 @@ def test_rendered_prompt_parts_are_exact_and_capture_bounds_are_honest(large: bo
     snapshot = PluginAvailabilitySnapshot.for_trained_operator(catalog)
     policy = PolicyCatalogView.for_trained_operator(catalog, snapshot)
     messages = build_messages([], state, "Inspect the current wording.", policy, plugin_snapshot=snapshot)
-    content = next(row["content"] for row in messages if row["content"].startswith(STATE_CONTEXT_PREFIX))
+    content = next(row.content for row in messages if isinstance(row, UserMessage) and row.content.startswith(STATE_CONTEXT_PREFIX))
     options = json.loads(content.split("\n", 1)[1])["current_state"]["nodes"][0]["options"]
     assert options["prompt_template_parts"][0]["text"] == prefix + "Classify "
     assert options["prompt_template"].startswith(prefix + "Classify support categories")
-    wire_messages = detach_prompt_guard_evidence(messages).messages
-    assert wire_messages == [{"role": row["role"], "content": row["content"]} for row in messages]
+    wire_messages = lower_for_provider(messages).messages
+    assert wire_messages == [{"role": row.role, "content": row.content} for row in messages]
     captured = capture_provider_context(messages=wire_messages, tools=None)
     if large:
         assert captured.disposition == "unavailable" and captured.reasons == ("bounds",)
@@ -210,7 +210,7 @@ async def test_application_projection_boundary_preserves_parts_and_complete_byte
             await request(rejected)
         # Nothing is sheddable, so the context budget refuses on the same
         # measure before the planner's final request byte check is reached.
-        assert caught.value.code == "CONTEXT_BUDGET_EXHAUSTED"
+        assert caught.value.code == "context_budget_exhausted"
         assert caught.value.detail_codes[0] == "context_ceiling_bytes"
         assert sdk.await_count == 1 and rejected.llm_calls == ()
     assert state.to_dict() == before and composition_content_hash(state) == before_hash

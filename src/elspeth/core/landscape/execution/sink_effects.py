@@ -4,12 +4,16 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from datetime import timedelta
+from typing import TYPE_CHECKING
 
 from sqlalchemy import select
 
 from elspeth.contracts.audit import SinkEffect, SinkEffectAttempt, SinkEffectMemberRecord, SinkEffectStream
 from elspeth.contracts.coordination import CoordinationToken
+from elspeth.contracts.results import ArtifactDescriptor
+from elspeth.contracts.sink_effect_timing import MemberCallTiming
 from elspeth.contracts.sink_effects import (
+    SinkEffectAttemptRefusal,
     SinkEffectAttemptRequest,
     SinkEffectAttemptResult,
     SinkEffectCommitResult,
@@ -23,6 +27,7 @@ from elspeth.contracts.sink_effects import (
     SinkEffectReservationRequest,
     SinkEffectResponseLostCause,
     SinkEffectRole,
+    SinkEffectState,
 )
 from elspeth.core.landscape._database_ops import DatabaseOps
 from elspeth.core.landscape.bind_budget import bind_budget_chunks
@@ -50,6 +55,9 @@ from elspeth.core.landscape.schema import (
     sink_effects_table,
 )
 
+if TYPE_CHECKING:
+    from elspeth.contracts.payload_store import PayloadStore
+
 
 class SinkEffectRepository:
     """Typed persistence surface for the sink-effect aggregate.
@@ -69,13 +77,14 @@ class SinkEffectRepository:
         effect_loader: SinkEffectLoader,
         member_loader: SinkEffectMemberLoader,
         stream_loader: SinkEffectStreamLoader,
+        payload_store: PayloadStore | None = None,
     ) -> None:
         self._ops = ops
         self._effect_loader = effect_loader
         self._member_loader = member_loader
         self._stream_loader = stream_loader
         self._attempt_loader = SinkEffectAttemptLoader()
-        self._reservation = SinkEffectReservation(db, effect_loader=effect_loader)
+        self._reservation = SinkEffectReservation(db, effect_loader=effect_loader, payload_store=payload_store)
         self._lifecycle = SinkEffectLifecycle(db, effect_loader=effect_loader)
         self._finalization = SinkEffectFinalization(db, ops, effect_loader=effect_loader)
 
@@ -184,6 +193,13 @@ class SinkEffectRepository:
             coordination_token=coordination_token,
         )
 
+    def reopen_plan(self, effect_id: str, *, lease: SinkEffectLease, coordination_token: CoordinationToken) -> SinkEffect:
+        return self._lifecycle.reopen_plan(effect_id, lease=lease, coordination_token=coordination_token)
+
+    def published_before(self, effect_id: str, *, predecessor_effect_id: str | None) -> ArtifactDescriptor | None:
+        """Return what the latest earlier effect that published left at the target; None if none of them did."""
+        return self._lifecycle.published_before(effect_id, predecessor_effect_id=predecessor_effect_id)
+
     def takeover_expired(
         self,
         effect_id: str,
@@ -203,7 +219,9 @@ class SinkEffectRepository:
     def get_attempts(self, effect_id: str) -> tuple[SinkEffectAttempt, ...]:
         return self._lifecycle.get_attempts(effect_id)
 
-    def record_attempt_result(self, result: SinkEffectAttemptResult, *, coordination_token: CoordinationToken) -> SinkEffectAttempt:
+    def record_attempt_result(
+        self, result: SinkEffectAttemptResult | SinkEffectAttemptRefusal, *, coordination_token: CoordinationToken
+    ) -> SinkEffectAttempt:
         return self._lifecycle.record_attempt_result(result, coordination_token=coordination_token)
 
     def complete_member_result(
@@ -224,6 +242,7 @@ class SinkEffectRepository:
         coordination_token: CoordinationToken,
         cause: SinkEffectResponseLostCause = SinkEffectResponseLostCause.UNRECORDED,
         refusal_type: str | None = None,
+        member_timing: MemberCallTiming | None = None,
     ) -> SinkEffectAttempt:
         return self._lifecycle.mark_response_lost(
             attempt_id,
@@ -231,6 +250,7 @@ class SinkEffectRepository:
             coordination_token=coordination_token,
             cause=cause,
             refusal_type=refusal_type,
+            member_timing=member_timing,
         )
 
     def finalize(self, request: SinkEffectFinalizeRequest, *, coordination_token: CoordinationToken) -> SinkEffectFinalizationResult:
@@ -295,6 +315,23 @@ class SinkEffectRepository:
         rows = self._ops.execute_fetchall(
             select(sink_effects_table)
             .where(sink_effects_table.c.run_id == run_id)
+            .order_by(
+                sink_effects_table.c.stream_id,
+                sink_effects_table.c.stream_sequence,
+                sink_effects_table.c.effect_id,
+            )
+        )
+        return tuple(self._effect_loader.load(row) for row in rows)
+
+    def get_open_pipeline_effects(self, run_id: str) -> tuple[SinkEffect, ...]:
+        """Return the run's pipeline effects that are not finalized, in stream/sequence order."""
+        rows = self._ops.execute_fetchall(
+            select(sink_effects_table)
+            .where(
+                sink_effects_table.c.run_id == run_id,
+                sink_effects_table.c.state.in_([state.value for state in SinkEffectState if state is not SinkEffectState.FINALIZED]),
+                sink_effects_table.c.input_kind == SinkEffectInputKind.PIPELINE_MEMBERS.value,
+            )
             .order_by(
                 sink_effects_table.c.stream_id,
                 sink_effects_table.c.stream_sequence,

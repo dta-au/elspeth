@@ -18,6 +18,7 @@ from elspeth.web.execution.schemas import (
     RunAccountingTokens,
 )
 from elspeth.web.sessions.schemas import (
+    CHAT_MESSAGE_MAX_CHARACTERS,
     ChatMessageResponse,
     CompositionStateResponse,
     CreateSessionRequest,
@@ -133,18 +134,13 @@ class TestSendMessageRequest:
         assert req.state_id is None
 
     def test_accepts_content_at_max_length(self) -> None:
-        # Phase 5b.0.5 (F-3): max_length=65536 cap on chat message content.
-        # Exact-boundary value must validate to confirm the cap is set at
-        # 64 KiB rather than at an off-by-one neighbour.
-        req = SendMessageRequest(content="x" * 65536, operation_id=str(uuid.uuid4()))
-        assert len(req.content) == 65536
+        # The limit counts whole characters, whatever their encoded size.
+        req = SendMessageRequest(content="\U0001f600" * CHAT_MESSAGE_MAX_CHARACTERS, operation_id=str(uuid.uuid4()))
+        assert len(req.content) == CHAT_MESSAGE_MAX_CHARACTERS
 
     def test_rejects_content_exceeding_max_length(self) -> None:
-        # Phase 5b.0.5 (F-3): one byte over the cap must raise.  Defense
-        # against unbounded payload allocation before interpretation events
-        # can be triggered.
         with pytest.raises(ValidationError, match="content"):
-            SendMessageRequest(content="x" * 65537, operation_id=str(uuid.uuid4()))
+            SendMessageRequest(content="x" * (CHAT_MESSAGE_MAX_CHARACTERS + 1), operation_id=str(uuid.uuid4()))
 
 
 class TestRecomposeRequest:
@@ -162,6 +158,13 @@ class TestRecomposeRequest:
 
 
 class TestForkSessionRequest:
+    def test_an_edited_message_has_the_limit_of_a_message(self) -> None:
+        fields = {"operation_id": str(uuid.uuid4()), "from_message_id": str(uuid.uuid4())}
+        at_limit = "x" * CHAT_MESSAGE_MAX_CHARACTERS
+        assert ForkSessionRequest(**fields, new_message_content=at_limit).new_message_content == at_limit
+        with pytest.raises(ValidationError, match="new_message_content"):
+            ForkSessionRequest(**fields, new_message_content=at_limit + "x")
+
     def test_rejects_invalid_uuid(self) -> None:
         with pytest.raises(ValidationError):
             ForkSessionRequest(operation_id=str(uuid.uuid4()), from_message_id="not-a-uuid", new_message_content="fork")

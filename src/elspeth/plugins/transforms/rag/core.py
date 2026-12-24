@@ -30,14 +30,14 @@ from pydantic import Field, field_validator, model_validator
 from elspeth.contracts import Determinism, TransformResult, propagate_contract
 from elspeth.contracts.coordination import WorkerMembershipToken
 from elspeth.contracts.emitted_option import EmittedToOutput
-from elspeth.contracts.errors import FrameworkBugError, TransformErrorReason
+from elspeth.contracts.errors import FrameworkBugError, LimiterWaitExceeded, TransformErrorReason
 from elspeth.contracts.events import RAGRetrievalStatistics, TelemetryEvent
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.scheduler import TokenWorkItem
 from elspeth.contracts.schema import FieldDefinition, SchemaConfig
 from elspeth.contracts.schema_contract import PipelineRow
 from elspeth.plugins.infrastructure.base import BaseTransform
-from elspeth.plugins.infrastructure.clients.retrieval.base import RetrievalError
+from elspeth.plugins.infrastructure.clients.retrieval.base import RetrievalError, RetrievalNotSentError
 from elspeth.plugins.infrastructure.clients.retrieval.types import RetrievalChunk
 from elspeth.plugins.infrastructure.config_base import TransformDataConfig
 from elspeth.plugins.infrastructure.telemetry import make_warn_telemetry_before_start
@@ -532,6 +532,9 @@ class RetrievalTransformBase(BaseTransform):
                 member_token=ctx.require_member_token(),
                 work_item=ctx.require_work_item(),
             )
+        except LimiterWaitExceeded as e:
+            self._quarantine_count += 1
+            return TransformResult.error(e.to_transform_error_reason(), retryable=False)
         except RetrievalError as e:
             if e.retryable:
                 raise  # Engine retry handles transient failures
@@ -539,9 +542,14 @@ class RetrievalTransformBase(BaseTransform):
             retrieval_error_reason: TransformErrorReason = {
                 "reason": "retrieval_failed",
                 "error": str(e),
-                "cause": f"{type(e).__name__}: {e.__cause__}" if e.__cause__ else str(e),
+                "cause": (
+                    e.cause if type(e) is RetrievalNotSentError else (f"{type(e).__name__}: {e.__cause__}" if e.__cause__ else str(e))
+                ),
                 "provider": self._provider_label,
             }
+            if type(e) is RetrievalNotSentError:
+                # A replay reads this pair, because the row has no recorded call.
+                retrieval_error_reason["error_type"] = type(e).__name__
             if e.status_code is not None:
                 retrieval_error_reason["status_code"] = e.status_code
             return TransformResult.error(retrieval_error_reason, retryable=False)

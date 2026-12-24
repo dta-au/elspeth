@@ -173,9 +173,10 @@ export const AUDIT_CHARACTERISTICS: AuditCharacteristicMeta[] = [
     flag: "retention",
     label: "retention-aware",
     tooltip:
-      "Plugin respects the configured retention policy — data emitted or " +
-      "stored by this plugin will be purged according to the pipeline's " +
-      "retention settings.",
+      "Plugin declares that it handles the configured retention settings. " +
+      "Web does not schedule cleanup. On enrolled deployments, operators " +
+      "can remove eligible local payloads with elspeth --managed purge. " +
+      "Purge is disabled for shared stores.",
     tone: "positive",
   },
 

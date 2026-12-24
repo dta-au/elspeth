@@ -32,7 +32,7 @@ from elspeth.contracts.contexts import LifecycleContext, SourceContext
 from elspeth.contracts.contract_builder import ContractBuilder, ContractRowRejected
 from elspeth.contracts.emitted_option import EmittedToOutput
 from elspeth.contracts.payload_store import PayloadStore
-from elspeth.contracts.plugin_assistance import PluginAssistance
+from elspeth.contracts.plugin_assistance import ComposerHint, PluginAssistance
 from elspeth.contracts.safe_validation_errors import safe_validation_error_text
 from elspeth.contracts.schema_contract_factory import create_contract_from_config
 from elspeth.plugins.infrastructure.base import BaseSource
@@ -133,7 +133,7 @@ class BlobRowsSource(BaseSource):
     name = "blob_rows"
     determinism = Determinism.IO_READ
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:af6f9fa778f105d3"
+    source_file_hash: str | None = "sha256:b860260c0754c05a"
     config_model = BlobRowsSourceConfig
     # DESIGN DEVIATION (recorded for adjudication): the approved design lists
     # ``creates_tokens = True``, but that attribute exists only on the
@@ -176,12 +176,31 @@ class BlobRowsSource(BaseSource):
                 issue_code=None,
                 summary="Emits one custody row (payload hash + bounded metadata) per managed blob, without copying content.",
                 composer_hints=(
-                    "Pasted binary documents become managed blobs, not inline base64; one blob produces one source row.",
-                    "Bind blobs with set_source_from_blobs — never author or edit the blobs list directly.",
-                    "Multiple blobs preserve their binding order as the source-row order.",
-                    "Rows carry blob_ref (the payload hash) for downstream retrieval; they never contain document bytes.",
-                    "Mixed document formats need homogeneous sources or branches — one explicitly configured "
-                    "consumer per format; a multipage PDF can be split into PNG pages by pdf_rasterize.",
+                    ComposerHint(
+                        "Pasted binary documents become managed blobs, not inline base64; one blob produces one source row.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "Bind blobs with set_source_from_blobs.",
+                        frozenset({"set_source_from_blobs"}),
+                    ),
+                    ComposerHint(
+                        "Never author or edit the blobs list directly.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "Multiple blobs preserve their binding order as the source-row order.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "Rows carry blob_ref (the payload hash) for downstream retrieval; they never contain document bytes.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "Mixed document formats need homogeneous sources or branches — one explicitly configured "
+                        "consumer per format; a multipage PDF can be split into PNG pages by pdf_rasterize.",
+                        frozenset(),
+                    ),
                 ),
             )
         return None

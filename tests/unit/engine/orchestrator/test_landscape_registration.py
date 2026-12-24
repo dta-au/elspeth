@@ -10,7 +10,6 @@ from elspeth import __version__ as ENGINE_VERSION
 from elspeth.contracts import Determinism, NodeType
 from elspeth.contracts.coordination import CoordinationToken
 from elspeth.contracts.errors import OrchestrationInvariantError
-from elspeth.contracts.payload_store import PayloadStore
 from elspeth.contracts.plugin_policy_audit import WebPluginPolicyEvidence
 from elspeth.contracts.schema import SchemaConfig
 from elspeth.contracts.types import NodeID, SinkName
@@ -27,6 +26,7 @@ from elspeth.engine.orchestrator.landscape_registration import (
 )
 from elspeth.engine.orchestrator.run_lifecycle import RunLifecycleCoordinator
 from elspeth.engine.spans import SpanFactory
+from tests.fixtures.stores import MockPayloadStore
 
 _SCHEMA_CONFIG = SchemaConfig(mode="observed", fields=None)
 
@@ -72,7 +72,7 @@ def test_web_policy_audit_failure_prevents_run_started_telemetry() -> None:
     ):
         lifecycle.initialize_database_phase(
             config,
-            create_autospec(PayloadStore, instance=True),
+            MockPayloadStore(),
             None,
             openrouter_catalog_sha256="d" * 64,
             openrouter_catalog_source="bundled",
@@ -212,15 +212,19 @@ def test_resolve_node_audit_metadata_covers_plugin_and_structural_nodes() -> Non
     assert metadata[NodeID("queue")] == engine_metadata
 
 
-def test_resolve_node_audit_metadata_fails_closed_on_unmapped_plugin_node() -> None:
+@pytest.mark.parametrize(
+    ("source_id_map", "expected_error"),
+    [({}, "requires plugin-backed audit metadata"), ({"missing": NodeID("src")}, "Source ID map references source")],
+)
+def test_resolve_node_audit_metadata_fails_closed_on_unmapped_plugin_node(source_id_map: dict[str, NodeID], expected_error: str) -> None:
     config = SimpleNamespace(sources={}, transforms=(), sinks={})
     graph = _Graph(_node_info("xform", NodeType.TRANSFORM, plugin_name="clean"))
 
-    with pytest.raises(OrchestrationInvariantError, match="requires plugin-backed audit metadata"):
+    with pytest.raises(OrchestrationInvariantError, match=expected_error):
         resolve_node_audit_metadata(
             config,
             graph,
-            source_id_map={},
+            source_id_map=source_id_map,
             transform_id_map={},
             sink_id_map={},
             config_gate_node_ids=set(),

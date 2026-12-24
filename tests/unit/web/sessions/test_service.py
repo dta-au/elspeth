@@ -10,6 +10,7 @@ import threading
 import time
 import traceback
 import uuid
+from dataclasses import replace
 from datetime import UTC, datetime
 
 import pytest
@@ -18,8 +19,9 @@ from sqlalchemy import delete, event, func, insert, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.pool import StaticPool
 
-from elspeth.contracts.composer_llm_audit import ComposerLLMCallStatus
+from elspeth.contracts.composer_llm_audit import ComposerLLMCall, ComposerLLMCallStatus
 from elspeth.contracts.errors import AuditIntegrityError
+from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.session_operation import SessionOperationKind
 from elspeth.web.composer.audit import llm_call_audit_envelope
 from elspeth.web.composer.llm_response_parsing import build_llm_call_record
@@ -40,7 +42,9 @@ from elspeth.web.sessions.composer_operations import (
     ComposerOperationRunning,
     composer_operation_request_hash,
 )
+from elspeth.web.sessions.converters import state_from_record
 from elspeth.web.sessions.engine import create_session_engine
+from elspeth.web.sessions.graph_recovery import read_editable_checkpoint
 from elspeth.web.sessions.locking import locked_session_transaction
 from elspeth.web.sessions.models import (
     chat_messages_table,
@@ -50,6 +54,7 @@ from elspeth.web.sessions.models import (
     run_events_table,
     runs_table,
     sessions_table,
+    token_usage_ledger_table,
 )
 from elspeth.web.sessions.protocol import (
     LANDSCAPE_RECONCILIATION_ABSENT_SUFFIX,
@@ -57,22 +62,29 @@ from elspeth.web.sessions.protocol import (
     LANDSCAPE_RECONCILIATION_PENDING_SUFFIX,
     ChatMessageRecord,
     CompositionStateData,
+    CompositionStateNotFoundError,
     CompositionStateRecord,
     CompositionValidationError,
+    IllegalRunTransitionError,
     MessageIngressFresh,
     RunAlreadyActiveError,
     RunDiagnosticsAuditAuthority,
     RunDiagnosticsAuditDraft,
     RunDiagnosticsAuthorityLostError,
+    RunNotFoundError,
     RunRecord,
+    SessionNotFoundError,
     SessionRecord,
 )
+from elspeth.web.sessions.routes._helpers import _persist_run_diagnostics_llm_calls
 from elspeth.web.sessions.schema import initialize_session_schema
 from elspeth.web.sessions.schemas import SendMessageRequest
 from elspeth.web.sessions.service import QuarantineCleanupError
+from elspeth.web.sessions.state_envelope import envelope_state_column
 from elspeth.web.sessions.telemetry import build_sessions_telemetry
-from tests.fixtures.identities import ensure_test_identity
-from tests.helpers.session_fences import seed_session_operation_fence
+from elspeth.web.sessions.transcript_reads import validate_transcript_private_custody
+from tests.fixtures.identities import ensure_test_identity, grant_test_pipeline_user
+from tests.helpers.session_fences import acquire_compose_context, seed_session_operation_fence
 from tests.unit.web.sessions.session_test_authority import FencedSessionServiceHarness
 
 
@@ -105,20 +117,22 @@ def service(engine):
     )
 
 
+def _llm_call_record(*, started_at: datetime = datetime(2026, 9, 13, tzinfo=UTC)) -> ComposerLLMCall:
+    return build_llm_call_record(
+        model_requested="test/model",
+        messages=[{"role": "user", "content": "prompt"}],
+        tools=None,
+        status=ComposerLLMCallStatus.SUCCESS,
+        started_at=started_at,
+        started_ns=time.monotonic_ns(),
+        temperature=None,
+        seed=None,
+    )
+
+
 def _llm_call_envelope() -> dict[str, object]:
     """A real ``llm_call_audit`` envelope: the Task I1 ledger adapter reads every call field the writer emits."""
-    return llm_call_audit_envelope(
-        build_llm_call_record(
-            model_requested="test/model",
-            messages=[{"role": "user", "content": "prompt"}],
-            tools=None,
-            status=ComposerLLMCallStatus.SUCCESS,
-            started_at=datetime(2026, 9, 13, tzinfo=UTC),
-            started_ns=time.monotonic_ns(),
-            temperature=None,
-            seed=None,
-        )
-    )
+    return llm_call_audit_envelope(_llm_call_record())
 
 
 class TestSessionCRUD:
@@ -156,7 +170,7 @@ class TestSessionCRUD:
 
     @pytest.mark.asyncio
     async def test_get_session_not_found_raises(self, service) -> None:
-        with pytest.raises(ValueError, match="not found"):
+        with pytest.raises(SessionNotFoundError, match="not found"):
             await service.get_session(uuid.uuid4())
 
     @pytest.mark.asyncio
@@ -189,7 +203,7 @@ class TestSessionCRUD:
         await service.add_message(session.id, "user", "hello", writer_principal="route_user_message")
         await service.archive_session(session.id)
 
-        with pytest.raises(ValueError):
+        with pytest.raises(SessionNotFoundError):
             await service.get_session(session.id)
 
         messages = await service.get_messages(session.id)
@@ -259,7 +273,7 @@ class TestSessionCRUD:
         assert not blob_dir.exists()
 
         # Session should be gone
-        with pytest.raises(ValueError):
+        with pytest.raises(SessionNotFoundError):
             await service_with_dir.get_session(session.id)
 
     @pytest.mark.asyncio
@@ -365,7 +379,7 @@ class TestSessionCRUD:
             assert "permission denied removing staged blob directory" not in flattened
             assert str(data_dir) not in flattened
 
-        with pytest.raises(ValueError):
+        with pytest.raises(SessionNotFoundError):
             await service_with_dir.get_session(session.id)
 
         assert not blob_dir.exists()
@@ -716,6 +730,74 @@ async def test_current_epoch_state_rejects_legacy_string_errors(service, engine)
         await service.get_current_state(session.id)
 
 
+_CURRENT_SOURCE = {"plugin": "csv", "on_success": "rows", "on_validation_failure": "discard", "options": {}}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("has_source", [False, True], ids=["empty-draft", "authored-singular-input"])
+async def test_current_state_writer_uses_only_plural_source_payload(service, engine, has_source):
+    session = await service.create_session("alice", "Pipeline", "local")
+    saved = await service.save_composition_state(
+        session.id,
+        CompositionStateData(source=_CURRENT_SOURCE if has_source else None, metadata_={"name": "Pipeline", "description": ""}),
+        provenance="session_seed",
+    )
+    table = composition_states_table
+    with engine.connect() as conn:
+        columns = conn.execute(select(table.c.source, table.c.sources).where(table.c.id == str(saved.id))).one()
+        recovery = read_editable_checkpoint(conn, session.id, saved.id)
+    expected_sources = {"source": _CURRENT_SOURCE} if has_source else {}
+    assert columns.source is None
+    assert columns.sources == ({"_version": 1, "data": expected_sources} if has_source else None)
+    assert state_from_record(saved).to_dict()["sources"] == expected_sources
+    assert recovery.to_dict() == state_from_record(saved).to_dict()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("source_column", "has_plural"),
+    [
+        pytest.param(envelope_state_column(_CURRENT_SOURCE), False, id="singular-only"),
+        pytest.param(envelope_state_column(_CURRENT_SOURCE), True, id="both-columns"),
+        pytest.param({"_version": 1, "data": None}, True, id="wrapped-null"),
+        pytest.param({}, True, id="raw-empty-object"),
+    ],
+)
+async def test_checkpoint_readers_refuse_non_null_singular_storage(service, engine, source_column, has_plural):
+    session = await service.create_session("alice", "Pipeline", "local")
+    saved = await service.save_composition_state(
+        session.id,
+        CompositionStateData(
+            sources={"primary": _CURRENT_SOURCE} if has_plural else None,
+            metadata_={"name": "Pipeline", "description": ""},
+        ),
+        provenance="session_seed",
+    )
+    table = composition_states_table
+    with engine.begin() as conn:
+        conn.execute(update(table).where(table.c.id == str(saved.id)).values(source=source_column))
+
+    match = "Saved composition state has a populated singular source column"
+    with pytest.raises(AuditIntegrityError, match=match):
+        await service.get_state(saved.id)
+    graph = await service.read_current_composition_graph(session.id)
+    assert graph.record is None
+    assert graph.hydration_error == "AuditIntegrityError"
+    assert graph.head.state_id == saved.id
+    assert graph.head.version == saved.version
+
+    with engine.connect() as conn:
+        with pytest.raises(AuditIntegrityError, match=match):
+            read_editable_checkpoint(conn, session.id, saved.id)
+        (columns,) = conn.execute(
+            select(table.c.id, table.c.version, table.c.source, table.c.sources).where(table.c.session_id == str(session.id))
+        ).all()
+    assert columns.id == str(saved.id)
+    assert columns.version == saved.version
+    assert columns.source == source_column
+    assert columns.sources == envelope_state_column(deep_thaw(saved.sources))
+
+
 class TestOneActiveRunEnforcement:
     """Tests for B6 -- one active run per session."""
 
@@ -804,7 +886,7 @@ class TestGetState:
 
     @pytest.mark.asyncio
     async def test_get_state_not_found_raises(self, service) -> None:
-        with pytest.raises(ValueError, match="not found"):
+        with pytest.raises(CompositionStateNotFoundError, match="not found"):
             await service.get_state(uuid.uuid4())
 
 
@@ -843,14 +925,14 @@ class TestGetStateInSession:
             await service.get_state_in_session(state_in_a.id, session_b.id)
 
     @pytest.mark.asyncio
-    async def test_raises_value_error_when_state_missing(self, service) -> None:
-        """Nonexistent state_id must still raise ValueError, not AuditIntegrityError.
+    async def test_raises_named_error_when_state_missing(self, service) -> None:
+        """Nonexistent state_id raises its owned absence type.
 
         Absence is distinguishable from corruption — callers that map to
         404 rely on the exception class to know which is which.
         """
         session = await service.create_session("alice", "Pipeline", "local")
-        with pytest.raises(ValueError, match="not found"):
+        with pytest.raises(CompositionStateNotFoundError, match="not found"):
             await service.get_state_in_session(uuid.uuid4(), session.id)
 
 
@@ -864,13 +946,16 @@ class TestGetRun:
         created = await service.create_run(session.id, state.id)
         fetched = await service.get_run(created.id)
         assert isinstance(fetched, RunRecord)
+        assert await service.find_run(created.id) == fetched
         assert fetched.id == created.id
         assert fetched.status == "pending"
 
     @pytest.mark.asyncio
     async def test_get_run_not_found_raises(self, service) -> None:
-        with pytest.raises(ValueError, match="not found"):
-            await service.get_run(uuid.uuid4())
+        run_id = uuid.uuid4()
+        assert await service.find_run(run_id) is None
+        with pytest.raises(RunNotFoundError, match="not found"):
+            await service.get_run(run_id)
 
 
 class TestGetActiveRun:
@@ -1063,8 +1148,15 @@ class TestAdr019LegacyCounterReadCompatibility:
 
     @pytest.mark.asyncio
     async def test_update_not_found_raises(self, service) -> None:
-        with pytest.raises(ValueError, match="not found"):
+        with pytest.raises(RunNotFoundError, match="not found"):
             await service.update_run_status(uuid.uuid4(), "completed")
+
+    @pytest.mark.asyncio
+    async def test_update_with_explicit_custody_reports_missing_run(self, service: FencedSessionServiceHarness) -> None:
+        session = await service.create_session("alice", "Pipeline", "local")
+        async with service._call_context(session.id, SessionOperationKind.EXECUTE) as context:
+            with pytest.raises(RunNotFoundError, match="Run not found"):
+                await service.update_run_status(uuid.uuid4(), "completed", session_operation_context=context)
 
     @pytest.mark.asyncio
     async def test_completed_requires_landscape_run_id(self, service) -> None:
@@ -1139,7 +1231,7 @@ class TestRunTransitionEnforcement:
         session = await service.create_session("alice", "Pipeline", "local")
         state = await service.save_composition_state(session.id, CompositionStateData(is_valid=True), provenance="session_seed")
         run = await service.create_run(session.id, state.id)
-        with pytest.raises(ValueError, match=r"Illegal.*transition"):
+        with pytest.raises(IllegalRunTransitionError, match=r"Illegal.*transition"):
             await service.update_run_status(run.id, "completed", landscape_run_id="lscp-illegal")
 
     @pytest.mark.asyncio
@@ -1152,7 +1244,7 @@ class TestRunTransitionEnforcement:
         run = await service.create_run(session.id, state.id)
         await service.update_run_status(run.id, "running")
         await service.update_run_status(run.id, "completed", landscape_run_id="lscp-finished")
-        with pytest.raises(ValueError, match=r"Illegal.*transition"):
+        with pytest.raises(IllegalRunTransitionError, match=r"Illegal.*transition"):
             await service.update_run_status(run.id, "running")
 
 
@@ -1497,7 +1589,7 @@ class TestCancelledTerminalTransitions:
         state = await service.save_composition_state(session.id, CompositionStateData(is_valid=True), provenance="session_seed")
         run = await service.create_run(session.id, state.id)
         await service.update_run_status(run.id, "cancelled")
-        with pytest.raises(ValueError, match=r"Illegal.*transition"):
+        with pytest.raises(IllegalRunTransitionError, match=r"Illegal.*transition"):
             await service.update_run_status(run.id, "completed", landscape_run_id="lscp-cancelled")
 
     @pytest.mark.asyncio
@@ -1506,7 +1598,7 @@ class TestCancelledTerminalTransitions:
         state = await service.save_composition_state(session.id, CompositionStateData(is_valid=True), provenance="session_seed")
         run = await service.create_run(session.id, state.id)
         await service.update_run_status(run.id, "cancelled")
-        with pytest.raises(ValueError, match=r"Illegal.*transition"):
+        with pytest.raises(IllegalRunTransitionError, match=r"Illegal.*transition"):
             await service.update_run_status(run.id, "failed", error="boom")
 
 
@@ -1562,6 +1654,75 @@ class TestRunDiagnosticsAuditMessage:
         state = await service.save_composition_state(session.id, CompositionStateData(is_valid=True), provenance="session_seed")
         run = await service.create_run(session.id, state.id)
         return session, state, run
+
+    @pytest.mark.asyncio
+    async def test_run_diagnostics_insert_has_no_private_call_custody(self, service, engine, monkeypatch) -> None:
+        from elspeth.web.composer.diagnostic_evidence import build_private_tool_evidence
+
+        session, state, run = await self._session_state_run(service)
+        authority = RunDiagnosticsAuditAuthority(run_id=run.id, session_id=session.id, state_id=state.id)
+        usage = [(7, 3), (12, 8)]
+        with engine.begin() as conn:
+            grant_test_pipeline_user(conn, identity_id=session.user_id)
+        async with acquire_compose_context(service, session.id) as context:
+            attempts = [await service.begin_provider_attempt(session_operation_context=context, source="composer") for _ in usage]
+            evidence = build_private_tool_evidence(
+                session_id=str(session.id),
+                operation_id=context.fence.operation_id,
+                operation_epoch=context.fence.operation_epoch,
+                tool_call_id="private-diagnostics",
+                tool_name="create_blob",
+                status="success",
+                arguments_canonical="{}",
+                result_canonical='{"success":true}',
+            )
+        calls = tuple(
+            replace(
+                _llm_call_record(started_at=attempt.started_at),
+                call_id=attempt.attempt_id,
+                prompt_tokens=prompt,
+                completion_tokens=completion,
+                total_tokens=prompt + completion,
+            )
+            for attempt, (prompt, completion) in zip(attempts, usage, strict=True)
+        )
+        await _persist_run_diagnostics_llm_calls(service, authority, calls, plugin_crash_pending=False)
+        with engine.connect() as conn:
+            validate_transcript_private_custody(conn, str(session.id))
+        # Once the attempts are checkpointed, replay keeps the same audit and ledger rows.
+        await _persist_run_diagnostics_llm_calls(service, authority, calls, plugin_crash_pending=False)
+
+        append = service.add_run_diagnostics_audit_messages_atomic
+
+        async def add_private_envelope(run_authority, drafts):
+            (draft,) = drafts
+            assert draft.tool_calls is not None
+            return await append(run_authority, (replace(draft, tool_calls=(*draft.tool_calls, evidence.to_envelope())),))
+
+        monkeypatch.setattr(service, "add_run_diagnostics_audit_messages_atomic", add_private_envelope)
+        with pytest.raises(AuditIntegrityError, match="requires the typed chat writer"):
+            await _persist_run_diagnostics_llm_calls(service, authority, (_llm_call_record(),), plugin_crash_pending=False)
+
+        columns = chat_messages_table.c
+        ledger = token_usage_ledger_table.c
+        with engine.connect() as conn:
+            rows = conn.execute(
+                select(
+                    columns.tool_calls,
+                    columns.private_call_operation_id,
+                    columns.private_call_operation_epoch,
+                    columns.private_call_tool_call_id,
+                )
+                .where(columns.session_id == str(session.id), columns.writer_principal == "run_diagnostics")
+                .order_by(columns.sequence_no)
+            ).all()
+            charged = conn.execute(
+                select(ledger.prompt_tokens, ledger.completion_tokens)
+                .where(ledger.session_id == str(session.id), ledger.source == "composer")
+                .order_by(ledger.prompt_tokens)
+            ).all()
+        assert rows == [([{**llm_call_audit_envelope(call), "run_id": str(run.id)}], None, None, None) for call in calls]
+        assert charged == usage
 
     @pytest.mark.asyncio
     async def test_audit_row_is_stamped_under_the_lock_not_at_call_entry(self, service, monkeypatch) -> None:

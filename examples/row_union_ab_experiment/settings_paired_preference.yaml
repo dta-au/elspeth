@@ -110,3 +110,6 @@ sinks:
 
 landscape:
   url: sqlite:///examples/row_union_ab_experiment/runs/paired_preference.db
+
+payload_store:
+  base_path: examples/row_union_ab_experiment/runs/payloads/paired_preference

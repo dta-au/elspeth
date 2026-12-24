@@ -7,17 +7,17 @@ completion metadata never transfer execution permission to a restored draft.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from types import MappingProxyType
 from typing import TYPE_CHECKING
 from uuid import UUID
 
 from sqlalchemy import Connection, select
 
 from elspeth.contracts.errors import AuditIntegrityError
-from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.hashing import canonical_json
 from elspeth.web.composer.graph_recovery import GraphRecoveryContext, GraphRecoveryIntent, qualify_editable_checkpoint
 from elspeth.web.composer.state import CompositionState, PipelineMetadata
-from elspeth.web.sessions.converters import state_from_record
+from elspeth.web.sessions.converters import composition_payload_from_record, require_readable_reviews, state_from_committed_record
 from elspeth.web.sessions.models import composition_states_table
 from elspeth.web.sessions.protocol import CompositionStateData, CompositionStateRecord
 from elspeth.web.sessions.state_envelope import unwrap_state_column
@@ -28,6 +28,29 @@ if TYPE_CHECKING:
 
 class GraphRecoveryTargetUnavailable(ValueError):
     """An explicit recovery target cannot be reconstructed safely."""
+
+
+def require_revert_completion_gates(record: CompositionStateRecord) -> CompletionGateFacts | None:
+    """A restored version must remain readable even when no newer review exists."""
+    from elspeth.web.execution.completion_gates import parse_completion_gates
+
+    if record.composer_meta is not None and type(record.composer_meta) not in (dict, MappingProxyType):
+        raise AuditIntegrityError("Saved checkpoint has invalid composer metadata")
+    try:
+        return parse_completion_gates(record.composer_meta)
+    except ValueError as exc:
+        raise AuditIntegrityError("Saved checkpoint has unreadable completion gates") from exc
+
+
+def require_editable_stored_graph(record: CompositionStateRecord) -> None:
+    """Admit a full saved draft, including the gates and review rows it carries."""
+    require_revert_completion_gates(record)
+    state = state_from_committed_record(record)
+    qualification = qualify_editable_checkpoint(state)
+    if not qualification.eligible:
+        reasons = ", ".join(qualification.reason_codes)
+        raise GraphRecoveryTargetUnavailable(f"This checkpoint cannot be edited ({reasons}).")
+    require_readable_reviews(state)
 
 
 def recovery_identity(value: object) -> UUID:
@@ -80,7 +103,6 @@ class GraphRecoverySettlement:
     empty_fallback: bool
     failure_reason: str | None = None
     receipt_id: UUID | None = None
-    malformed_head: bool = False
 
 
 def empty_recovery_state() -> CompositionState:
@@ -127,7 +149,7 @@ def read_editable_checkpoint(conn: Connection, session_id: UUID, state_id: UUID)
         id=state_id,
         session_id=session_id,
         version=row.version,
-        source=unwrap_state_column(row.source),
+        source=row.source,
         sources=unwrap_state_column(row.sources),
         nodes=unwrap_state_column(row.nodes),
         edges=unwrap_state_column(row.edges),
@@ -139,20 +161,13 @@ def read_editable_checkpoint(conn: Connection, session_id: UUID, state_id: UUID)
         derived_from_state_id=None,
         composer_meta=None,
     )
-    state = state_from_record(record)
-    original = {
-        "version": record.version,
-        "sources": deep_thaw(record.sources) if record.sources is not None else {},
-        "nodes": deep_thaw(record.nodes) if record.nodes is not None else [],
-        "edges": deep_thaw(record.edges) if record.edges is not None else [],
-        "outputs": deep_thaw(record.outputs) if record.outputs is not None else [],
-        "metadata": deep_thaw(record.metadata_),
-    }
-    if record.source is not None:
-        if record.sources is not None:
-            raise GraphRecoveryTargetUnavailable("Recovery target has ambiguous source representation")
-        original["sources"] = {"source": deep_thaw(record.source)}
-    if canonical_json(original) != canonical_json(state.to_dict()):
+    original = composition_payload_from_record(record)
+    try:
+        original_json = canonical_json(original)
+    finally:
+        # Admission's refusal takes precedence if both operations fail.
+        state = CompositionState.from_dict(original)
+    if original_json != canonical_json(state.to_dict()):
         raise GraphRecoveryTargetUnavailable("Recovery target cannot be reconstructed without changing content")
     if not qualify_editable_checkpoint(state).eligible:
         raise GraphRecoveryTargetUnavailable("Recovery target is not an editable checkpoint")

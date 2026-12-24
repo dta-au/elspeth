@@ -50,6 +50,7 @@ Invariant: Token outcomes only recorded after sink durability (crash recovery sa
 from __future__ import annotations
 
 import threading
+from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -62,6 +63,7 @@ from elspeth.contracts import (
     TokenInfo,
     TransformResult,
 )
+from elspeth.contracts.audit import FIRST_NODE_ATTEMPT, NodeAttempt
 from elspeth.contracts.data import PluginSchema as _PermissiveSchema
 from elspeth.contracts.diversion import SinkWriteResult
 from elspeth.contracts.enums import (
@@ -79,10 +81,13 @@ from elspeth.contracts.errors import (
     OrchestrationInvariantError,
     PassThroughContractViolation,
     PluginContractViolation,
+    SchedulerLeaseLostError,
     TransformErrorReason,
     ZeroEmissionSuccessContractViolation,
 )
 from elspeth.contracts.events import EngineSpanCompleted, EngineSpanName, EngineSpanStatus
+from elspeth.contracts.limiter_wait import LimiterWaitClock
+from elspeth.contracts.pending_decision import PendingDecisionKind, PendingDecisionRef
 from elspeth.contracts.results import ArtifactDescriptor
 from elspeth.contracts.schema_contract import OutputFieldDeclaration, PipelineRow, SchemaContract
 from elspeth.contracts.types import NodeID
@@ -191,17 +196,23 @@ class TestTransformExecutor:
     def test_no_node_id_raises_orchestration_invariant_error(self) -> None:
         """Transform without node_id must raise OrchestrationInvariantError."""
         factory = _make_factory()
-        executor = TransformExecutor(factory.execution, _make_span_factory(), _make_step_resolver(), data_flow=factory.data_flow)
+        executor = TransformExecutor(
+            factory.execution,
+            _make_span_factory(),
+            _make_step_resolver(),
+            data_flow=factory.data_flow,
+            check_coordination_latch=None,
+            stop_cause=None,
+        )
         transform = _make_transform(node_id=None)
         token = _make_token()
         ctx = make_context()
 
         with pytest.raises(OrchestrationInvariantError, match="without node_id"):
-            executor.execute_transform(transform, token, ctx, attempt=0)
+            executor.execute_transform(transform, token, ctx, attempt=FIRST_NODE_ATTEMPT)
 
     def test_ownership_loss_after_plugin_return_leaves_attempt_open(self) -> None:
         """A stale worker cannot terminalize node audit after its plugin returns."""
-        from elspeth.contracts.errors import SchedulerLeaseLostError
 
         factory = _make_factory()
         ownership_loss = SchedulerLeaseLostError(work_item_id="work-old", lease_owner="worker-old", run_id="run_1")
@@ -216,6 +227,8 @@ class TestTransformExecutor:
             _make_step_resolver(),
             data_flow=factory.data_flow,
             before_terminal_audit=before_terminal_audit,
+            check_coordination_latch=None,
+            stop_cause=None,
         )
         transform = _make_transform(on_error="discard")
         transform.process.return_value = TransformResult.success(
@@ -224,7 +237,7 @@ class TestTransformExecutor:
         )
 
         with pytest.raises(SchedulerLeaseLostError):
-            executor.execute_transform(transform, _make_token(), make_context(run_id="run_1"), attempt=0)
+            executor.execute_transform(transform, _make_token(), make_context(run_id="run_1"), attempt=FIRST_NODE_ATTEMPT)
 
         before_terminal_audit.assert_called_once_with()
         factory.execution.begin_node_state.assert_called_once()
@@ -240,7 +253,9 @@ class TestTransformExecutor:
         events: list[EngineSpanCompleted] = []
         spans = SpanFactory(telemetry_emit=events.append)
         factory = _make_factory()
-        executor = TransformExecutor(factory.execution, spans, _make_step_resolver(), data_flow=factory.data_flow)
+        executor = TransformExecutor(
+            factory.execution, spans, _make_step_resolver(), data_flow=factory.data_flow, check_coordination_latch=None, stop_cause=None
+        )
         transform = _make_transform()
         transform.output_schema = StrictOutputSchema
         transform.process.return_value = TransformResult.success(
@@ -252,7 +267,7 @@ class TestTransformExecutor:
             spans.trace_scope("run_1", datetime.now(UTC)),
             pytest.raises(PluginContractViolation, match="output validation failed"),
         ):
-            executor.execute_transform(transform, _make_token(), make_context(run_id="run_1"), attempt=0)
+            executor.execute_transform(transform, _make_token(), make_context(run_id="run_1"), attempt=FIRST_NODE_ATTEMPT)
 
         assert len(events) == 1
         assert events[0].name is EngineSpanName.TRANSFORM
@@ -264,16 +279,18 @@ class TestTransformExecutor:
         events: list[EngineSpanCompleted] = []
         spans = SpanFactory(telemetry_emit=events.append)
         factory = _make_factory()
-        executor = TransformExecutor(factory.execution, spans, _make_step_resolver(), data_flow=factory.data_flow)
+        executor = TransformExecutor(
+            factory.execution, spans, _make_step_resolver(), data_flow=factory.data_flow, check_coordination_latch=None, stop_cause=None
+        )
         transform = _make_transform(on_error="discard")
-        transform.process.return_value = TransformResult.error(reason={"reason": "rejected"})
+        transform.process.return_value = TransformResult.error(reason={"reason": "invalid_input"})
 
         with spans.trace_scope("run_1", datetime.now(UTC)):
             result, _token, error_sink = executor.execute_transform(
                 transform,
                 _make_token(),
                 make_context(run_id="run_1"),
-                attempt=0,
+                attempt=FIRST_NODE_ATTEMPT,
             )
 
         assert result.status == "error"
@@ -287,7 +304,14 @@ class TestTransformExecutor:
     def test_unconditional_input_validation_rejects_wrong_type(self) -> None:
         """Executor rejects row that fails input schema validation (Tier 2)."""
         factory = _make_factory()
-        executor = TransformExecutor(factory.execution, _make_span_factory(), _make_step_resolver(), data_flow=factory.data_flow)
+        executor = TransformExecutor(
+            factory.execution,
+            _make_span_factory(),
+            _make_step_resolver(),
+            data_flow=factory.data_flow,
+            check_coordination_latch=None,
+            stop_cause=None,
+        )
         transform = _make_transform()
         # Create a schema that expects int — give it a string
         from elspeth.contracts import PluginSchema
@@ -300,7 +324,7 @@ class TestTransformExecutor:
         ctx = make_context()
 
         with pytest.raises(PluginContractViolation, match="input validation failed"):
-            executor.execute_transform(transform, token, ctx, attempt=0)
+            executor.execute_transform(transform, token, ctx, attempt=FIRST_NODE_ATTEMPT)
 
         transform.process.assert_not_called()
 
@@ -312,7 +336,14 @@ class TestTransformExecutor:
         (``contracts.safe_validation_errors``).
         """
         factory = _make_factory()
-        executor = TransformExecutor(factory.execution, _make_span_factory(), _make_step_resolver(), data_flow=factory.data_flow)
+        executor = TransformExecutor(
+            factory.execution,
+            _make_span_factory(),
+            _make_step_resolver(),
+            data_flow=factory.data_flow,
+            check_coordination_latch=None,
+            stop_cause=None,
+        )
         transform = _make_transform()
         from elspeth.contracts import PluginSchema
 
@@ -324,7 +355,7 @@ class TestTransformExecutor:
         token = _make_token(data={"count": sentinel})
 
         with pytest.raises(PluginContractViolation) as excinfo:
-            executor.execute_transform(transform, token, make_context(), attempt=0)
+            executor.execute_transform(transform, token, make_context(), attempt=FIRST_NODE_ATTEMPT)
 
         message = str(excinfo.value)
         assert message.startswith(f"Transform '{transform.name}' input validation failed: 1 validation error: count: ")
@@ -334,7 +365,14 @@ class TestTransformExecutor:
     def test_input_schema_validation_rejects_coercible_wrong_runtime_type(self) -> None:
         """Transform input validation must not coerce Tier 2 runtime row values."""
         factory = _make_factory()
-        executor = TransformExecutor(factory.execution, _make_span_factory(), _make_step_resolver(), data_flow=factory.data_flow)
+        executor = TransformExecutor(
+            factory.execution,
+            _make_span_factory(),
+            _make_step_resolver(),
+            data_flow=factory.data_flow,
+            check_coordination_latch=None,
+            stop_cause=None,
+        )
         transform = _make_transform()
 
         from elspeth.contracts import PluginSchema
@@ -351,7 +389,7 @@ class TestTransformExecutor:
         ctx = make_context()
 
         with pytest.raises(PluginContractViolation, match="input validation failed"):
-            executor.execute_transform(transform, token, ctx, attempt=0)
+            executor.execute_transform(transform, token, ctx, attempt=FIRST_NODE_ATTEMPT)
 
         transform.process.assert_not_called()
 
@@ -370,7 +408,14 @@ class TestTransformExecutor:
         directly below, which is the paired control.
         """
         factory = _make_factory()
-        executor = TransformExecutor(factory.execution, _make_span_factory(), _make_step_resolver(), data_flow=factory.data_flow)
+        executor = TransformExecutor(
+            factory.execution,
+            _make_span_factory(),
+            _make_step_resolver(),
+            data_flow=factory.data_flow,
+            check_coordination_latch=None,
+            stop_cause=None,
+        )
         transform = _make_transform()
 
         from elspeth.contracts import PluginSchema
@@ -383,7 +428,7 @@ class TestTransformExecutor:
         ctx = make_context()
 
         with pytest.raises(PluginContractViolation, match="input validation failed"):
-            executor.execute_transform(transform, token, ctx, attempt=0)
+            executor.execute_transform(transform, token, ctx, attempt=FIRST_NODE_ATTEMPT)
 
         factory.data_flow.record_token_outcome.assert_not_called()
 
@@ -401,6 +446,8 @@ class TestTransformExecutor:
             _make_step_resolver(),
             data_flow=factory.data_flow,
             declared_input_proof={"node_1": frozenset({"customer_id"})},
+            check_coordination_latch=None,
+            stop_cause=None,
         )
         transform = _make_transform(declared_input_fields=frozenset({"customer_id"}))
 
@@ -418,7 +465,7 @@ class TestTransformExecutor:
         ctx = make_context()
 
         with pytest.raises(DeclaredRequiredInputFieldsViolation, match=r"missing \['customer_id'\]"):
-            executor.execute_transform(transform, token, ctx, attempt=0)
+            executor.execute_transform(transform, token, ctx, attempt=FIRST_NODE_ATTEMPT)
 
         transform.process.assert_not_called()
         factory.data_flow.record_token_outcome.assert_called_once()
@@ -435,12 +482,19 @@ class TestTransformExecutor:
         the proven ones that expose engine defects.
         """
         factory = _make_factory()
-        executor = TransformExecutor(factory.execution, _make_span_factory(), _make_step_resolver(), data_flow=factory.data_flow)
+        executor = TransformExecutor(
+            factory.execution,
+            _make_span_factory(),
+            _make_step_resolver(),
+            data_flow=factory.data_flow,
+            check_coordination_latch=None,
+            stop_cause=None,
+        )
         transform = _make_transform(declared_input_fields=frozenset({"customer_id"}))
         token = TokenInfo(row_id="row_proofless", token_id="tok_proofless", row_data=make_row({"customer_id": "c-1"}))
 
         with pytest.raises(OrchestrationInvariantError, match="proof has no entry"):
-            executor.execute_transform(transform, token, make_context(), attempt=0)
+            executor.execute_transform(transform, token, make_context(), attempt=FIRST_NODE_ATTEMPT)
 
         transform.process.assert_not_called()
 
@@ -453,12 +507,14 @@ class TestTransformExecutor:
             _make_step_resolver(),
             data_flow=factory.data_flow,
             declared_input_proof={"node_1": frozenset()},
+            check_coordination_latch=None,
+            stop_cause=None,
         )
         transform = _make_transform(declared_input_fields=frozenset({"customer_id"}))
         token = TokenInfo(row_id="row_unproven", token_id="tok_unproven", row_data=make_row({"account_id": "acc-1"}))
 
         with pytest.raises(DeclaredInputFieldAbsentViolation, match=r"\['customer_id'\]") as excinfo:
-            executor.execute_transform(transform, token, make_context(), attempt=0)
+            executor.execute_transform(transform, token, make_context(), attempt=FIRST_NODE_ATTEMPT)
 
         transform.process.assert_not_called()
         assert "acc-1" not in str(excinfo.value) and "account_id" not in str(excinfo.value)
@@ -480,6 +536,8 @@ class TestTransformExecutor:
             _make_step_resolver(),
             data_flow=factory.data_flow,
             declared_input_proof={"tidy_output": frozenset()},
+            check_coordination_latch=None,
+            stop_cause=None,
         )
         transform = FieldMapper(
             {
@@ -516,7 +574,7 @@ class TestTransformExecutor:
             patch.object(FieldMapper, "process", autospec=True) as process,
             pytest.raises(DeclaredInputFieldAbsentViolation, match=r"\['complementary_colour'\]") as excinfo,
         ):
-            executor.execute_transform(transform, token, ctx, attempt=0)
+            executor.execute_transform(transform, token, ctx, attempt=FIRST_NODE_ATTEMPT)
 
         process.assert_not_called()
         assert excinfo.value.to_transform_error_reason()["reason"] == "missing_field"
@@ -535,6 +593,8 @@ class TestTransformExecutor:
             _make_step_resolver(),
             data_flow=factory.data_flow,
             declared_input_proof={"type_coerce_1": frozenset({"quantity"})},
+            check_coordination_latch=None,
+            stop_cause=None,
         )
         transform = TypeCoerce(
             {
@@ -563,7 +623,7 @@ class TestTransformExecutor:
         ctx = make_context()
         transform.on_start(ctx)
 
-        result, updated_token, error_sink = executor.execute_transform(transform, token, ctx, attempt=0)
+        result, updated_token, error_sink = executor.execute_transform(transform, token, ctx, attempt=FIRST_NODE_ATTEMPT)
 
         assert result.status == "success"
         assert error_sink is None
@@ -575,7 +635,14 @@ class TestTransformExecutor:
     def test_successful_transform_returns_result_token_none(self) -> None:
         """Successful transform returns (result, updated_token, None)."""
         factory = _make_factory()
-        executor = TransformExecutor(factory.execution, _make_span_factory(), _make_step_resolver(), data_flow=factory.data_flow)
+        executor = TransformExecutor(
+            factory.execution,
+            _make_span_factory(),
+            _make_step_resolver(),
+            data_flow=factory.data_flow,
+            check_coordination_latch=None,
+            stop_cause=None,
+        )
         contract = _make_contract()
         token = _make_token(contract=contract)
         transform = _make_transform()
@@ -589,7 +656,7 @@ class TestTransformExecutor:
             transform,
             token,
             ctx,
-            attempt=0,
+            attempt=FIRST_NODE_ATTEMPT,
         )
 
         assert result.status == "success"
@@ -600,7 +667,12 @@ class TestTransformExecutor:
         """Node state creation carries the admitted member and row identity."""
         factory = _make_factory()
         executor = TransformExecutor(
-            factory.execution, _make_span_factory(), _make_step_resolver({"node_1": 3}), data_flow=factory.data_flow
+            factory.execution,
+            _make_span_factory(),
+            _make_step_resolver({"node_1": 3}),
+            data_flow=factory.data_flow,
+            check_coordination_latch=None,
+            stop_cause=None,
         )
         contract = _make_contract()
         token = _make_token(contract=contract)
@@ -611,7 +683,7 @@ class TestTransformExecutor:
         )
         ctx = make_context()
 
-        executor.execute_transform(transform, token, ctx, attempt=2)
+        executor.execute_transform(transform, token, ctx, attempt=NodeAttempt(number=2, claim_first=0))
 
         factory.execution.begin_node_state.assert_called_once()
         kwargs = factory.execution.begin_node_state.call_args[1]
@@ -619,13 +691,41 @@ class TestTransformExecutor:
         assert kwargs["node_id"] == "node_1"
         assert kwargs["member_token"] == ctx.require_member_token()
         assert kwargs["step_index"] == 3
-        assert kwargs["attempt"] == 2
+        assert kwargs["attempt"] == NodeAttempt(number=2, claim_first=0)
         assert isinstance(kwargs["input_data"], dict)
+
+    def test_the_resume_offset_of_a_token_raises_the_attempt_and_the_start_of_its_claim(self) -> None:
+        factory = _make_factory()
+        executor = TransformExecutor(
+            factory.execution,
+            _make_span_factory(),
+            _make_step_resolver(),
+            data_flow=factory.data_flow,
+            check_coordination_latch=None,
+            stop_cause=None,
+        )
+        token = replace(_make_token(contract=_make_contract()), resume_attempt_offset=4, resume_checkpoint_id="checkpoint")
+
+        transform = _make_transform()
+        transform.process.return_value = TransformResult.success(
+            make_row({"value": "out"}, contract=_make_contract()), success_reason={"action": "test"}
+        )
+
+        executor.execute_transform(transform, token, make_context(), attempt=NodeAttempt(number=3, claim_first=2))
+
+        assert factory.execution.begin_node_state.call_args.kwargs["attempt"] == NodeAttempt(number=7, claim_first=6)
 
     def test_complete_node_state_called_completed_on_success(self) -> None:
         """On success, complete_node_state is called with COMPLETED status."""
         factory = _make_factory()
-        executor = TransformExecutor(factory.execution, _make_span_factory(), _make_step_resolver(), data_flow=factory.data_flow)
+        executor = TransformExecutor(
+            factory.execution,
+            _make_span_factory(),
+            _make_step_resolver(),
+            data_flow=factory.data_flow,
+            check_coordination_latch=None,
+            stop_cause=None,
+        )
         contract = _make_contract()
         token = _make_token(contract=contract)
         transform = _make_transform()
@@ -635,7 +735,7 @@ class TestTransformExecutor:
         )
         ctx = make_context()
 
-        executor.execute_transform(transform, token, ctx, attempt=0)
+        executor.execute_transform(transform, token, ctx, attempt=FIRST_NODE_ATTEMPT)
 
         factory.execution.complete_node_state.assert_called_once()
         kwargs = factory.execution.complete_node_state.call_args[1]
@@ -645,7 +745,14 @@ class TestTransformExecutor:
     def test_result_hashes_bind_to_input_and_output_payloads(self) -> None:
         """Result hashes bind to the exact input and output payloads."""
         factory = _make_factory()
-        executor = TransformExecutor(factory.execution, _make_span_factory(), _make_step_resolver(), data_flow=factory.data_flow)
+        executor = TransformExecutor(
+            factory.execution,
+            _make_span_factory(),
+            _make_step_resolver(),
+            data_flow=factory.data_flow,
+            check_coordination_latch=None,
+            stop_cause=None,
+        )
         contract = _make_contract()
         token = _make_token(contract=contract)
         output_row = make_row({"value": "out"}, contract=contract)
@@ -660,7 +767,7 @@ class TestTransformExecutor:
             transform,
             token,
             ctx,
-            attempt=0,
+            attempt=FIRST_NODE_ATTEMPT,
         )
 
         assert_stable_hash(result.input_hash, token.row_data.to_dict())
@@ -671,7 +778,14 @@ class TestTransformExecutor:
     def test_updated_token_has_new_row_data(self) -> None:
         """Updated token has row_data from the result, preserving lineage."""
         factory = _make_factory()
-        executor = TransformExecutor(factory.execution, _make_span_factory(), _make_step_resolver(), data_flow=factory.data_flow)
+        executor = TransformExecutor(
+            factory.execution,
+            _make_span_factory(),
+            _make_step_resolver(),
+            data_flow=factory.data_flow,
+            check_coordination_latch=None,
+            stop_cause=None,
+        )
         contract = _make_contract()
         token = _make_token(data={"value": "original"}, contract=contract)
         transform = _make_transform()
@@ -685,7 +799,7 @@ class TestTransformExecutor:
             transform,
             token,
             ctx,
-            attempt=0,
+            attempt=FIRST_NODE_ATTEMPT,
         )
 
         assert updated_token.row_data["value"] == "modified"
@@ -696,7 +810,14 @@ class TestTransformExecutor:
     def test_ctx_state_id_set_for_external_call_recording(self) -> None:
         """ctx.state_id and ctx.node_id are set before transform.process()."""
         factory = _make_factory()
-        executor = TransformExecutor(factory.execution, _make_span_factory(), _make_step_resolver(), data_flow=factory.data_flow)
+        executor = TransformExecutor(
+            factory.execution,
+            _make_span_factory(),
+            _make_step_resolver(),
+            data_flow=factory.data_flow,
+            check_coordination_latch=None,
+            stop_cause=None,
+        )
         contract = _make_contract()
         token = _make_token(contract=contract)
 
@@ -716,7 +837,7 @@ class TestTransformExecutor:
         transform.process = capturing_process
         ctx = make_context()
 
-        executor.execute_transform(transform, token, ctx, attempt=0)
+        executor.execute_transform(transform, token, ctx, attempt=FIRST_NODE_ATTEMPT)
 
         assert captured_state_id == "state_001"
         assert captured_node_id == "node_1"
@@ -724,7 +845,14 @@ class TestTransformExecutor:
     def test_output_schema_validation_rejects_success_row_before_completed(self) -> None:
         """Schema-invalid emitted rows must fail the producing transform node."""
         factory = _make_factory()
-        executor = TransformExecutor(factory.execution, _make_span_factory(), _make_step_resolver(), data_flow=factory.data_flow)
+        executor = TransformExecutor(
+            factory.execution,
+            _make_span_factory(),
+            _make_step_resolver(),
+            data_flow=factory.data_flow,
+            check_coordination_latch=None,
+            stop_cause=None,
+        )
         token = _make_token()
         transform = _make_transform()
 
@@ -742,7 +870,7 @@ class TestTransformExecutor:
         ctx = make_context()
 
         with pytest.raises(PluginContractViolation, match="output validation failed"):
-            executor.execute_transform(transform, token, ctx, attempt=0)
+            executor.execute_transform(transform, token, ctx, attempt=FIRST_NODE_ATTEMPT)
 
         factory.execution.complete_node_state.assert_called_once()
         kwargs = factory.execution.complete_node_state.call_args.kwargs
@@ -758,7 +886,14 @@ class TestTransformExecutor:
     def test_output_schema_validation_rejects_coercible_wrong_runtime_type_before_completed(self) -> None:
         """Transform output validation must reject coercible schema-wrong values before audit completion."""
         factory = _make_factory()
-        executor = TransformExecutor(factory.execution, _make_span_factory(), _make_step_resolver(), data_flow=factory.data_flow)
+        executor = TransformExecutor(
+            factory.execution,
+            _make_span_factory(),
+            _make_step_resolver(),
+            data_flow=factory.data_flow,
+            check_coordination_latch=None,
+            stop_cause=None,
+        )
         token = _make_token()
         transform = _make_transform()
 
@@ -776,7 +911,7 @@ class TestTransformExecutor:
         ctx = make_context()
 
         with pytest.raises(PluginContractViolation, match="output validation failed"):
-            executor.execute_transform(transform, token, ctx, attempt=0)
+            executor.execute_transform(transform, token, ctx, attempt=FIRST_NODE_ATTEMPT)
 
         factory.execution.complete_node_state.assert_called_once()
         kwargs = factory.execution.complete_node_state.call_args.kwargs
@@ -787,7 +922,14 @@ class TestTransformExecutor:
     def test_output_validation_message_and_failed_state_never_carry_the_emitted_value(self) -> None:
         """An emitted row's value stays out of the violation and the FAILED node_state error."""
         factory = _make_factory()
-        executor = TransformExecutor(factory.execution, _make_span_factory(), _make_step_resolver(), data_flow=factory.data_flow)
+        executor = TransformExecutor(
+            factory.execution,
+            _make_span_factory(),
+            _make_step_resolver(),
+            data_flow=factory.data_flow,
+            check_coordination_latch=None,
+            stop_cause=None,
+        )
         token = _make_token()
         transform = _make_transform()
 
@@ -804,7 +946,7 @@ class TestTransformExecutor:
         )
 
         with pytest.raises(PluginContractViolation) as excinfo:
-            executor.execute_transform(transform, token, make_context(), attempt=0)
+            executor.execute_transform(transform, token, make_context(), attempt=FIRST_NODE_ATTEMPT)
 
         message = str(excinfo.value)
         assert message.startswith(f"Transform '{transform.name}' output validation failed for emitted row 0: 1 validation error: count: ")
@@ -820,7 +962,13 @@ class TestTransformExecutor:
         factory = _make_factory()
         edge_ids = {NodeID("node_1"): "divert_edge_1"}
         executor = TransformExecutor(
-            factory.execution, _make_span_factory(), _make_step_resolver(), error_edge_ids=edge_ids, data_flow=factory.data_flow
+            factory.execution,
+            _make_span_factory(),
+            _make_step_resolver(),
+            error_edge_ids=edge_ids,
+            data_flow=factory.data_flow,
+            check_coordination_latch=None,
+            stop_cause=None,
         )
         transform = _make_transform(on_error="quarantine_sink")
         transform.process.return_value = TransformResult.error(
@@ -834,18 +982,26 @@ class TestTransformExecutor:
             transform,
             token,
             ctx,
-            attempt=0,
+            attempt=FIRST_NODE_ATTEMPT,
         )
 
         assert result.status == "error"
         assert error_sink == "quarantine_sink"
+        assert result.pending_decision == PendingDecisionRef(PendingDecisionKind.TRANSFORM_ERROR, "error_001", "state_001")
         # Token is unchanged on error
         assert updated_token is token
 
     def test_error_result_with_on_error_discard_returns_discard(self) -> None:
         """Error result with on_error='discard' returns 'discard'."""
         factory = _make_factory()
-        executor = TransformExecutor(factory.execution, _make_span_factory(), _make_step_resolver(), data_flow=factory.data_flow)
+        executor = TransformExecutor(
+            factory.execution,
+            _make_span_factory(),
+            _make_step_resolver(),
+            data_flow=factory.data_flow,
+            check_coordination_latch=None,
+            stop_cause=None,
+        )
         transform = _make_transform(on_error="discard")
         transform.process.return_value = TransformResult.error(
             reason={"reason": "test_error"},
@@ -858,7 +1014,7 @@ class TestTransformExecutor:
             transform,
             token,
             ctx,
-            attempt=0,
+            attempt=FIRST_NODE_ATTEMPT,
         )
 
         assert error_sink == "discard"
@@ -866,7 +1022,14 @@ class TestTransformExecutor:
     def test_error_path_records_failed_state(self) -> None:
         """Error result records FAILED node_state."""
         factory = _make_factory()
-        executor = TransformExecutor(factory.execution, _make_span_factory(), _make_step_resolver(), data_flow=factory.data_flow)
+        executor = TransformExecutor(
+            factory.execution,
+            _make_span_factory(),
+            _make_step_resolver(),
+            data_flow=factory.data_flow,
+            check_coordination_latch=None,
+            stop_cause=None,
+        )
         transform = _make_transform(on_error="discard")
         transform.process.return_value = TransformResult.error(
             reason={"reason": "test_error"},
@@ -875,7 +1038,7 @@ class TestTransformExecutor:
         ctx = make_context()
         ctx.landscape = factory.execution
 
-        executor.execute_transform(transform, token, ctx, attempt=0)
+        executor.execute_transform(transform, token, ctx, attempt=FIRST_NODE_ATTEMPT)
 
         factory.execution.complete_node_state.assert_called_once()
         kwargs = factory.execution.complete_node_state.call_args[1]
@@ -884,7 +1047,14 @@ class TestTransformExecutor:
     def test_error_path_records_transform_error(self) -> None:
         """Error result calls ctx.record_transform_error."""
         factory = _make_factory()
-        executor = TransformExecutor(factory.execution, _make_span_factory(), _make_step_resolver(), data_flow=factory.data_flow)
+        executor = TransformExecutor(
+            factory.execution,
+            _make_span_factory(),
+            _make_step_resolver(),
+            data_flow=factory.data_flow,
+            check_coordination_latch=None,
+            stop_cause=None,
+        )
         transform = _make_transform(on_error="discard")
         transform.process.return_value = TransformResult.error(
             reason={"reason": "test_error"},
@@ -893,7 +1063,7 @@ class TestTransformExecutor:
         ctx = make_context()
         ctx.record_transform_error = _CallRecorder()  # type: ignore[method-assign]
 
-        executor.execute_transform(transform, token, ctx, attempt=0)
+        executor.execute_transform(transform, token, ctx, attempt=FIRST_NODE_ATTEMPT)
 
         ctx.record_transform_error.assert_called_once()
 
@@ -902,7 +1072,13 @@ class TestTransformExecutor:
         factory = _make_factory()
         edge_ids = {NodeID("node_1"): "divert_edge_1"}
         executor = TransformExecutor(
-            factory.execution, _make_span_factory(), _make_step_resolver(), error_edge_ids=edge_ids, data_flow=factory.data_flow
+            factory.execution,
+            _make_span_factory(),
+            _make_step_resolver(),
+            error_edge_ids=edge_ids,
+            data_flow=factory.data_flow,
+            check_coordination_latch=None,
+            stop_cause=None,
         )
         transform = _make_transform(on_error="quarantine_sink")
         transform.process.return_value = TransformResult.error(
@@ -912,7 +1088,7 @@ class TestTransformExecutor:
         ctx = make_context()
         ctx.landscape = factory.execution
 
-        executor.execute_transform(transform, token, ctx, attempt=0)
+        executor.execute_transform(transform, token, ctx, attempt=FIRST_NODE_ATTEMPT)
 
         factory.execution.record_routing_event.assert_called_once()
         kwargs = factory.execution.record_routing_event.call_args[1]
@@ -923,7 +1099,14 @@ class TestTransformExecutor:
         """Non-discard error without DIVERT edge raises OrchestrationInvariantError."""
         factory = _make_factory()
         # No error_edge_ids registered
-        executor = TransformExecutor(factory.execution, _make_span_factory(), _make_step_resolver(), data_flow=factory.data_flow)
+        executor = TransformExecutor(
+            factory.execution,
+            _make_span_factory(),
+            _make_step_resolver(),
+            data_flow=factory.data_flow,
+            check_coordination_latch=None,
+            stop_cause=None,
+        )
         transform = _make_transform(on_error="quarantine_sink")
         transform.process.return_value = TransformResult.error(
             reason={"reason": "test_error"},
@@ -933,7 +1116,7 @@ class TestTransformExecutor:
         ctx.landscape = factory.execution
 
         with pytest.raises(OrchestrationInvariantError, match="DIVERT edge"):
-            executor.execute_transform(transform, token, ctx, attempt=0)
+            executor.execute_transform(transform, token, ctx, attempt=FIRST_NODE_ATTEMPT)
 
     def test_error_path_records_audit_before_terminal_completion(self) -> None:
         """transform_error + DIVERT routing_event persist BEFORE the FAILED
@@ -942,7 +1125,13 @@ class TestTransformExecutor:
         factory = _make_factory()
         edge_ids = {NodeID("node_1"): "divert_edge_1"}
         executor = TransformExecutor(
-            factory.execution, _make_span_factory(), _make_step_resolver(), error_edge_ids=edge_ids, data_flow=factory.data_flow
+            factory.execution,
+            _make_span_factory(),
+            _make_step_resolver(),
+            error_edge_ids=edge_ids,
+            data_flow=factory.data_flow,
+            check_coordination_latch=None,
+            stop_cause=None,
         )
         transform = _make_transform(on_error="quarantine_sink")
         transform.process.return_value = TransformResult.error(
@@ -953,11 +1142,16 @@ class TestTransformExecutor:
         ctx.landscape = factory.execution
 
         order: list[str] = []
-        ctx.record_transform_error = lambda **kwargs: order.append("transform_error")  # type: ignore[method-assign]
+
+        def record_error(**kwargs: object) -> str:
+            order.append("transform_error")
+            return "error_001"
+
+        factory.execution.record_transform_error.side_effect = record_error
         factory.execution.record_routing_event.side_effect = lambda **kwargs: order.append("routing_event")
         factory.execution.complete_node_state.side_effect = lambda **kwargs: order.append("complete_node_state")
 
-        executor.execute_transform(transform, token, ctx, attempt=0)
+        executor.execute_transform(transform, token, ctx, attempt=FIRST_NODE_ATTEMPT)
 
         assert order == ["transform_error", "routing_event", "complete_node_state"], (
             f"audit side-effects must precede terminal completion, got: {order}"
@@ -970,7 +1164,14 @@ class TestTransformExecutor:
         from elspeth.core.landscape.errors import LandscapeRecordError
 
         factory = _make_factory()
-        executor = TransformExecutor(factory.execution, _make_span_factory(), _make_step_resolver(), data_flow=factory.data_flow)
+        executor = TransformExecutor(
+            factory.execution,
+            _make_span_factory(),
+            _make_step_resolver(),
+            data_flow=factory.data_flow,
+            check_coordination_latch=None,
+            stop_cause=None,
+        )
         transform = _make_transform(on_error="discard")
         transform.process.return_value = TransformResult.error(
             reason={"reason": "test_error"},
@@ -984,7 +1185,7 @@ class TestTransformExecutor:
         ctx.record_transform_error = _boom  # type: ignore[method-assign]
 
         with pytest.raises(LandscapeRecordError):
-            executor.execute_transform(transform, token, ctx, attempt=0)
+            executor.execute_transform(transform, token, ctx, attempt=FIRST_NODE_ATTEMPT)
 
         factory.execution.complete_node_state.assert_called_once()
         kwargs = factory.execution.complete_node_state.call_args[1]
@@ -996,14 +1197,21 @@ class TestTransformExecutor:
     def test_exception_from_process_records_failed_and_reraises(self) -> None:
         """Exception from transform.process() records FAILED and re-raises."""
         factory = _make_factory()
-        executor = TransformExecutor(factory.execution, _make_span_factory(), _make_step_resolver(), data_flow=factory.data_flow)
+        executor = TransformExecutor(
+            factory.execution,
+            _make_span_factory(),
+            _make_step_resolver(),
+            data_flow=factory.data_flow,
+            check_coordination_latch=None,
+            stop_cause=None,
+        )
         transform = _make_transform()
         transform.process.side_effect = ValueError("plugin bug")
         token = _make_token()
         ctx = make_context()
 
         with pytest.raises(ValueError, match="plugin bug"):
-            executor.execute_transform(transform, token, ctx, attempt=0)
+            executor.execute_transform(transform, token, ctx, attempt=FIRST_NODE_ATTEMPT)
 
         factory.execution.complete_node_state.assert_called_once()
         kwargs = factory.execution.complete_node_state.call_args[1]
@@ -1013,7 +1221,14 @@ class TestTransformExecutor:
     def test_exception_from_process_scrubs_secret_message_in_failed_state(self) -> None:
         """Secret-bearing plugin exception text must not be persisted in audit errors."""
         factory = _make_factory()
-        executor = TransformExecutor(factory.execution, _make_span_factory(), _make_step_resolver(), data_flow=factory.data_flow)
+        executor = TransformExecutor(
+            factory.execution,
+            _make_span_factory(),
+            _make_step_resolver(),
+            data_flow=factory.data_flow,
+            check_coordination_latch=None,
+            stop_cause=None,
+        )
         transform = _make_transform()
         secret = "sk-" + ("a" * 32)
         transform.process.side_effect = RuntimeError(f"Authorization: Bearer {secret}")
@@ -1021,7 +1236,7 @@ class TestTransformExecutor:
         ctx = make_context()
 
         with pytest.raises(RuntimeError) as exc_info:
-            executor.execute_transform(transform, token, ctx, attempt=0)
+            executor.execute_transform(transform, token, ctx, attempt=FIRST_NODE_ATTEMPT)
 
         assert secret in str(exc_info.value)
         factory.execution.complete_node_state.assert_called_once()
@@ -1034,14 +1249,21 @@ class TestTransformExecutor:
     def test_exception_path_captures_duration(self) -> None:
         """Duration is captured even when exception is raised."""
         factory = _make_factory()
-        executor = TransformExecutor(factory.execution, _make_span_factory(), _make_step_resolver(), data_flow=factory.data_flow)
+        executor = TransformExecutor(
+            factory.execution,
+            _make_span_factory(),
+            _make_step_resolver(),
+            data_flow=factory.data_flow,
+            check_coordination_latch=None,
+            stop_cause=None,
+        )
         transform = _make_transform()
         transform.process.side_effect = RuntimeError("crash")
         token = _make_token()
         ctx = make_context()
 
         with pytest.raises(RuntimeError):
-            executor.execute_transform(transform, token, ctx, attempt=0)
+            executor.execute_transform(transform, token, ctx, attempt=FIRST_NODE_ATTEMPT)
 
         kwargs = factory.execution.complete_node_state.call_args[1]
         assert kwargs["duration_ms"] >= 0
@@ -1055,7 +1277,14 @@ class TestTransformExecutor:
         so recording a DIVERT event would misrepresent the audit trail.
         """
         factory = _make_factory()
-        executor = TransformExecutor(factory.execution, _make_span_factory(), _make_step_resolver(), data_flow=factory.data_flow)
+        executor = TransformExecutor(
+            factory.execution,
+            _make_span_factory(),
+            _make_step_resolver(),
+            data_flow=factory.data_flow,
+            check_coordination_latch=None,
+            stop_cause=None,
+        )
         transform = _make_transform(on_error="discard")
         transform.process.return_value = TransformResult.error(
             reason={"reason": "test_error"},
@@ -1064,14 +1293,21 @@ class TestTransformExecutor:
         ctx = make_context()
         ctx.landscape = factory.execution
 
-        executor.execute_transform(transform, token, ctx, attempt=0)
+        executor.execute_transform(transform, token, ctx, attempt=FIRST_NODE_ATTEMPT)
 
         factory.execution.record_routing_event.assert_not_called()
 
     def test_error_reason_propagated_to_node_state_error_field(self) -> None:
         """TransformResult.error() reason dict stored as node_state error."""
         factory = _make_factory()
-        executor = TransformExecutor(factory.execution, _make_span_factory(), _make_step_resolver(), data_flow=factory.data_flow)
+        executor = TransformExecutor(
+            factory.execution,
+            _make_span_factory(),
+            _make_step_resolver(),
+            data_flow=factory.data_flow,
+            check_coordination_latch=None,
+            stop_cause=None,
+        )
         transform = _make_transform(on_error="discard")
         error_reason: TransformErrorReason = {"reason": "content_filtered", "provider": "azure", "code": "CF-01"}  # type: ignore[typeddict-unknown-key]
         transform.process.return_value = TransformResult.error(reason=error_reason)
@@ -1079,7 +1315,7 @@ class TestTransformExecutor:
         ctx = make_context()
         ctx.landscape = factory.execution
 
-        executor.execute_transform(transform, token, ctx, attempt=0)
+        executor.execute_transform(transform, token, ctx, attempt=FIRST_NODE_ATTEMPT)
 
         kwargs = factory.execution.complete_node_state.call_args[1]
         assert kwargs["error"] == error_reason
@@ -1094,20 +1330,26 @@ class TestTransformExecutor:
         factory = _make_factory()
         edge_ids = {NodeID("node_1"): "divert_edge_1"}
         executor = TransformExecutor(
-            factory.execution, _make_span_factory(), _make_step_resolver(), error_edge_ids=edge_ids, data_flow=factory.data_flow
+            factory.execution,
+            _make_span_factory(),
+            _make_step_resolver(),
+            error_edge_ids=edge_ids,
+            data_flow=factory.data_flow,
+            check_coordination_latch=None,
+            stop_cause=None,
         )
         transform = _make_transform(on_error="error_sink")
         transform.process.return_value = TransformResult.error(
             reason={"reason": "api_error"},
         )
         token = _make_token()
-        ctx = make_context()
-        ctx.record_transform_error = _CallRecorder()  # type: ignore[method-assign]
+        ctx = make_context(token=token)
+        ctx.landscape = factory.execution
 
-        executor.execute_transform(transform, token, ctx, attempt=0)
+        executor.execute_transform(transform, token, ctx, attempt=FIRST_NODE_ATTEMPT)
 
         # Both must be recorded
-        ctx.record_transform_error.assert_called_once()
+        factory.execution.record_transform_error.assert_called_once()
         factory.execution.record_routing_event.assert_called_once()
         assert factory.execution.record_routing_event.call_args[1]["mode"] == RoutingMode.DIVERT
 
@@ -1125,7 +1367,14 @@ class TestTransformExecutor:
         the routing path, not here.
         """
         factory = _make_factory()
-        executor = TransformExecutor(factory.execution, _make_span_factory(), _make_step_resolver(), data_flow=factory.data_flow)
+        executor = TransformExecutor(
+            factory.execution,
+            _make_span_factory(),
+            _make_step_resolver(),
+            data_flow=factory.data_flow,
+            check_coordination_latch=None,
+            stop_cause=None,
+        )
         # passes_through_input=True models the enricher class truthfully (the
         # real llm transform passes input through): the collision gate is
         # capability-keyed — it arms only for a transform whose write path
@@ -1139,7 +1388,7 @@ class TestTransformExecutor:
         ctx = make_context()
 
         with pytest.raises(PluginContractViolation, match="would overwrite existing input fields"):
-            executor.execute_transform(transform, token, ctx, attempt=0)
+            executor.execute_transform(transform, token, ctx, attempt=FIRST_NODE_ATTEMPT)
 
         transform.process.assert_not_called()
         factory.data_flow.record_token_outcome.assert_not_called()
@@ -1156,7 +1405,14 @@ class TestTransformExecutor:
         a select_only field_mapper).
         """
         factory = _make_factory()
-        executor = TransformExecutor(factory.execution, _make_span_factory(), _make_step_resolver(), data_flow=factory.data_flow)
+        executor = TransformExecutor(
+            factory.execution,
+            _make_span_factory(),
+            _make_step_resolver(),
+            data_flow=factory.data_flow,
+            check_coordination_latch=None,
+            stop_cause=None,
+        )
         contract = SchemaContract(
             mode="OBSERVED",
             fields=(
@@ -1177,7 +1433,7 @@ class TestTransformExecutor:
         token = _make_token(data={"value": "test", "llm_response": "pre-existing"}, token_id="tok_fresh_row", contract=contract)
         ctx = make_context()
 
-        result, _updated_token, error_sink = executor.execute_transform(transform, token, ctx, attempt=0)
+        result, _updated_token, error_sink = executor.execute_transform(transform, token, ctx, attempt=FIRST_NODE_ATTEMPT)
 
         assert result.status == "success"
         assert error_sink is None
@@ -1194,7 +1450,14 @@ class TestTransformExecutor:
         pin kills that mutation.
         """
         factory = _make_factory()
-        executor = TransformExecutor(factory.execution, _make_span_factory(), _make_step_resolver(), data_flow=factory.data_flow)
+        executor = TransformExecutor(
+            factory.execution,
+            _make_span_factory(),
+            _make_step_resolver(),
+            data_flow=factory.data_flow,
+            check_coordination_latch=None,
+            stop_cause=None,
+        )
         transform = _make_transform(
             declared_output_fields=frozenset({"item"}),
             passes_through_input=False,
@@ -1204,7 +1467,7 @@ class TestTransformExecutor:
         ctx = make_context()
 
         with pytest.raises(PluginContractViolation, match="would overwrite existing input fields"):
-            executor.execute_transform(transform, token, ctx, attempt=0)
+            executor.execute_transform(transform, token, ctx, attempt=FIRST_NODE_ATTEMPT)
 
         transform.process.assert_not_called()
 
@@ -1228,6 +1491,8 @@ class TestTransformExecutor:
             _make_step_resolver(),
             data_flow=factory.data_flow,
             declared_input_proof={"fm_select_only": frozenset({"a"})},
+            check_coordination_latch=None,
+            stop_cause=None,
         )
         transform = FieldMapper(
             {
@@ -1250,7 +1515,7 @@ class TestTransformExecutor:
         ctx = make_context()
         transform.on_start(ctx)
 
-        result, updated_token, error_sink = executor.execute_transform(transform, token, ctx, attempt=0)
+        result, updated_token, error_sink = executor.execute_transform(transform, token, ctx, attempt=FIRST_NODE_ATTEMPT)
 
         assert result.status == "success"
         assert error_sink is None
@@ -1271,7 +1536,14 @@ class TestTransformExecutor:
         from elspeth.plugins.transforms.field_mapper import FieldMapper
 
         factory = _make_factory()
-        executor = TransformExecutor(factory.execution, _make_span_factory(), _make_step_resolver(), data_flow=factory.data_flow)
+        executor = TransformExecutor(
+            factory.execution,
+            _make_span_factory(),
+            _make_step_resolver(),
+            data_flow=factory.data_flow,
+            check_coordination_latch=None,
+            stop_cause=None,
+        )
         transform = FieldMapper(
             {
                 "mapping": {"a": "c"},
@@ -1293,7 +1565,7 @@ class TestTransformExecutor:
         transform.on_start(ctx)
 
         with pytest.raises(PluginContractViolation, match="would overwrite existing input fields"):
-            executor.execute_transform(transform, token, ctx, attempt=0)
+            executor.execute_transform(transform, token, ctx, attempt=FIRST_NODE_ATTEMPT)
 
     def test_open_branch_field_mapper_required_fields_rename_also_collides(self) -> None:
         """Third declaration channel (adversarial review of a7c783423): required_fields.
@@ -1307,7 +1579,14 @@ class TestTransformExecutor:
         from elspeth.plugins.transforms.field_mapper import FieldMapper
 
         factory = _make_factory()
-        executor = TransformExecutor(factory.execution, _make_span_factory(), _make_step_resolver(), data_flow=factory.data_flow)
+        executor = TransformExecutor(
+            factory.execution,
+            _make_span_factory(),
+            _make_step_resolver(),
+            data_flow=factory.data_flow,
+            check_coordination_latch=None,
+            stop_cause=None,
+        )
         transform = FieldMapper(
             {
                 "mapping": {"email": "username"},
@@ -1329,7 +1608,7 @@ class TestTransformExecutor:
         transform.on_start(ctx)
 
         with pytest.raises(PluginContractViolation, match="would overwrite existing input fields"):
-            executor.execute_transform(transform, token, ctx, attempt=0)
+            executor.execute_transform(transform, token, ctx, attempt=FIRST_NODE_ATTEMPT)
 
     def test_open_branch_field_mapper_guaranteed_rename_still_collides(self) -> None:
         """Control: the explicit-``guaranteed_fields`` channel keeps its true positive.
@@ -1341,7 +1620,14 @@ class TestTransformExecutor:
         from elspeth.plugins.transforms.field_mapper import FieldMapper
 
         factory = _make_factory()
-        executor = TransformExecutor(factory.execution, _make_span_factory(), _make_step_resolver(), data_flow=factory.data_flow)
+        executor = TransformExecutor(
+            factory.execution,
+            _make_span_factory(),
+            _make_step_resolver(),
+            data_flow=factory.data_flow,
+            check_coordination_latch=None,
+            stop_cause=None,
+        )
         transform = FieldMapper(
             {
                 "mapping": {"a": "c"},
@@ -1363,7 +1649,7 @@ class TestTransformExecutor:
         transform.on_start(ctx)
 
         with pytest.raises(PluginContractViolation, match="would overwrite existing input fields"):
-            executor.execute_transform(transform, token, ctx, attempt=0)
+            executor.execute_transform(transform, token, ctx, attempt=FIRST_NODE_ATTEMPT)
 
     def test_open_branch_unresolved_original_header_collision_still_raises(self) -> None:
         """Removal-name abstention must not disarm the independent write gate.
@@ -1377,7 +1663,14 @@ class TestTransformExecutor:
         from elspeth.plugins.transforms.field_mapper import FieldMapper
 
         factory = _make_factory()
-        executor = TransformExecutor(factory.execution, _make_span_factory(), _make_step_resolver(), data_flow=factory.data_flow)
+        executor = TransformExecutor(
+            factory.execution,
+            _make_span_factory(),
+            _make_step_resolver(),
+            data_flow=factory.data_flow,
+            check_coordination_latch=None,
+            stop_cause=None,
+        )
         transform = FieldMapper(
             {
                 "mapping": {"Name": "full_name"},
@@ -1405,7 +1698,7 @@ class TestTransformExecutor:
 
         assert transform.forwards_input_fields is False
         with pytest.raises(PluginContractViolation, match="would overwrite existing input fields"):
-            executor.execute_transform(transform, token, ctx, attempt=0)
+            executor.execute_transform(transform, token, ctx, attempt=FIRST_NODE_ATTEMPT)
 
     def test_field_mapper_mapping_source_is_dispatched_as_a_required_input(self) -> None:
         """The executor enforces d4's derived source before process(); an unproven miss routes."""
@@ -1418,6 +1711,8 @@ class TestTransformExecutor:
             _make_step_resolver(),
             data_flow=factory.data_flow,
             declared_input_proof={"fm_required_source": frozenset()},
+            check_coordination_latch=None,
+            stop_cause=None,
         )
         transform = FieldMapper(
             {
@@ -1459,7 +1754,7 @@ class TestTransformExecutor:
                     contract=missing_contract,
                 ),
                 ctx,
-                attempt=0,
+                attempt=FIRST_NODE_ATTEMPT,
             )
 
         result, updated_token, error_sink = executor.execute_transform(
@@ -1470,7 +1765,7 @@ class TestTransformExecutor:
                 contract=present_contract,
             ),
             ctx,
-            attempt=0,
+            attempt=FIRST_NODE_ATTEMPT,
         )
 
         assert result.status == "success"
@@ -1484,7 +1779,14 @@ class TestTransformExecutor:
         declared_output_fields = frozenset(). The executor skips the check entirely.
         """
         factory = _make_factory()
-        executor = TransformExecutor(factory.execution, _make_span_factory(), _make_step_resolver(), data_flow=factory.data_flow)
+        executor = TransformExecutor(
+            factory.execution,
+            _make_span_factory(),
+            _make_step_resolver(),
+            data_flow=factory.data_flow,
+            check_coordination_latch=None,
+            stop_cause=None,
+        )
         contract = _make_contract()
         transform = _make_transform(declared_output_fields=frozenset())
         transform.process.return_value = TransformResult.success(
@@ -1494,7 +1796,7 @@ class TestTransformExecutor:
         token = _make_token(contract=contract)
         ctx = make_context()
 
-        result, updated_token, _error_sink = executor.execute_transform(transform, token, ctx, attempt=0)
+        result, updated_token, _error_sink = executor.execute_transform(transform, token, ctx, attempt=FIRST_NODE_ATTEMPT)
 
         assert result.status == "success"
         assert updated_token.row_data["value"] == "processed"
@@ -1506,7 +1808,14 @@ class TestTransformExecutor:
         are never made when we already know the output will collide with the input.
         """
         factory = _make_factory()
-        executor = TransformExecutor(factory.execution, _make_span_factory(), _make_step_resolver(), data_flow=factory.data_flow)
+        executor = TransformExecutor(
+            factory.execution,
+            _make_span_factory(),
+            _make_step_resolver(),
+            data_flow=factory.data_flow,
+            check_coordination_latch=None,
+            stop_cause=None,
+        )
         transform = _make_transform(
             declared_output_fields=frozenset({"value"}),
             passes_through_input=True,
@@ -1515,7 +1824,7 @@ class TestTransformExecutor:
         ctx = make_context()
 
         with pytest.raises(PluginContractViolation):
-            executor.execute_transform(transform, token, ctx, attempt=0)
+            executor.execute_transform(transform, token, ctx, attempt=FIRST_NODE_ATTEMPT)
 
         # process() must NOT have been called
         transform.process.assert_not_called()
@@ -1523,7 +1832,14 @@ class TestTransformExecutor:
     def test_no_collision_when_declared_fields_disjoint_from_input(self) -> None:
         """No collision raised when declared output fields don't overlap with input."""
         factory = _make_factory()
-        executor = TransformExecutor(factory.execution, _make_span_factory(), _make_step_resolver(), data_flow=factory.data_flow)
+        executor = TransformExecutor(
+            factory.execution,
+            _make_span_factory(),
+            _make_step_resolver(),
+            data_flow=factory.data_flow,
+            check_coordination_latch=None,
+            stop_cause=None,
+        )
         output_contract = SchemaContract(
             mode="FLEXIBLE",
             fields=(
@@ -1546,7 +1862,7 @@ class TestTransformExecutor:
         token = _make_token(contract=_make_contract())
         ctx = make_context()
 
-        result, _, _ = executor.execute_transform(transform, token, ctx, attempt=0)
+        result, _, _ = executor.execute_transform(transform, token, ctx, attempt=FIRST_NODE_ATTEMPT)
 
         assert result.status == "success"
         transform.process.assert_called_once()
@@ -1556,7 +1872,14 @@ class TestTransformExecutor:
     def test_passes_pipeline_row_to_plugin(self) -> None:
         """TransformExecutor should pass PipelineRow (not dict) to transform.process()."""
         factory = _make_factory()
-        executor = TransformExecutor(factory.execution, _make_span_factory(), _make_step_resolver(), data_flow=factory.data_flow)
+        executor = TransformExecutor(
+            factory.execution,
+            _make_span_factory(),
+            _make_step_resolver(),
+            data_flow=factory.data_flow,
+            check_coordination_latch=None,
+            stop_cause=None,
+        )
         contract = _make_contract()
         transform = _make_transform()
         transform.process.return_value = TransformResult.success(
@@ -1566,7 +1889,7 @@ class TestTransformExecutor:
         token = _make_token(contract=contract)
         ctx = make_context()
 
-        executor.execute_transform(transform, token, ctx, attempt=0)
+        executor.execute_transform(transform, token, ctx, attempt=FIRST_NODE_ATTEMPT)
 
         transform.process.assert_called_once()
         passed_row = transform.process.call_args[0][0]
@@ -1576,7 +1899,14 @@ class TestTransformExecutor:
     def test_extracts_dict_for_landscape_recording(self) -> None:
         """Landscape recording should receive plain dict, not PipelineRow."""
         factory = _make_factory()
-        executor = TransformExecutor(factory.execution, _make_span_factory(), _make_step_resolver(), data_flow=factory.data_flow)
+        executor = TransformExecutor(
+            factory.execution,
+            _make_span_factory(),
+            _make_step_resolver(),
+            data_flow=factory.data_flow,
+            check_coordination_latch=None,
+            stop_cause=None,
+        )
         contract = _make_contract()
         transform = _make_transform()
         transform.process.return_value = TransformResult.success(
@@ -1586,7 +1916,7 @@ class TestTransformExecutor:
         token = _make_token(contract=contract)
         ctx = make_context()
 
-        executor.execute_transform(transform, token, ctx, attempt=0)
+        executor.execute_transform(transform, token, ctx, attempt=FIRST_NODE_ATTEMPT)
 
         factory.execution.begin_node_state.assert_called_once()
         input_data = factory.execution.begin_node_state.call_args[1]["input_data"]
@@ -1597,7 +1927,14 @@ class TestTransformExecutor:
     def test_sets_ctx_contract_from_token(self) -> None:
         """TransformExecutor should set ctx.contract from token.row_data.contract."""
         factory = _make_factory()
-        executor = TransformExecutor(factory.execution, _make_span_factory(), _make_step_resolver(), data_flow=factory.data_flow)
+        executor = TransformExecutor(
+            factory.execution,
+            _make_span_factory(),
+            _make_step_resolver(),
+            data_flow=factory.data_flow,
+            check_coordination_latch=None,
+            stop_cause=None,
+        )
         contract = _make_contract()
 
         captured_contract = None
@@ -1616,14 +1953,22 @@ class TestTransformExecutor:
         ctx = make_context()
         assert ctx.contract is None
 
-        executor.execute_transform(transform, token, ctx, attempt=0)
+        executor.execute_transform(transform, token, ctx, attempt=FIRST_NODE_ATTEMPT)
 
         assert captured_contract is contract
 
-    def test_restores_ctx_execution_metadata_after_success(self) -> None:
+    @pytest.mark.parametrize(("outer_state", "outer_operation"), [("previous_state", None), (None, "source_load")])
+    def test_restores_ctx_execution_metadata_after_success(self, outer_state: str | None, outer_operation: str | None) -> None:
         """Per-token execution metadata must not leak after a successful transform."""
         factory = _make_factory()
-        executor = TransformExecutor(factory.execution, _make_span_factory(), _make_step_resolver(), data_flow=factory.data_flow)
+        executor = TransformExecutor(
+            factory.execution,
+            _make_span_factory(),
+            _make_step_resolver(),
+            data_flow=factory.data_flow,
+            check_coordination_latch=None,
+            stop_cause=None,
+        )
         previous_contract = _make_output_contract()
         previous_token = _make_token(data={"value": "previous"}, token_id="tok_previous", contract=previous_contract)
         input_contract = _make_contract()
@@ -1632,6 +1977,7 @@ class TestTransformExecutor:
 
         def capture_ctx(row_data: Any, call_ctx: Any) -> TransformResult:
             seen["state_id"] = call_ctx.state_id
+            seen["operation_id"] = call_ctx.operation_id
             seen["node_id"] = call_ctx.node_id
             seen["contract"] = call_ctx.contract
             seen["token"] = call_ctx.token
@@ -1643,18 +1989,21 @@ class TestTransformExecutor:
         transform = _make_transform()
         transform.process = capture_ctx
         ctx = make_context()
-        ctx.state_id = "previous_state"
+        ctx.state_id = outer_state
+        ctx.operation_id = outer_operation
         ctx.node_id = "previous_node"
         ctx.contract = previous_contract
         ctx.token = previous_token
 
-        executor.execute_transform(transform, token, ctx, attempt=0)
+        executor.execute_transform(transform, token, ctx, attempt=FIRST_NODE_ATTEMPT)
 
         assert seen["state_id"] == "state_001"
+        assert seen["operation_id"] is None
         assert seen["node_id"] == "node_1"
         assert seen["contract"] is input_contract
         assert seen["token"] is token
-        assert ctx.state_id == "previous_state"
+        assert ctx.state_id == outer_state
+        assert ctx.operation_id == outer_operation
         assert ctx.node_id == "previous_node"
         assert ctx.contract is previous_contract
         assert ctx.token is previous_token
@@ -1662,7 +2011,14 @@ class TestTransformExecutor:
     def test_restores_ctx_execution_metadata_after_error_result(self) -> None:
         """Per-token execution metadata must not leak after TransformResult.error."""
         factory = _make_factory()
-        executor = TransformExecutor(factory.execution, _make_span_factory(), _make_step_resolver(), data_flow=factory.data_flow)
+        executor = TransformExecutor(
+            factory.execution,
+            _make_span_factory(),
+            _make_step_resolver(),
+            data_flow=factory.data_flow,
+            check_coordination_latch=None,
+            stop_cause=None,
+        )
         previous_contract = _make_output_contract()
         previous_token = _make_token(data={"value": "previous"}, token_id="tok_previous", contract=previous_contract)
         input_contract = _make_contract()
@@ -1676,7 +2032,7 @@ class TestTransformExecutor:
         ctx.contract = previous_contract
         ctx.token = previous_token
 
-        executor.execute_transform(transform, token, ctx, attempt=0)
+        executor.execute_transform(transform, token, ctx, attempt=FIRST_NODE_ATTEMPT)
 
         assert ctx.state_id == "previous_state"
         assert ctx.node_id == "previous_node"
@@ -1686,7 +2042,14 @@ class TestTransformExecutor:
     def test_restores_ctx_execution_metadata_after_exception(self) -> None:
         """Per-token execution metadata must not leak when transform.process crashes."""
         factory = _make_factory()
-        executor = TransformExecutor(factory.execution, _make_span_factory(), _make_step_resolver(), data_flow=factory.data_flow)
+        executor = TransformExecutor(
+            factory.execution,
+            _make_span_factory(),
+            _make_step_resolver(),
+            data_flow=factory.data_flow,
+            check_coordination_latch=None,
+            stop_cause=None,
+        )
         previous_contract = _make_output_contract()
         previous_token = _make_token(data={"value": "previous"}, token_id="tok_previous", contract=previous_contract)
         input_contract = _make_contract()
@@ -1708,7 +2071,7 @@ class TestTransformExecutor:
         ctx.token = previous_token
 
         with pytest.raises(RuntimeError, match="plugin crash"):
-            executor.execute_transform(transform, token, ctx, attempt=0)
+            executor.execute_transform(transform, token, ctx, attempt=FIRST_NODE_ATTEMPT)
 
         assert ctx.state_id == "previous_state"
         assert ctx.node_id == "previous_node"
@@ -1724,7 +2087,14 @@ class TestTransformExecutor:
         that actually failed.
         """
         factory = _make_factory()
-        executor = TransformExecutor(factory.execution, _make_span_factory(), _make_step_resolver(), data_flow=factory.data_flow)
+        executor = TransformExecutor(
+            factory.execution,
+            _make_span_factory(),
+            _make_step_resolver(),
+            data_flow=factory.data_flow,
+            check_coordination_latch=None,
+            stop_cause=None,
+        )
         token = _make_token(contract=_make_contract())
 
         def crash(row_data: Any, call_ctx: Any) -> TransformResult:
@@ -1735,7 +2105,7 @@ class TestTransformExecutor:
         ctx = make_context()
 
         with pytest.raises(ConnectionError) as exc_info:
-            executor.execute_transform(transform, token, ctx, attempt=0)
+            executor.execute_transform(transform, token, ctx, attempt=FIRST_NODE_ATTEMPT)
 
         assert stamped_node_state_id(exc_info.value) == "state_001"
 
@@ -1747,10 +2117,38 @@ class TestTransformExecutor:
 
         assert stamped_node_state_id(_ForgedStampedException("boom")) is None
 
+    def test_plugin_contract_violation_keeps_structured_failure_evidence(self) -> None:
+        factory = _make_factory()
+        executor = TransformExecutor(
+            factory.execution,
+            _make_span_factory(),
+            _make_step_resolver(),
+            data_flow=factory.data_flow,
+            check_coordination_latch=None,
+            stop_cause=None,
+        )
+        transform = _make_transform()
+        violation = PluginContractViolation("plugin rejected row")
+        transform.process.side_effect = violation
+
+        with pytest.raises(PluginContractViolation) as caught:
+            executor.execute_transform(transform, _make_token(), make_context(), attempt=FIRST_NODE_ATTEMPT)
+
+        assert caught.value is violation
+        failure = _single_complete_node_state_kwargs(factory, status=NodeStateStatus.FAILED)["error"]
+        assert failure.context == violation.to_audit_dict()
+
     def test_creates_pipeline_row_from_result(self) -> None:
         """Updated token should have PipelineRow with output contract."""
         factory = _make_factory()
-        executor = TransformExecutor(factory.execution, _make_span_factory(), _make_step_resolver(), data_flow=factory.data_flow)
+        executor = TransformExecutor(
+            factory.execution,
+            _make_span_factory(),
+            _make_step_resolver(),
+            data_flow=factory.data_flow,
+            check_coordination_latch=None,
+            stop_cause=None,
+        )
         input_contract = _make_contract()
         output_contract = SchemaContract(
             fields=(
@@ -1768,7 +2166,7 @@ class TestTransformExecutor:
         token = _make_token(contract=input_contract)
         ctx = make_context()
 
-        _result, updated_token, _error_sink = executor.execute_transform(transform, token, ctx, attempt=0)
+        _result, updated_token, _error_sink = executor.execute_transform(transform, token, ctx, attempt=FIRST_NODE_ATTEMPT)
 
         assert isinstance(updated_token.row_data, PipelineRow)
         assert updated_token.row_data["value"] == "processed"
@@ -1778,7 +2176,14 @@ class TestTransformExecutor:
     def test_error_preserves_original_token(self) -> None:
         """When transform returns error, token should be unchanged."""
         factory = _make_factory()
-        executor = TransformExecutor(factory.execution, _make_span_factory(), _make_step_resolver(), data_flow=factory.data_flow)
+        executor = TransformExecutor(
+            factory.execution,
+            _make_span_factory(),
+            _make_step_resolver(),
+            data_flow=factory.data_flow,
+            check_coordination_latch=None,
+            stop_cause=None,
+        )
         contract = _make_contract()
         transform = _make_transform(on_error="discard")
         transform.process.return_value = TransformResult.error(
@@ -1788,7 +2193,7 @@ class TestTransformExecutor:
         ctx = make_context()
         ctx.landscape = factory.execution
 
-        _result, updated_token, _error_sink = executor.execute_transform(transform, token, ctx, attempt=0)
+        _result, updated_token, _error_sink = executor.execute_transform(transform, token, ctx, attempt=FIRST_NODE_ATTEMPT)
 
         assert updated_token is token
         assert updated_token.row_data is token.row_data
@@ -1808,14 +2213,21 @@ class TestTransformExecutor:
         so the run crashes instead.
         """
         factory = _make_factory()
-        executor = TransformExecutor(factory.execution, _make_span_factory(), _make_step_resolver(), data_flow=factory.data_flow)
+        executor = TransformExecutor(
+            factory.execution,
+            _make_span_factory(),
+            _make_step_resolver(),
+            data_flow=factory.data_flow,
+            check_coordination_latch=None,
+            stop_cause=None,
+        )
         transform = _make_transform()
         transform._on_start_called = False  # Simulate missing lifecycle call
         token = _make_token(token_id="tok_lifecycle")
         ctx = make_context()
 
         with pytest.raises(OrchestrationInvariantError, match="before on_start") as exc_info:
-            executor.execute_transform(transform, token, ctx, attempt=0)
+            executor.execute_transform(transform, token, ctx, attempt=FIRST_NODE_ATTEMPT)
 
         # The tier is the load-bearing property, not the class name: it is what
         # makes the processor re-raise instead of converting.
@@ -1826,7 +2238,14 @@ class TestTransformExecutor:
     def test_on_error_none_raises_orchestration_invariant_error(self) -> None:
         """on_error=None invariant: last-line defense if config layer regresses."""
         factory = _make_factory()
-        executor = TransformExecutor(factory.execution, _make_span_factory(), _make_step_resolver(), data_flow=factory.data_flow)
+        executor = TransformExecutor(
+            factory.execution,
+            _make_span_factory(),
+            _make_step_resolver(),
+            data_flow=factory.data_flow,
+            check_coordination_latch=None,
+            stop_cause=None,
+        )
         transform = _make_transform(on_error=None)  # Simulate config regression
         transform.process.return_value = TransformResult.error(
             reason={"reason": "test_error"},
@@ -1836,12 +2255,19 @@ class TestTransformExecutor:
         ctx.landscape = factory.execution
 
         with pytest.raises(OrchestrationInvariantError, match="on_error=None"):
-            executor.execute_transform(transform, token, ctx, attempt=0)
+            executor.execute_transform(transform, token, ctx, attempt=FIRST_NODE_ATTEMPT)
 
     def test_error_reason_none_raises_orchestration_invariant_error(self) -> None:
         """reason=None invariant: prevents incomplete audit records from error results."""
         factory = _make_factory()
-        executor = TransformExecutor(factory.execution, _make_span_factory(), _make_step_resolver(), data_flow=factory.data_flow)
+        executor = TransformExecutor(
+            factory.execution,
+            _make_span_factory(),
+            _make_step_resolver(),
+            data_flow=factory.data_flow,
+            check_coordination_latch=None,
+            stop_cause=None,
+        )
         transform = _make_transform(on_error="discard")
         # Construct a valid error result, then corrupt it to bypass __post_init__
         # This simulates a hypothetical bug in TransformResult construction.
@@ -1853,12 +2279,19 @@ class TestTransformExecutor:
         ctx.landscape = factory.execution
 
         with pytest.raises(OrchestrationInvariantError, match="reason is None"):
-            executor.execute_transform(transform, token, ctx, attempt=0)
+            executor.execute_transform(transform, token, ctx, attempt=FIRST_NODE_ATTEMPT)
 
     def test_success_with_no_output_data_raises_runtime_error(self) -> None:
         """Success with no output data: prevents empty results entering audit trail."""
         factory = _make_factory()
-        executor = TransformExecutor(factory.execution, _make_span_factory(), _make_step_resolver(), data_flow=factory.data_flow)
+        executor = TransformExecutor(
+            factory.execution,
+            _make_span_factory(),
+            _make_step_resolver(),
+            data_flow=factory.data_flow,
+            check_coordination_latch=None,
+            stop_cause=None,
+        )
         transform = _make_transform()
         # Construct a valid success result, then strip output to bypass __post_init__
         result = TransformResult.success(
@@ -1872,20 +2305,27 @@ class TestTransformExecutor:
         ctx = make_context()
 
         with pytest.raises(RuntimeError, match="success but has no output data"):
-            executor.execute_transform(transform, token, ctx, attempt=0)
+            executor.execute_transform(transform, token, ctx, attempt=FIRST_NODE_ATTEMPT)
 
     @pytest.mark.parametrize("can_drop_rows", [False, True])
     def test_success_empty_requires_pass_through_declaration(self, can_drop_rows: bool) -> None:
         """``success_empty()`` is reserved for pass-through filters only."""
         factory = _make_factory()
-        executor = TransformExecutor(factory.execution, _make_span_factory(), _make_step_resolver(), data_flow=factory.data_flow)
+        executor = TransformExecutor(
+            factory.execution,
+            _make_span_factory(),
+            _make_step_resolver(),
+            data_flow=factory.data_flow,
+            check_coordination_latch=None,
+            stop_cause=None,
+        )
         transform = _make_transform(passes_through_input=False, can_drop_rows=can_drop_rows)
         transform.process.return_value = TransformResult.success_empty(success_reason={"action": "filtered"})
         token = _make_token()
         ctx = make_context()
 
         with pytest.raises(ZeroEmissionSuccessContractViolation) as exc_info:
-            executor.execute_transform(transform, token, ctx, attempt=0)
+            executor.execute_transform(transform, token, ctx, attempt=FIRST_NODE_ATTEMPT)
 
         assert exc_info.value.passes_through_input is False
         assert exc_info.value.can_drop_rows is can_drop_rows
@@ -1926,11 +2366,11 @@ class TestRecordTransformErrorWithRouting:
         factory = _make_factory()
         transform = _make_transform(on_error=on_error)
         token = _make_token()
-        ctx = make_context()
-        recorded: list[dict[str, object]] = []
-        ctx.record_transform_error = lambda **kwargs: recorded.append(kwargs)  # type: ignore[method-assign]
+        ctx = make_context(token=token)
+        ctx.landscape = factory.execution
 
         record_transform_error_with_routing(
+            decision_kind=PendingDecisionKind.TRANSFORM_ERROR,
             ctx=ctx,
             execution=factory.execution,
             error_edge_ids={NodeID("node_1"): "edge-err-1"},
@@ -1941,7 +2381,7 @@ class TestRecordTransformErrorWithRouting:
             error_details={"reason": "network_error", "error": "boom"},
             on_error=on_error,
         )
-        return recorded, factory.execution
+        return [call.kwargs for call in factory.execution.record_transform_error.call_args_list], factory.execution
 
     def test_dict_and_pipeline_row_rows_canonicalize_identically(self) -> None:
         """The executor passes a dict, the processor a PipelineRow — the
@@ -1978,13 +2418,13 @@ class TestRecordTransformErrorWithRouting:
         factory = _make_factory()
         transform = _make_transform(on_error="error_sink")
         token = _make_token()
-        ctx = make_context()
-        recorded: list[dict[str, object]] = []
-        ctx.record_transform_error = lambda **kwargs: recorded.append(kwargs)  # type: ignore[method-assign]
+        ctx = make_context(token=token)
+        ctx.landscape = factory.execution
         raw_secret = "https://blob.example/path?sig=ABCDEFGHIJKLMNOPQRSTUVWXYZ1234567890"
         api_key = "FAKE_TOKEN_PLACEHOLDER"
 
         record_transform_error_with_routing(
+            decision_kind=PendingDecisionKind.TRANSFORM_ERROR,
             ctx=ctx,
             execution=factory.execution,
             error_edge_ids={NodeID("node_1"): "edge-err-1"},
@@ -2005,8 +2445,8 @@ class TestRecordTransformErrorWithRouting:
             on_error="error_sink",
         )
 
-        assert len(recorded) == 1
-        transform_error_details = recorded[0]["error_details"]
+        factory.execution.record_transform_error.assert_called_once()
+        transform_error_details = factory.execution.record_transform_error.call_args.kwargs["error_details"]
         routing_reason = factory.execution.record_routing_event.call_args.kwargs["reason"]
         assert transform_error_details == {
             "reason": "api_error",
@@ -2015,7 +2455,7 @@ class TestRecordTransformErrorWithRouting:
             "provider": "azure",
             "response": {
                 "headers": {"authorization": "<redacted-secret>"},
-                "events": [{"message": "<redacted-secret>"}],
+                "events": ({"message": "<redacted-secret>"},),
             },
         }
         assert routing_reason == transform_error_details
@@ -2035,6 +2475,7 @@ class TestRecordTransformErrorWithRouting:
 
         with pytest.raises(OrchestrationInvariantError, match="state_id is required"):
             record_transform_error_with_routing(
+                decision_kind=PendingDecisionKind.TRANSFORM_ERROR,
                 ctx=ctx,
                 execution=factory.execution,
                 error_edge_ids={NodeID("node_1"): "edge-err-1"},
@@ -2069,7 +2510,14 @@ class TestTransformExecutorTerminality:
         leaving the state OPEN.
         """
         factory = _make_factory()
-        executor = TransformExecutor(factory.execution, _make_span_factory(), _make_step_resolver(), data_flow=factory.data_flow)
+        executor = TransformExecutor(
+            factory.execution,
+            _make_span_factory(),
+            _make_step_resolver(),
+            data_flow=factory.data_flow,
+            check_coordination_latch=None,
+            stop_cause=None,
+        )
         transform = _make_transform()
 
         # Make transform return a row that will fail hashing
@@ -2100,7 +2548,7 @@ class TestTransformExecutorTerminality:
         transform_mod.stable_hash = failing_hash  # type: ignore[attr-defined, assignment]
         try:
             with pytest.raises(PluginContractViolation, match="non-canonical data"):
-                executor.execute_transform(transform, token, ctx, attempt=0)
+                executor.execute_transform(transform, token, ctx, attempt=FIRST_NODE_ATTEMPT)
         finally:
             transform_mod.stable_hash = original_ref  # type: ignore[attr-defined]
 
@@ -2120,8 +2568,12 @@ class TestTransformExecutorTerminality:
         # still aborted the run — is a duplicate the audit store rejects.
         factory.data_flow.record_token_outcome.assert_not_called()
 
-    @pytest.mark.parametrize("declared", [True, False], ids=["declared-field", "undeclared-field"])
-    def test_non_canonical_output_violation_names_no_emitted_value(self, declared: bool) -> None:
+    @pytest.mark.parametrize(
+        ("declared", "invalid_name"),
+        [(True, False), (False, False), (False, True)],
+        ids=["declared-field", "undeclared-field", "invalid-key"],
+    )
+    def test_non_canonical_output_violation_names_no_emitted_value(self, declared: bool, invalid_name: bool) -> None:
         """An out-of-range integer is reported by type, row and declared field — never by value.
 
         ``rfc8785`` renders the value in its own error text; the violation is
@@ -2135,16 +2587,24 @@ class TestTransformExecutorTerminality:
 
         bigint = 2**60 + 12345
         factory = _make_factory()
-        executor = TransformExecutor(factory.execution, _make_span_factory(), _make_step_resolver(), data_flow=factory.data_flow)
+        executor = TransformExecutor(
+            factory.execution,
+            _make_span_factory(),
+            _make_step_resolver(),
+            data_flow=factory.data_flow,
+            check_coordination_latch=None,
+            stop_cause=None,
+        )
         transform = _make_transform()
         if declared:
             transform.output_schema = DeclaredOutput
+        emitted = {"\ud800": 1} if invalid_name else {"value": bigint}
         transform.process.return_value = TransformResult.success(
-            make_row({"value": bigint}, contract=_make_contract()), success_reason={"action": "tested"}
+            make_row(emitted, contract=_make_contract()), success_reason={"action": "tested"}
         )
 
         with pytest.raises(PluginContractViolation) as excinfo:
-            executor.execute_transform(transform, _make_token(), make_context(), attempt=0)
+            executor.execute_transform(transform, _make_token(), make_context(), attempt=FIRST_NODE_ATTEMPT)
 
         message = str(excinfo.value)
         assert str(bigint) not in message
@@ -2166,7 +2626,14 @@ class TestTransformExecutorTerminality:
         from elspeth.core.canonical import stable_hash as real_stable_hash
 
         factory = _make_factory()
-        executor = TransformExecutor(factory.execution, _make_span_factory(), _make_step_resolver(), data_flow=factory.data_flow)
+        executor = TransformExecutor(
+            factory.execution,
+            _make_span_factory(),
+            _make_step_resolver(),
+            data_flow=factory.data_flow,
+            check_coordination_latch=None,
+            stop_cause=None,
+        )
         transform = _make_transform()
         transform.process.return_value = TransformResult.success(
             make_row({"value": bad_value}, contract=_make_contract()), success_reason={"action": "test"}
@@ -2181,7 +2648,7 @@ class TestTransformExecutorTerminality:
         with pytest.MonkeyPatch.context() as mp:
             mp.setattr(transform_mod, "stable_hash", counting_hash)
             with pytest.raises(PluginContractViolation, match="non-canonical data") as excinfo:
-                executor.execute_transform(transform, _make_token(), make_context(), attempt=0)
+                executor.execute_transform(transform, _make_token(), make_context(), attempt=FIRST_NODE_ATTEMPT)
 
         assert not isinstance(excinfo.value, TIER_1_ERRORS), "the violation must stay routable (Tier 2)"
         assert executor_hash_calls == 1
@@ -2195,7 +2662,14 @@ class TestTransformExecutorTerminality:
         from elspeth.core.canonical import stable_hash as real_stable_hash
 
         factory = _make_factory()
-        executor = TransformExecutor(factory.execution, _make_span_factory(), _make_step_resolver(), data_flow=factory.data_flow)
+        executor = TransformExecutor(
+            factory.execution,
+            _make_span_factory(),
+            _make_step_resolver(),
+            data_flow=factory.data_flow,
+            check_coordination_latch=None,
+            stop_cause=None,
+        )
         contract = _make_contract()
         token = _make_token(contract=contract)
         output_row = make_row({"value": "out"}, contract=contract)
@@ -2209,7 +2683,7 @@ class TestTransformExecutorTerminality:
 
         with pytest.MonkeyPatch.context() as mp:
             mp.setattr(transform_mod, "stable_hash", counting_hash)
-            result, _, _ = executor.execute_transform(transform, token, make_context(), attempt=0)
+            result, _, _ = executor.execute_transform(transform, token, make_context(), attempt=FIRST_NODE_ATTEMPT)
 
         assert hashed == [output_row]
         assert result.input_hash == factory.execution.begin_node_state.return_value.input_hash
@@ -2223,7 +2697,14 @@ class TestTransformExecutorTerminality:
         Now evolution happens BEFORE complete(), so the guard catches it.
         """
         factory = _make_factory()
-        executor = TransformExecutor(factory.execution, _make_span_factory(), _make_step_resolver(), data_flow=factory.data_flow)
+        executor = TransformExecutor(
+            factory.execution,
+            _make_span_factory(),
+            _make_step_resolver(),
+            data_flow=factory.data_flow,
+            check_coordination_latch=None,
+            stop_cause=None,
+        )
         transform = _make_transform(declared_output_fields=frozenset({"new_field"}))
 
         output_contract = SchemaContract(
@@ -2248,7 +2729,7 @@ class TestTransformExecutorTerminality:
         factory.data_flow.update_node_output_contract.side_effect = RuntimeError("contract evolution failed")
 
         with pytest.raises(RuntimeError, match="contract evolution failed"):
-            executor.execute_transform(transform, token, ctx, attempt=0)
+            executor.execute_transform(transform, token, ctx, attempt=FIRST_NODE_ATTEMPT)
 
         # State must be FAILED (guard auto-complete), NOT COMPLETED
         factory.execution.complete_node_state.assert_called_once()
@@ -2259,7 +2740,14 @@ class TestTransformExecutorTerminality:
     def test_successful_transform_still_completes_normally(self) -> None:
         """Sanity: guard does not interfere with normal success path."""
         factory = _make_factory()
-        executor = TransformExecutor(factory.execution, _make_span_factory(), _make_step_resolver(), data_flow=factory.data_flow)
+        executor = TransformExecutor(
+            factory.execution,
+            _make_span_factory(),
+            _make_step_resolver(),
+            data_flow=factory.data_flow,
+            check_coordination_latch=None,
+            stop_cause=None,
+        )
         transform = _make_transform()
         contract = _make_contract()
         transform.process.return_value = TransformResult.success(
@@ -2269,7 +2757,7 @@ class TestTransformExecutorTerminality:
         token = _make_token()
         ctx = make_context()
 
-        result, _updated_token, error_sink = executor.execute_transform(transform, token, ctx, attempt=0)
+        result, _updated_token, error_sink = executor.execute_transform(transform, token, ctx, attempt=FIRST_NODE_ATTEMPT)
 
         assert result.status == "success"
         assert error_sink is None
@@ -2610,7 +3098,14 @@ class TestTransformExecutorBatchPath:
     def test_batch_path_invoked_for_mixin_transform(self) -> None:
         """When transform implements batch runtime protocol, accept() is called instead of process()."""
         factory = _make_factory()
-        executor = TransformExecutor(factory.execution, _make_span_factory(), _make_step_resolver(), data_flow=factory.data_flow)
+        executor = TransformExecutor(
+            factory.execution,
+            _make_span_factory(),
+            _make_step_resolver(),
+            data_flow=factory.data_flow,
+            check_coordination_latch=None,
+            stop_cause=None,
+        )
         contract = _make_contract()
         transform = self._make_batch_transform()
 
@@ -2628,7 +3123,7 @@ class TestTransformExecutorBatchPath:
         token = _make_token(contract=contract)
         ctx = make_context()
 
-        result, _updated_token, error_sink = executor.execute_transform(transform, token, ctx, attempt=0)
+        result, _updated_token, error_sink = executor.execute_transform(transform, token, ctx, attempt=FIRST_NODE_ATTEMPT)
 
         # accept() called (batch path taken)
         transform.accept.assert_called_once()
@@ -2650,7 +3145,14 @@ class TestTransformExecutorBatchPath:
     def test_timed_out_batch_keeps_original_claim_context(self) -> None:
         """Late batch work retains its claim after the scheduler restores ctx."""
         factory = _make_factory()
-        executor = TransformExecutor(factory.execution, _make_span_factory(), _make_step_resolver(), data_flow=factory.data_flow)
+        executor = TransformExecutor(
+            factory.execution,
+            _make_span_factory(),
+            _make_step_resolver(),
+            data_flow=factory.data_flow,
+            check_coordination_latch=None,
+            stop_cause=None,
+        )
         contract = _make_contract()
         transform = self._make_batch_transform()
         waiter = _BatchWaiterDouble(side_effect=TimeoutError("timed out"))
@@ -2661,7 +3163,7 @@ class TestTransformExecutorBatchPath:
         original_claim = ctx.require_work_item()
 
         with pytest.raises(TimeoutError, match="timed out"):
-            executor.execute_transform(transform, token, ctx, attempt=0)
+            executor.execute_transform(transform, token, ctx, attempt=FIRST_NODE_ATTEMPT)
 
         submitted_ctx = transform.accept.call_args[0][1]
         ctx.work_item = None
@@ -2676,7 +3178,14 @@ class TestTransformExecutorBatchPath:
     def test_non_batch_transform_uses_process(self) -> None:
         """A regular transform (no batch runtime protocol) uses process(), not accept()."""
         factory = _make_factory()
-        executor = TransformExecutor(factory.execution, _make_span_factory(), _make_step_resolver(), data_flow=factory.data_flow)
+        executor = TransformExecutor(
+            factory.execution,
+            _make_span_factory(),
+            _make_step_resolver(),
+            data_flow=factory.data_flow,
+            check_coordination_latch=None,
+            stop_cause=None,
+        )
         contract = _make_contract()
         transform = _make_transform()
         transform.process.return_value = TransformResult.success(
@@ -2686,7 +3195,7 @@ class TestTransformExecutorBatchPath:
         token = _make_token(contract=contract)
         ctx = make_context()
 
-        result, _, _ = executor.execute_transform(transform, token, ctx, attempt=0)
+        result, _, _ = executor.execute_transform(transform, token, ctx, attempt=FIRST_NODE_ATTEMPT)
 
         transform.process.assert_called_once()
         assert result.status == "success"
@@ -2698,7 +3207,14 @@ class TestTransformExecutorBatchPath:
         from elspeth.engine.batch_adapter import SharedBatchAdapter
 
         factory = _make_factory()
-        executor = TransformExecutor(factory.execution, _make_span_factory(), _make_step_resolver(), data_flow=factory.data_flow)
+        executor = TransformExecutor(
+            factory.execution,
+            _make_span_factory(),
+            _make_step_resolver(),
+            data_flow=factory.data_flow,
+            check_coordination_latch=None,
+            stop_cause=None,
+        )
         transform = self._make_batch_transform(node_id="node_A")
 
         adapter1 = executor._get_batch_adapter(transform)
@@ -2712,7 +3228,14 @@ class TestTransformExecutorBatchPath:
     def test_get_batch_adapter_separate_per_node_id(self) -> None:
         """Different node_ids get different adapters."""
         factory = _make_factory()
-        executor = TransformExecutor(factory.execution, _make_span_factory(), _make_step_resolver(), data_flow=factory.data_flow)
+        executor = TransformExecutor(
+            factory.execution,
+            _make_span_factory(),
+            _make_step_resolver(),
+            data_flow=factory.data_flow,
+            check_coordination_latch=None,
+            stop_cause=None,
+        )
         transform_a = self._make_batch_transform(node_id="node_A")
         transform_b = self._make_batch_transform(node_id="node_B")
 
@@ -2724,7 +3247,14 @@ class TestTransformExecutorBatchPath:
     def test_get_batch_adapter_raises_without_node_id(self) -> None:
         """_get_batch_adapter raises OrchestrationInvariantError if node_id is None."""
         factory = _make_factory()
-        executor = TransformExecutor(factory.execution, _make_span_factory(), _make_step_resolver(), data_flow=factory.data_flow)
+        executor = TransformExecutor(
+            factory.execution,
+            _make_span_factory(),
+            _make_step_resolver(),
+            data_flow=factory.data_flow,
+            check_coordination_latch=None,
+            stop_cause=None,
+        )
         transform = self._make_batch_transform(node_id=None)
 
         with pytest.raises(OrchestrationInvariantError, match="node_id must be set"):
@@ -2739,6 +3269,8 @@ class TestTransformExecutorBatchPath:
             _make_step_resolver(),
             max_workers=3,
             data_flow=factory.data_flow,
+            check_coordination_latch=None,
+            stop_cause=None,
         )
         transform = self._make_batch_transform(pool_size=10)
 
@@ -2752,7 +3284,14 @@ class TestTransformExecutorBatchPath:
     def test_get_batch_adapter_uses_pool_size_when_no_max_workers(self) -> None:
         """Without max_workers, adapter max_pending equals transform pool_size."""
         factory = _make_factory()
-        executor = TransformExecutor(factory.execution, _make_span_factory(), _make_step_resolver(), data_flow=factory.data_flow)
+        executor = TransformExecutor(
+            factory.execution,
+            _make_span_factory(),
+            _make_step_resolver(),
+            data_flow=factory.data_flow,
+            check_coordination_latch=None,
+            stop_cause=None,
+        )
         transform = self._make_batch_transform(pool_size=7)
 
         executor._get_batch_adapter(transform)
@@ -2767,7 +3306,14 @@ class TestTransformExecutorBatchPath:
         from elspeth.contracts.plugin_context import PluginContext
 
         factory = _make_factory()
-        executor = TransformExecutor(factory.execution, _make_span_factory(), _make_step_resolver(), data_flow=factory.data_flow)
+        executor = TransformExecutor(
+            factory.execution,
+            _make_span_factory(),
+            _make_step_resolver(),
+            data_flow=factory.data_flow,
+            check_coordination_latch=None,
+            stop_cause=None,
+        )
         contract = _make_contract()
         transform = self._make_batch_transform()
 
@@ -2788,7 +3334,10 @@ class TestTransformExecutorBatchPath:
         def accept(row: PipelineRow, context: PluginContext) -> None:
             invocation_order.append("accept")
 
-        def wait(*, timeout: float, shutdown_event: threading.Event | None) -> TransformResult:
+        def wait(*, timeout: float, shutdown_event: threading.Event | None, waits: LimiterWaitClock) -> TransformResult:
+            assert isinstance(waits, LimiterWaitClock)
+            assert timeout == transform.batch_wait_timeout
+            assert shutdown_event is None
             invocation_order.append("wait")
             return success_result
 
@@ -2799,32 +3348,42 @@ class TestTransformExecutorBatchPath:
         token = _make_token(contract=contract)
         ctx = make_context()
 
-        executor.execute_transform(transform, token, ctx, attempt=0)
+        executor.execute_transform(transform, token, ctx, attempt=FIRST_NODE_ATTEMPT)
 
         assert invocation_order == ["register", "accept", "wait"]
         mock_adapter.register.assert_called_once_with(token.token_id, "state_001")
         transform.accept.assert_called_once()
-        mock_waiter.wait.assert_called_once_with(timeout=transform.batch_wait_timeout, shutdown_event=None)
+        mock_waiter.wait.assert_called_once()
 
     # --- Timeout and eviction ---
 
-    def test_timeout_triggers_evict_submission(self) -> None:
+    @pytest.mark.parametrize("message", ["timed out", "", " "])
+    def test_timeout_triggers_evict_submission(self, message: str) -> None:
         """TimeoutError from waiter.wait() calls evict_submission() on the batch runtime."""
         factory = _make_factory()
-        executor = TransformExecutor(factory.execution, _make_span_factory(), _make_step_resolver(), data_flow=factory.data_flow)
+        executor = TransformExecutor(
+            factory.execution,
+            _make_span_factory(),
+            _make_step_resolver(),
+            data_flow=factory.data_flow,
+            check_coordination_latch=None,
+            stop_cause=None,
+        )
         contract = _make_contract()
         transform = self._make_batch_transform()
 
-        mock_waiter = _BatchWaiterDouble(side_effect=TimeoutError("timed out"))
+        timeout = TimeoutError(message)
+        mock_waiter = _BatchWaiterDouble(side_effect=timeout)
         mock_adapter = _BatchAdapterDouble(mock_waiter)
         _install_batch_adapter(executor, mock_adapter)
 
         token = _make_token(contract=contract)
         ctx = make_context()
 
-        with pytest.raises(TimeoutError, match="timed out"):
-            executor.execute_transform(transform, token, ctx, attempt=0)
+        with pytest.raises(TimeoutError) as caught:
+            executor.execute_transform(transform, token, ctx, attempt=FIRST_NODE_ATTEMPT)
 
+        assert caught.value is timeout
         # evict_submission called with (token_id, state_id)
         transform.evict_submission.assert_called_once_with(token.token_id, "state_001")
 
@@ -2832,11 +3391,19 @@ class TestTransformExecutorBatchPath:
         factory.execution.complete_node_state.assert_called_once()
         kwargs = factory.execution.complete_node_state.call_args[1]
         assert kwargs["status"] == NodeStateStatus.FAILED
+        assert kwargs["error"].exception == (message if message.strip() else "TimeoutError")
 
     def test_eviction_failure_wraps_in_runtime_error(self) -> None:
         """If evict_submission() fails, the error is wrapped in RuntimeError."""
         factory = _make_factory()
-        executor = TransformExecutor(factory.execution, _make_span_factory(), _make_step_resolver(), data_flow=factory.data_flow)
+        executor = TransformExecutor(
+            factory.execution,
+            _make_span_factory(),
+            _make_step_resolver(),
+            data_flow=factory.data_flow,
+            check_coordination_latch=None,
+            stop_cause=None,
+        )
         contract = _make_contract()
         transform = self._make_batch_transform()
 
@@ -2851,12 +3418,69 @@ class TestTransformExecutorBatchPath:
         ctx = make_context()
 
         with pytest.raises(RuntimeError, match="Failed to evict timed-out submission"):
-            executor.execute_transform(transform, token, ctx, attempt=0)
+            executor.execute_transform(transform, token, ctx, attempt=FIRST_NODE_ATTEMPT)
+        factory.execution.complete_node_state.assert_called_once()
+        completion = factory.execution.complete_node_state.call_args.kwargs
+        assert completion["status"] is NodeStateStatus.FAILED
+        assert completion["error"].exception_type == "TimeoutError"
+        assert completion["error"].phase is None
+
+    def test_batch_waiter_deadline_refusal_keeps_open_attempt_and_submission(self) -> None:
+        from elspeth.core.landscape.lease_deadlines import LeaseDeadlineExpiredError
+
+        factory = _make_factory()
+        executor = TransformExecutor(
+            factory.execution,
+            _make_span_factory(),
+            _make_step_resolver(),
+            data_flow=factory.data_flow,
+            check_coordination_latch=None,
+            stop_cause=None,
+        )
+        transform = self._make_batch_transform()
+        refusal = LeaseDeadlineExpiredError("completion reserve exhausted")
+        _install_batch_adapter(executor, _BatchAdapterDouble(_BatchWaiterDouble(side_effect=refusal)))
+
+        with pytest.raises(LeaseDeadlineExpiredError) as caught:
+            executor.execute_transform(transform, _make_token(), make_context(), attempt=FIRST_NODE_ATTEMPT)
+
+        assert caught.value is refusal
+        transform.evict_submission.assert_not_called()
+        factory.execution.complete_node_state.assert_not_called()
+
+    def test_a_claim_lost_during_the_wait_releases_its_submission(self) -> None:
+        """The worker goes on with other rows, so this one must not keep its FIFO slot."""
+        factory = _make_factory()
+        executor = TransformExecutor(
+            factory.execution,
+            _make_span_factory(),
+            _make_step_resolver(),
+            data_flow=factory.data_flow,
+            check_coordination_latch=None,
+            stop_cause=None,
+        )
+        transform = self._make_batch_transform()
+        refusal = SchedulerLeaseLostError(work_item_id="item", lease_owner="worker", run_id="run")
+        _install_batch_adapter(executor, _BatchAdapterDouble(_BatchWaiterDouble(side_effect=refusal)))
+
+        with pytest.raises(SchedulerLeaseLostError) as caught:
+            executor.execute_transform(transform, _make_token(), make_context(), attempt=FIRST_NODE_ATTEMPT)
+
+        assert caught.value is refusal
+        assert transform.evict_submission.call_count == 1
+        factory.execution.complete_node_state.assert_not_called()
 
     def test_non_timeout_exception_does_not_evict(self) -> None:
         """Non-TimeoutError exceptions do NOT trigger eviction."""
         factory = _make_factory()
-        executor = TransformExecutor(factory.execution, _make_span_factory(), _make_step_resolver(), data_flow=factory.data_flow)
+        executor = TransformExecutor(
+            factory.execution,
+            _make_span_factory(),
+            _make_step_resolver(),
+            data_flow=factory.data_flow,
+            check_coordination_latch=None,
+            stop_cause=None,
+        )
         contract = _make_contract()
         transform = self._make_batch_transform()
 
@@ -2868,7 +3492,7 @@ class TestTransformExecutorBatchPath:
         ctx = make_context()
 
         with pytest.raises(ValueError, match="not a timeout"):
-            executor.execute_transform(transform, token, ctx, attempt=0)
+            executor.execute_transform(transform, token, ctx, attempt=FIRST_NODE_ATTEMPT)
 
         transform.evict_submission.assert_not_called()
 
@@ -2877,7 +3501,14 @@ class TestTransformExecutorBatchPath:
     def test_batch_error_result_routes_to_error_sink(self) -> None:
         """Batch transform returning TransformResult.error() routes via on_error."""
         factory = _make_factory()
-        executor = TransformExecutor(factory.execution, _make_span_factory(), _make_step_resolver(), data_flow=factory.data_flow)
+        executor = TransformExecutor(
+            factory.execution,
+            _make_span_factory(),
+            _make_step_resolver(),
+            data_flow=factory.data_flow,
+            check_coordination_latch=None,
+            stop_cause=None,
+        )
         transform = self._make_batch_transform(on_error="discard")
 
         error_result = TransformResult.error(reason={"reason": "batch_failed"})
@@ -2890,7 +3521,7 @@ class TestTransformExecutorBatchPath:
         ctx = make_context()
         ctx.landscape = factory.execution
 
-        _, _, error_sink = executor.execute_transform(transform, token, ctx, attempt=0)
+        _, _, error_sink = executor.execute_transform(transform, token, ctx, attempt=FIRST_NODE_ATTEMPT)
 
         assert error_sink == "discard"
 
@@ -2899,7 +3530,14 @@ class TestTransformExecutorBatchPath:
     def test_batch_result_hashes_bind_to_input_and_output_payloads(self) -> None:
         """Batch transform hashes bind to the exact input batch and output payload."""
         factory = _make_factory()
-        executor = TransformExecutor(factory.execution, _make_span_factory(), _make_step_resolver(), data_flow=factory.data_flow)
+        executor = TransformExecutor(
+            factory.execution,
+            _make_span_factory(),
+            _make_step_resolver(),
+            data_flow=factory.data_flow,
+            check_coordination_latch=None,
+            stop_cause=None,
+        )
         contract = _make_contract()
         transform = self._make_batch_transform()
         output_row = make_row({"value": "out"}, contract=contract)
@@ -2915,7 +3553,7 @@ class TestTransformExecutorBatchPath:
         token = _make_token(contract=contract)
         ctx = make_context()
 
-        result, _, _ = executor.execute_transform(transform, token, ctx, attempt=0)
+        result, _, _ = executor.execute_transform(transform, token, ctx, attempt=FIRST_NODE_ATTEMPT)
 
         assert_stable_hash(result.input_hash, token.row_data.to_dict())
         assert_stable_hash(result.output_hash, output_row)
@@ -3095,7 +3733,14 @@ class TestPassThroughCrossCheck:
     def test_cross_check_passes_when_output_superset_of_input(self) -> None:
         """Happy path: emitted row contract ⊇ input contract → no exception."""
         factory = _make_factory()
-        executor = TransformExecutor(factory.execution, _make_span_factory(), _make_step_resolver(), data_flow=factory.data_flow)
+        executor = TransformExecutor(
+            factory.execution,
+            _make_span_factory(),
+            _make_step_resolver(),
+            data_flow=factory.data_flow,
+            check_coordination_latch=None,
+            stop_cause=None,
+        )
 
         input_contract = _make_passthrough_contract()
         output_contract = _make_superset_contract()
@@ -3108,13 +3753,20 @@ class TestPassThroughCrossCheck:
         ctx = make_context()
 
         # Should NOT raise.
-        result, _, _ = executor.execute_transform(transform, token, ctx, attempt=0)
+        result, _, _ = executor.execute_transform(transform, token, ctx, attempt=FIRST_NODE_ATTEMPT)
         assert result.status == "success"
 
     def test_cross_check_raises_on_dropped_field(self) -> None:
         """Emitted row missing a field present on input → PassThroughContractViolation."""
         factory = _make_factory()
-        executor = TransformExecutor(factory.execution, _make_span_factory(), _make_step_resolver(), data_flow=factory.data_flow)
+        executor = TransformExecutor(
+            factory.execution,
+            _make_span_factory(),
+            _make_step_resolver(),
+            data_flow=factory.data_flow,
+            check_coordination_latch=None,
+            stop_cause=None,
+        )
 
         input_contract = _make_passthrough_contract()
         dropping_contract = _make_dropping_contract()
@@ -3127,7 +3779,7 @@ class TestPassThroughCrossCheck:
         ctx = make_context(run_id="run_abc")
 
         with pytest.raises(PassThroughContractViolation) as excinfo:
-            executor.execute_transform(transform, token, ctx, attempt=0)
+            executor.execute_transform(transform, token, ctx, attempt=FIRST_NODE_ATTEMPT)
 
         violation = excinfo.value
         assert violation.divergence_set == frozenset({"extra"})
@@ -3162,7 +3814,14 @@ class TestPassThroughCrossCheck:
         so runtime_observed={value} and the dropped ``extra`` is the divergence.
         """
         factory = _make_factory()
-        executor = TransformExecutor(factory.execution, _make_span_factory(), _make_step_resolver(), data_flow=factory.data_flow)
+        executor = TransformExecutor(
+            factory.execution,
+            _make_span_factory(),
+            _make_step_resolver(),
+            data_flow=factory.data_flow,
+            check_coordination_latch=None,
+            stop_cause=None,
+        )
 
         input_contract = _make_passthrough_contract()
         transform = _make_transform(passes_through_input=True, node_id="node_evil")
@@ -3179,7 +3838,7 @@ class TestPassThroughCrossCheck:
         ctx = make_context(run_id="run_xyz")
 
         with pytest.raises(PassThroughContractViolation) as excinfo:
-            executor.execute_transform(transform, token, ctx, attempt=0)
+            executor.execute_transform(transform, token, ctx, attempt=FIRST_NODE_ATTEMPT)
 
         violation = excinfo.value
         assert violation.divergence_set == frozenset({"extra"})
@@ -3198,7 +3857,14 @@ class TestPassThroughCrossCheck:
     def test_cross_check_crashes_when_emitted_row_contract_is_none(self) -> None:
         """Emitted row with contract=None is a framework invariant violation."""
         factory = _make_factory()
-        executor = TransformExecutor(factory.execution, _make_span_factory(), _make_step_resolver(), data_flow=factory.data_flow)
+        executor = TransformExecutor(
+            factory.execution,
+            _make_span_factory(),
+            _make_step_resolver(),
+            data_flow=factory.data_flow,
+            check_coordination_latch=None,
+            stop_cause=None,
+        )
 
         input_contract = _make_passthrough_contract()
         transform = _make_transform(passes_through_input=True)
@@ -3211,12 +3877,19 @@ class TestPassThroughCrossCheck:
         ctx = make_context()
 
         with pytest.raises(FrameworkBugError, match=r"emitted row with no contract"):
-            executor.execute_transform(transform, token, ctx, attempt=0)
+            executor.execute_transform(transform, token, ctx, attempt=FIRST_NODE_ATTEMPT)
 
     def test_cross_check_crashes_when_input_row_contract_is_none(self) -> None:
         """Input row with contract=None is a framework invariant violation."""
         factory = _make_factory()
-        executor = TransformExecutor(factory.execution, _make_span_factory(), _make_step_resolver(), data_flow=factory.data_flow)
+        executor = TransformExecutor(
+            factory.execution,
+            _make_span_factory(),
+            _make_step_resolver(),
+            data_flow=factory.data_flow,
+            check_coordination_latch=None,
+            stop_cause=None,
+        )
 
         transform = _make_transform(passes_through_input=True)
         # Process wouldn't normally get called since we crash on the input check,
@@ -3231,12 +3904,19 @@ class TestPassThroughCrossCheck:
         ctx = make_context()
 
         with pytest.raises(FrameworkBugError, match=r"input row has no contract"):
-            executor.execute_transform(transform, token, ctx, attempt=0)
+            executor.execute_transform(transform, token, ctx, attempt=FIRST_NODE_ATTEMPT)
 
     def test_cross_check_skipped_for_non_pass_through_transforms(self) -> None:
         """passes_through_input=False → cross-check is bypassed even on field drops."""
         factory = _make_factory()
-        executor = TransformExecutor(factory.execution, _make_span_factory(), _make_step_resolver(), data_flow=factory.data_flow)
+        executor = TransformExecutor(
+            factory.execution,
+            _make_span_factory(),
+            _make_step_resolver(),
+            data_flow=factory.data_flow,
+            check_coordination_latch=None,
+            stop_cause=None,
+        )
 
         input_contract = _make_passthrough_contract()
         dropping_contract = _make_dropping_contract()
@@ -3249,13 +3929,20 @@ class TestPassThroughCrossCheck:
         ctx = make_context()
 
         # Should NOT raise — the drop is legal for a non-pass-through transform.
-        result, _, _ = executor.execute_transform(transform, token, ctx, attempt=0)
+        result, _, _ = executor.execute_transform(transform, token, ctx, attempt=FIRST_NODE_ATTEMPT)
         assert result.status == "success"
 
     def test_cross_check_handles_empty_emission(self) -> None:
         """Transform returning no rows (filter semantics) is compatible with pass-through."""
         factory = _make_factory()
-        executor = TransformExecutor(factory.execution, _make_span_factory(), _make_step_resolver(), data_flow=factory.data_flow)
+        executor = TransformExecutor(
+            factory.execution,
+            _make_span_factory(),
+            _make_step_resolver(),
+            data_flow=factory.data_flow,
+            check_coordination_latch=None,
+            stop_cause=None,
+        )
 
         input_contract = _make_passthrough_contract()
         transform = _make_transform(
@@ -3271,7 +3958,7 @@ class TestPassThroughCrossCheck:
         ctx = make_context()
 
         # Cross-check is bypassed for non-success results.
-        result, _, error_sink = executor.execute_transform(transform, token, ctx, attempt=0)
+        result, _, error_sink = executor.execute_transform(transform, token, ctx, attempt=FIRST_NODE_ATTEMPT)
         assert result.status == "error"
         assert error_sink == "discard"
 
@@ -3345,6 +4032,8 @@ class TestPassThroughCrossCheck:
                 _make_span_factory(),
                 _make_step_resolver(),
                 data_flow=factory.data_flow,
+                check_coordination_latch=None,
+                stop_cause=None,
             )
 
             input_contract = _make_passthrough_contract()
@@ -3358,7 +4047,7 @@ class TestPassThroughCrossCheck:
             ctx = make_context()
 
             with pytest.raises(PassThroughContractViolation):
-                executor.execute_transform(transform, token, ctx, attempt=0)
+                executor.execute_transform(transform, token, ctx, attempt=FIRST_NODE_ATTEMPT)
 
             metrics_data = reader.get_metrics_data()
             found = False

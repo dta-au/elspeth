@@ -22,12 +22,12 @@ hammer
     genuinely reaps it and the hammer is self-feeding;
     ``recover_expired_leases`` every ``--sweep-every`` iterations (the
     self-steal guard means only the peer's leases are reaped — the exact
-    multi-worker interleaving slice 1 must survive); plus a synthetic
-    "heartbeat" every ``--beat-interval-ms``: the §A.3 beat shape — a
-    single-row CAS UPDATE on the runs row in its own write-intent
-    transaction — which is the direct latency proxy for the slice-4
-    heartbeat thread. The configured claim and peer-recovery floors must
-    also complete before the worker exits.
+    multi-worker interleaving slice 1 must survive). The product's
+    ``RunHeartbeatThread`` beats beside it every ``--beat-interval-ms``: it
+    asks for the lock once per beat and tries again at the next one. Every
+    beat is noted with its duration and whether the database answered. The
+    configured claim and peer-recovery floors must also complete before the
+    worker exits.
 
 reader
     Dashboard-style read batches on a ``from_url(read_only=True)`` handle
@@ -50,11 +50,14 @@ statement DOES fire ``before_cursor_execute`` / ``after_cursor_execute``
 - the verb wrapper stamps verb-return time, so
   ``hold_ms   = t_verb_end - lock_acquired`` (includes COMMIT completion;
   conservative by microseconds of Python) and
-  ``lock_wait_ms = lock_acquired - txn_started`` (the quantity
-  ``busy_timeout`` bounds).
+  ``lock_wait_ms = lock_acquired - txn_started``. ``busy_timeout`` bounds one
+  request for the lock. ``begin_write`` asks again after a refused request, so
+  the wait of a call runs from its first request.
 
-One verb call == one transaction (claim_ready / recover_expired_leases each
-run a single ``begin_write`` block), so finalization windows are unambiguous.
+One verb call == one transaction that gets the lock (claim_ready /
+recover_expired_leases each run a single ``begin_write`` block), so
+finalization windows are unambiguous.
+The heartbeat thread writes on the same engine; its statements are not stamped.
 The recorded ``begin_stmt`` lets the parent additionally assert the verbs
 actually went through ``BEGIN IMMEDIATE`` cross-process (instrumentation
 self-check A12).
@@ -66,6 +69,7 @@ import argparse
 import json
 import os
 import sys
+import threading
 import time
 from collections.abc import Callable
 from datetime import timedelta
@@ -77,14 +81,15 @@ from sqlalchemy import event, update
 from sqlalchemy.engine import Connection
 from sqlalchemy.sql.dml import Insert
 
-from elspeth.contracts.coordination import CoordinationToken
+from elspeth.contracts.coordination import CoordinationSnapshot, CoordinationToken, WorkerMembershipLost, WorkerMembershipToken
 from elspeth.contracts.scheduler import TokenWorkStatus
 from elspeth.core.canonical import stable_hash
-from elspeth.core.landscape.database import LandscapeDB, begin_write
+from elspeth.core.landscape.database import LandscapeDB, Tier1Engine, begin_write
 from elspeth.core.landscape.database_clock import read_landscape_transaction_time
 from elspeth.core.landscape.run_coordination_repository import RunCoordinationRepository
 from elspeth.core.landscape.scheduler_repository import TokenSchedulerRepository
-from elspeth.core.landscape.schema import runs_table, token_work_items_table
+from elspeth.core.landscape.schema import token_work_items_table
+from elspeth.engine.orchestrator.heartbeat import RunHeartbeatThread
 
 ROLE_HAMMER = "hammer"
 ROLE_READER = "reader"
@@ -92,8 +97,9 @@ ROLE_READER = "reader"
 # Verb names used in the artifact's write_txns records (parent imports these).
 VERB_CLAIM = "claim_ready"
 VERB_RECOVER = "recover_expired_leases"
-VERB_BEAT = "beat"
 VERB_EXPIRE = "expire_claim"
+# Where the artifact reports a failure of the heartbeat thread.
+HEARTBEAT = "heartbeat"
 
 # Poll interval while waiting for the parent's go-file (start barrier).
 _GO_POLL_SECONDS = 0.005
@@ -151,22 +157,44 @@ def _write_artifact(metrics_out: str, artifact: dict[str, Any]) -> None:
     os.replace(tmp, metrics_out)
 
 
+class _ObservedBeats(RunCoordinationRepository):
+    """The product's repository; notes how long each beat took and whether it was answered."""
+
+    def __init__(self, engine: Tier1Engine) -> None:
+        super().__init__(engine)
+        self.beats: list[dict[str, Any]] = []
+
+    def worker_heartbeat(
+        self, *, member_token: WorkerMembershipToken, window_seconds: float
+    ) -> CoordinationSnapshot | WorkerMembershipLost:
+        started = time.perf_counter()
+        answered = False
+        try:
+            outcome = super().worker_heartbeat(member_token=member_token, window_seconds=window_seconds)
+            answered = True
+            return outcome
+        finally:
+            self.beats.append({"round_trip_ms": (time.perf_counter() - started) * 1000.0, "answered": answered})
+
+
 def _install_write_lock_instrumentation(engine: Any, txns: list[dict[str, Any]]) -> None:
     """Stamp txn_started / lock_acquired off the BEGIN statement's cursor events.
 
-    Single-threaded child: ``txns[-1]`` is always the in-flight transaction.
+    Only the calling thread is stamped, so ``txns[-1]`` is always its
+    in-flight transaction; the heartbeat thread shares the engine.
     """
+    hammer_thread = threading.get_ident()
 
     @event.listens_for(engine, "before_cursor_execute")
     def _begin_started(conn, cursor, statement, parameters, context, executemany) -> None:
         stmt = statement.lstrip().upper()
-        if stmt.startswith("BEGIN"):
+        if stmt.startswith("BEGIN") and threading.get_ident() == hammer_thread:
             txns.append({"txn_started": time.perf_counter(), "begin_stmt": statement.strip()})
 
     @event.listens_for(engine, "after_cursor_execute")
     def _begin_returned(conn, cursor, statement, parameters, context, executemany) -> None:
         stmt = statement.lstrip().upper()
-        if stmt.startswith("BEGIN") and txns and "lock_acquired" not in txns[-1]:
+        if stmt.startswith("BEGIN") and threading.get_ident() == hammer_thread and txns and "lock_acquired" not in txns[-1]:
             txns[-1]["lock_acquired"] = time.perf_counter()
 
 
@@ -206,7 +234,8 @@ def _run_hammer(args: argparse.Namespace) -> dict[str, Any]:
         sweeps = 0
         recovered_total = 0
         claimed_work_item_ids: list[str] = []
-        beats: list[float] = []
+        observed = _ObservedBeats(engine)
+        heartbeat = RunHeartbeatThread(observed, member_token=member, heartbeat_seconds=args.beat_interval_ms / 1000.0)
 
         def timed(verb: str, fn: Callable[[], Any]) -> Any:
             """Run one repository verb; finalize its write-transaction record."""
@@ -220,15 +249,18 @@ def _run_hammer(args: argparse.Namespace) -> dict[str, Any]:
                 t_end = time.perf_counter()
                 record: dict[str, Any] = {"verb": verb, "round_trip_ms": (t_end - t_start) * 1000.0}
                 opened = txns[idx:]
-                # One verb call == one transaction; A12 checks this shape.
-                if len(opened) == 1:
-                    rec = opened[0]
+                # Only the last request of a call may have got the lock; the
+                # ones before it were refused and belong to the wait. A12
+                # checks this shape.
+                if opened and not any("lock_acquired" in refused for refused in opened[:-1]):
+                    rec = opened[-1]
+                    asked_first = opened[0]["txn_started"]
                     record["begin_stmt"] = rec["begin_stmt"]
                     if "lock_acquired" in rec:
-                        record["lock_wait_ms"] = (rec["lock_acquired"] - rec["txn_started"]) * 1000.0
+                        record["lock_wait_ms"] = (rec["lock_acquired"] - asked_first) * 1000.0
                         record["hold_ms"] = (t_end - rec["lock_acquired"]) * 1000.0
                     else:
-                        record["lock_wait_ms"] = (t_end - rec["txn_started"]) * 1000.0
+                        record["lock_wait_ms"] = (t_end - asked_first) * 1000.0
                 write_txns.append(record)
 
         def expire_claim(work_item_id: str) -> None:
@@ -240,21 +272,11 @@ def _run_hammer(args: argparse.Namespace) -> dict[str, Any]:
                     .values(lease_expires_at=read_landscape_transaction_time(conn) - timedelta(seconds=1))
                 )
 
-        def beat() -> None:
-            """§A.3 beat shape: single-row CAS UPDATE in its own write txn."""
-            with begin_write(engine) as conn:
-                result = conn.execute(
-                    update(runs_table).where(runs_table.c.run_id == args.run_id, runs_table.c.status == "running").values(status="running")
-                )
-                if result.rowcount != 1:
-                    raise RuntimeError(f"beat CAS matched {result.rowcount} rows (expected 1)")
-
         _await_start_barrier(args.ready_file, args.go_file)
 
-        beat_interval = args.beat_interval_ms / 1000.0
+        heartbeat.start()
         start = time.monotonic()
         deadline = start + args.duration_seconds
-        next_beat = start  # first beat fires immediately
         iteration = 0
         while (
             time.monotonic() < deadline
@@ -315,27 +337,28 @@ def _run_hammer(args: argparse.Namespace) -> dict[str, Any]:
                 except Exception as exc:
                     errors.append({"where": VERB_RECOVER, "type": type(exc).__name__, "msg": str(exc)})
 
-            if time.monotonic() >= next_beat:
-                next_beat += beat_interval
-                try:
-                    timed(VERB_BEAT, beat)
-                    beats.append(write_txns[-1]["round_trip_ms"])
-                except Exception as exc:
-                    errors.append({"where": VERB_BEAT, "type": type(exc).__name__, "msg": str(exc)})
+        elapsed = time.monotonic() - start
+        try:
+            # As at the end of a run: join with a final beat, then ask whether
+            # this worker lost its membership or met a failure that ends a run.
+            heartbeat.stop()
+            heartbeat.check_and_raise()
+        except Exception as exc:
+            errors.append({"where": HEARTBEAT, "type": type(exc).__name__, "msg": str(exc)})
 
         return {
             "role": ROLE_HAMMER,
             "owner": args.owner,
             "pragmas": pragmas,
             "errors": errors,
-            "elapsed_seconds": time.monotonic() - start,
+            "elapsed_seconds": elapsed,
             "claims": claims,
             "claim_none": claim_none,
             "sweeps": sweeps,
             "recovered_total": recovered_total,
             "claimed_work_item_ids": claimed_work_item_ids,
             "write_txns": write_txns,
-            "beats": beats,
+            "beats": observed.beats,
             "reads": [],
             "read_batches": 0,
         }

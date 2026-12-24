@@ -27,6 +27,13 @@ def context(size: int):
     return replace(make_context(), aggregation_batch=AggregationBatchContext("end_of_source", "batch", size, 1, size, 1, size, True))
 
 
+def test_discovery_hint_matches_the_buffered_row_limit() -> None:
+    assistance = BatchDuplicateAnnotator.get_agent_assistance()
+    assert assistance is not None
+    limit = BatchDuplicateAnnotator.max_batch_rows
+    assert any(f"{limit} buffered rows" in hint.text for hint in assistance.composer_hints)
+
+
 def annotate(data, **overrides):
     transform = BatchDuplicateAnnotator(options(**overrides))
     rows = [make_pipeline_row(row) for row in data]

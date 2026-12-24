@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Literal, Protocol, runtime_checkable
 
+from elspeth.contracts.plugin_assistance import ComposerHint
 from elspeth.web.catalog.schemas import PluginSchemaInfo, PluginSummary
 
 PluginKind = Literal["source", "transform", "sink"]
@@ -41,14 +42,12 @@ class CatalogService(Protocol):
         plugin_name: str,
         tool_name: str,
         config_snapshot: Mapping[str, object],
-    ) -> tuple[str, ...]:
+    ) -> tuple[ComposerHint, ...]:
         """Resolve postscript hints for a plugin after a successful mutation.
 
         Looks up the plugin class and dispatches to its
         ``get_post_call_hints`` classmethod. Returns the (possibly
-        empty) tuple of hint strings. Advisory coaching only —
-        identical audit-hash discipline to ``composer_hints`` on
-        discovery DTOs.
+        empty) tuple of hints with their tool requirements intact.
 
         Raises:
             ValueError: If plugin_type is not a valid kind or

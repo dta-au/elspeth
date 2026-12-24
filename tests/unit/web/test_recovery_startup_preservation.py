@@ -9,11 +9,14 @@ import pytest
 from sqlalchemy import create_engine, text
 from sqlalchemy.exc import OperationalError
 
+from elspeth.contracts.rate_limit import NO_RATE_LIMIT_REGISTRY
+from elspeth.contracts.url import SQLiteFilenameError
 from elspeth.core.landscape.database import LandscapeDB, SchemaCompatibilityError
 from elspeth.core.landscape.schema import SQLITE_SCHEMA_EPOCH, metadata, schema_identity_table
 from elspeth.core.schema_identity import insert_schema_identity
 from elspeth.web.auth.local import LocalAuthStorageSecurityError, validate_existing_local_auth_store
 from elspeth.web.auth.local_schema import AUTH_SCHEMA_STATEMENTS, LocalAuthSchemaError
+from elspeth.web.config import WebSettings
 from elspeth.web.local_store_admission import admit_local_stores
 from elspeth.web.sessions.engine import create_session_engine
 from elspeth.web.sessions.models import SESSION_DB_APPLICATION_ID, SESSION_SCHEMA_EPOCH
@@ -87,10 +90,10 @@ def _incomplete_landscape(path, kind):
         conn.execute(
             text(
                 "INSERT INTO runs (run_id, started_at, config_hash, settings_json, canonical_version, status, "
-                "openrouter_catalog_sha256, openrouter_catalog_source) VALUES "
-                "('retained-run', CURRENT_TIMESTAMP, :config_hash, '{}', 'v1', 'completed', :catalog_hash, 'bundled')"
+                "openrouter_catalog_sha256, openrouter_catalog_source, rate_limit_policy_json) VALUES "
+                "('retained-run', CURRENT_TIMESTAMP, :config_hash, '{}', 'v1', 'completed', :catalog_hash, 'bundled', :policy)"
             ),
-            {"config_hash": "a" * 64, "catalog_hash": "b" * 64},
+            {"config_hash": "a" * 64, "catalog_hash": "b" * 64, "policy": NO_RATE_LIMIT_REGISTRY.to_json()},
         )
         if kind == "zero-epoch":
             conn.exec_driver_sql("PRAGMA user_version = 0")
@@ -148,6 +151,50 @@ def test_all_store_admission_refuses_before_creating_other_targets(tmp_path, bro
     for name, other in paths.items():
         if name != broken_store:
             assert not other.exists()
+
+
+@pytest.mark.parametrize("driver", ["sqlite", "sqlite+pysqlite"])
+@pytest.mark.parametrize("target", ["session_db_url", "landscape_url", "session_engine"])
+def test_memory_url_with_literal_filename_suffix_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, closed_local_settings: WebSettings, driver: str, target: str
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    url = f"{driver}:///:memory:?uri=true&cache=shared"
+    with pytest.raises(ValueError, match="file:"):
+        if target == "session_engine":
+            create_session_engine(url).dispose()
+        else:
+            admit_local_stores(closed_local_settings.model_copy(update={target: url}))
+    assert not (tmp_path / ":memory:?cache=shared").exists()
+
+
+@pytest.mark.parametrize("driver", ["sqlite", "sqlite+pysqlite"])
+@pytest.mark.parametrize("query", ["uri=true", "uri=true&cache=shared"])
+def test_sqlite_uri_without_filename_is_refused_before_sibling_bootstrap(
+    tmp_path: Path, closed_local_settings: WebSettings, driver: str, query: str
+) -> None:
+    from elspeth.web.app import create_app
+
+    settings = closed_local_settings.model_copy(update={"data_dir": tmp_path / "data", "session_db_url": f"{driver}://?{query}"})
+    with pytest.raises(SQLiteFilenameError, match="requires a database filename"):
+        create_app(settings)
+    assert not settings.data_dir.exists()
+
+
+@pytest.mark.parametrize("driver", ["sqlite", "sqlite+pysqlite"])
+@pytest.mark.parametrize("target", ["", "/:memory:"])
+def test_memory_url_with_driver_timeout_stays_in_memory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, closed_local_settings: WebSettings, driver: str, target: str
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    url = f"{driver}://{target}?timeout=3"
+    admit_local_stores(closed_local_settings.model_copy(update={"session_db_url": url, "landscape_url": url}))
+    engine = create_session_engine(url)
+    try:
+        with engine.connect() as connection:
+            assert connection.exec_driver_sql("PRAGMA database_list").one().file == ""
+    finally:
+        engine.dispose()
 
 
 def test_absent_targets_admit_without_creation_then_fresh_current_stores_reopen(tmp_path, closed_local_settings):

@@ -108,7 +108,7 @@ Registry freezes at bootstrap; orchestrator asserts equality between the registe
 - `negative_example()` requirement closes the dormant-`runtime_check` failure mode — a silently-returning `runtime_check` fails CI immediately.
 - Audit evidence is contract-orthogonal. A future non-plugin Tier-1 exception (e.g., checkpoint-integrity violation) can contribute structured context without subclassing `PluginContractViolation`.
 - TIER_1 registration is greppable at the class declaration site, requires a `reason`, and rejects plugin-module callers.
-- Secret-scrubbing on payload serialization closes the audit-legal-record-as-secret-leak vector (reviewer F-4) defensively. As of issue `elspeth-3956044fb7` / H5 the scrubber is the _second_ of a two-layer defence: violation `__init__` now rejects any undeclared payload key up-front (H5 Layer 1), so an unknown secret format cannot reach the scrubber at all. The expanded scrubber (Azure SAS, DB conn strings, basic-auth URLs, bearer/session key names) remains as defence-in-depth for cases where a schema declares a `str` field whose value happens to carry a secret (H5 Layer 2).
+- Secret-scrubbing on payload serialization closes the audit-legal-record-as-secret-leak vector (reviewer F-4) defensively. As of issue `elspeth-3956044fb7` / H5 the scrubber is the _second_ of a two-layer defence: violation `__init__` now rejects any undeclared payload key up-front (H5 Layer 1), so an unknown secret format cannot reach the scrubber at all. The expanded scrubber (Azure SAS, database URLs, basic-auth URLs, bearer/session key names) remains as defence-in-depth for cases where a schema declares a `str` field whose value happens to carry a secret (H5 Layer 2).
 
 ### Negative
 
@@ -155,7 +155,7 @@ where the 27 µs N=1 baseline = 25 µs (ADR-008 direct `verify_pass_through` on 
 
 Validation asserts `payload.keys() ⊆ required ∪ optional` AND `required ⊆ payload.keys()`. Violations raise `ValueError` with the schema name and the offending key set in the message — no debugger round-trip needed for triage.
 
-**Layer 2 patterns.** The scrubber's `_PATTERNS` tuple and `_SECRET_KEY_NAMES` frozenset were extended in the same issue to cover Azure SAS tokens (`sig=…`), ODBC- and URL-style database connection strings (`postgres(ql)?://u:p@`, `mysql://`, `mongodb(+srv)?://`, case-insensitive `Password=` / `PWD=`), HTTP(S) basic-auth URLs (with a required `user:pass@` discriminator so credential-free endpoint URIs pass through), and bearer/session key names (`session_token`, `access_token`, `refresh_token`, `auth_cookie`, `sas_token`, `connection_string`, `conn_string`). Whole-string replacement is retained — partial redaction leaks structure.
+**Layer 2 patterns.** The scrubber uses the patterns and field names of `src/elspeth/contracts/credential_material.py`. They cover known key formats, Azure SAS tokens (`sig=…`), database URLs with credentials (`postgres(ql)?://u:p@`, `mysql://`, `mariadb://`, `mongodb://`, `mssql://`, `amqp(s)://` and `redis(s)://`, in any case of letters, also with a driver such as `postgresql+psycopg://`), HTTP(S) basic-auth URLs (with a required `user:pass@` discriminator so credential-free endpoint URIs pass through), and bearer/session key names (`session_token`, `access_token`, `refresh_token`, `auth_cookie`, `sas_token`, `connection_string`, `conn_string`). Whole-string replacement is retained — partial redaction leaks structure.
 
 **Adopter obligation.** Each 2B / 2C declaration contract's ADR MUST name the concrete violation subclass and its `payload_schema` TypedDict in the "Violation" subsection. CI does not yet scan for missing schemas (subclass discoverability is weaker than contract discoverability); the review gate is the ADR itself.
 
@@ -423,7 +423,7 @@ These are the forms in use. None of them changes.
 | Form | Meaning |
 | ---- | ------- |
 | runtime val, runtime-VAL | The check itself — 73 of the 83 occurrences. |
-| runtime-VAL manifest | The record, written into the Landscape run header, of which vals and which dispatch sites were in force for a given run. Its drift check is a resume precondition (`orchestrator/resume.py`). |
+| runtime-VAL manifest | The record, written into the Landscape run header, of the ELSPETH release (`engine_version`) and of which vals and which dispatch sites were in force for a given run. Resume refuses a run recorded by another release, or by one that predates the `engine_version` field, before any topology, implementation or checkpoint-currency check (`core/checkpoint/recovery.py`, `check_run_engine_version_resumable`). Its exact drift check stays a resume precondition (`orchestrator/resume.py`). |
 | declaration val | A val on a transform (Phase 2B). |
 | boundary val | A val sited at a trust boundary rather than on a transform (Phase 2C). |
 

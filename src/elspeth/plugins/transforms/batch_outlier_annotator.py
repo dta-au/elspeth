@@ -12,15 +12,16 @@ from pydantic import Field, field_validator, model_validator
 from elspeth.contracts import Determinism
 from elspeth.contracts.contexts import TransformContext
 from elspeth.contracts.emitted_option import EmittedToOutput
-from elspeth.contracts.errors import RowErrorEntry, TransformErrorReason
+from elspeth.contracts.errors import TransformErrorReason
+from elspeth.contracts.evidence_excerpt import evidence_count, evidence_type
 from elspeth.contracts.field_collision import detect_field_collisions
-from elspeth.contracts.plugin_assistance import PluginAssistance
+from elspeth.contracts.plugin_assistance import ComposerHint, PluginAssistance
 from elspeth.contracts.schema import FieldDefinition, SchemaConfig
 from elspeth.contracts.schema_contract import FieldContract, PipelineRow, SchemaContract
 from elspeth.plugins.infrastructure.base import BaseTransform
 from elspeth.plugins.infrastructure.config_base import PluginConfigError, TransformDataConfig
 from elspeth.plugins.infrastructure.results import TransformResult
-from elspeth.plugins.transforms._batch_row_types import MAX_BATCH_ROWS, BatchRowFieldCollisionError, BatchRowTypeError
+from elspeth.plugins.transforms._batch_row_types import MAX_BATCH_ROWS, BatchRowFieldCollisionError, BatchRowTypeError, attach_row_errors
 
 type BatchOutlierAnnotationRow = dict[str, object]
 
@@ -176,12 +177,13 @@ class BatchOutlierAnnotator(BaseTransform):
     name = "batch_outlier_annotator"
     determinism = Determinism.DETERMINISTIC
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:d399987b55a5358a"
+    source_file_hash: str | None = "sha256:4dc1dbc5a6bc33dc"
     config_model = BatchOutlierAnnotatorConfig
     is_batch_aware = True
     max_batch_rows: int = MAX_BATCH_ROWS
     # Not passthrough-capable: a row whose value is null or non-finite is not emitted, and a one-row emission is TransformResult.success.
     flush_emits_one_row_per_buffered_row = False
+    flush_may_emit_multiple_rows = True
     preserves_input_values = True
     usage_when_to_use: str = (
         "Use for window-local z-score and robust-z annotations on finite numeric rows, preserving each valid "
@@ -219,14 +221,32 @@ class BatchOutlierAnnotator(BaseTransform):
                 issue_code=None,
                 summary="Annotates finite numeric rows with batch z-score and robust-z outlier fields.",
                 composer_hints=(
-                    "Use batch_outlier_annotator under aggregations with a trigger; it needs the batch distribution.",
-                    f"An aggregation trigger count above {MAX_BATCH_ROWS} is refused before the run; a flush over "
-                    f"{MAX_BATCH_ROWS} buffered rows fails the whole batch (batch_too_large), so do not rely on an "
-                    "end-of-source flush (omitted trigger) when the input can exceed it.",
-                    "value_field must be numeric; missing and non-finite values are skipped and reported, and a present non-numeric value fails the whole batch.",
-                    "output_prefix creates many annotation fields, so choose a prefix that cannot collide with input fields; an input row already carrying one fails the whole batch.",
-                    "It emits one annotated row per finite input value and may drop skipped rows from success output.",
-                    "Use output_mode: transform; skipped invalid rows prevent the one-row-per-buffered-row guarantee required by passthrough. A failed batch applies on_error to all buffered rows; discard records quarantine outcomes.",
+                    ComposerHint(
+                        "Use batch_outlier_annotator under aggregations with a trigger; it needs the batch distribution.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        f"An aggregation trigger count above {MAX_BATCH_ROWS} is refused before the run; a flush over "
+                        f"{MAX_BATCH_ROWS} buffered rows fails the whole batch (batch_too_large), so do not rely on an "
+                        "end-of-source flush (omitted trigger) when the input can exceed it.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        "value_field must be numeric; missing and non-finite values are skipped and reported, and a present non-numeric value fails the whole batch.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        "output_prefix creates many annotation fields, so choose a prefix that cannot collide with input fields; an input row already carrying one fails the whole batch.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        "It emits one annotated row per finite input value and may drop skipped rows from success output.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        "Use output_mode: transform; skipped invalid rows prevent the one-row-per-buffered-row guarantee required by passthrough. A failed batch applies on_error to all buffered rows; discard records quarantine outcomes.",
+                        requires_tools=frozenset(),
+                    ),
                 ),
             )
         return None
@@ -358,12 +378,12 @@ class BatchOutlierAnnotator(BaseTransform):
             # No coercion: a str that is not a number is not a number. A
             # present wrong-typed value fails the WHOLE batch (the None and
             # non-finite branches either side keep skip-and-report).
-            if type(raw_value) not in (int, float):
+            if type(raw_value) is not int and type(raw_value) is not float:
                 raise BatchRowTypeError(
                     field=self._value_field,
                     row_index=row_index,
                     expected="numeric (int or float)",
-                    found=type(raw_value).__name__,
+                    found=evidence_type(raw_value),
                 )
 
             if type(raw_value) is float and not math.isfinite(raw_value):
@@ -381,19 +401,14 @@ class BatchOutlierAnnotator(BaseTransform):
         missing_indices: tuple[int, ...],
         non_finite_indices: tuple[int, ...],
     ) -> TransformResult:
-        row_errors: list[RowErrorEntry] = []
-        for row_index in missing_indices:
-            row_errors.append({"row_index": row_index, "reason": "missing_value"})
-        for row_index in non_finite_indices:
-            row_errors.append({"row_index": row_index, "reason": "non_finite_value"})
         reason: TransformErrorReason = {
             "reason": "validation_failed",
             "cause": "no_finite_values",
-            "batch_size": batch_size,
+            "batch_size": evidence_count(batch_size),
             "valid_count": 0,
-            "skipped_count": len(missing_indices) + len(non_finite_indices),
-            "row_errors": row_errors,
+            "skipped_count": evidence_count(len(missing_indices) + len(non_finite_indices)),
         }
+        attach_row_errors(reason, ("missing_value", missing_indices), ("non_finite_value", non_finite_indices))
         return TransformResult.error(reason, retryable=False)
 
     @staticmethod
@@ -415,8 +430,8 @@ class BatchOutlierAnnotator(BaseTransform):
         reason: TransformErrorReason = {
             "reason": "float_overflow",
             "operation": operation or "outlier_annotation",
-            "batch_size": batch_size,
-            "valid_count": valid_count,
+            "batch_size": evidence_count(batch_size),
+            "valid_count": evidence_count(valid_count),
         }
         return TransformResult.error(reason, retryable=False)
 
@@ -425,8 +440,8 @@ class BatchOutlierAnnotator(BaseTransform):
         reason: TransformErrorReason = {
             "reason": "validation_failed",
             "cause": "batch_too_large",
-            "batch_size": batch_size,
-            "expected": f"at most {max_batch_rows} rows",
+            "batch_size": evidence_count(batch_size),
+            "expected": f"at most {evidence_count(max_batch_rows)} rows",
         }
         return TransformResult.error(reason, retryable=False)
 

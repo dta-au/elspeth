@@ -12,11 +12,13 @@ from elspeth.cli import _emit_not_resumable_event, app
 from elspeth.contracts import Checkpoint
 from elspeth.contracts import errors as contract_errors
 from elspeth.contracts.checkpoint import ResumeRefusalCause
+from elspeth.contracts.hashing import canonical_json
 from elspeth.core.checkpoint.recovery import NonResumableRunError, RecoveryManager
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.run_coordination_repository import RunCoordinationRepository
 from elspeth.core.landscape.run_lifecycle_repository import RunLifecycleRepository
 from elspeth.core.landscape.schema import checkpoints_table, run_workers_table, runs_table
+from elspeth.core.payload_ledger.provisioning import provision_payload_root
 from elspeth.engine.orchestrator import Orchestrator
 from tests.fixtures.landscape import insert_crashed_leader_seat
 from tests.integration.cli.test_cli import _make_jsonl_settings
@@ -175,6 +177,30 @@ def test_cli_advisory_reports_old_version_as_not_resumable(tmp_path: Path, comma
         assert "canonical version changed" in payload["resume_reason"]
 
 
+def test_cli_resume_reports_restart_for_unversioned_manifest(tmp_path: Path) -> None:
+    settings = _make_jsonl_settings(tmp_path)
+    initial = CliRunner().invoke(app, ["run", "-s", str(settings), "--execute"])
+    assert initial.exit_code == 0, initial.output
+    db_path = tmp_path / "landscape.db"
+    with LandscapeDB.from_url(f"sqlite:///{db_path}", create_tables=False) as db, db.engine.begin() as connection:
+        run_id, recorded = connection.execute(select(runs_table.c.run_id, runs_table.c.runtime_val_manifest_json)).one()
+        manifest = json.loads(recorded)
+        manifest.pop("engine_version", None)
+        connection.execute(
+            update(runs_table)
+            .where(runs_table.c.run_id == run_id)
+            .values(status="failed", completed_at=None, runtime_val_manifest_json=canonical_json(manifest))
+        )
+
+    result = CliRunner().invoke(app, ["resume", run_id, "-s", str(settings), "--format", "json"])
+    assert result.exit_code == 1, result.output
+    payload = json.loads(result.stderr)
+    assert payload["event"] == "not_resumable"
+    assert payload["reason"] == "engine_version_changed"
+    assert "an earlier release" in payload["message"]
+    assert "Restart" in payload["message"]
+
+
 @pytest.mark.parametrize("exists, expected", [(False, "run_not_found"), (True, "run_terminal")])
 def test_resume_real_status_refusal_is_json(tmp_path: Path, exists: bool, expected: str) -> None:
     db_path = tmp_path / "landscape.db"
@@ -221,23 +247,23 @@ def test_same_human_reason_keeps_distinct_observed_codes(capsys: pytest.CaptureF
 def test_export_transaction_refusal_reaches_cli_after_state_changes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, expected: str) -> None:
     """The admission transaction selects the code; rendering never reclassifies it."""
     monkeypatch.chdir(tmp_path)
-    (tmp_path / ".elspeth" / "payloads").mkdir(parents=True, mode=0o700)
     db_path = tmp_path / "landscape.db"
     _make_landscape_db_with_run(db_path)
     settings = _write_settings(tmp_path, db_path)
     with LandscapeDB.from_url(f"sqlite:///{db_path}", create_tables=False) as db:
+        provision_payload_root(db, tmp_path / ".elspeth" / "payloads")
         with db.engine.begin() as connection:
             insert_crashed_leader_seat(connection, run_id="run-export")
         repo = RunCoordinationRepository(db.engine)
         incumbent = repo.acquire_export_leadership(run_id="run-export", worker_id="incumbent", window_seconds=80)
         original = RunCoordinationRepository.acquire_export_leadership
 
-        def acquire(self, *, run_id, worker_id, window_seconds):
+        def acquire(self, *, run_id, worker_id, window_seconds, payload_binding=None):
             if expected == "run_not_finalized":
                 with db.engine.begin() as connection:
                     connection.execute(update(runs_table).where(runs_table.c.run_id == run_id).values(status="running", completed_at=None))
             try:
-                return original(self, run_id=run_id, worker_id=worker_id, window_seconds=window_seconds)
+                return original(self, run_id=run_id, worker_id=worker_id, window_seconds=window_seconds, payload_binding=payload_binding)
             except NonResumableRunError:
                 # Undo the refusal condition before the actual CLI handler runs.
                 if expected == "leader_live":
@@ -283,9 +309,9 @@ def test_post_preflight_format_refusal_reaches_cli(
         with db.engine.begin() as connection:
             run_id = connection.execute(select(runs_table.c.run_id)).scalar_one()
             connection.execute(update(runs_table).where(runs_table.c.run_id == run_id).values(status="failed"))
-        original = RecoveryManager.count_active_scheduler_work
+        original = RecoveryManager.count_work_awaiting_resume
 
-        def format_changes_after_preflight(self: RecoveryManager, observed_run_id: str) -> int:
+        def format_changes_after_preflight(self: RecoveryManager, observed_run_id: str) -> tuple[int, int]:
             # The checkpoint changes after the CLI's advisory preflight read;
             # the resume's own checkpoint re-verification must refuse it.
             with db.engine.begin() as connection:
@@ -295,7 +321,7 @@ def test_post_preflight_format_refusal_reaches_cli(
             return original(self, observed_run_id)
 
         with patch.object(
-            RecoveryManager, "count_active_scheduler_work", autospec=True, side_effect=format_changes_after_preflight
+            RecoveryManager, "count_work_awaiting_resume", autospec=True, side_effect=format_changes_after_preflight
         ) as preflight_read:
             result = runner.invoke(app, ["resume", run_id, "-s", str(settings), "--execute", "--format", "json"])
         preflight_read.assert_called_once()

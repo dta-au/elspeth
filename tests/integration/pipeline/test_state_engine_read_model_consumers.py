@@ -21,6 +21,7 @@ import pytest
 
 import elspeth.engine.orchestrator.resume as resume_module
 from elspeth.contracts.coordination import DEFAULT_RUN_LIVENESS_WINDOW_SECONDS
+from elspeth.core.dag.group_bindings import GroupBindingRegistry
 from elspeth.engine.barrier_coordination import BarrierIntakeCoordinator, BarrierIntakePassOutcome
 from elspeth.engine.orchestrator.resume import ResumeCoordinator
 from elspeth.engine.processor import RowProcessor
@@ -39,7 +40,7 @@ class _ProcessorSchedulerSpy:
         self.unquiesced = 0
         self.active = 0
         self.peer_owners: tuple[str, ...] = ()
-        self.blocked_rows: list[object] = []
+        self.blocked = 0
 
     def count_unresolved_work(self, *, run_id: str) -> int:
         self.calls.append(("count_unresolved_work", {"run_id": run_id}))
@@ -53,18 +54,22 @@ class _ProcessorSchedulerSpy:
         self.calls.append(("count_active_work", {"run_id": run_id}))
         return self.active
 
-    def peer_active_leases(self, *, run_id: str, caller_owner: str) -> tuple[str, ...]:
+    @property
+    def reads(self) -> _ProcessorSchedulerSpy:
+        return self
+
+    def peer_producer_owners(self, *, run_id: str, caller_owner: str) -> tuple[str, ...]:
         self.calls.append(
             (
-                "peer_active_leases",
+                "peer_producer_owners",
                 {"run_id": run_id, "caller_owner": caller_owner},
             )
         )
         return self.peer_owners
 
-    def list_blocked_barrier_items(self, *, run_id: str) -> list[object]:
-        self.calls.append(("list_blocked_barrier_items", {"run_id": run_id}))
-        return self.blocked_rows
+    def count_blocked_barrier_items(self, *, run_id: str) -> int:
+        self.calls.append(("count_blocked_barrier_items", {"run_id": run_id}))
+        return self.blocked
 
 
 class _FixedClock:
@@ -74,6 +79,7 @@ class _FixedClock:
 
 def _processor(spy: _ProcessorSchedulerSpy) -> RowProcessor:
     processor: Any = object.__new__(RowProcessor)
+    processor._group_bindings = GroupBindingRegistry(bindings=())
     processor._scheduler = spy
     processor._run_id = RUN_ID
     processor._scheduler_lease_owner = "leader-owner"
@@ -86,6 +92,7 @@ def _processor(spy: _ProcessorSchedulerSpy) -> RowProcessor:
     [
         pytest.param(RowProcessor.has_unresolved_scheduler_work, "unresolved", "count_unresolved_work", id="RM-01"),
         pytest.param(RowProcessor.has_scheduled_work, "active", "count_active_work", id="RM-03"),
+        pytest.param(RowProcessor.has_blocked_barrier_work, "blocked", "count_blocked_barrier_items", id="RM-12"),
     ],
 )
 @pytest.mark.parametrize(("selector_result", "expected"), [(0, False), (3, True)])
@@ -96,7 +103,7 @@ def test_boolean_processor_consumers_use_the_exact_count(
     selector_result: int,
     expected: bool,
 ) -> None:
-    """RM-01/RM-03: zero is false and every positive count is true."""
+    """Zero is false and every positive count is true."""
     spy = _ProcessorSchedulerSpy()
     vars(spy)[selector_field] = selector_result
 
@@ -119,19 +126,10 @@ def test_rm06_processor_preserves_peer_owner_order_and_selector_arguments() -> N
     assert _processor(spy).peer_active_lease_owners() == ("worker-z", "worker-a")
     assert spy.calls == [
         (
-            "peer_active_leases",
+            "peer_producer_owners",
             {"run_id": RUN_ID, "caller_owner": "leader-owner"},
         )
     ]
-
-
-@pytest.mark.parametrize(("rows", "expected"), [([], False), ([object()], True)])
-def test_rm12_processor_barrier_decision_uses_exact_listing_emptiness(rows: list[object], expected: bool) -> None:
-    spy = _ProcessorSchedulerSpy()
-    spy.blocked_rows = rows
-
-    assert _processor(spy).has_blocked_barrier_work() is expected
-    assert spy.calls == [("list_blocked_barrier_items", {"run_id": RUN_ID})]
 
 
 class _MaintenanceProcessor:
@@ -176,8 +174,8 @@ class _MaintenanceScheduler:
     def __init__(self, trace: list[object]) -> None:
         self._trace = trace
 
-    def recover_expired_leases(self, *, coordination_token: object) -> int:
-        self._trace.append(("recover", coordination_token))
+    def recover_expired_leases(self, *, coordination_token: object, stall_budget_seconds: float) -> int:
+        self._trace.append(("recover", coordination_token, stall_budget_seconds))
         return 4
 
 
@@ -192,6 +190,7 @@ def test_rm08_maintenance_evicts_exact_dead_worker_listing_in_order() -> None:
     drain._run_coordination = _MaintenanceRunCoordination(trace)
     drain._scheduler = _MaintenanceScheduler(trace)
     drain._run_id = RUN_ID
+    drain._item_stall_seconds = 1234.5
     drain._scheduler_drains_since_maintenance = 9
 
     assert drain.run_maintenance() == 4
@@ -202,7 +201,7 @@ def test_rm08_maintenance_evicts_exact_dead_worker_listing_in_order() -> None:
         if isinstance(entry, tuple) and entry[0] == "evict":
             evicted_worker_ids.append(entry[2])
     assert evicted_worker_ids == ["dead-z", "dead-a"]
-    assert trace[-1] == ("recover", token)
+    assert trace[-1] == ("recover", token, 1234.5)
     assert drain._scheduler_drains_since_maintenance == 0
 
 
@@ -254,6 +253,8 @@ def test_rm13_barrier_intake_adopts_the_exact_pending_listing_in_order() -> None
     scheduler = _PendingBarrierScheduler(rows)
     adopted: list[object] = []
     coordinator: Any = object.__new__(BarrierIntakeCoordinator)
+    coordinator._group_bindings = GroupBindingRegistry(bindings=())
+    coordinator._settlement_bindings = None
     coordinator._scheduler = scheduler
     coordinator._run_id = RUN_ID
     coordinator._aggregation_settings = {"agg": object()}
@@ -264,6 +265,8 @@ def test_rm13_barrier_intake_adopts_the_exact_pending_listing_in_order() -> None
     coordinator._collector_executor = None
     coordinator._collector_node_ids = {}
     coordinator._collector_restore_sweep_owed = False
+    coordinator._coalesce_restore_sweep_owed = False
+    coordinator._group_failure_repark_owed = False
     coordinator._aggregation_fire_owed = set()
     coordinator._failed_group_notes = {}
     context = SimpleNamespace(shutdown_event=None)
@@ -309,11 +312,9 @@ def _function_node(contract: _ArchitectureContract) -> ast.FunctionDef:
                 "SchedulerDrainCoordinator",
                 "drain_claims",
                 (
-                    "pending_ids = list(pending_items.keys())",
-                    "self._scheduler.count_ready_in_set(run_id=self._run_id, work_item_ids=pending_ids)",
-                    "self._scheduler.count_failed_in_set(run_id=self._run_id, work_item_ids=pending_ids)",
-                    "self._scheduler.has_peer_owned_work(run_id=self._run_id, caller_owner=self._scheduler_lease_owner, work_item_ids=pending_ids)",
-                    "ready_count == 0 and failed_count == 0",
+                    "pending = {work_item_id: (item.token.token_id, item.token.row_id, item.current_node_id) "
+                    "for work_item_id, item in pending_items.items()}",
+                    "if self._scheduler.reads.can_relinquish_pending(run_id=self._run_id, caller_owner=self._scheduler_lease_owner, pending=pending):",
                     "pending_items.clear()",
                 ),
             ),

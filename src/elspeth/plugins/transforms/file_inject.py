@@ -36,7 +36,7 @@ from elspeth.contracts.contexts import TransformContext
 from elspeth.contracts.contract_propagation import narrow_contract_to_output
 from elspeth.contracts.emitted_option import EmittedToOutput
 from elspeth.contracts.identifiers import validate_field_name
-from elspeth.contracts.plugin_assistance import PluginAssistance
+from elspeth.contracts.plugin_assistance import ComposerHint, PluginAssistance
 from elspeth.contracts.schema import FieldDefinition, SchemaConfig, declare_missing_guaranteed_fields
 from elspeth.contracts.schema_contract import PipelineRow
 from elspeth.core.canonical import is_non_canonical_number
@@ -386,7 +386,7 @@ class FileInjectConfig(TransformDataConfig):
         default=None,
         description=(
             "mode 'select' only. What to do when the row's key value names no entry: fail the row (the default), "
-            "write null, or write default_content."
+            'write null, or write default_content. To write null, give "null" (that string); a bare null means unset.'
         ),
     )
     default_content: Annotated[
@@ -486,7 +486,9 @@ class FileInjectConfig(TransformDataConfig):
             # None means "not set", so a dumped config validates again unchanged.
             if self.on_miss == "default":
                 if self.default_content is None:
-                    raise ValueError("on_miss is 'default' but default_content is not set; to write a null, use on_miss: null")
+                    raise ValueError(
+                        "on_miss is 'default' but default_content is not set; to write a null, use on_miss: \"null\" (that string)"
+                    )
                 node_bytes = _default_content_size(self.default_content)
                 miss_values.append(self.default_content)
             elif self.default_content is not None:
@@ -657,7 +659,7 @@ class FileInject(BaseTransform):
     name = "file_inject"
     determinism = Determinism.DETERMINISTIC
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:984f1065b34bb6cc"
+    source_file_hash: str | None = "sha256:9b8cbd6ad88d73e1"
     config_model = FileInjectConfig
     passes_through_input = True
     usage_when_to_use: str = (
@@ -738,37 +740,84 @@ class FileInject(BaseTransform):
                 issue_code=None,
                 summary="Write the whole content of bound files into row fields, for every row or chosen by a row value.",
                 composer_hints=(
-                    "The files are configuration, not a source: they are fixed when the run starts and are not fetched.",
-                    "mode has no default. mode: all writes every files entry onto every row, each to the output_field "
-                    "set inside that entry. mode: select writes one entry, the one whose name equals the row's "
-                    "key_field value, to the top-level output_field.",
-                    "In mode select the entry names are the key values. They are compared exactly, with no trimming "
-                    "and no case folding, and the key value must be a string; quote every entry name. In the composer "
-                    "a name must start with a letter or '_' and use only letters, digits, '_' and '-'.",
-                    "on_miss applies to mode select only and defaults to fail, because a row without its guidance "
-                    "looks like any other row at a sink. Use null to continue. "
-                    "A row with no key_field, or a non-string value there, is a row error under every on_miss.",
-                    "on_miss: default with default_content works in CLI settings only. The composer does not accept "
-                    "default_content: use on_miss null or fail there and handle the miss downstream.",
-                    "Set format on every entry: text, json, jsonl or csv. It is never inferred from a file name. "
-                    "text writes the content as one string, unmodified; json writes the parsed value; jsonl and csv "
-                    "write a list, and csv cells remain strings.",
-                    "In the composer an entry's content must be a file the user uploaded; anything else is refused. "
-                    "Do not use create_blob to supply file_inject content, and do not write literal text into "
-                    "content. If the user has not uploaded the text, tell them to save it as a file and upload it.",
-                    "Then find the ready upload with list_blobs and get_blob_metadata. For an entry that already "
-                    "exists, attach it with wire_blob_inline_ref at 'node:<node_id>.options.files.<entry_name>.content'.",
-                    "When the call creates the node or the entry, set that entry's content to "
-                    '{"blob_ref": "<blob_id>", "mode": "inline_content", "sha256": "<content_hash>"} with the '
-                    "blob's id and content_hash.",
-                    "On the CLI put content_file: <name> under each entry, beside settings.yaml; the loader reads it "
-                    "into that entry's content.",
-                    "An output field must not already exist on the arriving row: file_inject never overwrites, and "
-                    "a row that already carries the field is a row error. Pick a new name.",
-                    "Every entry is parsed when the configuration is validated, so malformed json, jsonl or csv "
-                    "fails there rather than on a row. Parsed values are capped per entry and per node; keep bound "
-                    "files small.",
-                    "To choose one record of a keyed table rather than one whole file, use reference_join.",
+                    ComposerHint(
+                        "The files are configuration, not a source: they are fixed when the run starts and are not fetched.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "mode has no default. mode: all writes every files entry onto every row, each to the output_field "
+                        "set inside that entry. mode: select writes one entry, the one whose name equals the row's "
+                        "key_field value, to the top-level output_field.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "In mode select the entry names are the key values. They are compared exactly, with no trimming "
+                        "and no case folding, and the key value must be a string; quote every entry name. In the composer "
+                        "a name must start with a letter or '_' and use only letters, digits, '_' and '-'.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "on_miss applies to mode select only and defaults to fail, because a row without its guidance "
+                        'looks like any other row at a sink. To continue, use "null" (that string; bare null is unset). '
+                        "A row with no key_field, or a non-string value there, is a row error under every on_miss.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "on_miss: default with default_content works in CLI settings only. The composer does not accept "
+                        'default_content: use on_miss: "null" (that string) or on_miss: "fail" there and handle the miss downstream.',
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "Set format on every entry: text, json, jsonl or csv. It is never inferred from a file name. "
+                        "text writes the content as one string, unmodified; json writes the parsed value; jsonl and csv "
+                        "write a list, and csv cells remain strings.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "Do not use create_blob to supply file_inject content.",
+                        frozenset({"create_blob"}),
+                    ),
+                    ComposerHint(
+                        "In the composer an entry's content must be a file the user uploaded; anything else is refused, "
+                        "so do not write literal text into content. If the user has not uploaded the text, tell them "
+                        "to save it as a file and upload it.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "Then find the ready upload with list_blobs and get_blob_metadata.",
+                        frozenset({"list_blobs", "get_blob_metadata"}),
+                    ),
+                    ComposerHint(
+                        "For an entry that already exists, attach it with wire_blob_inline_ref at "
+                        "'node:<node_id>.options.files.<entry_name>.content'.",
+                        frozenset({"wire_blob_inline_ref"}),
+                    ),
+                    ComposerHint(
+                        "When the call creates the node or the entry, set that entry's content to "
+                        '{"blob_ref": "<blob_id>", "mode": "inline_content", "sha256": "<content_hash>"} with the '
+                        "blob's id and content_hash.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "On the CLI put content_file: <name> under each entry, beside settings.yaml; the loader reads it "
+                        "into that entry's content.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "An output field must not already exist on the arriving row: file_inject never overwrites, and "
+                        "a row that already carries the field is a row error. Pick a new name.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "Every entry is parsed when the configuration is validated, so malformed json, jsonl or csv "
+                        "fails there rather than on a row. Parsed values are capped per entry and per node; keep bound "
+                        "files small.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "To choose one record of a keyed table rather than one whole file, use reference_join.",
+                        frozenset(),
+                    ),
                 ),
             )
         return None

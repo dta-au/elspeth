@@ -39,7 +39,8 @@ from elspeth.contracts.scheduler import TokenWorkStatus
 from elspeth.contracts.sink_effects import SinkEffectExecutionPurpose, SinkEffectInputKind
 from elspeth.core.dag import ExecutionGraph
 from elspeth.core.landscape import LandscapeDB
-from elspeth.core.landscape.schema import runs_table, token_outcomes_table, token_work_items_table
+from elspeth.core.landscape.scheduler_repository import TokenSchedulerRepository
+from elspeth.core.landscape.schema import group_losses_table, runs_table, token_outcomes_table, token_work_items_table
 from elspeth.core.payload_store import FilesystemPayloadStore
 from elspeth.engine.coalesce_executor import CoalesceExecutor, CoalesceOutcome
 from elspeth.engine.orchestrator import Orchestrator
@@ -54,6 +55,7 @@ from elspeth.plugins.infrastructure.results import TransformResult
 from elspeth.plugins.infrastructure.runtime_factory import instantiate_plugins_from_config
 from elspeth.plugins.transforms.llm.model_catalog import read_openrouter_catalog_snapshot_id
 from elspeth.plugins.transforms.value_transform import ValueTransform
+from tests.e2e.recovery.test_resume_late_follower_sink import _park_remaining_row
 
 _HEAD = """
 sources:
@@ -373,6 +375,59 @@ def test_merge_fired_by_the_last_lost_branch_continues_past_the_coalesce(
 
     _assert_same_as_arrival_fired(subject, control)
     assert [row["after"] for row in subject["merged_rows"]] == ["merge"]
+
+
+@pytest.mark.parametrize("a2_route", ["discard", "sink"])
+def test_peer_parks_loss_fired_merge_before_parent_disposition(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, a2_route: str) -> None:
+    edit = _edit(a2_route=a2_route, loss_last=True)
+    shape = "flat-continuing"
+    solo = _run_and_observe(tmp_path / "solo", monkeypatch, shape, edit)
+    assert solo["loss_fired_merge"] and solo["branch_order"] == ["a1", "a2"]
+    assert solo["status"] == "completed_with_failures"
+    assert [row["after"] for row in solo["merged_rows"]] == ["merge"]
+    root = tmp_path / "joined"
+    peer = _build(root, shape, edit)
+    db = peer["db"]
+    work = token_work_items_table.c
+    losses = group_losses_table.c
+    complete = TokenSchedulerRepository.complete_barrier
+    handoffs: list[tuple[str, str]] = []
+
+    def after_release(self: TokenSchedulerRepository, **kwargs: Any) -> int:
+        count = complete(self, **kwargs)
+        if kwargs["barrier_key"] == "merge_inner":
+            [child] = kwargs["emitted_ready"]
+            with db.connection() as conn:
+                ready = conn.execute(select(token_work_items_table).where(work.status == "ready")).one()
+                parent = conn.execute(select(token_work_items_table).where(work.status == "leased")).one()
+            assert ready.token_id == child.token_id
+            assert parent.node_id == peer["graph"].get_transform_id_map()[1]
+            owner = _park_remaining_row(peer, ready.run_id)
+            with db.connection() as conn:
+                row = conn.execute(select(token_work_items_table).where(work.work_item_id == ready.work_item_id)).one()
+                assert (row.status, row.pending_sink_name, row.lease_owner) == ("pending_sink", "merged", owner)
+                assert row.row_payload_json != ready.row_payload_json
+                assert self.deserialize_row_payload(row.row_payload_json)["after"] == "merge"
+                assert conn.execute(select(work.token_id).where(work.status == "leased")).scalar_one() == parent.token_id
+                # A discarded row's loss commits with its outcome. No loss is applied until the parent's claim closes.
+                recorded = conn.execute(select(losses.token_id, losses.reason, losses.adopted_epoch)).all()
+                assert recorded == ([(parent.token_id, "quarantined", None)] if a2_route == "discard" else [])
+            handoffs.append((parent.token_id, child.token_id))
+        return count
+
+    try:
+        monkeypatch.setattr(TokenSchedulerRepository, "complete_barrier", after_release)
+        joined = _run_and_observe(root, monkeypatch, shape, edit)
+        [(parent, merged)] = handoffs
+        with db.connection() as conn:
+            assert conn.execute(select(work.status).where(work.token_id == merged)).scalar_one() == "terminal"
+            loss = conn.execute(select(group_losses_table)).one()
+            assert (loss.closer_name, loss.member_key, loss.token_id) == ("merge_inner", "inner_a2", parent)
+            assert loss.reason == ("quarantined" if a2_route == "discard" else "error_routed")
+            assert loss.adopted_epoch == 1
+        assert joined == solo
+    finally:
+        db.close()
 
 
 @pytest.mark.parametrize(

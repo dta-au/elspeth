@@ -20,9 +20,11 @@ from typing import Any, Protocol
 import pytest
 
 from elspeth.contracts import TransformResult
+from elspeth.contracts.completion_verdict import CompletionCheck
 from elspeth.contracts.coordination import CoordinationToken
 from elspeth.contracts.token_usage import TokenUsage
 from elspeth.plugins.infrastructure.batching.ports import CollectorOutputPort
+from elspeth.plugins.infrastructure.clients.base import CallTiming
 from elspeth.plugins.transforms.llm.provider import LLMAuditParent, LLMQueryResult
 from elspeth.plugins.transforms.llm.transform import LLMTransform
 from elspeth.testing import make_pipeline_row
@@ -117,6 +119,8 @@ class _ProviderDouble:
         max_tokens: int | None,
         audit_parent: LLMAuditParent,
         response_format: dict[str, object] | None = None,
+        completion_check: CompletionCheck | None = None,
+        timing: CallTiming | None = None,
     ) -> LLMQueryResult:
         return self._execute_query(
             messages,

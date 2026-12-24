@@ -49,6 +49,7 @@ __all__ = [
     "is_cacheable_discovery_tool",
     "is_discovery_tool",
     "is_mutation_tool",
+    "is_proposal_eligible_tool",
     "is_session_aware_tool",
 ]
 
@@ -121,3 +122,10 @@ _IMMEDIATE_BLOB_CREATE_TOOL_NAMES: Final[frozenset[str]] = frozenset({"create_bl
 def is_approval_required_blob_store_only_mutation_tool(name: str) -> bool:
     """Return True for blob-only mutations that must not bypass explicit approval."""
     return is_blob_store_only_mutation_tool(name) and name not in _IMMEDIATE_BLOB_CREATE_TOOL_NAMES
+
+
+def is_proposal_eligible_tool(name: str) -> bool:
+    """Return True for tools eligible to be staged and replayed as approval proposals."""
+    return is_mutation_tool(name) and (
+        not is_blob_store_only_mutation_tool(name) or is_approval_required_blob_store_only_mutation_tool(name)
+    )

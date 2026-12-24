@@ -54,15 +54,75 @@ def test_running_landscape_is_failed_before_cleanup_ack(request, cleanup_fails):
                 with pytest.raises(RuntimeError, match="cleanup remains pending"):
                     loop.run_until_complete(execution_service._settle_admission_refusal(UUID(run.run_id), _execute_lease()))
                 sessions.session_operation_authority.mutate.assert_not_called()
-                # The lease owns its child failure too: explicitly verify that
-                # close surfaces it while still releasing lifecycle resources.
-                with pytest.raises(RuntimeError, match="cleanup remains pending"):
-                    loop.run_until_complete(_execute_lease().close())
+                # The failure is this run's alone, so the lease closes without it.
+                loop.run_until_complete(_execute_lease().close())
                 assert _execute_lease().closed
             else:
                 loop.run_until_complete(execution_service._settle_admission_refusal(UUID(run.run_id), _execute_lease()))
                 sessions.session_operation_authority.mutate.assert_called_once()
         assert repositories.run_lifecycle.get_run(run.run_id).status is RunStatus.FAILED
+
+
+@pytest.mark.parametrize("initial_status", [RunStatus.RUNNING, RunStatus.FAILED, RunStatus.INTERRUPTED])
+def test_refused_recovery_invalidates_displaced_payload_attempt(request, tmp_path, initial_status):
+    """A changed policy can refuse a previously permitted run after its source drained."""
+    from unittest.mock import create_autospec
+
+    from sqlalchemy import select
+
+    from elspeth.contracts.run_start import RunStartPermitBinding
+    from elspeth.core.landscape.schema import PayloadAttemptState, RunSourceLifecycleState, payload_attempts_table, run_coordination_table
+    from elspeth.web.execution.recovery import observe_run
+    from tests.fixtures.landscape import expire_leader_seat, expire_worker
+    from tests.fixtures.run_payload_admission import begin_run_with_pending_payload
+
+    settings = request.getfixturevalue("mock_settings")
+    settings.data_dir = tmp_path
+    settings.landscape_url = f"sqlite:///{tmp_path}/audit.db"
+    settings.payload_store_path = tmp_path / "configured-payloads"
+    execution_service = request.getfixturevalue("service")
+    sessions = request.getfixturevalue("mock_session_service")
+    loop = request.getfixturevalue("real_loop")
+    execution_service._blob_service = create_autospec(BlobServiceImpl, instance=True)
+    execution_service._blob_service.finalize_run_output_blobs.return_value = BlobFinalizationResult(finalized=(), errors=())
+    run_id = str(uuid4())
+    permit = RunStartPermitBinding(run_id, "permit-1", 1, "e" * 64)
+    with LandscapeDB.from_url(settings.get_landscape_url()) as db:
+        repositories = RecorderFactory(db)
+        owner, pending = begin_run_with_pending_payload(
+            db, repositories, root=settings.get_payload_store_path(), permit=permit, source_state=RunSourceLifecycleState.EXHAUSTED
+        )
+        expire_leader_seat(db, run_id)
+        expire_worker(db.engine, owner.worker_id)
+        observed = observe_run(settings.get_landscape_url(), run_id, create_tables=False)
+        assert observed.status is RunStatus.RUNNING and not observed.live_leader
+        assert observed.sources_complete is True and not observed.admission_prepared
+
+        # The old owner can still finish between recovery's observation and
+        # refusal settlement's first read if nobody has displaced its epoch.
+        if initial_status is not RunStatus.RUNNING:
+            repositories.run_lifecycle.complete_run(initial_status, coordination_token=owner)
+            repositories.run_coordination.release_seat(token=owner)
+        attempts = payload_attempts_table.c
+        attempt = select(attempts.state, attempts.disposition_id).where(attempts.attempt_id == pending.attempt_id)
+        with db.read_only_connection() as conn:
+            assert conn.execute(attempt).one() == (PayloadAttemptState.PENDING, None)
+
+        lease = _execute_lease()
+        loop.run_until_complete(execution_service._settle_admission_refusal(UUID(run_id), lease))
+
+        expected_status = RunStatus.FAILED if initial_status is RunStatus.RUNNING else initial_status
+        assert repositories.run_lifecycle.get_run(run_id).status is expected_status
+        with db.read_only_connection() as conn:
+            state, disposition = conn.execute(attempt).one()
+            assert state == PayloadAttemptState.INVALIDATED and disposition is not None
+            seats = run_coordination_table.c
+            seat = conn.execute(select(seats.leader_epoch, seats.leader_worker_id).where(seats.run_id == run_id)).one()
+            assert seat == (owner.leader_epoch + (2 if initial_status is RunStatus.RUNNING else 1), None)
+        execution_service._blob_service.finalize_run_output_blobs.assert_awaited_once_with(
+            UUID(run_id), success=False, session_operation_context=lease.context
+        )
+        sessions.session_operation_authority.mutate.assert_called_once()
 
 
 @pytest.mark.parametrize("initial_status", [RunStatus.RUNNING, RunStatus.FAILED, RunStatus.INTERRUPTED])
@@ -163,10 +223,17 @@ def test_refused_start_of_a_run_that_ends_on_its_own_keeps_the_runs_outcome(requ
         else:
             real_acquire = RunCoordinationRepository.acquire_run_leadership
 
-            def owner_ends_before_the_takeover(self, *, run_id, worker_id, window_seconds, entry_point):
+            def owner_ends_before_the_takeover(self, *, run_id, worker_id, window_seconds, entry_point, payload_binding):
                 if not owner_rows:
                     owner_records_its_outcome()
-                return real_acquire(self, run_id=run_id, worker_id=worker_id, window_seconds=window_seconds, entry_point=entry_point)
+                return real_acquire(
+                    self,
+                    run_id=run_id,
+                    worker_id=worker_id,
+                    window_seconds=window_seconds,
+                    entry_point=entry_point,
+                    payload_binding=payload_binding,
+                )
 
             monkeypatch.setattr(RunCoordinationRepository, "acquire_run_leadership", owner_ends_before_the_takeover)
         execution_service._blob_service = create_autospec(BlobServiceImpl, instance=True)
@@ -179,10 +246,8 @@ def test_refused_start_of_a_run_that_ends_on_its_own_keeps_the_runs_outcome(requ
                 with pytest.raises(AuditIntegrityError, match="Admission refusal conflicts with a successful Landscape result"):
                     loop.run_until_complete(execution_service._settle_admission_refusal(UUID(run.run_id), _execute_lease()))
                 sessions.session_operation_authority.mutate.assert_not_called()
-                # The lease owns its child failure: close surfaces it while
-                # still releasing lifecycle resources.
-                with pytest.raises(AuditIntegrityError, match="Admission refusal conflicts with a successful Landscape result"):
-                    loop.run_until_complete(_execute_lease().close())
+                # The failure is this run's alone, so the lease closes without it.
+                loop.run_until_complete(_execute_lease().close())
                 assert _execute_lease().closed
         assert len(owner_rows) == 1, "the owner's completion never ran"
         with db.engine.connect() as conn:
@@ -238,13 +303,27 @@ async def test_refused_start_of_a_run_revived_before_its_reread_defers_without_w
         image = {}
         real_acquire = RunCoordinationRepository.acquire_run_leadership
 
-        def owner_ends_then_a_resume_revives(self, *, run_id, worker_id, window_seconds, entry_point):
+        def owner_ends_then_a_resume_revives(self, *, run_id, worker_id, window_seconds, entry_point, payload_binding):
             if entry_point != "web-admission-refusal":
-                return real_acquire(self, run_id=run_id, worker_id=worker_id, window_seconds=window_seconds, entry_point=entry_point)
+                return real_acquire(
+                    self,
+                    run_id=run_id,
+                    worker_id=worker_id,
+                    window_seconds=window_seconds,
+                    entry_point=entry_point,
+                    payload_binding=payload_binding,
+                )
             repositories.run_lifecycle.complete_run(RunStatus.FAILED, coordination_token=owner)
             repositories.run_coordination.release_seat(token=owner)
             try:
-                return real_acquire(self, run_id=run_id, worker_id=worker_id, window_seconds=window_seconds, entry_point=entry_point)
+                return real_acquire(
+                    self,
+                    run_id=run_id,
+                    worker_id=worker_id,
+                    window_seconds=window_seconds,
+                    entry_point=entry_point,
+                    payload_binding=payload_binding,
+                )
             finally:
                 real_acquire(self, run_id=run_id, worker_id=mint_worker_id(run_id), window_seconds=window_seconds, entry_point="resume")
                 with db.engine.connect() as conn:
@@ -350,7 +429,7 @@ async def test_refused_takeover_or_reconciliation_seat_defers_without_a_sessions
             repositories.run_coordination.release_seat(token=owner)
         real_seat = RunCoordinationRepository.acquire_reconciliation_leadership
 
-        def race_at_the_seat(self, *, run_id, worker_id, window_seconds, expected_status):
+        def race_at_the_seat(self, *, run_id, worker_id, window_seconds, expected_status, payload_binding):
             if arm == "status_changed_at_seat":
                 assert repositories.run_lifecycle.get_run(run_id).status is RunStatus.FAILED, "the takeover never recorded FAILED"
                 RunCoordinationRepository.acquire_run_leadership(
@@ -359,7 +438,14 @@ async def test_refused_takeover_or_reconciliation_seat_defers_without_a_sessions
             record_image()
             if arm == "not_finalized_at_seat":
                 raise NonResumableRunError(run_id, "injected refusal", cause=ResumeRefusalCause.RUN_NOT_FINALIZED)
-            return real_seat(self, run_id=run_id, worker_id=worker_id, window_seconds=window_seconds, expected_status=expected_status)
+            return real_seat(
+                self,
+                run_id=run_id,
+                worker_id=worker_id,
+                window_seconds=window_seconds,
+                expected_status=expected_status,
+                payload_binding=payload_binding,
+            )
 
         monkeypatch.setattr(RunCoordinationRepository, "acquire_reconciliation_leadership", race_at_the_seat)
         if arm == "leader_live_at_takeover":

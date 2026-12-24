@@ -26,6 +26,7 @@ from elspeth.web.composer.tutorial_service import (
     run_tutorial_pipeline,
 )
 from elspeth.web.middleware.rate_limit import WebRateLimiter, get_rate_limiter
+from elspeth.web.sessions.http_group_reduction import http_route_template
 from elspeth.web.sessions.ownership import verify_session_ownership
 
 
@@ -84,6 +85,11 @@ def create_tutorial_run_router() -> APIRouter:
         request: Request,
         user: Annotated[UserIdentity, Depends(require_pipeline_user)],
     ) -> TutorialOrphanCleanupResponse:
-        return await cleanup_tutorial_orphans(request=request, user=user)
+        return await cleanup_tutorial_orphans(
+            request=request,
+            user=user,
+            method=request.method,
+            route=http_route_template(request),
+        )
 
     return router

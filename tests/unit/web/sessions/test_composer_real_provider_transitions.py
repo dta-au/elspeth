@@ -16,7 +16,7 @@ from litellm.exceptions import RateLimitError, ServiceUnavailableError
 from sqlalchemy import select
 
 from elspeth.contracts.composer_llm_audit import ComposerLLMCallStatus, ToolContractDialect
-from elspeth.contracts.prompt_guard import PromptGuardContentPart, PromptGuardToolArgumentParts
+from elspeth.contracts.prompt_guard import DetachedPromptGuardEvidence
 from elspeth.web.composer._compose_loop_carriers import _AdmittedLLMCompletion
 from elspeth.web.composer.advisor_audit import ADVISOR_CHECKPOINT_PASS_AUDIT_KIND
 from elspeth.web.composer.advisor_checkpoint import AdvisorCheckpointOwner
@@ -607,9 +607,7 @@ async def test_transition_instrument_rejects_primary_provider_bypass(tmp_path: P
         *,
         provider_custody: ProviderCallCustody | None = None,
         credential_state: object | None = None,
-        prompt_guard_trusted_message_indexes: frozenset[int] = frozenset(),
-        prompt_guard_content_parts: tuple[tuple[PromptGuardContentPart, ...] | None, ...] | None = None,
-        prompt_guard_tool_argument_parts: tuple[tuple[PromptGuardToolArgumentParts, ...] | None, ...] | None = None,
+        prompt_guard_evidence: DetachedPromptGuardEvidence,
     ) -> _AdmittedLLMCompletion:
         nonlocal calls
         calls += 1
@@ -620,9 +618,7 @@ async def test_transition_instrument_rejects_primary_provider_bypass(tmp_path: P
                 tools,
                 provider_custody=provider_custody,
                 credential_state=credential_state,
-                prompt_guard_trusted_message_indexes=prompt_guard_trusted_message_indexes,
-                prompt_guard_content_parts=prompt_guard_content_parts,
-                prompt_guard_tool_argument_parts=prompt_guard_tool_argument_parts,
+                prompt_guard_evidence=prompt_guard_evidence,
             )
         # First transition dispatches normally. Counterfeit the second path
         # while leaving accounting real: a positive per-walk total misses it.

@@ -49,6 +49,7 @@ from typing import TYPE_CHECKING, Any, ClassVar
 from pydantic import Field, field_validator, model_validator
 
 from elspeth.contracts import Determinism
+from elspeth.contracts.batch_runtime import TimeBoundedCall
 from elspeth.contracts.contexts import TransformContext
 from elspeth.contracts.contract_propagation import narrow_contract_to_output
 from elspeth.contracts.errors import PluginContractViolation
@@ -57,6 +58,7 @@ from elspeth.contracts.schema import FieldDefinition, SchemaConfig
 from elspeth.contracts.schema_contract import PipelineRow
 from elspeth.plugins.infrastructure.base import BaseTransform
 from elspeth.plugins.infrastructure.config_base import DataPluginConfig, PluginConfigError
+from elspeth.plugins.infrastructure.local_work import local_call_seconds
 from elspeth.plugins.infrastructure.results import TransformResult
 from elspeth.plugins.sources.field_normalization import is_normalized_field_name
 
@@ -175,6 +177,10 @@ def _build_json_explode_input_requirements(
     )
 
 
+# The default of max_expand_group_width; the longest call is stated for it.
+_MAX_ROWS_IN_CALL_ESTIMATE = 100_000
+
+
 class JSONExplodeConfig(DataPluginConfig):
     """Configuration for JSON explode transform.
 
@@ -263,7 +269,7 @@ class JSONExplodeConfig(DataPluginConfig):
         return self
 
 
-class JSONExplode(BaseTransform):
+class JSONExplode(BaseTransform, TimeBoundedCall):
     """Explode a JSON array field into multiple rows.
 
     This is a deaggregation transform that expands one input row into multiple
@@ -300,7 +306,7 @@ class JSONExplode(BaseTransform):
     name = "json_explode"
     determinism = Determinism.DETERMINISTIC
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:bc435c1144336235"
+    source_file_hash: str | None = "sha256:69d94364e692bdc8"
     config_model = JSONExplodeConfig
     usage_when_to_use: str = (
         "Use when one JSON array field in each row must become multiple rows, with the surrounding "
@@ -395,7 +401,7 @@ class JSONExplode(BaseTransform):
         *,
         issue_code: str | None = None,
     ) -> PluginAssistance | None:
-        from elspeth.contracts.plugin_assistance import PluginAssistance
+        from elspeth.contracts.plugin_assistance import ComposerHint, PluginAssistance
 
         if issue_code is None:
             return PluginAssistance(
@@ -403,12 +409,30 @@ class JSONExplode(BaseTransform):
                 issue_code=None,
                 summary="Deaggregate a list-valued field — emits one row per array element, preserving sibling fields and optionally adding an index field (index_field, default item_index).",
                 composer_hints=(
-                    "Feed array_field from a source that natively parses structured data — a json source reading nested arrays puts a real list in the row.",
-                    "Type that field 'any' in the source schema and give json_explode schema {mode: observed}. ELSPETH rows hold discrete values, so the schema DSL has no list type; 'any' is how a list rides to the explode. See examples/json_explode.",
-                    "A JSON-looking STRING is not an array_field, and there is no transform that parses one into a list — the value must arrive list-shaped from the source.",
-                    "Single-query LLM responses are strings, so do not wire response_field directly to json_explode.",
-                    "Sibling fields are duplicated onto every emitted row — that's by design for fan-out lineage.",
-                    "When chaining json_explode over nested arrays, give the inner node a distinct index_field (e.g. sub_index): the default item_index collides with the outer node's index and fails every row.",
+                    ComposerHint(
+                        "Feed array_field from a source that natively parses structured data — a json source reading nested arrays puts a real list in the row.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        "Type that field 'any' in the source schema and give json_explode schema {mode: observed}. ELSPETH rows hold discrete values, so the schema DSL has no list type; 'any' is how a list rides to the explode. See examples/json_explode.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        "A JSON-looking STRING is not an array_field, and there is no transform that parses one into a list — the value must arrive list-shaped from the source.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        "Single-query LLM responses are strings, so do not wire response_field directly to json_explode.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        "Sibling fields are duplicated onto every emitted row — that's by design for fan-out lineage.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        "When chaining json_explode over nested arrays, give the inner node a distinct index_field (e.g. sub_index): the default item_index collides with the outer node's index and fails every row.",
+                        requires_tools=frozenset(),
+                    ),
                 ),
             )
         if issue_code != "json_explode.array_field.list":
@@ -486,6 +510,11 @@ class JSONExplode(BaseTransform):
             audit_fields=cfg.schema_config.audit_fields,
             required_fields=cfg.schema_config.required_fields,
         )
+
+    @property
+    def longest_call_seconds(self) -> float:
+        """For an array as wide as an expansion may be by default."""
+        return local_call_seconds(output_rows=_MAX_ROWS_IN_CALL_ESTIMATE)
 
     def process(self, row: PipelineRow, ctx: TransformContext) -> TransformResult:
         """Explode array field into multiple rows.

@@ -19,11 +19,13 @@ from tests.unit.web.auth.test_audit import _durable_recorder, _durable_rows, _me
 from tests.unit.web.blobs.test_mutation_admission import _context, _empty_state, _resources
 
 from elspeth.contracts.blobs import blob_record_snapshot_hash
+from elspeth.contracts.composer_effect_receipts import UserRequest
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.session_operation import SessionOperationKind
 from elspeth.web.blobs.replacement import BlobReplacementCoordinator
 from elspeth.web.blobs.service import BlobServiceImpl, _blob_operation_path_token, content_hash
 from elspeth.web.composer.state import SourceSpec
+from elspeth.web.composer.tools.binding import ReceivedToolArguments
 from elspeth.web.composer.tools.blobs import admit_blob_mutation
 from elspeth.web.coordination.contracts import SessionOperationFenceLost
 from elspeth.web.coordination.repository import PostgresSessionOperationRepository
@@ -51,7 +53,11 @@ def _setup(fenced, tmp_path):
         lease_seconds=120,
     )
     service = BlobServiceImpl(fenced.engine, tmp_path, session_operation_authority=repository)
-    record = asyncio.run(service.create_blob(UUID(fenced.session_id), "admit.csv", b"old", "text/csv", session_operation_context=operation))
+    record = asyncio.run(
+        service.create_blob(
+            UUID(fenced.session_id), "admit.csv", b"old", "text/csv", session_operation_context=operation, origin=UserRequest()
+        )
+    )
     message_id = str(uuid4())
     with fenced.engine.begin() as connection:
         connection.execute(
@@ -87,7 +93,7 @@ def test_postgres_bound_selector_alias_refuses_without_resource_effect(pg_fenced
         )
         arguments = {"blob_id": uuid_spelling(str(record.id), spelling), **({"content": "new"} if tool_name == "update_blob" else {})}
         before = _resources(pg_fenced.engine, tmp_path / "blobs")
-        result = admit_blob_mutation(tool_name, arguments, state, context)
+        result = admit_blob_mutation(tool_name, ReceivedToolArguments(arguments), state, context)
         assert result is not None and not result.success
         assert "current composition" in result.validation.errors[0].message
         assert result.updated_state is state
@@ -103,7 +109,7 @@ def test_postgres_admission_waiter_observes_real_writer_debt_without_allocating(
     operation = context.session_operation_context
     arguments = {"blob_id": uuid_spelling(str(record.id), spelling), **({"content": "new"} if tool_name == "update_blob" else {})}
     before = _resources(pg_fenced.engine, tmp_path / "blobs")
-    assert admit_blob_mutation(tool_name, arguments, _empty_state(), context) is None
+    assert admit_blob_mutation(tool_name, ReceivedToolArguments(arguments), _empty_state(), context) is None
     assert _resources(pg_fenced.engine, tmp_path / "blobs") == before
     contender_engine = create_session_engine(pg_fenced.engine.url.render_as_string(hide_password=False))
     contender = PostgresSessionOperationRepository(contender_engine, quota_exceeded_recorder=recorder.record_quota_exceeded)
@@ -125,7 +131,7 @@ def test_postgres_admission_waiter_observes_real_writer_debt_without_allocating(
                 staging_path=str(storage.with_name(f".{record.id}.replace-{token}-{replacement_id}.stage")),
                 backup_path=str(storage.with_name(f".{record.id}.replace-{token}-{replacement_id}.backup")),
                 max_storage_per_session=1000,
-                accepting_proposal_id=None,
+                origin=UserRequest(),
             )
         else:
             plan = transaction.blobs.prepare_blob_deletion(
@@ -135,7 +141,7 @@ def test_postgres_admission_waiter_observes_real_writer_debt_without_allocating(
                 expected_file_present=True,
                 expected_file_size=record.size_bytes,
                 expected_file_hash=record.content_hash,
-                accepting_proposal_id=None,
+                origin=UserRequest(),
             )
         writer_entered.set()
         assert release_writer.wait(10)
@@ -151,7 +157,7 @@ def test_postgres_admission_waiter_observes_real_writer_debt_without_allocating(
         with ThreadPoolExecutor(max_workers=2) as workers:
             writer = workers.submit(repository.mutate, operation, hold_intent)
             assert writer_entered.wait(5)
-            waiter = workers.submit(admit_blob_mutation, tool_name, arguments, _empty_state(), contender_context)
+            waiter = workers.submit(admit_blob_mutation, tool_name, ReceivedToolArguments(arguments), _empty_state(), contender_context)
             try:
                 assert waiter_started.wait(5)
                 _wait_for_database_lock(pg_fenced, pid[0])
@@ -178,7 +184,7 @@ def test_postgres_admission_waiter_observes_real_writer_debt_without_allocating(
                 context=operation
             )
         else:
-            asyncio.run(service.delete_blob(record.id, session_operation_context=operation))
+            asyncio.run(service.delete_blob(record.id, session_operation_context=operation, origin=UserRequest()))
     finally:
         release_writer.set()
         event.remove(contender_engine, "before_cursor_execute", observe_waiter)
@@ -202,7 +208,11 @@ def test_postgres_admission_releases_sessions_during_file_io_and_rechecks(pg_fen
 
     with ThreadPoolExecutor(max_workers=2) as workers:
         admission = workers.submit(
-            admit_blob_mutation, "update_blob", {"blob_id": str(record.id), "content": "new"}, _empty_state(), context
+            admit_blob_mutation,
+            "update_blob",
+            ReceivedToolArguments({"blob_id": str(record.id), "content": "new"}),
+            _empty_state(),
+            context,
         )
         try:
             assert entered.wait(5)
@@ -293,7 +303,11 @@ def test_postgres_admission_waiting_on_container_sees_committed_output_reservati
                 )
             )
             admission = workers.submit(
-                admit_blob_mutation, "update_blob", {"blob_id": str(record.id), "content": "larger"}, _empty_state(), contender_context
+                admit_blob_mutation,
+                "update_blob",
+                ReceivedToolArguments({"blob_id": str(record.id), "content": "larger"}),
+                _empty_state(),
+                contender_context,
             )
             assert started.wait(5)
             _wait_for_database_lock(pg_fenced, pid[0])
@@ -338,11 +352,16 @@ def test_postgres_real_writer_waits_for_read_only_admission_custody(pg_fenced, t
     try:
         with ThreadPoolExecutor(max_workers=2) as workers:
             admission = workers.submit(
-                admit_blob_mutation, "update_blob", {"blob_id": str(record.id), "content": "new"}, _empty_state(), context
+                admit_blob_mutation,
+                "update_blob",
+                ReceivedToolArguments({"blob_id": str(record.id), "content": "new"}),
+                _empty_state(),
+                context,
             )
             assert entered.wait(5)
             writer = workers.submit(
-                asyncio.run, writer_service.delete_blob(record.id, session_operation_context=context.session_operation_context)
+                asyncio.run,
+                writer_service.delete_blob(record.id, session_operation_context=context.session_operation_context, origin=UserRequest()),
             )
             try:
                 assert writer_started.wait(5)
@@ -388,7 +407,11 @@ def test_postgres_admission_fence_waiter_cannot_read_after_expiry(pg_fenced, tmp
                 .with_for_update()
             ).one()
             waiter = workers.submit(
-                admit_blob_mutation, "update_blob", {"blob_id": str(record.id), "content": "new"}, _empty_state(), contender_context
+                admit_blob_mutation,
+                "update_blob",
+                ReceivedToolArguments({"blob_id": str(record.id), "content": "new"}),
+                _empty_state(),
+                contender_context,
             )
             assert started.wait(5)
             _wait_for_database_lock(pg_fenced, pid[0])

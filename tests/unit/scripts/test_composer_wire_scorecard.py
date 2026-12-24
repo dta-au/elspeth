@@ -8,11 +8,11 @@ import pytest
 from scripts.cicd import composer_wire_census as census
 
 from elspeth.contracts.freeze import deep_thaw
+from elspeth.web.composer.tools.binding import bind_arguments
 from elspeth.web.composer.tools.generation import GetPluginSchemaArgumentsModel
 
 
-def _lost_name_read(arguments, state, context):
-    validated = GetPluginSchemaArgumentsModel.model_validate(arguments)
+def _lost_name_read(validated: GetPluginSchemaArgumentsModel, state, context):
     return validated.plugin_type
 
 
@@ -22,11 +22,15 @@ def test_live_scorecard_accounts_for_every_wire_and_empty_sets() -> None:
     definitions = census.get_tool_definitions()
     assert report["tool_count"] == len(definitions)
     assert {row["tool"] for row in report["rows"]} == {definition["name"] for definition in definitions}
-    empty = next(row for row in report["rows"] if row["tool"] == "list_blobs")
+    empty = next(row for row in report["rows"] if row["tool"] == "list_sources")
     assert empty["SHIPPED"]["root_keys"] == empty["ADMITTED"]["accepted_wire_names"] == []
     assert empty["MODEL"]["accepted_wire_names"] == []
     assert not empty["MODEL"]["unresolved"]
     assert empty["ADMITTED"]["mode"] == "closed_declarative"
+    for name in ("list_blobs", "list_composer_blobs"):
+        listing = next(row for row in report["rows"] if row["tool"] == name)
+        assert listing["SHIPPED"]["root_keys"] == listing["ADMITTED"]["accepted_wire_names"] == ["offset"]
+        assert listing["MODEL"]["accepted_wire_names"] == listing["TAUGHT"]["lexical_own_context"] == ["offset"]
     assert "not runtime" in " ".join(report["limitations"])
     assert "was not executed" in " ".join(report["limitations"])
 
@@ -69,16 +73,17 @@ def test_duplicate_shipped_definition_is_not_overwritten(monkeypatch) -> None:
 
 def test_actual_closed_empty_policy_detects_new_advertised_key(monkeypatch) -> None:
     definitions = census.get_tool_definitions()
-    next(item for item in definitions if item["name"] == "list_blobs")["parameters"]["properties"]["new_knob"] = {"type": "string"}
+    next(item for item in definitions if item["name"] == "list_sources")["parameters"]["properties"]["new_knob"] = {"type": "string"}
     monkeypatch.setattr(census, "get_tool_definitions", lambda: definitions)
-    row = next(row for row in census.census_scorecard()["rows"] if row["tool"] == "list_blobs")
+    row = next(row for row in census.census_scorecard()["rows"] if row["tool"] == "list_sources")
     assert row["differences"]["ADMITTED"] == ["new_knob"]
     assert row["ADMITTED"]["accepted_wire_names"] == []
 
 
 def test_actual_handler_lost_read_is_not_blessed_by_model(monkeypatch) -> None:
+    binding = bind_arguments(GetPluginSchemaArgumentsModel, _lost_name_read, label="get_plugin_schema arguments")
     declarations = tuple(
-        replace(item, handler=_lost_name_read, json_schema=deep_thaw(item.json_schema)) if item.name == "get_plugin_schema" else item
+        replace(item, binding=binding, json_schema=deep_thaw(item.json_schema)) if item.name == "get_plugin_schema" else item
         for item in census._REGISTERED_TOOLS
     )
     monkeypatch.setattr(census, "_REGISTERED_TOOLS", declarations)
@@ -93,7 +98,7 @@ def test_actual_teaching_loss_cannot_borrow_other_tool_prose(monkeypatch) -> Non
     target = next(item for item in definitions if item["name"] == "get_blob_metadata")
     target["parameters"]["properties"]["blob_id"].pop("description", None)
     target["description"] = "Read metadata."
-    next(item for item in definitions if item["name"] == "list_blobs")["description"] = "Other tool mentions `blob_id`."
+    next(item for item in definitions if item["name"] == "list_sources")["description"] = "Other tool mentions `blob_id`."
     monkeypatch.setattr(census, "get_tool_definitions", lambda: definitions)
     monkeypatch.setattr(census, "build_system_prompt", lambda state: "Other tool uses `blob_id`.")
     row = next(row for row in census.census_scorecard()["rows"] if row["tool"] == "get_blob_metadata")

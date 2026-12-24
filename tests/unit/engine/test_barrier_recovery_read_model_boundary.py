@@ -17,6 +17,7 @@ RESTORE_NODE_STATE_READ_METHODS = {
     "get_released_group_ids_for_nodes",  # WS4 T12/F-1: group-keyed released sweep
     "get_settled_member_token_ids",  # WS4 T7: settled-token twin of has_completed_group_for_node (META-20b)
     "resolve_group_collector_node",  # WS4 T7: durable node-resolution family anchor (META-22)
+    "collector_member_completions",  # Owner cross-check for a group's own collector holds
     "has_group_loss",  # WS4 T12: renamed from has_branch_loss_for_group -- queries group_losses directly by group_id
     "get_group_member_losses",  # WS4 fix round 2: full-ledger (adopted included) rebuild of collector pending.lost at restore
     "has_completed_group_for_node",  # WS4 T2: group-keyed completed point lookup

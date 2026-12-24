@@ -26,7 +26,7 @@ import hashlib
 import threading
 import time
 from collections.abc import Callable, Iterator, Mapping
-from contextlib import nullcontext
+from contextlib import ExitStack, nullcontext
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
@@ -43,9 +43,12 @@ from elspeth.contracts.events import (
 from elspeth.contracts.plugin_context import PluginContext
 from elspeth.contracts.source_cancellation import SourceShutdownRequested
 from elspeth.contracts.types import CoalesceName, NodeID
+from elspeth.core.landscape.execution.operation_payloads import SOURCE_SNAPSHOT_VERSION
 from elspeth.core.landscape.factory import RecorderFactory
 from elspeth.core.landscape.schema import RunSourceLifecycleState
 from elspeth.core.operations import track_operation
+from elspeth.core.payload_ledger.plugin_access import PluginPayloadStore
+from elspeth.core.payload_ledger.runtime import RunPayloadStore
 from elspeth.engine.admission import (
     AdmissionPermit,
     WorkAdmissionRefused,
@@ -67,7 +70,7 @@ from elspeth.engine.orchestrator.outcomes import (
 )
 from elspeth.engine.orchestrator.quarantine_router import QuarantineRouter
 from elspeth.engine.orchestrator.run_state import AggNodeEntry, LoopContext, LoopResult
-from elspeth.engine.orchestrator.source_lifecycle_recorder import SourceLifecycleRecorder
+from elspeth.engine.orchestrator.source_lifecycle_recorder import SourceLifecycleRecorder, SourceReadProgress
 from elspeth.engine.orchestrator.source_read_verification import source_load_input_data
 from elspeth.engine.orchestrator.source_replay import AuditedSource, replay_source_rows
 from elspeth.engine.orchestrator.source_snapshot import (
@@ -76,6 +79,7 @@ from elspeth.engine.orchestrator.source_snapshot import (
     decode_source_snapshot,
     encode_source_snapshot,
 )
+from elspeth.engine.orchestrator.source_stream import managed_source_rows
 from elspeth.engine.orchestrator.types import (
     ExecutionCounters,
     PipelineConfig,
@@ -115,12 +119,13 @@ class SourceIterationDriver:
         events: EventBusProtocol,
         span_factory: SpanFactory,
         ceremony: RunCeremony,
+        source_progress: SourceReadProgress | None = None,
     ) -> None:
         self._events = events
         self._span_factory = span_factory
         self._ceremony = ceremony
         self._quarantine_router = QuarantineRouter(ceremony=ceremony)
-        self._lifecycle_recorder = SourceLifecycleRecorder(ceremony=ceremony)
+        self._lifecycle_recorder = SourceLifecycleRecorder(ceremony=ceremony, progress=source_progress)
 
     def restore_source_iteration_context(
         self,
@@ -174,6 +179,7 @@ class SourceIterationDriver:
             payload_store=source_ctx.payload_store,
             rate_limit_registry=source_ctx.rate_limit_registry,
             concurrency_config=source_ctx.concurrency_config,
+            retry_config=source_ctx.retry_config,
             shutdown_event=source_ctx.shutdown_event,
             llm_call_governance=source_ctx.llm_call_governance,
             contract=source_ctx.contract,
@@ -199,14 +205,17 @@ class SourceIterationDriver:
             processor=loop_ctx.processor,
             ctx=ctx,
             pending_tokens=loop_ctx.pending_tokens,
-            agg_transform_lookup=dict(agg_transform_lookup),
+            agg_transform_lookup=agg_transform_lookup,
+            # A stop only ends this pass early and decides nothing. The loop
+            # asks the caller before it acts on the stop.
+            check_coordination_latch=None,
         )
         loop_ctx.counters.accumulate_flush_result(timeout_result)
 
         if loop_ctx.coalesce_executor is not None:
             handle_coalesce_timeouts(
                 coalesce_executor=loop_ctx.coalesce_executor,
-                coalesce_node_map=dict(coalesce_node_map),
+                coalesce_node_map=coalesce_node_map,
                 processor=loop_ctx.processor,
                 ctx=ctx,
                 counters=loop_ctx.counters,
@@ -292,8 +301,8 @@ class SourceIterationDriver:
                 agg_transform_lookup=agg_transform_lookup,
                 coalesce_node_map=coalesce_node_map,
             )
-            one_shot.start()
             try:
+                one_shot.start()
                 source_row = one_shot.fetch(lambda: advance_source(permit, source_iterator))
             finally:
                 one_shot.stop()
@@ -354,7 +363,6 @@ class SourceIterationDriver:
         self,
         loop_ctx: LoopContext,
         factory: RecorderFactory,
-        run_id: str,
         source_id: NodeID,
         active_source_name: str,
         source_operation_id: str | None,
@@ -367,6 +375,7 @@ class SourceIterationDriver:
         active_source: SourceProtocol,
         audited_source: AuditedSource | None = None,
         coordination_token: CoordinationToken,
+        check_coordination_latch: Callable[[], None] | None,
     ) -> None:
         """Post-loop work after source iteration completes or is interrupted.
 
@@ -385,16 +394,11 @@ class SourceIterationDriver:
         counters = loop_ctx.counters
         pending_tokens = loop_ctx.pending_tokens
         coalesce_executor = loop_ctx.coalesce_executor
-        coalesce_node_map = dict(loop_ctx.coalesce_node_map)
+        coalesce_node_map = loop_ctx.coalesce_node_map
 
-        # CRITICAL: Restore source-scoped identity before post-loop flushes.
-        # On normal loop exit, the restore at end-of-iteration ensures
-        # node_id == source_id and operation_id == source_operation_id.
-        # On shutdown break, that restore is SKIPPED — both fields still
-        # hold transform-scoped values. Aggregation and coalesce flushes
-        # can trigger transforms that make external calls — those must be
-        # attributed to source_load, not orphaned or misattributed.
-        # Idempotent on normal exit; essential on shutdown-break path.
+        # A shutdown break can skip the end-of-iteration restore. Attribute
+        # deferred source metadata to the source. Transforms invoked by an
+        # EOF flush record their own calls under their node states.
         self.restore_source_iteration_context(
             ctx,
             source_id=source_id,
@@ -443,7 +447,7 @@ class SourceIterationDriver:
             #
             # ADR-030 §D steps 2-3 (slice 3): the flush is gated on journal
             # quiescence and runs as an intake -> trigger evaluation -> flush
-            # loop until no BLOCKED barrier holds remain.
+            # loop until no BLOCKED barrier holds or owed escalations remain.
             # NOTE: Aggregation-flushed tokens are NOT checkpointed here.
             # They go into pending_tokens and are checkpointed only after
             # SinkExecutor.write() achieves sink durability, via the
@@ -452,6 +456,7 @@ class SourceIterationDriver:
             # would resolve shared barriers before later source roots have had
             # a chance to contribute.
             run_end_of_input_barrier_flush(
+                peer_drain=loop_ctx.peer_drain,
                 config=config,
                 processor=processor,
                 ctx=ctx,
@@ -459,6 +464,7 @@ class SourceIterationDriver:
                 pending_tokens=pending_tokens,
                 coalesce_executor=coalesce_executor,
                 coalesce_node_map=coalesce_node_map,
+                check_coordination_latch=check_coordination_latch,
             )
 
     def load_source_with_events(
@@ -488,28 +494,31 @@ class SourceIterationDriver:
                 )
             )
 
-            try:
-                source_iterator = iter(active_source.load(ctx)) if source_rows is None else source_rows
+            with ExitStack() as resources:
                 try:
-                    first_row = _advance_for_context(ctx, source_iterator)
-                except StopIteration:
-                    self._events.emit(PhaseCompleted(phase=PipelinePhase.SOURCE, duration_seconds=time.perf_counter() - phase_start))
-                    return
-            except (WorkAdmissionRefused, SourceShutdownRequested):
-                # A cooperative stop is not a source load failure.
-                raise
-            except Exception as e:
-                self._ceremony.emit_phase_error(PipelinePhase.SOURCE, e, target=active_source.name)
-                raise
+                    source_iterator = resources.enter_context(
+                        managed_source_rows(iter(active_source.load(ctx)) if source_rows is None else source_rows)
+                    )
+                    try:
+                        first_row = _advance_for_context(ctx, source_iterator)
+                    except StopIteration:
+                        self._events.emit(PhaseCompleted(phase=PipelinePhase.SOURCE, duration_seconds=time.perf_counter() - phase_start))
+                        return
+                except (WorkAdmissionRefused, SourceShutdownRequested):
+                    # A cooperative stop is not a source load failure.
+                    raise
+                except Exception as e:
+                    self._ceremony.emit_phase_error(PipelinePhase.SOURCE, e, target=active_source.name)
+                    raise
 
-            self._events.emit(PhaseCompleted(phase=PipelinePhase.SOURCE, duration_seconds=time.perf_counter() - phase_start))
-            yield first_row
-            while True:
-                try:
-                    row = _advance_for_context(ctx, source_iterator)
-                except StopIteration:
-                    return
-                yield row
+                self._events.emit(PhaseCompleted(phase=PipelinePhase.SOURCE, duration_seconds=time.perf_counter() - phase_start))
+                yield first_row
+                while True:
+                    try:
+                        row = _advance_for_context(ctx, source_iterator)
+                    except StopIteration:
+                        return
+                    yield row
 
         return _source_iter()
 
@@ -546,7 +555,7 @@ class SourceIterationDriver:
         active_source: SourceProtocol,
         shutdown_event: threading.Event | None = None,
         flush_end_of_input: bool = True,
-        check_coordination_latch: Callable[[], None] | None = None,
+        check_coordination_latch: Callable[[], None] | None,
         coordination_token: CoordinationToken,
     ) -> LoopResult:
         """Run the main processing loop: source iteration, quarantine, transform, flush.
@@ -578,8 +587,8 @@ class SourceIterationDriver:
         counters = loop_ctx.counters
         pending_tokens = loop_ctx.pending_tokens
         coalesce_executor = loop_ctx.coalesce_executor
-        coalesce_node_map = dict(loop_ctx.coalesce_node_map)
-        agg_transform_lookup = dict(loop_ctx.agg_transform_lookup)
+        coalesce_node_map = loop_ctx.coalesce_node_map
+        agg_transform_lookup = loop_ctx.agg_transform_lookup
         row_union_executor = processor.row_union_executor
 
         # This loop's own shutdown_event and latch are the one authority for
@@ -622,8 +631,12 @@ class SourceIterationDriver:
 
         materialized_source = ctx.run_mode is RunMode.LIVE and active_source.config.get("snapshot_for_resume") is True
         if materialized_source:
-            if ctx.payload_store is None:
+            snapshot_store = factory.payload_store
+            plugin_store = ctx.payload_store
+            if snapshot_store is None or plugin_store is None:
                 raise OrchestrationInvariantError("Finite source snapshot requires a payload store")
+            if (plugin_store.run if isinstance(plugin_store, PluginPayloadStore) else plugin_store) is not snapshot_store:
+                raise OrchestrationInvariantError("Source snapshot and operation must use the same payload store")
             # Complete the finite source and seal its exact emissions before any
             # downstream transform can dispatch an effect. The completed
             # source_load operation owns the content-addressed snapshot ref.
@@ -645,12 +658,13 @@ class SourceIterationDriver:
                         node_id=source_id,
                         operation_type="source_load",
                         ctx=ctx,
-                        input_data={**source_load_input_data(active_source), "snapshot_for_resume": True},
+                        input_data=dict(source_load_input_data(active_source)),
                     ) as snapshot_operation,
+                    managed_source_rows(self.load_source_with_events(run_id, ctx, active_source=active_source)) as snapshot_stream,
                 ):
                     content = encode_source_snapshot(
                         capture_source_snapshot_rows(
-                            self.load_source_with_events(run_id, ctx, active_source=active_source),
+                            snapshot_stream,
                             ctx,
                             check_advance=check_snapshot_advance,
                         ),
@@ -658,10 +672,17 @@ class SourceIterationDriver:
                         max_bytes=SOURCE_SNAPSHOT_MAX_BYTES,
                     )
                     check_snapshot_advance()
+                    # The child must be sealed while this operation is open.
+                    # Its metadata and dependency edge then commit together
+                    # when track_operation exits, before the first row.
+                    if isinstance(snapshot_store, RunPayloadStore):
+                        snapshot_store = snapshot_store.for_operation(snapshot_operation.operation.operation_id)
                     snapshot_ref = hashlib.sha256(content).hexdigest()
+                    if snapshot_store.store(content) != snapshot_ref:
+                        raise OrchestrationInvariantError("Source snapshot store returned a different content hash")
                     snapshot_operation.output_data = {
                         "source_snapshot_ref": snapshot_ref,
-                        "source_snapshot_version": 1,
+                        "source_snapshot_version": SOURCE_SNAPSHOT_VERSION,
                     }
             except (WorkAdmissionRefused, SourceShutdownRequested):
                 # A stopped iterator must not look like EOF to the encoder.
@@ -685,12 +706,6 @@ class SourceIterationDriver:
                     phase_start=stopped_at,
                     last_progress_time=stopped_at,
                 )
-            # The operation's metadata commits before the large blob is
-            # published. A crash at either side leaves no unreferenced source
-            # copy; lifecycle stays LOADING until both writes are complete.
-            stored_ref = ctx.payload_store.store(content)
-            if stored_ref != snapshot_ref:
-                raise OrchestrationInvariantError("Source snapshot store returned a different content hash")
             source_rows = iter(decode_source_snapshot(content, source_name=active_source_name))
             self._lifecycle_recorder.record_field_resolution(
                 factory,
@@ -722,12 +737,13 @@ class SourceIterationDriver:
                 node_id=source_id,
                 operation_type="source_load",
                 ctx=ctx,
-                input_data=source_load_input_data(active_source),
+                input_data=dict(source_load_input_data(active_source)),
             )
         )
         with (
             self._span_factory.source_span(active_source.name, run_id=run_id),
             source_operation as source_op_handle,
+            ExitStack() as source_resources,
         ):
             # Generator-based sources execute on next() — restore operation_id
             # before each iteration so external calls are attributed to source_load
@@ -753,23 +769,26 @@ class SourceIterationDriver:
                 source_iterator = self.load_source_with_events(run_id, ctx, active_source=active_source)
             else:
                 source_iterator = self.load_source_with_events(run_id, ctx, active_source=active_source, source_rows=source_rows)
+            source_resources.enter_context(managed_source_rows(source_iterator))
+            # Plugin iterator teardown can record source calls even when row
+            # processing raises halfway through an iteration.
+            source_resources.callback(
+                self.restore_source_iteration_context, ctx, source_id=source_id, source_operation_id=source_operation_id
+            )
             use_idle_polling = self._requires_idle_aggregation_polling(
                 config,
                 row_union_executor=row_union_executor,
             )
             idle_pump: IdleTimeoutPump | None = None
-            if use_idle_polling:
-                # ONE persistent idle-flush worker for the whole run; the two
-                # fetch call sites below hand it each per-row next() and its
-                # stop() is guaranteed on every exit path by the finally
-                # bracketing the loop (elspeth-735df9576d).
-                idle_pump = self._build_idle_timeout_pump(
-                    loop_ctx,
-                    agg_transform_lookup=agg_transform_lookup,
-                    coalesce_node_map=coalesce_node_map,
-                )
-                idle_pump.start()
             try:
+                if use_idle_polling:
+                    # One worker serves every fetch, including the prefetch.
+                    idle_pump = self._build_idle_timeout_pump(
+                        loop_ctx,
+                        agg_transform_lookup=agg_transform_lookup,
+                        coalesce_node_map=coalesce_node_map,
+                    )
+                    idle_pump.start()
                 source_exhausted = False
                 interrupted_by_shutdown = False
                 pending_source_item: SourceRow | None = None
@@ -910,6 +929,7 @@ class SourceIterationDriver:
                                 ctx=ctx,
                                 pending_tokens=pending_tokens,
                                 agg_transform_lookup=agg_transform_lookup,
+                                check_coordination_latch=check_coordination_latch,
                             )
                             counters.accumulate_flush_result(timeout_result)
                             if coalesce_executor is not None:
@@ -969,6 +989,7 @@ class SourceIterationDriver:
                             ctx=ctx,
                             pending_tokens=pending_tokens,
                             agg_transform_lookup=agg_transform_lookup,
+                            check_coordination_latch=check_coordination_latch,
                         )
                         counters.accumulate_flush_result(timeout_result)
 
@@ -1043,7 +1064,6 @@ class SourceIterationDriver:
                     self.finalize_source_iteration(
                         loop_ctx,
                         factory,
-                        run_id,
                         source_id,
                         active_source_name,
                         source_operation_id,
@@ -1055,6 +1075,7 @@ class SourceIterationDriver:
                         active_source=active_source,
                         audited_source=audited_source if ctx.run_mode is RunMode.REPLAY else None,
                         coordination_token=coordination_token,
+                        check_coordination_latch=check_coordination_latch,
                     )
                     if interrupted_by_shutdown and not materialized_source:
                         self._lifecycle_recorder.record_run_source_lifecycle(

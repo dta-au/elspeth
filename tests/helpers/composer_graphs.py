@@ -41,7 +41,8 @@ of the relabeling.
 from __future__ import annotations
 
 import json
-from collections.abc import Mapping, Sequence
+from collections import Counter
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -464,27 +465,62 @@ def canonical_graph(state: CompositionState | Mapping[str, Any]) -> CanonicalGra
 
 
 def _first_diff(a: Any, b: Any, path: str) -> str | None:
-    if isinstance(a, Mapping) and isinstance(b, Mapping):
-        for key in sorted(set(a) | set(b)):
-            if key not in a:
-                return f"{path}.{key}: missing on left (right={b[key]!r})"
-            if key not in b:
-                return f"{path}.{key}: missing on right (left={a[key]!r})"
-            diff = _first_diff(a[key], b[key], f"{path}.{key}")
-            if diff is not None:
-                return diff
-        return None
-    if isinstance(a, list) and isinstance(b, list):
-        if len(a) != len(b):
-            return f"{path}: length {len(a)} != {len(b)}"
-        for index, (left, right) in enumerate(zip(a, b, strict=True)):
-            diff = _first_diff(left, right, f"{path}[{index}]")
-            if diff is not None:
-                return diff
-        return None
-    if a != b:
-        return f"{path}: {a!r} != {b!r}"
-    return None
+    """Report the first differing collection, with leaf paths for an isolated pair."""
+    unordered_paths = {"graph.sources", "graph.nodes", "graph.outputs", "graph.edges"}
+
+    def unmatched(entries: list[Any], other: list[Any]) -> list[tuple[int, Any]]:
+        available = Counter(map(_freeze, other))
+        extra = []
+        for index, entry in enumerate(entries):
+            key = _freeze(entry)
+            if available[key]:
+                available[key] -= 1
+            else:
+                extra.append((index, entry))
+        return extra
+
+    def missing(value: Any, at: str, *, side: str) -> Iterator[str]:
+        if isinstance(value, Mapping) and value:
+            for key in sorted(value):
+                yield from missing(value[key], f"{at}.{key}", side=side)
+        elif isinstance(value, list) and value:
+            for index, item in enumerate(value):
+                yield from missing(item, f"{at}[{index}]", side=side)
+        else:
+            yield f"{at}: missing on {side} ({value!r} on the other side)"
+
+    def differences(left: Any, right: Any, at: str) -> Iterator[str]:
+        if isinstance(left, Mapping) and isinstance(right, Mapping):
+            for key in sorted(set(left) | set(right)):
+                child = f"{at}.{key}"
+                if key not in left:
+                    yield from missing(right[key], child, side="left")
+                elif key not in right:
+                    yield from missing(left[key], child, side="right")
+                else:
+                    yield from differences(left[key], right[key], child)
+        elif isinstance(left, list) and isinstance(right, list):
+            if at in unordered_paths:
+                left_only, right_only = unmatched(left, right), unmatched(right, left)
+                if len(left_only) == len(right_only) == 1:
+                    # The diagnostic path is anchored to the left canonical index.
+                    ((index, left_entry),) = left_only
+                    ((_, right_entry),) = right_only
+                    yield "\n".join(differences(left_entry, right_entry, f"{at}[{index}]"))
+                elif left_only or right_only:
+                    count = max(len(left_only), len(right_only))
+                    yield f"{at}: {count} unmatched entries (left={len(left_only)}, right={len(right_only)})"
+            else:
+                for index, (left_item, right_item) in enumerate(zip(left, right, strict=False)):
+                    yield from differences(left_item, right_item, f"{at}[{index}]")
+                for index in range(len(right), len(left)):
+                    yield from missing(left[index], f"{at}[{index}]", side="right")
+                for index in range(len(left), len(right)):
+                    yield from missing(right[index], f"{at}[{index}]", side="left")
+        elif _freeze(left) != _freeze(right):
+            yield f"{at}: {left!r} != {right!r}"
+
+    return next(differences(a, b, path), None)
 
 
 def assert_isomorphic(

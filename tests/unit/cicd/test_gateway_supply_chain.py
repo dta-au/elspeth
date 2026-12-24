@@ -92,10 +92,13 @@ def test_required_ci_audits_and_qualifies_the_standalone_gateway() -> None:
     assert "--all-groups" in audit
     assert "pip-audit" in audit and "--strict" in audit and "--disable-pip" in audit
 
-    licence = _step(supply_chain, "Check standalone gateway dependency licenses")["run"]
+    licence = _step(supply_chain, "Report standalone gateway dependency licences")["run"]
     assert "--project gateway" in licence
     assert "--all-extras" in licence and "--all-groups" in licence
-    assert '--fail-on "GPL;AGPL"' in licence
+    # The licence policy rule enforces the gateway environment; test_workflow_supply_chain_closure.py pins that step.
+    enforce = _step(supply_chain, "Enforce Python dependency licence policy")
+    assert "--rules supply_chain.dependency-licence-allowlist" in enforce["run"]
+    assert "gateway=${{ steps.licence-paths.outputs.gateway }}" in enforce["env"]["ELSPETH_LICENCE_ENVIRONMENTS"].splitlines()
 
     tests = _step(gateway, "Run gateway tests and in-process conformance")["run"]
     assert "--project gateway" in tests and "--frozen" in tests
@@ -103,7 +106,8 @@ def test_required_ci_audits_and_qualifies_the_standalone_gateway() -> None:
 
     image = _step(gateway, "Build frozen gateway image")["with"]
     assert image["context"] == "${{ env.CI_CHECKOUT_PATH }}/gateway"
-    assert image["build-args"] == "GATEWAY_REVISION=${{ github.sha }}"
+    assert image["build-args"] == "GATEWAY_REVISION=${{ env.CI_CHECKOUT_SHA }}"
+    assert gateway["env"]["GATEWAY_CI_IMAGE"] == "elspeth-llm-gateway-ci:${{ github.event.pull_request.head.sha || github.sha }}"
     assert image["load"] is True and image["push"] is False
 
     scan = _step(gateway, "Refuse High or Critical gateway image findings")
@@ -116,6 +120,7 @@ def test_required_ci_audits_and_qualifies_the_standalone_gateway() -> None:
     assert "--read-only" in runtime and "--tmpfs /tmp" in runtime
     assert '"$GATEWAY_CI_IMAGE" -u)" = 65532' in runtime
     assert '"$GATEWAY_CI_IMAGE" -g)" = 65532' in runtime
+    assert '"$GATEWAY_CI_IMAGE")" = "$CI_CHECKOUT_SHA"' in runtime
     assert "/healthz" in runtime
     qualification = _step(gateway, "Run conformance against the read-only gateway image")["run"]
     assert "GATEWAY_CONFORMANCE_URL" in qualification

@@ -12,8 +12,8 @@ import pytest
 from elspeth.contracts.audit import Call, NodeStateOpen, Operation
 from elspeth.contracts.enums import CallStatus, CallType, NodeStateStatus, RunMode
 from elspeth.contracts.errors import AuditIntegrityError, VerificationMismatchError
+from elspeth.contracts.row_data import CallDataResult, CallDataState
 from elspeth.core.canonical import canonical_json, stable_hash
-from elspeth.core.landscape.row_data import CallDataResult, CallDataState
 from elspeth.engine.orchestrator.call_mode_session import AuditedCallModeSession
 from tests.unit.engine.orchestrator.test_call_mode_session import _CURRENT_TOKEN, _factory
 
@@ -42,6 +42,7 @@ def _archive(*, status: CallStatus = CallStatus.SUCCESS, error_json: str | None 
 
 def _calls(factory: Mock, call: Call) -> None:
     factory.query.get_all_calls_for_run.return_value = [call] if call.state_id is not None else []
+    factory.execution.superseded_call_ids.return_value = frozenset()
     factory.execution.get_all_operation_calls_for_run.return_value = [call] if call.operation_id is not None else []
     factory.execution.find_call_for_current_parent.return_value = call
     factory.execution.list_source_calls_for_current_parent.return_value = [call]
@@ -120,10 +121,14 @@ def test_error_archive_requires_retained_response_or_genuine_absence(state: Call
 
 @pytest.mark.parametrize("error_json", [None, "null", "[]", '"timeout"'])
 def test_preflight_requires_structured_error_envelope(error_json: str | None) -> None:
-    factory, call = _archive(status=CallStatus.ERROR, error_json=error_json)
+    factory, call = _archive(status=CallStatus.ERROR, error_json=canonical_json(_ERROR))
+    # Reconstruct on read so malformed JSON fails at the same boundary as
+    # persisted evidence. An absent envelope still reaches session preflight.
+    factory.query.get_all_calls_for_run.side_effect = lambda run_id: [replace(call, error_json=error_json)]
     factory.execution.get_call_response_data.return_value = CallDataResult(state=CallDataState.NEVER_STORED, data=None)
-    with pytest.raises(AuditIntegrityError, match="structured error evidence"):
+    with pytest.raises(AuditIntegrityError, match="error evidence"):
         _session(factory)
+    factory.query.get_all_calls_for_run.assert_called_once_with("source")
     factory.execution.find_call_for_current_parent.assert_not_called()
     factory.execution.record_verification_decision.assert_not_called()
     assert factory.query.get_all_calls_for_run.return_value == [call]
@@ -140,6 +145,15 @@ def test_llm_preflight_requires_owned_error_category(error: dict) -> None:
     factory.execution.find_call_for_current_parent.assert_not_called()
     factory.execution.record_verification_decision.assert_not_called()
     assert factory.query.get_all_calls_for_run.return_value == [call]
+
+
+@pytest.mark.parametrize("error", [None, {"context": "retained"}])
+def test_verify_preserves_optional_structured_evidence_on_success(error: dict | None) -> None:
+    factory, call = _archive(error_json=None if error is None else canonical_json(error))
+    session = _session(factory, RunMode.VERIFY)
+    assert _admit(session) == call.call_id
+    assert _verify(session, error=error).is_match is True
+    session.assert_complete()
 
 
 @pytest.mark.parametrize("call_type", [CallType.HTTP, CallType.LLM])
@@ -198,14 +212,13 @@ def test_replay_rechecks_response_retention_without_consuming_refused_call(statu
 def test_replay_rechecks_error_evidence_without_consuming_refused_call(error_json: str | None) -> None:
     factory, original = _archive(status=CallStatus.ERROR, error_json=canonical_json(_ERROR))
     session = _session(factory)
-    changed = replace(original, error_json=error_json)
-    factory.execution.find_call_for_current_parent.return_value = changed
+    factory.execution.find_call_for_current_parent.side_effect = lambda **kwargs: replace(original, error_json=error_json)
     with pytest.raises(AuditIntegrityError, match="error evidence"):
         _replay(session)
     with pytest.raises(AuditIntegrityError, match="unconsumed"):
         session.assert_complete()
     factory.execution.record_verification_decision.assert_not_called()
-    factory.execution.find_call_for_current_parent.return_value = original
+    factory.execution.find_call_for_current_parent.side_effect = None
     assert _replay(session).error_data == _ERROR
     session.assert_complete()
 
@@ -256,6 +269,7 @@ def test_source_parent_identity_preserves_nominal_audit_ownership(parent: str) -
         node_id="source-node",
         step_index=0,
         attempt=0,
+        claim_first_attempt=0,
         status=NodeStateStatus.OPEN,
         input_hash=stable_hash({}),
         started_at=_NOW,
@@ -402,6 +416,30 @@ def test_error_verification_distinguishes_exact_failure_from_live_drift(drift: s
         _admit(session)
     factory.execution.record_verification_decision.assert_called_once()
     assert factory.query.get_all_calls_for_run.return_value == [call]
+
+
+@pytest.mark.parametrize("conflict", ["earlier_request", "same_index", "different_parent", "other_call_type"])
+def test_nested_transport_preflight_refuses_ambiguous_or_out_of_order_attempts(conflict: str) -> None:
+    factory, call = _archive()
+    first = replace(call, call_type=CallType.HTTP if conflict == "other_call_type" else CallType.LLM, call_index=1)
+    second = replace(first, call_id="second", call_index=3)
+    if conflict == "earlier_request":
+        first = replace(first, request_hash=stable_hash({"model": "earlier"}))
+    elif conflict == "same_index":
+        second = replace(second, call_index=first.call_index)
+    elif conflict == "different_parent":
+        second = replace(second, state_id="other-state")
+    _calls(factory, first)
+    factory.query.get_all_calls_for_run.return_value = [first, second]
+    factory.execution.list_source_calls_for_current_parent.return_value = [first, second]
+    session = _session(factory, RunMode.VERIFY)
+    factory.execution.get_call_request_data.reset_mock()
+    with pytest.raises(AuditIntegrityError, match="missing or ambiguous"):
+        session.preflight_verify_request(
+            call_type=first.call_type, request_data=_REQUEST, current_state_id="current-state", current_operation_id=None
+        )
+    factory.execution.get_call_request_data.assert_not_called()
+    factory.execution.record_verification_decision.assert_not_called()
 
 
 @pytest.mark.parametrize("changed", ["purged", "divergent"])

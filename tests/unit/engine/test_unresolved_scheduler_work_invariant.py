@@ -32,6 +32,7 @@ from datetime import UTC, datetime
 from elspeth.contracts.scheduler import TokenWorkItem, TokenWorkStatus
 from elspeth.contracts.schema_contract import PipelineRow, SchemaContract
 from elspeth.contracts.types import NodeID
+from elspeth.core.dag.group_bindings import GroupBindingRegistry
 from elspeth.core.landscape.scheduler_repository import TokenSchedulerRepository
 from elspeth.engine.processor import DAGTraversalContext, RowProcessor
 from elspeth.engine.spans import SpanFactory
@@ -56,10 +57,13 @@ def _build_processor() -> tuple[RowProcessor, TokenSchedulerRepository, Recorder
         run_id=setup.run_id,
         source_node_id=NodeID(setup.source_node_id),
         source_on_success="default",
+        group_bindings=GroupBindingRegistry(bindings=()),
         traversal=DAGTraversalContext(node_step_map={}, node_to_plugin={}, node_to_next={}, coalesce_node_map={}),
         scheduler=scheduler,
         coordination_token=leader_coordination_token(setup.factory, setup.run_id),
         scheduler_lease_owner=LEASE_OWNER,
+        check_coordination_latch=None,
+        stop_cause=None,
     )
     return processor, scheduler, setup
 

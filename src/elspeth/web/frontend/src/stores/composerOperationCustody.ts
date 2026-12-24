@@ -1,4 +1,5 @@
 import { canonicalUuid, exactRecord, operationKind, text } from "@/api/composerOperationDecoder";
+import { isMessageTooLong } from "@/lib/messageLength";
 import type { OperationCustody, PrincipalScope, SessionCustody, SubmittedCustody } from "@/types/composerOperations";
 
 export const COMPOSER_CUSTODY_KEY = "elspeth_composer_operations_v1";
@@ -43,7 +44,7 @@ function admitDescriptor(value: unknown, scope: PrincipalScope, restore = false)
   if (bytes(body) > COMPOSER_BODY_LIMIT) throw new Error("Composer body exceeds custody limit");
   if (kind === "compose_message") {
     const content = text(body.content);
-    if (content.trim() === "" || [...content].length > 65536) throw new Error("Invalid custody content");
+    if (content.trim() === "" || isMessageTooLong(content)) throw new Error("Invalid custody content");
     return Object.freeze({ ...common, mode: "submitted", kind, body: Object.freeze({ operation_id: operationId, content, state_id }) });
   }
   return Object.freeze({ ...common, mode: "submitted", kind, body: Object.freeze({ operation_id: operationId, expected_user_message_id: canonicalUuid(body.expected_user_message_id), state_id }) });

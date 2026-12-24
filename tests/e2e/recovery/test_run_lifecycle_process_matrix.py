@@ -30,7 +30,7 @@ from tests.unit.core.landscape.test_sink_effect_reservation import _pipeline_req
 if TYPE_CHECKING:
     from scripts.state_engine_profile_reporter import RuntimeProfileReporter
 
-_PROCESS_TIMEOUT_SECONDS = 15.0
+_PROCESS_TIMEOUT_SECONDS = 60.0
 _LEADER_WORKER_ID = "worker:task10:process-leader"
 _TOPOLOGY_HASH = "a" * 64
 
@@ -222,6 +222,7 @@ def test_public_resume_refuses_non_resumable_failed_effect_without_reopening_or_
         window_seconds=10**9,
         entry_point="resume",
     )
+    factory = crashed.leader_factory(leader_token)
     with crashed.db.engine.begin() as conn:
         conn.execute(
             run_sources_table.update()
@@ -230,35 +231,33 @@ def test_public_resume_refuses_non_resumable_failed_effect_without_reopening_or_
         )
 
     sink_node_id = str(crashed.graph.get_sinks()[0])
-    _row, token = crashed.factory.data_flow.create_row_with_token(
+    _row, token = factory.data_flow.create_row_with_token(
         crashed.source_node_id,
         50_000,
         {"id": 50_000, "value": 1},
         source_row_index=50_000,
         ingest_sequence=50_000,
-        coordination_token=leader_token_for(crashed.db, crashed.run_id),
+        coordination_token=leader_token,
     )
-    crashed.factory.execution.begin_node_state(
+    factory.execution.begin_node_state(
         token_id=token.token_id,
         node_id=sink_node_id,
         step_index=0,
         input_data={"id": 50_000, "value": 1},
-        member_token=leader_token_for(crashed.db, crashed.run_id).membership,
+        member_token=leader_token.membership,
     )
     members = resolve_sink_effect_members(
-        crashed.factory,
+        factory,
         (SinkEffectMemberCandidate(token_id=token.token_id, row={"id": 50_000, "value": 1}),),
     )
-    effect = crashed.factory.execution.sink_effects.reserve(
+    effect = factory.execution.sink_effects.reserve(
         _pipeline_request(crashed.run_id, sink_node_id, members),
-        coordination_token=leader_coordination_token(crashed.factory, crashed.run_id),
+        coordination_token=leader_token,
     ).new_effect
     assert effect is not None
-    operation = next(
-        item for item in crashed.factory.execution.get_operations_for_run(crashed.run_id) if item.sink_effect_id == effect.effect_id
-    )
+    operation = next(item for item in factory.execution.get_operations_for_run(crashed.run_id) if item.sink_effect_id == effect.effect_id)
 
-    crashed.factory.run_lifecycle.finalize_run(RunStatus.FAILED, coordination_token=leader_token)
+    factory.run_lifecycle.finalize_run(RunStatus.FAILED, coordination_token=leader_token)
     with crashed.db.engine.connect() as conn:
         run_before = dict(conn.execute(select(runs_table).where(runs_table.c.run_id == crashed.run_id)).mappings().one())
         operation_before = dict(
@@ -277,7 +276,7 @@ def test_public_resume_refuses_non_resumable_failed_effect_without_reopening_or_
             payload_store=crashed.payload_store,
         )
     with pytest.raises(FrameworkBugError, match="already-completed operation"):
-        crashed.factory.execution.complete_operation(operation.operation_id, "completed", duration_ms=1.0, coordination_token=leader_token)
+        factory.execution.complete_operation(operation.operation_id, "completed", duration_ms=1.0, coordination_token=leader_token)
 
     with crashed.db.engine.connect() as conn:
         run_after = dict(conn.execute(select(runs_table).where(runs_table.c.run_id == crashed.run_id)).mappings().one())

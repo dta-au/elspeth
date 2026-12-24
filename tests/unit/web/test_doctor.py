@@ -10,18 +10,22 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock, Mock, create_autospec
+from urllib.parse import quote
 
 import pytest
-from sqlalchemy import Connection, Engine, create_engine
+from sqlalchemy import Connection, create_engine
+from sqlalchemy.exc import OperationalError
 
 import elspeth.web.doctor as doctor
+from elspeth.contracts.database_url import parse_database_url
 from elspeth.contracts.plugin_capabilities import (
     CapabilityDeclaration,
     ControlRole,
     PluginCapability,
 )
 from elspeth.core.config import TelemetrySettings
-from elspeth.core.landscape.database import SchemaCompatibilityError
+from elspeth.core.landscape.database import LandscapeDB, SchemaCompatibilityError
+from elspeth.core.payload_ledger.durability import POSTGRES_DURABILITY_SQL
 from elspeth.web.aws_rds_trust import AWS_RDS_GLOBAL_BUNDLE_PATH
 from elspeth.web.config import WebSettings
 from elspeth.web.deployment_contract import ContractCheck
@@ -34,6 +38,7 @@ from elspeth.web.doctor import (
     collect_checks,
     collect_deployment_checks,
     database_target_check,
+    landscape_commit_route_check,
     plugin_and_dependency_checks,
     postgres_tls_check,
     probe_directory_writable,
@@ -45,6 +50,7 @@ from elspeth.web.schema_probe import (
     SchemaLockCleanupError,
     SchemaState,
     init_session_schema,
+    probe_landscape_schema,
     probe_session_schema,
 )
 from elspeth.web.sessions.engine import create_session_engine
@@ -97,6 +103,12 @@ def _verified_rds_trust_root(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 _REAL_TRUST_ROOT_CHECK = doctor._aws_rds_trust_root_check
+_LOCAL_SETTINGS = ("on", "on", "on", "", False, False)
+_OBSERVED = (
+    "Observed: service=postgresql, fsync=on, full_page_writes=on, synchronous_commit=on, "
+    "synchronous_standby_names=empty, in_recovery=false."
+)
+_ROUTE_OK = ContractCheck("landscape_commit_route", True, f"Locally durable PostgreSQL commits. {_OBSERVED}")
 
 
 def test_sanitize_error_exposes_only_context_and_exception_class() -> None:
@@ -654,14 +666,17 @@ def test_failed_trust_root_blocks_every_database_operation(
     checks = _by_name(all_checks)
 
     assert checks["rds_trust_root"].ok is False
-    assert [check.name for check in all_checks][-4:] == [
+    assert [check.name for check in all_checks][-5:] == [
         "session_tls",
         "landscape_tls",
+        "landscape_commit_route",
         "session_schema",
         "landscape_schema",
     ]
     assert checks["session_tls"].ok is False
     assert checks["landscape_tls"].ok is False
+    assert checks["landscape_commit_route"].ok is False
+    assert "were not checked" in checks["landscape_commit_route"].detail
     assert checks["session_schema"].ok is False
     assert checks["landscape_schema"].ok is False
     assert events == []
@@ -729,6 +744,7 @@ def test_deployment_collector_retains_common_contract_and_aca_tls_checks(
         "psycopg2_dependency",
         "jinja2_dependency",
         *(["session_tls", "landscape_tls"] if target == "azure-container-apps" else []),
+        "landscape_commit_route",
         "session_schema",
         "landscape_schema",
     ]
@@ -800,12 +816,15 @@ def test_aca_failed_tls_url_blocks_all_database_work(tmp_path: Path, monkeypatch
 def test_aca_collects_preflight_tls_and_blocks_initialization_on_failure(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tls_ok: bool
 ) -> None:
-    def inspect(
-        label: str, _url: str, _probe: object, *, require_authenticated_tls: bool
-    ) -> tuple[SchemaState | None, ContractCheck, ContractCheck | None]:
+    def inspect(label: str, _url: str, _probe: object, *, require_authenticated_tls: bool) -> doctor._Inspection:
         assert require_authenticated_tls is True
         tls_name = "session_tls" if label == "session_schema" else "landscape_tls"
-        return SchemaState.MISSING, schema_check(label, SchemaState.MISSING), ContractCheck(tls_name, tls_ok, "TLS result")
+        return doctor._Inspection(
+            SchemaState.MISSING,
+            schema_check(label, SchemaState.MISSING),
+            ContractCheck(tls_name, tls_ok, "TLS result"),
+            _ROUTE_OK if label == "landscape_schema" else None,
+        )
 
     initializer = create_autospec(doctor._initialize_database, return_value=ContractCheck("initialized", True, "initialized"))
     monkeypatch.setattr(doctor, "_inspect_database", inspect)
@@ -890,6 +909,7 @@ def test_task1_check_names_are_exact_ordered_and_unique(tmp_path: Path) -> None:
         "rds_trust_root",
         "session_tls",
         "landscape_tls",
+        "landscape_commit_route",
         "session_schema",
         "landscape_schema",
     ]
@@ -1048,6 +1068,72 @@ def test_schema_state_details_are_static(label: str, state: SchemaState, ok: boo
 
 
 @pytest.mark.parametrize(
+    ("other_drift", "expected_state"),
+    [
+        pytest.param(None, SchemaState.PARTIAL, id="indexes-only"),
+        pytest.param("ALTER TABLE tokens ADD COLUMN unexpected TEXT", SchemaState.STALE, id="column"),
+        pytest.param("DROP TABLE auth_events", SchemaState.PARTIAL, id="additive-table"),
+        pytest.param("DROP TRIGGER trg_run_prompt_inputs_no_update", SchemaState.PARTIAL, id="required-trigger"),
+        pytest.param("UPDATE elspeth_schema_identity SET schema_epoch = 1", SchemaState.STALE, id="identity"),
+        pytest.param("PRAGMA user_version = 1", SchemaState.STALE, id="epoch"),
+        pytest.param("CREATE INDEX ix_tokens_run_id ON rows (row_id)", SchemaState.PARTIAL, id="wrong-index-owner"),
+        pytest.param("CREATE INDEX IX_TOKENS_RUN_ID ON rows (row_id)", SchemaState.PARTIAL, id="nocase-index-owner"),
+        pytest.param("CREATE VIEW unexpected AS SELECT run_id FROM tokens", SchemaState.PARTIAL, id="view"),
+    ],
+)
+def test_landscape_inspection_agrees_with_open_on_additive_index_guidance(
+    tmp_path: Path, other_drift: str | None, expected_state: SchemaState
+) -> None:
+    path = tmp_path / "operator private target.db"
+    url = f"sqlite:///{path}"
+    with LandscapeDB.from_url(url) as opened, opened.engine.begin() as conn:
+        conn.exec_driver_sql("DROP INDEX ix_tokens_run_id")
+        conn.exec_driver_sql("DROP INDEX ix_token_lineage_frames_group_kind")
+        conn.exec_driver_sql("DROP INDEX ix_token_lineage_frames_group_member_token")
+        if other_drift is not None:
+            conn.exec_driver_sql(other_drift)
+
+    state, check, tls_check, route = _inspect_database("landscape_schema", url, probe_landscape_schema, require_authenticated_tls=False)
+
+    assert state is expected_state
+    assert check.name == "landscape_schema"
+    assert not check.ok
+    assert tls_check is None
+    assert path.name not in check.detail
+    with pytest.raises(SchemaCompatibilityError) as raised:
+        LandscapeDB.from_url(url)
+    if other_drift is None:
+        inspection_url = f"sqlite:///file:{quote(str(path.resolve()), safe='/:')}?mode=ro&uri=true"
+        assert str(raised.value) == f"{check.detail}\n\nDatabase: {inspection_url}"
+        statements = [line for line in str(raised.value).splitlines() if line.startswith("CREATE INDEX ") and line.endswith(";")]
+        assert statements == [
+            "CREATE INDEX ix_token_lineage_frames_group_kind ON token_lineage_frames (run_id, group_id, kind);",
+            "CREATE INDEX ix_token_lineage_frames_group_member_token ON token_lineage_frames (run_id, group_id, member_key, token_id);",
+            "CREATE INDEX ix_tokens_run_id ON tokens (run_id);",
+        ]
+        assert "See the 0.8.21 upgrade notes in CHANGELOG.md." in check.detail
+
+        engine = create_engine(url)
+        try:
+            with engine.begin() as conn:
+                for statement in statements:
+                    conn.exec_driver_sql(statement)
+        finally:
+            engine.dispose()
+
+        state, check, tls_check, route = _inspect_database("landscape_schema", url, probe_landscape_schema, require_authenticated_tls=False)
+        assert state is SchemaState.CURRENT
+        assert check == ContractCheck("landscape_schema", True, "current")
+        assert tls_check is None and route is None
+    else:
+        assert check.detail == (
+            f"{expected_state.value}; preserve the Landscape database; select an explicitly new compatible store, then rerun doctor"
+        )
+        assert "configure an explicitly new Landscape database" in str(raised.value)
+        assert "CREATE INDEX" not in str(raised.value)
+
+
+@pytest.mark.parametrize(
     ("label", "row", "ok"),
     [
         ("session_schema", (True, "TLSv1.3", 256), True),
@@ -1078,10 +1164,11 @@ def test_postgres_tls_check_is_named_redacted_and_fail_closed(
 
 
 def _engine_with_connection() -> tuple[MagicMock, MagicMock]:
-    engine = MagicMock(spec_set=Engine)
+    engine = MagicMock(spec_set=["connect", "dialect", "dispose"], dialect=SimpleNamespace(name="postgresql"))
     connection = MagicMock(spec_set=Connection)
     connection.__enter__.return_value = connection
     connection.__exit__.return_value = False
+    connection.exec_driver_sql.return_value.one.return_value = _LOCAL_SETTINGS
     engine.connect.return_value = connection
     return engine, connection
 
@@ -1108,10 +1195,11 @@ def test_inspect_database_forwards_pool_and_timeout_and_uses_one_connection(
     manager.attach_mock(probe, "probe")
     raw_url = "postgresql+psycopg://user:password@host/database"
 
-    state, check, tls_check = _inspect_database(label, raw_url, probe, require_authenticated_tls=require_authenticated_tls)
+    state, check, tls_check, route = _inspect_database(label, raw_url, probe, require_authenticated_tls=require_authenticated_tls)
 
     assert state is SchemaState.CURRENT
     assert check == ContractCheck(label, True, "current")
+    assert route == (_ROUTE_OK if label == "landscape_schema" else None)
     expected_kwargs = {
         "connect_args": {"connect_timeout": 10},
         "pool_size": 5,
@@ -1119,7 +1207,8 @@ def test_inspect_database_forwards_pool_and_timeout_and_uses_one_connection(
         "pool_pre_ping": True,
     }
     expected_factory = session_factory if label == "session_schema" else landscape_factory
-    expected_factory.assert_called_once_with(raw_url, **expected_kwargs)
+    expected_url = raw_url if label == "session_schema" else parse_database_url(raw_url)
+    expected_factory.assert_called_once_with(expected_url, **expected_kwargs)
     (landscape_factory if label == "session_schema" else session_factory).assert_not_called()
     probe.assert_called_once_with(connection)
     engine.dispose.assert_called_once_with()
@@ -1170,7 +1259,7 @@ def test_inspect_database_disposes_after_connection_and_probe_failures(
     session_factory = create_autospec(create_session_engine, return_value=engine)
     monkeypatch.setattr(doctor, "create_session_engine", session_factory)
 
-    state, check, tls_check = _inspect_database(
+    state, check, tls_check, route = _inspect_database(
         "session_schema",
         "postgresql+psycopg://user:password@host/database",
         probe,
@@ -1181,6 +1270,7 @@ def test_inspect_database_disposes_after_connection_and_probe_failures(
     assert check.ok is False
     assert "secret" not in check.detail
     assert "private" not in check.detail
+    assert route is None
     engine.dispose.assert_called_once_with()
 
     if not require_authenticated_tls:
@@ -1229,7 +1319,7 @@ def test_inspect_database_stale_schema_after_proven_tls_does_not_read_as_transpo
     session_factory = create_autospec(create_session_engine, return_value=engine)
     monkeypatch.setattr(doctor, "create_session_engine", session_factory)
 
-    state, check, tls_check = _inspect_database(
+    state, check, tls_check, route = _inspect_database(
         "session_schema",
         "postgresql+psycopg://user:password@host/database",
         probe,
@@ -1247,7 +1337,90 @@ def test_inspect_database_stale_schema_after_proven_tls_does_not_read_as_transpo
         True,
         "authenticated PostgreSQL TLS is active (TLSv1.3, 256 bits)",
     )
+    assert route is None
     engine.dispose.assert_called_once_with()
+
+
+@pytest.mark.parametrize("failure", ["stale", "probe", "dispose"])
+def test_landscape_inspection_keeps_the_commit_route_after_a_later_failure(failure: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    engine, _connection = _engine_with_connection()
+    errors: dict[str, Exception] = {"stale": SchemaCompatibilityError("old"), "probe": RuntimeError("lost")}
+    probe = create_autospec(
+        probe_landscape_schema, side_effect=errors[failure] if failure in errors else None, return_value=SchemaState.CURRENT
+    )
+    if failure == "dispose":
+        engine.dispose.side_effect = RuntimeError("lost")
+    monkeypatch.setattr(doctor, "create_engine", create_autospec(create_engine, return_value=engine))
+
+    inspection = _inspect_database(
+        "landscape_schema", "postgresql+psycopg://user:password@host/database", probe, require_authenticated_tls=False
+    )
+
+    assert inspection.schema.ok is False
+    assert inspection.commit_route == _ROUTE_OK
+
+
+def test_an_unreadable_commit_profile_is_not_a_schema_failure(monkeypatch: pytest.MonkeyPatch) -> None:
+    engine, connection = _engine_with_connection()
+    connection.exec_driver_sql.side_effect = OperationalError("private statement", None, RuntimeError("private server text"))
+    probe = create_autospec(probe_landscape_schema, return_value=SchemaState.CURRENT)
+    monkeypatch.setattr(doctor, "create_engine", create_autospec(create_engine, return_value=engine))
+
+    inspection = _inspect_database(
+        "landscape_schema", "postgresql+psycopg://user:password@host/database", probe, require_authenticated_tls=False
+    )
+
+    assert inspection.commit_route == ContractCheck("landscape_commit_route", False, "commit settings could not be read (OperationalError)")
+    assert inspection.schema.ok is True
+    connection.rollback.assert_called_once_with()
+
+
+def test_landscape_commit_route_check_uses_the_rule_of_a_run_start() -> None:
+    _engine, connection = _engine_with_connection()
+    assert landscape_commit_route_check(connection) == _ROUTE_OK
+    connection.exec_driver_sql.assert_called_once_with(POSTGRES_DURABILITY_SQL)
+
+    connection.exec_driver_sql.return_value.one.return_value = ("on", "off", "on", "private_standby", False, True)
+    accepted = landscape_commit_route_check(connection)
+    assert accepted.ok is True
+    assert accepted.detail.startswith("Aurora PostgreSQL storage commits. Observed: service=aurora-postgresql, ")
+
+    connection.exec_driver_sql.return_value.one.return_value = ("on", "off", "private_level", "private_standby", False, False)
+    refused = landscape_commit_route_check(connection)
+    assert refused.name == "landscape_commit_route"
+    assert refused.ok is False
+    assert "full_page_writes=off (required: on)" in refused.detail
+    assert "private" not in accepted.detail + refused.detail
+
+
+@pytest.mark.parametrize("target", ["aws-ecs", "kubernetes"])
+@pytest.mark.parametrize("route", [ContractCheck("landscape_commit_route", False, "refused"), None])
+def test_refused_or_missing_commit_route_fails_doctor_and_blocks_initialization(
+    target: str, route: ContractCheck | None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    events: list[str] = []
+    _patch_auxiliary_checks_green(monkeypatch)
+    _patch_database_states(monkeypatch, SchemaState.MISSING, SchemaState.MISSING, events, commit_route=route)
+    monkeypatch.setattr(
+        doctor, "_initialize_database", create_autospec(_initialize_database, side_effect=AssertionError("must not initialize"))
+    )
+    if target == "aws-ecs":
+        checks = _by_name(collect_checks(_settings(tmp_path), init_schema=True))
+    else:
+        monkeypatch.setattr(doctor, "plugin_and_dependency_checks", lambda **_kwargs: [])
+        settings = _settings(tmp_path, deployment_target=target, deployment_state_mode="external-postgresql")
+        checks = _by_name(collect_deployment_checks(settings, init_schema=True))
+
+    assert checks["landscape_commit_route"] == (
+        route
+        if route is not None
+        else ContractCheck(
+            "landscape_commit_route",
+            False,
+            "commit settings were not checked because the Landscape database inspection failed first",
+        )
+    )
+    assert "complete preflight failed" in checks["landscape_schema"].detail
 
 
 def test_initialize_database_runs_initializer_then_final_probe_on_new_connection(
@@ -1354,12 +1527,11 @@ def _patch_database_states(
     session: SchemaState | None,
     landscape: SchemaState | None,
     events: list[str],
+    commit_route: ContractCheck | None = _ROUTE_OK,
 ) -> None:
     import elspeth.web.doctor as doctor
 
-    def inspect(
-        label: str, _url: str, _probe: object, *, require_authenticated_tls: bool
-    ) -> tuple[SchemaState | None, ContractCheck, ContractCheck | None]:
+    def inspect(label: str, _url: str, _probe: object, *, require_authenticated_tls: bool) -> doctor._Inspection:
         events.append(f"inspect:{label}")
         state = session if label == "session_schema" else landscape
         tls_check = (
@@ -1372,8 +1544,8 @@ def _patch_database_states(
             else None
         )
         if state is None:
-            return None, ContractCheck(label, False, f"{label} connection failed (RuntimeError)"), tls_check
-        return state, schema_check(label, state), tls_check
+            return doctor._Inspection(None, ContractCheck(label, False, f"{label} connection failed (RuntimeError)"), tls_check)
+        return doctor._Inspection(state, schema_check(label, state), tls_check, commit_route if label == "landscape_schema" else None)
 
     monkeypatch.setattr(doctor, "_inspect_database", inspect)
 
@@ -1565,6 +1737,7 @@ def test_task2_order_remains_exact_and_unique_after_database_inspection(tmp_path
         "rds_trust_root",
         "session_tls",
         "landscape_tls",
+        "landscape_commit_route",
         "session_schema",
         "landscape_schema",
     ]

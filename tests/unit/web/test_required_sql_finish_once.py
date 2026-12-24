@@ -121,7 +121,8 @@ async def test_cancelled_pre_submission_retains_exact_original_without_sql(monke
     ticket = publication_ticket()
     original = asyncio.CancelledError("owned admission cancellation")
 
-    async def cancelled_admission():
+    async def cancelled_admission(run_call):
+        assert run_call is None
         raise original
 
     monkeypatch.setattr(async_workers, "_acquire_admission", cancelled_admission)

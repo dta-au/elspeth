@@ -15,9 +15,13 @@ from pathlib import Path
 from unittest.mock import patch
 
 import pytest
+import yaml
 from typer.testing import CliRunner
 
 from elspeth.cli import app
+from elspeth.contracts.rate_limit import NO_RATE_LIMIT_REGISTRY
+from elspeth.core.landscape.database import LandscapeDB
+from elspeth.core.payload_ledger.provisioning import provision_payload_root
 
 runner = CliRunner()
 
@@ -96,7 +100,6 @@ def _make_landscape_db_with_run(
     export_status: str | None = "failed",
     export_error: str | None = "publication response lost",
 ) -> None:
-    from elspeth.core.landscape.database import LandscapeDB
     from elspeth.core.landscape.schema import runs_table
 
     db = LandscapeDB(f"sqlite:///{db_path}")
@@ -109,6 +112,7 @@ def _make_landscape_db_with_run(
                     completed_at=_COMPLETED_AT if run_status != "running" else None,
                     config_hash="0" * 64,
                     settings_json="{}",
+                    rate_limit_policy_json=NO_RATE_LIMIT_REGISTRY.to_json(),
                     canonical_version="v1",
                     status=run_status,
                     export_status=export_status,
@@ -119,6 +123,31 @@ def _make_landscape_db_with_run(
             )
     finally:
         db.close()
+
+
+@pytest.mark.parametrize("command", ["resume", "export-resume", "abandon", "join"])
+@pytest.mark.parametrize("output_format", ["console", "json"])
+def test_recovery_rejects_invalid_driver_options_before_opening_store(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, command: str, output_format: str
+) -> None:
+    """The driver requires a matching port list for a multi-host PostgreSQL URL."""
+    monkeypatch.chdir(tmp_path)
+    settings_path = _write_settings(tmp_path, tmp_path / "landscape.db", export_enabled=command == "export-resume")
+    config = yaml.safe_load(settings_path.read_text())
+    if command != "export-resume":
+        del config["sinks"]["output"]
+    config["landscape"]["backend"] = "postgresql"
+    config["landscape"]["url"] = "postgresql:///private_target?host=a,b&port=5432"
+    settings_path.write_text(yaml.safe_dump(config))
+    with patch("sqlalchemy.engine.Engine.connect", side_effect=AssertionError("Unexpected connection")) as connect:
+        result = runner.invoke(app, [command, "run-1", "--settings", str(settings_path), "--format", output_format])
+
+    assert result.exit_code == 1
+    assert isinstance(result.exception, SystemExit), result.exception
+    assert "invalid database URL format: malformed" in result.stderr
+    assert "private_target" not in result.output
+    assert "Using database" not in result.stdout
+    connect.assert_not_called()
 
 
 class TestExportResumeCommand:
@@ -183,8 +212,8 @@ class TestExportResumeCommand:
         _make_landscape_db_with_run(db_path)
         settings_file = _write_settings(tmp_path, db_path, signed=signed)
         payload_dir = tmp_path / ".elspeth" / "payloads"
-        payload_dir.mkdir(parents=True)
-        payload_dir.chmod(0o700)
+        with LandscapeDB.from_url(f"sqlite:///{db_path}", create_tables=False) as db:
+            binding = provision_payload_root(db, payload_dir)
 
         with patch("elspeth.engine.orchestrator.export.resume_audit_export") as resume:
             result = runner.invoke(
@@ -198,6 +227,7 @@ class TestExportResumeCommand:
         call = resume.call_args
         assert call.args[1] == "run-export"
         assert call.kwargs["worker_id"].startswith("worker:run-export:")
+        assert call.kwargs["payload_binding"] == binding
         assert call.kwargs["audit_export_content_store"].content_store_id == "audit-store-v1"
         assert call.args[2].landscape.export.exporter_version == "landscape-exporter-auth-v2"
         assert call.args[2].landscape.export.compartment_id == "test-compartment"
@@ -248,8 +278,8 @@ class TestExportResumeCommand:
         _make_landscape_db_with_run(db_path)
         settings_file = _write_settings(tmp_path, db_path)
         payload_dir = tmp_path / ".elspeth" / "payloads"
-        payload_dir.mkdir(parents=True)
-        payload_dir.chmod(0o700)
+        with LandscapeDB.from_url(f"sqlite:///{db_path}", create_tables=False) as db:
+            provision_payload_root(db, payload_dir)
 
         with patch(
             "elspeth.engine.orchestrator.export.resume_audit_export",

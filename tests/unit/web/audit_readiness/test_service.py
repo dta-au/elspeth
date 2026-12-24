@@ -9,6 +9,7 @@ from typing import Any, get_args
 from uuid import UUID
 
 import pytest
+from sqlalchemy import update
 from sqlalchemy.pool import StaticPool
 
 from elspeth.contracts.composer_interpretation import (
@@ -18,9 +19,11 @@ from elspeth.contracts.composer_interpretation import (
     InterpretationSource,
     InterpretationSurfaceOrigin,
 )
+from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.secrets import SecretInventoryItem
 from elspeth.contracts.session_operation import SessionOperationContext, SessionOperationKind
-from elspeth.web.audit_readiness.service import ReadinessService
+from elspeth.web.audit_readiness.models import ReadinessRow
+from elspeth.web.audit_readiness.service import RETENTION_ROW_DETAIL, RETENTION_ROW_SUMMARY, ReadinessService
 from elspeth.web.composer.state import (
     CompositionState,
     NodeSpec,
@@ -40,11 +43,16 @@ from elspeth.web.execution.schemas import (
     ValidationResult,
 )
 from elspeth.web.sessions.engine import create_session_engine
+from elspeth.web.sessions.models import composer_tool_effect_receipts_table
 from elspeth.web.sessions.schema import initialize_session_schema
+from tests.fixtures import composer_operation_store
 from tests.fixtures.identities import ensure_test_identity
+from tests.helpers.composer_effect_receipts import seed_create_effect_receipts
+from tests.helpers.session_fences import fenced_operation_context
 
 _TEST_SESSION_ID = UUID("11111111-1111-1111-1111-111111111111")
 _session_operation_context: SessionOperationContext | None = None
+operation_store = composer_operation_store.operation_store
 
 
 def _blob_read_context() -> SessionOperationContext:
@@ -281,6 +289,7 @@ class _SessionServiceDouble:
     def __init__(self, record: Any, events_by_source_and_state: dict[str, list[InterpretationEventRecord]] | None = None) -> None:
         self.get_current_state = _AsyncCallRecorder(return_value=record)
         self.list_interpretation_events = _InterpretationEventRecordsDispatch(events_by_source_and_state or {})
+        self.unsettled_effect_receipts = _AsyncCallRecorder(return_value=())
 
 
 def _make_session_service(events_by_source_and_state=None, composer_meta=None):
@@ -387,7 +396,7 @@ def _make_event(
             session_id=UUID("11111111-1111-1111-1111-111111111111"),
             composition_state_id=None,
             affected_node_id=None,
-            tool_call_id=None,
+            tool_call_id="call_rate_capped",
             user_term=None,
             kind=InterpretationKind.VAGUE_TERM,
             llm_draft=None,
@@ -762,6 +771,54 @@ def test_compute_snapshot_populates_utc_checked_at():
 
     assert before <= snap.checked_at <= after
     assert snap.checked_at.tzinfo is UTC
+
+
+def _readiness_with_receipts(sessions):
+    session_reader = _make_session_service()
+    session_reader.unsettled_effect_receipts = sessions.unsettled_effect_receipts
+    return ReadinessService(
+        execution_service=_ExecutionServiceDouble(_OK),
+        session_service=session_reader,
+        scoped_secret_resolver=_ScopedSecretResolverDouble(()),
+        settings=_SettingsDouble(payload_store_retention_days=90),
+        state_from_record=lambda _record: _state(transforms=(("t", "passthrough"),)),
+    )
+
+
+@pytest.mark.asyncio
+async def test_receipt_readiness_counts_are_owner_scoped_and_distinct(operation_store) -> None:
+    engine, _repository, _authority, sessions, session_id = operation_store
+    svc = _readiness_with_receipts(sessions)
+    with fenced_operation_context(engine, session_id) as context:
+        await seed_create_effect_receipts(sessions, context, {"missing": None, "partial": False})
+        compose = await svc.compute_snapshot(session_id=session_id, user_id="alice", session_operation_context=context)
+    assert "composer_effect_receipts" not in compose.model_dump()
+
+    with fenced_operation_context(engine, session_id, operation_kind=SessionOperationKind.BLOB_READ) as context:
+        blob_read = await svc.compute_snapshot(session_id=session_id, user_id="alice", session_operation_context=context)
+    assert blob_read.model_dump()["composer_effect_receipts"] == {"missing_evidence": 1, "audited_partial": 1}
+
+    with fenced_operation_context(engine, session_id) as context:
+        await seed_create_effect_receipts(sessions, context, {"second-partial": False})
+    with fenced_operation_context(engine, session_id, operation_kind=SessionOperationKind.BLOB_READ) as context:
+        blob_read = await svc.compute_snapshot(session_id=session_id, user_id="alice", session_operation_context=context)
+    assert blob_read.model_dump()["composer_effect_receipts"] == {"missing_evidence": 1, "audited_partial": 2}
+
+
+@pytest.mark.asyncio
+async def test_receipt_readiness_refuses_corrupt_selected_snapshot(operation_store) -> None:
+    engine, _repository, _authority, sessions, session_id = operation_store
+    svc = _readiness_with_receipts(sessions)
+    with fenced_operation_context(engine, session_id) as context:
+        await seed_create_effect_receipts(sessions, context, {"partial": False, "settled": True})
+    receipts = composer_tool_effect_receipts_table
+    with engine.begin() as connection:
+        assert connection.execute(update(receipts).where(receipts.c.tool_call_id == "partial").values(result_hash="0" * 64)).rowcount == 1
+    with (
+        fenced_operation_context(engine, session_id, operation_kind=SessionOperationKind.BLOB_READ) as context,
+        pytest.raises(AuditIntegrityError, match="Composer effect receipt has inconsistent resource snapshot"),
+    ):
+        await svc.compute_snapshot(session_id=session_id, user_id="alice", session_operation_context=context)
 
 
 def test_compute_snapshot_validates_already_read_state():
@@ -1214,8 +1271,14 @@ def test_provenance_not_applicable_when_validation_failed_before_identity_adviso
     assert row.detail == "Validation failed before provenance advisory analysis could run"
 
 
-def test_retention_row_reports_system_value():
-    svc = _make_service(_state(), _OK)
+def _retention_row_for_setting(payload_store_retention_days: int) -> ReadinessRow:
+    svc = ReadinessService(
+        execution_service=_ExecutionServiceDouble(_OK),
+        session_service=_make_session_service(),
+        scoped_secret_resolver=_ScopedSecretResolverDouble(()),
+        settings=_SettingsDouble(payload_store_retention_days=payload_store_retention_days),
+        state_from_record=lambda _record: _state(),
+    )
     snap = asyncio.run(
         svc.compute_snapshot(
             session_id=UUID("11111111-1111-1111-1111-111111111111"),
@@ -1223,9 +1286,34 @@ def test_retention_row_reports_system_value():
             session_operation_context=_blob_read_context(),
         )
     )
-    row = _row(snap, "retention")
-    assert row.status == "not_applicable"
-    assert "90" in row.summary
+    return _row(snap, "retention")
+
+
+def test_retention_row_describes_operator_controlled_purge():
+    row = _retention_row_for_setting(90)
+    assert row == ReadinessRow(
+        id="retention",
+        label="Retention",
+        status="not_applicable",
+        summary=RETENTION_ROW_SUMMARY,
+        detail=RETENTION_ROW_DETAIL,
+        component_ids=(),
+    )
+    assert "Web does not schedule" in row.summary
+    assert row.detail is not None
+    assert "elspeth --managed purge" in row.detail
+    assert "payload_store.retention_days" in row.detail
+    assert "--retention-days" in row.detail
+    assert "shared stores" in row.detail
+    assert "replay" in row.detail
+
+
+def test_retention_row_does_not_depend_on_the_configured_retention_period():
+    """The Web setting cannot predict the cutoff an operator will use."""
+    short, long = _retention_row_for_setting(4243), _retention_row_for_setting(90)
+    assert short == long
+    assert short.detail is not None
+    assert not any(character.isdigit() for character in short.summary + short.detail)
 
 
 def test_llm_interpretations_not_applicable_when_no_llm_transforms():

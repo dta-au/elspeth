@@ -351,7 +351,7 @@ async def test_tutorial_run_executes_the_exact_state_revision_readiness_approved
         return None
 
     monkeypatch.setattr(tutorial_service_module, "verify_session_ownership", fake_verify_session_ownership)
-    monkeypatch.setattr(tutorial_service_module, "state_from_record", lambda _record: SimpleNamespace())
+    monkeypatch.setattr(tutorial_service_module, "state_from_committed_record", lambda _record: SimpleNamespace())
     monkeypatch.setattr(tutorial_service_module, "_tutorial_launch_blocker", lambda **_kwargs: None)
 
     settings = _make_tutorial_settings(tmp_path)
@@ -677,7 +677,7 @@ async def test_readiness_refuses_pending_interpretations_before_run(tmp_path: Pa
             assert composition_state_id == state_id
             return [SimpleNamespace(id=uuid4())]
 
-    monkeypatch.setattr(tutorial_service_module, "state_from_record", lambda _record: SimpleNamespace())
+    monkeypatch.setattr(tutorial_service_module, "state_from_committed_record", lambda _record: SimpleNamespace())
     monkeypatch.setattr(tutorial_service_module, "_tutorial_launch_blocker", lambda **_kwargs: None)
     request = SimpleNamespace(
         app=SimpleNamespace(

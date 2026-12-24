@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from types import MappingProxyType
 from typing import Any
 from uuid import UUID
 
@@ -11,7 +12,8 @@ from sqlalchemy.engine import Connection
 
 from elspeth.contracts.blobs import BLOB_REF_PATH_PREFIX, BLOB_STATUSES
 from elspeth.contracts.errors import AuditIntegrityError
-from elspeth.web.composer.pipeline_proposal import is_owned_composition_state_authority
+from elspeth.contracts.freeze import deep_thaw
+from elspeth.web.composer.pipeline_proposal import PipelineProposal, is_owned_composition_state_authority
 from elspeth.web.resource_identity import canonical_resource_uuid
 from elspeth.web.sessions.models import blobs_table, composition_proposals_table
 
@@ -23,9 +25,22 @@ _TOP_LEVEL_BLOB_TOOLS = frozenset(
         "wire_blob_inline_ref",
     }
 )
-_OPTIONS_BLOB_TOOLS = frozenset({"upsert_node", "set_source", "set_output"})
-_PATCH_BLOB_TOOLS = frozenset({"patch_node_options", "patch_source_options", "patch_output_options"})
-_BLOB_REFERENCE_TOOLS = _TOP_LEVEL_BLOB_TOOLS | _OPTIONS_BLOB_TOOLS | _PATCH_BLOB_TOOLS | {"set_pipeline", "set_source_from_blobs"}
+# Where each narrow tool carries plugin options. A registry-driven test holds
+# this contract to every file position the tools declare.
+_OPTION_POSITIONS: Mapping[str, tuple[str, ...]] = MappingProxyType(
+    {
+        "patch_node_options": ("patch",),
+        "patch_output_options": ("patch",),
+        "patch_source_options": ("patch",),
+        "set_output": ("options",),
+        "set_source": ("options",),
+        "set_source_from_blob": ("options",),
+        "set_source_from_blobs": ("options",),
+        "splice_transform": ("node", "options"),
+        "upsert_node": ("options",),
+    }
+)
+_BLOB_REFERENCE_TOOLS = _TOP_LEVEL_BLOB_TOOLS | _OPTION_POSITIONS.keys() | {"set_pipeline"}
 
 _BLOB_SENTINEL_OPTION_KEYS = frozenset({"path", "file"})
 
@@ -127,33 +142,10 @@ def proposal_blob_reference_ids(tool_name: str, arguments: Mapping[str, Any]) ->
     if tool_name not in _BLOB_REFERENCE_TOOLS:
         return ()
 
-    if tool_name in _OPTIONS_BLOB_TOOLS or tool_name in _PATCH_BLOB_TOOLS:
-        field = "patch" if tool_name in _PATCH_BLOB_TOOLS else "options"
-        if field not in arguments:
-            return ()
-        options = arguments[field]
-        if options is None:
-            return ()
-        if type(options) is not dict:
-            raise ValueError(f"{tool_name} {field} must be a mapping")
-        option_references: list[str] = []
-        _collect_option_blob_references(options, position=f"{tool_name}.{field}", into=option_references)
-        return tuple(dict.fromkeys(canonical_resource_uuid(value) or value for value in option_references))
-
-    if tool_name == "set_source_from_blobs":
-        raw_blob_ids = arguments["blob_ids"] if "blob_ids" in arguments else None
-        if raw_blob_ids is None:
-            return ()
-        if type(raw_blob_ids) is not list:
-            raise ValueError("set_source_from_blobs blob_ids must be a list when present")
-        for index, member in enumerate(raw_blob_ids):
-            if type(member) is not str or not member:
-                raise ValueError(f"set_source_from_blobs blob_ids[{index}] must be a non-empty string")
-        return tuple(dict.fromkeys(canonical_resource_uuid(value) or value for value in raw_blob_ids))
-
+    collected: list[str] = []
     if tool_name == "set_pipeline":
-        collected: list[str] = []
-        if is_owned_composition_state_authority(arguments):
+        owned = is_owned_composition_state_authority(arguments)
+        if owned:
             sources = arguments["sources"] if "sources" in arguments else None
             if type(sources) is not dict:
                 raise ValueError("owned composition-state sources must be a mapping")
@@ -164,42 +156,72 @@ def proposal_blob_reference_ids(tool_name: str, arguments: Mapping[str, Any]) ->
                 if type(options) is not dict:
                     raise ValueError(f"owned composition-state source {source_name!r} options must be a mapping")
                 _collect_option_blob_references(options, position=f"sources[{source_name!r}].options", into=collected)
-            for collection_name in ("nodes", "outputs"):
-                collection = arguments[collection_name] if collection_name in arguments else None
-                if collection is None:
-                    continue
-                if type(collection) is not list:
-                    raise ValueError(f"owned composition-state {collection_name} must be a list")
-                for index, component in enumerate(collection):
-                    _collect_component_options_references(
-                        component,
-                        position=f"{collection_name}[{index}]",
-                        into=collected,
-                    )
-            return tuple(dict.fromkeys(canonical_resource_uuid(value) or value for value in collected))
-        source = arguments["source"] if "source" in arguments else None
-        if source is None:
-            return ()
-        if type(source) is not dict:
-            raise ValueError("set_pipeline source must be a mapping when present")
-        blob_id = source["blob_id"] if "blob_id" in source else None
-        if blob_id is not None:
-            if type(blob_id) is not str or not blob_id:
-                raise ValueError("set_pipeline source.blob_id must be a non-empty string when present")
-            collected.append(blob_id)
-        options = source["options"] if "options" in source else None
-        if options is not None:
-            if type(options) is not dict:
-                raise ValueError("set_pipeline source.options must be a mapping when present")
-            _collect_option_blob_references(options, position="source.options", into=collected)
+        elif "sources" in arguments and arguments["sources"] is not None:
+            sources = arguments["sources"]
+            if type(sources) is not dict:
+                raise ValueError("set_pipeline sources must be a mapping when present")
+            for source_name, source in sources.items():
+                _collect_component_options_references(source, position=f"sources[{source_name!r}]", into=collected)
+        elif "source" in arguments and arguments["source"] is not None:
+            source = arguments["source"]
+            if type(source) is not dict:
+                raise ValueError("set_pipeline source must be a mapping when present")
+            blob_id = source["blob_id"] if "blob_id" in source else None
+            if blob_id is not None:
+                if type(blob_id) is not str or not blob_id:
+                    raise ValueError("set_pipeline source.blob_id must be a non-empty string when present")
+                collected.append(blob_id)
+            options = source["options"] if "options" in source else None
+            if options is not None:
+                if type(options) is not dict:
+                    raise ValueError("set_pipeline source.options must be a mapping when present")
+                _collect_option_blob_references(options, position="source.options", into=collected)
+
+        for collection_name in ("nodes", "outputs"):
+            collection = arguments[collection_name] if collection_name in arguments else None
+            if collection is None:
+                continue
+            if type(collection) is not list:
+                authority = "owned composition-state" if owned else "set_pipeline"
+                raise ValueError(f"{authority} {collection_name} must be a list")
+            for index, component in enumerate(collection):
+                _collect_component_options_references(component, position=f"{collection_name}[{index}]", into=collected)
         return tuple(dict.fromkeys(canonical_resource_uuid(value) or value for value in collected))
 
-    value = arguments["blob_id"] if "blob_id" in arguments else None
-    if value is None:
-        return ()
-    if type(value) is not str or not value:
-        raise ValueError(f"{tool_name} blob_id must be a non-empty string when present")
-    return (canonical_resource_uuid(value) or value,)
+    if tool_name in _TOP_LEVEL_BLOB_TOOLS and "blob_id" in arguments and arguments["blob_id"] is not None:
+        blob_id = arguments["blob_id"]
+        if type(blob_id) is not str or not blob_id:
+            raise ValueError(f"{tool_name} blob_id must be a non-empty string when present")
+        collected.append(blob_id)
+    if tool_name == "set_source_from_blobs" and "blob_ids" in arguments and arguments["blob_ids"] is not None:
+        blob_ids = arguments["blob_ids"]
+        if type(blob_ids) is not list:
+            raise ValueError("set_source_from_blobs blob_ids must be a list when present")
+        for index, member in enumerate(blob_ids):
+            if type(member) is not str or not member:
+                raise ValueError(f"set_source_from_blobs blob_ids[{index}] must be a non-empty string")
+        collected.extend(blob_ids)
+    if tool_name in _OPTION_POSITIONS:
+        position = tool_name
+        options = arguments
+        for step in _OPTION_POSITIONS[tool_name]:
+            position = f"{position}.{step}"
+            options = options[step] if step in options else None
+            if options is None:
+                break
+            if type(options) is not dict:
+                raise ValueError(f"{tool_name} {step} must be a mapping")
+        else:
+            _collect_option_blob_references(options, position=position, into=collected)
+    return tuple(dict.fromkeys(canonical_resource_uuid(value) or value for value in collected))
+
+
+def approval_custody_blob_ids(proposal: PipelineProposal) -> frozenset[str]:
+    """Read receipt membership from the private, hash-verified pipeline."""
+    try:
+        return frozenset(proposal_blob_reference_ids("set_pipeline", deep_thaw(proposal.pipeline)))
+    except ValueError as exc:
+        raise AuditIntegrityError("Approval custody has malformed pipeline blob references") from exc
 
 
 def validate_proposal_blob_references(

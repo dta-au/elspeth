@@ -11,9 +11,11 @@ from uuid import UUID
 from pydantic import JsonValue
 
 from elspeth.contracts.composer_llm_audit import ComposerLLMCall, ComposerLLMCallStatus
+from elspeth.contracts.composer_messages import ComposerMessage, ToolResultMessage
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.freeze import freeze_fields
 from elspeth.contracts.hashing import stable_hash
+from elspeth.contracts.literal_values import literal_values
 from elspeth.contracts.prompt_guard import PromptGuardContentPart
 from elspeth.contracts.session_operation import SessionOperationContext
 from elspeth.web.composer._attachment_response import CompleteAttachmentDataModel
@@ -57,7 +59,7 @@ CHECKPOINT_SCOPE_TEMPLATES: Final = (
 
 
 def authored_state_hash(state: CompositionState) -> str:
-    payload = state.to_dict()
+    payload = dict(state.to_dict())
     del payload["version"]
     return stable_hash(payload)
 
@@ -88,15 +90,8 @@ def _abandonment_decision_projection(
 
 def _changed_fields(before: CompositionState, after: CompositionState) -> tuple[str, ...]:
     """Compare owned states without exposing intermediate dynamic projections."""
-    projections = [state.to_dict() for state in (before, after)]
-    # Stable component names make changed fields meaningful across removals
-    # and replacement. Preserve ordering separately instead of losing it.
-    for payload in projections:
-        del payload["version"]
-        for key, identity in (("nodes", "id"), ("edges", "id"), ("outputs", "name")):
-            entries = payload[key]
-            payload[f"{key}_order"] = [item[identity] for item in entries]
-            payload[key] = {item[identity]: item for item in entries}
+    old = before.to_dict()
+    new = after.to_dict()
 
     def compare(old: object, new: object, prefix: str = "") -> tuple[str, ...]:
         if old == new:
@@ -112,10 +107,22 @@ def _changed_fields(before: CompositionState, after: CompositionState) -> tuple[
             return tuple(fields)
         return (prefix,)
 
-    return compare(projections[0], projections[1])
+    # Stable identities expose component edits separately from list order.
+    # Walk sections in the same sorted top-level order as the prior projection.
+    return (
+        *compare({edge["id"]: edge for edge in old["edges"]}, {edge["id"]: edge for edge in new["edges"]}, "edges"),
+        *compare([edge["id"] for edge in old["edges"]], [edge["id"] for edge in new["edges"]], "edges_order"),
+        *compare(old["metadata"], new["metadata"], "metadata"),
+        *compare({node["id"]: node for node in old["nodes"]}, {node["id"]: node for node in new["nodes"]}, "nodes"),
+        *compare([node["id"] for node in old["nodes"]], [node["id"] for node in new["nodes"]], "nodes_order"),
+        *compare({output["name"]: output for output in old["outputs"]}, {output["name"]: output for output in new["outputs"]}, "outputs"),
+        *compare([output["name"] for output in old["outputs"]], [output["name"] for output in new["outputs"]], "outputs_order"),
+        *compare(old["sources"], new["sources"], "sources"),
+    )
 
 
 type DeliveryScope = Literal["primary", "planner"]
+_DELIVERY_SCOPES: Final = literal_values(DeliveryScope)
 
 
 @final
@@ -200,6 +207,11 @@ class AdvisorPublicationReview:
     transcript: AdvisorVisibleTranscript | None = field(default=None, repr=False)
     candidate_event_id: str | None = None
     capability_record: AdvisorEvidenceRecord | None = field(default=None, repr=False)
+
+    def __post_init__(self) -> None:
+        # Checked here so every construction path, ``replace`` included, refuses an unowned transcript.
+        if self.transcript is not None and type(self.transcript) is not AdvisorVisibleTranscript:
+            raise TypeError("Publication review transcript must be an owned visible snapshot")
 
     def current_request_text(self) -> str:
         """The complete centrally redacted request owned by this snapshot."""
@@ -481,7 +493,7 @@ class TurnEvidence:
             del self._pages[tool_call_id]
             self._conflicting_page_ids.add(tool_call_id)
             self._registration_revision += 1
-            for scope in ("primary", "planner"):
+            for scope in self._current_pages:
                 self._current_pages[scope] = ()
                 self._current_calls[scope] = None
             return False
@@ -562,7 +574,12 @@ class TurnEvidence:
         )
 
     def confirm_delivery(self, attempt: BlobDeliveryAttempt, retained_calls: Sequence[ComposerLLMCall]) -> bool:
-        """Caller invokes only after admission AND provider custody settle."""
+        """Record that the provider received the request's pages.
+
+        Call after provider custody settles. A successful physical call must
+        match the request's messages and tools hashes. Delivery holds
+        regardless of whether the reply is admitted to the transcript.
+        """
         if type(attempt) is not BlobDeliveryAttempt or attempt.owner is not self:
             raise TypeError("Delivery attempt belongs to a different request evidence owner")
         if attempt.generation != self._delivery_generations[attempt.scope] or attempt.registration_revision != self._registration_revision:
@@ -610,7 +627,7 @@ class TurnEvidence:
         request: str,
         current_state: CompositionState,
         plugin_snapshot: PluginAvailabilitySnapshot,
-        messages: Sequence[Mapping[str, Any]],
+        messages: Sequence[ComposerMessage],
     ) -> AdvisorAbandonmentReview:
         if stable_hash(request) != self.request_hash:
             raise AuditIntegrityError("Abandonment review belongs to another user request")
@@ -651,7 +668,7 @@ class TurnEvidence:
         if decision.decision == "CONTINUE_WITH_LIMITATION":
             self._abandonment_limitations[review.binding] = (review, decision)
 
-    def seal_abandonment_feedback(self, review: AdvisorAbandonmentReview, message: Mapping[str, Any]) -> None:
+    def seal_abandonment_feedback(self, review: AdvisorAbandonmentReview, message: ToolResultMessage) -> None:
         """Bind only this reviewed Advisor call's own completed feedback.
 
         No later tool, visible control or history change acquires this exception.
@@ -661,16 +678,18 @@ class TurnEvidence:
             raise AuditIntegrityError("Abandonment feedback lacks its accepted review")
         if self._abandonment_transcript_binding != self.transcript.snapshot().binding:
             raise AuditIntegrityError("Abandonment feedback follows stale evidence")
-        payload = json.loads(message["content"])
+        if type(message) is not ToolResultMessage:
+            raise AuditIntegrityError("Abandonment feedback requires an owned tool result")
+        payload = json.loads(message.content)
         calls = [
             call
             for event in json.loads(self.transcript.snapshot().provider_json)["events"]
             if event["source"] == "current_request" and event["role"] == "assistant"
             for call in event.get("tool_calls", [])
-            if call["tool_call_id"] == message.get("tool_call_id") and call["tool_name"] == "request_advisor_hint"
+            if call["tool_call_id"] == message.tool_call_id and call["tool_name"] == "request_advisor_hint"
         ]
         if (
-            message.get("role") != "tool"
+            message.origin.tool_name != "request_advisor_hint"
             or len(calls) != 1
             or payload.get("status") != "SUCCESS"
             or payload.get("review_binding") != review.binding
@@ -707,7 +726,7 @@ class TurnEvidence:
             raise AuditIntegrityError("Publication candidate belongs to a different user request")
         if type(current_state) is not CompositionState or type(candidate) is not str:
             raise TypeError("Publication review requires the owned current state and candidate text")
-        if scope not in ("primary", "planner"):
+        if scope not in _DELIVERY_SCOPES:
             raise TypeError("Publication review requires an owned delivery scope")
         transcript = self.transcript.snapshot()
         effects = self.effects
@@ -824,8 +843,8 @@ class TurnEvidence:
         payload.update(authoring_decisions)
         if self._retained_history is not None:
             payload.update(json.loads(self._retained_history))
-        # Preserve owned identities; only authored/provider text is PII-shaped
-        # prose. Scrubbing serialized JSON also corrupts numeric digest runs.
+        # Preserve owned identities; only authored/provider text is
+        # redacted. Scrubbing serialized JSON also corrupts numeric digest runs.
         provider_payload = payload | {
             "candidate_reply": _redact_sensitive_content(candidate),
             "current_request": _redact_sensitive_content(request),

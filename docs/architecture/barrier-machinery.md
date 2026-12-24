@@ -56,6 +56,9 @@ before you ship. File paths are relative to `src/elspeth/`.
 | Failure arm | flush failure paths inside `execute_flush` | `_fail_pending`, `notify_branch_lost`, `_evaluate_after_loss` |
 | Counter bookkeeping | `rows_buffered` — incremented once per accepted member (audit value N) in `engine/orchestrator/outcomes.py`, re-derived in `engine/orchestrator/run_status.py` | `rows_coalesce_failed` — incremented in `engine/orchestrator/outcomes.py`, re-derived from audit in `run_status.py` (`count_failed_coalesce_barrier_rows`) |
 
+`rows_buffered` counts holds, not rows: a row that two aggregations in a row
+accept (the first with `output_mode: passthrough`) adds two.
+
 Line numbers are given only where the method name alone is not enough;
 verify them against HEAD — the methods are the stable handles, the lines
 are not.

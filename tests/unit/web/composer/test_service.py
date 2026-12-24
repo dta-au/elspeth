@@ -28,20 +28,21 @@ from sqlalchemy.exc import OperationalError
 from sqlalchemy.pool import StaticPool
 
 from elspeth.contracts.composer_audit import ComposerToolStatus, ToolArgumentErrorCategory
+from elspeth.contracts.composer_messages import ComposerMessage, UserMessage, lower_for_provider
 from elspeth.contracts.composer_progress import ComposerProgressEvent
 from elspeth.contracts.errors import AuditIntegrityError, FrameworkBugError
 from elspeth.contracts.freeze import deep_freeze, deep_thaw
 from elspeth.contracts.hashing import stable_hash
 from elspeth.contracts.prompt_guard import (
+    DetachedPromptGuardEvidence,
     PromptGuardCall,
     PromptGuardCallResult,
-    PromptGuardContentPart,
     PromptGuardDecision,
     PromptGuardRequest,
-    PromptGuardToolArgumentParts,
 )
 from elspeth.core.canonical import canonical_json
 from elspeth.web import async_workers
+from elspeth.web.blobs.service import BlobServiceImpl
 from elspeth.web.catalog.policy_view import PolicyCatalogView
 from elspeth.web.catalog.protocol import CatalogService
 from elspeth.web.composer import no_tool_policy as _no_tool_policy_module
@@ -57,9 +58,9 @@ from elspeth.web.composer.prompt_guard import PromptGuardMount, PromptGuardRefus
 from elspeth.web.composer.prompt_guard_clients import AzurePromptGuardClient
 from elspeth.web.composer.proposals import build_tool_proposal_summary
 from elspeth.web.composer.protocol import (
-    COMPOSER_HISTORY_USER_AUTHORED_KEY,
     ComposerAdmissionRefused,
     ComposerConvergenceError,
+    ComposerHistoryMessage,
     ComposerPluginCrashError,
     ComposerResult,
     ComposerRuntimePreflightError,
@@ -81,9 +82,10 @@ from elspeth.web.composer.state import (
 )
 from elspeth.web.composer.tools import ToolResult
 from elspeth.web.composer.tools import _registry as tool_registry
-from elspeth.web.composer.tools import execute_tool as _strict_execute_tool
+from elspeth.web.composer.tools.binding import BoundToolCall
 from elspeth.web.composer.turn_effects import AdvisorPublicationReview, TurnEvidence
 from elspeth.web.composer.withheld_replies import COMPOSER_WITHHELD_REPLY_KIND
+from elspeth.web.coordination.repository import _RepositorySessionMutations
 from elspeth.web.coordination.sqlite_authority import SQLiteLocalSessionOperationAuthority
 from elspeth.web.execution.preflight import runtime_preflight_settings_hash
 from elspeth.web.execution.schemas import (
@@ -128,9 +130,15 @@ from tests.fixtures.audit_hashing import fake_sha256
 from tests.fixtures.identities import ensure_test_identity, grant_test_pipeline_user
 from tests.fixtures.required_executor import assert_owned_executor_fixture_settled
 from tests.helpers.advisor_review import parse_advisor_publication_review
+from tests.helpers.composer_effect_origins import effect_binder
 from tests.helpers.litellm_dispatch import Failure, Route, provider_failure
 from tests.helpers.prompt_guard_clients import SingleCallPromptGuardClient, request_from_call
+from tests.helpers.proposal_admission import admitted
 from tests.helpers.session_fences import fenced_operation_context
+from tests.helpers.stage_entry import require_mock_calls
+from tests.helpers.tool_calls import admit_stand_in
+from tests.helpers.tool_calls import execute_tool as _strict_execute_tool
+from tests.unit.web.composer._advisor_request_builders import advisor_request
 from tests.unit.web.composer._helpers import (
     FakeChoice,
     FakeFunction,
@@ -141,6 +149,7 @@ from tests.unit.web.composer._helpers import (
     _make_settings,
     _mock_catalog,
     _stub_advisor_end_gate_clean,  # noqa: F401  (autouse end-gate CLEAN stub)
+    with_loop_offer,
 )
 from tests.unit.web.composer._helpers import (
     _make_llm_response as _make_raw_llm_response,
@@ -237,38 +246,43 @@ def _advisor_checkpoint_reply(*, verdict: Literal["CLEAN", "FLAGGED"], findings:
     return json.dumps({"verdict": verdict, "category": "other", "steps": [], "findings": findings, "note": note})
 
 
-class _ReconciliationLLMScript:
-    """Finite provider replies with prompts captured before the loop appends to them."""
-
-    def __init__(self, *responses: _AdmittedLLMCompletion) -> None:
-        self.responses = responses
-        self._responses = iter(responses)
-        self.prompts: list[list[dict[str, Any]]] = []
-
-    async def respond(
-        self,
-        messages: list[dict[str, Any]],
-        _tools: list[dict[str, Any]],
-        *,
-        provider_custody: object | None = None,
-        credential_state: object | None = None,
-        prompt_guard_trusted_message_indexes: frozenset[int] = frozenset(),
-        prompt_guard_content_parts: tuple[tuple[PromptGuardContentPart, ...] | None, ...] | None = None,
-        prompt_guard_tool_argument_parts: tuple[tuple[PromptGuardToolArgumentParts, ...] | None, ...] | None = None,
-    ) -> _AdmittedLLMCompletion:
-        self.prompts.append(deepcopy(messages))
-        return next(self._responses)
-
-
-def _assert_reconciliation_turn(mock_llm: AsyncMock, script: _ReconciliationLLMScript) -> None:
+def _assert_reconciliation_turn(mock_llm: AsyncMock, tool_response: FakeLLMResponse) -> list[list[dict[str, Any]]]:
     """Require exact tool feedback without the retired lexical PRIMARY retry."""
-    assert mock_llm.await_count == len(script.responses) == 2
-    assert len(script.prompts) == 2
-    prompt = script.prompts[1][-1]
+    assert mock_llm.await_count == 2
+    prompts = [call.kwargs["messages"] for call in mock_llm.call_args_list]
+    assert len(prompts) == 2
+    prompt = prompts[1][-1]
     assert prompt["role"] == "tool"
-    calls = script.responses[0].tool_batch.calls
-    assert len(calls) == 1
+    calls = tool_response.choices[0].message.tool_calls
+    assert calls is not None and len(calls) == 1
     assert prompt["tool_call_id"] == calls[0].id
+    return prompts
+
+
+def _assert_schema_feedback(
+    result: ComposerResult, message: dict[str, Any], tool_name: str, *locations: tuple[str, ...], invalid_type: bool = False
+) -> None:
+    """Check the actual next request against independent diagnostics and the recorded refusal."""
+    expected = {
+        "success": False,
+        "error_code": "schema_validation",
+        "error": f"Tool '{tool_name}' arguments do not match the declared schema.",
+        "validation_errors": [
+            {
+                "loc": list(loc),
+                "msg": "Value has invalid type" if invalid_type else "Required value is missing",
+                "type": "invalid_type" if invalid_type else "missing",
+            }
+            for loc in locations
+        ],
+    }
+    assert message["content"] == json.dumps(expected)
+    (entry,) = result.tool_invocations
+    assert entry.tool_name == tool_name and entry.tool_call_id == message["tool_call_id"]
+    assert entry.status is ComposerToolStatus.ARG_ERROR and entry.version_after is None
+    assert entry.error_class == "ToolArgumentError" and entry.error_category is ToolArgumentErrorCategory.SCHEMA_SHAPE
+    assert entry.result_canonical is not None and json.loads(entry.result_canonical) == expected
+    assert entry.result_hash == stable_hash(expected)
 
 
 class _PlannerPublicationLLMScript:
@@ -472,6 +486,10 @@ def _execute_tool(
     **kwargs: Any,
 ) -> ToolResult:
     snapshot = PluginAvailabilitySnapshot.for_trained_operator(catalog)
+    if "effect_origin" not in kwargs:
+        kwargs["effect_origin"] = effect_binder(
+            kwargs.get("session_engine"), kwargs.get("session_operation_context"), tool_name, kwargs.get("user_message_id")
+        )
     return _strict_execute_tool(
         tool_name,
         arguments,
@@ -751,6 +769,8 @@ async def test_guard_refusal_retains_committed_effect_integrity(
 ) -> None:
     import litellm
 
+    from elspeth.contracts.composer_effect_receipts import UserRequest
+    from elspeth.contracts.session_operation import SessionOperationKind
     from elspeth.web.dependencies import create_catalog_service
 
     class CheckpointGuard(SingleCallPromptGuardClient):
@@ -785,9 +805,16 @@ async def test_guard_refusal_retains_committed_effect_integrity(
     sessions = service._require_sessions_service()
     engine = service._session_engine
     assert engine is not None
-    blob_id = _create_session_blob_for_test(
-        engine=engine, session_id=session_id, data_dir=tmp_path, filename="input.csv", content="name,score\nada,42\n"
-    )
+    with fenced_operation_context(engine, session_id, operation_kind=SessionOperationKind.CREATE) as upload_context:
+        upload = await BlobServiceImpl(engine, tmp_path).create_blob(
+            UUID(session_id),
+            "input.csv",
+            b"name,score\nada,42\n",
+            "text/csv",
+            session_operation_context=upload_context,
+            origin=UserRequest(),
+        )
+    blob_id = str(upload.id)
     with engine.connect() as connection:
         source_path = connection.execute(select(blobs_table.c.storage_path).where(blobs_table.c.id == blob_id)).scalar_one()
     source_arguments = {
@@ -957,7 +984,7 @@ async def test_guard_refusal_retains_committed_effect_integrity(
                 advisor_invocation = next(
                     invocation for invocation in observed_recorders[0].invocations if invocation.tool_name == "request_advisor_hint"
                 )
-                assert advisor_invocation.status is ComposerToolStatus.SUCCESS
+                assert advisor_invocation.status is ComposerToolStatus.FAILED
                 assert advisor_invocation.result_canonical is not None
                 refusal_payload = json.loads(advisor_invocation.result_canonical)
                 assert refusal_payload["success"] is False and refusal_payload["outbound_call_made"] is False
@@ -1101,14 +1128,8 @@ def test_effect_resolution_and_summaries_never_write_seeded_blob_storage(tmp_pat
     with engine.connect() as conn:
         rows_before = conn.execute(select(blobs_table)).all()
     files_before = {path.relative_to(tmp_path): path.read_bytes() for path in tmp_path.rglob("*") if path.is_file()}
-    declarations = dict(tool_registry._DECLARATIONS_BY_NAME)
-    spies = []
-    for name in ("create_blob", "update_blob", "delete_blob", "set_pipeline"):
-        declaration = declarations[name]
-        spy = create_autospec(declaration.handler, side_effect=AssertionError("effect resolution invoked mutation handler"))
-        spies.append(spy)
-        declarations[name] = replace(declaration, handler=spy, json_schema=deep_thaw(declaration.json_schema))
-    monkeypatch.setattr(tool_registry, "_DECLARATIONS_BY_NAME", declarations)
+    run = create_autospec(BoundToolCall.run, side_effect=AssertionError("effect resolution invoked mutation handler"))
+    monkeypatch.setattr(BoundToolCall, "run", run)
     for name, arguments in (
         ("create_blob", {"filename": "SECRET_SENTINEL_RAW", "content": "SECRET_SENTINEL_RAW"}),
         ("update_blob", {"blob_id": blob_id, "content": "SECRET_SENTINEL_RAW"}),
@@ -1119,8 +1140,7 @@ def test_effect_resolution_and_summaries_never_write_seeded_blob_storage(tmp_pat
         assert tool_registry.resolve_tool_effects(name, owned).domains
         summary = build_tool_proposal_summary(tool_name=name, arguments=owned, redacted_arguments={"blob_id": "safe-file"})
         assert "SECRET_SENTINEL_RAW" not in repr(summary)
-    for spy in spies:
-        spy.assert_not_called()
+    run.assert_not_called()
     with engine.connect() as conn:
         assert conn.execute(select(blobs_table)).all() == rows_before
     assert {path.relative_to(tmp_path): path.read_bytes() for path in tmp_path.rglob("*") if path.is_file()} == files_before
@@ -1173,14 +1193,7 @@ def _composer_to_thread_uses_test_worker(monkeypatch: pytest.MonkeyPatch) -> Non
 
 
 def test_freeform_planner_context_preserves_every_authenticated_request() -> None:
-    messages = [
-        {
-            "role": "user",
-            "content": f"request-{index}",
-            COMPOSER_HISTORY_USER_AUTHORED_KEY: True,
-        }
-        for index in range(10)
-    ]
+    messages: list[ComposerHistoryMessage] = [UserMessage(f"request-{index}", user_authored=True) for index in range(10)]
 
     context = _freeform_planner_conversation_context("Build the requested pipeline.", messages)
 
@@ -1222,13 +1235,7 @@ def test_freeform_planner_context_preserves_every_authenticated_request() -> Non
 def test_freeform_planner_context_reaches_every_admitted_referential_form(message: str) -> None:
     context = _freeform_planner_conversation_context(
         message,
-        [
-            {
-                "role": "user",
-                "content": "Route rows with amount > 500 to high_value.",
-                COMPOSER_HISTORY_USER_AUTHORED_KEY: True,
-            }
-        ],
+        [UserMessage("Route rows with amount > 500 to high_value.", user_authored=True)],
     )
 
     assert context is not None
@@ -1247,29 +1254,16 @@ def test_freeform_planner_context_reaches_every_admitted_referential_form(messag
 def test_freeform_planner_context_does_not_override_self_contained_current_intent(message: str) -> None:
     context = _freeform_planner_conversation_context(
         message,
-        [{"role": "user", "content": "Route rows with amount > 500 to high_value."}],
+        [UserMessage("Route rows with amount > 500 to high_value.")],
     )
 
     assert context is None
 
 
-def test_freeform_planner_context_present_but_invalid_authorship_marker_crashes() -> None:
-    """The marker is NotRequired[Literal[True]]: absence skips the entry, but a
-    PRESENT non-True value (e.g. None) is a broken first-party contract and must
-    raise instead of being folded into the absent path by a ``.get()`` default."""
-    from elspeth.web.composer.invariants import InvariantError
-
-    with pytest.raises(InvariantError, match="user-authorship marker is malformed"):
-        _freeform_planner_conversation_context(
-            "Build the requested pipeline.",
-            [
-                {
-                    "role": "user",
-                    "content": "Route rows with amount > 500 to high_value.",
-                    COMPOSER_HISTORY_USER_AUTHORED_KEY: None,  # type: ignore[typeddict-item]
-                }
-            ],
-        )
+def test_freeform_planner_context_rejects_invalid_authorship_before_admission() -> None:
+    """An explicit null must never be folded into the default unauthored path."""
+    with pytest.raises(AuditIntegrityError, match="Invalid Composer user message"):
+        UserMessage("Route rows with amount > 500 to high_value.", user_authored=cast(bool, None))
 
 
 class TestComposerTextOnlyResponse:
@@ -1363,13 +1357,13 @@ class TestComposerTextOnlyResponse:
         settings = _make_settings()
         service, session_id = _composer_service_with_session(catalog, settings)
         state = _empty_state()
-        failed_set_pipeline = _make_llm_response(
+        failed_set_pipeline = _make_raw_llm_response(
             tool_calls=[
                 {
                     "id": "call_bad_pipeline",
                     "name": "set_pipeline",
                     "arguments": {
-                        "source": {"on_success": "rows", "options": {}},
+                        "source": {"on_success": "rows", "on_validation_failure": "discard", "options": {}},
                         "nodes": [],
                         "edges": [],
                         "outputs": [],
@@ -1378,14 +1372,13 @@ class TestComposerTextOnlyResponse:
             ],
         )
         final_prose = "I tried to build it, but the workflow is still conceptual."
-        text_response = _make_llm_response(content=final_prose)
+        text_response = _make_raw_llm_response(content=final_prose)
 
-        with patch.object(service._provider_gateway, "_call_llm", new_callable=AsyncMock) as mock_llm:
-            script = _ReconciliationLLMScript(failed_set_pipeline, text_response)
-            mock_llm.side_effect = script.respond
+        with patch("litellm.acompletion", side_effect=(failed_set_pipeline, text_response)) as mock_llm:
             result = await service.compose("Build the CSV workflow now.", [], state, session_id=session_id)
 
-        _assert_reconciliation_turn(mock_llm, script)
+        prompts = _assert_reconciliation_turn(mock_llm, failed_set_pipeline)
+        _assert_schema_feedback(result, prompts[1][-1], "set_pipeline", ("source", "plugin"))
 
         assert result.state.version == state.version
         assert result.raw_assistant_content == final_prose
@@ -1396,10 +1389,10 @@ class TestComposerTextOnlyResponse:
         assert "[ELSPETH-SYSTEM]" in result.message
         assert "still empty" in result.message
         assert "set_pipeline failed before mutation" in result.message
-        # S0: the required-path gate records the ToolArgumentError it builds
-        # (was the hand label "MissingRequiredPaths", a class that never existed).
-        assert "(ToolArgumentError: missing: " in result.message
-        assert "source.plugin" in result.message
+        assert (
+            "(ToolArgumentError: 'set_pipeline arguments' must be object conforming to SetPipelineArgumentsModel, got invalid_schema)"
+            in (result.message)
+        )
 
 
 class TestComposerSingleToolCall:
@@ -1423,6 +1416,7 @@ class TestComposerSingleToolCall:
             max_blob_storage_per_session_bytes: int | None = None,
             **kwargs: Any,
         ) -> ToolResult:
+            admit_stand_in(kwargs["admission"])
             del args, kwargs
             captured_quota.append(max_blob_storage_per_session_bytes)
             return ToolResult(
@@ -1516,6 +1510,7 @@ class TestComposerSingleToolCall:
             *args: Any,
             **kwargs: Any,
         ) -> ToolResult:
+            admit_stand_in(kwargs["admission"])
             del args, _arguments, _catalog
             captured_kwargs.update(kwargs)
             return ToolResult(
@@ -1709,6 +1704,7 @@ class TestComposerSingleToolCall:
         composer_service_with_real_sessions: ComposerServiceImpl,
         result_session_id: str,
         fake_llm_create_blob_then_set_pipeline: Any,
+        tmp_path: Path,
     ) -> None:
         """Regression for staging session 986fabf6-a723-4eb3-84de-2db1b7ae4e96:
         under trust_mode=explicit_approve the previous behaviour intercepted
@@ -1725,7 +1721,21 @@ class TestComposerSingleToolCall:
         sessions_service = composer_service_with_real_sessions._sessions_service
         assert sessions_service is not None
         session_uuid = UUID(result_session_id)
-        state = _empty_state()
+        # Supply a draft so the user-anchored request reaches the ordinary tool loop.
+        source_path = tmp_path / "existing.csv"
+        source_path.write_text("id\n1\n")
+        state = replace(
+            _empty_state(),
+            sources={
+                "source": SourceSpec(plugin="csv", options={"path": str(source_path)}, on_success="rows", on_validation_failure="discard")
+            },
+        )
+        service = ComposerServiceImpl.for_trained_operator(
+            catalog=_mock_catalog(),
+            settings=_make_settings(data_dir=tmp_path),
+            sessions_service=sessions_service,
+            session_engine=sessions_service._engine,
+        )
 
         await sessions_service.update_composer_preferences(
             session_uuid,
@@ -1734,11 +1744,14 @@ class TestComposerSingleToolCall:
             actor="user:alice",
         )
 
-        await composer_service_with_real_sessions._run_one_turn_for_test(
-            llm=fake_llm_create_blob_then_set_pipeline,
-            session_id=result_session_id,
-            initial_state=state,
-        )
+        message = "Save the URLs in a file and propose a new pipeline."
+        message_id = _insert_user_message(sessions_service._engine, result_session_id, message)
+        with patch("litellm.acompletion", side_effect=fake_llm_create_blob_then_set_pipeline._responses):
+            await service.compose(message, [], state, session_id=result_session_id, user_id="phase3-test-user", user_message_id=message_id)
+        with sessions_service._engine.connect() as conn:
+            assert conn.execute(select(blobs_table.c.filename).where(blobs_table.c.session_id == result_session_id)).scalars().all() == [
+                "agency_urls.txt"
+            ]
 
         proposals = await sessions_service.list_composition_proposals(session_uuid)
         proposal_tools = sorted(p.tool_name for p in proposals)
@@ -1775,7 +1788,7 @@ class TestComposerSingleToolCall:
             density_default="high",
             actor="user:alice",
         )
-        turn = _make_llm_response(
+        turn = _make_raw_llm_response(
             tool_calls=[
                 {
                     "id": "call_report_composer_bug",
@@ -1789,21 +1802,7 @@ class TestComposerSingleToolCall:
                 }
             ],
         )
-        done = _make_llm_response(content="Reported the mismatch.")
-        responses = [turn, done]
-
-        async def _llm(
-            _messages: Any,
-            _tools: Any,
-            *,
-            provider_custody: object | None = None,
-            credential_state: object | None = None,
-            prompt_guard_trusted_message_indexes: frozenset[int] = frozenset(),
-            prompt_guard_content_parts: tuple[tuple[PromptGuardContentPart, ...] | None, ...] | None = None,
-            prompt_guard_tool_argument_parts: tuple[tuple[PromptGuardToolArgumentParts, ...] | None, ...] | None = None,
-        ) -> Any:
-            return responses.pop(0)
-
+        done = _make_raw_llm_response(content="Reported the mismatch.")
         message = "Wire the query template file."
         message_id = _insert_user_message(engine, session_id, message)
         source_path = tmp_path / "input.csv"
@@ -1814,7 +1813,7 @@ class TestComposerSingleToolCall:
                 "source": SourceSpec(plugin="csv", options={"path": str(source_path)}, on_success="rows", on_validation_failure="discard")
             },
         )
-        monkeypatch.setattr(service._provider_gateway, "_call_llm", _llm)
+        monkeypatch.setattr(litellm, "acompletion", AsyncMock(spec=litellm.acompletion, side_effect=[turn, done]))
         result = await service.compose(
             message,
             [],
@@ -1882,9 +1881,7 @@ class TestComposerSingleToolCall:
             *,
             provider_custody: object | None = None,
             credential_state: object | None = None,
-            prompt_guard_trusted_message_indexes: frozenset[int] = frozenset(),
-            prompt_guard_content_parts: tuple[tuple[PromptGuardContentPart, ...] | None, ...] | None = None,
-            prompt_guard_tool_argument_parts: tuple[tuple[PromptGuardToolArgumentParts, ...] | None, ...] | None = None,
+            prompt_guard_evidence: DetachedPromptGuardEvidence,
         ) -> Any:
             return responses.pop(0)
 
@@ -1973,9 +1970,7 @@ class TestComposerSingleToolCall:
             *,
             provider_custody: object | None = None,
             credential_state: object | None = None,
-            prompt_guard_trusted_message_indexes: frozenset[int] = frozenset(),
-            prompt_guard_content_parts: tuple[tuple[PromptGuardContentPart, ...] | None, ...] | None = None,
-            prompt_guard_tool_argument_parts: tuple[tuple[PromptGuardToolArgumentParts, ...] | None, ...] | None = None,
+            prompt_guard_evidence: DetachedPromptGuardEvidence,
         ) -> Any:
             return responses.pop(0)
 
@@ -2446,13 +2441,13 @@ class TestComposerMultiTurnToolCalls:
         )
 
         # Turn 1: no tool calls -> END advisor gate runs, FLAGGED.
-        turn1 = _make_llm_response(content="Looks ready to me.")
+        turn1 = _make_raw_llm_response(content="Looks ready to me.")
         # Turn 2: a genuine repair tool call.
-        turn2 = _make_llm_response(
+        turn2 = _make_raw_llm_response(
             tool_calls=[{"id": "c1", "name": "set_metadata", "arguments": {"patch": {"name": "Repaired"}}}],
         )
         # Turn 3: no tool calls again -> END advisor gate re-runs, CLEAN -> finalize.
-        turn3 = _make_llm_response(content="The pipeline name is now Repaired.")
+        turn3 = _make_raw_llm_response(content="The pipeline name is now Repaired.")
         reviews: list[AdvisorPublicationReview] = []
 
         async def _fake_advisor_checkpoint(*_args: object, **kwargs: Any) -> AdvisorCheckpointVerdict:
@@ -2470,30 +2465,14 @@ class TestComposerMultiTurnToolCalls:
                 publication_binding=review.binding,
             )
 
-        responses = iter([turn1, turn2, turn3])
-        captured_messages: list[list[dict[str, Any]]] = []
-
-        async def _fake_call_llm(
-            messages: list[dict[str, Any]],
-            _tools: list[dict[str, Any]],
-            *,
-            provider_custody: object | None = None,
-            credential_state: object | None = None,
-            prompt_guard_trusted_message_indexes: frozenset[int] = frozenset(),
-            prompt_guard_content_parts: tuple[tuple[PromptGuardContentPart, ...] | None, ...] | None = None,
-            prompt_guard_tool_argument_parts: tuple[tuple[PromptGuardToolArgumentParts, ...] | None, ...] | None = None,
-        ) -> Any:
-            captured_messages.append(list(messages))
-            return next(responses)
-
         passing_preflight = ValidationResult(is_valid=True, checks=[], errors=[])
         with (
-            patch.object(service._provider_gateway, "_call_llm", new_callable=AsyncMock) as mock_llm,
+            patch("litellm.acompletion", side_effect=(turn1, turn2, turn3)) as sdk,
             patch.object(service._preflight, "runtime_preflight", return_value=passing_preflight),
             patch.object(service._advisor_checkpoint, "_run_advisor_checkpoint", autospec=True, side_effect=_fake_advisor_checkpoint),
         ):
-            mock_llm.side_effect = _fake_call_llm
             result = await service.compose("Review this pipeline", [], state, session_id=session_id)
+        captured_messages = [call.kwargs["messages"] for call in sdk.call_args_list]
 
         assert len(reviews) == 2 and reviews[0].binding != reviews[1].binding
         assert result.state.metadata.name == "Repaired"
@@ -2520,7 +2499,7 @@ class TestComposerMultiTurnToolCalls:
         assert len(captured_messages[2]) == len(captured_messages[1])
         assert superseded_reply not in captured_messages[2]
         # Every message present in turn 2's context OTHER than that exchange
-        # survives verbatim (by identity) into turn 3's context — the drain
+        # survives verbatim into turn 3's context — the drain
         # removed exactly the pair and touched nothing else.
         turn2_minus_exchange = captured_messages[1][:-2]
         assert captured_messages[2][: len(turn2_minus_exchange)] == turn2_minus_exchange
@@ -2595,7 +2574,7 @@ class TestComposerMultiTurnToolCalls:
         async def review_echo(
             arguments: dict[str, Any], *, on_provider_dispatch: Callable[[], None] | None = None, **_kwargs: Any
         ) -> tuple[str, dict[str, object]]:
-            review = json.loads(arguments["publication_review"].payload_json)
+            review = json.loads(arguments.publication_review.payload_json)
             reviews.append(review)
             assert len(reviews) <= 2, "Only two END responses are supplied"
             assert review["current_request"] == "Review this pipeline"
@@ -2749,7 +2728,7 @@ class TestComposerMultiTurnToolCalls:
         async def rereview(
             arguments: dict[str, Any], *, on_provider_dispatch: Callable[[], None] | None = None, **_kwargs: Any
         ) -> tuple[str, dict[str, object]]:
-            review = json.loads(arguments["publication_review"].payload_json)
+            review = json.loads(arguments.publication_review.payload_json)
             reviews.append(review)
             assert len(reviews) <= 2, "Only the original two review responses are supplied"
             assert review["current_request"] == "Review this pipeline"
@@ -2789,13 +2768,13 @@ class TestComposerMultiTurnToolCalls:
         assert reviews[0]["current_graph_hash"] != reviews[1]["current_graph_hash"]
         first_arguments = advisor_call.await_args_list[0].args[0]
         second_arguments = advisor_call.await_args_list[1].args[0]
-        assert first_arguments["recent_errors"] == []
-        assert first_arguments["attempted_actions"] == []
-        assert any(prior_finding in item for item in second_arguments["recent_errors"])
-        assert any("set_metadata" in item for item in second_arguments["attempted_actions"])
-        assert "review pass 2" in second_arguments["problem_summary"].lower()
-        assert "assess the current evidence independently" in second_arguments["problem_summary"].lower()
-        assert "Pipeline: Repaired" in second_arguments["schema_excerpt"]
+        assert first_arguments.recent_errors == ()
+        assert first_arguments.attempted_actions == ()
+        assert any(prior_finding in item for item in second_arguments.recent_errors)
+        assert any("set_metadata" in item for item in second_arguments.attempted_actions)
+        assert "review pass 2" in second_arguments.problem_summary.lower()
+        assert "assess the current evidence independently" in second_arguments.problem_summary.lower()
+        assert "Pipeline: Repaired" in second_arguments.schema_excerpt
         stored = await service._require_sessions_service().get_messages(UUID(session_id), limit=None)
         passes = [
             row.tool_calls[0]["pass"]
@@ -2836,7 +2815,7 @@ class TestComposerMultiTurnToolCalls:
         async def rereview(
             arguments: dict[str, Any], *, on_provider_dispatch: Callable[[], None] | None = None, **_kwargs: Any
         ) -> tuple[str, dict[str, object]]:
-            review = json.loads(arguments["publication_review"].payload_json)
+            review = json.loads(arguments.publication_review.payload_json)
             reviewed.append(review)
             assert len(reviewed) <= 2, "Only two END responses are supplied"
             assert review["current_request"] == "Review this pipeline"
@@ -2884,10 +2863,10 @@ class TestComposerMultiTurnToolCalls:
         assert "Looks ready." not in result.message
         assert "The pipeline has no configured output." not in result.message
         second_arguments = advisor_call.await_args_list[1].args[0]
-        assert any("FLAGGED: missing output" in item for item in second_arguments["recent_errors"])
-        assert second_arguments["attempted_actions"] == ["No successful pipeline mutation occurred since the prior advisor pass."]
-        assert "current evidence identity" in second_arguments["problem_summary"].lower()
-        assert "prior semantic repair evidence identity" in second_arguments["problem_summary"].lower()
+        assert any("FLAGGED: missing output" in item for item in second_arguments.recent_errors)
+        assert second_arguments.attempted_actions == ("No successful pipeline mutation occurred since the prior advisor pass.",)
+        assert "current evidence identity" in second_arguments.problem_summary.lower()
+        assert "prior semantic repair evidence identity" in second_arguments.problem_summary.lower()
 
     @staticmethod
     def _wired_source_only_state() -> CompositionState:
@@ -2920,9 +2899,7 @@ class TestComposerMultiTurnToolCalls:
             *,
             provider_custody: object | None = None,
             credential_state: object | None = None,
-            prompt_guard_trusted_message_indexes: frozenset[int] = frozenset(),
-            prompt_guard_content_parts: tuple[tuple[PromptGuardContentPart, ...] | None, ...] | None = None,
-            prompt_guard_tool_argument_parts: tuple[tuple[PromptGuardToolArgumentParts, ...] | None, ...] | None = None,
+            prompt_guard_evidence: DetachedPromptGuardEvidence,
         ) -> Any:
             provider_contexts.append([dict(item) for item in messages])
             return replies[len(provider_contexts) - 1]
@@ -2988,7 +2965,7 @@ class TestComposerMultiTurnToolCalls:
         # Recoverable is not rendered and not replayed: the row stays out of the
         # chat view and out of later provider history.
         assert withheld[0] not in _composer_conversation_messages(stored)
-        assert all(item["content"] != "Looks ready." for item in _composer_chat_history(stored))
+        assert all(item.content != "Looks ready." for item in _composer_chat_history(stored))
 
     @pytest.mark.asyncio
     async def test_advisor_outage_on_the_first_pass_does_not_delete_the_models_reply(self) -> None:
@@ -3072,7 +3049,7 @@ class TestComposerMultiTurnToolCalls:
         public_rows = _composer_conversation_or_tool_messages(stored)
         assert withheld[0] not in public_rows
         assert all(row.content != "Looks ready." and row.raw_content != "Looks ready." for row in public_rows)
-        assert all(item["content"] != "Looks ready." for item in _composer_chat_history(stored))
+        assert all(item.content != "Looks ready." for item in _composer_chat_history(stored))
         terminal = [
             row
             for row in stored
@@ -3186,19 +3163,18 @@ class TestComposerMultiTurnToolCalls:
             version=1,
         )
 
-        turn1 = _make_llm_response(content="Looks ready to me.")
+        turn1 = _make_raw_llm_response(content="Looks ready to me.")
         # Turn 2: discovery only — no mutation. Must NOT drain.
-        turn2 = _make_llm_response(tool_calls=[{"id": "c1", "name": "list_sources", "arguments": {}}])
+        turn2 = _make_raw_llm_response(tool_calls=[{"id": "c1", "name": "list_sources", "arguments": {}}])
         # Turn 3: a metadata mutation drains the exchange, but cannot repair
         # the missing output or authorize a completion claim.
-        turn3 = _make_llm_response(
+        turn3 = _make_raw_llm_response(
             tool_calls=[{"id": "c2", "name": "set_metadata", "arguments": {"patch": {"name": "Repaired"}}}],
         )
         # The final no-tool reply requires a new independent END review.
-        turn4 = _make_llm_response(content="Pipeline is ready.")
+        turn4 = _make_raw_llm_response(content="Pipeline is ready.")
         replies = [turn1, turn2, *([turn3] if mutate_after_discovery else []), turn4]
         responses = iter(replies)
-        captured_messages: list[list[dict[str, Any]]] = []
         sessions = service._require_sessions_service()
         reviews: list[dict[str, Any]] = []
         revision_snapshots: list[tuple[tuple[str, int, dict[str, Any]], ...]] = []
@@ -3213,21 +3189,6 @@ class TestComposerMultiTurnToolCalls:
                         .order_by(composition_states_table.c.version)
                     )
                 )
-
-        async def _fake_call_llm(
-            messages: list[dict[str, Any]],
-            _tools: list[dict[str, Any]],
-            *,
-            provider_custody: object | None = None,
-            credential_state: object | None = None,
-            prompt_guard_trusted_message_indexes: frozenset[int] = frozenset(),
-            prompt_guard_content_parts: tuple[tuple[PromptGuardContentPart, ...] | None, ...] | None = None,
-            prompt_guard_tool_argument_parts: tuple[tuple[PromptGuardToolArgumentParts, ...] | None, ...] | None = None,
-        ) -> Any:
-            assert len(captured_messages) < len(replies), "Only the original finite primary responses are supplied"
-            captured_messages.append(deepcopy(messages))
-            revision_snapshots.append(saved_revisions())
-            return next(responses)
 
         async def review_completion(**kwargs: Any) -> Any:
             assert kwargs["model"] == settings.composer_advisor_model
@@ -3270,22 +3231,29 @@ class TestComposerMultiTurnToolCalls:
                 usage={"prompt_tokens": 10, "completion_tokens": 20},
             )
 
+        async def provider_completion(**kwargs: Any) -> Any:
+            if "response_format" in kwargs:
+                return await review_completion(**kwargs)
+            assert len(revision_snapshots) < len(replies), "Only the original finite primary responses are supplied"
+            revision_snapshots.append(saved_revisions())
+            return next(responses)
+
         passing_preflight = ValidationResult(is_valid=True, checks=[], errors=[])
         with (
-            patch.object(service._provider_gateway, "_call_llm", new_callable=AsyncMock) as mock_llm,
             patch.object(service._preflight, "runtime_preflight", return_value=passing_preflight) as preflight,
             patch.object(
                 service._advisor_checkpoint,
                 "_run_advisor_checkpoint",
                 side_effect=_REAL_RUN_ADVISOR_CHECKPOINT.__get__(service._advisor_checkpoint, AdvisorCheckpointOwner),
             ) as checkpoints,
-            patch.object(litellm, "acompletion", side_effect=review_completion) as advisor_sdk,
+            patch("litellm.acompletion", side_effect=provider_completion) as sdk,
         ):
-            mock_llm.side_effect = _fake_call_llm
             result = await service.compose("Review this pipeline", [], state, session_id=session_id)
 
-        assert len(captured_messages) == mock_llm.await_count == 3 + int(mutate_after_discovery)
-        assert checkpoints.await_count == advisor_sdk.await_count == len(reviews) == settings.composer_advisor_checkpoint_max_passes == 2
+        captured_messages = [call.kwargs["messages"] for call in sdk.await_args_list if "response_format" not in call.kwargs]
+        advisor_calls = [call for call in sdk.await_args_list if "response_format" in call.kwargs]
+        assert len(captured_messages) == len(revision_snapshots) == 3 + int(mutate_after_discovery)
+        assert checkpoints.await_count == len(advisor_calls) == len(reviews) == settings.composer_advisor_checkpoint_max_passes == 2
         bindings = [call.kwargs["publication_review"].binding for call in checkpoints.await_args_list]
         assert all(call.kwargs["phase"] == "end" for call in checkpoints.await_args_list)
         owned_reviews = [json.loads(call.kwargs["publication_review"].payload_json) for call in checkpoints.await_args_list]
@@ -3353,7 +3321,7 @@ class TestComposerMultiTurnToolCalls:
         for candidate in ("Looks ready to me.", "Pipeline is ready."):
             assert candidate not in result.message
             assert all(row.content != candidate and row.raw_content != candidate for row in public_rows)
-            assert all(item["content"] != candidate for item in _composer_chat_history(stored))
+            assert all(item.content != candidate for item in _composer_chat_history(stored))
         passes = [
             row.tool_calls[0]["pass"]
             for row in stored
@@ -3401,11 +3369,11 @@ class TestComposerMultiTurnToolCalls:
             version=1,
         )
 
-        turn1 = _make_llm_response(content="Looks ready to me.")
-        turn2 = _make_llm_response(
+        turn1 = _make_raw_llm_response(content="Looks ready to me.")
+        turn2 = _make_raw_llm_response(
             tool_calls=[{"id": "c1", "name": "set_metadata", "arguments": {"patch": {"name": "Repaired"}}}],
         )
-        turn3 = _make_llm_response(content="Should be fine now.")
+        turn3 = _make_raw_llm_response(content="Should be fine now.")
 
         verdicts = iter(
             [
@@ -3417,30 +3385,14 @@ class TestComposerMultiTurnToolCalls:
         async def _fake_advisor_checkpoint(*_args: object, **_kwargs: object) -> AdvisorCheckpointVerdict:
             return next(verdicts)
 
-        responses = iter([turn1, turn2, turn3])
-        captured_messages: list[list[dict[str, Any]]] = []
-
-        async def _fake_call_llm(
-            messages: list[dict[str, Any]],
-            _tools: list[dict[str, Any]],
-            *,
-            provider_custody: object | None = None,
-            credential_state: object | None = None,
-            prompt_guard_trusted_message_indexes: frozenset[int] = frozenset(),
-            prompt_guard_content_parts: tuple[tuple[PromptGuardContentPart, ...] | None, ...] | None = None,
-            prompt_guard_tool_argument_parts: tuple[tuple[PromptGuardToolArgumentParts, ...] | None, ...] | None = None,
-        ) -> Any:
-            captured_messages.append(list(messages))
-            return next(responses)
-
         passing_preflight = ValidationResult(is_valid=True, checks=[], errors=[])
         with (
-            patch.object(service._provider_gateway, "_call_llm", new_callable=AsyncMock) as mock_llm,
+            patch("litellm.acompletion", side_effect=(turn1, turn2, turn3)) as sdk,
             patch.object(service._preflight, "runtime_preflight", return_value=passing_preflight),
             patch.object(service._advisor_checkpoint, "_run_advisor_checkpoint", side_effect=_fake_advisor_checkpoint),
         ):
-            mock_llm.side_effect = _fake_call_llm
             result = await service.compose("Review this pipeline", [], state, session_id=session_id)
+        captured_messages = [call.kwargs["messages"] for call in sdk.call_args_list]
 
         # Completion remains withheld, while the already-green runtime shape
         # stays truthful about authoring and execution readiness.
@@ -3835,10 +3787,10 @@ class TestComposerErrorHandling:
         declared_required = tuple(tool_registry._DECLARATIONS_BY_NAME["set_source"].json_schema["required"])
         missing = tuple(name for name in declared_required if name not in supplied_arguments)
         assert missing == ("on_success", "options")
-        missing_detail = ", ".join(missing)
+        blocker = "'set_source arguments' must be object conforming to SetSourceArgumentsModel, got invalid_schema"
 
         # Turn 1: set_source with missing required field
-        bad_call = _make_llm_response(
+        bad_call = _make_raw_llm_response(
             tool_calls=[
                 {
                     "id": "call_bad",
@@ -3848,27 +3800,21 @@ class TestComposerErrorHandling:
             ],
         )
         # Turn 2: text
-        text = _make_llm_response(content="No pipeline changes were saved.")
+        text = _make_raw_llm_response(content="No pipeline changes were saved.")
 
-        with patch.object(service._provider_gateway, "_call_llm", new_callable=AsyncMock) as mock_llm:
-            script = _ReconciliationLLMScript(bad_call, text)
-            mock_llm.side_effect = script.respond
+        with patch("litellm.acompletion", side_effect=(bad_call, text)) as mock_llm:
             result = await service.compose("Set up the pipeline.", [], state, session_id=session_id)
 
-        _assert_reconciliation_turn(mock_llm, script)
-
-        _assert_no_mutation_empty_state_blocker(
-            result,
-            tool_name="set_source",
-            expected_detail=missing_detail,
-        )
+        prompts = _assert_reconciliation_turn(mock_llm, bad_call)
+        _assert_schema_feedback(result, prompts[1][-1], "set_source", *((name,) for name in missing))
+        _assert_no_mutation_empty_state_blocker(result, tool_name="set_source", expected_detail=blocker)
         assert len(result.tool_invocations) == 1
         invocation = result.tool_invocations[0]
         assert invocation.error_class == "ToolArgumentError"
-        assert invocation.error_message == f"missing: {missing_detail}"
+        assert invocation.error_message == blocker
         assert result.runtime_preflight.checks[0].detail == (
             "No composition-state mutation completed successfully; state_exists=false. Blocking result: "
-            f"set_source failed before mutation (ToolArgumentError: missing: {missing_detail})."
+            f"set_source failed before mutation (ToolArgumentError: {blocker})."
         )
 
     @pytest.mark.asyncio
@@ -3887,7 +3833,7 @@ class TestComposerErrorHandling:
         state = _empty_state()
 
         # Turn 1: tool call that triggers ToolArgumentError from Tier 3 type guard
-        bad_call = _make_llm_response(
+        bad_call = _make_raw_llm_response(
             tool_calls=[
                 {
                     "id": "call_bad",
@@ -3902,24 +3848,24 @@ class TestComposerErrorHandling:
             ],
         )
         # Turn 2: LLM self-corrects
-        text = _make_llm_response(content="Fixed.")
+        text = _make_raw_llm_response(content="Fixed.")
 
         with (
             patch(
                 "elspeth.web.composer.tool_batch.execute_tool",
                 side_effect=ToolArgumentError(
+                    code="semantic_rule",
                     argument="content",
                     expected="a string",
                     actual_type="int",
                 ),
-            ),
-            patch.object(service._provider_gateway, "_call_llm", new_callable=AsyncMock) as mock_llm,
+            ) as dispatch,
+            require_mock_calls(dispatch),
+            patch("litellm.acompletion", side_effect=(bad_call, text)) as mock_llm,
         ):
-            script = _ReconciliationLLMScript(bad_call, text)
-            mock_llm.side_effect = script.respond
             result = await service.compose("Set up the pipeline.", [], state, session_id=session_id)
 
-        _assert_reconciliation_turn(mock_llm, script)
+        _assert_reconciliation_turn(mock_llm, bad_call)
 
         _assert_no_mutation_empty_state_blocker(
             result,
@@ -3941,7 +3887,7 @@ class TestComposerErrorHandling:
         service, session_id = _composer_service_with_session(catalog=catalog, settings=settings)
         state = _empty_state()
 
-        bad_call = _make_llm_response(
+        bad_call = _make_raw_llm_response(
             tool_calls=[
                 {
                     "id": "call_bad",
@@ -3949,6 +3895,7 @@ class TestComposerErrorHandling:
                     "arguments": {
                         "source": {
                             "on_success": "source_out",
+                            "on_validation_failure": "discard",
                             "options": {"path": "/data/in.csv", "schema": {"mode": "observed"}},
                         },
                         "nodes": [
@@ -3973,6 +3920,7 @@ class TestComposerErrorHandling:
                             {
                                 "sink_name": "main",
                                 "plugin": "csv",
+                                "on_write_failure": "discard",
                                 "options": {"path": "/data/out.csv", "schema": {"mode": "observed"}},
                             }
                         ],
@@ -3980,28 +3928,20 @@ class TestComposerErrorHandling:
                 }
             ],
         )
-        text = _make_llm_response(content="Recovered.")
+        text = _make_raw_llm_response(content="Recovered.")
 
-        with patch.object(service._provider_gateway, "_call_llm", new_callable=AsyncMock) as mock_llm:
-            script = _ReconciliationLLMScript(bad_call, text)
-            mock_llm.side_effect = script.respond
+        with patch("litellm.acompletion", side_effect=(bad_call, text)) as mock_llm:
             result = await service.compose("Set up the pipeline.", [], state, session_id=session_id)
 
-        _assert_reconciliation_turn(mock_llm, script)
+        prompts = _assert_reconciliation_turn(mock_llm, bad_call)
 
         _assert_no_mutation_empty_state_blocker(
             result,
             tool_name="set_pipeline",
-            expected_detail="source.plugin",
+            expected_detail="'set_pipeline arguments' must be object conforming to SetPipelineArgumentsModel, got invalid_schema",
         )
-        tool_msg = script.prompts[1][-1]
-        error_content = json.loads(tool_msg["content"])
-        assert "source.plugin" in error_content["error"]
-        assert "missing required" in error_content["error"].lower()
-        # Regression guard: the conditional-on-presence walker must NOT
-        # surface false-positive errors for the optional ``source.inline_blob``
-        # branch when no inline blob was supplied. See elspeth-4e79436719 §Bug A.
-        assert "inline_blob" not in error_content["error"]
+        # The absent optional inline_blob must generate no diagnostics.
+        _assert_schema_feedback(result, prompts[1][-1], "set_pipeline", ("source", "plugin"))
 
     @pytest.mark.asyncio
     async def test_set_pipeline_without_inline_blob_passes_predispatch_validation(self) -> None:
@@ -4020,7 +3960,7 @@ class TestComposerErrorHandling:
         service, session_id = _composer_service_with_session(catalog=catalog, settings=settings)
         state = _empty_state()
 
-        good_call = _make_llm_response(
+        good_call = _make_raw_llm_response(
             tool_calls=[
                 {
                     "id": "call_ok",
@@ -4065,18 +4005,16 @@ class TestComposerErrorHandling:
                 }
             ],
         )
-        text = _make_llm_response(content="No pipeline changes were saved.")
+        text = _make_raw_llm_response(content="No pipeline changes were saved.")
         passing_preflight = ValidationResult(is_valid=True, checks=[], errors=[])
 
         with (
-            patch.object(service._provider_gateway, "_call_llm", new_callable=AsyncMock) as mock_llm,
+            patch("litellm.acompletion", side_effect=(good_call, text)) as mock_llm,
             patch.object(service._preflight, "runtime_preflight", return_value=passing_preflight),
         ):
-            script = _ReconciliationLLMScript(good_call, text)
-            mock_llm.side_effect = script.respond
             result = await service.compose("Setup", [], state, session_id=session_id)
 
-        _assert_reconciliation_turn(mock_llm, script)
+        prompts = _assert_reconciliation_turn(mock_llm, good_call)
 
         # The pre-dispatch validator must not have rejected the call.
         # Verify by inspecting the tool-result message content: the
@@ -4084,7 +4022,7 @@ class TestComposerErrorHandling:
         # ``error`` field starts with ``Tool 'set_pipeline' missing required
         # argument(s):``. A no-inline payload must not trigger that path,
         # regardless of what the tool handler returns afterwards.
-        tool_msg = script.prompts[1][-1]
+        tool_msg = prompts[1][-1]
         assert tool_msg["role"] == "tool"
         error_content = json.loads(tool_msg["content"])
         assert type(error_content) is dict
@@ -4110,7 +4048,7 @@ class TestComposerErrorHandling:
         service, session_id = _composer_service_with_session(catalog=catalog, settings=settings)
         state = _empty_state()
 
-        partial_call = _make_llm_response(
+        partial_call = _make_raw_llm_response(
             tool_calls=[
                 {
                     "id": "call_partial",
@@ -4119,6 +4057,7 @@ class TestComposerErrorHandling:
                         "source": {
                             "plugin": "csv",
                             "on_success": "t1",
+                            "on_validation_failure": "discard",
                             "options": {"path": "/data/blobs/in.csv", "schema": {"mode": "observed"}},
                             "inline_blob": {"filename": "data.csv"},
                         },
@@ -4144,6 +4083,7 @@ class TestComposerErrorHandling:
                             {
                                 "sink_name": "main",
                                 "plugin": "csv",
+                                "on_write_failure": "discard",
                                 "options": {"path": "/data/out.csv", "schema": {"mode": "observed"}},
                             }
                         ],
@@ -4151,26 +4091,22 @@ class TestComposerErrorHandling:
                 }
             ],
         )
-        text = _make_llm_response(content="Adjusted.")
+        text = _make_raw_llm_response(content="Adjusted.")
 
-        with patch.object(service._provider_gateway, "_call_llm", new_callable=AsyncMock) as mock_llm:
-            script = _ReconciliationLLMScript(partial_call, text)
-            mock_llm.side_effect = script.respond
+        with patch("litellm.acompletion", side_effect=(partial_call, text)) as mock_llm:
             result = await service.compose("Set up the pipeline.", [], state, session_id=session_id)
 
-        _assert_reconciliation_turn(mock_llm, script)
+        prompts = _assert_reconciliation_turn(mock_llm, partial_call)
 
         _assert_no_mutation_empty_state_blocker(
             result,
             tool_name="set_pipeline",
-            expected_detail="source.inline_blob.mime_type, source.inline_blob.content",
+            expected_detail="'set_pipeline arguments' must be object conforming to SetPipelineArgumentsModel, got invalid_schema",
         )
-        tool_msg = script.prompts[1][-1]
-        error_content = json.loads(tool_msg["content"])
-        assert "source.inline_blob.mime_type" in error_content["error"]
-        assert "source.inline_blob.content" in error_content["error"]
-        # filename WAS supplied — must not be reported.
-        assert "source.inline_blob.filename" not in error_content["error"]
+        # filename was supplied. Only the other two required values are missing.
+        _assert_schema_feedback(
+            result, prompts[1][-1], "set_pipeline", ("source", "inline_blob", "mime_type"), ("source", "inline_blob", "content")
+        )
 
     @pytest.mark.asyncio
     async def test_internal_key_error_is_not_swallowed(self) -> None:
@@ -4207,7 +4143,8 @@ class TestComposerErrorHandling:
             patch(
                 "elspeth.web.composer.tool_batch.execute_tool",
                 side_effect=KeyError("internal_state_key"),
-            ),
+            ) as dispatch,
+            require_mock_calls(dispatch),
         ):
             mock_llm.return_value = valid_call
             with pytest.raises(ComposerPluginCrashError) as exc_info:
@@ -4227,30 +4164,23 @@ class TestComposerErrorHandling:
         service, session_id = _composer_service_with_session(catalog=catalog, settings=settings)
         state = _empty_state()
 
-        # set_source requires plugin, on_success, options, on_validation_failure
-        bad_call = _make_llm_response(
+        # on_validation_failure is optional for this incremental operation.
+        bad_call = _make_raw_llm_response(
             tool_calls=[
                 {
                     "id": "c1",
                     "name": "set_source",
-                    "arguments": {"plugin": "csv"},  # missing 3 required args
+                    "arguments": {"plugin": "csv"},
                 }
             ],
         )
-        text = _make_llm_response(content="Ok.")
+        text = _make_raw_llm_response(content="Ok.")
 
-        with patch.object(service._provider_gateway, "_call_llm", new_callable=AsyncMock) as mock_llm:
-            script = _ReconciliationLLMScript(bad_call, text)
-            mock_llm.side_effect = script.respond
-            await service.compose("Setup", [], state, session_id=session_id)
+        with patch("litellm.acompletion", side_effect=(bad_call, text)) as mock_llm:
+            result = await service.compose("Setup", [], state, session_id=session_id)
 
-        _assert_reconciliation_turn(mock_llm, script)
-
-        # Verify the error message sent back to the LLM mentions the missing keys
-        tool_msg = script.prompts[1][-1]  # last message in second call
-        error_content = json.loads(tool_msg["content"])
-        assert "on_success" in error_content["error"]
-        assert "missing required" in error_content["error"].lower()
+        prompts = _assert_reconciliation_turn(mock_llm, bad_call)
+        _assert_schema_feedback(result, prompts[1][-1], "set_source", ("on_success",), ("options",))
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("arguments", [[], None, "oops"])
@@ -4261,7 +4191,7 @@ class TestComposerErrorHandling:
         service, session_id = _composer_service_with_session(catalog=catalog, settings=settings)
         state = _empty_state()
 
-        bad_call = _make_llm_response(
+        bad_call = _make_raw_llm_response(
             tool_calls=[
                 {
                     "id": "call_bad",
@@ -4270,20 +4200,18 @@ class TestComposerErrorHandling:
                 }
             ],
         )
-        text = _make_llm_response(content="Recovered.")
+        text = _make_raw_llm_response(content="Recovered.")
 
         with (
             patch(
                 "elspeth.web.composer.tool_batch.execute_tool",
                 wraps=_execute_tool,
             ) as mock_execute_tool,
-            patch.object(service._provider_gateway, "_call_llm", new_callable=AsyncMock) as mock_llm,
+            patch("litellm.acompletion", side_effect=(bad_call, text)) as mock_llm,
         ):
-            script = _ReconciliationLLMScript(bad_call, text)
-            mock_llm.side_effect = script.respond
             result = await service.compose("Set up the pipeline.", [], state, session_id=session_id)
 
-        _assert_reconciliation_turn(mock_llm, script)
+        prompts = _assert_reconciliation_turn(mock_llm, bad_call)
 
         _assert_no_mutation_empty_state_blocker(
             result,
@@ -4291,7 +4219,7 @@ class TestComposerErrorHandling:
             expected_detail="arguments (",
         )
         mock_execute_tool.assert_not_called()
-        tool_msg = script.prompts[1][-1]
+        tool_msg = prompts[1][-1]
         error_content = json.loads(tool_msg["content"])
         assert "arguments must be a JSON object" in error_content["error"]
 
@@ -4726,6 +4654,47 @@ class TestDiscoveryCache:
         assert prompt_snapshots[0] is tool_snapshots[0]
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("arguments", "hits"),
+        [
+            ([{"limit": 50}, {"limit": 50}, {}], [False, True, False]),
+            ([{}, {}, {"limit": 50}], [False, True, False]),
+            ([{"limit": 50}, {}, {"limit": 50}], [False, False, True]),
+        ],
+        ids=["explicit-default", "omitted-default", "interleaved"],
+    )
+    async def test_cache_reuses_exactly_the_admitted_operation(
+        self, arguments: list[dict[str, Any]], hits: list[bool], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A default the model sent is its own operation, so it does not reuse the omitted call's result."""
+        from elspeth.web.composer import tool_batch as tool_batch_module
+        from elspeth.web.composer.tools import generation
+
+        monkeypatch.setattr(generation, "read_litellm_model_list", lambda: ["anthropic/a", "anthropic/b", "openai/c"])
+        service, session_id = _composer_service_with_session(catalog=_mock_catalog(), settings=_make_settings())
+        calls = [
+            _make_llm_response(tool_calls=[{"id": f"models-{index}", "name": "list_models", "arguments": args}])
+            for index, args in enumerate([*arguments, {"provider": "anthropic", "limit": 1}])
+        ]
+        with (
+            patch.object(service._provider_gateway, "_call_llm", new_callable=AsyncMock) as mock_llm,
+            patch.object(tool_batch_module, "execute_tool", wraps=_strict_execute_tool) as dispatch,
+        ):
+            mock_llm.side_effect = [*calls, _make_llm_response(content="Found models.")]
+            result = await service.compose("List available models", [], _empty_state(), session_id=session_id)
+
+        calls_made = result.tool_invocations
+        assert [call.tool_call_id for call in calls_made] == ["models-0", "models-1", "models-2", "models-3"]
+        assert [call.cache_hit for call in calls_made] == [*hits, False]
+        assert dispatch.call_count == 3
+        assert all(call.admission is not None for call in calls_made)
+        by_arguments = {json.dumps(sent): call.admission for sent, call in zip(arguments, calls_made, strict=False)}
+        assert [by_arguments[json.dumps(sent)] for sent in arguments] == [call.admission for call in calls_made[:3]]
+        assert len({call.admission.digest for call in calls_made if call.admission is not None}) == 3
+        assert len({call.result_hash for call in calls_made[:3]}) == 1
+        assert calls_made[3].result_hash != calls_made[0].result_hash
+
+    @pytest.mark.asyncio
     async def test_cacheable_tool_returns_cached_result(self) -> None:
         """Repeated cacheable discovery calls return cached results
         without incrementing any budget counter."""
@@ -4770,17 +4739,19 @@ class TestDiscoveryCache:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("change_state", [False, True])
-    async def test_failed_cacheable_discovery_preserves_rejection_on_each_call(self, change_state: bool) -> None:
-        """A failed schema lookup must execute twice and retain its rejection code."""
+    @pytest.mark.parametrize(("tool_name", "name_key"), [("get_plugin_schema", "name"), ("get_plugin_assistance", "plugin_name")])
+    async def test_failed_cacheable_discovery_preserves_rejection_on_each_call(
+        self, change_state: bool, tool_name: str, name_key: str
+    ) -> None:
+        """A refused lookup must execute twice and retain its rejection code."""
         from elspeth.web.composer import tool_batch as tool_batch_module
         from elspeth.web.composer.discovery_cache import cached_discovery_payload
 
         catalog = _mock_catalog()
         service, session_id = _composer_service_with_session(catalog, _make_settings())
-        arguments = {"plugin_type": "source", "name": "missing_plugin"}
+        arguments = {"plugin_type": "source", name_key: "missing_plugin"}
         responses = [
-            _make_llm_response(tool_calls=[{"id": call_id, "name": "get_plugin_schema", "arguments": arguments}])
-            for call_id in ("c1", "c2")
+            _make_llm_response(tool_calls=[{"id": call_id, "name": tool_name, "arguments": arguments}]) for call_id in ("c1", "c2")
         ]
         if change_state:
             responses.insert(
@@ -4805,12 +4776,18 @@ class TestDiscoveryCache:
             patch.object(service._provider_gateway, "_call_llm", new_callable=AsyncMock, side_effect=responses) as completion,
             patch.object(tool_batch_module, "execute_tool", wraps=_strict_execute_tool) as dispatch,
             patch.object(tool_batch_module, "_cached_discovery_payload", wraps=cached_discovery_payload) as cache_payload,
+            patch.object(tool_batch_module.AntiAnchorTracker, "record_failure", autospec=True) as anchor,
             patch.object(service._preflight, "runtime_preflight", return_value=ValidationResult(is_valid=True, checks=[], errors=[])),
         ):
             result = await service.compose("Describe the missing plugin", [], _empty_state(), session_id=session_id)
 
         assert dispatch.call_count == 2 + int(change_state)
         cache_payload.assert_not_called()
+        rejected = [inv for inv in result.tool_invocations if inv.tool_call_id in ("c1", "c2")]
+        assert len(rejected) == 2
+        assert all(inv.admission is not None for inv in rejected)
+        assert [entry.args[2] for entry in anchor.call_args_list] == [inv.admission.digest for inv in rejected]
+        assert (rejected[0].admission != rejected[1].admission) == change_state
         tool_messages = [
             message
             for message in completion.call_args_list[-1][0][0]
@@ -4838,8 +4815,25 @@ class TestDiscoveryCache:
             assert all(entry.get("error_code") != "no_source_configured" for entry in second_payload["validation"]["errors"])
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("tool_name", ["list_sources", "get_expression_grammar", "get_audit_info"])
-    async def test_cache_hit_rebuilds_result_envelope_from_current_state(self, tool_name: str) -> None:
+    @pytest.mark.parametrize(
+        ("tool_name", "arguments"),
+        [
+            pytest.param("list_sources", {}, id="list_sources"),
+            pytest.param("get_expression_grammar", {}, id="get_expression_grammar"),
+            pytest.param("get_audit_info", {}, id="get_audit_info"),
+            pytest.param(
+                "get_plugin_assistance",
+                {"plugin_type": "transform", "plugin_name": "web_scrape", "issue_code": "web_scrape.content.compact_text"},
+                id="assistance_with_examples",
+            ),
+            pytest.param(
+                "get_plugin_assistance",
+                {"plugin_type": "transform", "plugin_name": "web_scrape", "issue_code": "unpublished.issue"},
+                id="assistance_absent",
+            ),
+        ],
+    )
+    async def test_cache_hit_rebuilds_result_envelope_from_current_state(self, tool_name: str, arguments: dict[str, str]) -> None:
         """Cacheable discovery data is reused, but validation/version stay current."""
         from elspeth.web.composer import tool_batch as tool_batch_module
 
@@ -4849,7 +4843,7 @@ class TestDiscoveryCache:
         state = _empty_state()
 
         disc1 = _make_llm_response(
-            tool_calls=[{"id": "c1", "name": tool_name, "arguments": {}}],
+            tool_calls=[{"id": "c1", "name": tool_name, "arguments": arguments}],
         )
         mutate = _make_llm_response(
             tool_calls=[
@@ -4869,7 +4863,7 @@ class TestDiscoveryCache:
             ],
         )
         disc2 = _make_llm_response(
-            tool_calls=[{"id": "c3", "name": tool_name, "arguments": {}}],
+            tool_calls=[{"id": "c3", "name": tool_name, "arguments": arguments}],
         )
         text = _make_llm_response(content="Done.")
 
@@ -4890,6 +4884,13 @@ class TestDiscoveryCache:
         first_payload = json.loads(first_message["content"])
         assert first_payload["version"] == 1
         assert cached_payload["data"] == first_payload["data"]
+        if tool_name == "get_plugin_assistance":
+            data = cached_payload["data"]
+            assert data["issue_code"] == arguments["issue_code"]
+            if arguments["issue_code"] == "unpublished.issue":
+                assert data["summary"] is None and data["examples"] == []
+            else:
+                assert data["summary"] and len(data["examples"]) == 2
         assert cached_payload["version"] == 2
         expected_validation = ToolResult(
             success=True,
@@ -4995,12 +4996,25 @@ class TestDiscoveryCache:
         ):
             result = await service.compose("Describe the pipeline language", [], _empty_state(), session_id=session_id)
 
-        assert dispatch.call_count == 2
+        # Both attempts fail schema admission before dispatch or cache access.
+        dispatch.assert_not_called()
         cache_payload.assert_not_called()
-        assert [entry.status for entry in result.tool_invocations] == [ComposerToolStatus.ARG_ERROR, ComposerToolStatus.ARG_ERROR]
-        messages = [message for message in completion.call_args_list[-1][0][0] if message["role"] == "tool"]
-        assert len(messages) == 2
-        assert all("error" in json.loads(message["content"]) for message in messages)
+        assert completion.await_count == 3
+        expected = {
+            "success": False,
+            "error_code": "schema_validation",
+            "error": f"Tool '{tool_name}' arguments do not match the declared schema.",
+            "validation_errors": [{"loc": [], "msg": "Unexpected value", "type": "unexpected"}],
+            "repair_instruction": "This tool takes no arguments. Call it with {}.",
+        }
+        feedback = []
+        for call_id, entry, request in zip(("invalid-1", "invalid-2"), result.tool_invocations, completion.call_args_list[1:], strict=True):
+            assert entry.tool_call_id == call_id and entry.tool_name == tool_name
+            assert entry.status is ComposerToolStatus.ARG_ERROR and not entry.cache_hit
+            assert entry.error_category is ToolArgumentErrorCategory.SCHEMA_SHAPE
+            assert entry.result_canonical is not None and json.loads(entry.result_canonical) == expected
+            feedback.append((call_id, json.dumps(expected)))
+            assert [(m["tool_call_id"], m["content"]) for m in request.args[0] if m["role"] == "tool"] == feedback
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("corruption", ["owned_value", "bound_contract"])
@@ -5375,8 +5389,9 @@ class TestComposeTimeout:
             _arguments: dict[str, Any],
             current_state: CompositionState,
             _catalog: Any,
-            **_kwargs: Any,
+            **kwargs: Any,
         ) -> ToolResult:
+            admit_stand_in(kwargs["admission"])
             updated_state = current_state.with_source(SourceSpec(**source_arguments))
             # The mutation completes after expiry; the advisor must still retain its audit.
             time.sleep(1.01)
@@ -5389,20 +5404,23 @@ class TestComposeTimeout:
             )
 
         async def mutation_response(*_args: object, **_kwargs: object) -> Any:
-            return _make_llm_response(
-                tool_calls=[
-                    {
-                        "id": "source-1",
-                        "name": "set_source",
-                        "arguments": source_arguments,
-                    }
-                ]
+            return with_loop_offer(
+                _make_llm_response(
+                    tool_calls=[
+                        {
+                            "id": "source-1",
+                            "name": "set_source",
+                            "arguments": source_arguments,
+                        }
+                    ]
+                )
             )
 
         with (
             patch.object(service, "_call_llm_before_deadline", new_callable=AsyncMock, side_effect=mutation_response),
             patch.object(service._advisor_checkpoint, "_call_advisor_with_audit", new_callable=AsyncMock) as advisor_call,
-            patch("elspeth.web.composer.tool_batch.execute_tool", side_effect=mutate_source),
+            patch("elspeth.web.composer.tool_batch.execute_tool", side_effect=mutate_source) as dispatch,
+            require_mock_calls(dispatch),
             pytest.raises(ComposerConvergenceError) as exc_info,
         ):
             await service.compose("Build a CSV pipeline", [], _empty_state(), session_id=session_id)
@@ -5455,8 +5473,9 @@ class TestComposeTimeout:
         }
 
         def mutate_source(
-            _tool_name: str, _arguments: dict[str, Any], current_state: CompositionState, _catalog: Any, **_kwargs: Any
+            _tool_name: str, _arguments: dict[str, Any], current_state: CompositionState, _catalog: Any, **kwargs: Any
         ) -> ToolResult:
+            admit_stand_in(kwargs["admission"])
             updated_state = current_state.with_source(SourceSpec(**source_arguments))
             return ToolResult(
                 success=True, updated_state=updated_state, validation=updated_state.validate(), affected_nodes=("source",), data=None
@@ -5467,10 +5486,13 @@ class TestComposeTimeout:
                 service,
                 "_call_llm_before_deadline",
                 new_callable=AsyncMock,
-                return_value=_make_llm_response(tool_calls=[{"id": "source-1", "name": "set_source", "arguments": source_arguments}]),
+                return_value=with_loop_offer(
+                    _make_llm_response(tool_calls=[{"id": "source-1", "name": "set_source", "arguments": source_arguments}])
+                ),
             ),
             patch.object(service._advisor_checkpoint, "_call_advisor_with_audit", new_callable=AsyncMock, side_effect=failure) as advisor,
-            patch("elspeth.web.composer.tool_batch.execute_tool", side_effect=mutate_source),
+            patch("elspeth.web.composer.tool_batch.execute_tool", side_effect=mutate_source) as dispatch,
+            require_mock_calls(dispatch),
             pytest.raises(error_type) as raised,
         ):
             await service.compose("Build a CSV pipeline", [], _empty_state(), session_id=session_id)
@@ -5522,6 +5544,7 @@ class TestComposeTimeout:
             **kwargs: Any,
         ) -> ToolResult:
             # Simulate a blob mutation that takes time
+            admit_stand_in(kwargs["admission"])
             time.sleep(0.2)
             from elspeth.web.composer.state import SourceSpec
 
@@ -5569,7 +5592,8 @@ class TestComposeTimeout:
             patch(
                 "elspeth.web.composer.tool_batch.execute_tool",
                 side_effect=_slow_mutation_tool,
-            ),
+            ) as dispatch,
+            require_mock_calls(dispatch),
             pytest.raises(ComposerConvergenceError) as exc_info,
         ):
             await service.compose("Build pipeline", [], state, session_id=session_id)
@@ -5847,14 +5871,14 @@ class TestComposerSamplingConfig:
             patch("litellm.acompletion", new_callable=AsyncMock, return_value=completion) as mock_acomp,
         ):
             await service._provider_gateway._call_llm_with_audit(
-                [{"role": "user", "content": "Hello"}],
+                [UserMessage("Hello")],
                 [],
                 timeout=5.0,
                 recorder=recorder,
                 provider_custody=owner.mint(ProviderInvocationFamily.PRIMARY),
             )
             await service._provider_gateway._call_text_llm_with_audit(
-                [{"role": "user", "content": "Hello"}],
+                [UserMessage("Hello")],
                 timeout=5.0,
                 recorder=recorder,
                 provider_custody=owner.mint(ProviderInvocationFamily.PRIMARY),
@@ -5866,7 +5890,7 @@ class TestComposerSamplingConfig:
             assert call.kwargs["max_retries"] == 0
         assert guard_requests == [
             {"userPrompt": "Hello", "documents": []},
-            {"userPrompt": "", "documents": ['{"content":"Hello","role":"user"}']},
+            {"userPrompt": "", "documents": ['{"role":"user"}\nMessage 0, content part 0:\nHello']},
         ]
 
     @pytest.mark.asyncio
@@ -5917,7 +5941,7 @@ class TestComposerSamplingConfig:
             patch("litellm.acompletion", new_callable=AsyncMock, return_value=completion) as mock_acomp,
         ):
             await service._provider_gateway._call_llm_with_audit(
-                [{"role": "user", "content": "Hello"}],
+                [UserMessage("Hello")],
                 [],
                 timeout=5.0,
                 recorder=recorder,
@@ -5943,7 +5967,7 @@ class TestComposerSamplingConfig:
             patch("litellm.acompletion", new_callable=AsyncMock, return_value=completion) as mock_acomp,
         ):
             await service._provider_gateway._call_text_llm_with_audit(
-                [{"role": "user", "content": "explain"}],
+                [UserMessage("explain")],
                 timeout=5.0,
                 recorder=recorder,
                 provider_custody=owner.mint(ProviderInvocationFamily.PRIMARY),
@@ -5966,7 +5990,7 @@ class TestComposerSamplingConfig:
             patch("litellm.acompletion", new_callable=AsyncMock, return_value=completion) as mock_acomp,
         ):
             await service._provider_gateway._call_text_llm_with_audit(
-                [{"role": "user", "content": "explain"}],
+                [UserMessage("explain")],
                 timeout=5.0,
                 recorder=recorder,
                 provider_custody=owner.mint(ProviderInvocationFamily.PRIMARY),
@@ -6466,23 +6490,16 @@ class TestComposerAvailabilityAndBadRequest:
 
         if call_path == "ordinary":
             monkeypatch.setattr(service._provider_gateway, "_call_llm", fail_completion)
-            call = service._provider_gateway._call_llm_with_audit([{"role": "user", "content": "Hello"}], [], timeout=5, recorder=recorder)
+            call = service._provider_gateway._call_llm_with_audit([UserMessage("Hello")], [], timeout=5, recorder=recorder)
         else:
             monkeypatch.setattr("elspeth.web.composer.provider_gateway._litellm_acompletion", fail_completion)
             if call_path == "advisor":
                 call = service._advisor_checkpoint._call_advisor_with_audit(
-                    {
-                        "trigger": "proactive_security_safety",
-                        "problem_summary": "Need guidance.",
-                        "recent_errors": [],
-                        "attempted_actions": [],
-                    },
+                    advisor_request(problem_summary="Need guidance."),
                     recorder=recorder,
                 )
             else:
-                call = service._provider_gateway._call_text_llm_with_audit(
-                    [{"role": "user", "content": "Explain this run"}], timeout=5, recorder=recorder
-                )
+                call = service._provider_gateway._call_text_llm_with_audit([UserMessage("Explain this run")], timeout=5, recorder=recorder)
 
         with pytest.raises(LiteLLMTimeout):
             await call
@@ -6598,7 +6615,8 @@ class TestPluginBugCrashesFromToolExecution:
             patch(
                 "elspeth.web.composer.tool_batch.execute_tool",
                 side_effect=ValueError("invalid expression syntax — plugin bug"),
-            ),
+            ) as dispatch,
+            require_mock_calls(dispatch),
         ):
             mock_llm.return_value = valid_call
             with pytest.raises(ComposerPluginCrashError) as exc_info:
@@ -6636,7 +6654,8 @@ class TestPluginBugCrashesFromToolExecution:
             patch(
                 "elspeth.web.composer.tool_batch.execute_tool",
                 side_effect=TypeError("NoneType + int — plugin bug"),
-            ),
+            ) as dispatch,
+            require_mock_calls(dispatch),
         ):
             mock_llm.return_value = valid_call
             with pytest.raises(ComposerPluginCrashError) as exc_info:
@@ -6673,7 +6692,8 @@ class TestPluginBugCrashesFromToolExecution:
             patch(
                 "elspeth.web.composer.tool_batch.execute_tool",
                 side_effect=UnicodeDecodeError("utf-8", b"\xff", 0, 1, "plugin bug"),
-            ),
+            ) as dispatch,
+            require_mock_calls(dispatch),
         ):
             mock_llm.return_value = valid_call
             with pytest.raises(ComposerPluginCrashError) as exc_info:
@@ -6743,6 +6763,7 @@ class TestPluginBugCrashesFromToolExecution:
         call_count = {"n": 0}
 
         def _fake_execute_tool(*args: Any, **kwargs: Any) -> ToolResult:
+            admit_stand_in(kwargs["admission"])
             call_count["n"] += 1
             if call_count["n"] == 1:
                 return successful_result
@@ -6775,7 +6796,7 @@ class TestPluginBugCrashesFromToolExecution:
         service, session_id = _composer_service_with_session(catalog=catalog, settings=settings)
         state = _empty_state()
 
-        valid_call = _make_llm_response(
+        valid_call = _make_raw_llm_response(
             tool_calls=[
                 {
                     "id": "c1",
@@ -6789,27 +6810,27 @@ class TestPluginBugCrashesFromToolExecution:
                 }
             ],
         )
-        text = _make_llm_response(content="Got it, trying again.")
+        text = _make_raw_llm_response(content="Got it, trying again.")
 
         with (
-            patch.object(service._provider_gateway, "_call_llm", new_callable=AsyncMock) as mock_llm,
+            patch("litellm.acompletion", side_effect=(valid_call, text)) as mock_llm,
             patch(
                 "elspeth.web.composer.tool_batch.execute_tool",
                 side_effect=ToolArgumentError(
+                    code="semantic_rule",
                     argument="plugin",
                     expected="a string",
                     actual_type="int",
                 ),
-            ),
+            ) as dispatch,
+            require_mock_calls(dispatch),
         ):
-            script = _ReconciliationLLMScript(valid_call, text)
-            mock_llm.side_effect = script.respond
             result = await service.compose("Setup", [], state, session_id=session_id)
 
-        _assert_reconciliation_turn(mock_llm, script)
+        prompts = _assert_reconciliation_turn(mock_llm, valid_call)
 
         assert isinstance(result, ComposerResult)
-        second_call_messages = script.prompts[1]
+        second_call_messages = prompts[1]
         tool_messages = [m for m in second_call_messages if m.get("role") == "tool"]
         assert len(tool_messages) == 1
         error_payload = json.loads(tool_messages[0]["content"])
@@ -6824,7 +6845,8 @@ class TestPluginBugCrashesFromToolExecution:
                     return f"{self.args[0]}: caused by {self.__cause__}"
 
     @pytest.mark.asyncio
-    async def test_tool_argument_canary_is_absent_from_prompt_and_audit_channels(self) -> None:
+    @pytest.mark.parametrize("corrupt_code", [False, True], ids=["display", "classification"])
+    async def test_tool_argument_canary_is_absent_from_prompt_and_audit_channels(self, corrupt_code: bool) -> None:
         """Caller metadata is canonicalized before prompt and audit serialization."""
         from pydantic import BaseModel, ValidationError, field_validator
 
@@ -6859,7 +6881,7 @@ class TestPluginBugCrashesFromToolExecution:
 
         service, session_id = _composer_service_with_session(catalog=_mock_catalog(), settings=_make_settings())
         state = _empty_state()
-        tool_call = _make_llm_response(
+        tool_call = _make_raw_llm_response(
             tool_calls=[
                 {
                     "id": "c1",
@@ -6873,8 +6895,9 @@ class TestPluginBugCrashesFromToolExecution:
                 }
             ],
         )
-        text = _make_llm_response(content="Got it.")
+        text = _make_raw_llm_response(content="Got it.")
         leaky = ToolArgumentError(
+            code="semantic_rule",
             argument=f"field_{canary}",
             expected=f"the secret path /srv/{canary}",
             actual_type=f"ValueError({canary})",
@@ -6882,26 +6905,50 @@ class TestPluginBugCrashesFromToolExecution:
         leaky.__cause__ = cause_error
         BaseException.__setattr__(leaky, "safe_message", canary)
         BaseException.__setattr__(leaky, "args", (canary,))
-        for private_name in ("_safe_argument", "_safe_expected", "_safe_actual_type", "_safe_code"):
+        for private_name in ("_safe_argument", "_safe_expected", "_safe_actual_type"):
             BaseException.__setattr__(leaky, private_name, canary)
+        if corrupt_code:
+            BaseException.__setattr__(leaky, "_safe_code", canary)
         BaseException.__setattr__(leaky, "_tool_argument_error_sealed", False)
 
         with (
-            patch.object(service._provider_gateway, "_call_llm", new_callable=AsyncMock) as mock_llm,
+            patch("litellm.acompletion", side_effect=(tool_call, text)) as mock_llm,
             patch("elspeth.web.composer.tool_batch.execute_tool", side_effect=leaky),
+            patch.object(BufferingRecorder, "record", autospec=True, side_effect=BufferingRecorder.record) as record,
         ):
-            script = _ReconciliationLLMScript(tool_call, text)
-            mock_llm.side_effect = script.respond
+            if corrupt_code:
+                with pytest.raises(ComposerPluginCrashError) as caught:
+                    await service.compose("Setup", [], state, session_id=session_id)
+                assert isinstance(caught.value.original_exc, FrameworkBugError)
+                assert "classification code" in str(caught.value.original_exc)
+                mock_llm.assert_awaited_once()
+                record.assert_called_once()
+                crash = record.call_args.args[1]
+                assert crash.tool_call_id == "c1"
+                for channel in (mock_llm.call_args.kwargs["messages"], crash.to_dict(), str(caught.value.original_exc)):
+                    serialized = json.dumps(channel)
+                    assert canary not in serialized and loc_canary not in serialized
+                assert crash.status is ComposerToolStatus.PLUGIN_CRASH
+                assert crash.error_class == crash.error_message == "FrameworkBugError"
+                assert crash.error_category is None
+                assert crash.result_canonical is None and crash.result_hash is None
+                assert caught.value.original_exc.__context__ is leaky
+                return
             result = await service.compose("Setup", [], state, session_id=session_id)
 
-        _assert_reconciliation_turn(mock_llm, script)
+        prompts = _assert_reconciliation_turn(mock_llm, tool_call)
 
-        second_call_messages = script.prompts[1]
+        second_call_messages = prompts[1]
+        (entry,) = result.tool_invocations
+        assert entry.status is ComposerToolStatus.ARG_ERROR and entry.error_category is ToolArgumentErrorCategory.SEMANTIC_RULE
+        feedback = json.loads(second_call_messages[-1]["content"])
+        assert feedback["error_code"] == "semantic_rule" and feedback["validation_errors"]
+        assert entry.result_canonical is not None and json.loads(entry.result_canonical) == feedback
         prompt_blob = json.dumps(second_call_messages, sort_keys=True)
         audit_blob = json.dumps([invocation.to_dict() for invocation in result.tool_invocations], sort_keys=True)
         assert canary not in prompt_blob
         assert loc_canary not in prompt_blob
-        all_prompts_blob = json.dumps(script.prompts, sort_keys=True)
+        all_prompts_blob = json.dumps(prompts, sort_keys=True)
         assert canary not in all_prompts_blob
         assert loc_canary not in all_prompts_blob
         assert canary not in audit_blob
@@ -6961,8 +7008,46 @@ class TestPluginCrashSessionPersistence:
                 )
             )
 
+    @staticmethod
+    @contextlib.contextmanager
+    def _fail_crash_breadcrumb(plugin_bug: ValueError, failure: Exception) -> Iterator[None]:
+        # Admission and audit persistence also use authority.mutate. Only the
+        # session writer inside the crash handler should see this failure.
+        def fail_write() -> None:
+            dispatch.assert_called_once()
+            raise failure
+
+        with (
+            patch("elspeth.web.composer.tool_batch.execute_tool", side_effect=plugin_bug) as dispatch,
+            patch.object(_RepositorySessionMutations, "record_plugin_crash_breadcrumb", side_effect=fail_write) as breadcrumb,
+            require_mock_calls(dispatch, breadcrumb),
+        ):
+            yield
+
+    @staticmethod
+    @contextlib.contextmanager
+    def _capture_audit_stamps() -> Iterator[list[datetime]]:
+        stamps: list[datetime] = []
+        original_mark = _RepositorySessionMutations.mark_session_updated
+
+        def capture_stamp(session: _RepositorySessionMutations, *, updated_at: datetime) -> None:
+            stamps.append(updated_at)
+            original_mark(session, updated_at=updated_at)
+
+        with (
+            patch.object(
+                _RepositorySessionMutations, "mark_session_updated", autospec=True, side_effect=capture_stamp
+            ) as mark_session_updated,
+            require_mock_calls(mark_session_updated),
+        ):
+            yield stamps
+
     @pytest.mark.asyncio
     async def test_plugin_crash_bumps_session_updated_at(self) -> None:
+        from sqlalchemy import Update, event
+        from sqlalchemy.engine.default import DefaultExecutionContext
+        from sqlalchemy.engine.interfaces import DBAPICursor
+
         from elspeth.web.sessions.models import sessions_table
 
         catalog = _mock_catalog()
@@ -6975,7 +7060,7 @@ class TestPluginCrashSessionPersistence:
         )
         state = _empty_state()
 
-        valid_call = _make_llm_response(
+        valid_call = _make_raw_llm_response(
             tool_calls=[
                 {
                     "id": "c1",
@@ -6990,16 +7075,48 @@ class TestPluginCrashSessionPersistence:
             ],
         )
 
+        # The turn audit can write the same timestamp. Observe only the breadcrumb's own UPDATE.
+        breadcrumb_updates: list[tuple[datetime, int]] = []
+        original_breadcrumb = _RepositorySessionMutations.record_plugin_crash_breadcrumb
+
+        def capture_update(
+            _conn: object, cursor: DBAPICursor, _statement: str, _parameters: object, context: DefaultExecutionContext, _many: bool
+        ) -> None:
+            if context.compiled is None:
+                return
+            statement = context.compiled.statement
+            if isinstance(statement, Update) and statement.table is sessions_table:
+                breadcrumb_updates.append((context.compiled_parameters[0]["updated_at"], cursor.rowcount))
+
+        def record_breadcrumb(session: _RepositorySessionMutations) -> None:
+            event.listen(self.engine, "after_cursor_execute", capture_update)
+            try:
+                original_breadcrumb(session)
+            finally:
+                event.remove(self.engine, "after_cursor_execute", capture_update)
+
         with (
-            patch.object(service._provider_gateway, "_call_llm", new_callable=AsyncMock) as mock_llm,
+            patch("litellm.acompletion", new_callable=AsyncMock) as mock_llm,
             patch(
                 "elspeth.web.composer.tool_batch.execute_tool",
                 side_effect=ValueError("plugin bug: /etc/secrets/bootstrap.key is bad"),
-            ),
+            ) as dispatch,
+            patch.object(
+                _RepositorySessionMutations,
+                "record_plugin_crash_breadcrumb",
+                autospec=True,
+                side_effect=record_breadcrumb,
+            ) as breadcrumb,
+            require_mock_calls(dispatch, breadcrumb),
+            self._capture_audit_stamps(),
         ):
             mock_llm.return_value = valid_call
             with pytest.raises(ComposerPluginCrashError) as exc_info:
                 await service.compose("Setup", [], state, session_id=self.session_id)
+        breadcrumb.assert_called_once()
+        assert len(breadcrumb_updates) == 1, "record_plugin_crash_breadcrumb must execute exactly one sessions UPDATE"
+        breadcrumb_stamp, rowcount = breadcrumb_updates[0]
+        assert rowcount == 1, "record_plugin_crash_breadcrumb must update exactly one session"
         # The underlying plugin exception is preserved on the wrapper.
         assert isinstance(exc_info.value.original_exc, ValueError)
         assert "plugin bug" in str(exc_info.value.original_exc)
@@ -7013,9 +7130,11 @@ class TestPluginCrashSessionPersistence:
         row_updated_at = row.updated_at
         if row_updated_at.tzinfo is None:
             seed_for_compare = self.seeded_at.replace(tzinfo=None)
+            breadcrumb_stamp = breadcrumb_stamp.replace(tzinfo=None)
         else:
             seed_for_compare = self.seeded_at
         assert row_updated_at > seed_for_compare, "crash path must bump updated_at as audit breadcrumb"
+        assert row_updated_at == breadcrumb_stamp, "updated_at must equal the stamp bound by record_plugin_crash_breadcrumb"
 
         # Assertion 2: NO column holds the exception message. Stringify
         # the entire row and verify secret fragments / class hints are
@@ -7065,7 +7184,7 @@ class TestPluginCrashSessionPersistence:
         )
         state = _empty_state()
 
-        valid_call = _make_llm_response(
+        valid_call = _make_raw_llm_response(
             tool_calls=[
                 {
                     "id": "c1",
@@ -7080,21 +7199,11 @@ class TestPluginCrashSessionPersistence:
             ],
         )
 
-        def fail_tool(*_args: Any, **_kwargs: Any) -> None:
-            mutation.side_effect = OperationalError("UPDATE sessions", {}, Exception("db unavailable"))
-            raise ValueError("original plugin bug")
-
         with (
-            patch.object(service._provider_gateway, "_call_llm", new_callable=AsyncMock) as mock_llm,
-            patch(
-                "elspeth.web.composer.tool_batch.execute_tool",
-                side_effect=fail_tool,
+            patch("litellm.acompletion", new_callable=AsyncMock) as mock_llm,
+            self._fail_crash_breadcrumb(
+                ValueError("original plugin bug"), OperationalError("UPDATE sessions", {}, Exception("db unavailable"))
             ),
-            patch.object(
-                sessions_service.session_operation_authority,
-                "mutate",
-                wraps=sessions_service.session_operation_authority.mutate,
-            ) as mutation,
             capture_logs() as cap_logs,
         ):
             mock_llm.return_value = valid_call
@@ -7157,7 +7266,7 @@ class TestPluginCrashSessionPersistence:
         )
         state = _empty_state()
 
-        valid_call = _make_llm_response(
+        valid_call = _make_raw_llm_response(
             tool_calls=[
                 {
                     "id": "c1",
@@ -7173,11 +7282,12 @@ class TestPluginCrashSessionPersistence:
         )
 
         with (
-            patch.object(service._provider_gateway, "_call_llm", new_callable=AsyncMock) as mock_llm,
+            patch("litellm.acompletion", new_callable=AsyncMock) as mock_llm,
             patch(
                 "elspeth.web.composer.tool_batch.execute_tool",
                 side_effect=ValueError("plugin bug"),
-            ),
+            ) as dispatch,
+            require_mock_calls(dispatch),
             capture_logs() as cap_logs,
         ):
             mock_llm.return_value = valid_call
@@ -7230,7 +7340,7 @@ class TestPluginCrashSessionPersistence:
         )
         state = _empty_state()
 
-        valid_call = _make_llm_response(
+        valid_call = _make_raw_llm_response(
             tool_calls=[
                 {
                     "id": "c1",
@@ -7245,17 +7355,10 @@ class TestPluginCrashSessionPersistence:
             ],
         )
 
+        failure = AttributeError("sessions_table has no attribute 'c'")
         with (
-            patch.object(service._provider_gateway, "_call_llm", new_callable=AsyncMock) as mock_llm,
-            patch(
-                "elspeth.web.composer.tool_batch.execute_tool",
-                side_effect=ValueError("original plugin bug"),
-            ),
-            patch.object(
-                sessions_service.session_operation_authority,
-                "mutate",
-                side_effect=AttributeError("sessions_table has no attribute 'c'"),
-            ),
+            patch("litellm.acompletion", new_callable=AsyncMock) as mock_llm,
+            self._fail_crash_breadcrumb(ValueError("original plugin bug"), failure),
             capture_logs() as cap_logs,
         ):
             mock_llm.return_value = valid_call
@@ -7265,6 +7368,7 @@ class TestPluginCrashSessionPersistence:
             with pytest.raises(AttributeError) as exc_info:
                 await service.compose("Setup", [], state, session_id=self.session_id)
 
+        assert exc_info.value is failure
         assert "sessions_table" in str(exc_info.value)
 
         # No slog event — the catch did not fire, so the structured-logging
@@ -7307,15 +7411,14 @@ class TestPluginCrashSessionPersistence:
         event_loop_thread = threading.current_thread()
         persist_thread: threading.Thread | None = None
 
-        authority = sessions_service.session_operation_authority
-        original_mutate = authority.mutate
+        original_write = _RepositorySessionMutations.record_plugin_crash_breadcrumb
 
-        def capture_thread(context: Any, mutation: Any) -> Any:
+        def capture_thread(session: _RepositorySessionMutations) -> None:
             nonlocal persist_thread
             persist_thread = threading.current_thread()
-            return original_mutate(context, mutation)
+            original_write(session)
 
-        valid_call = _make_llm_response(
+        valid_call = _make_raw_llm_response(
             tool_calls=[
                 {
                     "id": "c1",
@@ -7331,12 +7434,15 @@ class TestPluginCrashSessionPersistence:
         )
 
         with (
-            patch.object(service._provider_gateway, "_call_llm", new_callable=AsyncMock) as mock_llm,
+            patch("litellm.acompletion", new_callable=AsyncMock) as mock_llm,
             patch(
                 "elspeth.web.composer.tool_batch.execute_tool",
                 side_effect=ValueError("plugin bug"),
-            ),
-            patch.object(authority, "mutate", side_effect=capture_thread),
+            ) as dispatch,
+            patch.object(
+                _RepositorySessionMutations, "record_plugin_crash_breadcrumb", autospec=True, side_effect=capture_thread
+            ) as breadcrumb,
+            require_mock_calls(dispatch, breadcrumb),
         ):
             mock_llm.return_value = valid_call
             with pytest.raises(ComposerPluginCrashError):
@@ -7434,10 +7540,10 @@ class TestPluginCrashSessionPersistence:
         longer holds the session fence, and the crash arm treats that like
         any other audit-path failure -- logged as
         ``composer_crash_persistence_failed`` with the fence-loss class,
-        the original plugin crash still propagating, and NO ``updated_at``
-        bump (nothing falls back to a raw-engine UPDATE).
+        and the original plugin crash still propagates. The crash arm adds
+        no ``updated_at`` bump beyond the turn audit's (no raw-engine UPDATE).
 
-        The loss is raised by the authority's ``mutate`` rather than by
+        The loss is raised inside the breadcrumb writer rather than by
         releasing a real lease mid-turn: the crashed tool's turn audit is
         persisted under the same fence BEFORE the crash arm runs, so a
         fence released inside the tool call is observed there first and
@@ -7460,9 +7566,8 @@ class TestPluginCrashSessionPersistence:
             session_engine=self.engine,
         )
         state = _empty_state()
-        authority = sessions_service.session_operation_authority
 
-        valid_call = _make_llm_response(
+        valid_call = _make_raw_llm_response(
             tool_calls=[
                 {
                     "id": "c1",
@@ -7477,14 +7582,10 @@ class TestPluginCrashSessionPersistence:
             ],
         )
 
-        def fail_tool(*_args: Any, **_kwargs: Any) -> None:
-            mutation.side_effect = SessionOperationFenceLost(FenceLossReason.LEASE_EXPIRED)
-            raise ValueError("plugin bug")
-
         with (
-            patch.object(service._provider_gateway, "_call_llm", new_callable=AsyncMock) as mock_llm,
-            patch("elspeth.web.composer.tool_batch.execute_tool", side_effect=fail_tool),
-            patch.object(authority, "mutate", wraps=authority.mutate) as mutation,
+            patch("litellm.acompletion", new_callable=AsyncMock) as mock_llm,
+            self._fail_crash_breadcrumb(ValueError("plugin bug"), SessionOperationFenceLost(FenceLossReason.LEASE_EXPIRED)),
+            self._capture_audit_stamps() as audit_stamps,
             capture_logs() as cap_logs,
         ):
             mock_llm.return_value = valid_call
@@ -7500,8 +7601,10 @@ class TestPluginCrashSessionPersistence:
         with self.engine.begin() as conn:
             row = conn.execute(sessions_table.select().where(sessions_table.c.id == self.session_id)).one()
         row_updated_at = row.updated_at
-        seeded = self.seeded_at.replace(tzinfo=None) if row_updated_at.tzinfo is None else self.seeded_at
-        assert row_updated_at == seeded, "a lost fence must not bump updated_at"
+        last_audit = audit_stamps[-1]
+        if row_updated_at.tzinfo is None:
+            last_audit = last_audit.replace(tzinfo=None)
+        assert row_updated_at == last_audit, "a lost fence must not bump updated_at"
 
 
 class TestToolExecutionThreadOffloading:
@@ -7611,6 +7714,7 @@ class TestToolExecutionThreadOffloading:
             _catalog: Any,
             **kwargs: Any,
         ) -> ToolResult:
+            admit_stand_in(kwargs["admission"])
             tool_started.set()
             release_observed.append(tool_released.wait(timeout=10.0))
             return ToolResult(
@@ -7701,6 +7805,7 @@ class TestToolArgumentError:
         Landscape see.
         """
         exc = ToolArgumentError(
+            code="semantic_rule",
             argument="content",
             expected="a string",
             actual_type="int",
@@ -7715,6 +7820,7 @@ class TestToolArgumentError:
         """Arbitrary caller strings must not survive on the exception object."""
         canary = "TOOL_ARGUMENT_CANARY_sk_live_7eQ9_path_etc_shadow"
         exc = ToolArgumentError(
+            code="semantic_rule",
             argument=f"field_{canary}",
             expected=f"the secret at /srv/{canary}",
             actual_type=f"ValueError: rejected {canary}",
@@ -7735,6 +7841,7 @@ class TestToolArgumentError:
     def test_args_cannot_be_reassigned_after_construction(self) -> None:
         """The trusted BaseException wire payload must be immutable."""
         exc = ToolArgumentError(
+            code="semantic_rule",
             argument="content",
             expected="a string",
             actual_type="int",
@@ -7766,6 +7873,7 @@ class TestToolArgumentError:
     def test_composer_mcp_schema_labels_preserve_safe_diagnostics(self, argument: str, expected: str) -> None:
         """MCP's operator-owned schema labels remain actionable."""
         exc = ToolArgumentError(
+            code="semantic_rule",
             argument=argument,
             expected=expected,
             actual_type="invalid_session_id" if argument == "session_id" else "dict",
@@ -7781,25 +7889,25 @@ class TestToolArgumentError:
         sneak a raw LLM-supplied value into the message. A positional
         ``ToolArgumentError(f"bad: {user_input!r}")`` would defeat
         that. Making the constructor keyword-only forces every call
-        site through the three-field safe channel.
+        site through the structured fields.
         """
         with pytest.raises(TypeError):
-            cast(Any, ToolArgumentError)("content must be a string, got int")
+            cast(Any, ToolArgumentError)("content must be a string, got int", code="semantic_rule")
 
     def test_empty_argument_rejected(self) -> None:
         """Blank ``argument`` produces a nonsensical audit record and must be rejected."""
         with pytest.raises(ValueError, match="argument must be a non-empty"):
-            ToolArgumentError(argument="", expected="a string", actual_type="int")
+            ToolArgumentError(argument="", expected="a string", actual_type="int", code="semantic_rule")
 
     def test_empty_expected_rejected(self) -> None:
         """Blank ``expected`` produces a nonsensical audit record and must be rejected."""
         with pytest.raises(ValueError, match="expected must be a non-empty"):
-            ToolArgumentError(argument="content", expected="", actual_type="int")
+            ToolArgumentError(argument="content", expected="", actual_type="int", code="semantic_rule")
 
     def test_empty_actual_type_rejected(self) -> None:
         """Blank ``actual_type`` produces a nonsensical audit record and must be rejected."""
         with pytest.raises(ValueError, match="actual_type must be a non-empty"):
-            ToolArgumentError(argument="content", expected="a string", actual_type="")
+            ToolArgumentError(argument="content", expected="a string", actual_type="", code="semantic_rule")
 
     def test_declared_fields_frozen_after_construction(self) -> None:
         """Declared fields must not be mutable after construction.
@@ -7811,6 +7919,7 @@ class TestToolArgumentError:
         consumers see.
         """
         exc = ToolArgumentError(
+            code="semantic_rule",
             argument="content",
             expected="a string",
             actual_type="int",
@@ -7825,6 +7934,7 @@ class TestToolArgumentError:
     def test_runtime_exception_dunders_remain_writable(self) -> None:
         """Runtime-required cause/context/traceback slots remain writable."""
         exc = ToolArgumentError(
+            code="semantic_rule",
             argument="content",
             expected="a string",
             actual_type="int",
@@ -7845,6 +7955,7 @@ class TestToolArgumentError:
 
         canary = "TOOL_ARGUMENT_ATTR_CANARY_sk_live_2Ks5_/etc/shadow"
         exc = ToolArgumentError(
+            code="semantic_rule",
             argument="content",
             expected="a string",
             actual_type="int",
@@ -7869,6 +7980,7 @@ class TestToolArgumentError:
 
         canary = "TOOL_ARGUMENT_REFLECTION_CANARY_sk_live_7Lq4_/root/.ssh/id_ed25519"
         exc = ToolArgumentError(
+            code="semantic_rule",
             argument="content",
             expected="a string",
             actual_type="int",
@@ -7901,7 +8013,7 @@ class TestToolArgumentError:
         assert exc.argument == "content"
         assert exc.expected == "a string"
         assert exc.actual_type == "int"
-        assert exc.code is None
+        assert exc.code == "semantic_rule"
         assert exc.safe_message == "'content' must be a string, got int"
         assert exc.args == ("'content' must be a string, got int",)
 
@@ -7911,6 +8023,7 @@ class TestToolArgumentError:
 
         canary = "TOOL_ARGUMENT_PRIVATE_CANARY_sk_live_8Qw2_/srv/operator.key"
         exc = ToolArgumentError(
+            code="semantic_rule",
             argument="content",
             expected="a string",
             actual_type="int",
@@ -7944,6 +8057,7 @@ class TestToolArgumentError:
         from elspeth.web.composer.tool_error_payloads import arg_error_payload
 
         exc = ToolArgumentError(
+            code="semantic_rule",
             argument="content",
             expected="a string",
             actual_type="int",
@@ -7959,7 +8073,7 @@ class TestToolArgumentError:
         assert exc.argument == "tool argument"
         assert exc.expected == "a valid value"
         assert exc.actual_type == "invalid value"
-        assert exc.code is None
+        assert exc.code == "semantic_rule"
         assert exc.args == ("'tool argument' must be a valid value, got invalid value",)
         assert arg_error_payload(exc, "set_metadata")["error"].endswith(exc.safe_message)
 
@@ -7971,7 +8085,7 @@ class TestToolArgumentError:
             argument="pipeline",
             expected="a mapping",
             actual_type="str",
-            code="SCHEMA_VALIDATION",
+            code="schema_validation",
             category=ToolArgumentErrorCategory.SCHEMA_SHAPE,
         )
         if replacement is None:
@@ -7980,7 +8094,9 @@ class TestToolArgumentError:
             BaseException.__setattr__(exc, "_safe_code", replacement)
         # Display rendering remains safe even when classification must abort.
         assert "CODE_CORRUPTION_CANARY" not in str(exc)
-        assert "CODE_CORRUPTION_CANARY" not in str(arg_error_payload(exc, "set_pipeline"))
+        with pytest.raises(FrameworkBugError, match="classification code") as projection:
+            arg_error_payload(exc, "set_pipeline")
+        assert "CODE_CORRUPTION_CANARY" not in str(projection.value)
         with pytest.raises(FrameworkBugError, match="classification code") as caught:
             _ = exc.code
         assert "CODE_CORRUPTION_CANARY" not in str(caught.value)
@@ -8002,6 +8118,7 @@ class TestToolArgumentError:
     def test_mutation_argument_producer_labels_remain_actionable(self, argument: str, model_name: str) -> None:
         """Every existing mutation validator label survives the closed projection."""
         exc = ToolArgumentError(
+            code="semantic_rule",
             argument=argument,
             expected=f"object conforming to {model_name}",
             actual_type="ValidationError",
@@ -8020,6 +8137,7 @@ class TestToolArgumentError:
         tracemalloc.start()
         try:
             exc = ToolArgumentError(
+                code="semantic_rule",
                 argument="content",
                 expected=oversized,
                 actual_type=oversized,
@@ -8080,6 +8198,7 @@ class TestToolArgumentError:
                 raise original
             except ValueError as exc:
                 raise ToolArgumentError(
+                    code="semantic_rule",
                     argument="content",
                     expected="a string",
                     actual_type="int",
@@ -8152,7 +8271,7 @@ class TestToolArgumentErrorAcrossThreadBoundary:
         )
         state = _empty_state()
 
-        bad_call = _make_llm_response(
+        bad_call = _make_raw_llm_response(
             tool_calls=[
                 {
                     "id": "call_bad",
@@ -8165,14 +8284,12 @@ class TestToolArgumentErrorAcrossThreadBoundary:
                 }
             ],
         )
-        text = _make_llm_response(content="Fixed.")
+        text = _make_raw_llm_response(content="Fixed.")
 
-        with patch.object(service._provider_gateway, "_call_llm", new_callable=AsyncMock) as mock_llm:
-            script = _ReconciliationLLMScript(bad_call, text)
-            mock_llm.side_effect = script.respond
+        with patch("litellm.acompletion", side_effect=(bad_call, text)) as mock_llm:
             result = await service.compose("Set up the pipeline.", [], state, session_id=self.session_id)
 
-        _assert_reconciliation_turn(mock_llm, script)
+        prompts = _assert_reconciliation_turn(mock_llm, bad_call)
 
         assert result.state == state
         assert result.runtime_preflight is None
@@ -8184,35 +8301,18 @@ class TestToolArgumentErrorAcrossThreadBoundary:
         assert invocation.error_category is ToolArgumentErrorCategory.SCHEMA_SHAPE
         _assert_checkpoint_reply(result, "Fixed.", count=0)
         assert "pipeline is still empty" not in result.message
-        second_call_messages = script.prompts[1]
+        second_call_messages = prompts[1]
         tool_messages = [m for m in second_call_messages if m.get("role") == "tool"]
         assert len(tool_messages) == 1
         error_content = json.loads(tool_messages[0]["content"])
-        # The safe schema message names the argument-bundle/model, excluding
-        # the received value and the legacy type-guard wording.
-        assert "create_blob arguments" in error_content["error"]
-        assert "CreateBlobArgumentsModel" in error_content["error"]
+        _assert_schema_feedback(result, tool_messages[0], "create_blob", ("content",), invalid_type=True)
+        assert "42" not in tool_messages[0]["content"]
         # The legacy raw type-guard wording must not survive into the LLM echo.
         assert "got int" not in error_content["error"]
 
     @pytest.mark.asyncio
     async def test_real_set_source_from_blob_options_guard_feeds_error_to_llm(self) -> None:
-        """Tier-3 non-dict ``options`` routes through ARG_ERROR (Task 13 / Wave 2).
-
-        Post-promotion (Task 13) ``set_source_from_blob`` validates via
-        :class:`SetSourceFromBlobArgumentsModel` BEFORE any blob lookup.
-        Pydantic rejects ``options: str`` and the handler re-raises
-        :class:`pydantic.ValidationError` as :class:`ToolArgumentError`
-        (pattern at ``tools.py:2320-2327``, rev-2 BLOCKER_A).  The
-        LLM-facing payload is intentionally leak-safe: argument-bundle
-        name + Pydantic model name, not per-field detail.
-
-        Memory: ``feedback_locked_in_buggy_expectations`` — the prior
-        assertion pinned the legacy in-handler isinstance message
-        ``"'options' must be an object, got str"``; the Pydantic
-        boundary now fires earlier and that message no longer reaches
-        the LLM.
-        """
+        """The schema gate reports the options path without echoing the rejected value."""
         catalog = _mock_catalog()
         settings = _make_settings(data_dir=self.data_dir)
         service = ComposerServiceImpl.for_trained_operator(
@@ -8238,7 +8338,7 @@ class TestToolArgumentErrorAcrossThreadBoundary:
             )
         blob_id = create_result.data["blob_id"]
 
-        bad_call = _make_llm_response(
+        bad_call = _make_raw_llm_response(
             tool_calls=[
                 {
                     "id": "call_bad",
@@ -8251,29 +8351,23 @@ class TestToolArgumentErrorAcrossThreadBoundary:
                 }
             ],
         )
-        text = _make_llm_response(content="Fixed.")
+        text = _make_raw_llm_response(content="Fixed.")
 
-        with patch.object(service._provider_gateway, "_call_llm", new_callable=AsyncMock) as mock_llm:
-            script = _ReconciliationLLMScript(bad_call, text)
-            mock_llm.side_effect = script.respond
+        with patch("litellm.acompletion", side_effect=(bad_call, text)) as mock_llm:
             result = await service.compose("Set up the pipeline.", [], state, session_id=self.session_id)
 
-        _assert_reconciliation_turn(mock_llm, script)
+        prompts = _assert_reconciliation_turn(mock_llm, bad_call)
 
         _assert_no_mutation_empty_state_blocker(
             result,
             tool_name="set_source_from_blob",
             expected_detail="ToolArgumentError",
         )
-        second_call_messages = script.prompts[1]
+        second_call_messages = prompts[1]
         tool_messages = [m for m in second_call_messages if m.get("role") == "tool"]
         assert len(tool_messages) == 1
         error_content = json.loads(tool_messages[0]["content"])
-        # New (post-promotion) LLM-facing message names the argument-bundle
-        # and the Pydantic model — no leak of the raw offending value or
-        # its type (which the legacy handler echoed as "got str").
-        assert "set_source_from_blob arguments" in error_content["error"]
-        assert "SetSourceFromBlobArgumentsModel" in error_content["error"]
+        _assert_schema_feedback(result, tool_messages[0], "set_source_from_blob", ("options",), invalid_type=True)
         assert "got str" not in error_content["error"]
         assert "column=text" not in error_content["error"]
 
@@ -9223,22 +9317,24 @@ class TestEmptyStateFinalizePassthrough:
         canon = canonical_json(result_payload)
         h = stable_hash(result_payload)
         t = datetime(2026, 5, 14, 21, 29, 5, tzinfo=UTC)
-        return ComposerToolInvocation(
-            tool_call_id="call_proposal",
-            tool_name=tool_name,
-            arguments_canonical=b"{}",
-            arguments_hash="0" * 64,
-            result_canonical=canon,
-            result_hash=h,
-            status=ComposerToolStatus.SUCCESS,
-            error_class=None,
-            error_message=None,
-            version_before=version,
-            version_after=version,
-            started_at=t,
-            finished_at=t,
-            latency_ms=1,
-            actor="test",
+        return admitted(
+            ComposerToolInvocation(
+                tool_call_id="call_proposal",
+                tool_name=tool_name,
+                arguments_canonical=b"{}",
+                arguments_hash="0" * 64,
+                result_canonical=canon,
+                result_hash=h,
+                status=ComposerToolStatus.SUCCESS,
+                error_class=None,
+                error_message=None,
+                version_before=version,
+                version_after=version,
+                started_at=t,
+                finished_at=t,
+                latency_ms=1,
+                actor="test",
+            )
         )
 
     def test_last_mutation_was_pending_proposal_true_for_approval_required_payload(self) -> None:
@@ -9262,22 +9358,24 @@ class TestEmptyStateFinalizePassthrough:
         from elspeth.web.composer.no_tool_policy import last_mutation_was_pending_proposal as _last_mutation_was_pending_proposal
 
         proposal = self._proposal_invocation()
-        discovery = ComposerToolInvocation(
-            tool_call_id="call_discovery",
-            tool_name="get_plugin_schema",
-            arguments_canonical=b"{}",
-            arguments_hash="0" * 64,
-            result_canonical=b'{"success": true}',
-            result_hash="1" * 64,
-            status=ComposerToolStatus.SUCCESS,
-            error_class=None,
-            error_message=None,
-            version_before=1,
-            version_after=1,
-            started_at=datetime(2026, 5, 14, 21, 29, 5, tzinfo=UTC),
-            finished_at=datetime(2026, 5, 14, 21, 29, 5, tzinfo=UTC),
-            latency_ms=1,
-            actor="test",
+        discovery = admitted(
+            ComposerToolInvocation(
+                tool_call_id="call_discovery",
+                tool_name="get_plugin_schema",
+                arguments_canonical=b"{}",
+                arguments_hash="0" * 64,
+                result_canonical=b'{"success": true}',
+                result_hash="1" * 64,
+                status=ComposerToolStatus.SUCCESS,
+                error_class=None,
+                error_message=None,
+                version_before=1,
+                version_after=1,
+                started_at=datetime(2026, 5, 14, 21, 29, 5, tzinfo=UTC),
+                finished_at=datetime(2026, 5, 14, 21, 29, 5, tzinfo=UTC),
+                latency_ms=1,
+                actor="test",
+            )
         )
         assert _last_mutation_was_pending_proposal((proposal, discovery)) is True
 
@@ -9317,22 +9415,24 @@ class TestEmptyStateFinalizePassthrough:
         from elspeth.contracts.composer_audit import ComposerToolInvocation, ComposerToolStatus
         from elspeth.web.composer.no_tool_policy import last_mutation_was_pending_proposal as _last_mutation_was_pending_proposal
 
-        create_blob_inv = ComposerToolInvocation(
-            tool_call_id="call_blob",
-            tool_name="create_blob",
-            arguments_canonical=b"{}",
-            arguments_hash="0" * 64,
-            result_canonical=b'{"success": true, "data": {"blob_id": "abc"}}',
-            result_hash="2" * 64,
-            status=ComposerToolStatus.SUCCESS,
-            error_class=None,
-            error_message=None,
-            version_before=1,
-            version_after=1,
-            started_at=datetime(2026, 5, 14, 21, 29, 5, tzinfo=UTC),
-            finished_at=datetime(2026, 5, 14, 21, 29, 5, tzinfo=UTC),
-            latency_ms=1,
-            actor="test",
+        create_blob_inv = admitted(
+            ComposerToolInvocation(
+                tool_call_id="call_blob",
+                tool_name="create_blob",
+                arguments_canonical=b"{}",
+                arguments_hash="0" * 64,
+                result_canonical=b'{"success": true, "data": {"blob_id": "abc"}}',
+                result_hash="2" * 64,
+                status=ComposerToolStatus.SUCCESS,
+                error_class=None,
+                error_message=None,
+                version_before=1,
+                version_after=1,
+                started_at=datetime(2026, 5, 14, 21, 29, 5, tzinfo=UTC),
+                finished_at=datetime(2026, 5, 14, 21, 29, 5, tzinfo=UTC),
+                latency_ms=1,
+                actor="test",
+            )
         )
         assert _last_mutation_was_pending_proposal((create_blob_inv,)) is False
 
@@ -9840,7 +9940,7 @@ class TestAttemptProofRepair:
         )
         assert type(absent) is ProofNotApplicable
         state = self._state_with_blocking_csv(schema={"mode": "observed"})
-        messages: list[dict[str, Any]] = []
+        messages: list[ComposerMessage] = []
         outcome = self.service._completion._attempt_proof_repair(
             proof=self._evaluated_proof(state),
             llm_messages=messages,
@@ -9864,7 +9964,7 @@ class TestAttemptProofRepair:
     def test_returns_blocked_when_budget_exhausted(self) -> None:
 
         state = self._state_with_blocking_csv()
-        messages: list[dict[str, Any]] = []
+        messages: list[ComposerMessage] = []
         outcome = self.service._completion._attempt_proof_repair(
             proof=self._evaluated_proof(state),
             llm_messages=messages,
@@ -9876,7 +9976,7 @@ class TestAttemptProofRepair:
 
     def test_appends_repair_message_when_blocking(self) -> None:
         state = self._state_with_blocking_csv()
-        messages: list[dict[str, Any]] = []
+        messages: list[ComposerMessage] = []
         outcome = self.service._completion._attempt_proof_repair(
             proof=self._evaluated_proof(state),
             llm_messages=messages,
@@ -9886,19 +9986,20 @@ class TestAttemptProofRepair:
         assert outcome.blocking_diagnostics
         assert len(messages) == 1
         msg = messages[0]
-        assert msg["role"] == "user"
-        assert "csv_fixed_schema_omits_observed_columns" in msg["content"]
-        assert "Suggested repair" in msg["content"]
-        assert "preview_pipeline" in msg["content"]
-        assert "Re-check the user's active request" in msg["content"]
-        assert "If the user's active request authorizes changes" in msg["content"]
-        assert "answer that request without changing the pipeline" in msg["content"]
+        assert isinstance(msg, UserMessage)
+        assert msg.role == "user"
+        assert "csv_fixed_schema_omits_observed_columns" in msg.content
+        assert "Suggested repair" in msg.content
+        assert "preview_pipeline" in msg.content
+        assert "Re-check the user's active request" in msg.content
+        assert "If the user's active request authorizes changes" in msg.content
+        assert "answer that request without changing the pipeline" in msg.content
 
     def test_duplicate_header_repair_payload_withholds_raw_header_values(self) -> None:
         sentinel = "ELSPETH_DUPLICATE_HEADER_SENTINEL_7F3A"
         self._replace_blob_content((f"order_id,{sentinel},{sentinel},price\nO-1,Alice,Smith,49.95\n").encode())
         state = self._state_with_blocking_csv(schema={"mode": "observed"})
-        messages: list[dict[str, Any]] = []
+        messages: list[ComposerMessage] = []
 
         outcome = self.service._completion._attempt_proof_repair(
             proof=self._evaluated_proof(state),
@@ -9908,7 +10009,8 @@ class TestAttemptProofRepair:
 
         assert outcome.action == "repair_injected"
         assert any(d["code"] == "csv_duplicate_headers" for d in outcome.blocking_diagnostics)
-        provider_payload = messages[0]["content"]
+        assert isinstance(messages[0], UserMessage)
+        provider_payload = messages[0].content
         durable_diagnostics = repr(outcome.blocking_diagnostics)
         assert sentinel not in provider_payload
         assert sentinel not in durable_diagnostics
@@ -9938,7 +10040,7 @@ class TestAttemptProofRepair:
         )
         monkeypatch.setattr(generation_module, "inspect_csv_source_content", lambda **_kwargs: raw_facts)
         state = self._state_with_blocking_csv(schema={"mode": "observed"})
-        messages: list[dict[str, Any]] = []
+        messages: list[ComposerMessage] = []
 
         outcome = self.service._completion._attempt_proof_repair(
             proof=self._evaluated_proof(state),
@@ -9950,7 +10052,7 @@ class TestAttemptProofRepair:
         serialized_provider_content = json.dumps(
             {
                 "blocking_diagnostic": deep_thaw(duplicate),
-                "provider_message": messages[0],
+                "provider_message": lower_for_provider(messages).messages[0],
             },
             sort_keys=True,
         )
@@ -9960,12 +10062,13 @@ class TestAttemptProofRepair:
         assert duplicate["evidence_locator"]["duplicate_header_column_count"] == 2
         assert tuple(duplicate["evidence_locator"]["duplicate_header_positions"]) == (2, 3)
         assert duplicate["evidence_locator"]["header_values_redacted"] is True
-        assert "re-upload" in messages[0]["content"]
-        assert "field_mapping" not in messages[0]["content"]
+        assert isinstance(messages[0], UserMessage)
+        assert "re-upload" in messages[0].content
+        assert "field_mapping" not in messages[0].content
 
     def test_second_repair_preserves_request_authority(self) -> None:
         state = self._state_with_blocking_csv()
-        messages: list[dict[str, Any]] = []
+        messages: list[ComposerMessage] = []
         # Simulate one already-used repair turn
         outcome = self.service._completion._attempt_proof_repair(
             proof=self._evaluated_proof(state),
@@ -9973,8 +10076,9 @@ class TestAttemptProofRepair:
             repair_turns_used=1,
         )
         assert outcome.action == "repair_injected"
-        assert "If the user's active request authorizes changes" in messages[0]["content"]
-        assert "answer that request without changing the pipeline" in messages[0]["content"]
+        assert isinstance(messages[0], UserMessage)
+        assert "If the user's active request authorizes changes" in messages[0].content
+        assert "answer that request without changing the pipeline" in messages[0].content
 
     def test_repair_does_not_catch_plugin_exceptions(self) -> None:
         """Plugin exceptions must propagate — the repair gate only handles configs.
@@ -10015,7 +10119,7 @@ class TestAttemptProofRepair:
             }
             for i in range(5)
         ]
-        messages: list[dict[str, Any]] = []
+        messages: list[ComposerMessage] = []
         outcome = self.service._completion._attempt_proof_repair(
             proof=ProofEvaluated(tuple(fake_blockers)),
             llm_messages=messages,
@@ -10023,7 +10127,8 @@ class TestAttemptProofRepair:
         )
         assert outcome.action == "repair_injected"
         assert len(messages) == 1
-        body = messages[0]["content"]
+        assert isinstance(messages[0], UserMessage)
+        body = messages[0].content
         # First three blockers rendered.
         assert "fake_blocker_0" in body
         assert "fake_blocker_1" in body

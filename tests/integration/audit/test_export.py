@@ -469,6 +469,8 @@ class TestSignedExportDeterminism:
             db_path = tmp_path / f"audit_{i}.db"
 
             config = {
+                # Each Landscape database owns its own managed payload directory.
+                "payload_store": {"backend": "filesystem", "base_path": str(tmp_path / f"payloads_{i}")},
                 "sources": {
                     "primary": {
                         "plugin": "csv",

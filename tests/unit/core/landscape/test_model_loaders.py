@@ -59,7 +59,8 @@ from elspeth.contracts.enums import (
 )
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.identity import LineageFrame, path_branch_name, path_fork_group_id
-from elspeth.core.landscape.execution.node_states import NodeStateRepository
+from elspeth.contracts.rate_limit import NO_RATE_LIMIT_REGISTRY
+from elspeth.core.landscape.execution import node_states
 from elspeth.core.landscape.model_loaders import (
     ArtifactLoader,
     BatchLoader,
@@ -109,6 +110,7 @@ class TestRunLoader:
             "started_at": NOW,
             "config_hash": "abc123",
             "settings_json": "{}",
+            "rate_limit_policy_json": NO_RATE_LIMIT_REGISTRY.to_json(),
             "canonical_version": "v2",
             "status": "running",
             "run_mode": "live",
@@ -130,6 +132,22 @@ class TestRunLoader:
         }
         defaults.update(overrides)
         return _make_sa_row(**defaults)
+
+    @pytest.mark.parametrize(
+        "bad",
+        [
+            None,
+            "{",
+            "null",
+            "{}",
+            "[]",
+            '{"version":1,"enabled":false}',
+            NO_RATE_LIMIT_REGISTRY.to_json().replace('"version":1', '"version":true'),
+        ],
+    )
+    def test_corrupt_rate_limit_policy_is_rejected(self, bad: object) -> None:
+        with pytest.raises(AuditIntegrityError, match="rate_limit_policy_json"):
+            RunLoader().load(self._make_run_row(rate_limit_policy_json=bad))
 
     def test_valid_load_all_fields(self) -> None:
         sa_row = self._make_run_row(
@@ -584,6 +602,7 @@ class TestCallLoader:
             "source_call_id": None,
             "error_json": None,
             "latency_ms": None,
+            "limiter_wait_ms": None,
             "approved_prompt_artifact_hash": None,
             "prompt_tokens": None,
             "completion_tokens": None,
@@ -593,6 +612,11 @@ class TestCallLoader:
         }
         defaults.update(overrides)
         return _make_sa_row(**defaults)
+
+    @pytest.mark.parametrize("value", [-0.1, True, "1.0", float("nan"), float("inf")])
+    def test_invalid_limiter_wait_is_corrupt_evidence(self, value: object) -> None:
+        with pytest.raises(AuditIntegrityError, match="limiter_wait_ms"):
+            CallLoader().load(self._make_call_row(limiter_wait_ms=value))
 
     def test_valid_load_state_parented(self) -> None:
         sa_row = self._make_call_row(state_id="state-1", operation_id=None)
@@ -854,6 +878,7 @@ class TestNodeStateLoader:
             "node_id": "node-1",
             "step_index": 0,
             "attempt": 1,
+            "claim_first_attempt": 0,
             "status": "open",
             "sink_effect_id": None,
             "input_hash": "in123",
@@ -875,14 +900,33 @@ class TestNodeStateLoader:
         assert hasattr(audit_contracts, "validate_node_state_completion_fields")
 
         load_source = inspect.getsource(NodeStateLoader.load)
-        complete_source = inspect.getsource(NodeStateRepository.complete_node_state)
-        completion_writer_source = inspect.getsource(NodeStateRepository.complete_node_state_on)
+        prepare_source = inspect.getsource(node_states._StateCompletion.prepare)
+        assert "validate_node_state_persisted_fields(" in load_source
+        assert "validate_node_state_completion_fields(" in prepare_source
 
-        assert "validate_node_state_persisted_fields" in load_source
-        assert "self.complete_node_state_on(" in complete_source
-        assert "validate_node_state_completion_fields" in completion_writer_source
-        assert "mirror" not in complete_source.lower()
-        assert "mirror" not in completion_writer_source.lower()
+        # The membership-fenced writer and the caller-owned transaction prepare
+        # the same validated image before passing it to the checked update.
+        writers = (node_states.NodeStateRepository.complete_node_state, node_states.NodeStateRepository.complete_node_state_on)
+        writer_sources = tuple(inspect.getsource(writer) for writer in writers)
+        for source in writer_sources:
+            assert "completion = _StateCompletion.prepare(" in source
+            assert "self._complete_on(state_id, completion," in source
+        for source in (load_source, prepare_source, *writer_sources, inspect.getsource(node_states.NodeStateRepository._complete_on)):
+            assert "mirror" not in source.lower()
+            assert "NODE_STATE_LIFECYCLE_FIELD_CONSTRAINTS" not in source
+
+    def test_shared_completion_preparation_refuses_completed_state_without_output(self) -> None:
+        with pytest.raises(ValueError, match="COMPLETED node state requires output_data"):
+            node_states._StateCompletion.prepare(
+                NodeStateStatus.COMPLETED,
+                output_hash=None,
+                duration_ms=1.0,
+                error=None,
+                recorded_reason=None,
+                success_reason=None,
+                context_after=None,
+                serialized_metadata=None,
+            )
 
     # === OPEN variant ===
 
@@ -895,6 +939,7 @@ class TestNodeStateLoader:
         assert result.status == NodeStateStatus.OPEN
         assert result.state_id == "state-1"
         assert result.token_id == "tok-1"
+        assert (result.attempt, result.claim_first_attempt) == (1, 0)
         assert result.input_hash == "in123"
 
     def test_open_with_context_before(self) -> None:
@@ -1592,6 +1637,28 @@ class TestTokenOutcomeLoaderTwoAxis:
 
 class TestArtifactLoader:
     """Tests for ArtifactLoader.load()."""
+
+    def test_database_artifact_location_is_checked_on_read(self) -> None:
+        from elspeth.contracts.errors import AuditIntegrityError
+
+        row = _make_sa_row(
+            artifact_id="art-1",
+            run_id="run-1",
+            produced_by_state_id="state-1",
+            sink_effect_id=None,
+            sink_node_id="sink-1",
+            artifact_type="database",
+            path_or_uri="db://output@postgresql://role:prefix/SyntheticTailQ729@host/db",  # secret-scan: allow-this-line
+            content_hash="a" * 64,
+            size_bytes=1,
+            created_at=NOW,
+            idempotency_key=None,
+            publication_performed=True,
+            publication_evidence_kind="legacy_returned",
+        )
+        with pytest.raises(AuditIntegrityError) as caught:
+            ArtifactLoader().load(row)
+        assert "SyntheticTailQ729" not in str(caught.value)
 
     def test_valid_load(self) -> None:
         sa_row = _make_sa_row(

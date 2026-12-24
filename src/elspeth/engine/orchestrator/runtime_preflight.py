@@ -20,20 +20,20 @@ only on the parameters passed in.
 from __future__ import annotations
 
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from typing import TYPE_CHECKING, cast
 
 from elspeth.contracts import errors as contract_errors
 from elspeth.contracts.errors import GracefulShutdownError, OrchestrationInvariantError, PluginRetryableError
 from elspeth.core.operations import track_operation
-from elspeth.engine.admission import AdmissionPermit, admit_work
+from elspeth.engine.admission import AdmissionPermit, admit_work, caller_latch, confirm_user_stop
+from elspeth.engine.orchestrator.cleanup import plugin_node_scope
 from elspeth.engine.retry import RetryShutdownRequestedError
 
 if TYPE_CHECKING:
     from elspeth.contracts import TransformProtocol
     from elspeth.contracts.plugin_context import PluginContext
     from elspeth.core.landscape.factory import RecorderFactory
-    from elspeth.engine.orchestrator.types import PipelineConfig
     from elspeth.engine.retry import RetryManager
 
 
@@ -50,7 +50,7 @@ class _RuntimePreflightRetryMetadata:
 
     def __init__(self) -> None:
         self._attempt_count = 0
-        self._retry_errors: list[dict[str, object]] = []
+        self._retry_errors: list[dict[str, int | str]] = []
 
     def record_attempt(self) -> None:
         self._attempt_count += 1
@@ -58,7 +58,7 @@ class _RuntimePreflightRetryMetadata:
     def record_retry(self, attempt: int, error: BaseException) -> None:
         self._retry_errors.append({"attempt": attempt, "error_type": type(error).__name__})
 
-    def output_data(self) -> dict[str, object]:
+    def output_data(self) -> dict[str, int | list[dict[str, int | str]]]:
         return {
             "attempt_count": self._attempt_count,
             "retry_count": len(self._retry_errors),
@@ -74,33 +74,33 @@ def _invoke_runtime_preflight(permit: AdmissionPermit, transform: TransformProto
 def run_transform_runtime_preflights(
     factory: RecorderFactory,
     run_id: str,
-    config: PipelineConfig,
+    transforms: Sequence[TransformProtocol],
     ctx: PluginContext,
     *,
     retry_manager: RetryManager | None = None,
     shutdown_event: threading.Event | None = None,
-    check_coordination_latch: Callable[[], None] | None = None,
+    check_coordination_latch: Callable[[], None] | None,
 ) -> None:
     """Run transform-declared external readiness checks before source load."""
 
+    latch = caller_latch(check_coordination_latch)
+
     def check_admission() -> AdmissionPermit:
-        permit = admit_work(shutdown_event, check_coordination_latch=check_coordination_latch)
+        permit = admit_work(shutdown_event, check_coordination_latch=latch)
         if permit is None:
             raise GracefulShutdownError(rows_processed=0, run_id=run_id)
         return permit
 
     check_admission()
-    for transform in config.transforms:
+    for transform in transforms:
         if not transform.requires_runtime_preflight:
             continue
         check_admission()
         if transform.node_id is None:
             raise OrchestrationInvariantError(f"Transform {transform.name!r} requires runtime preflight before its node_id was assigned")
 
-        previous_node_id = ctx.node_id
         try:
-            ctx.node_id = transform.node_id
-            try:
+            with plugin_node_scope(ctx, transform.node_id):
                 retry_metadata = _RuntimePreflightRetryMetadata()
                 with track_operation(
                     recorder=factory.execution,
@@ -129,17 +129,15 @@ def run_transform_runtime_preflights(
                                 is_retryable=_runtime_preflight_is_retryable,
                                 on_retry=retry_metadata.record_retry,
                                 shutdown_event=shutdown_event,
+                                check_coordination_latch=latch,
                             )
                     finally:
                         handle.output_data = retry_metadata.output_data()
-            finally:
-                ctx.node_id = previous_node_id
         except RetryShutdownRequestedError as exc:
             # Close the audited operation and restore attribution before
             # translating the manager's own stop. Authority refusal takes
             # precedence, just as it does at ordinary admission boundaries.
-            if check_coordination_latch is not None:
-                check_coordination_latch()
+            confirm_user_stop(latch)
             raise GracefulShutdownError(rows_processed=0, run_id=run_id) from exc
         check_admission()
     check_admission()

@@ -9,9 +9,9 @@ import pytest
 
 from elspeth.contracts import NodeType, PendingOutcome, RoutingMode, TerminalOutcome, TerminalPath, TokenInfo
 from elspeth.contracts.plugin_context import PluginContext
+from elspeth.contracts.row_data import RowDataState
 from elspeth.contracts.schema_contract import PipelineRow
 from elspeth.contracts.sink_effects import SinkEffectRole, SinkEffectState
-from elspeth.core.landscape.row_data import RowDataState
 from elspeth.engine._error_hash import compute_error_hash
 from elspeth.engine.executors.sink import SinkExecutor
 from elspeth.engine.spans import SpanFactory
@@ -130,6 +130,7 @@ def test_required_csv_policy_at_real_primary_caller(setup: RecorderSetup, tmp_pa
                     pending_outcome=pending,
                     effect_mode="write",
                     join_group_id_by_token={token.token_id: None for token in tokens},
+                    error_hash_by_token={token.token_id: pending.error_hash for token in tokens},
                 )
             assert list(tmp_path.iterdir()) == []
             effects = setup.execution.sink_effects.get_effects_for_run(setup.run_id)
@@ -158,6 +159,7 @@ def test_required_csv_policy_at_real_primary_caller(setup: RecorderSetup, tmp_pa
             pending_outcome=pending,
             effect_mode="write",
             join_group_id_by_token={token.token_id: None for token in tokens},
+            error_hash_by_token={token.token_id: pending.error_hash for token in tokens},
         )
         assert counts.total == 0
         assert target.read_text() == "business_id,value\nsame,1\nsame,2\n"
@@ -183,6 +185,7 @@ def test_real_primary_default_discard_is_unchanged(setup: RecorderSetup, tmp_pat
         pending_outcome=PendingOutcome(outcome=TerminalOutcome.SUCCESS, path=TerminalPath.DEFAULT_FLOW),
         effect_mode="write",
         join_group_id_by_token={token.token_id: None for token in tokens},
+        error_hash_by_token={token.token_id: None for token in tokens},
     )
     assert counts.discard_mode == 1
     outcome = setup.data_flow.get_token_outcome(tokens[1].token_id)
@@ -219,6 +222,7 @@ def test_real_csv_linked_retention_keeps_partial_publication_and_source_identity
             failsink_effect_mode="write",
             failsink_edge_id=edge.edge_id,
             join_group_id_by_token={token.token_id: None for token in tokens},
+            error_hash_by_token={token.token_id: None for token in tokens},
         )
 
     if retention_encoding == "ascii":

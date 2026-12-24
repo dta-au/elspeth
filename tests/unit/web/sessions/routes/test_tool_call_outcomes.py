@@ -33,10 +33,12 @@ from elspeth.web.composer.audit_storage import redacted_tool_invocation_content_
 from elspeth.web.composer.tools.generation import explain_validation_code
 from elspeth.web.sessions.protocol import ChatMessageRecord
 from elspeth.web.sessions.routes._helpers import (
+    EarlierReleaseConversationError,
     _message_response,
     _tool_call_outcomes_by_call_id,
     _ToolCallOutcomeKind,
 )
+from tests.helpers.proposal_admission import admitted, stored_admission
 
 _NOW = datetime(2026, 8, 6, 12, 0, 0, tzinfo=UTC)
 _SESSION = uuid4()
@@ -106,9 +108,7 @@ class TestPrimaryWriterRows:
         assert outcomes["call-1"].applied_state_version is None
 
     def test_semantic_rejection_is_rejected(self) -> None:
-        # ComposerToolStatus.SUCCESS with ToolResult.success=False — the
-        # validation-refused mutation the LLM retries. Not applied, not a
-        # crash: its own honest label.
+        # Primary rows carry the refusal in the result, without an audit envelope.
         outcomes = _tool_call_outcomes_by_call_id(
             [_tool_row(tool_call_id="call-1", content=json.dumps({"success": False, "validation": {}}))],
             state_versions_by_id={},
@@ -160,7 +160,7 @@ def _produced_audit_envelope(*, version_before: int, version_after: int | None, 
         latency_ms=1,
         actor="compose_loop",
     )
-    return redacted_tool_invocation_content_and_envelope(invocation)[1]
+    return redacted_tool_invocation_content_and_envelope(admitted(invocation))[1]
 
 
 class TestProducerBuiltFallbackEnvelope:
@@ -228,15 +228,36 @@ class TestFallbackWriterRows:
     """
 
     def _envelope(self, **overrides: object) -> dict[str, object]:
+        status = overrides.pop("status", "success")
+        if status not in {"success", "cancelled", "plugin_crash"}:
+            raise AssertionError("unsupported fallback fixture status")
+        result = overrides.pop("result_canonical", json.dumps({"success": True}) if status == "success" else None)
+        assert result is None or isinstance(result, str)
         invocation: dict[str, object] = {
+            **(stored_admission("set_pipeline") if status == "success" else {"admission_reference": None}),
             "tool_call_id": "call-1",
             "tool_name": "set_pipeline",
-            "status": "success",
+            "status": status,
             "version_before": 1,
             "version_after": 1,
             "error_class": None,
-            "result_canonical": json.dumps({"success": True}),
+            "error_message": None,
+            "arguments_canonical": "{}",
+            "arguments_hash": hashlib.sha256(b"{}").hexdigest(),
+            "result_canonical": result,
+            "result_hash": hashlib.sha256(result.encode()).hexdigest() if result is not None else None,
+            "display_result_variant": "completed" if result is not None else "substitution",
+            "started_at": _NOW.isoformat(),
+            "finished_at": _NOW.isoformat(),
+            "latency_ms": 1,
+            "actor": "compose_loop",
+            "cache_hit": False,
+            "error_category": None,
+            "strict_sent": None,
+            "wire_conformant": None,
         }
+        if result is not None:
+            invocation["result_variant"] = "completed"
         invocation.update(overrides)
         return {"_kind": "audit", "invocation": invocation}
 
@@ -280,14 +301,14 @@ class TestFallbackWriterRows:
         outcomes = _tool_call_outcomes_by_call_id([row], state_versions_by_id={})
         assert outcomes["call-1"].outcome is _ToolCallOutcomeKind.CANCELLED
 
-    def test_rejected_mutation_via_content_success_false(self) -> None:
+    def test_earlier_release_success_envelope_with_refusal_is_not_projected(self) -> None:
         row = _tool_row(
             tool_call_id="call-1",
             content=json.dumps({"success": False}),
             tool_calls=[self._envelope(result_canonical=json.dumps({"success": False}))],
         )
-        outcomes = _tool_call_outcomes_by_call_id([row], state_versions_by_id={})
-        assert outcomes["call-1"].outcome is _ToolCallOutcomeKind.REJECTED
+        with pytest.raises(EarlierReleaseConversationError):
+            _tool_call_outcomes_by_call_id([row], state_versions_by_id={})
 
 
 class TestNonToolRows:

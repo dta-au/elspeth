@@ -17,8 +17,10 @@ from pathlib import Path
 from typing import Any, Final, Literal
 
 import structlog
-from sqlalchemy import Connection, Engine, create_engine, text
+from sqlalchemy import URL, Connection, Engine, create_engine, text
 
+from elspeth.contracts.database_url import InvalidDatabaseURL, parse_database_url
+from elspeth.core.landscape.database import LandscapeDB
 from elspeth.web.auth.providers import PROFILE_REGISTRY, registered_provider_names
 from elspeth.web.config import WebSettings, configured_auth_settings
 from elspeth.web.deployment_contract import resolve_deployment_state_mode
@@ -89,8 +91,14 @@ def _static_failures(check_names: tuple[str, ...], detail: str) -> _ProbeResult:
     return tuple(ReadinessCheck(name=name, ok=False, detail=detail) for name in check_names)
 
 
+def _failure_label(exc: BaseException) -> str:
+    if isinstance(exc, InvalidDatabaseURL):
+        return f"InvalidDatabaseURL: {exc.reason.value}"
+    return type(exc).__name__
+
+
 def _exception_failures(check_names: tuple[str, ...], exc: BaseException) -> _ProbeResult:
-    exc_class = type(exc).__name__
+    exc_class = _failure_label(exc)
     db_name = next((name for name in check_names if name.endswith("_db")), None)
     if db_name is None:
         return _static_failures(check_names, f"probe failed ({exc_class})")
@@ -218,12 +226,20 @@ def _probe_database_engine(
     with engine.connect() as conn:
         if engine.dialect.name == "postgresql":
             conn.execute(text("SET LOCAL statement_timeout = '1000ms'"))
-        conn.execute(text("SELECT 1"))
+        if kind == "landscape" and engine.dialect.name == "sqlite":
+            # A constant SELECT never reads an encrypted page. Check the file
+            # on each new connection, even while the shape verdict is fresh.
+            if conn.execute(text("SELECT 1 FROM sqlite_master LIMIT 1")).first() is None:
+                # An empty catalog contradicts a cached CURRENT verdict.
+                # Reflect again to distinguish a pristine file from a stale header.
+                schema_verdicts.invalidate(kind)
+        else:
+            conn.execute(text("SELECT 1"))
         state = schema_verdicts.state(kind, conn)
     return _schema_checks(kind, state)
 
 
-def _readiness_engine_kwargs(url: str) -> dict[str, Any]:
+def _readiness_engine_kwargs(url: str | URL) -> dict[str, Any]:
     kwargs: dict[str, Any] = dict(postgres_engine_kwargs(url))
     if not kwargs:
         return {}
@@ -241,27 +257,27 @@ def _owned_database_check(
     *,
     kind: Literal["session", "landscape"],
     schema_verdicts: SchemaShapeVerdicts,
+    landscape_passphrase: str | None = None,
 ) -> _ProbeResult:
     # A fresh engine per probe is deliberate: it proves a NEW connection can
     # be opened (credentials, network policy, connection limits) within the
     # bounded connect/pool timeouts above, which a pooled connection from the
     # application's engine would not. Construction is cheap; the schema
     # reflection it used to carry is what SchemaShapeVerdicts amortises.
-    engine: Engine | None = None
+    parsed = parse_database_url(url)
+    if kind == "landscape" and parsed.get_backend_name() == "sqlite":
+        with LandscapeDB.sqlite_inspection_engine(url, passphrase=landscape_passphrase) as engine:
+            return _probe_database_engine(engine, kind=kind, schema_verdicts=schema_verdicts)
+    kwargs = _readiness_engine_kwargs(parsed)
+    engine = create_session_engine(url, **kwargs) if kind == "session" else create_engine(parsed, **kwargs)
     try:
-        kwargs = _readiness_engine_kwargs(url)
-        engine = create_session_engine(url, **kwargs) if kind == "session" else create_engine(url, **kwargs)
         return _probe_database_engine(engine, kind=kind, schema_verdicts=schema_verdicts)
     finally:
-        if engine is not None:
-            engine.dispose()
+        engine.dispose()
 
 
 def _is_in_memory_sqlite(engine: Engine) -> bool:
-    if engine.dialect.name != "sqlite":
-        return False
-    database = engine.url.database
-    return database == ":memory:" or str(engine.url) in {"sqlite:///:memory:", "sqlite://"}
+    return engine.dialect.name == "sqlite" and engine.url.database in (None, ":memory:")
 
 
 def _check_session_database(
@@ -298,7 +314,7 @@ def _check_landscape_database(
         url = settings.landscape_url
     else:
         url = settings.get_landscape_url()
-    return _owned_database_check(url, kind="landscape", schema_verdicts=schema_verdicts)
+    return _owned_database_check(url, kind="landscape", schema_verdicts=schema_verdicts, landscape_passphrase=settings.landscape_passphrase)
 
 
 def _probe_directory(name: str, directory: Path) -> _ProbeResult:
@@ -546,7 +562,7 @@ async def readiness_report(
             task.cancel()
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
-        return _finalize(_static_failures(READINESS_CHECK_NAMES, f"readiness evaluation failed ({type(exc).__name__})"))
+        return _finalize(_static_failures(READINESS_CHECK_NAMES, f"readiness evaluation failed ({_failure_label(exc)})"))
 
 
 def _invalidate_all(schema_verdicts: SchemaShapeVerdicts) -> None:

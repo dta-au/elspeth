@@ -8,7 +8,7 @@ resume and explain.
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
@@ -31,12 +31,14 @@ from elspeth.contracts.coordination import DEFAULT_RUN_LIVENESS_WINDOW_SECONDS, 
 from elspeth.contracts.enums import BatchStatus, NodeStateStatus, TerminalOutcome, TerminalPath
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.freeze import freeze_fields
-from elspeth.contracts.scheduler import BarrierTerminalOutcomeSpec, TokenWorkItem
+from elspeth.contracts.scheduler import BarrierTerminalOutcomeSpec, GroupLossSpec, TokenWorkItem
 from elspeth.core.canonical import canonical_json
 from elspeth.core.ids import generate_id
 from elspeth.core.landscape._database_ops import DatabaseOps, ReadSnapshot
 from elspeth.core.landscape._helpers import now
+from elspeth.core.landscape.bind_budget import bind_budget_chunks
 from elspeth.core.landscape.data_flow.ownership import RowTokenOwnership
+from elspeth.core.landscape.database_clock import read_landscape_transaction_time
 from elspeth.core.landscape.errors import LandscapeRecordError
 from elspeth.core.landscape.item_fencing import fenced_item_transaction
 from elspeth.core.landscape.model_loaders import TokenOutcomeLoader
@@ -89,6 +91,14 @@ class TokenOutcomeWrite:
 
     def __post_init__(self) -> None:
         freeze_fields(self, "context")
+
+
+def _abandonment_contradiction(ref: TokenRef, path: TerminalPath) -> AuditIntegrityError:
+    description = "a completed terminal outcome" if path is TerminalPath.ABANDONED else "an ABANDONED outcome"
+    return AuditIntegrityError(
+        f"Cannot record {path.value!r} for token {ref.token_id!r}: {description} already exists; "
+        "decided-plus-abandoned history is forbidden (ADR-038)"
+    )
 
 
 class TokenOutcomeRepository:
@@ -258,24 +268,23 @@ class TokenOutcomeRepository:
         conn: Connection,
     ) -> None:
         """Refuse either half of decided-plus-abandoned after the token lock."""
-        if path is TerminalPath.ABANDONED:
-            contradiction = token_outcomes_table.c.completed == 1
-            description = "a completed terminal outcome"
-        else:
-            contradiction = token_outcomes_table.c.path == TerminalPath.ABANDONED.value
-            description = "an ABANDONED outcome"
-        existing = conn.execute(
-            select(token_outcomes_table.c.outcome_id)
-            .where(token_outcomes_table.c.run_id == ref.run_id)
-            .where(token_outcomes_table.c.token_id == ref.token_id)
-            .where(contradiction)
-            .limit(1)
-        ).first()
-        if existing is not None:
-            raise AuditIntegrityError(
-                f"Cannot record {path.value!r} for token {ref.token_id!r}: {description} already exists; "
-                "decided-plus-abandoned history is forbidden (ADR-038)"
+        abandoning = path is TerminalPath.ABANDONED
+        if TokenOutcomeRepository._contradicted_on(conn, ref.run_id, (ref.token_id,), abandoning=abandoning):
+            raise _abandonment_contradiction(ref, path)
+
+    @staticmethod
+    def _contradicted_on(conn: Connection, run_id: str, token_ids: Collection[str], *, abandoning: bool) -> frozenset[str]:
+        """The tokens whose stored history forbids an ABANDONED (``abandoning``) or a decided outcome."""
+        stored = token_outcomes_table.c
+        contradiction = stored.completed == 1 if abandoning else stored.path == TerminalPath.ABANDONED.value
+        found: set[str] = set()
+        for chunk in bind_budget_chunks(sorted(set(token_ids))):
+            found.update(
+                conn.execute(
+                    select(stored.token_id).where(stored.run_id == run_id, stored.token_id.in_(chunk), contradiction).distinct()
+                ).scalars()
             )
+        return frozenset(found)
 
     @staticmethod
     def _validate_outcome_fields(
@@ -488,8 +497,17 @@ class TokenOutcomeRepository:
         batch_id: str | None = None,
         error_hash: str | None = None,
         context: Mapping[str, object] | None = None,
+        group_losses: tuple[GroupLossSpec, ...] = (),
     ) -> str:
-        """Record an item outcome only while the worker still owns its claim."""
+        """Record an item outcome only while the worker still owns its claim.
+
+        ``group_losses`` are the bound groups' members this outcome loses. They
+        commit with it: a process that dies before its claim closes would
+        otherwise leave a finished member that no resume can account for.
+        """
+        # The scheduler package imports this module through its barrier repository.
+        from elspeth.core.landscape.scheduler.group_losses import record_group_losses
+
         if ref.run_id != member_token.run_id or ref.token_id != work_item.token_id:
             raise AuditIntegrityError("record_token_outcome: token reference does not belong to the claimed work item")
         self._validate_outcome_fields(outcome, path, sink_name=sink_name, batch_id=batch_id, error_hash=error_hash)
@@ -498,6 +516,14 @@ class TokenOutcomeRepository:
             with fenced_item_transaction(
                 self._db.engine, member_token=member_token, work_item=work_item, verb="record_token_outcome"
             ) as conn:
+                if group_losses:
+                    record_group_losses(
+                        conn,
+                        run_id=member_token.run_id,
+                        specs=group_losses,
+                        recorded_by=member_token.worker_id,
+                        now=read_landscape_transaction_time(conn),
+                    )
                 return self.record_token_outcome_on(
                     ref,
                     outcome,
@@ -673,8 +699,12 @@ class TokenOutcomeRepository:
             self.lock_token_outcome_dependencies(tuple(item.ref for item in outcomes), conn=conn)
         values: list[dict[str, object]] = []
         outcome_ids: list[str] = []
-        abandoned: set[str] = set()
-        completed: set[str] = set()
+        # The token locks are held, so facts read once for the whole batch stay true.
+        owners = self._ownership.read_token_owners_on(conn, [item.ref.token_id for item in outcomes])
+        deciding = [item.ref.token_id for item in outcomes if item.path is not TerminalPath.ABANDONED]
+        abandoning = [item.ref.token_id for item in outcomes if item.path is TerminalPath.ABANDONED]
+        abandoned = set(self._contradicted_on(conn, run_id, deciding, abandoning=False))
+        completed = set(self._contradicted_on(conn, run_id, abandoning, abandoning=True))
         for item in outcomes:
             ref = item.ref
             if ref.run_id != run_id:
@@ -687,19 +717,9 @@ class TokenOutcomeRepository:
                 error_hash=item.error_hash,
             )
             context_json = canonical_json(item.context) if item.context is not None else None
-            self._ownership.validate_token_run_ownership(ref, conn=conn)
-            self._refuse_abandonment_contradiction(ref, path=item.path, conn=conn)
-            if item.path is TerminalPath.ABANDONED:
-                contradiction = ref.token_id in completed
-                description = "a completed terminal outcome"
-            else:
-                contradiction = ref.token_id in abandoned
-                description = "an ABANDONED outcome"
-            if contradiction:
-                raise AuditIntegrityError(
-                    f"Cannot record {item.path.value!r} for token {ref.token_id!r}: {description} already exists; "
-                    "decided-plus-abandoned history is forbidden (ADR-038)"
-                )
+            self._ownership.require_read_owner(ref, owners)
+            if ref.token_id in (completed if item.path is TerminalPath.ABANDONED else abandoned):
+                raise _abandonment_contradiction(ref, item.path)
             self._validate_cross_table_invariants(
                 ref,
                 item.outcome,

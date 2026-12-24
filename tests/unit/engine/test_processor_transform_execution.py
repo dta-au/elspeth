@@ -9,13 +9,16 @@ from __future__ import annotations
 import builtins
 import json
 import threading
-from types import SimpleNamespace
+from pathlib import Path
+from types import MappingProxyType, SimpleNamespace
 from typing import Any
 from unittest.mock import Mock, create_autospec, patch
 
 import pytest
 
 from elspeth.contracts import NodeType, RowResult, TokenInfo, TransformResult
+from elspeth.contracts.audit import NodeAttempt
+from elspeth.contracts.coordination import StopCause
 from elspeth.contracts.enums import FrameKind, NodeStateStatus, RoutingMode, RunStatus, TerminalOutcome, TerminalPath
 from elspeth.contracts.errors import (
     AuditIntegrityError,
@@ -27,23 +30,32 @@ from elspeth.contracts.errors import (
     PluginRetryableError,
     RunWorkerEvictedError,
     SinkTransactionalInvariantError,
+    TransformErrorCategory,
+    TransformErrorReason,
 )
+from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.identity import LineageFrame
+from elspeth.contracts.pending_decision import PendingDecisionKind, PendingDecisionRef
+from elspeth.contracts.plugin_context import PluginContext
 from elspeth.contracts.types import BranchName, CoalesceName, NodeID, RowUnionName
+from elspeth.core.dag import ExecutionGraph
 from elspeth.core.landscape import LandscapeDB
 from elspeth.core.landscape.factory import RecorderFactory
-from elspeth.engine.admission import work_was_prevented
+from elspeth.core.payload_ledger.dependencies import PayloadDependencyPlan
+from elspeth.core.payload_ledger.inspection import DiagnosticPayloadStore
+from elspeth.engine.admission import StartedWorkHandedBack, WorkAdmissionRefused, work_was_prevented
 from elspeth.engine.coalesce_executor import CoalesceExecutor
 from elspeth.engine.executors.state_guard import stamp_node_state_id
 from elspeth.engine.orchestrator.ports import TelemetryManagerProtocol
 from elspeth.engine.processor import RowProcessor, _TransformTerminal
 from elspeth.engine.retry import RetryManager
 from elspeth.engine.row_union_executor import RowUnionExecutor, RowUnionOutcome
-from elspeth.engine.scheduler_drain import ClaimProgress
+from elspeth.engine.scheduler_drain import ClaimProgress, UnstartedWorkInterrupted
 from elspeth.plugins.infrastructure.clients.llm import LLMClientError
 from elspeth.testing import make_row, make_token_info
 from tests.fixtures.factories import make_context
-from tests.fixtures.landscape import leader_coordination_token, make_recorder_with_run
+from tests.fixtures.landscape import RecorderSetup, leader_coordination_token, make_landscape_db, register_test_node
+from tests.fixtures.run_payload_admission import active_run_payload
 from tests.unit.engine.test_processor import (
     _DYNAMIC_SCHEMA,
     _TEST_LEADER_WORKER_ID,
@@ -57,6 +69,42 @@ from tests.unit.engine.test_processor import (
     _persist_token_for_scheduler,
     _record_error_sink_outcome,
 )
+
+
+def _named_error_context(token: TokenInfo, *, state_id: str = "state-123", run_id: str = "test-run") -> PluginContext:
+    """Supply the writer receipt for tests with a stubbed attempt and DIVERT."""
+    ctx = make_context(token=token, node_id="t1", state_id=state_id, run_id=run_id)
+    assert isinstance(ctx.landscape, Mock)
+    ctx.landscape.record_transform_error.return_value = "transform-error-1"
+    return ctx
+
+
+def _error_routing_run(tmp_path: Path, run_id: str) -> tuple[RecorderSetup, DiagnosticPayloadStore]:
+    """Publish the routing reason under the same run as the scheduler claim."""
+    db = make_landscape_db()
+    graph = ExecutionGraph()
+    graph.add_node("source-0", node_type=NodeType.SOURCE, plugin_name="csv")
+    graph.add_node("t1", node_type=NodeType.TRANSFORM, plugin_name="llm")
+    graph.add_node("error-sink", node_type=NodeType.SINK, plugin_name="csv")
+    graph.add_edge("source-0", "t1", label="continue")
+    graph.add_edge("t1", "error-sink", label="__error_0__", mode=RoutingMode.DIVERT)
+    store = active_run_payload(
+        db, tmp_path / "payloads", run_id, leader_worker_id=_TEST_LEADER_WORKER_ID, dependencies=PayloadDependencyPlan.from_graph(graph)
+    )
+    factory = RecorderFactory(db, payload_store=store)
+    for node in graph.get_nodes():
+        register_test_node(factory.data_flow, run_id, node.node_id, node_type=node.node_type, plugin_name=node.plugin_name)
+    leader = leader_coordination_token(factory, run_id)
+    factory.data_flow.register_edge(
+        from_node_id="t1",
+        to_node_id="error-sink",
+        label="__error_0__",
+        mode=RoutingMode.DIVERT,
+        edge_id="error-edge-1",
+        coordination_token=leader,
+    )
+    return RecorderSetup(db, factory, run_id, "source-0", leader), DiagnosticPayloadStore(db, store.binding.root, run_id=run_id)
+
 
 # =============================================================================
 # _execute_transform_with_retry: No retry manager
@@ -271,6 +319,7 @@ class TestExecuteTransformNoRetry:
             )
 
         assert result.status == "error"
+        assert result.reason["reason"] == "permanent_error" and not result.retryable
         assert error_sink == "discard"
 
     def test_interrupted_error_converts_to_shutdown_requested_result(self) -> None:
@@ -457,7 +506,7 @@ class TestExecuteTransformNoRetry:
 
         transform = _make_mock_transform(node_id="t1", on_error="error-sink")
         token = make_token_info(data={"value": 42})
-        ctx = make_context(state_id="state-123")
+        ctx = _named_error_context(token)
 
         llm_error = LLMClientError("rate limited", retryable=True)
         # The real executor stamps the failed state id on the exception via
@@ -477,21 +526,14 @@ class TestExecuteTransformNoRetry:
 
         assert result.status == "error"
         assert error_sink == "error-sink"
+        assert result.pending_decision == PendingDecisionRef(PendingDecisionKind.TRANSFORM_EXCEPTION, "transform-error-1", "state-123")
 
-    def test_retryable_exception_text_is_scrubbed_before_audit_routing_and_export(self, tmp_path: Any) -> None:
+    @pytest.mark.parametrize("with_response", [False, True], ids=["transport", "plugin-response"])
+    def test_retryable_exception_text_is_scrubbed_before_audit_routing_and_export(self, tmp_path: Any, with_response: bool) -> None:
         """Retryable exception conversion must not persist raw provider secrets."""
         from elspeth.core.landscape.exporter import LandscapeExporter
-        from elspeth.core.payload_store import FilesystemPayloadStore
-        from tests.fixtures.landscape import register_test_node
 
-        payload_store = FilesystemPayloadStore(tmp_path / "payloads")
-        setup = make_recorder_with_run(
-            run_id="run-secret-scrub",
-            source_node_id="source-0",
-            source_plugin_name="csv",
-            payload_store=payload_store,
-            leader_worker_id=_TEST_LEADER_WORKER_ID,
-        )
+        setup, payload_store = _error_routing_run(tmp_path, "run-secret-scrub")
         factory = setup.factory
         processor = _make_processor(
             factory,
@@ -500,15 +542,6 @@ class TestExecuteTransformNoRetry:
             node_step_map={NodeID("t1"): 1},
         )
         processor._error_edge_ids = {NodeID("t1"): "error-edge-1"}
-        register_test_node(factory.data_flow, setup.run_id, "error-sink", node_type=NodeType.SINK, plugin_name="csv")
-        factory.data_flow.register_edge(
-            from_node_id="t1",
-            to_node_id="error-sink",
-            label="__error_0__",
-            mode=RoutingMode.DIVERT,
-            edge_id="error-edge-1",
-            coordination_token=leader_coordination_token(factory, setup.run_id),
-        )
         transform = _make_mock_transform(node_id="t1", on_error="error-sink")
         token = make_token_info(data={"value": 42})
         _persist_token_for_scheduler(
@@ -535,9 +568,16 @@ class TestExecuteTransformNoRetry:
         )
         raw_secret = "https://blob.example/path?sig=ABCDEFGHIJKLMNOPQRSTUVWXYZ1234567890"
 
+        class ResponseError(PluginRetryableError):
+            def to_transform_error_reason(self, reason: TransformErrorCategory) -> TransformErrorReason:
+                details = super().to_transform_error_reason(reason)
+                details["response"] = {"source": raw_secret, "page": 1}
+                return details
+
         # The real executor stamps the failed state id on the exception via
         # NodeStateGuard; simulate that for the patched executor.
-        retryable_error = ConnectionError(f"provider retry failed: {raw_secret}")
+        message = f"provider retry failed: {raw_secret}"
+        retryable_error = ResponseError(message, retryable=True) if with_response else ConnectionError(message)
         stamp_node_state_id(retryable_error, "state-retryable-secret")
         with patch.object(
             processor._transform_executor,
@@ -554,15 +594,22 @@ class TestExecuteTransformNoRetry:
         assert result.status == "error"
         assert result.reason is not None
         assert result.reason["error"] == "<redacted-secret>"
+        if with_response:
+            assert result.reason["response"] == {"source": "<redacted-secret>", "page": 1}
         assert error_sink == "error-sink"
 
         transform_errors = factory.data_flow.get_transform_errors_for_run(setup.run_id)
         assert len(transform_errors) == 1
+        assert result.recorded_reason is not None
+        assert result.recorded_reason.text == transform_errors[0].error_details_json
         transform_error_payload = json.loads(transform_errors[0].error_details_json)
         assert transform_error_payload["error"] == "<redacted-secret>"
 
         routing_events = factory.query.get_all_routing_events_for_run(setup.run_id)
         assert len(routing_events) == 1
+        assert result.pending_decision == PendingDecisionRef(
+            PendingDecisionKind.TRANSFORM_EXCEPTION, transform_errors[0].error_id, routing_events[0].state_id
+        )
         assert routing_events[0].reason_ref is not None
         routing_reason_payload = json.loads(payload_store.retrieve(routing_events[0].reason_ref).decode("utf-8"))
         assert routing_reason_payload["error"] == "<redacted-secret>"
@@ -582,10 +629,11 @@ class TestExecuteTransformNoRetry:
         transform_error_export = next(record for record in export_records if record["record_type"] == "transform_error")
         exported_error_payload = json.loads(transform_error_export["error_details_json"])
         assert exported_error_payload["error"] == "<redacted-secret>"
+        assert result.reason == transform_error_payload == routing_reason_payload == exported_error_payload
 
         durable_text = json.dumps(
             {
-                "result": result.reason,
+                "result": deep_thaw(dict(result.reason)),
                 "transform_error": transform_error_payload,
                 "routing_reason": routing_reason_payload,
                 "transform_error_export": transform_error_export,
@@ -597,17 +645,8 @@ class TestExecuteTransformNoRetry:
     def test_returned_transform_error_text_is_scrubbed_before_audit_routing_scheduler_and_export(self, tmp_path: Any) -> None:
         """TransformResult.error(reason['error']) must not persist raw provider secrets."""
         from elspeth.core.landscape.exporter import LandscapeExporter
-        from elspeth.core.payload_store import FilesystemPayloadStore
-        from tests.fixtures.landscape import register_test_node
 
-        payload_store = FilesystemPayloadStore(tmp_path / "payloads")
-        setup = make_recorder_with_run(
-            run_id="run-returned-error-scrub",
-            source_node_id="source-0",
-            source_plugin_name="csv",
-            payload_store=payload_store,
-            leader_worker_id=_TEST_LEADER_WORKER_ID,
-        )
+        setup, payload_store = _error_routing_run(tmp_path, "run-returned-error-scrub")
         factory = setup.factory
         raw_secret = "https://blob.example/path?sig=ABCDEFGHIJKLMNOPQRSTUVWXYZ1234567890"
         transform = _make_mock_transform(
@@ -617,16 +656,6 @@ class TestExecuteTransformNoRetry:
             result=TransformResult.error({"reason": "api_error", "error": f"provider failed: {raw_secret}"}),
         )
         transform._on_start_called = True
-        register_test_node(factory.data_flow, setup.run_id, "t1", node_type=NodeType.TRANSFORM, plugin_name="llm")
-        register_test_node(factory.data_flow, setup.run_id, "error-sink", node_type=NodeType.SINK, plugin_name="csv")
-        factory.data_flow.register_edge(
-            from_node_id="t1",
-            to_node_id="error-sink",
-            label="__error_0__",
-            mode=RoutingMode.DIVERT,
-            edge_id="error-edge-1",
-            coordination_token=leader_coordination_token(factory, setup.run_id),
-        )
         processor = _make_processor(
             factory,
             run_id=setup.run_id,
@@ -698,28 +727,9 @@ class TestExecuteTransformNoRetry:
     def test_returned_error_reason_is_scrubbed_before_audit_routing_and_export(self, tmp_path: Any) -> None:
         """TransformResult.error reasons must not persist raw provider secrets."""
         from elspeth.core.landscape.exporter import LandscapeExporter
-        from elspeth.core.payload_store import FilesystemPayloadStore
-        from tests.fixtures.landscape import register_test_node
 
-        payload_store = FilesystemPayloadStore(tmp_path / "payloads")
-        setup = make_recorder_with_run(
-            run_id="run-returned-error-scrub",
-            source_node_id="source-0",
-            source_plugin_name="csv",
-            payload_store=payload_store,
-            leader_worker_id=_TEST_LEADER_WORKER_ID,
-        )
+        setup, payload_store = _error_routing_run(tmp_path, "run-returned-error-scrub")
         factory = setup.factory
-        register_test_node(factory.data_flow, setup.run_id, "t1", node_type=NodeType.TRANSFORM, plugin_name="llm")
-        register_test_node(factory.data_flow, setup.run_id, "error-sink", node_type=NodeType.SINK, plugin_name="csv")
-        factory.data_flow.register_edge(
-            from_node_id="t1",
-            to_node_id="error-sink",
-            label="__error_0__",
-            mode=RoutingMode.DIVERT,
-            edge_id="error-edge-1",
-            coordination_token=leader_coordination_token(factory, setup.run_id),
-        )
         raw_secret = "https://blob.example/path?sig=ABCDEFGHIJKLMNOPQRSTUVWXYZ1234567890"
         api_key = "FAKE_TOKEN_PLACEHOLDER"
         transform = _make_mock_transform(
@@ -777,7 +787,8 @@ class TestExecuteTransformNoRetry:
         assert result.reason["error"] == "<redacted-secret>"
         assert result.reason["message"] == "<redacted-secret>"
         assert result.reason["provider"] == "azure"
-        assert result.reason["response"] == {
+        projection = deep_thaw(dict(result.reason))
+        assert projection["response"] == {
             "headers": {"authorization": "<redacted-secret>"},
             "events": [{"message": "<redacted-secret>"}],
         }
@@ -786,7 +797,7 @@ class TestExecuteTransformNoRetry:
         transform_errors = factory.data_flow.get_transform_errors_for_run(setup.run_id)
         assert len(transform_errors) == 1
         transform_error_payload = json.loads(transform_errors[0].error_details_json)
-        assert transform_error_payload == result.reason
+        assert transform_error_payload == projection
 
         from sqlalchemy import select
 
@@ -800,13 +811,16 @@ class TestExecuteTransformNoRetry:
             ).scalar_one()
         assert node_state_error_json is not None
         node_state_error_payload = json.loads(node_state_error_json)
-        assert node_state_error_payload == result.reason
+        assert node_state_error_payload == projection
 
         routing_events = factory.query.get_all_routing_events_for_run(setup.run_id)
         assert len(routing_events) == 1
+        assert result.pending_decision == PendingDecisionRef(
+            PendingDecisionKind.TRANSFORM_ERROR, transform_errors[0].error_id, routing_events[0].state_id
+        )
         assert routing_events[0].reason_ref is not None
         routing_reason_payload = json.loads(payload_store.retrieve(routing_events[0].reason_ref).decode("utf-8"))
-        assert routing_reason_payload == result.reason
+        assert routing_reason_payload == projection
 
         # Settle the direct executor's claim before taking an immutable export.
         # The row was routed to its error sink, which this harness never
@@ -822,11 +836,11 @@ class TestExecuteTransformNoRetry:
         export_records = list(LandscapeExporter(setup.db, compartment_id="test-compartment").export_run(setup.run_id))
         transform_error_export = next(record for record in export_records if record["record_type"] == "transform_error")
         exported_error_payload = json.loads(transform_error_export["error_details_json"])
-        assert exported_error_payload == result.reason
+        assert exported_error_payload == projection
 
         durable_text = json.dumps(
             {
-                "result": result.reason,
+                "result": projection,
                 "node_state": node_state_error_payload,
                 "transform_error": transform_error_payload,
                 "routing_reason": routing_reason_payload,
@@ -878,7 +892,7 @@ class TestExecuteTransformNoRetry:
 
         transform = _make_mock_transform(node_id="t1", on_error="error-sink")
         token = make_token_info(data={"value": 42})
-        ctx = make_context(state_id="stale-previous-state")
+        ctx = _named_error_context(token, state_id="stale-previous-state")
 
         error = ConnectionError("connection reset")
         stamp_node_state_id(error, "state-attempt-0")
@@ -941,7 +955,7 @@ class TestExecuteTransformNoRetry:
 
         transform = _make_mock_transform(node_id="t1", on_error="quarantine")
         token = make_token_info(data={"value": 42})
-        ctx = make_context(state_id="stale-previous-state")
+        ctx = _named_error_context(token, state_id="stale-previous-state")
 
         violation = PluginContractViolation("input validation failed")
         stamp_node_state_id(violation, "state-attempt-0")
@@ -958,6 +972,9 @@ class TestExecuteTransformNoRetry:
 
         assert result.status == "error"
         assert error_sink == "quarantine"
+        assert result.recorded_reason is not None
+        assert result.recorded_reason.reason == result.reason
+        assert json.loads(result.recorded_reason.text) == result.reason
         record_event.assert_called_once()
         assert record_event.call_args.kwargs["state_id"] == "state-attempt-0"
 
@@ -1022,11 +1039,11 @@ class TestExecuteTransformWithRetry:
         processor._error_edge_ids = {NodeID("t1"): "error-edge-1"}
         transform = _make_mock_transform(node_id="t1", on_error="error-sink")
         token = make_token_info(data={"value": 42})
-        ctx = make_context()
+        ctx = _named_error_context(token)
         seen_attempts: list[int] = []
 
         def fail_attempt(**kwargs: Any) -> tuple[TransformResult, TokenInfo, str | None]:
-            attempt = kwargs["attempt"]
+            attempt = kwargs["attempt"].number
             seen_attempts.append(attempt)
             error = ConnectionError(f"connection reset on attempt {attempt}")
             stamp_node_state_id(error, f"state-attempt-{attempt}")
@@ -1044,6 +1061,9 @@ class TestExecuteTransformWithRetry:
             )
 
         assert seen_attempts == [0, 1]
+        assert result.pending_decision == PendingDecisionRef(
+            PendingDecisionKind.TRANSFORM_EXCEPTION, "transform-error-1", "state-attempt-1"
+        )
         assert out_token is token
         assert result.status == "error"
         assert result.reason == {
@@ -1074,11 +1094,11 @@ class TestExecuteTransformWithRetry:
         processor._error_edge_ids = {NodeID("t1"): "error-edge-1"}
         transform = _make_mock_transform(node_id="t1", on_error="error-sink")
         token = make_token_info(data={"value": 42})
-        ctx = make_context()
+        ctx = _named_error_context(token)
         raw_secret = "https://blob.example/path?sig=ABCDEFGHIJKLMNOPQRSTUVWXYZ1234567890"
 
         def fail_attempt(**kwargs: Any) -> tuple[TransformResult, TokenInfo, str | None]:
-            attempt = kwargs["attempt"]
+            attempt = kwargs["attempt"].number
             error = ConnectionError(f"provider failed: {raw_secret}")
             stamp_node_state_id(error, f"state-attempt-{attempt}")
             raise error
@@ -1141,7 +1161,7 @@ class TestExecuteTransformWithRetry:
         transform = _make_mock_transform(node_id="t1", on_error="error-sink")
 
         def fail_attempt(**kwargs: Any) -> tuple[TransformResult, TokenInfo, str | None]:
-            attempt = kwargs["attempt"]
+            attempt = kwargs["attempt"].number
             error = ConnectionError(f"connection reset on attempt {attempt}")
             if attempt == 0:
                 stamp_node_state_id(error, "state-attempt-0")
@@ -1176,7 +1196,7 @@ class TestExecuteTransformWithRetry:
         transform = _make_mock_transform(node_id="t1", on_error="error-sink")
 
         def fail_attempt(**kwargs: Any) -> tuple[TransformResult, TokenInfo, str | None]:
-            attempt = kwargs["attempt"]
+            attempt = kwargs["attempt"].number
             error = ConnectionError("connection reset")
             stamp_node_state_id(error, f"state-attempt-{attempt}")
             raise error
@@ -1245,7 +1265,7 @@ class TestExecuteTransformWithRetry:
         _persist_token_for_scheduler(factory, token)
 
         def fail_attempt(**kwargs: Any) -> tuple[TransformResult, TokenInfo, str | None]:
-            attempt = kwargs["attempt"]
+            attempt = kwargs["attempt"].number
             error = ConnectionError("connection reset")
             stamp_node_state_id(error, f"state-attempt-{attempt}")
             raise error
@@ -1264,7 +1284,6 @@ class TestExecuteTransformWithRetry:
                 ),
                 node_id=NodeID("t1"),
                 child_items=[],
-                coalesce_node_id=NodeID("coalesce::merge"),
                 coalesce_name=coalesce_name,
                 current_on_success_sink="default",
                 attempt_offset=0,
@@ -1317,7 +1336,7 @@ class TestExecuteTransformWithRetry:
             processor._error_edge_ids = {NodeID("t1"): "error-edge-1"}
 
             def fail_attempt(**kwargs: Any) -> tuple[TransformResult, TokenInfo, str | None]:
-                attempt = kwargs["attempt"]
+                attempt = kwargs["attempt"].number
                 error = ConnectionError("same connection failure")
                 stamp_node_state_id(error, f"state-attempt-{attempt}")
                 raise error
@@ -1329,10 +1348,9 @@ class TestExecuteTransformWithRetry:
                 outcome = processor._handle_transform_node(
                     transform=transform,
                     current_token=token,
-                    ctx=make_context(run_id=processor.run_id),
+                    ctx=_named_error_context(token, run_id=processor.run_id),
                     node_id=NodeID("t1"),
                     child_items=[],
-                    coalesce_node_id=None,
                     coalesce_name=None,
                     current_on_success_sink="default",
                     attempt_offset=0,
@@ -1479,7 +1497,7 @@ class TestExecuteTransformWithRetry:
         transform = _make_mock_transform(node_id="t1", on_error="error-sink")
         token = make_token_info(data={"value": 42})
         shutdown_event = threading.Event()
-        ctx = make_context(state_id="stale-previous-state")
+        ctx = _named_error_context(token, state_id="stale-previous-state")
         ctx.shutdown_event = shutdown_event
 
         def fail_and_request_shutdown(**kwargs: Any) -> tuple[TransformResult, TokenInfo, str | None]:
@@ -1519,12 +1537,12 @@ class TestExecuteTransformWithRetry:
 
         transform = _make_mock_transform(node_id="t1", on_error="error-sink")
         token = make_token_info(data={"value": 42})
-        ctx = make_context(state_id="stale-previous-state")
+        ctx = _named_error_context(token, state_id="stale-previous-state")
         ctx.shutdown_event = threading.Event()
         attempts: list[int] = []
 
         def fail_then_stop_inside(**kwargs: Any) -> tuple[TransformResult, TokenInfo, str | None]:
-            attempts.append(kwargs["attempt"])
+            attempts.append(kwargs["attempt"].number)
             if len(attempts) == 1:
                 error: BaseException = ConnectionError("connection reset")
                 stamp_node_state_id(error, "state-attempt-0")
@@ -1552,12 +1570,41 @@ class TestExecuteTransformWithRetry:
         record_event.assert_called_once()
         assert record_event.call_args.kwargs["state_id"] == "state-attempt-1"
 
-    def test_pre_attempt_shutdown_records_state_backed_divert_without_partial_audit(self) -> None:
+    def test_the_retries_of_a_claim_that_took_a_row_up_again_name_its_first_attempt(self) -> None:
+        from elspeth.contracts.config import RuntimeRetryConfig
+
+        _, factory = _make_factory()
+        processor = _make_processor(
+            factory,
+            retry_manager=RetryManager(
+                RuntimeRetryConfig(max_attempts=3, base_delay=0.01, max_delay=0.1, jitter=0.0, exponential_base=2.0)
+            ),
+        )
+        token = make_token_info(data={"value": 42})
+        attempts: list[NodeAttempt] = []
+
+        def fail_once(**kwargs: Any) -> tuple[TransformResult, TokenInfo, str | None]:
+            attempts.append(kwargs["attempt"])
+            if len(attempts) == 1:
+                raise ConnectionError("connection reset")
+            return TransformResult.success(token.row_data, success_reason={"action": "test"}), token, None
+
+        with patch.object(processor._transform_executor, "execute_transform", side_effect=fail_once):
+            processor._execute_transform_with_retry(
+                transform=_make_mock_transform(node_id="t1"), token=token, ctx=_named_error_context(token), attempt_offset=2
+            )
+
+        assert attempts == [NodeAttempt(number=2, claim_first=2), NodeAttempt(number=3, claim_first=2)]
+
+    @pytest.mark.parametrize("attempt_offset", [0, 2])
+    @pytest.mark.parametrize("retries", [True, False])
+    def test_pre_attempt_shutdown_records_state_backed_divert_without_partial_audit(self, retries: bool, attempt_offset: int) -> None:
         """A pre-set shutdown must not write transform_error without its DIVERT.
 
         The claim has already run an earlier operation, which is the only
         state in which a claimed transform is refused before its attempt
-        rather than handed back.
+        rather than handed back. The state is the first of its claim, also
+        when the claim begins above an earlier one.
         """
         from elspeth.contracts.config import RuntimeRetryConfig
 
@@ -1566,7 +1613,7 @@ class TestExecuteTransformWithRetry:
         transform = _make_mock_transform(node_id="t1", on_error="error-sink")
         processor = _make_processor(
             factory,
-            retry_manager=retry_manager,
+            retry_manager=retry_manager if retries else None,
             node_step_map={NodeID("t1"): 1},
             node_to_plugin={NodeID("t1"): transform},
         )
@@ -1601,16 +1648,18 @@ class TestExecuteTransformWithRetry:
         )
         ctx.shutdown_event = shutdown_event
 
-        with patch.object(processor._transform_executor, "execute_transform") as execute_transform:
+        refusal = WorkAdmissionRefused("shutdown requested before retry attempt")
+        with patch.object(processor._transform_executor, "execute_transform", side_effect=refusal) as execute_transform:
             result, _out_token, error_sink = processor._execute_transform_with_retry(
                 transform=transform,
                 token=token,
                 ctx=ctx,
-                attempt_offset=0,
+                attempt_offset=attempt_offset,
                 claim_progress=ClaimProgress.STARTED,
             )
 
-        execute_transform.assert_not_called()
+        # Without retries the executor itself refuses the attempt before it records a state.
+        assert execute_transform.call_count == (0 if retries else 1)
         assert result.status == "error"
         assert result.reason == {"reason": "cancelled_after_partial_work", "error": "shutdown requested before retry attempt"}
         assert result.retryable is False
@@ -1621,11 +1670,14 @@ class TestExecuteTransformWithRetry:
         assert len(transform_errors) == 1
         assert len(routing_events) == 1
         assert routing_events[0].state_id is not None
+        assert result.pending_decision == PendingDecisionRef(
+            PendingDecisionKind.TRANSFORM_EXCEPTION, transform_errors[0].error_id, routing_events[0].state_id
+        )
         state = factory.execution.get_node_state(routing_events[0].state_id)
         assert state is not None
         assert state.status is NodeStateStatus.FAILED
         assert state.node_id == "t1"
-        assert state.attempt == 0
+        assert (state.attempt, state.claim_first_attempt) == (attempt_offset, attempt_offset)
         assert state.error_json is not None
         assert json.loads(state.error_json)["phase"] == "retry_pre_attempt_shutdown"
 
@@ -1642,19 +1694,20 @@ class TestExecuteTransformWithRetry:
         _persist_token_for_scheduler(factory, token)
 
         with (
-            patch("elspeth.engine.processor.scrub_text_for_audit", side_effect=RuntimeError("shutdown audit preparation failed")),
+            patch("elspeth.engine.processor.render_exception_for_audit", side_effect=RuntimeError("shutdown audit preparation failed")),
             pytest.raises(RuntimeError, match="shutdown audit preparation failed"),
         ):
             processor._record_pre_attempt_shutdown_state(
                 exc=InterruptedError("shutdown requested before retry attempt"),
                 transform=transform,
                 token=token,
-                attempt=0,
+                attempt=NodeAttempt(number=3, claim_first=2),
             )
 
         states = factory.query.get_node_states_for_token(token.token_id)
         assert len(states) == 1
         assert states[0].status is NodeStateStatus.FAILED
+        assert (states[0].attempt, states[0].claim_first_attempt) == (3, 2)
         assert states[0].error_json is not None
         error = json.loads(states[0].error_json)
         assert error["type"] == "RuntimeError"
@@ -1685,13 +1738,13 @@ class TestExecuteTransformWithRetry:
         processor._error_edge_ids = {NodeID("t1"): "error-edge-1"}
         transform = _make_mock_transform(node_id="t1", on_error="quarantine")
         token = make_token_info(data={"value": 42})
-        ctx = make_context()
+        ctx = _named_error_context(token)
         attempts: list[int] = []
 
         def fail_attempt(**kwargs: Any) -> tuple[TransformResult, TokenInfo, str | None]:
-            attempts.append(kwargs["attempt"])
+            attempts.append(kwargs["attempt"].number)
             violation = PluginContractViolation("would overwrite existing input fields {'notes'}")
-            stamp_node_state_id(violation, f"state-attempt-{kwargs['attempt']}")
+            stamp_node_state_id(violation, f"state-attempt-{kwargs['attempt'].number}")
             raise violation
 
         with (
@@ -2078,3 +2131,222 @@ class TestHandleTransformErrorStatusRoutedOnError:
         # str() of the whole reason dict, not literal "unknown_error".
         assert "transform_failed_for_reasons" in result.error.message
         assert result.error.message != "unknown_error"
+
+
+def _assert_recorded_rejections(result: TransformResult, expected: list[dict[str, str]]) -> None:
+    """The immutable result view and its persisted JSON retain the same ordered attempts."""
+    assert result.reason is not None
+    attempts: object = result.reason["rejected_attempts"]
+    assert isinstance(attempts, tuple)
+    assert attempts == tuple(expected)
+    assert all(isinstance(entry, MappingProxyType) for entry in attempts)
+    assert result.recorded_reason is not None
+    assert json.loads(result.recorded_reason.text)["rejected_attempts"] == expected
+
+
+@pytest.mark.parametrize("recover", [True, False], ids=["recover", "exhaust"])
+def test_single_generation_budget(recover: bool) -> None:
+    """The processor retries a structured single query with its configured cap and preserves every rejected call."""
+    from elspeth.contracts.config import RuntimeRetryConfig
+    from elspeth.contracts.token_usage import TokenUsage
+    from elspeth.core.config import RetrySettings
+    from elspeth.plugins.transforms.llm.provider import LLMQueryResult
+    from tests.unit.plugins.llm.test_transform import _make_config, _make_ctx, _make_row, _make_transform_with_mock_provider
+
+    _, factory = _make_factory()
+    manager = RetryManager(RuntimeRetryConfig.from_settings(RetrySettings(max_attempts=2)))
+    processor = _make_processor(factory, retry_manager=manager)
+    transform, provider = _make_transform_with_mock_provider(_make_config(output_fields=[{"suffix": "score", "type": "integer"}]))
+    ctx = _make_ctx()
+    row = _make_row()
+    token = ctx.token
+    assert token is not None
+    provider.execute_query.side_effect = [
+        LLMQueryResult(content=content, usage=TokenUsage.unknown(), model="example", call_id=f"call-{i}")
+        for i, content in enumerate(["{", '{"score":7}' if recover else "{", '{"score":8}'])
+    ]
+
+    def run_attempt(**kwargs: Any):
+        worker = kwargs["ctx"].for_contract(row.contract)
+        assert worker.max_attempts == 2
+        return transform._process_row(row, worker), token, None
+
+    with (
+        patch.object(processor._transform_executor, "execute_transform", side_effect=run_attempt),
+        patch("elspeth.engine.retry.time.sleep") as sleep,
+    ):
+        result, _, _ = processor._execute_transform_with_retry(transform=_make_mock_transform(), token=token, ctx=ctx, attempt_offset=0)
+    sleep.assert_not_called()
+    assert provider.execute_query.call_count == 2
+    rejected = [{"call_id": f"call-{i}", "reason": "json_parse_failed"} for i in range(1 if recover else 2)]
+    if recover:
+        assert result.status == "success" and result.row["score"] == 7
+        assert result.success_reason["metadata"]["rejected_attempts"] == rejected
+    else:
+        assert result.status == "error" and not result.retryable
+        assert result.reason["attempts"] == 2 and result.reason["reason"] == "json_parse_failed"
+        _assert_recorded_rejections(result, rejected)
+
+
+@pytest.mark.parametrize(
+    ("last_error", "reason"),
+    [
+        pytest.param(CapacityError(429, "busy"), "json_parse_failed", id="capacity-at-cap"),
+        pytest.param(PluginContractViolation("validation"), "contract_violation", id="terminal-contract"),
+        pytest.param(InterruptedError("stopped"), "cancelled_after_partial_work", id="cancelled"),
+    ],
+)
+def test_single_rejections_survive_a_different_final_failure(last_error: Exception, reason: str) -> None:
+    from elspeth.contracts.config import RuntimeRetryConfig
+    from elspeth.contracts.generation import MalformedGenerationError
+    from elspeth.core.config import RetrySettings
+
+    _, factory = _make_factory()
+    processor = _make_processor(factory, retry_manager=RetryManager(RuntimeRetryConfig.from_settings(RetrySettings(max_attempts=2))))
+    failures = [MalformedGenerationError("json_parse_failed", call_id="first"), last_error]
+    for index, failure in enumerate(failures):
+        stamp_node_state_id(failure, f"state-attempt-{index}")
+    with patch.object(processor._transform_executor, "execute_transform", side_effect=failures) as attempt:
+        result, _, _ = processor._execute_transform_with_retry(
+            transform=_make_mock_transform(), token=make_token_info(data={"value": 42}), ctx=make_context(), attempt_offset=0
+        )
+    assert attempt.call_count == 2
+    assert result.status == "error" and not result.retryable
+    assert result.reason["reason"] == reason
+    _assert_recorded_rejections(result, [{"call_id": "first", "reason": "json_parse_failed"}])
+    if isinstance(last_error, CapacityError):
+        assert result.reason["attempts"] == 2
+
+
+class TestAHostsStopWithoutARetryManager:
+    """A processor that is built directly has no retry manager; a host's stop hands its row back there too."""
+
+    @staticmethod
+    def _stopped(cause: StopCause | None) -> tuple[RowProcessor, PluginContext]:
+        _, factory = _make_factory()
+        processor = _make_processor(factory, retry_manager=None, stop_cause=None if cause is None else lambda: cause)
+        ctx = make_context()
+        ctx.shutdown_event = threading.Event()
+        return processor, ctx
+
+    @staticmethod
+    def _the_stop_arrives_then(ctx: PluginContext, error: Exception) -> Any:
+        """The call is out when the stop is set, and ends with ``error``."""
+
+        def call(**_arguments: Any) -> Any:
+            assert ctx.shutdown_event is not None
+            ctx.shutdown_event.set()
+            raise error
+
+        return call
+
+    @pytest.mark.parametrize("claim_progress", [ClaimProgress.STARTED, ClaimProgress.UNSTARTED])
+    def test_a_stop_seen_inside_the_call_hands_the_row_back(self, claim_progress: ClaimProgress) -> None:
+        processor, ctx = self._stopped(StopCause.HOST)
+        gave_up = InterruptedError("stop seen while the call was waiting")
+        stamp_node_state_id(gave_up, "state-attempt-0")
+
+        with (
+            patch.object(processor._transform_executor, "execute_transform", side_effect=self._the_stop_arrives_then(ctx, gave_up)),
+            pytest.raises(StartedWorkHandedBack),
+        ):
+            processor._execute_transform_with_retry(
+                transform=_make_mock_transform(node_id="t1", on_error="discard"),
+                token=make_token_info(data={"value": 42}),
+                ctx=ctx,
+                attempt_offset=0,
+                claim_progress=claim_progress,
+            )
+
+    def test_a_claim_that_never_began_is_still_handed_back_as_unstarted(self) -> None:
+        processor, ctx = self._stopped(StopCause.HOST)
+
+        with (
+            patch.object(
+                processor._transform_executor,
+                "execute_transform",
+                side_effect=self._the_stop_arrives_then(ctx, WorkAdmissionRefused("not admitted")),
+            ),
+            pytest.raises(UnstartedWorkInterrupted),
+        ):
+            processor._execute_transform_with_retry(
+                transform=_make_mock_transform(node_id="t1", on_error="discard"),
+                token=make_token_info(data={"value": 42}),
+                ctx=ctx,
+                attempt_offset=0,
+                claim_progress=ClaimProgress.UNSTARTED,
+            )
+
+    def test_a_claim_in_work_that_meets_the_stop_before_its_next_node_leaves_no_record_there(self) -> None:
+        processor, ctx = self._stopped(StopCause.HOST)
+
+        with (
+            patch.object(
+                processor._transform_executor,
+                "execute_transform",
+                side_effect=self._the_stop_arrives_then(ctx, WorkAdmissionRefused("not admitted")),
+            ),
+            patch.object(processor, "_record_pre_attempt_shutdown_state") as recorded,
+            pytest.raises(StartedWorkHandedBack),
+        ):
+            processor._execute_transform_with_retry(
+                transform=_make_mock_transform(node_id="t1", on_error="discard"),
+                token=make_token_info(data={"value": 42}),
+                ctx=ctx,
+                attempt_offset=0,
+                claim_progress=ClaimProgress.STARTED,
+            )
+
+        recorded.assert_not_called()
+
+    @pytest.mark.parametrize("cause", [StopCause.USER, None])
+    def test_a_users_stop_at_the_same_place_still_fails_the_row(self, cause: StopCause | None) -> None:
+        processor, ctx = self._stopped(cause)
+
+        gave_up = InterruptedError("stop seen while the call was waiting")
+        with patch.object(processor._transform_executor, "execute_transform", side_effect=self._the_stop_arrives_then(ctx, gave_up)):
+            result, _token, error_sink = processor._execute_transform_with_retry(
+                transform=_make_mock_transform(node_id="t1", on_error="discard"),
+                token=make_token_info(data={"value": 42}),
+                ctx=ctx,
+                attempt_offset=0,
+                claim_progress=ClaimProgress.STARTED,
+            )
+
+        assert result.status == "error"
+        assert result.reason is not None
+        assert result.reason["reason"] == "cancelled_after_partial_work"
+        assert error_sink == "discard"
+
+
+class TestAHostsStopWithARetryManager:
+    """The retry arm asks for the cause of the stop itself, before it records anything at the step."""
+
+    def test_a_claim_in_work_that_meets_the_stop_before_its_next_node_leaves_no_record_there(self) -> None:
+        from elspeth.contracts.config import RuntimeRetryConfig
+
+        _, factory = _make_factory()
+        retry_manager = RetryManager(RuntimeRetryConfig(max_attempts=3, base_delay=0.01, max_delay=0.1, jitter=0.0, exponential_base=2.0))
+        processor = _make_processor(factory, retry_manager=retry_manager, stop_cause=lambda: StopCause.HOST)
+        ctx = make_context()
+        stop = threading.Event()
+        ctx.shutdown_event = stop
+
+        def the_stop_arrives_and_the_step_is_not_admitted(**_arguments: Any) -> Any:
+            stop.set()
+            raise WorkAdmissionRefused("not admitted")
+
+        with (
+            patch.object(processor._transform_executor, "execute_transform", side_effect=the_stop_arrives_and_the_step_is_not_admitted),
+            patch.object(processor, "_record_pre_attempt_shutdown_state") as recorded,
+            pytest.raises(StartedWorkHandedBack),
+        ):
+            processor._execute_transform_with_retry(
+                transform=_make_mock_transform(node_id="t1", on_error="discard"),
+                token=make_token_info(data={"value": 42}),
+                ctx=ctx,
+                attempt_offset=0,
+                claim_progress=ClaimProgress.STARTED,
+            )
+
+        recorded.assert_not_called()

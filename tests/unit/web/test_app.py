@@ -5,11 +5,12 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import gc
+import sqlite3
 import sys
 import threading
 import time
 import weakref
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterator
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, ClassVar, get_origin
@@ -39,6 +40,7 @@ from elspeth import __version__
 from elspeth.contracts import RunStatus
 from elspeth.contracts.composer_llm_audit import ToolContractDialect
 from elspeth.contracts.errors import FrameworkBugError
+from elspeth.contracts.payload_identity import PayloadBinding
 from elspeth.contracts.plugin_capabilities import PluginCapability
 from elspeth.contracts.session_operation import SessionOperationKind
 from elspeth.core.landscape.database import LandscapeDB, SchemaCompatibilityError
@@ -55,7 +57,7 @@ from elspeth.web.app import (
     lifespan,
 )
 from elspeth.web.application_finalizers import ApplicationFinalizerCapability, ApplicationFinalizerKind
-from elspeth.web.async_workers import run_application_finalizer_in_worker, run_sync_in_worker
+from elspeth.web.async_workers import AsyncWorkerAdmissionTimeoutError, run_application_finalizer_in_worker, run_sync_in_worker
 from elspeth.web.auth.audit import AuthAuditRecorder
 from elspeth.web.auth.providers import get_profile
 from elspeth.web.auth.sso import SsoAuthProvider, SsoRuntime
@@ -82,6 +84,7 @@ from elspeth.web.readiness import (
     ReadinessReport,
     readiness_report,
 )
+from elspeth.web.sessions.archive_quarantine import ArchiveQuarantineIntegrityError
 from elspeth.web.sessions.engine import create_session_engine
 from elspeth.web.sessions.models import identity_roles_table, runs_table
 from elspeth.web.sessions.protocol import (
@@ -98,6 +101,7 @@ from tests.fixtures.identities import ensure_test_identity
 from tests.fixtures.landscape import expire_leader_seat
 from tests.fixtures.process_watchdog import OwnedTestProcessWatchdog
 from tests.helpers.readiness_deadlines import raise_readiness_deadlines
+from tests.helpers.session_store_errors import busy_store, refused, sqlite_engine
 from tests.helpers.timeline import Timeline
 from tests.unit.web._sync_asgi_client import SyncASGITestClient as TestClient
 
@@ -106,6 +110,15 @@ from tests.unit.web._sync_asgi_client import SyncASGITestClient as TestClient
 # bound only matters when it never does; in CI a full garbage collection on
 # the event-loop thread has delayed arrival by about two seconds.
 _WORKER_ENTRY_SECONDS = 30.0
+
+
+@contextlib.contextmanager
+def _lifespan_clients(client: object) -> Iterator[None]:
+    with (
+        patch("httpx.AsyncClient", return_value=client),
+        patch("elspeth.plugins.infrastructure.clients.deadline.GuardedAsyncClient", return_value=client),
+    ):
+        yield
 
 
 @pytest.mark.asyncio
@@ -122,7 +135,7 @@ async def test_lifespan_provisions_token_only_container_cap_and_audits_once(tmp_
             quota_default_storage_bytes=1000,
         )
     )
-    with patch("httpx.AsyncClient", return_value=_StaticAsyncClient([])):
+    with _lifespan_clients(_StaticAsyncClient([])):
         async with lifespan(app):
             with app.state.session_engine.connect() as conn:
                 (policy,) = conn.execute(select(quota_policies_table).where(quota_policies_table.c.identity_id.is_(None))).all()
@@ -134,26 +147,37 @@ async def test_lifespan_provisions_token_only_container_cap_and_audits_once(tmp_
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("worker_fails", [False, True])
-async def test_cancelled_startup_joins_policy_worker_before_database_finalizers(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, worker_fails: bool
+@pytest.mark.parametrize("phase", ["quota", "share"])
+async def test_cancelled_startup_joins_provisioning_worker_before_database_finalizers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, worker_fails: bool, phase: str
 ) -> None:
     app = create_app(_settings(tmp_path, composer_boot_probe_enabled=False), process_watchdog_factory=OwnedTestProcessWatchdog)
     entered = threading.Event()
     release = threading.Event()
     order: list[str] = []
-    worker_error = RuntimeError("policy worker failed")
-    original = app.state.quota_policy_authority.ensure_container_token_policy
+    worker_error = RuntimeError("provisioning worker failed")
+    original_policy = app.state.quota_policy_authority.ensure_container_token_policy
+    original_provision = app_module.provision_share_root
+    databases: list[LandscapeDB] = []
     original_auth_finalizer = app.state._auth_audit_finalizer
     original_session_finalizer = app.state._session_engine_finalizer
 
-    def blocked_policy(**kwargs: object) -> object:
+    def block() -> None:
         entered.set()
         if not release.wait(timeout=10):
-            raise AssertionError("test did not release policy worker")
+            raise AssertionError("test did not release provisioning worker")
         order.append("worker")
         if worker_fails:
             raise worker_error
-        return original(**kwargs)
+
+    def blocked_policy(**kwargs: object) -> object:
+        block()
+        return original_policy(**kwargs)
+
+    def blocked_provision(db: LandscapeDB, parent: PayloadBinding) -> PayloadBinding:
+        databases.append(db)
+        block()
+        return original_provision(db, parent)
 
     def finalize_auth() -> object:
         order.append("auth")
@@ -163,7 +187,10 @@ async def test_cancelled_startup_joins_policy_worker_before_database_finalizers(
         order.append("sessions")
         return original_session_finalizer()
 
-    monkeypatch.setattr(app.state.quota_policy_authority, "ensure_container_token_policy", blocked_policy)
+    if phase == "quota":
+        monkeypatch.setattr(app.state.quota_policy_authority, "ensure_container_token_policy", blocked_policy)
+    else:
+        monkeypatch.setattr(app_module, "provision_share_root", blocked_provision)
     app.state._auth_audit_finalizer = finalize_auth
     app.state._session_engine_finalizer = finalize_session
 
@@ -183,6 +210,8 @@ async def test_cancelled_startup_joins_policy_worker_before_database_finalizers(
         task.cancel("second startup cancellation")
         await asyncio.sleep(0.02)
         assert not task.done() and order == []
+        if phase == "share":
+            assert databases[0].engine.dialect.name == "sqlite"
     finally:
         release.set()
     with pytest.raises(BaseExceptionGroup) as caught:
@@ -198,6 +227,9 @@ async def test_cancelled_startup_joins_policy_worker_before_database_finalizers(
     assert [str(error) for error in cancellations] == ["first startup cancellation", "second startup cancellation"]
     assert (worker_error in originals) is worker_fails
     assert order == ["worker", "auth", "sessions"]
+    if phase == "share":
+        with pytest.raises(RuntimeError, match="Database not initialized"):
+            _ = databases[0].engine
 
 
 class _HermeticMetricExporter(MetricExporter):
@@ -252,6 +284,17 @@ def _settings(tmp_path: Path, **overrides) -> WebSettings:
     }
     defaults.update(overrides)
     return WebSettings(**defaults)  # type: ignore[arg-type]
+
+
+def _use_provisioned_landscape(app: FastAPI, monkeypatch: pytest.MonkeyPatch, *, url: str) -> None:
+    """Wire the pre-created test schema when a test supplies synthetic deployment settings."""
+
+    def open_test_db(settings: WebSettings, mode: str) -> LandscapeDB:
+        assert settings is app.state.settings
+        assert mode == app.state.deployment_state_mode
+        return LandscapeDB.from_url(url, create_tables=False)
+
+    monkeypatch.setattr(app_module, "open_landscape_db", open_test_db)
 
 
 def _ensure_test_user(conn: Connection, *, identity_id: str) -> None:
@@ -493,6 +536,60 @@ class _RecordingSessionService:
 
 class TestCreateApp:
     """Tests for create_app()."""
+
+    def test_openapi_identifies_protected_operations(self, tmp_path: Path) -> None:
+        schema = create_app(_settings(tmp_path)).openapi()
+        public = {
+            "/api/auth/login",
+            "/api/auth/register",
+            "/api/auth/verify-email",
+            "/api/auth/config",
+            "/api/auth/sso/start",
+            "/api/auth/sso/callback",
+            "/api/auth/sso/complete",
+            "/api/health",
+            "/api/ready",
+            "/api/system/status",
+        }
+        assert schema["components"]["securitySchemes"]["UserBearer"]["scheme"] == "bearer"
+        for path, operations in schema["paths"].items():
+            for operation in operations.values():
+                assert operation.get("security", []) == ([] if path in public else [{"UserBearer": []}]), path
+
+    def test_openapi_describes_runtime_content_types(self, tmp_path: Path) -> None:
+        paths = create_app(_settings(tmp_path)).openapi()["paths"]
+        base = "/api/sessions/{session_id}"
+        stream = paths[base + "/operations/{operation_id}/stream"]["get"]["responses"]["200"]
+        assert set(stream["content"]) == {"text/event-stream"}
+        for endpoint, expected_header in [("content", "X-Content-SHA256"), ("preview", "X-Preview-Truncated")]:
+            response = paths[base + "/blobs/{blob_id}/" + endpoint]["get"]["responses"]["200"]
+            assert response["content"]["application/pdf"]["schema"]["format"] == "binary"
+            assert expected_header in response["headers"]
+        download = paths["/api/runs/{run_id}/outputs/{artifact_id}/content"]["get"]
+        assert any(p["name"] == "Range" and p["in"] == "header" for p in download["parameters"])
+        for status in ["200", "206"]:
+            assert set(download["responses"][status]["content"]) == {"application/octet-stream"}
+        assert "Content-Range" in download["responses"]["206"]["headers"]
+
+    def test_openapi_describes_execution_acknowledgements(self, tmp_path: Path) -> None:
+        schema = create_app(_settings(tmp_path)).openapi()
+        responses = schema["paths"]["/api/sessions/{session_id}/execute"]["post"]["responses"]
+        models = schema["components"]["schemas"]
+        accepted = responses["202"]["content"]["application/json"]["schema"]["$ref"].split("/")[-1]
+        assert models[accepted]["required"] == ["run_id"]
+        envelope = responses["428"]["content"]["application/json"]["schema"]["$ref"].split("/")[-1]
+        alternatives = models[envelope]["properties"]["detail"]["anyOf"]
+        guards = set()
+        for variant in alternatives:
+            fields = models[variant["$ref"].split("/")[-1]]["properties"]
+            guard_name = next(name for name in fields if name.endswith("_guard"))
+            guard = models[fields[guard_name]["$ref"].split("/")[-1]]
+            assert "ack_token" in guard["required"]
+            guards.add((fields["error_type"]["const"], guard_name))
+        assert guards == {
+            ("execution_fanout_ack_required", "fanout_guard"),
+            ("execution_secret_approval_required", "secret_guard"),
+        }
 
     def test_returns_fastapi_instance_with_correct_title(self, tmp_path) -> None:
         app = create_app(_settings(tmp_path))
@@ -1214,6 +1311,37 @@ class TestMetricsEndpoint:
 class TestCORSMiddleware:
     """Tests that CORS middleware is configured."""
 
+    def test_allowed_desktop_origin_can_read_client_response_headers(self, tmp_path: Path) -> None:
+        origin = "https://desktop.example.test"
+        client = TestClient(create_app(_settings(tmp_path, cors_origins=[origin])))
+        response = client.get("/api/health", headers={"Origin": origin})
+
+        assert response.status_code == 200
+        assert response.headers["access-control-allow-origin"] == origin
+        assert response.headers["x-request-id"]
+        assert response.headers["x-elspeth-instance"]
+        exposed = {name.strip().lower() for name in response.headers.get("access-control-expose-headers", "").split(",")}
+        assert exposed == {
+            "accept-ranges",
+            "content-disposition",
+            "content-range",
+            "retry-after",
+            "www-authenticate",
+            "x-content-sha256",
+            "x-elspeth-end-review-rows-omitted",
+            "x-elspeth-instance",
+            "x-elspeth-plugin-snapshot",
+            "x-preview-limit",
+            "x-preview-truncated",
+            "x-request-id",
+        }
+
+        local_response = client.get("/api/health")
+        assert local_response.status_code == 200
+        assert local_response.json() == response.json()
+        assert local_response.headers["x-request-id"]
+        assert "access-control-expose-headers" not in local_response.headers
+
     def test_cors_allows_configured_origin(self, tmp_path) -> None:
         settings = _settings(tmp_path, cors_origins=["http://localhost:5173"])
         app = create_app(settings)
@@ -1715,7 +1843,7 @@ class TestSsoWiring:
     @pytest.mark.asyncio
     async def test_lifespan_binds_the_runtime_and_the_config_publishes_the_start_url(self, tmp_path) -> None:
         app = create_app(self._vanguard_settings(tmp_path))
-        with patch("httpx.AsyncClient", return_value=_StaticAsyncClient([])):
+        with _lifespan_clients(_StaticAsyncClient([])):
             async with lifespan(app):
                 runtime = app.state.sso
                 assert isinstance(runtime, SsoRuntime)
@@ -1747,7 +1875,7 @@ class TestSsoWiring:
         ``test_sso_wiring.py`` covers the same validator without an app.
         """
         app = create_app(self._vanguard_settings(tmp_path, jwks_max_stale_seconds=12_345))
-        with patch("httpx.AsyncClient", return_value=_StaticAsyncClient([])):
+        with _lifespan_clients(_StaticAsyncClient([])):
             async with lifespan(app):
                 validator = app.state.sso.validator
                 assert validator._algorithms == get_profile("vanguard").id_token_algorithms
@@ -1994,7 +2122,7 @@ class TestLifespanShutdown:
 
         monkeypatch.setattr(app.state.blob_service, "reconcile_inline_custody_publications", _fail_reconciliation)
         with (
-            patch("httpx.AsyncClient", return_value=_StaticAsyncClient([])),
+            _lifespan_clients(_StaticAsyncClient([])),
             pytest.raises(OSError, match="inline custody journal unavailable"),
         ):
             async with lifespan(app):
@@ -2017,7 +2145,7 @@ class TestLifespanShutdown:
 
         monkeypatch.setattr(app.state.session_service, "list_recoverable_run_records", _fail_sweep)
         with (
-            patch("httpx.AsyncClient", return_value=_StaticAsyncClient([])),
+            _lifespan_clients(_StaticAsyncClient([])),
             pytest.raises(OperationalError),
         ):
             async with lifespan(app):
@@ -2044,7 +2172,7 @@ class TestLifespanShutdown:
         monkeypatch.setattr("elspeth.web.app._COMPOSER_BOOT_CONFIG_COUNTER", counter)
         monkeypatch.setattr("elspeth.web.app._COMPOSER_BOOT_CONFIG_PROBE_LATENCY", latency)
         with (
-            patch("httpx.AsyncClient", return_value=_StaticAsyncClient([])),
+            _lifespan_clients(_StaticAsyncClient([])),
             pytest.raises(ComposerBootConfigError, match="composer sampling rejected"),
         ):
             async with lifespan(app):
@@ -2069,7 +2197,7 @@ class TestLifespanShutdown:
             return True
 
         monkeypatch.setattr("elspeth.web.composer.boot_probe.probe_composer_config", _probe)
-        with patch("httpx.AsyncClient", return_value=_StaticAsyncClient([])):
+        with _lifespan_clients(_StaticAsyncClient([])):
             async with lifespan(app):
                 pass
 
@@ -2131,7 +2259,10 @@ class TestLifespanShutdown:
         monkeypatch.setattr(app_module, "_COMPOSER_BOOT_CONFIG_PROBE_LATENCY", latency)
         reached_serving = False
 
-        with capture_logs() as logs, patch("httpx.AsyncClient", return_value=_StaticAsyncClient([])):
+        with (
+            capture_logs() as logs,
+            _lifespan_clients(_StaticAsyncClient([])),
+        ):
             async with lifespan(app):
                 reached_serving = True
 
@@ -2213,7 +2344,7 @@ class TestLifespanShutdown:
                     RunStatus.EMPTY, coordination_token=leader_coordination_token(repositories, landscape_run_id)
                 )
 
-        with patch("httpx.AsyncClient", return_value=_StaticAsyncClient([])):
+        with _lifespan_clients(_StaticAsyncClient([])):
             async with lifespan(app):
                 pass
 
@@ -2265,7 +2396,10 @@ class TestLifespanShutdown:
         finally:
             authority.release(execute_context)
 
-        with capture_logs() as logs, patch("httpx.AsyncClient", return_value=_StaticAsyncClient([])):
+        with (
+            capture_logs() as logs,
+            _lifespan_clients(_StaticAsyncClient([])),
+        ):
             async with lifespan(app):
                 pass
 
@@ -2307,7 +2441,7 @@ class TestLifespanShutdown:
         finally:
             authority.release(execute_context)
 
-        with patch("httpx.AsyncClient", return_value=_StaticAsyncClient([])):
+        with _lifespan_clients(_StaticAsyncClient([])):
             async with lifespan(app):
                 pass
         updated = _read_run_after_shutdown(app.state.settings, service, web_run.id)
@@ -2405,7 +2539,7 @@ class TestLifespanShutdown:
         monkeypatch.setattr("elspeth.web.app._COMPOSER_BOOT_CONFIG_COUNTER", counter)
         monkeypatch.setattr("elspeth.web.app._COMPOSER_BOOT_CONFIG_PROBE_LATENCY", latency)
 
-        with patch("httpx.AsyncClient", return_value=_StaticAsyncClient([])):
+        with _lifespan_clients(_StaticAsyncClient([])):
             async with lifespan(app):
                 pass
 
@@ -2460,7 +2594,7 @@ class TestLifespanShutdown:
         monkeypatch.setattr("elspeth.web.app._COMPOSER_BOOT_CONFIG_COUNTER", counter)
         monkeypatch.setattr("elspeth.web.app._COMPOSER_BOOT_CONFIG_PROBE_LATENCY", latency)
 
-        with patch("httpx.AsyncClient", return_value=_StaticAsyncClient([])):
+        with _lifespan_clients(_StaticAsyncClient([])):
             async with lifespan(app):
                 pass
 
@@ -2498,7 +2632,7 @@ class TestLifespanShutdown:
         monkeypatch.setattr("elspeth.web.app._COMPOSER_BOOT_CONFIG_COUNTER", counter)
         monkeypatch.setattr("elspeth.web.app._COMPOSER_BOOT_CONFIG_PROBE_LATENCY", latency)
 
-        with patch("httpx.AsyncClient", return_value=_StaticAsyncClient([])):
+        with _lifespan_clients(_StaticAsyncClient([])):
             async with lifespan(app):
                 pass
 
@@ -2527,7 +2661,7 @@ class TestLifespanShutdown:
 
         monkeypatch.setattr("elspeth.web.composer.boot_probe.probe_composer_config", _probe)
         with (
-            patch("httpx.AsyncClient", return_value=_StaticAsyncClient([])),
+            _lifespan_clients(_StaticAsyncClient([])),
             patch("elspeth.web.app.asyncio.wait_for", new=_wait_with_delay),
         ):
             async with lifespan(app):
@@ -2564,7 +2698,7 @@ class TestLifespanShutdown:
 
         monkeypatch.setattr("elspeth.web.composer.boot_probe.probe_composer_config", _probe)
         with (
-            patch("httpx.AsyncClient", return_value=_StaticAsyncClient([])),
+            _lifespan_clients(_StaticAsyncClient([])),
             patch("elspeth.web.app.asyncio.wait_for", new=_wait_with_delay),
         ):
             async with lifespan(app):
@@ -2603,7 +2737,10 @@ class TestLifespanShutdown:
         monkeypatch.setattr("elspeth.web.app._COMPOSER_BOOT_CONFIG_PROBE_LATENCY", latency)
 
         if rejected_surface == "hatch_terminal":
-            with capture_logs() as logs, patch("httpx.AsyncClient", return_value=_StaticAsyncClient([])):
+            with (
+                capture_logs() as logs,
+                _lifespan_clients(_StaticAsyncClient([])),
+            ):
                 async with lifespan(app):
                     pass
             assert sent == ["loop_tools", "planner_tools", "hatch_terminal", "advisor"]
@@ -2624,7 +2761,7 @@ class TestLifespanShutdown:
             assert "rejected by" not in repr(event)
         else:
             with (
-                patch("httpx.AsyncClient", return_value=_StaticAsyncClient([])),
+                _lifespan_clients(_StaticAsyncClient([])),
                 pytest.raises(ComposerBootConfigError, match=f"surface={rejected_surface}"),
             ):
                 async with lifespan(app):
@@ -2731,7 +2868,7 @@ class TestLifespanShutdown:
 
         with (
             capture_logs() as logs,
-            patch("httpx.AsyncClient", return_value=_StaticAsyncClient([])),
+            _lifespan_clients(_StaticAsyncClient([])),
             patch("elspeth.web.app.asyncio.wait_for", wraps=asyncio.wait_for) as wait_for,
         ):
             await asyncio.wait_for(_enter_and_exit_lifespan(), timeout=5.0)
@@ -2769,7 +2906,10 @@ class TestLifespanShutdown:
         monkeypatch.setattr("elspeth.web.app._COMPOSER_BOOT_CONFIG_PROBE_LATENCY", latency)
         monkeypatch.setattr("elspeth.web.app._COMPOSER_BOOT_PROBE_DEADLINE_SECONDS", 0.0)
 
-        with capture_logs() as logs, patch("httpx.AsyncClient", return_value=_StaticAsyncClient([])):
+        with (
+            capture_logs() as logs,
+            _lifespan_clients(_StaticAsyncClient([])),
+        ):
             async with lifespan(app):
                 pass
 
@@ -2795,7 +2935,10 @@ class TestLifespanShutdown:
             return True
 
         monkeypatch.setattr("elspeth.web.composer.boot_probe.probe_composer_config", _probe)
-        with capture_logs() as logs, patch("httpx.AsyncClient", return_value=_StaticAsyncClient([])):
+        with (
+            capture_logs() as logs,
+            _lifespan_clients(_StaticAsyncClient([])),
+        ):
             async with lifespan(app):
                 pass
 
@@ -2817,7 +2960,7 @@ class TestLifespanShutdown:
         monkeypatch.setattr("elspeth.web.app._COMPOSER_BOOT_CONFIG_PROBE_LATENCY", latency)
 
         with (
-            patch("httpx.AsyncClient", return_value=_StaticAsyncClient([])),
+            _lifespan_clients(_StaticAsyncClient([])),
             pytest.raises(TypeError, match="signature drift"),
         ):
             async with lifespan(app):
@@ -2854,7 +2997,7 @@ class TestLifespanShutdown:
         )
 
         with (
-            patch("httpx.AsyncClient", return_value=_EnteringAsyncClientRaises()),
+            _lifespan_clients(_EnteringAsyncClientRaises()),
             pytest.raises(OSError, match="catalog client context failed"),
         ):
             async with lifespan(app):
@@ -2951,6 +3094,7 @@ class TestLifespanShutdown:
     ) -> None:
         base_dir = tmp_path / deployment_target / "base"
         app = create_app(_settings(base_dir, composer_boot_probe_enabled=False))
+        _use_provisioned_landscape(app, monkeypatch, url=app.state.settings.get_landscape_url())
         if state_mode == "external-postgresql":
             app.state.settings = _external_settings(
                 tmp_path / deployment_target / "runtime",
@@ -2968,13 +3112,15 @@ class TestLifespanShutdown:
 
         one_shot_calls: list[bool] = []
         periodic_calls: list[bool] = []
+        audit_engines: list[object] = []
         periodic_started = asyncio.Event()
 
         coordinator_type = app_module.RunRecoveryCoordinator
 
-        def coordinator(*args, create_tables: bool, **kwargs):
+        def coordinator(*args, create_tables: bool, audit_engine: object, **kwargs):
             one_shot_calls.append(create_tables)
-            return coordinator_type(*args, create_tables=create_tables, **kwargs)
+            audit_engines.append(audit_engine)
+            return coordinator_type(*args, create_tables=create_tables, audit_engine=audit_engine, **kwargs)
 
         async def periodic(*_args: object, create_tables: bool, **_kwargs: object) -> None:
             periodic_calls.append(create_tables)
@@ -2984,9 +3130,13 @@ class TestLifespanShutdown:
         monkeypatch.setattr(app_module, "RunRecoveryCoordinator", coordinator)
         monkeypatch.setattr(app_module, "_periodic_orphan_cleanup", periodic)
 
-        with patch("httpx.AsyncClient", return_value=_StaticAsyncClient([])):
+        with _lifespan_clients(_StaticAsyncClient([])):
             async with lifespan(app):
                 await asyncio.wait_for(periodic_started.wait(), timeout=5.0)
+                assert app.state.share_grants.policy.reopen_policy.shared is (state_mode == "external-postgresql")
+                # The recovery pass judges a failed observation with the engine of
+                # the audit database this process keeps open.
+                assert audit_engines == [app.state.share_grants.db.engine]
 
         assert one_shot_calls == [expected_create_tables]
         assert periodic_calls == [expected_create_tables]
@@ -3188,27 +3338,57 @@ class TestPeriodicOrphanCleanup:
     """Tests for _periodic_orphan_cleanup background task."""
 
     @pytest.mark.asyncio
-    async def test_archive_mount_failure_retries_are_bounded_and_redacted(self, monkeypatch) -> None:
+    @pytest.mark.parametrize(
+        "failure",
+        [
+            pytest.param(OSError(5, "private archive path", "/private/archive"), id="no_answer"),
+            pytest.param(OSError(116, "private archive path"), id="stale_handle"),
+            pytest.param(ArchiveQuarantineIntegrityError("data directory is missing"), id="folder_absent"),
+            pytest.param(AsyncWorkerAdmissionTimeoutError("private: no worker was free"), id="no_worker_free"),
+            pytest.param(refused(sqlite3.SQLITE_FULL, "private: database or disk is full"), id="store_refuses"),
+        ],
+    )
+    async def test_archive_cleanup_that_cannot_look_never_ends_the_task(self, monkeypatch, failure: Exception) -> None:
+        """Runs are looked at in each pass, the cleanup is tried again, and each failed pass says how many came before it."""
         sessions = _RecordingSessionService()
-        calls = 0
+        away = 6
+        attempts = 0
+        both_waits_over = asyncio.Event()
 
-        async def fail_archive_cleanup() -> int:
-            nonlocal calls
-            calls += 1
-            raise OSError(5, "private archive path must not reach logs", "/private/archive")
+        async def cleanup() -> int:
+            nonlocal attempts
+            attempts += 1
+            if attempts > 2 * (away + 1):
+                both_waits_over.set()
+                return 0
+            # Two waits, each ended by one pass that reaches the store.
+            if attempts % (away + 1) != 0:
+                raise failure
+            return 0
 
-        monkeypatch.setattr(sessions, "reconcile_consumed_archives", fail_archive_cleanup)
-        with capture_logs() as logs, pytest.raises(OSError):
-            await asyncio.wait_for(
+        monkeypatch.setattr(sessions, "reconcile_consumed_archives", cleanup)
+        with capture_logs() as logs:
+            task = asyncio.create_task(
                 _periodic_orphan_cleanup(
-                    sessions, _RecordingExecutionService(), build_sessions_telemetry(), interval_seconds=0, max_age_seconds=900
-                ),
-                timeout=5,
+                    sessions,
+                    _RecordingExecutionService(),
+                    build_sessions_telemetry(),
+                    session_engine=sqlite_engine(),
+                    interval_seconds=0,
+                    max_age_seconds=900,
+                )
             )
-        assert calls == app_module._ORPHAN_CLEANUP_MAX_CONSECUTIVE_FAILURES
-        assert len(sessions.cancel_all_orphaned_runs_calls) == calls - 1
-        assert [entry["consecutive_failures"] for entry in logs] == list(range(1, calls))
-        assert all(entry["event"] == "periodic_archive_cleanup_pending" and entry["errno"] == 5 for entry in logs)
+            waiter = asyncio.create_task(both_waits_over.wait())
+            await asyncio.wait({task, waiter}, timeout=10, return_when=asyncio.FIRST_COMPLETED)
+            assert both_waits_over.is_set() and not task.done()
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        assert len(sessions.cancel_all_orphaned_runs_calls) >= 2 * (away + 1)
+        one_wait = [("periodic_archive_cleanup_pending", count) for count in range(1, 5)]
+        one_wait += [("periodic_orphan_cleanup_escalating", 5), ("periodic_orphan_cleanup_escalating", 6)]
+        failed = [(entry["event"], entry["consecutive_failures"]) for entry in logs if "consecutive_failures" in entry]
+        assert failed == one_wait * 2
+        assert [entry["failed_passes"] for entry in logs if entry["event"] == "periodic_archive_cleanup_resumed"] == [away, away]
         assert "private" not in str(logs)
 
     @pytest.mark.asyncio
@@ -3254,7 +3434,9 @@ class TestPeriodicOrphanCleanup:
 
         telemetry = build_sessions_telemetry()
         task = asyncio.create_task(
-            _periodic_orphan_cleanup(session_service, execution_service, telemetry, interval_seconds=0, max_age_seconds=900)
+            _periodic_orphan_cleanup(
+                session_service, execution_service, telemetry, session_engine=sqlite_engine(), interval_seconds=0, max_age_seconds=900
+            )
         )
         try:
             await asyncio.wait_for(called.wait(), timeout=5.0)
@@ -3285,7 +3467,9 @@ class TestPeriodicOrphanCleanup:
         telemetry = build_sessions_telemetry()
 
         task = asyncio.create_task(
-            _periodic_orphan_cleanup(session_service, execution_service, telemetry, interval_seconds=0, max_age_seconds=900)
+            _periodic_orphan_cleanup(
+                session_service, execution_service, telemetry, session_engine=sqlite_engine(), interval_seconds=0, max_age_seconds=900
+            )
         )
         try:
             await asyncio.wait_for(cleanup_called.wait(), timeout=5.0)
@@ -3332,7 +3516,7 @@ class TestPeriodicOrphanCleanup:
         async def cancel_side_effect(**_: object) -> int:
             call_count["n"] += 1
             if call_count["n"] == 1:
-                raise OperationalError("SELECT * FROM runs", {}, Exception("db unavailable"))
+                raise busy_store()
             recovered.set()
             return 2
 
@@ -3342,7 +3526,9 @@ class TestPeriodicOrphanCleanup:
         with capture_logs() as cap_logs:
             telemetry = build_sessions_telemetry()
             task = asyncio.create_task(
-                _periodic_orphan_cleanup(session_service, execution_service, telemetry, interval_seconds=0, max_age_seconds=3600)
+                _periodic_orphan_cleanup(
+                    session_service, execution_service, telemetry, session_engine=sqlite_engine(), interval_seconds=0, max_age_seconds=3600
+                )
             )
             try:
                 await asyncio.wait_for(recovered.wait(), timeout=5.0)
@@ -3409,6 +3595,7 @@ class TestPeriodicOrphanCleanup:
                     _RecordSessionService(),  # type: ignore[arg-type]
                     _RecordingExecutionService(),
                     telemetry,
+                    session_engine=sqlite_engine(),
                     interval_seconds=0,
                     max_age_seconds=3600,
                     landscape_url="postgresql://runtime@db/landscape",
@@ -3430,7 +3617,9 @@ class TestPeriodicOrphanCleanup:
 
         telemetry = build_sessions_telemetry()
         task = asyncio.create_task(
-            _periodic_orphan_cleanup(session_service, execution_service, telemetry, interval_seconds=10, max_age_seconds=3600)
+            _periodic_orphan_cleanup(
+                session_service, execution_service, telemetry, session_engine=sqlite_engine(), interval_seconds=10, max_age_seconds=3600
+            )
         )
         await asyncio.sleep(0.01)
         task.cancel()
@@ -3466,7 +3655,9 @@ class TestPeriodicOrphanCleanup:
         with capture_logs() as cap_logs:
             telemetry = build_sessions_telemetry()
             task = asyncio.create_task(
-                _periodic_orphan_cleanup(session_service, execution_service, telemetry, interval_seconds=0, max_age_seconds=3600)
+                _periodic_orphan_cleanup(
+                    session_service, execution_service, telemetry, session_engine=sqlite_engine(), interval_seconds=0, max_age_seconds=3600
+                )
             )
             # Task must terminate on its own with the AttributeError.
             # ``asyncio.wait_for`` provides the deterministic wait: if the
@@ -3506,7 +3697,9 @@ class TestPeriodicOrphanCleanup:
 
         telemetry = build_sessions_telemetry()
         task = asyncio.create_task(
-            _periodic_orphan_cleanup(session_service, execution_service, telemetry, interval_seconds=0, max_age_seconds=3600)
+            _periodic_orphan_cleanup(
+                session_service, execution_service, telemetry, session_engine=sqlite_engine(), interval_seconds=0, max_age_seconds=3600
+            )
         )
         await asyncio.wait_for(cleanup_called.wait(), timeout=5.0)
         task.cancel()
@@ -3523,71 +3716,49 @@ class TestPeriodicOrphanCleanup:
         ]
 
     @pytest.mark.asyncio
-    async def test_persistent_operational_error_escalates_after_bound(self) -> None:
-        """Contention absorption is bounded: after the consecutive-failure
-        bound the sweeper stops presuming transience and re-raises, so the
-        stored failure surfaces through the task-death route instead of being
-        logged every interval forever."""
+    async def test_a_session_store_without_an_answer_never_ends_the_task(self) -> None:
+        """Six passes without an answer, then one that gets through, twice: the count starts again, and an alert finds the fifth."""
+        away = 6
+        calls = 0
+        both_waits_over = asyncio.Event()
 
-        async def always_fail(**_: object) -> int:
-            raise OperationalError("SELECT * FROM runs", {}, Exception("db unavailable"))
-
-        session_service = _RecordingSessionService(cancel_side_effect=always_fail)
-        execution_service = _RecordingExecutionService()
-
-        with capture_logs() as cap_logs:
-            telemetry = build_sessions_telemetry()
-            task = asyncio.create_task(
-                _periodic_orphan_cleanup(session_service, execution_service, telemetry, interval_seconds=0, max_age_seconds=3600)
-            )
-            with pytest.raises(OperationalError):
-                await asyncio.wait_for(task, timeout=5.0)
-
-        bound = app_module._ORPHAN_CLEANUP_MAX_CONSECUTIVE_FAILURES
-        assert len(session_service.cancel_all_orphaned_runs_calls) == bound
-
-        failure_events = [entry for entry in cap_logs if entry.get("event") == "periodic_orphan_cleanup_failed"]
-        escalation_events = [entry for entry in cap_logs if entry.get("event") == "periodic_orphan_cleanup_escalating"]
-        assert len(failure_events) == bound - 1
-        assert len(escalation_events) == 1
-        event = escalation_events[0]
-        assert event["exc_class"] == "OperationalError"
-        assert event["consecutive_failures"] == bound
-        # The redaction pattern holds on the escalation event too.
-        assert "db unavailable" not in str(event)
-        assert "SELECT * FROM runs" not in str(event)
-
-    @pytest.mark.asyncio
-    async def test_recovery_resets_the_escalation_counter(self) -> None:
-        """A successful sweep resets the consecutive-failure counter: only an
-        unbroken failure run escalates. Without the reset, the post-recovery
-        failure below would be failure number ``bound`` and kill the task, and
-        the second recovery would never be observed."""
-        bound = app_module._ORPHAN_CLEANUP_MAX_CONSECUTIVE_FAILURES
-        second_recovery = asyncio.Event()
-        call_count = {"n": 0}
-
-        async def fail_recover_fail_recover(**_: object) -> int:
-            call_count["n"] += 1
-            if call_count["n"] <= bound - 1 or call_count["n"] == bound + 1:
-                raise OperationalError("stmt", {}, Exception("db unavailable"))
-            if call_count["n"] >= bound + 2:
-                second_recovery.set()
+        async def store(**_: object) -> int:
+            nonlocal calls
+            calls += 1
+            if calls > 2 * (away + 1):
+                both_waits_over.set()
+                return 0
+            if calls % (away + 1) != 0:
+                raise busy_store()
             return 0
 
-        session_service = _RecordingSessionService(cancel_side_effect=fail_recover_fail_recover)
-        execution_service = _RecordingExecutionService()
-
-        telemetry = build_sessions_telemetry()
-        task = asyncio.create_task(
-            _periodic_orphan_cleanup(session_service, execution_service, telemetry, interval_seconds=0, max_age_seconds=3600)
-        )
-        try:
-            await asyncio.wait_for(second_recovery.wait(), timeout=5.0)
-        finally:
+        session_service = _RecordingSessionService(cancel_side_effect=store)
+        with capture_logs() as cap_logs:
+            task = asyncio.create_task(
+                _periodic_orphan_cleanup(
+                    session_service,
+                    _RecordingExecutionService(),
+                    build_sessions_telemetry(),
+                    session_engine=sqlite_engine(),
+                    interval_seconds=0,
+                    max_age_seconds=3600,
+                )
+            )
+            waiter = asyncio.create_task(both_waits_over.wait())
+            await asyncio.wait({task, waiter}, timeout=10, return_when=asyncio.FIRST_COMPLETED)
+            assert both_waits_over.is_set() and not task.done()
             task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await task
+            await asyncio.gather(task, return_exceptions=True)
+
+        one_wait = [("periodic_orphan_cleanup_failed", count) for count in range(1, 5)]
+        one_wait += [("periodic_orphan_cleanup_escalating", 5), ("periodic_orphan_cleanup_escalating", 6)]
+        failed = [entry for entry in cap_logs if "consecutive_failures" in entry]
+        assert [(entry["event"], entry["consecutive_failures"]) for entry in failed] == one_wait * 2
+        assert {entry["exc_class"] for entry in failed} == {"OperationalError"}
+        assert [entry["failed_passes"] for entry in cap_logs if entry["event"] == "periodic_orphan_cleanup_resumed"] == [away, away]
+        # The redaction pattern holds on every one of them.
+        assert "db unavailable" not in str(cap_logs)
+        assert "SELECT * FROM runs" not in str(cap_logs)
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
@@ -3612,7 +3783,9 @@ class TestPeriodicOrphanCleanup:
         with capture_logs() as cap_logs:
             telemetry = build_sessions_telemetry()
             task = asyncio.create_task(
-                _periodic_orphan_cleanup(session_service, execution_service, telemetry, interval_seconds=0, max_age_seconds=3600)
+                _periodic_orphan_cleanup(
+                    session_service, execution_service, telemetry, session_engine=sqlite_engine(), interval_seconds=0, max_age_seconds=3600
+                )
             )
             with pytest.raises(type(standing_exc)):
                 await asyncio.wait_for(task, timeout=5.0)
@@ -4497,6 +4670,20 @@ class TestSecretsExceptionHandlers:
 class TestDeploymentStateModeStartup:
     """Application startup policy is selected by resolved state mode."""
 
+    def test_session_engine_reports_database_url_category(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        from elspeth.contracts.database_url import parse_database_url
+
+        def reject(*_args: object, **_kwargs: object) -> None:
+            parse_database_url("postgresql://RoleK9:AppNeedleK9@HostK9:AppNeedleK9/StoreK9")  # secret-scan: allow-this-line
+
+        monkeypatch.setattr(app_module, "create_session_engine", reject)
+        with pytest.raises(ExternalStateSchemaNotReadyError) as caught:
+            create_app(_external_settings(tmp_path, "default"))
+        assert "session_schema" in str(caught.value)
+        assert "bad_port" in str(caught.value)
+        for fragment in ("postgresql", "RoleK9", "AppNeedleK9", "HostK9", "StoreK9"):
+            assert fragment not in str(caught.value)
+
     @pytest.mark.parametrize(
         "settings",
         [
@@ -4662,7 +4849,8 @@ class TestDeploymentStateModeStartup:
 
         def reject(*_args: object, **_kwargs: object) -> None:
             raise ExternalStateSchemaNotReadyError(
-                f"External-state session_schema is {state.lower()}; Run 'elspeth doctor deployment' for full diagnostics."
+                f"External-state session_schema is {state.lower()}; Run 'elspeth doctor deployment' for full diagnostics.",
+                label="session_schema",
             )
 
         monkeypatch.setattr(engine, "dispose", dispose)
@@ -4683,7 +4871,7 @@ class TestDeploymentStateModeStartup:
     ) -> None:
         settings = _external_settings(tmp_path, "linux-systemd")
         engine = create_engine("sqlite:///:memory:")
-        primary = ExternalStateSchemaNotReadyError("primary schema validation failure")
+        primary = ExternalStateSchemaNotReadyError("primary schema validation failure", label="session_schema")
         cleanup_sentinel = "dispose-cleanup-sensitive-detail"
         cleanup_detail = f"{cleanup_sentinel}: {settings.session_db_url}"
         cleanup_error = RuntimeError(cleanup_detail)
@@ -4831,10 +5019,11 @@ class TestDeploymentStateModeStartup:
         with LandscapeDB.from_url(audit_url):
             pass
         monkeypatch.setattr(app.state.auth_audit_recorder, "landscape_url", audit_url)
+        _use_provisioned_landscape(app, monkeypatch, url=audit_url)
 
-        with patch("httpx.AsyncClient", return_value=_StaticAsyncClient([])):
+        with _lifespan_clients(_StaticAsyncClient([])):
             async with lifespan(app):
-                pass
+                assert app.state.share_grants.policy.reopen_policy.shared
 
         app.state._session_engine_finalizer()
         assert dispose_calls == 1
@@ -4955,7 +5144,7 @@ class TestAwsEcsValidateOnlyStartup:
         self,
         tmp_path: Path,
         monkeypatch: pytest.MonkeyPatch,
-        label: str,
+        label: external_state_startup_module.SchemaLabel,
         state: str,
     ) -> None:
         settings = _aws_settings(tmp_path)
@@ -4963,7 +5152,9 @@ class TestAwsEcsValidateOnlyStartup:
         initialize_calls = 0
 
         def reject(*_args: object, **_kwargs: object) -> None:
-            raise AwsEcsSchemaNotReadyError(f"AWS ECS {label} is {state.lower()}. Run 'elspeth doctor aws-ecs' for full diagnostics.")
+            raise AwsEcsSchemaNotReadyError(
+                f"AWS ECS {label} is {state.lower()}. Run 'elspeth doctor aws-ecs' for full diagnostics.", label=label
+            )
 
         def initialize(*_args: object, **_kwargs: object) -> None:
             nonlocal initialize_calls
@@ -4983,7 +5174,7 @@ class TestAwsEcsValidateOnlyStartup:
     @pytest.mark.parametrize(
         "error",
         [
-            AwsEcsSchemaNotReadyError("connectivity exhausted"),
+            AwsEcsSchemaNotReadyError("connectivity exhausted", label="session_schema"),
             SchemaCompatibilityError("opaque schema detail"),
             RuntimeError("unexpected probe bug"),
             KeyboardInterrupt(),
@@ -5029,7 +5220,9 @@ class TestAwsEcsValidateOnlyStartup:
         monkeypatch.setattr(
             app_module,
             "validate_only_schema_or_raise",
-            lambda *_args, **_kwargs: (_ for _ in ()).throw(AwsEcsSchemaNotReadyError("session_schema; run doctor")),
+            lambda *_args, **_kwargs: (_ for _ in ()).throw(
+                AwsEcsSchemaNotReadyError("session_schema; run doctor", label="session_schema")
+            ),
             raising=False,
         )
 
@@ -5038,15 +5231,28 @@ class TestAwsEcsValidateOnlyStartup:
 
         assert (settings.data_dir / "auth.db").exists() is False
 
-    def test_unsupported_session_driver_fails_contract_before_engine_with_static_diagnostic(self, tmp_path: Path) -> None:
+    def test_unsupported_session_driver_fails_contract_before_engine_with_static_diagnostic(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         sentinel_driver = "sentinel_driver_raw_sqlalchemy_text"
-        session_url = f"postgresql+{sentinel_driver}://runtime@db/session"
-        settings = _aws_settings(tmp_path, session_db_url=session_url)
+        valid = _aws_settings(tmp_path)
+        session_url = valid.get_session_db_url().replace("postgresql+psycopg:", f"postgresql+{sentinel_driver}:", 1)
+        monkeypatch.setattr(app_module, "create_session_engine", lambda *_args, **_kwargs: pytest.fail("session engine constructed"))
 
-        with capture_logs() as logs, pytest.raises(AwsEcsStartupContractError) as exc_info:
-            create_app(settings)
+        with capture_logs() as logs:
+            with pytest.raises(ValidationError, match="unsupported_driver") as config_error:
+                _aws_settings(tmp_path, session_db_url=session_url)
+            assert config_error.value.errors()[0]["loc"] == ("session_db_url",)
 
-        rendered = repr(exc_info.value)
+            # Normal construction refuses this driver. Exercise the independent
+            # startup checks with an unvalidated copy of otherwise valid settings.
+            settings = valid.model_copy(update={"session_db_url": session_url})
+            with pytest.raises(DeploymentConfigurationError, match=r"session_db_url.*unsupported_driver") as mode_error:
+                create_app(settings)
+            with pytest.raises(AwsEcsStartupContractError) as exc_info:
+                aws_ecs_startup_module.enforce_aws_ecs_contract(settings, resolved_state_mode="external-postgresql")
+
+        rendered = repr((config_error.value, mode_error.value, exc_info.value))
         assert "session_db_url" in str(exc_info.value)
         assert "Run 'elspeth doctor aws-ecs' for full diagnostics." in str(exc_info.value)
         assert exc_info.value.__cause__ is None
@@ -5355,7 +5561,7 @@ class TestWebInstanceMembershipWiring:
         spy = _SpyMembership(app.state.instance_draining)
         app.state.web_instance_membership = spy
         assert app.state.instance_draining is spy.draining
-        with patch("httpx.AsyncClient", return_value=_StaticAsyncClient([])):
+        with _lifespan_clients(_StaticAsyncClient([])):
             async with lifespan(app):
                 assert spy.order == ["start"]
                 assert not app.state.instance_draining.is_set()

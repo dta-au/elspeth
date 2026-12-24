@@ -8,6 +8,7 @@ fix is to the orchestrator, not to these assertions.
 
 from __future__ import annotations
 
+import threading
 from collections.abc import Mapping
 from typing import Any
 from unittest.mock import patch
@@ -191,7 +192,9 @@ class TestExecuteRunCharacterization:
             config=config,
             graph=graph,
             payload_store=payload_store,
+            shutdown_event=threading.Event(),
             coordination_token=leader_coordination_token(factory, run_id),
+            check_coordination_latch=None,
         )
 
         # _execute_run returns RUNNING — run() wrapper sets COMPLETED
@@ -219,7 +222,9 @@ class TestExecuteRunCharacterization:
             config=config,
             graph=graph,
             payload_store=payload_store,
+            shutdown_event=threading.Event(),
             coordination_token=leader_coordination_token(factory, run_id),
+            check_coordination_latch=None,
         )
 
         # Output sink gets 3 valid rows (doubled)
@@ -255,7 +260,9 @@ class TestExecuteRunCharacterization:
                 config=config,
                 graph=graph,
                 payload_store=payload_store,
+                shutdown_event=threading.Event(),
                 coordination_token=leader_coordination_token(factory, run_id),
+                check_coordination_latch=None,
             )
 
         # All 3 valid rows should have been processed
@@ -285,7 +292,9 @@ class TestExecuteRunCharacterization:
             config=config,
             graph=graph,
             payload_store=payload_store,
+            shutdown_event=threading.Event(),
             coordination_token=leader_coordination_token(factory, run_id),
+            check_coordination_latch=None,
         )
 
         # Check that field resolution was recorded on the runs table
@@ -319,7 +328,9 @@ class TestExecuteRunCharacterization:
             config=config,
             graph=graph,
             payload_store=payload_store,
+            shutdown_event=threading.Event(),
             coordination_token=leader_coordination_token(factory, run_id),
+            check_coordination_latch=None,
         )
 
         assert db._engine is not None
@@ -379,7 +390,9 @@ class TestExecuteRunCharacterization:
                 config=config,
                 graph=graph,
                 payload_store=payload_store,
+                shutdown_event=threading.Event(),
                 coordination_token=leader_coordination_token(factory, run_id),
+                check_coordination_latch=None,
             )
         assert isinstance(exc_info.value.original_error, RuntimeError)
         assert str(exc_info.value.original_error) == "deliberate error for characterization test"
@@ -464,7 +477,9 @@ class TestResumePathCharacterization:
             config=config,
             graph=graph,
             payload_store=payload_store,
+            shutdown_event=threading.Event(),
             coordination_token=leader_coordination_token(factory, run_id),
+            check_coordination_latch=None,
         )
 
         # Reset counters — we only care about resume behavior
@@ -489,7 +504,10 @@ class TestResumePathCharacterization:
                 graph=graph,
                 barrier_restore=None,
                 payload_store=payload_store,
+                shutdown_event=threading.Event(),
                 coordination_token=leader_coordination_token(factory, run_id),
+                check_coordination_latch=None,
+                stop_cause=None,
             )
 
         # _process_resumed_rows also returns RUNNING (same as _execute_run)
@@ -624,9 +642,11 @@ class TestAggregationCharacterization:
             config=config,
             graph=graph,
             payload_store=payload_store,
+            shutdown_event=threading.Event(),
             # Slice 3 (ADR-030 §E.2): journal-first barrier intake requires
             # the run's leader token (begin_run minted the epoch-1 seat).
             coordination_token=leader_coordination_token(factory, run_id),
+            check_coordination_latch=None,
         )
 
         assert result.status == RunStatus.RUNNING
@@ -649,7 +669,9 @@ class TestAggregationCharacterization:
             config=config,
             graph=graph,
             payload_store=payload_store,
+            shutdown_event=threading.Event(),
             coordination_token=leader_coordination_token(factory, run_id),
+            check_coordination_latch=None,
         )
 
         # The single output row should have value=60 (10+20+30) and count=3
@@ -681,7 +703,9 @@ class TestAggregationCharacterization:
             config=config,
             graph=graph,
             payload_store=payload_store,
+            shutdown_event=threading.Event(),
             coordination_token=leader_coordination_token(factory, run_id),
+            check_coordination_latch=None,
         )
 
         # Aggregated output reached the sink (proves flush was inside the loop)

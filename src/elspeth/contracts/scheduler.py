@@ -10,6 +10,7 @@ from enum import StrEnum
 from elspeth.contracts.enums import TerminalOutcome, TerminalPath
 from elspeth.contracts.freeze import freeze_fields, require_int
 from elspeth.contracts.identity import LineageFrame
+from elspeth.contracts.pending_decision import PendingDecisionRef, PendingParkContext, pending_decision_context
 
 
 class TokenWorkStatus(StrEnum):
@@ -40,6 +41,46 @@ class SchedulerEventType(StrEnum):
     # Resume returns a FAILED item whose token has no completed outcome (a claim
     # that died on an exception mid-row) to READY for re-drive.
     RESUME_REQUEUE_FAILED = "resume_requeue_failed"
+
+
+# A row that ends inside its claim: the outcome is recorded and nothing is left
+# to write or run. A sink-bound row, a barrier arrival and a parent whose
+# children still need their work items are not finished by their claim.
+FINISHED_IN_CLAIM_PAIRS = frozenset(
+    {
+        (TerminalOutcome.SUCCESS, TerminalPath.GATE_DISCARDED),
+        (TerminalOutcome.SUCCESS, TerminalPath.FILTER_DROPPED),
+        (TerminalOutcome.FAILURE, TerminalPath.GATE_ERROR_DISCARDED),
+        (TerminalOutcome.FAILURE, TerminalPath.QUARANTINED_AT_SOURCE),
+        (TerminalOutcome.FAILURE, TerminalPath.UNROUTED),
+    }
+)
+# A parent whose children committed with its outcome. Its claim's close creates
+# their work items, so the outcome does not finish the claim.
+CHILDREN_OWED_PAIRS = frozenset(
+    {
+        (TerminalOutcome.TRANSIENT, TerminalPath.FORK_PARENT),
+        (TerminalOutcome.TRANSIENT, TerminalPath.EXPAND_PARENT),
+    }
+)
+FOLLOWER_RESULT_PAIRS = FINISHED_IN_CLAIM_PAIRS | CHILDREN_OWED_PAIRS
+
+
+@dataclass(frozen=True, slots=True)
+class FollowerResultFact:
+    """One follower's sinkless live result, bound to its disposition event."""
+
+    outcome: TerminalOutcome
+    path: TerminalPath
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.outcome, TerminalOutcome) or not isinstance(self.path, TerminalPath):
+            raise TypeError("Follower result requires a TerminalOutcome and TerminalPath")
+        if (self.outcome, self.path) not in FOLLOWER_RESULT_PAIRS:
+            raise ValueError(f"Unsupported follower result ({self.outcome!r}, {self.path!r})")
+
+    def event_context(self) -> dict[str, str]:
+        return {"follower_outcome": self.outcome.value, "follower_path": self.path.value}
 
 
 @dataclass(frozen=True, slots=True)
@@ -105,6 +146,12 @@ class CollectorGroupAwaitingVerdict:
     has_adopted_loss: bool
 
 
+# Both in-claim and intake escalation use the same natural key. This reason
+# denotes a failed inner group, distinct from a row union's direct closure
+# and from a best-effort collector losing its entire roster.
+GROUP_FAILED_REASON = "group_failed"
+
+
 @dataclass(frozen=True)
 class GroupLossSpec:
     """Durable group-loss record riding a lossy disposition (spec §6.2, rev 3.2).
@@ -133,6 +180,10 @@ class GroupLossSpec:
     # leaves the loss for the intake replay, which is then its only
     # application.
     applied_in_memory_epoch: int | None = None
+    # The loss is already in the ledger: it committed with the outcome of the
+    # token this claim holds. The claim's close then writes nothing for it
+    # except the adoption above.
+    committed_with_outcome: bool = False
 
 
 @dataclass(frozen=True)
@@ -204,6 +255,15 @@ class TokenWorkItem:
     # NULL = intake-pending (deposited but not yet adopted); the per-iteration
     # journal-first intake filters on IS NULL.
     barrier_adopted_epoch: int | None = None
+    pending_decision: PendingDecisionRef | None = None
+    # Named by ``claim_ready`` with the claim, and False on every other read:
+    # another work item of this token was claimed more than once. The token
+    # may then hold node states of a claim that did not finish, at this item's
+    # steps too, and this claim numbers its attempts above all of them.
+    earlier_claim_lost: bool = False
+
+
+BARRIER_EMISSION_ATTEMPT = 1
 
 
 @dataclass(frozen=True, slots=True)
@@ -216,7 +276,7 @@ class BarrierEmission:
       BLOCKED row under the completing barrier (a buffered passthrough token),
       that row transitions BLOCKED -> PENDING_SINK in place and only the
       handoff bundle (``row_payload_json``, ``sink_name``, ``outcome``,
-      ``path``, ``error_hash``, ``error_message``) is read. Otherwise a fresh
+      ``path``, ``error_hash``, ``error_message``, ``pending_decision``) is read. Otherwise a fresh
       PENDING_SINK row is inserted on the node_id-NULL terminal lane, which
       additionally requires ``row_id``, ``step_index`` and ``ingest_sequence``
       (and ``node_id`` must stay ``None``).
@@ -249,12 +309,25 @@ class BarrierEmission:
     coalesce_name: str | None = None
     row_union_name: str | None = None
     collector_name: str | None = None
-    attempt: int = 1
+    attempt: int = BARRIER_EMISSION_ATTEMPT
+    pending_decision: PendingDecisionRef | None = None
 
     def __post_init__(self) -> None:
         require_int(self.attempt, "attempt", min_value=1)
         require_int(self.step_index, "step_index", optional=True, min_value=0)
         require_int(self.ingest_sequence, "ingest_sequence", optional=True, min_value=0)
+
+    def pending_event_context(self, context: PendingParkContext) -> PendingParkContext | None:
+        """Bind this emission's failure decision to its own parking event."""
+        return pending_decision_context(
+            context,
+            pending_decision=self.pending_decision,
+            sink_name=self.sink_name,
+            outcome=self.outcome,
+            path=self.path,
+            error_hash=self.error_hash,
+            error_message=self.error_message,
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -267,6 +340,7 @@ class BlockedPendingSinkHandoff:
     path: str
     error_hash: str | None
     error_message: str | None
+    pending_decision: PendingDecisionRef | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -340,3 +414,36 @@ class ResumeCoverageRefusal:
             )
         if list(self.first_token_ids) != sorted(set(self.first_token_ids)):
             raise ValueError("first_token_ids must be sorted and distinct")
+
+
+@dataclass(frozen=True, slots=True)
+class RemainingWork:
+    """The work a run still owes, in an order every legal step moves down.
+
+    ``by_position`` maps a pipeline position to its (claimable, blocked) item
+    counts. Work only moves forward through the graph: finishing or blocking an
+    item lowers its own position, and whatever it emits lands at a later one.
+    Compared from the first position on, the counts therefore fall whatever the
+    size of a fan-out, and cannot fall for ever. A merged token continues at the
+    step of its own coalesce, so it takes a position after that barrier's
+    arrivals.
+    """
+
+    rows_entered: int
+    by_position: Mapping[tuple[int, bool], tuple[int, int]]
+    sink_handoffs: int
+    peer_leases: int
+
+    def __post_init__(self) -> None:
+        freeze_fields(self, "by_position")
+
+    def advanced_since(self, earlier: RemainingWork) -> bool:
+        """Whether another source row entered the queue or the run got closer to its end."""
+        if self.rows_entered != earlier.rows_entered:
+            return self.rows_entered > earlier.rows_entered
+        for position in sorted({*self.by_position, *earlier.by_position}):
+            now = self.by_position[position] if position in self.by_position else (0, 0)
+            before = earlier.by_position[position] if position in earlier.by_position else (0, 0)
+            if now != before:
+                return now < before
+        return (self.sink_handoffs, self.peer_leases) < (earlier.sink_handoffs, earlier.peer_leases)

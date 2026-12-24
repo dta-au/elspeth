@@ -21,6 +21,7 @@ from tests.testcontainer.web.test_global_run_recovery_postgres import _expire_fe
 
 from elspeth.contracts.config.runtime import RuntimeCheckpointConfig
 from elspeth.contracts.enums import RunStatus
+from elspeth.contracts.payload_admission import RunPayloadAdmission
 from elspeth.contracts.run_start import RunStartPermitBinding
 from elspeth.contracts.sink_effects import SinkEffectExecutionPurpose, SinkEffectInputKind
 from elspeth.core.checkpoint import CheckpointManager, RecoveryManager
@@ -39,6 +40,8 @@ from elspeth.core.landscape.schema import (
     token_outcomes_table,
     token_work_items_table,
 )
+from elspeth.core.payload_ledger.admission import matches_admission_on
+from elspeth.core.payload_ledger.permit import stage_for_permit
 from elspeth.core.payload_store import FilesystemPayloadStore
 from elspeth.engine.executors.sink import SinkExecutor
 from elspeth.engine.orchestrator import Orchestrator
@@ -131,7 +134,14 @@ def _orchestrator(db: LandscapeDB) -> Orchestrator:
 
 
 def _run_to_seam(
-    db: LandscapeDB, pause: Callable[[], None], base_path: str, binding: RunStartPermitBinding, phase: str, session_url=None, context=None
+    db: LandscapeDB,
+    pause: Callable[[], None],
+    base_path: str,
+    binding: RunStartPermitBinding,
+    payload: RunPayloadAdmission,
+    phase: str,
+    session_url=None,
+    context=None,
 ):
     base = Path(base_path)
     config, graph, settings = _assemble(base, resume=False)
@@ -166,7 +176,8 @@ def _run_to_seam(
                 config,
                 graph,
                 settings=settings,
-                payload_store=FilesystemPayloadStore(base / "payloads"),
+                payload_store=FilesystemPayloadStore(payload.binding.root),
+                payload_admission=payload,
                 shutdown_event=threading.Event(),
                 run_start_permit=binding,
                 openrouter_catalog_sha256="0" * 64,
@@ -183,25 +194,35 @@ def _run_to_seam(
             session_engine.dispose()
 
 
-def _recover(db: LandscapeDB, base_path: str, binding: RunStartPermitBinding) -> None:
+def _recover(db: LandscapeDB, base_path: str, binding: RunStartPermitBinding, payload: RunPayloadAdmission) -> None:
     base = Path(base_path)
     admission = RunStartAdmissionRepository(db).observe(binding)
     assert admission is not None
     resume = admission.state is RunStartAdmissionState.EXECUTING
     config, graph, settings = _assemble(base, resume=resume)
     orchestrator = _orchestrator(db)
-    store = FilesystemPayloadStore(base / "payloads")
+    store = FilesystemPayloadStore(payload.binding.root)
     if resume:
         recovery = RecoveryManager(db, CheckpointManager(db))
         point = recovery.get_resume_point(binding.run_id, graph)
         assert point is not None, recovery.can_resume(binding.run_id, graph)
-        result = orchestrator.resume(point, config, graph, settings=settings, payload_store=store, shutdown_event=threading.Event())
+        result = orchestrator.resume(
+            point,
+            config,
+            graph,
+            settings=settings,
+            payload_store=store,
+            shutdown_event=threading.Event(),
+            # The process that recovers here stands for the service that admitted the run.
+            resumed_by_admitting_service=True,
+        )
     else:
         result = orchestrator.run(
             config,
             graph,
             settings=settings,
             payload_store=store,
+            payload_admission=payload,
             shutdown_event=threading.Event(),
             run_start_permit=binding,
             openrouter_catalog_sha256="0" * 64,
@@ -211,11 +232,11 @@ def _recover(db: LandscapeDB, base_path: str, binding: RunStartPermitBinding) ->
     assert [json.loads(line)["id"] for line in (base / "output.jsonl").read_text().splitlines()] == [1, 2, 3]
 
 
-def _initialize(landscape_url: str, base: Path) -> RunStartPermitBinding:
+def _initialize(landscape_url: str, base: Path) -> tuple[RunStartPermitBinding, RunPayloadAdmission]:
     (base / "input.jsonl").write_text('{"id":1}\n{"id":2}\n{"id":3}\n')
-    with LandscapeDB.from_url(landscape_url):
-        pass
-    return RunStartPermitBinding(str(uuid4()), str(uuid4()), 1, "a" * 64)
+    binding = RunStartPermitBinding(str(uuid4()), str(uuid4()), 1, "a" * 64)
+    with LandscapeDB.from_url(landscape_url) as db:
+        return binding, stage_for_permit(db, root=base / "payloads", permit=binding).admission
 
 
 def _effect_snapshot(db: LandscapeDB, run_id: str):
@@ -229,12 +250,12 @@ def _effect_snapshot(db: LandscapeDB, run_id: str):
 @pytest.mark.parametrize("phase", ["prepared", "checkpoint"])
 def test_sigkill_owner_recovers_same_run_once_in_new_process(engine_handoff_databases, tmp_path: Path, phase: str) -> None:
     _, landscape_url = engine_handoff_databases
-    binding = _initialize(landscape_url, tmp_path)
+    binding, payload = _initialize(landscape_url, tmp_path)
     with spawn_database_process_with_pause(
         database_url=landscape_url,
         seam=phase,
         action=_run_to_seam,
-        action_args=(str(tmp_path), binding, phase),
+        action_args=(str(tmp_path), binding, payload, phase),
     ) as owner:
         ready = owner.wait_until_ready(timeout=60)
         assert ready.pid != os.getpid()
@@ -246,6 +267,7 @@ def test_sigkill_owner_recovers_same_run_once_in_new_process(engine_handoff_data
         assert admission is not None
         assert admission.state is (RunStartAdmissionState.PREPARED if phase == "prepared" else RunStartAdmissionState.EXECUTING)
         with db.engine.connect() as conn:
+            assert matches_admission_on(conn, run_id=binding.run_id, admission=payload, permit=binding)
             assert (
                 conn.execute(
                     select(func.count()).select_from(checkpoints_table).where(checkpoints_table.c.run_id == binding.run_id)
@@ -271,12 +293,13 @@ def test_sigkill_owner_recovers_same_run_once_in_new_process(engine_handoff_data
         database_url=landscape_url,
         seam="recovered",
         action=_recover,
-        action_args=(str(tmp_path), binding),
+        action_args=(str(tmp_path), binding, payload),
     ) as recoverer:
         recoverer.wait_until_ready(timeout=60)
         recoverer.release()
         assert recoverer.wait_for_exit(timeout=10).exitcode == 0
     with LandscapeDB.from_url(landscape_url, create_tables=False) as db, db.engine.connect() as conn:
+        assert matches_admission_on(conn, run_id=binding.run_id, admission=payload, permit=binding)
         assert conn.execute(select(runs_table.c.status).where(runs_table.c.run_id == binding.run_id)).scalar_one() == "completed"
         assert (
             conn.execute(
@@ -292,14 +315,14 @@ def test_sigkill_owner_recovers_same_run_once_in_new_process(engine_handoff_data
 
 def test_replaced_web_owner_with_live_landscape_seat_cannot_start_later_sink_effect(engine_handoff_databases, tmp_path: Path) -> None:
     session_url, landscape_url = engine_handoff_databases
-    binding = _initialize(landscape_url, tmp_path)
+    binding, payload = _initialize(landscape_url, tmp_path)
     engine, authority, context, _state_id, _user_id = _prepare(session_url)
     try:
         with spawn_database_process_with_pause(
             database_url=landscape_url,
             seam="before-later-sink-effect",
             action=_run_to_seam,
-            action_args=(str(tmp_path), binding, "stale", session_url, context),
+            action_args=(str(tmp_path), binding, payload, "stale", session_url, context),
         ) as owner:
             owner.wait_until_ready(timeout=60)
             with LandscapeDB.from_url(landscape_url, create_tables=False) as db:

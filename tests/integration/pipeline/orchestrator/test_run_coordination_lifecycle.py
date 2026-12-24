@@ -19,7 +19,10 @@ import pytest
 from sqlalchemy import select
 
 from elspeth.contracts import RunStatus
+from elspeth.contracts.events import PhaseCompleted, PipelinePhase, RunSummary
+from elspeth.core.events import EventBus
 from elspeth.core.landscape import LandscapeDB
+from elspeth.core.landscape.run_lifecycle_repository import RunLifecycleRepository
 from elspeth.core.landscape.schema import (
     run_coordination_events_table,
     run_coordination_table,
@@ -51,6 +54,60 @@ def _coordination_image(db: LandscapeDB, run_id: str) -> tuple[object, list[obje
 
 class TestRunCoordinationUniformityPin:
     """ADR-030 §H uniformity pin (slice-2 half): N=1 = leader-of-its-own-run."""
+
+    @pytest.mark.parametrize("stamp_fails", [False, True], ids=["report-failed", "stamp-failed"])
+    def test_startup_failure_releases_seat_only_after_failed_stamp(
+        self, tmp_path: Path, payload_store, monkeypatch, stamp_fails: bool
+    ) -> None:
+        run_id = "failed-startup"
+        initial_error = ValueError("database initialization interrupted")
+        summaries: list[str] = []
+        events = EventBus()
+
+        def fail_initialization(event: PhaseCompleted) -> None:
+            if event.phase is PipelinePhase.DATABASE:
+                raise initial_error
+
+        def fail_summary(event: RunSummary) -> None:
+            summaries.append(event.run_id)
+            raise RuntimeError("summary delivery failed")
+
+        events.subscribe(PhaseCompleted, fail_initialization)
+        events.subscribe(RunSummary, fail_summary)
+        if stamp_fails:
+
+            def refuse_finalize(self, status, *, coordination_token):
+                assert status is RunStatus.FAILED and coordination_token.run_id == run_id
+                raise RuntimeError("finalization unavailable")
+
+            monkeypatch.setattr(RunLifecycleRepository, "finalize_run", refuse_finalize)
+        config = PipelineConfig(
+            sources={"primary": as_source(ListSource([{"value": 1}], on_success="default"))},
+            transforms=[],
+            sinks={"default": as_sink(CollectSink())},
+        )
+        with LandscapeDB(f"sqlite:///{tmp_path}/test.db") as db:
+            with pytest.raises(ValueError) as raised:
+                Orchestrator(db, event_bus=events).run(
+                    config, graph=build_production_graph(config), payload_store=payload_store, run_id=run_id
+                )
+
+            assert raised.value is initial_error
+            with db.engine.connect() as conn:
+                status = conn.execute(select(runs_table.c.status).where(runs_table.c.run_id == run_id)).scalar_one()
+            seat, workers, event_types = _coordination_image(db, run_id)
+            if stamp_fails:
+                assert status == RunStatus.RUNNING.value
+                assert summaries == []
+                assert seat.leader_worker_id is not None
+                assert [worker.status for worker in workers] == ["active"]
+                assert event_types == ["worker_register", "leader_acquire"]
+                return
+            assert status == RunStatus.FAILED.value
+            assert summaries == [run_id]
+            assert seat.leader_worker_id is None
+            assert [worker.status for worker in workers] == ["departed"]
+            assert event_types == ["worker_register", "leader_acquire", "finalize", "leader_release"]
 
     def test_normal_run_mints_epoch_1_seat_and_releases_it(self, tmp_path: Path, payload_store) -> None:
         """A plain successful ``run()``:

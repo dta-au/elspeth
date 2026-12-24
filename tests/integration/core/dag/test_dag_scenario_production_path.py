@@ -15,6 +15,7 @@ from pydantic import ValidationError
 from sqlalchemy import Connection, func, select
 
 from elspeth.contracts import RunStatus
+from elspeth.contracts.rate_limit import NO_RATE_LIMIT_REGISTRY
 from elspeth.core.checkpoint.recovery import NonResumableRunError
 from elspeth.core.dag import GraphValidationError
 from elspeth.core.landscape import LandscapeDB, LandscapeExporter
@@ -60,6 +61,7 @@ from tests.fixtures.dag_scenario_corpus.schema import (
     SinkOutputProjection,
     SummaryRunExpectation,
 )
+from tests.helpers.group_loss_facts import group_loss_facts
 
 MANIFEST = load_manifest()
 RUN_CASES = [
@@ -168,32 +170,18 @@ def _deterministic_token_id_factory() -> Any:
     return generate
 
 
-def _ordered_work_item_id(*, reverse: bool) -> Any:
-    def generate(run_id: str, token_id: str, node_id: str | None, attempt: int) -> str:
-        node_key = "<terminal>" if node_id is None else node_id
-        digest = hashlib.sha256(f"{run_id}:{token_id}:{node_key}:{attempt}".encode()).hexdigest()
-        if not reverse:
-            return digest
-        return "".join(format(15 - int(character, 16), "x") for character in digest)
-
-    return generate
-
-
 def _install_repeat_run_identity_order(monkeypatch: pytest.MonkeyPatch, *, reverse: bool) -> None:
     monkeypatch.setattr(orchestrator_run_lifecycle, "generate_id", lambda: "1" * 32)
     monkeypatch.setattr(engine_processor, "generate_id", _deterministic_source_id_factory())
     monkeypatch.setattr(data_flow_tokens, "generate_id", _deterministic_token_id_factory())
-    work_item_id = _ordered_work_item_id(reverse=reverse)
-    monkeypatch.setattr(scheduler_queue, "make_work_item_id", work_item_id)
-    monkeypatch.setattr(scheduler_work_items, "work_item_id", work_item_id)
+    arrival_order = count(step=-1 if reverse else 1)
 
     def ordered_ready_values(**kwargs: Any) -> dict[str, object]:
         values = scheduler_work_items.ready_work_item_values(**kwargs)
-        # Claims sort by created_at before work_item_id. SQLite stamps whole
-        # seconds, so a wall-clock tick between siblings would defeat the ID
-        # order above. Pin only the ordering key; availability and leases keep
-        # using database time. Barrier releases retain their emission ordering.
-        values["created_at"] = datetime(2020, 1, 1, tzinfo=UTC)
+        # Claims order siblings by created_at before work_item_id. Vary only
+        # that ordering key so each payload keeps its production work identity
+        # and availability and leases still use database time.
+        values["created_at"] = datetime(2020, 1, 1, tzinfo=UTC) + timedelta(microseconds=next(arrival_order))
         return values
 
     monkeypatch.setattr(scheduler_queue, "ready_work_item_values", ordered_ready_values)
@@ -1717,6 +1705,9 @@ def test_exact_runtime_projection_rejects_corrupted_portable_manifest_material(
         ("audit_export_config", "public_config", {}),
         ("auth_event_coverage", "selected_count", 0),
         ("auth_event_coverage", "policy", "deployment_snapshot"),
+        ("run", "rate_limit_policy", {**NO_RATE_LIMIT_REGISTRY.model_dump(mode="json"), "enabled": True}),
+        ("call", "latency_ms", None),
+        ("call", "limiter_wait_ms", 0.0),
     ),
 )
 def test_exact_runtime_projection_rejects_corrupted_export_declarations(
@@ -1729,7 +1720,7 @@ def test_exact_runtime_projection_rejects_corrupted_export_declarations(
     scenario, case = _declared_case("linear", "happy-path")
     _mutate_portable_export(monkeypatch, record_type=record_type, field=field, value=value)
     install_corpus_plugin_manager(monkeypatch)
-    with pytest.raises(AssertionError, match=rf"portable {record_type} integrity"):
+    with pytest.raises(AssertionError, match=rf"portable {record_type} integrity: {field} differs"):
         run_scenario_case(scenario, case, tmp_path)
 
 
@@ -2368,6 +2359,18 @@ def test_semantic_run_settings_normalize_default_authentication_policy_only(tmp_
     assert explicit_export_settings["authentication_policy"] == "required"
 
 
+def test_semantic_run_settings_normalize_only_local_payload_default(tmp_path: Path) -> None:
+    _scenario, case = _declared_case("linear", "happy-path")
+    settings = corpus_harness.render_settings(case, tmp_path).settings.model_dump(mode="json")
+    payload_store = settings["payload_store"]
+    assert payload_store["shared"] is False
+    legacy_shape = {key: value for key, value in payload_store.items() if key != "shared"}
+    assert corpus_harness._semantic_run_settings(settings)["payload_store"] == legacy_shape
+
+    payload_store["shared"] = True
+    assert corpus_harness._semantic_run_settings(settings)["payload_store"] == legacy_shape | {"shared": True}
+
+
 def test_exact_runtime_projection_linear_matches_declared_durable_and_export(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -2807,6 +2810,16 @@ def test_row_union_recovery_preserves_exact_complete_group_release(
     assert proof.effect_count_before == proof.effect_count_after == 1
     assert proof.artifact_count_before == proof.publication_count_before == 0
     assert proof.artifact_count_after == proof.publication_count_after == 1
+    # The projection above leaves the loss ledger out, so compare it here.
+    ledgers = []
+    for leg in ("uninterrupted", "recovery"):
+        database = LandscapeDB(f"sqlite:///{tmp_path / leg / 'audit.db'}")
+        try:
+            with database.connection() as conn:
+                ledgers.append(group_loss_facts(conn))
+        finally:
+            database.close()
+    assert ledgers[0] == ledgers[1]
 
 
 def test_recovery_durable_oracle_rejects_shared_serializer_record_family_omission(

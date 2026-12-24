@@ -2003,3 +2003,15 @@ class TestDeclaredFieldReachabilityJSON:
         assert len(rows) == 2
         assert all(not row.is_quarantined for row in rows)
         assert rows[0].row == {"ticketid": "T-1", "customername": "Alice"}
+
+
+def test_hints_name_the_option_that_makes_unread_rows_resumable() -> None:
+    from elspeth.plugins.sources.json_source import JSONSource, JSONSourceConfig
+
+    assistance = JSONSource.get_agent_assistance()
+    assert assistance is not None
+    resume_hints = [hint.text for hint in assistance.composer_hints if "resum" in hint.text]
+
+    assert resume_hints
+    assert all("snapshot_for_resume: true" in hint for hint in resume_hints)
+    assert JSONSourceConfig.model_fields["snapshot_for_resume"].default is False

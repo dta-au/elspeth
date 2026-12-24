@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import csv
+import hashlib
 import io
 from dataclasses import replace
 from pathlib import Path
@@ -11,15 +12,15 @@ from unittest.mock import MagicMock
 from uuid import uuid4
 
 import pytest
-from pydantic import ValidationError as PydanticValidationError
 from sqlalchemy import func, select
 
+from elspeth.contracts.composer_audit import SchemaViolation, SchemaViolationCode
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.hashing import stable_hash
 from elspeth.web.catalog.schemas import PluginSchemaInfo, PluginSummary
 from elspeth.web.composer.pipeline_planner import _allowlisted_candidate_feedback
 from elspeth.web.composer.protocol import ToolArgumentError
-from elspeth.web.composer.state import CompositionState
+from elspeth.web.composer.state import COMPOSER_NODE_TYPES, CompositionState
 from elspeth.web.composer.tools import ToolResult
 from elspeth.web.credential_guard import CredentialMaterialRefused
 from elspeth.web.interpretation_state import (
@@ -251,7 +252,8 @@ class TestSetPipeline:
                 _mock_catalog(),
             )
 
-        assert isinstance(exc_info.value.__cause__, PydanticValidationError)
+        assert exc_info.value.code == "schema_validation"
+        assert [violation.loc for violation in exc_info.value.schema_violations] == [("nodes", "index", "on_error")]
         assert state.nodes == ()
 
     def test_set_pipeline_accepts_named_sources_mapping(self) -> None:
@@ -309,102 +311,53 @@ class TestSetPipeline:
             execute_tool("set_pipeline", args, state, catalog)
         assert _default_source(state) is None
 
-    def test_set_pipeline_missing_json_output_options_returns_exact_repair_hint(self) -> None:
+    @pytest.mark.parametrize(
+        ("plugin", "required_keys"),
+        [("json", "path, schema"), ("text", "field, path, schema")],
+    )
+    def test_set_pipeline_missing_output_options_names_required_keys(self, plugin: str, required_keys: str) -> None:
         state = _empty_state()
-        catalog = self._catalog_with_json_sink()
+        catalog = self._catalog_with_json_sink() if plugin == "json" else self._catalog_with_text_sink()
         args = _valid_pipeline_args()
         args["source"]["options"]["path"] = "/data/blobs/test-session/in.csv"
         del args["outputs"][0]["options"]
-        args["outputs"][0]["plugin"] = "json"
+        args["outputs"][0]["plugin"] = plugin
 
         result = execute_tool("set_pipeline", args, state, catalog, data_dir="/data")
 
         assert result.success is False
         assert result.updated_state is state
-        error = result.validation.errors[0].message
-        assert error.startswith("Output 'main': Missing options")
-        assert '"sink_name": "main"' in error
-        assert '"plugin": "json"' in error
-        assert '"path": "outputs/main.json"' in error
-        assert '"schema": {"mode": "observed"}' in error
-        assert '"collision_policy": "auto_increment"' in error
-        assert '"on_write_failure": "discard"' in error
+        error = result.validation.errors[0]
+        assert error.error_code == "plugin_options_invalid"
+        assert error.rejected_component == "output:main"
+        assert error.message.startswith(f"Output 'main': Missing options. Sink '{plugin}' requires option keys: {required_keys}.")
+        assert f"Empty options were rejected: Invalid options for sink '{plugin}':" in error.message
 
-    def test_set_pipeline_missing_text_output_options_returns_runnable_repair_hint(self) -> None:
-        state = _empty_state()
-        catalog = self._catalog_with_text_sink()
-        args = _valid_pipeline_args()
-        args["source"]["options"]["path"] = "/data/blobs/test-session/in.csv"
-        del args["outputs"][0]["options"]
-        args["outputs"][0]["plugin"] = "text"
+    def test_every_file_sink_omission_reports_exactly_its_model_required_keys(self) -> None:
+        """Derived from each sink's own config model, so a future file sink is covered when registered.
 
-        result = execute_tool("set_pipeline", args, state, catalog, data_dir="/data")
-
-        assert result.success is False
-        error = result.validation.errors[0].message
-        assert '"plugin": "text"' in error
-        assert '"path": "outputs/main.txt"' in error
-        assert '"field": "line_text"' in error
-        assert '"mode": "write"' in error
-        assert '"collision_policy": "auto_increment"' in error
-
-    def test_every_file_sink_repair_suggestion_actually_validates(self) -> None:
-        """A repair hint that cannot validate is the defect it exists to fix.
-
-        Asserted against the two gates whose rejection PRODUCES this hint —
-        the sink's own config model and the collision-policy validator — rather
-        than against an expected key list, so a NEW single-field sink is covered
-        the day it is registered instead of silently inheriting an invalid
-        suggestion. That is exactly how ``document`` rotted: it shipped
-        requiring ``field``, fell through to the generic branch that omitted it,
-        and its suggestion could not validate. ``mode`` was missing for csv and
-        json on the same branch.
+        Explicit write-policy keys are NOT claimed: they are required only where the caller
+        enforces them, and that rejection names them itself.
         """
-        import json as json_module
+        from elspeth.contracts.sink import FILE_SINK_PLUGINS
+        from elspeth.plugins.infrastructure.validation import get_sink_config_model
+        from elspeth.web.composer.tools._common import _missing_output_options_repair_error
 
-        from elspeth.contracts.sink import FILE_SINK_REPAIR_EXTENSIONS
-        from elspeth.web.composer.tools._common import (
-            _missing_output_options_repair_error,
-            validate_composer_file_sink_collision_policy,
-        )
-        from elspeth.web.composer.tools.sessions import _prevalidate_sink
-
-        assert "document" in FILE_SINK_REPAIR_EXTENSIONS, "the sink this test was written for must be in scope"
-
-        for plugin_name in sorted(FILE_SINK_REPAIR_EXTENSIONS):
+        assert "document" in FILE_SINK_PLUGINS
+        for plugin_name in sorted(FILE_SINK_PLUGINS):
+            config = get_sink_config_model(plugin_name)
+            assert config is not None
+            required = sorted(config.model_json_schema()["required"])
+            if plugin_name == "document":
+                assert "field" in required
             message = _missing_output_options_repair_error(
                 sink_name="main",
                 plugin_name=plugin_name,
                 on_write_failure="discard",
                 validation_error=None,
             )
-            suggested = json_module.loads(message[message.index("{") : message.rindex("}") + 1])
-            options = suggested["options"]
 
-            assert _prevalidate_sink(plugin_name, options) is None, (
-                f"the suggested repair for sink '{plugin_name}' fails its own config model"
-            )
-            assert validate_composer_file_sink_collision_policy(plugin_name, options, require_explicit=True) is None, (
-                f"the suggested repair for sink '{plugin_name}' fails the collision-policy gate"
-            )
-
-    def test_set_pipeline_missing_document_output_options_returns_runnable_repair_hint(self) -> None:
-        """document requires `field` exactly as text does; the hint must carry it."""
-        from elspeth.web.composer.tools._common import _missing_output_options_repair_error
-
-        error = _missing_output_options_repair_error(
-            sink_name="main",
-            plugin_name="document",
-            on_write_failure="discard",
-            validation_error=None,
-        )
-
-        assert '"plugin": "document"' in error
-        assert '"path": "outputs/main.txt"' in error
-        assert '"field": "line_text"' in error
-        assert '"mode": "write"' in error
-        assert '"collision_policy": "auto_increment"' in error
-        assert "Replace line_text with the actual selected string field." in error
+            assert message == f"Missing options. Sink '{plugin_name}' requires option keys: {', '.join(required)}."
 
     def test_set_pipeline_failure_leads_validation_with_rejection_reason(self) -> None:
         """Regression for composer session 58d7ede3 round 6.
@@ -1077,7 +1030,7 @@ class TestSetPipeline:
                     filename="contacts.csv",
                     mime_type="text/csv",
                     size_bytes=len(uploaded_content.encode("utf-8")),
-                    content_hash=_STUB_SHA256,
+                    content_hash=hashlib.sha256(uploaded_content.encode("utf-8")).hexdigest(),
                     storage_path=str(uploaded_path),
                     created_at=now,
                     created_by="user",
@@ -1145,7 +1098,7 @@ class TestSetPipeline:
                     filename="contacts.csv",
                     mime_type="text/csv",
                     size_bytes=len(uploaded_content.encode("utf-8")),
-                    content_hash=_STUB_SHA256,
+                    content_hash=hashlib.sha256(uploaded_content.encode("utf-8")).hexdigest(),
                     storage_path=str(uploaded_path),
                     created_at=now,
                     created_by="user",
@@ -1437,23 +1390,23 @@ class TestSetPipeline:
             finally:
                 csv.field_size_limit(previous_limit)
 
-    def test_first_nonempty_csv_row_from_path_returns_header_when_complete_in_window(self, tmp_path: Path) -> None:
+    def test_first_nonempty_csv_row_in_window_returns_header_when_complete_in_window(self, tmp_path: Path) -> None:
         """A header row that terminates inside the window still parses normally."""
-        from elspeth.web.composer.tools.sources import _first_nonempty_csv_row_from_path
+        from elspeth.web.composer.tools.sources import _first_nonempty_csv_row_in_window
 
         path = tmp_path / "small.csv"
         path.write_text("name,email\nAlice,alice@example.com\n", encoding="utf-8")
 
-        assert _first_nonempty_csv_row_from_path(path) == ("name", "email")
+        assert _first_nonempty_csv_row_in_window(path.read_bytes()) == ("name", "email")
 
-    def test_first_nonempty_csv_row_from_path_tolerates_first_record_crossing_window(self, tmp_path: Path) -> None:
+    def test_first_nonempty_csv_row_in_window_tolerates_first_record_crossing_window(self, tmp_path: Path) -> None:
         """A well-formed CSV whose first record's quoted cell crosses the 64 KiB
         bounded-inspection window must not be reported as a parse failure: the
         file continues past the window (this is expected truncation, not
         corruption), so the header is legitimately undeterminable here rather
         than broken.
         """
-        from elspeth.web.composer.tools.sources import _first_nonempty_csv_row_from_path
+        from elspeth.web.composer.tools.sources import _first_nonempty_csv_row_in_window
 
         cell_a = "A" * 40000
         cell_b = "B" * 40000
@@ -1471,28 +1424,28 @@ class TestSetPipeline:
         # ...but the bounded reader, which only ever inspects a fixed-size
         # prefix, cannot determine the header because the window closes
         # mid-quote. It must report "undeterminable" (None), never raise.
-        assert _first_nonempty_csv_row_from_path(path) is None
+        assert _first_nonempty_csv_row_in_window(path.read_bytes()) is None
 
-    def test_first_nonempty_csv_row_from_path_still_raises_for_genuine_corruption(self, tmp_path: Path) -> None:
+    def test_first_nonempty_csv_row_in_window_still_raises_for_genuine_corruption(self, tmp_path: Path) -> None:
         """A small, fully-read file that is genuinely malformed CSV (not merely
         truncated by the window) must still surface as a boundary error so
         callers can escalate it.
         """
-        from elspeth.web.composer.tools.sources import _CsvContentBoundaryError, _first_nonempty_csv_row_from_path
+        from elspeth.web.composer.tools.sources import _CsvContentBoundaryError, _first_nonempty_csv_row_in_window
 
         path = tmp_path / "malformed.csv"
         path.write_text('"unterminated\n', encoding="utf-8")
 
         with pytest.raises(_CsvContentBoundaryError):
-            _first_nonempty_csv_row_from_path(path)
+            _first_nonempty_csv_row_in_window(path.read_bytes())
 
-    def test_first_nonempty_csv_row_from_path_tolerates_multibyte_char_straddling_window(self, tmp_path: Path) -> None:
+    def test_first_nonempty_csv_row_in_window_tolerates_multibyte_char_straddling_window(self, tmp_path: Path) -> None:
         """A valid multi-byte UTF-8 character split across the window boundary
         is expected truncation, not corruption or a decoding failure — the
         file continues past the window, so a dangling partial byte sequence
         at the cut point must not raise ``UnicodeDecodeError``.
         """
-        from elspeth.web.composer.tools.sources import _first_nonempty_csv_row_from_path
+        from elspeth.web.composer.tools.sources import _first_nonempty_csv_row_in_window
 
         # Pad so the multi-byte character's leading byte lands exactly at
         # the window's last byte, splitting it across the boundary.
@@ -1503,7 +1456,7 @@ class TestSetPipeline:
 
         assert path.read_bytes()[(64 * 1024) - 1 : (64 * 1024) + 2] == "あ".encode()
 
-        result = _first_nonempty_csv_row_from_path(path)
+        result = _first_nonempty_csv_row_in_window(path.read_bytes())
 
         assert result is not None
         assert result[0].startswith("x")
@@ -1682,6 +1635,11 @@ class TestSetPipeline:
         catalog = _mock_catalog()
         engine, session_id = _session_engine_with_session()
         now = datetime.now(UTC)
+        candidate = b"name,email\nAda,ada@example.com\n"
+        custody = tmp_path / "blobs" / session_id
+        custody.mkdir(parents=True)
+        for index in range(candidate_count):
+            (custody / f"candidate-{index}.csv").write_bytes(candidate)
         with engine.begin() as conn:
             conn.execute(
                 blobs_table.insert(),
@@ -1692,8 +1650,8 @@ class TestSetPipeline:
                         "filename": f"candidate-{index}.csv",
                         "mime_type": "text/csv",
                         "size_bytes": 1024,
-                        "content_hash": _STUB_SHA256,
-                        "storage_path": str(tmp_path / f"missing-{index}.csv"),
+                        "content_hash": hashlib.sha256(candidate).hexdigest(),
+                        "storage_path": str(custody / f"candidate-{index}.csv"),
                         "created_at": now,
                         "created_by": "user",
                         "source_description": "uploaded rows",
@@ -1705,7 +1663,7 @@ class TestSetPipeline:
 
         reads = 0
 
-        def _record_read(_path: Path) -> tuple[str, ...] | None:
+        def _record_read(_storage: Path, **_identity: str) -> tuple[str, ...] | None:
             nonlocal reads
             reads += 1
             return ("name", "email") if reads == match_on_read else None
@@ -1729,7 +1687,7 @@ class TestSetPipeline:
 
         blob_provenance = _verbatim_blob_context(engine, session_id, inline_content)
         with _blob_operation(engine, session_id) as (blob_authority, blob_operation_context):
-            monkeypatch.setattr(sources_module, "_first_nonempty_csv_row_from_path", _record_read)
+            monkeypatch.setattr(sources_module, "_first_nonempty_csv_row_of_blob", _record_read)
             result = execute_tool(
                 "set_pipeline",
                 args,
@@ -1752,13 +1710,13 @@ class TestSetPipeline:
 
     def test_set_pipeline_unknown_source_plugin_fails(self) -> None:
         state = _empty_state()
-        catalog = _mock_catalog()
-        catalog.get_schema.side_effect = ValueError("Unknown plugin: nonexistent")
         args = _valid_pipeline_args()
         args["source"]["plugin"] = "nonexistent"
-        result = execute_tool("set_pipeline", args, state, catalog)
+        result = execute_tool("set_pipeline", args, state, _mock_catalog())
         assert result.success is False
-        assert "source" in result.validation.errors[0].message.lower()
+        assert result.updated_state is state
+        (entry,) = (error for error in result.validation.errors if error.component == "rejected_mutation")
+        assert (entry.error_code, entry.rejected_component) == ("plugin_not_installed", "source")
 
     def test_set_pipeline_unknown_node_plugin_fails(self) -> None:
         state = _empty_state()
@@ -1809,25 +1767,7 @@ class TestSetPipeline:
         assert "sink" in result.validation.errors[0].message.lower()
 
     def test_set_pipeline_missing_required_field_fails(self) -> None:
-        """Missing required field is now a Tier-3 ToolArgumentError.
-
-        Post Task 14 (set_pipeline manifest promotion):
-        :class:`SetPipelineArgumentsModel` / :class:`_SetPipelineSourceModel`
-        require ``source.on_success``; absence raises a structured
-        :class:`pydantic.ValidationError` that the handler re-raises as
-        :class:`ToolArgumentError` BEFORE any handler-side spec
-        construction.  Previously the omission fell through to the
-        ``try: SourceSpec(...)``/``except KeyError`` branch and was
-        reported via ``"Invalid pipeline spec"`` in ``result.validation.errors[0].message``;
-        that branch was removed in Task 14 because Pydantic now catches
-        the type errors upstream.
-
-        The compose-loop ARG_ERROR routing at ``service.py:2480`` builds
-        the LLM-facing error payload from the captured
-        :class:`ToolArgumentError`.  This unit-level test reaches the
-        handler directly via ``execute_tool``, so it observes the bare
-        exception class — not the wrapped LLM payload.
-        """
+        """A missing required field is refused by the declared schema, before any spec is built."""
         from elspeth.web.composer.protocol import ToolArgumentError
 
         state = _empty_state()
@@ -1837,7 +1777,8 @@ class TestSetPipeline:
         del args["source"]["on_success"]
         with pytest.raises(ToolArgumentError) as exc_info:
             execute_tool("set_pipeline", args, state, catalog)
-        assert isinstance(exc_info.value.__cause__, PydanticValidationError)
+        assert exc_info.value.code == "schema_validation"
+        assert exc_info.value.schema_violations == (SchemaViolation(("source", "on_success"), SchemaViolationCode.MISSING),)
 
     def test_set_pipeline_replaces_entire_state(self) -> None:
         # Build a state with 3 nodes first
@@ -1992,19 +1933,25 @@ class TestSetPipeline:
         assert contract.missing_fields == ("teal_pairing_rating",)
         assert contract.satisfied is False
 
-    def test_set_pipeline_unknown_node_type_invalidates_state(self) -> None:
-        """set_pipeline keeps enum parsing recoverable but Stage 1 must reject unknown node types."""
+    def test_set_pipeline_refuses_an_unknown_node_type_by_node_and_code(self) -> None:
+        """The refusal names the node and the accepted kinds, so one correction repairs it."""
         state = _empty_state()
-        catalog = _mock_catalog()
         args = _valid_pipeline_args()
+        node_id = args["nodes"][0]["id"]
         args["nodes"][0]["node_type"] = "bogus"
 
-        result = execute_tool("set_pipeline", args, state, catalog)
+        result = execute_tool("set_pipeline", args, state, _mock_catalog())
 
-        assert result.success is True
-        assert result.validation is not None
-        assert result.validation.is_valid is False
-        assert any("unknown node_type 'bogus'" in error.message for error in result.validation.errors)
+        assert result.success is False
+        assert result.updated_state is state
+        entry = result.validation.errors[0]
+        assert (entry.component, entry.error_code, entry.rejected_component) == (
+            "rejected_mutation",
+            "unknown_node_type",
+            f"node:{node_id}",
+        )
+        assert all(kind in entry.message for kind in COMPOSER_NODE_TYPES)
+        assert "bogus" not in entry.message
 
     def test_set_pipeline_gate_injection_rejected(self) -> None:
         """set_pipeline rejects gate nodes with injection in condition."""

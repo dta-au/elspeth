@@ -50,6 +50,7 @@ def test_noncanonical_diversion_refused_before_failsink_state(tmp_path: Path, no
             node_id=source_id,
             step_index=0,
             attempt=0,
+            claim_first_attempt=0,
             status=NodeStateStatus.OPEN,
             input_hash="0" * 64,
             started_at=datetime.now(UTC),
@@ -156,6 +157,7 @@ def test_raw_values_reach_failsink_in_json_form(tmp_path: Path, row: dict[str, o
             failsink_effect_mode="write",
             failsink_edge_id=edge.edge_id,
             join_group_id_by_token={token.token_id: None},
+            error_hash_by_token={token.token_id: None},
         )
 
         rows = [json.loads(line) for line in output.read_text().splitlines()]
@@ -207,6 +209,7 @@ def test_json_only_failsink_keeps_base_output_form(tmp_path: Path, format_name: 
             failsink_effect_mode="write",
             failsink_edge_id=edge.edge_id,
             join_group_id_by_token={token.token_id: None},
+            error_hash_by_token={token.token_id: None},
         )
         if format_name == "jsonl":
             line = output.read_bytes().splitlines()[0]

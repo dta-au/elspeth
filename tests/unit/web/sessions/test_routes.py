@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import logging
 import threading
 import uuid
 from collections.abc import AsyncIterator, Callable, Iterator, Mapping, Sequence
@@ -33,11 +34,13 @@ from elspeth.contracts.composer_audit import (
 )
 from elspeth.contracts.composer_interpretation import InterpretationKind
 from elspeth.contracts.composer_llm_audit import ComposerLLMCall, ComposerLLMCallStatus
+from elspeth.contracts.composer_messages import AssistantMessage, SystemMessage, UserMessage
 from elspeth.contracts.composer_progress import ComposerProgressEvent
 from elspeth.contracts.enums import CreationModality, TerminalOutcome, TerminalPath
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.hashing import stable_hash
+from elspeth.contracts.rate_limit import NO_RATE_LIMIT_REGISTRY
 from elspeth.contracts.session_operation import SessionOperationContext, SessionOperationFence, SessionOperationKind
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.schema import (
@@ -66,6 +69,7 @@ from elspeth.web.composer.interpretation_surfacing import InterpretationSurfacin
 from elspeth.web.composer.progress import ComposerProgressRegistry
 from elspeth.web.composer.prompt_guard import PromptGuardMount
 from elspeth.web.composer.protocol import (
+    ComposerHistoryMessage,
     ComposerPluginCrashError,
     ComposerResult,
     ComposerService,
@@ -88,6 +92,7 @@ from elspeth.web.execution.schemas import (
     RunAccountingRouting,
     RunAccountingSource,
     RunAccountingTokens,
+    RunStatusResponse,
     ValidationCheck,
     ValidationError,
     ValidationReadiness,
@@ -110,6 +115,7 @@ from elspeth.web.sessions.protocol import (
     CompositionStateRecord,
     CompositionValidationError,
     MessageIngressFresh,
+    RunRecord,
 )
 from elspeth.web.sessions.routes import create_session_router
 from elspeth.web.sessions.schema import initialize_session_schema
@@ -132,7 +138,9 @@ from tests.helpers.composer_operations import (
     settle_sync,
     submit_and_settle,
 )
+from tests.helpers.earlier_release_reviews import EARLIER_RELEASE_USER_TERM
 from tests.helpers.prompt_guard_audit import assert_prompt_guard_check_shape, assert_prompt_guard_wire_payloads
+from tests.helpers.proposal_admission import admitted
 from tests.unit.web._sync_asgi_client import SyncASGITestClient as TestClient
 from tests.unit.web.sessions.session_test_authority import FencedSessionServiceHarness
 
@@ -215,6 +223,9 @@ class _ExecutionServiceStub:
         if session_id not in self._locks:
             self._locks[session_id] = asyncio.Lock()
         return self._locks[session_id]
+
+    def get_damaged_run_ids(self) -> frozenset[str]:
+        return frozenset()
 
 
 def _async_return(value: Any):
@@ -564,25 +575,15 @@ def _make_composer_mock(
     return mock
 
 
-def _audit_tool_calls(tool_call_id: str = "call-audit") -> list[dict[str, Any]]:
-    arguments_canonical = "{}"
-    result_canonical = '{"success":true}'
-    return [
-        {
-            "_kind": "audit",
-            "invocation": {
-                "tool_call_id": tool_call_id,
-                "tool_name": "preview_pipeline",
-                "status": "success",
-                "arguments_canonical": arguments_canonical,
-                "arguments_hash": hashlib.sha256(arguments_canonical.encode()).hexdigest(),
-                "result_canonical": result_canonical,
-                "result_hash": hashlib.sha256(result_canonical.encode()).hexdigest(),
-                "error_class": None,
-                "error_message": None,
-            },
-        }
-    ]
+def _audit_tool_calls(tool_call_id: str = "call-audit", *, version: int = 1) -> list[dict[str, Any]]:
+    from elspeth.web.composer.audit import finish_success
+    from elspeth.web.composer.audit_storage import redacted_tool_invocation_content_and_envelope
+    from tests.helpers.tool_calls import begin_dispatch
+
+    dispatch = begin_dispatch(tool_call_id, "preview_pipeline", {}, version_before=version, actor="compose_loop")
+    invocation = finish_success(dispatch, result_payload={"success": True}, version_after=version)
+    _, envelope = redacted_tool_invocation_content_and_envelope(invocation)
+    return [dict(envelope)]
 
 
 def _llm_call(**overrides: Any) -> ComposerLLMCall:
@@ -689,7 +690,7 @@ class _BlockingRecordingComposer:
     async def compose(
         self,
         message: str,
-        chat_messages: list[dict[str, object]],
+        chat_messages: list[ComposerHistoryMessage],
         state: CompositionState,
         *,
         session_id: str | None = None,
@@ -714,7 +715,7 @@ class _BlockingRecordingComposer:
         self.calls.append(
             {
                 "message": message,
-                "chat_messages": [dict(entry) for entry in chat_messages],
+                "chat_messages": list(chat_messages),
             }
         )
 
@@ -739,7 +740,7 @@ class _ProgressAwareComposer:
     async def compose(
         self,
         message: str,
-        chat_messages: list[dict[str, object]],
+        chat_messages: list[ComposerHistoryMessage],
         state: CompositionState,
         *,
         session_id: str | None = None,
@@ -967,6 +968,7 @@ def _make_app(
     empty_secret_service.list_refs.return_value = []
     empty_secret_service.has_ref.return_value = False
     empty_secret_service.resolve.return_value = None
+    empty_secret_service.has_ref_scoped.return_value = False
     empty_secret_service.resolve_scoped.return_value = None
     app.state.scoped_secret_resolver = ScopedSecretResolver(
         empty_secret_service,
@@ -1555,6 +1557,24 @@ def _install_manual_proposal_handler(app: FastAPI, tmp_path: Path) -> None:
     app.add_exception_handler(ComposerManualProposalFailure, observe_manual_proposal_failure)
 
 
+def _install_stored_review_handlers(app: FastAPI, tmp_path: Path) -> None:
+    """Use the stored-review and audit-integrity handlers registered by ``create_app``."""
+    from contextlib import ExitStack
+
+    from elspeth.web.app import create_app
+    from elspeth.web.interpretation_state import EarlierReleaseStoredDataError
+    from tests.fixtures.process_watchdog import OwnedTestProcessWatchdog
+
+    handler_settings = app.state.settings.model_copy(update={"data_dir": tmp_path / "handler-owner", "composer_boot_probe_enabled": False})
+    handler_app = create_app(handler_settings, process_watchdog_factory=OwnedTestProcessWatchdog)
+    with ExitStack() as cleanup:
+        cleanup.callback(handler_app.state.readiness_probe_runner.close)
+        cleanup.callback(handler_app.state._session_engine_finalizer)
+        cleanup.callback(handler_app.state._auth_audit_finalizer)
+        app.add_exception_handler(EarlierReleaseStoredDataError, handler_app.exception_handlers[EarlierReleaseStoredDataError])
+        app.add_exception_handler(AuditIntegrityError, handler_app.exception_handlers[AuditIntegrityError])
+
+
 async def _create_canonical_pipeline_route_proposal(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -1804,6 +1824,429 @@ async def test_canonical_pipeline_preparation_timeout_is_sanitized_and_leaves_pr
     assert "SENSITIVE-UPSTREAM-TIMEOUT-BODY" not in response.text
     assert (await service.list_composition_proposals(session_id))[0].status == "pending"
     assert [event.event_type for event in await service.list_proposal_events(session_id)] == ["proposal.created"]
+
+
+@pytest.mark.asyncio
+async def test_accepting_a_stored_proposal_with_an_earlier_release_review_answers_the_earlier_release_409(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The stored proposal carries the review row an earlier release wrote,
+    # whose decision term this release does not register. Accepting it is
+    # refused as an earlier release's session; the proposal stays pending.
+    from dataclasses import replace
+
+    from elspeth.web.composer.pipeline_proposal import AbsentBase, PipelineProposal
+    from elspeth.web.composer.redaction import redact_tool_call_arguments
+    from elspeth.web.composer.redaction_telemetry import NoopRedactionTelemetry
+    from tests.helpers.earlier_release_reviews import EARLIER_RELEASE_PUBLIC_DETAIL, earlier_release_node
+
+    app, service, pipeline, session_id, creation, _ = await _prepare_canonical_pipeline_route_proposal(
+        tmp_path,
+        monkeypatch,
+        tool_call_id="earlier-release-review",
+    )
+    node = earlier_release_node()
+    pipeline["source"]["on_success"] = node["input"]
+    node["on_success"] = "rows"
+    pipeline["nodes"] = [node]
+    proposal = PipelineProposal.create(pipeline=pipeline, base=AbsentBase(), repair_count=0, skill_hash=stable_hash("planner-skill"))
+    creation = {
+        **creation,
+        "plan": replace(creation["plan"], proposal=proposal),
+        "arguments_redacted_json": redact_tool_call_arguments("set_pipeline", pipeline, telemetry=NoopRedactionTelemetry()),
+    }
+    _install_manual_proposal_handler(app, tmp_path)
+    row = await _create_test_pipeline_composition_proposal(service, **creation)
+    assert row.pipeline_metadata is not None
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        response = await client.post(
+            f"/api/sessions/{session_id}/proposals/{row.id}/accept", json={"draft_hash": row.pipeline_metadata.draft_hash}
+        )
+
+    assert response.status_code == 409, response.text
+    body = response.json()
+    assert type(body["detail"].pop("request_id")) is str
+    assert body == {"detail": EARLIER_RELEASE_PUBLIC_DETAIL}
+    assert (await service.list_composition_proposals(session_id))[0].status == "pending"
+    assert await service.get_current_state(session_id) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("damage", ["earlier_release", "null_metadata"])
+async def test_accepting_a_pipeline_proposal_refuses_a_damaged_head(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    damage: str,
+) -> None:
+    # The proposal itself is clean; the head it is bound to is the state an
+    # earlier release wrote. Replacing that head is refused as an earlier
+    # release's session, and the head and proposal stay as they were.
+    from dataclasses import replace
+
+    from sqlalchemy import null, select, update
+
+    from elspeth.web.composer.pipeline_proposal import PipelineProposal, PresentBase, composition_content_hash
+    from elspeth.web.sessions.converters import state_from_committed_record
+    from elspeth.web.sessions.models import composition_states_table, proposal_events_table, session_operation_receipts_table
+    from tests.helpers.earlier_release_reviews import EARLIER_RELEASE_PUBLIC_DETAIL, earlier_release_state_dict
+
+    app, service, pipeline, session_id, creation, _ = await _prepare_canonical_pipeline_route_proposal(
+        tmp_path,
+        monkeypatch,
+        tool_call_id="earlier-release-head",
+    )
+    data = earlier_release_state_dict()
+    if damage == "null_metadata":
+        for node in data["nodes"]:
+            node["options"].pop("interpretation_requirements")
+    async with _compose_session_operation_context(service, session_id) as context:
+        head = await service.save_composition_state(
+            session_id,
+            CompositionStateData(
+                sources=data["sources"],
+                nodes=data["nodes"],
+                edges=data["edges"],
+                outputs=data["outputs"],
+                metadata_=data["metadata"],
+                is_valid=False,
+            ),
+            provenance="session_seed",
+            session_operation_context=context,
+        )
+    base = PresentBase(state_id=head.id, composition_content_hash=composition_content_hash(state_from_committed_record(head)))
+    proposal = PipelineProposal.create(pipeline=pipeline, base=base, repair_count=0, skill_hash=stable_hash("planner-skill"))
+    creation = {**creation, "plan": replace(creation["plan"], proposal=proposal)}
+    _install_manual_proposal_handler(app, tmp_path)
+    row = await _create_test_pipeline_composition_proposal(service, **creation)
+    assert row.pipeline_metadata is not None
+    if damage == "null_metadata":
+        with service._engine.begin() as conn:
+            conn.execute(update(composition_states_table).where(composition_states_table.c.id == str(head.id)).values(metadata_=null()))
+    history = await service.get_state_versions(session_id)
+    messages = await service.get_messages(session_id, limit=None)
+    with service._engine.connect() as conn:
+        events = conn.execute(select(proposal_events_table)).all()
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        response = await client.post(
+            f"/api/sessions/{session_id}/proposals/{row.id}/accept", json={"draft_hash": row.pipeline_metadata.draft_hash}
+        )
+
+    body = response.json()
+    if damage == "null_metadata":
+        assert response.status_code == 500, response.text
+        assert body["error_type"] == "audit_integrity_error"
+    else:
+        assert response.status_code == 409, response.text
+        assert type(body["detail"].pop("request_id")) is str
+        assert body == {"detail": EARLIER_RELEASE_PUBLIC_DETAIL}
+    assert (await service.list_composition_proposals(session_id))[0].status == "pending"
+    current = await service.get_current_state(session_id)
+    assert current is not None and current.id == head.id
+    assert await service.get_state_versions(session_id) == history
+    assert await service.get_messages(session_id, limit=None) == messages
+    with service._engine.connect() as conn:
+        assert conn.execute(select(proposal_events_table)).all() == events
+        assert conn.execute(select(session_operation_receipts_table)).first() is None
+
+
+@pytest.mark.asyncio
+async def test_replaying_a_canonical_pipeline_proposal_with_null_metadata(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A damaged committed result refuses replay before any new proposal work."""
+    from sqlalchemy import null, select, update
+
+    from elspeth.web.sessions.models import composition_proposals_table, composition_states_table, proposal_events_table
+    from tests.helpers.earlier_release_reviews import assert_checkpoint_integrity_body
+
+    app, service, _pipeline, session_id, proposal, url = await _create_canonical_pipeline_route_proposal(
+        tmp_path, monkeypatch, tool_call_id="null-metadata-replay"
+    )
+    app.state.composer_service = _make_composer_mock()
+    _install_stored_review_handlers(app, tmp_path / "stored-review")
+    assert proposal.pipeline_metadata is not None
+    body = {"draft_hash": proposal.pipeline_metadata.draft_hash}
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        accepted = await client.post(url, json=body)
+        assert accepted.status_code == 200, accepted.text
+        assert accepted.json()["status"] == "committed"
+        committed_state_id = accepted.json()["committed_state_id"]
+        with service._engine.begin() as conn:
+            conn.execute(
+                update(composition_states_table).where(composition_states_table.c.id == committed_state_id).values(metadata_=null())
+            )
+            events = conn.execute(select(proposal_events_table)).all()
+        versions = await service.get_state_versions(session_id)
+        messages = await service.get_messages(session_id, limit=None)
+
+        refused = await client.post(url, json=body)
+
+    assert refused.status_code == 500, refused.text
+    assert_checkpoint_integrity_body(refused.json())
+    assert await service.get_state_versions(session_id) == versions
+    assert await service.get_messages(session_id, limit=None) == messages
+    with service._engine.connect() as conn:
+        assert conn.execute(select(proposal_events_table)).all() == events
+        saved_proposal = conn.execute(select(composition_proposals_table).where(composition_proposals_table.c.id == str(proposal.id))).one()
+        assert (saved_proposal.status, saved_proposal.committed_state_id) == ("committed", committed_state_id)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("damage", ["earlier_release", "null_metadata"])
+async def test_accepting_a_tool_proposal_on_a_damaged_head(tmp_path: Path, damage: str) -> None:
+    """Distinguish corruption from an earlier release before replaying a tool."""
+    from sqlalchemy import null, select, update
+
+    from elspeth.web.sessions.models import composition_states_table, proposal_events_table, session_operation_receipts_table
+    from tests.helpers.earlier_release_reviews import (
+        EARLIER_RELEASE_PUBLIC_DETAIL,
+        assert_checkpoint_integrity_body,
+        earlier_release_state_dict,
+    )
+
+    app, service = _make_app(tmp_path)
+    _install_stored_review_handlers(app, tmp_path)
+    session = await service.create_session("alice", "Earlier release", "local")
+    data = earlier_release_state_dict()
+    if damage == "null_metadata":
+        for node in data["nodes"]:
+            node["options"].pop("interpretation_requirements")
+    async with _compose_session_operation_context(service, session.id) as context:
+        head = await service.save_composition_state(
+            session.id,
+            CompositionStateData(
+                sources=data["sources"],
+                nodes=data["nodes"],
+                edges=data["edges"],
+                outputs=data["outputs"],
+                metadata_=data["metadata"],
+                is_valid=False,
+            ),
+            provenance="session_seed",
+            session_operation_context=context,
+        )
+    arguments = {"patch": {"name": "Renamed"}}
+    proposal = await _create_test_composition_proposal(
+        service,
+        session_id=session.id,
+        tool_call_id="call_set_metadata",
+        tool_name="set_metadata",
+        summary="Rename the pipeline.",
+        rationale="Requested by the operator.",
+        affects=("graph",),
+        arguments_json=arguments,
+        arguments_redacted_json=arguments,
+        base_state_id=head.id,
+        actor="composer-web:user:alice",
+    )
+
+    if damage == "null_metadata":
+        with service._engine.begin() as conn:
+            conn.execute(update(composition_states_table).where(composition_states_table.c.id == str(head.id)).values(metadata_=null()))
+    history = await service.get_state_versions(session.id)
+    messages = await service.get_messages(session.id, limit=None)
+    with service._engine.connect() as conn:
+        events = conn.execute(select(proposal_events_table)).all()
+    url = f"/api/sessions/{session.id}/proposals/{proposal.id}/accept"
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        response = await client.post(url, json={})
+
+    if damage == "null_metadata":
+        assert response.status_code == 500, response.text
+        assert_checkpoint_integrity_body(response.json())
+    else:
+        assert response.status_code == 409, response.text
+        body = response.json()
+        assert type(body["detail"].pop("request_id")) is str
+        assert body == {"detail": EARLIER_RELEASE_PUBLIC_DETAIL}
+    assert (await service.list_composition_proposals(session.id))[0].status == "pending"
+    current = await service.get_current_state(session.id)
+    assert current is not None and current.id == head.id
+    assert await service.get_state_versions(session.id) == history
+    assert await service.get_messages(session.id, limit=None) == messages
+    with service._engine.connect() as conn:
+        assert conn.execute(select(proposal_events_table)).all() == events
+        assert conn.execute(select(session_operation_receipts_table)).first() is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("target_review", "pending_terms", "expected_status"),
+    [
+        pytest.param("earlier_release", (), 409, id="target_checkpoint"),
+        pytest.param(None, (EARLIER_RELEASE_USER_TERM,), 409, id="pending_event"),
+        pytest.param(None, (EARLIER_RELEASE_USER_TERM, b"corrupt"), 500, id="earlier_release_then_corrupt"),
+        pytest.param(None, (b"corrupt", EARLIER_RELEASE_USER_TERM), 500, id="corrupt_then_earlier_release"),
+        pytest.param("earlier_release", (b"corrupt",), 500, id="earlier_target_corrupt_pending"),
+        pytest.param("null_metadata", (EARLIER_RELEASE_USER_TERM,), 500, id="corrupt_target_earlier_pending"),
+        pytest.param("null_metadata_with_review", (), 500, id="null_metadata_with_review"),
+        pytest.param(None, (b"corrupt",), 500, id="corrupt_pending_event_only"),
+        pytest.param("nontext", (), 500, id="nontext_checkpoint_term"),
+        pytest.param("null_metadata", (), 500, id="null_metadata"),
+    ],
+)
+async def test_revert_refuses_unreadable_or_earlier_release_reviews_before_reservation(
+    tmp_path: Path, target_review: str | None, pending_terms: tuple[str | bytes, ...], expected_status: int
+) -> None:
+    from datetime import UTC, datetime, timedelta
+
+    from sqlalchemy import func, insert, null, select, update
+
+    from elspeth.contracts.composer_interpretation import (
+        InterpretationChoice,
+        InterpretationKind,
+        InterpretationSource,
+        InterpretationSurfaceOrigin,
+    )
+    from elspeth.web.interpretation_state import INTERPRETATION_REQUIREMENTS_KEY
+    from elspeth.web.sessions.models import composition_states_table, interpretation_events_table, session_operation_receipts_table
+    from elspeth.web.sessions.state_envelope import envelope_state_column
+    from tests.helpers.earlier_release_reviews import (
+        EARLIER_RELEASE_NODE_ID,
+        EARLIER_RELEASE_PUBLIC_DETAIL,
+        assert_checkpoint_integrity_body,
+        earlier_release_node,
+        earlier_release_row,
+        earlier_release_state_dict,
+    )
+
+    app, service = _make_app(tmp_path)
+    _install_stored_review_handlers(app, tmp_path)
+    session = await service.create_session("alice", "Earlier release", "local")
+    data = earlier_release_state_dict()
+    target = await _save_test_composition_state(
+        service,
+        session.id,
+        CompositionStateData(
+            sources=data["sources"],
+            nodes=data["nodes"],
+            edges=data["edges"],
+            outputs=data["outputs"],
+            metadata_=data["metadata"],
+            is_valid=False,
+        )
+        if target_review in {"earlier_release", "null_metadata_with_review"}
+        else CompositionStateData(metadata_={"name": "Clean target", "description": ""}),
+        provenance="session_seed",
+    )
+    head = await _save_test_composition_state(
+        service,
+        session.id,
+        CompositionStateData(metadata_={"name": "Clean", "description": ""}, is_valid=True),
+        provenance="session_seed",
+    )
+    with app.state.session_engine.begin() as conn:
+        if target_review in {"null_metadata", "null_metadata_with_review"}:
+            conn.execute(update(composition_states_table).where(composition_states_table.c.id == str(target.id)).values(metadata_=null()))
+        elif target_review == "nontext":
+            node = earlier_release_node()
+            node["options"][INTERPRETATION_REQUIREMENTS_KEY][0]["user_term"] = 17
+            conn.execute(
+                update(composition_states_table)
+                .where(composition_states_table.c.id == str(target.id))
+                .values(nodes=envelope_state_column([node]))
+            )
+        created_at = datetime.now(UTC)
+        for index, term in enumerate(pending_terms):
+            conn.execute(
+                insert(interpretation_events_table).values(
+                    id=str(uuid.uuid4()),
+                    session_id=str(session.id),
+                    composition_state_id=str(head.id),
+                    affected_node_id=EARLIER_RELEASE_NODE_ID,
+                    tool_call_id=f"pending-review-{index}",
+                    user_term=term,
+                    kind=InterpretationKind.PIPELINE_DECISION.value,
+                    llm_draft=earlier_release_row()["draft"],
+                    choice=InterpretationChoice.PENDING.value,
+                    created_at=created_at + timedelta(microseconds=index),
+                    actor="alice",
+                    interpretation_source=InterpretationSource.USER_APPROVED.value,
+                    surface_origin=InterpretationSurfaceOrigin.STATE_REVERT.value,
+                )
+            )
+
+    history_before = await service.get_state_versions(session.id)
+    messages_before = await service.get_messages(session.id, limit=None)
+    with app.state.session_engine.connect() as conn:
+        events_before = conn.execute(select(interpretation_events_table)).all()
+    revert = {"operation_id": str(uuid.uuid4()), "state_id": str(target.id)}
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        first = await client.post(f"/api/sessions/{session.id}/state/revert", json=revert)
+        repeat = await client.post(f"/api/sessions/{session.id}/state/revert", json=revert)
+
+    for response in (first, repeat):
+        assert response.status_code == expected_status, response.text
+        body = response.json()
+        if expected_status == 409:
+            assert type(body["detail"].pop("request_id")) is str
+            assert body == {"detail": EARLIER_RELEASE_PUBLIC_DETAIL}
+        else:
+            assert_checkpoint_integrity_body(body)
+    current = await service.get_current_state(session.id)
+    assert current is not None and current.id == head.id
+    assert [record.id for record in history_before] == [target.id, head.id]
+    assert await service.get_state_versions(session.id) == history_before
+    assert await service.get_messages(session.id, limit=None) == messages_before
+    with app.state.session_engine.connect() as conn:
+        assert conn.execute(select(func.count()).select_from(session_operation_receipts_table)).scalar_one() == 0
+        assert conn.execute(select(interpretation_events_table)).all() == events_before
+
+
+@pytest.mark.asyncio
+async def test_revert_can_leave_a_damaged_earlier_release_head_for_a_clean_target(tmp_path: Path) -> None:
+    """The old head is fenced by identity and version. Only the target supplies content."""
+    from tests.helpers.earlier_release_reviews import earlier_release_state_dict
+
+    app, service = _make_app(tmp_path)
+    _install_stored_review_handlers(app, tmp_path)
+    session = await service.create_session("alice", "Abandon damaged draft", "local")
+    target = await _save_test_composition_state(
+        service,
+        session.id,
+        CompositionStateData(metadata_={"name": "Clean", "description": ""}),
+        provenance="session_seed",
+    )
+    data = earlier_release_state_dict()
+    abandoned = await _save_test_composition_state(
+        service,
+        session.id,
+        CompositionStateData(
+            sources=data["sources"],
+            nodes=data["nodes"],
+            edges=data["edges"],
+            outputs=data["outputs"],
+            metadata_=data["metadata"],
+            is_valid=False,
+        ),
+        provenance="session_seed",
+    )
+    with app.state.session_engine.begin() as conn:
+        conn.exec_driver_sql("UPDATE composition_states SET edges = ? WHERE id = ?", ("{", str(abandoned.id)))
+        original = conn.exec_driver_sql("SELECT * FROM composition_states ORDER BY version").all()
+    request = {"operation_id": str(uuid.uuid4()), "state_id": str(target.id)}
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        first = await client.post(f"/api/sessions/{session.id}/state/revert", json=request)
+        repeat = await client.post(f"/api/sessions/{session.id}/state/revert", json=request)
+    assert first.status_code == repeat.status_code == 200, first.text
+    assert first.json() == repeat.json()
+    current = await service.get_current_state(session.id)
+    assert current is not None and current.version == abandoned.version + 1
+    assert current.derived_from_state_id == target.id and current.metadata_ == target.metadata_
+    assert current.nodes == target.nodes and current.sources == target.sources
+    assert [m.content for m in await service.get_messages(session.id, limit=None)] == [
+        f"Pipeline reverted to version 1. Replaced version 2 ({abandoned.id}) remains in history."
+    ]
+    with app.state.session_engine.connect() as conn:
+        history = conn.exec_driver_sql("SELECT * FROM composition_states ORDER BY version").all()
+        assert len(history) == 3 and history[:2] == original
+        assert conn.exec_driver_sql("SELECT operation_id, status FROM session_operation_receipts").all() == [
+            (request["operation_id"], "completed")
+        ]
 
 
 @pytest.mark.asyncio
@@ -2489,7 +2932,11 @@ def test_canonical_pipeline_accept_terminalizes_audited_executor_failure(
     def failing_execute(*args: Any, **kwargs: Any):
         result = original_execute(*args, **kwargs)
         if failure_mode == "validation":
-            return replace(result, success=False)
+            assert result.success
+            updated_state = replace(result.updated_state, outputs=())
+            validation = updated_state.validate()
+            assert not validation.is_valid
+            return replace(result, updated_state=updated_state, validation=validation)
         return replace(
             result,
             updated_state=CompositionState(
@@ -2512,14 +2959,15 @@ def test_canonical_pipeline_accept_terminalizes_audited_executor_failure(
     assert terminal_row.row.status == "rejected"
     events = asyncio.run(service.list_proposal_events(session_id))
     assert events[-1].payload["reason_code"] == reason_code
-    assert events[-1].payload["dispatch"] is not None
     audit_messages = [message for message in asyncio.run(service.get_messages(session_id, limit=None)) if message.role == "audit"]
     assert len(audit_messages) == 2
     assert all(message.tool_calls is not None and len(message.tool_calls) == 1 for message in audit_messages)
     by_kind = {message.tool_calls[0]["_kind"]: message for message in audit_messages}
     assert set(by_kind) == {DIAGNOSTIC_EVIDENCE_KIND, "audit"}
-    invocation = by_kind["audit"].tool_calls[0]["invocation"]
+    envelope = by_kind["audit"].tool_calls[0]
+    invocation = envelope["invocation"]
     assert invocation["tool_call_id"] == f"canonical-{failure_mode}-call"
+    assert invocation["status"] == "success"
     evidence = ComposerDiagnosticEvidence.from_envelope(
         by_kind[DIAGNOSTIC_EVIDENCE_KIND].tool_calls[0],
         expected_session_id=str(session_id),
@@ -2528,8 +2976,13 @@ def test_canonical_pipeline_accept_terminalizes_audited_executor_failure(
     assert evidence.tool_name == "set_pipeline" and evidence.status == invocation["status"]
     assert invocation["result_canonical"] is not None
     result_payload = json.loads(invocation["result_canonical"])
+    assert result_payload["success"] is True
+    if failure_mode == "validation":
+        assert result_payload["validation"]["is_valid"] is False
     assert result_payload["pipeline_content_hash_schema"] == "composer.pipeline-dispatch-result.v1"
-    assert events[-1].payload["dispatch"]["result_hash"] == invocation["result_hash"]
+    assert deep_thaw(events[-1].payload["dispatch"]) == (
+        commit_module.PipelineDispatchAuditBinding.from_persisted_envelope(deep_thaw(envelope)).to_dict()
+    )
 
 
 def _capture_pipeline_cancellations(monkeypatch: pytest.MonkeyPatch) -> list[asyncio.CancelledError]:
@@ -2590,16 +3043,62 @@ async def test_canonical_pipeline_cancel_then_prepare_failure_terminalizes_befor
 
 
 @pytest.mark.asyncio
+async def test_canonical_pipeline_executor_refusal_is_persisted_without_binding(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from elspeth.web.composer import pipeline_commit
+    from elspeth.web.composer.tools._common import _failure_result
+
+    app, service, _, session_id, row, endpoint = await _create_canonical_pipeline_route_proposal(
+        tmp_path, monkeypatch, tool_call_id="canonical-executor-refusal"
+    )
+
+    run_tool = pipeline_commit.execute_tool
+
+    def refuse(tool_name, arguments, state, catalog, **kwargs):
+        # Run the real tool so the call is admitted as the proposed change, then refuse its result.
+        run_tool(tool_name, arguments, state, catalog, **kwargs)
+        return _failure_result(state, "Executor rejected the source.", error_code="source_path_policy_invalid")
+
+    # Keep candidate construction, audited dispatch, and route settlement real.
+    monkeypatch.setattr(pipeline_commit, "execute_tool", refuse)
+    async with AsyncClient(transport=ASGITransport(app=app, raise_app_exceptions=False), base_url="http://test") as client:
+        response = await client.post(endpoint, json={"draft_hash": row.pipeline_metadata.draft_hash})
+
+    assert response.status_code == 422, response.text
+    assert response.json()["detail"] == "pipeline proposal failed current executor validation"
+    assert (await service.list_composition_proposals(session_id))[0].status == "rejected"
+    terminal = (await service.list_proposal_events(session_id))[-1].payload
+    assert terminal["reason_code"] == "validation_failed"
+    assert terminal["dispatch"] is None
+    messages = await service.get_messages(session_id, limit=None)
+    stored = _single_tool_audit_cohort(messages, session_id, row.tool_call_id)
+    assert stored.tool_calls[0]["invocation"]["status"] == "failed"
+    assert "pipeline_content_hash" not in json.loads(stored.content)
+    (private_envelope,) = [
+        envelope for message in messages for envelope in message.tool_calls or () if envelope["_kind"] == DIAGNOSTIC_EVIDENCE_KIND
+    ]
+    private = ComposerDiagnosticEvidence.from_envelope(
+        private_envelope, expected_session_id=str(session_id), expected_tool_call_id=row.tool_call_id
+    )
+    assert private.result.content is not None
+    assert json.loads(private.result.content)["success"] is False
+    assert "pipeline_content_hash" not in json.loads(private.result.content)
+
+
+@pytest.mark.asyncio
 async def test_canonical_pipeline_cancel_then_prepare_failure_preserves_binding_cleanup_failure_as_cause(
     tmp_path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from elspeth.web.composer.audit import begin_dispatch, finish_success
+    from elspeth.web.composer.audit import finish_success
     from elspeth.web.composer.pipeline_commit import (
         PipelineCommitError,
         PipelineDispatchAuditBinding,
     )
     from elspeth.web.sessions.routes.composer import pipeline_settlement as proposal_routes
+    from tests.helpers.tool_calls import begin_dispatch
 
     app, service, pipeline, session_id, row, endpoint = await _create_canonical_pipeline_route_proposal(
         tmp_path,
@@ -2610,18 +3109,20 @@ async def test_canonical_pipeline_cancel_then_prepare_failure_preserves_binding_
         row.tool_call_id,
         "set_pipeline",
         pipeline,
-        version_before=0,
+        version_before=1,
         actor="user:alice",
     )
     invocation = finish_success(
         audit,
         result_payload={
-            "success": False,
+            "success": True,
+            "validation": {"is_valid": False},
             "pipeline_content_hash_schema": "composer.pipeline-dispatch-result.v1",
             "pipeline_content_hash": stable_hash({"executor": "validation-failed"}),
         },
-        version_after=0,
+        version_after=1,
     )
+    invocation = admitted(invocation, session_id)
     dispatch = PipelineDispatchAuditBinding.from_invocation(invocation)
     delivered = _capture_pipeline_cancellations(monkeypatch)
     original_failure = PipelineCommitError("executor validation failed", code="VALIDATION_FAILED", invocation=invocation, dispatch=dispatch)
@@ -2718,13 +3219,10 @@ async def test_canonical_pipeline_cancel_during_failed_dispatch_audit_persist_te
     tmp_path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from elspeth.core.canonical import stable_hash as canonical_stable_hash
-    from elspeth.web.composer.audit import begin_dispatch, finish_success
-    from elspeth.web.composer.pipeline_commit import (
-        PipelineCommitError,
-        PipelineDispatchAuditBinding,
-    )
+    from elspeth.web.composer.audit import finish_success
+    from elspeth.web.composer.pipeline_commit import PipelineCommitError
     from elspeth.web.sessions.routes.composer import pipeline_settlement as proposal_routes
+    from tests.helpers.tool_calls import begin_dispatch
 
     app, service, pipeline, session_id, row, endpoint = await _create_canonical_pipeline_route_proposal(
         tmp_path,
@@ -2735,7 +3233,7 @@ async def test_canonical_pipeline_cancel_during_failed_dispatch_audit_persist_te
         row.tool_call_id,
         "set_pipeline",
         pipeline,
-        version_before=0,
+        version_before=1,
         actor="user:alice",
     )
     failed_result: dict[str, object] = {
@@ -2754,24 +3252,10 @@ async def test_canonical_pipeline_cancel_during_failed_dispatch_audit_persist_te
     recorder_invocation = finish_success(
         audit,
         result_payload=failed_result,
-        version_after=0,
+        version_after=1,
     )
-    executor_hash = canonical_stable_hash({"executor": "validation-failed"})
-    rebound_invocation = finish_success(
-        audit,
-        result_payload={
-            **failed_result,
-            "pipeline_content_hash_schema": "composer.pipeline-dispatch-result.v1",
-            "pipeline_content_hash": executor_hash,
-        },
-        version_after=0,
-    )
-    dispatch = PipelineDispatchAuditBinding.from_invocation(rebound_invocation)
-
     delivered = _capture_pipeline_cancellations(monkeypatch)
-    original_failure = PipelineCommitError(
-        "executor validation failed", code="VALIDATION_FAILED", invocation=rebound_invocation, dispatch=dispatch
-    )
+    original_failure = PipelineCommitError("executor validation failed", code="VALIDATION_FAILED", invocation=recorder_invocation)
 
     async def fail_after_dispatch(*, recorder, **_kwargs: Any):
         recorder.record(recorder_invocation)
@@ -2810,14 +3294,9 @@ async def test_canonical_pipeline_cancel_during_failed_dispatch_audit_persist_te
     assert audit_messages[0].tool_calls is not None
     persisted_envelope = audit_messages[0].tool_calls[0]
     persisted_invocation = persisted_envelope["invocation"]
-    assert terminal["dispatch"] == {
-        "tool_call_id": persisted_invocation["tool_call_id"],
-        "tool_name": persisted_invocation["tool_name"],
-        "status": persisted_invocation["status"],
-        "arguments_hash": persisted_invocation["arguments_hash"],
-        "result_hash": persisted_invocation["result_hash"],
-    }
-    assert persisted_invocation["result_hash"] == dispatch.result_hash
+    assert terminal["dispatch"] is None
+    assert persisted_invocation["status"] == "failed"
+    assert "pipeline_content_hash" not in json.loads(persisted_invocation["result_canonical"])
 
 
 @pytest.mark.asyncio
@@ -3260,11 +3739,10 @@ def test_malformed_canonical_creation_event_fails_closed_without_legacy_fallback
     assert asyncio.run(service.get_current_state(session_id)) is None
 
 
-def test_accept_proposal_threads_originating_message_id_to_inline_blob(tmp_path, monkeypatch) -> None:
+def test_accept_proposal_refuses_fresh_inline_source_without_writing_blob(tmp_path, monkeypatch) -> None:
     from sqlalchemy import select
 
     from elspeth.web.catalog.schemas import PluginSchemaInfo
-    from elspeth.web.interpretation_state import SOURCE_AUTHORING_KEY
     from elspeth.web.sessions.models import blobs_table
 
     app, service = _make_app(tmp_path)
@@ -3333,29 +3811,14 @@ def test_accept_proposal_threads_originating_message_id_to_inline_blob(tmp_path,
         )
     )
 
-    response = client.post(f"/api/sessions/{session['id']}/proposals/{proposal.id}/accept")
+    with pytest.raises(AuditIntegrityError, match="Stored pipeline proposal contains inline file content"):
+        client.post(f"/api/sessions/{session['id']}/proposals/{proposal.id}/accept")
 
-    assert response.status_code == 200
+    assert asyncio.run(service.get_current_state(session_id)) is None
     with service._engine.begin() as conn:
-        row = conn.execute(select(blobs_table).where(blobs_table.c.session_id == session["id"])).one()
-    assert row.created_from_message_id == str(user_message.id)
-    assert row.creation_modality == CreationModality.LLM_GENERATED.value
-    assert row.creating_model_identifier == "openai/gpt-5-mini"
-    assert row.creating_model_version == "gpt-5-mini-2026-05-01"
-    assert row.creating_provider == "openai"
-    assert row.creating_composer_skill_hash == "a" * 64
-    assert row.creating_arguments_hash == arguments_hash
-
-    persisted = asyncio.run(service.get_current_state(session_id))
-    assert persisted is not None
-    assert "source" in persisted.sources
-    source_authoring = persisted.sources["source"]["options"][SOURCE_AUTHORING_KEY]
-    assert source_authoring == {
-        "modality": CreationModality.LLM_GENERATED.value,
-        "content_hash": row.content_hash,
-        "review_event_id": None,
-        "resolved_kind": None,
-    }
+        assert conn.execute(select(blobs_table.c.id).where(blobs_table.c.session_id == session["id"])).first() is None
+    session_dir = tmp_path / "blobs" / session["id"]
+    assert not session_dir.exists() or not any(session_dir.iterdir())
 
 
 def test_accept_inline_blob_proposal_without_composer_provenance_fails_closed(tmp_path, monkeypatch) -> None:
@@ -3601,6 +4064,7 @@ def _insert_discard_audit_records(settings: WebSettings, run_id: str) -> None:
                 completed_at=now,
                 config_hash=fake_sha256("cfg"),
                 settings_json="{}",
+                rate_limit_policy_json=NO_RATE_LIMIT_REGISTRY.to_json(),
                 canonical_version="test",
                 status="completed",
                 openrouter_catalog_sha256="0" * 64,
@@ -3974,6 +4438,23 @@ class TestSessionCRUDRoutes:
         assert "active" in del_resp.json()["detail"].lower()
 
     @pytest.mark.asyncio
+    async def test_delete_session_blocked_by_a_damaged_run_does_not_advise_to_cancel_it(self, tmp_path, monkeypatch) -> None:
+        app, service = _make_app(tmp_path)
+        client = TestClient(app)
+        session_id = uuid.UUID(client.post("/api/sessions", json={"title": "Damaged Run"}).json()["id"])
+        state = await _save_test_composition_state(service, session_id, CompositionStateData(is_valid=True), provenance="session_seed")
+        async with _execute_session_operation_context(service, session_id) as context:
+            run = await service.create_run(session_id, state.id, session_operation_context=context)
+            await service.update_run_status(run.id, "running", session_operation_context=context)
+        monkeypatch.setattr(app.state.execution_service, "get_damaged_run_ids", lambda: frozenset({str(run.id)}))
+
+        refused = client.delete(f"/api/sessions/{session_id}")
+
+        assert refused.status_code == 409
+        assert "This run's record is damaged" in refused.json()["detail"]
+        assert "Cancel the run" not in refused.json()["detail"]
+
+    @pytest.mark.asyncio
     async def test_delete_session_serializes_active_run_check_with_execution_lock(self, tmp_path) -> None:
         """Delete must share execute()'s per-session lock across check+archive.
 
@@ -4052,6 +4533,38 @@ class TestSessionCRUDRoutes:
 
         del_resp = client.delete(f"/api/sessions/{session_id}")
         assert del_resp.status_code == 204
+
+    @pytest.mark.asyncio
+    async def test_list_session_runs_marks_a_damaged_row_and_keeps_the_others(self, tmp_path) -> None:
+        app, service = _make_app(tmp_path)
+        client = TestClient(app)
+        session_id = uuid.UUID(client.post("/api/sessions", json={"title": "Damaged Row"}).json()["id"])
+        state = await _save_test_composition_state(service, session_id, CompositionStateData(is_valid=True), provenance="session_seed")
+        runs = []
+        async with _execute_session_operation_context(service, session_id) as context:
+            for _ in range(2):
+                run = await service.create_run(session_id, state.id, session_operation_context=context)
+                await service.update_run_status(run.id, "running", session_operation_context=context)
+                await service.update_run_status(run.id, "failed", error="The run failed.", session_operation_context=context)
+                runs.append(str(run.id))
+        damaged, healthy = runs
+        with service._engine.begin() as connection:
+            connection.exec_driver_sql("UPDATE runs SET rows_failed = -1 WHERE id = ?", (damaged,))
+
+        response = client.get(f"/api/sessions/{session_id}/runs")
+
+        assert response.status_code == 200, response.text
+        listed = {row["id"]: row for row in response.json()}
+        assert set(listed) == {damaged, healthy}
+        assert listed[healthy]["accounting_corruption"] is None
+        assert listed[healthy]["error"] == "The run failed."
+        assert listed[damaged]["accounting_corruption"] == {
+            "landscape_run_id": damaged,
+            "violations": [
+                "This run's record is damaged, so ELSPETH cannot continue or finish the run. An administrator has to repair the record. "
+                "Until then, start a new session to run a pipeline."
+            ],
+        }
 
     @pytest.mark.asyncio
     async def test_list_session_runs_includes_failed_run_error(self, tmp_path) -> None:
@@ -4358,6 +4871,7 @@ class TestSessionCRUDRoutes:
             "transform_errors": 1,
             "gate_errors": 0,
             "sink_discards": 1,
+            "transform_details_error": None,
             "stages": [
                 {
                     "stage": "source_validation",
@@ -4368,6 +4882,9 @@ class TestSessionCRUDRoutes:
                     "stage": "transform_validation",
                     "node_id": "transform",
                     "count": 1,
+                    "reason": "validation_failed",
+                    "reason_text": "The row failed validation.",
+                    "rows": [{"row_id": "row-transform", "source_row_index": 0, "token_id": "token-transform"}],
                 },
                 {
                     "stage": "sink_discard",
@@ -4376,6 +4893,74 @@ class TestSessionCRUDRoutes:
                 },
             ],
         }
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("endpoint", ["status", "results", "history"])
+    async def test_run_get_reports_unreadable_failure_details(
+        self, tmp_path: Path, endpoint: str, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        from elspeth.web.execution.routes import create_execution_router
+
+        app, service = _make_app(tmp_path)
+        app.include_router(create_execution_router())
+
+        async def get_status(run_id: uuid.UUID, *, accounting: RunAccounting, run_record: RunRecord) -> RunStatusResponse:
+            return RunStatusResponse(
+                run_id=str(run_id),
+                status=run_record.status,
+                started_at=run_record.started_at,
+                finished_at=run_record.finished_at,
+                accounting=accounting,
+                error=run_record.error,
+                landscape_run_id=run_record.landscape_run_id,
+            )
+
+        app.state.execution_service.get_status = get_status
+        client = TestClient(app)
+        session_id = uuid.UUID(client.post("/api/sessions", json={"title": "Discarded rows"}).json()["id"])
+        state = await _save_test_composition_state(service, session_id, CompositionStateData(is_valid=True), provenance="session_seed")
+        async with _execute_session_operation_context(service, session_id) as context:
+            run = await service.create_run(session_id, state.id, session_operation_context=context)
+            landscape_id = str(run.id)
+            _insert_discard_audit_records(app.state.settings, landscape_id)
+            with LandscapeDB.from_url(app.state.settings.get_landscape_url(), create_tables=False) as db, db.write_connection() as conn:
+                # Keep the terminal outcomes valid so only the reason report fails.
+                conn.execute(runs_table.update().values(status="completed_with_failures"))
+                conn.execute(token_outcomes_table.update().values(error_hash="a" * 16))
+                conn.execute(
+                    token_outcomes_table.update()
+                    .where(token_outcomes_table.c.token_id == "token-transform")
+                    .values(path=TerminalPath.QUARANTINED_AT_SOURCE)
+                )
+                conn.execute(transform_errors_table.update().values(error_details_json='{"reason":[],"error":"private-value"}'))
+            await service.update_run_status(run.id, "running", session_operation_context=context)
+            await service.update_run_status(
+                run.id,
+                "completed_with_failures",
+                landscape_run_id=landscape_id,
+                rows_processed=2,
+                rows_succeeded=0,
+                rows_failed=2,
+                rows_routed_success=0,
+                rows_routed_failure=0,
+                rows_quarantined=1,
+                session_operation_context=context,
+            )
+        paths = {"status": f"/api/runs/{run.id}", "results": f"/api/runs/{run.id}/results", "history": f"/api/sessions/{session_id}/runs"}
+        caplog.clear()
+        response = client.get(paths[endpoint])
+        assert response.status_code == 200, response.text
+        body = response.json()[0] if endpoint == "history" else response.json()
+        assert body["status"] == "completed_with_failures"
+        assert body["accounting"]["tokens"]["failed"] == 2
+        summary = body["discard_summary"]
+        assert summary["total"] == 3 and summary["transform_errors"] == 1
+        assert [s["stage"] for s in summary["stages"]] == ["source_validation", "sink_discard"]
+        message = "Invalid transform failure details in the audit record."
+        assert summary["transform_details_error"] == {"error_type": "AuditIntegrityError", "message": message}
+        assert any(r.levelno == logging.ERROR and landscape_id in r.getMessage() and message in r.getMessage() for r in caplog.records)
+        for forbidden in ("private-value", "row-transform", "token-transform"):
+            assert forbidden not in response.text and forbidden not in caplog.text
 
     @pytest.mark.asyncio
     async def test_list_session_runs_skips_discard_summary_for_running_run(
@@ -5833,6 +6418,48 @@ class TestMessageRoutes:
             }
         ]
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("historical_envelope", [True, False], ids=["historical", "current-primary"])
+    async def test_get_messages_refuses_pre_0821_refusal_envelope(self, tmp_path, historical_envelope: bool) -> None:
+        app, service = _make_app(tmp_path)
+        session = await service.create_session("alice", "Refused tool", "local")
+        call_id = "call-refused"
+        content = '{"success":false}'
+        assistant = await service.add_message(
+            session.id,
+            "assistant",
+            "Checking a node.",
+            tool_calls=[{"id": call_id, "type": "function", "function": {"name": "preview_pipeline", "arguments": "{}"}}],
+            writer_principal="compose_loop",
+        )
+        envelopes = _audit_tool_calls(call_id, version=1) if historical_envelope else None
+        if envelopes is not None:
+            invocation = envelopes[0]["invocation"]
+            invocation["result_canonical"] = content
+            invocation["result_hash"] = hashlib.sha256(content.encode()).hexdigest()
+        await service.add_message(
+            session.id,
+            "tool",
+            content,
+            tool_calls=envelopes,
+            tool_call_id=call_id,
+            parent_assistant_id=assistant.id,
+            writer_principal="compose_loop",
+        )
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            response = await client.get(f"/api/sessions/{session.id}/messages")
+        if historical_envelope:
+            assert response.status_code == 409, response.text
+            assert response.json() == {
+                "detail": {
+                    "code": "session_conversation_earlier_release",
+                    "message": "This session was recorded by an earlier release. Start a new session to continue in this release.",
+                }
+            }
+        else:
+            assert response.status_code == 200, response.text
+            assert response.json()[0]["tool_calls"][0]["outcome"] == "rejected"
+
     def test_get_messages_hides_audit_tool_rows_from_chat_response(self, tmp_path) -> None:
         app, service = _make_app(tmp_path)
         app.state.composer_service = _make_composer_mock()
@@ -6656,22 +7283,24 @@ class TestMessageRoutes:
         # failure below never actually fired (wrong-reason pass).
         arguments_canonical = "{}"
         result_canonical = '{"ok":true}'
-        invocation = ComposerToolInvocation(
-            tool_call_id="call_test_001",
-            tool_name="preview_pipeline",
-            arguments_canonical=arguments_canonical,
-            arguments_hash=hashlib.sha256(arguments_canonical.encode("utf-8")).hexdigest(),
-            result_canonical=result_canonical,
-            result_hash=hashlib.sha256(result_canonical.encode("utf-8")).hexdigest(),
-            status=ComposerToolStatus.SUCCESS,
-            error_class=None,
-            error_message=None,
-            version_before=0,
-            version_after=0,
-            started_at=datetime(2026, 5, 9, tzinfo=UTC),
-            finished_at=datetime(2026, 5, 9, tzinfo=UTC),
-            latency_ms=1,
-            actor="composer-web:user-test",
+        invocation = admitted(
+            ComposerToolInvocation(
+                tool_call_id="call_test_001",
+                tool_name="preview_pipeline",
+                arguments_canonical=arguments_canonical,
+                arguments_hash=hashlib.sha256(arguments_canonical.encode("utf-8")).hexdigest(),
+                result_canonical=result_canonical,
+                result_hash=hashlib.sha256(result_canonical.encode("utf-8")).hexdigest(),
+                status=ComposerToolStatus.SUCCESS,
+                error_class=None,
+                error_message=None,
+                version_before=0,
+                version_after=0,
+                started_at=datetime(2026, 5, 9, tzinfo=UTC),
+                finished_at=datetime(2026, 5, 9, tzinfo=UTC),
+                latency_ms=1,
+                actor="composer-web:user-test",
+            )
         )
         composer = SimpleNamespace()
         app.state.interpretation_surfacing.surface_pending_interpretation_reviews = AsyncMock(
@@ -6764,8 +7393,8 @@ class TestMessageRoutes:
         assert [call["message"] for call in composer.calls] == ["First", "Second"]
         assert composer.calls[0]["chat_messages"] == []
         assert composer.calls[1]["chat_messages"] == [
-            {"role": "user", "content": "First", "_elspeth_user_authored": True, "_elspeth_user_message_id": str(first_user_message.id)},
-            {"role": "assistant", "content": "Reply to first"},
+            UserMessage("First", user_authored=True, user_message_id=str(first_user_message.id)),
+            AssistantMessage("Reply to first"),
         ]
 
 
@@ -9210,7 +9839,6 @@ def test_runtime_preflight_failed_with_diagnostics_emits_structured_errors() -> 
     authoring = ValidationSummary(is_valid=True, errors=(), warnings=(), suggestions=())
     runtime = _RuntimePreflightFailed(
         exception_class="AttributeError",
-        exception_message_first_line="'NoneType' object has no attribute 'lower'",
         frames=(
             "frame=src/elspeth/web/execution/validation.py:436:validate_pipeline",
             "frame=src/elspeth/cli_helpers.py:120:instantiate_plugins_from_config",
@@ -9227,7 +9855,7 @@ def test_runtime_preflight_failed_with_diagnostics_emits_structured_errors() -> 
         component=None,
     )
     assert "exception_class=AttributeError" in [error.message for error in messages]
-    assert any(error.message.startswith("exception_message=") for error in messages)
+    assert not any(error.message.startswith("exception_message=") for error in messages)
     assert sum(1 for error in messages if error.message.startswith("frame=")) == 2
 
 
@@ -9255,12 +9883,9 @@ def test_capture_runtime_preflight_failure_redacts_locals_and_source() -> None:
     except RuntimeError as exc:
         captured = _capture_runtime_preflight_failure(exc)
 
-    # Exception class and a redacted message line are captured.
     assert captured.exception_class == "RuntimeError"
-    assert "plugin bug" in captured.exception_message_first_line
-    assert "sk-LIVE" in captured.exception_message_first_line, (
-        "Test relies on knowing the message text contains the secret — if this assertion fails the test setup is wrong, not the code."
-    )
+    assert "plugin bug" not in repr(captured)
+    assert secret not in repr(captured)
 
     # Frames are file:line:function ONLY. Source-line text and local
     # repr (which would include ``secret`` and ``local_secret``) MUST
@@ -9335,7 +9960,7 @@ def test_state_data_carries_structured_errors_before_save_for_atomicity() -> Non
     assert state_data.validation_errors[0].error_code == "runtime_preflight_failed"
     assert errors[0] == "runtime_preflight_failed"
     assert "exception_class=AttributeError" in errors
-    assert any(e.startswith("exception_message=") for e in errors)
+    assert not any(e.startswith("exception_message=") for e in errors)
     assert any(e.startswith("frame=") for e in errors)
 
 
@@ -9573,6 +10198,9 @@ async def test_runtime_preflight_for_state_threads_session_id_to_validate_pipeli
     assert seen_kwargs == [
         {
             "secret_service": None,
+            # The helper forwards its deferral context as is; this call
+            # supplies none, so validation stays strict.
+            "deferred_secret_values": None,
             # Derived inside the helper from settings.secret_wiring_allowlist
             # (elspeth-f3c1aafd25); empty allowlist = deny-by-default policy.
             "secret_wiring_policy": SecretWiringPolicy(rules=()),
@@ -10259,14 +10887,13 @@ def test_compose_runtime_preflight_persists_partial_state(tmp_path) -> None:
     # _composer_persisted_validation maps _RuntimePreflightFailed →
     # structured diagnostic strings (elspeth-2c3d63037c). The first entry
     # remains the legacy sentinel so external parsers keying on it still
-    # match; subsequent entries carry exception_class + first-line message
-    # + bounded file:line:function frames.
+    # match. Subsequent entries carry the class and bounded frames.
     assert persisted.validation_errors is not None
     errors = [error.message for error in persisted.validation_errors]
     assert persisted.validation_errors[0].error_code == "runtime_preflight_failed"
     assert errors[0] == "runtime_preflight_failed"
     assert "exception_class=RuntimeError" in errors
-    assert any(e.startswith("exception_message=") for e in errors)
+    assert not any(e.startswith("exception_message=") for e in errors)
     assert any(e.startswith("frame=") for e in errors), (
         "Frame strings (file:line:function) must be persisted for triage; "
         "without them the operator only sees the exception class and is "
@@ -10395,7 +11022,7 @@ def test_recompose_runtime_preflight_persists_partial_state(tmp_path) -> None:
     assert persisted.validation_errors[0].error_code == "runtime_preflight_failed"
     assert errors[0] == "runtime_preflight_failed"
     assert "exception_class=RuntimeError" in errors
-    assert any(e.startswith("exception_message=") for e in errors)
+    assert not any(e.startswith("exception_message=") for e in errors)
     assert any(e.startswith("frame=") for e in errors)
 
 
@@ -10989,8 +11616,8 @@ def test_augmented_assistant_history_returns_unmodified_model_prose() -> None:
 
     # Augmented turns: LLM sees its own prose verbatim, no system suffix —
     # the suffix is operator-facing only.
-    assert history == [{"role": "assistant", "content": model_prose}]
-    assert "[ELSPETH-SYSTEM]" not in history[0]["content"]
+    assert history == [AssistantMessage(model_prose)]
+    assert "[ELSPETH-SYSTEM]" not in history[0].content
 
 
 def test_augmented_assistant_history_handles_content_equal_to_raw_content() -> None:
@@ -11019,7 +11646,7 @@ def test_augmented_assistant_history_handles_content_equal_to_raw_content() -> N
 
     history = _composer_chat_history([message])
 
-    assert history == [{"role": "assistant", "content": model_prose}]
+    assert history == [AssistantMessage(model_prose)]
 
 
 def test_augmented_assistant_history_treats_empty_raw_content_as_augmentation() -> None:
@@ -11066,8 +11693,8 @@ def test_augmented_assistant_history_treats_empty_raw_content_as_augmentation() 
 
     # LLM sees its empty prior turn, not the operator-facing suffix.
     # The suffix stays out of LLM context.
-    assert history == [{"role": "assistant", "content": ""}]
-    assert "[ELSPETH-SYSTEM]" not in history[0]["content"]
+    assert history == [AssistantMessage("")]
+    assert "[ELSPETH-SYSTEM]" not in history[0].content
 
 
 @pytest.mark.parametrize("route", ("messages", "recompose"))
@@ -11123,7 +11750,7 @@ def test_persisted_empty_assistant_prose_is_omitted_from_provider_history(
         asyncio.run(service.add_message(session_id, "user", "Try again", writer_principal="route_user_message"))
 
     persisted = asyncio.run(service.get_messages(session_id, limit=None))
-    assert _composer_chat_history(persisted)[1] == {"role": "assistant", "content": ""}
+    assert _composer_chat_history(persisted)[1] == AssistantMessage("")
     assert persisted[1].content == operator_suffix
     assert persisted[1].raw_content == ""
 
@@ -11210,13 +11837,8 @@ def test_composer_chat_history_skips_audit_tool_messages() -> None:
     history = _composer_chat_history([user_message, tool_audit_message, assistant_message])
 
     assert history == [
-        {
-            "role": "user",
-            "content": "Build a CSV pipeline.",
-            "_elspeth_user_authored": True,
-            "_elspeth_user_message_id": str(user_message.id),
-        },
-        {"role": "assistant", "content": "I updated the pipeline."},
+        UserMessage("Build a CSV pipeline.", user_authored=True, user_message_id=str(user_message.id)),
+        AssistantMessage("I updated the pipeline."),
     ]
 
 
@@ -11248,13 +11870,8 @@ def test_composer_chat_history_marks_edited_fork_user_but_not_fork_system_row() 
     context = _freeform_planner_conversation_context("Build the requested pipeline.", history)
 
     assert history == [
-        {"role": "system", "content": "Conversation forked from an earlier point."},
-        {
-            "role": "user",
-            "content": "Route rows with amount > 500 to high_value.",
-            "_elspeth_user_authored": True,
-            "_elspeth_user_message_id": str(edited_fork_user_message.id),
-        },
+        SystemMessage("Conversation forked from an earlier point."),
+        UserMessage("Route rows with amount > 500 to high_value.", user_authored=True, user_message_id=str(edited_fork_user_message.id)),
     ]
     assert context is not None
     assert [request.content for request in context.prior_user_requests] == ["Route rows with amount > 500 to high_value."]
@@ -11304,13 +11921,8 @@ def test_composer_chat_history_skips_llm_call_audit_and_unknown_audit_kinds() ->
     history = _composer_chat_history([user_message, llm_audit_message, unknown_audit_message, assistant_message])
 
     assert history == [
-        {
-            "role": "user",
-            "content": "Build a CSV pipeline.",
-            "_elspeth_user_authored": True,
-            "_elspeth_user_message_id": str(user_message.id),
-        },
-        {"role": "assistant", "content": "I updated the pipeline."},
+        UserMessage("Build a CSV pipeline.", user_authored=True, user_message_id=str(user_message.id)),
+        AssistantMessage("I updated the pipeline."),
     ]
 
 
@@ -11353,9 +11965,9 @@ def test_send_message_does_not_replay_audit_tool_rows_to_composer(tmp_path) -> N
 
     assert resp.status_code == 200
     history = composer.compose.call_args.args[1]
-    assert [entry["role"] for entry in history] == ["user", "assistant"]
-    assert all(entry["role"] != "tool" for entry in history)
-    assert all(entry["role"] != "audit" for entry in history)
+    assert [entry.role for entry in history] == ["user", "assistant"]
+    assert all(entry.role != "tool" for entry in history)
+    assert all(entry.role != "audit" for entry in history)
 
 
 def test_recompose_uses_last_conversational_user_before_audit_tool_rows(tmp_path) -> None:
@@ -11453,7 +12065,7 @@ def test_recompose_replays_trailing_control_row_without_ordinary_audit(
     assert response.status_code == 200
     composer.compose.assert_awaited_once()
     assert composer.compose.call_args.args[0] == "Build a CSV pipeline"
-    assert composer.compose.call_args.args[1] == [{"role": "user", "content": control_content}]
+    assert composer.compose.call_args.args[1] == [UserMessage(control_content)]
     assert composer.compose.call_args.kwargs["user_message_id"] == str(user_message.id)
 
 
@@ -12165,10 +12777,11 @@ class TestSendMessageTranscriptSnapshot:
         )
         assert second.status_code == 200
 
+        first_user_id = mock_composer.compose.call_args_list[0].kwargs["user_message_id"]
         second_call_history = mock_composer.compose.call_args_list[1].args[1]
-        assert [(m["role"], m["content"]) for m in second_call_history] == [
-            ("user", "first turn"),
-            ("assistant", "Reply"),
+        assert second_call_history == [
+            UserMessage("first turn", user_authored=True, user_message_id=first_user_id),
+            AssistantMessage("Reply"),
         ]
 
 
