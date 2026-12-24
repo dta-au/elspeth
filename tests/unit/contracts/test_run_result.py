@@ -48,6 +48,7 @@ class TestRunResultValidation:
             "rows_expanded",
             "rows_buffered",
             "rows_diverted",
+            "rows_sent_to_fallback",
         ],
     )
     def test_negative_value_rejected(self, field: str) -> None:
@@ -81,6 +82,7 @@ class TestRunResultValidation:
             "rows_expanded",
             "rows_buffered",
             "rows_diverted",
+            "rows_sent_to_fallback",
         ],
     )
     def test_bool_rejected(self, field: str) -> None:

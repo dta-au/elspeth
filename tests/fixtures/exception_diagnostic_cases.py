@@ -469,6 +469,8 @@ DIAGNOSTIC_CASES = (
                 "rows_succeeded",
                 "rows_failed",
                 "rows_quarantined",
+                "rows_sent_to_fallback",
+                "rows_split_or_combined",
                 "rows_routed_success",
                 "rows_routed_failure",
                 "routed_destinations",

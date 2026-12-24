@@ -35,16 +35,20 @@ def exercise_graceful_shutdown_summary() -> None:
     exercise does not claim that ceremony consumes the exception's run_id.
     """
     cases = (
-        (20, 12, 8, 2, 3, 2, {"archive": 3, "review": 2}),
-        (21, 12, 8, 2, 3, 2, {"archive": 3, "review": 2}),
-        (20, 11, 8, 2, 3, 2, {"archive": 3, "review": 2}),
-        (20, 12, 7, 2, 3, 2, {"archive": 3, "review": 2}),
-        (20, 12, 8, 3, 3, 2, {"archive": 3, "review": 2}),
-        (20, 12, 8, 2, 4, 2, {"archive": 4, "review": 2}),
-        (20, 12, 8, 2, 3, 3, {"archive": 3, "review": 3}),
-        (20, 12, 8, 2, 3, 2, {"archive": 2, "review": 3}),
+        (20, 12, 8, 2, 3, 2, 0, False, {"archive": 3, "review": 2}),
+        (21, 12, 8, 2, 3, 2, 0, False, {"archive": 3, "review": 2}),
+        (20, 11, 8, 2, 3, 2, 0, False, {"archive": 3, "review": 2}),
+        (20, 12, 7, 2, 3, 2, 0, False, {"archive": 3, "review": 2}),
+        (20, 12, 8, 3, 3, 2, 0, False, {"archive": 3, "review": 2}),
+        (20, 12, 8, 2, 4, 2, 0, False, {"archive": 4, "review": 2}),
+        (20, 12, 8, 2, 3, 3, 0, False, {"archive": 3, "review": 3}),
+        (20, 12, 8, 2, 3, 2, 0, False, {"archive": 2, "review": 3}),
+        (20, 12, 7, 2, 3, 2, 1, False, {"archive": 3, "review": 2}),
+        (20, 12, 8, 2, 3, 2, 0, True, {"archive": 3, "review": 2}),
     )
-    for index, (processed, succeeded, failed, quarantined, routed_success, routed_failure, destinations) in enumerate(cases):
+    for index, (processed, succeeded, failed, quarantined, routed_success, routed_failure, fallback, split, destinations) in enumerate(
+        cases
+    ):
         run_id = f"diagnostic-shutdown-{index}"
         setup = make_diagnostic_recorder(run_id=run_id)
         try:
@@ -57,6 +61,8 @@ def exercise_graceful_shutdown_summary() -> None:
                 rows_succeeded=succeeded,
                 rows_failed=failed,
                 rows_quarantined=quarantined,
+                rows_sent_to_fallback=fallback,
+                rows_split_or_combined=split,
                 rows_routed_success=routed_success,
                 rows_routed_failure=routed_failure,
                 routed_destinations=destinations,
@@ -77,6 +83,8 @@ def exercise_graceful_shutdown_summary() -> None:
             assert summary.succeeded == succeeded
             assert summary.failed == failed
             assert summary.quarantined == quarantined
+            assert summary.sent_to_fallback == fallback
+            assert summary.rows_split_or_combined is split
             assert summary.routed_success == routed_success
             assert summary.routed_failure == routed_failure
             assert dict(summary.routed_destinations) == destinations

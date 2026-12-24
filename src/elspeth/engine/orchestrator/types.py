@@ -158,6 +158,7 @@ class AggregationFlushResult:
     rows_expanded: int = 0
     rows_buffered: int = 0
     rows_diverted: int = 0
+    rows_sent_to_fallback: int = 0
     routed_destinations: Mapping[str, int] = field(default_factory=lambda: MappingProxyType({}))
 
     def __post_init__(self) -> None:
@@ -181,6 +182,7 @@ class AggregationFlushResult:
             "rows_expanded": self.rows_expanded,
             "rows_buffered": self.rows_buffered,
             "rows_diverted": self.rows_diverted,
+            "rows_sent_to_fallback": self.rows_sent_to_fallback,
             "routed_destinations": dict(self.routed_destinations),
         }
 
@@ -200,6 +202,7 @@ class AggregationFlushResult:
             rows_expanded=self.rows_expanded + other.rows_expanded,
             rows_buffered=self.rows_buffered + other.rows_buffered,
             rows_diverted=self.rows_diverted + other.rows_diverted,
+            rows_sent_to_fallback=self.rows_sent_to_fallback + other.rows_sent_to_fallback,
             routed_destinations=dict(combined_destinations),
         )
 
@@ -232,7 +235,13 @@ class ExecutionCounters:
     rows_expanded: int = 0
     rows_buffered: int = 0
     rows_diverted: int = 0
+    rows_sent_to_fallback: int = 0
     routed_destinations: Counter[str] = field(default_factory=Counter)
+
+    @property
+    def rows_split_or_combined(self) -> bool:
+        """Whether one row can have given several results, or several rows one."""
+        return (self.rows_forked + self.rows_expanded + self.rows_coalesced + self.rows_buffered) > 0
 
     def accumulate_flush_result(self, result: AggregationFlushResult) -> None:
         """Merge an AggregationFlushResult into these counters.
@@ -253,6 +262,7 @@ class ExecutionCounters:
         self.rows_expanded += result.rows_expanded
         self.rows_buffered += result.rows_buffered
         self.rows_diverted += result.rows_diverted
+        self.rows_sent_to_fallback += result.rows_sent_to_fallback
         for dest, count in result.routed_destinations.items():
             self.routed_destinations[dest] += count
 
@@ -273,6 +283,7 @@ class ExecutionCounters:
             rows_expanded=self.rows_expanded,
             rows_buffered=self.rows_buffered,
             rows_diverted=self.rows_diverted,
+            rows_sent_to_fallback=self.rows_sent_to_fallback,
             routed_destinations=dict(self.routed_destinations),
         )
 
@@ -299,6 +310,7 @@ class ExecutionCounters:
             rows_expanded=self.rows_expanded,
             rows_buffered=self.rows_buffered,
             rows_diverted=self.rows_diverted,
+            rows_sent_to_fallback=self.rows_sent_to_fallback,
             routed_destinations=dict(self.routed_destinations),
         )
 

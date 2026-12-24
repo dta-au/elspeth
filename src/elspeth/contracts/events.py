@@ -202,6 +202,12 @@ class RunSummary:
     - routed_destinations: Count per destination sink {sink_name: count}; the per-sink
       breakdown is not split by routing intent — see ADR-004 for rationale.
 
+    ``succeeded``, ``failed`` and ``sent_to_fallback`` do not overlap: together
+    they are the rows processed, less the rows still in work when a run stopped.
+    ``quarantined`` is a part of ``failed``. ``rows_split_or_combined`` says that
+    one row gave several results or several rows one; the three counts are then
+    results, whose sum differs from the rows processed.
+
     ``outcome_counts_known`` is False when the durable outcome counts could not
     be read (a FAILED run whose audit summary derive failed). The outcome and
     routing fields are then placeholders that must be zero, and formatters
@@ -224,6 +230,8 @@ class RunSummary:
     routed_failure: int = 0  # Rows routed via transform/config-gate/aggregation on_error (DIVERT)
     routed_destinations: tuple[tuple[str, int], ...] = ()  # (sink_name, count) pairs
     collector_groups_failed: int = 0  # Structural group failures, separate from failed rows
+    sent_to_fallback: int = 0  # Rows an output refused that its fallback took: neither succeeded nor failed
+    rows_split_or_combined: bool = False  # True: the outcome counts are results, not rows processed
     outcome_counts_known: bool = True  # False: outcome counts unavailable, not zero
     total_rows_known: bool = True  # False: rows processed unavailable, not zero
 
@@ -236,6 +244,8 @@ class RunSummary:
         require_int(self.routed_success, "routed_success", min_value=0)
         require_int(self.routed_failure, "routed_failure", min_value=0)
         require_int(self.collector_groups_failed, "collector_groups_failed", min_value=0)
+        require_int(self.sent_to_fallback, "sent_to_fallback", min_value=0)
+        require_bool(self.rows_split_or_combined, "rows_split_or_combined")
         require_bool(self.outcome_counts_known, "outcome_counts_known")
         if not self.outcome_counts_known and (
             self.succeeded
@@ -245,6 +255,7 @@ class RunSummary:
             or self.routed_failure
             or self.routed_destinations
             or self.collector_groups_failed
+            or self.sent_to_fallback
         ):
             raise ValueError("RunSummary with unknown outcome counts must carry no outcome or routing counts")
         require_bool(self.total_rows_known, "total_rows_known")

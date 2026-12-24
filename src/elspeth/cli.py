@@ -4347,6 +4347,8 @@ def resume(
                             "rows_processed": result.rows_processed,
                             "rows_succeeded": result.rows_succeeded,
                             "rows_failed": result.rows_failed,
+                            "rows_quarantined": result.rows_quarantined,
+                            "rows_sent_to_fallback": result.rows_sent_to_fallback,
                             "collector_groups_failed": result.collector_groups_failed,
                             "status": result.status.value,
                             "exit_code": resume_exit_code,
@@ -4361,6 +4363,8 @@ def resume(
             typer.echo(f"  Rows processed: {result.rows_processed}")
             typer.echo(f"  Rows succeeded: {result.rows_succeeded}")
             typer.echo(f"  Rows failed: {result.rows_failed}")
+            typer.echo(f"  Rows quarantined (part of the failed): {result.rows_quarantined}")
+            typer.echo(f"  Rows sent to a fallback output: {result.rows_sent_to_fallback}")
             typer.echo(f"  Collector groups failed: {result.collector_groups_failed}")
             typer.echo(f"  Status: {result.status.value}")
             _echo_incomplete_rows(failures)

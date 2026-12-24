@@ -272,6 +272,8 @@ def derive_terminal_status_from_audit(
         apply_counter_increments(counters, effect)
         if effect.counts_routed_destination:
             counters.routed_destinations[_require_routed_sink_name(outcome_record, pair)] += 1
+    # Counted as failed and quarantined above, so not a second time here.
+    counters.rows_sent_to_fallback -= refused.on_fallback
     terminal_status = derive_terminal_run_status(
         rows_processed=counters.rows_processed,
         rows_succeeded=counters.rows_succeeded,
@@ -335,6 +337,7 @@ _PARITY_STRICT_FIELDS: tuple[str, ...] = (
     "rows_expanded",
     "rows_buffered",
     "rows_diverted",
+    "rows_sent_to_fallback",
 )
 
 
@@ -363,6 +366,7 @@ def assert_terminal_counter_parity(*, live: RunResult, audit: ExecutionCounters,
         ("rows_expanded", live.rows_expanded, audit.rows_expanded),
         ("rows_buffered", live.rows_buffered, audit.rows_buffered),
         ("rows_diverted", live.rows_diverted, audit.rows_diverted),
+        ("rows_sent_to_fallback", live.rows_sent_to_fallback, audit.rows_sent_to_fallback),
     )
     mismatches: dict[str, dict[str, int | dict[str, int]]] = {
         field_name: {"live": live_value, "audit": audit_value}

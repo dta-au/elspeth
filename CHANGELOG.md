@@ -1313,6 +1313,12 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
   say for a running run that a web server started what `elspeth resume --execute` does: it refuses the run, because a
   web server continues it by itself. They name the way to take it over: `elspeth abandon --execute`, then `elspeth
   resume --execute`. They recommended the resume alone.
+- The numbers in the closing line of a run add up. Rows that an output refused and that went to its fallback output were
+  in none of them; they are now named as `sent to a fallback output`. The line says that the quarantined rows are a part
+  of the failed ones, and when a pipeline split or combined rows it says that the counts are results. `elspeth resume`
+  names the quarantined rows and those sent to a fallback at its end. JSON output has the new fields `sent_to_fallback`
+  and `rows_split_or_combined` (`run_completed`), and `rows_sent_to_fallback` (`progress`, and with `rows_quarantined`
+  the result of `resume`); the other fields are unchanged.
 - A stop signal is taken at every moment of a run. A signal that arrived in the instant in which the run itself was
   waiting on its stop signal, or a second signal in the instant of the first, could leave the process unable to answer
   any signal: the run stayed `running` until the process was killed. No row was lost by it.

@@ -110,6 +110,8 @@ class RunCeremony:
         rows_succeeded: int,
         rows_failed: int,
         rows_quarantined: int,
+        rows_sent_to_fallback: int,
+        rows_split_or_combined: bool,
         duration_seconds: float,
         exit_code: int,
         rows_routed_success: int = 0,
@@ -132,6 +134,8 @@ class RunCeremony:
                 succeeded=rows_succeeded,
                 failed=rows_failed,
                 quarantined=rows_quarantined,
+                sent_to_fallback=rows_sent_to_fallback,
+                rows_split_or_combined=rows_split_or_combined,
                 duration_seconds=duration_seconds,
                 exit_code=exit_code,
                 routed_success=rows_routed_success,
@@ -159,6 +163,8 @@ class RunCeremony:
             rows_succeeded=result.rows_succeeded,
             rows_failed=result.rows_failed,
             rows_quarantined=result.rows_quarantined,
+            rows_sent_to_fallback=result.rows_sent_to_fallback,
+            rows_split_or_combined=result.rows_split_or_combined,
             duration_seconds=total_duration,
             exit_code=1,
             rows_routed_success=result.rows_routed_success,
@@ -276,6 +282,9 @@ class RunCeremony:
         shutdown_exc.rows_succeeded += increments["rows_succeeded"]
         shutdown_exc.rows_failed += increments["rows_failed"]
         shutdown_exc.rows_quarantined += increments["rows_quarantined"]
+        shutdown_exc.rows_sent_to_fallback += increments["rows_sent_to_fallback"]
+        if any(increments[name] for name in ("rows_forked", "rows_expanded", "rows_coalesced", "rows_buffered")):
+            shutdown_exc.rows_split_or_combined = True
 
         summary_status, exit_code = cli_completion_for(RunStatus.INTERRUPTED)
         collector_groups_failed = factory.run_status_projection.count_failed_collector_groups(run_id)
@@ -293,6 +302,8 @@ class RunCeremony:
             rows_succeeded=shutdown_exc.rows_succeeded,
             rows_failed=shutdown_exc.rows_failed,
             rows_quarantined=shutdown_exc.rows_quarantined,
+            rows_sent_to_fallback=shutdown_exc.rows_sent_to_fallback,
+            rows_split_or_combined=shutdown_exc.rows_split_or_combined,
             duration_seconds=total_duration,
             exit_code=exit_code,
             rows_routed_success=shutdown_exc.rows_routed_success,
@@ -361,6 +372,8 @@ class RunCeremony:
                 rows_succeeded=0,
                 rows_failed=0,
                 rows_quarantined=0,
+                rows_sent_to_fallback=0,
+                rows_split_or_combined=False,
                 duration_seconds=total_duration,
                 exit_code=exit_code,
                 outcome_counts_known=False,
@@ -381,6 +394,8 @@ class RunCeremony:
             rows_succeeded=failed_result.rows_succeeded,
             rows_failed=failed_result.rows_failed,
             rows_quarantined=failed_result.rows_quarantined,
+            rows_sent_to_fallback=failed_result.rows_sent_to_fallback,
+            rows_split_or_combined=failed_result.rows_split_or_combined,
             duration_seconds=total_duration,
             exit_code=exit_code,
             rows_routed_success=failed_result.rows_routed_success,

@@ -146,6 +146,29 @@ a single summary line. From
 The `→N routed` clause appears only when the run routed rows; the destination
 order and the elapsed times vary per run.
 
+The numbers of the summary line add up. `succeeded`, `failed` and `sent to a
+fallback output` name every row that ended once, and `quarantined` is a part of
+`failed`, as the routed rows are a part of `succeeded` or `failed`:
+
+```
+⚠ Run PARTIAL: 6 rows processed | ✓1 succeeded | ✗4 failed | ⚠3 quarantined (part of the failed) | ⤷1 sent to a fallback output | 0.52s total
+```
+
+- `⤷N sent to a fallback output` counts rows that an output refused and that
+  the output named in its `on_write_failure` took. A row that was refused and
+  discarded is a failed one.
+- Where a pipeline forks, expands or batches rows, the counts are results and
+  not rows: 12 rows in batches of 3 give 4 results. The line then ends with
+  `rows were split or combined: the counts are results`.
+- In an interrupted or failed run the rows that had not ended are missing from
+  the sum. The report of an interrupted run names how many were in work.
+- Rows that a source drops through `on_validation_failure: discard` are in none
+  of the numbers, not in the rows processed either.
+
+In JSON the `run_completed` event has the same numbers as `succeeded`, `failed`,
+`quarantined`, `sent_to_fallback` and `rows_split_or_combined`. The result of
+`elspeth resume` names `rows_quarantined` and `rows_sent_to_fallback` too.
+
 Console mode does not print the run ID. To capture it for querying the audit
 trail later, use `--format json` — the `run_completed` and `execution_result`
 events both carry `run_id` — or query the most recent run with

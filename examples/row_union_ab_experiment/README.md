@@ -79,7 +79,7 @@ Screened tickets never fork at all, so `row_union` never has a partial group
 to worry about for them. The run ends **SUCCESS** (exit 0):
 
 ```
-✓ Run COMPLETED: 8 rows processed | ✓4 succeeded | ✗0 failed | ⚠0 quarantined | →3 routed (screened_out:3)
+✓ Run COMPLETED: 8 rows processed | ✓4 succeeded | ✗0 failed | ⚠0 quarantined | →3 routed (screened_out:3) | rows were split or combined: the counts are results
 ```
 
 3 of 8 tickets are screened out, so the comparison is computed over the 5
@@ -111,7 +111,7 @@ that ticket's group closed rather than releasing half of it. The run ends
 `PARTIAL` (verified):
 
 ```
-⚠ Run PARTIAL: 8 rows processed | ✓4 succeeded | ✗3 failed | 0.4s total
+⚠ Run PARTIAL: 8 rows processed | ✓4 succeeded | ✗3 failed | ⚠0 quarantined | rows were split or combined: the counts are results | 0.4s total
 ```
 
 This designed `PARTIAL` result returns process exit 1.

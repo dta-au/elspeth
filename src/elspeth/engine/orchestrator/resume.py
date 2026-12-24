@@ -447,6 +447,7 @@ def _resume_failure_result_from_baseline(
         rows_expanded=baseline.rows_expanded + partial_result.rows_expanded,
         rows_buffered=baseline.rows_buffered + partial_result.rows_buffered,
         rows_diverted=baseline.rows_diverted + partial_result.rows_diverted,
+        rows_sent_to_fallback=baseline.rows_sent_to_fallback + partial_result.rows_sent_to_fallback,
     )
     counters.routed_destinations.update(baseline.routed_destinations)
     counters.routed_destinations.update(partial_result.routed_destinations)
@@ -917,6 +918,8 @@ class ResumeCoordinator:
             rows_succeeded=result.rows_succeeded,
             rows_failed=result.rows_failed,
             rows_quarantined=result.rows_quarantined,
+            rows_sent_to_fallback=result.rows_sent_to_fallback,
+            rows_split_or_combined=result.rows_split_or_combined,
             duration_seconds=duration_seconds,
             exit_code=exit_code,
             rows_routed_success=result.rows_routed_success,
