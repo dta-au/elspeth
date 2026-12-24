@@ -12,6 +12,7 @@ import asyncio
 import sqlite3
 from collections.abc import Iterator
 from contextlib import contextmanager
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 from uuid import UUID
@@ -22,6 +23,7 @@ from sqlalchemy import event, select
 from sqlalchemy.exc import OperationalError
 
 from elspeth.contracts.session_operation import SessionOperationKind
+from elspeth.web.coordination.database_clock import database_now
 from elspeth.web.coordination.lifecycle import SessionOperationLease
 from elspeth.web.coordination.sqlite_authority import SQLiteLocalSessionOperationAuthority
 from elspeth.web.sessions.engine import create_session_engine
@@ -72,6 +74,16 @@ def _fence(run: _HeldRun) -> tuple[str, int, str, bool]:
             )
         ).one()
     return (str(row.operation_id), int(row.operation_epoch), str(row.owner_instance_id), row.released_at is not None)
+
+
+def _lease_has_ended_in_the_store(run: _HeldRun) -> bool:
+    """The store's own word. The server counts its lease as ended up to a second before that."""
+    with run.session_engine.connect() as connection:
+        ends = connection.scalar(
+            select(session_operation_fences_table.c.lease_expires_at).where(session_operation_fences_table.c.session_id == run.session_id)
+        )
+        assert isinstance(ends, datetime)
+        return ends.replace(tzinfo=UTC) <= database_now(connection)
 
 
 async def _ready_route_on_the_session_store(run: _HeldRun) -> object:
@@ -226,6 +238,7 @@ async def test_a_run_that_another_server_took_up_while_the_store_was_away_is_not
             registry = run.app.state.execution_service.execution_lease_release_registry
             closed = await _let_go_while_the_store_is_away(run, monkeypatch, logs)
             if not closed["server stops"]:
+                await run.until(lambda: _lease_has_ended_in_the_store(run))
                 other_engine = create_session_engine(run.session_engine.url.render_as_string(hide_password=False))
                 try:
                     taken = SQLiteLocalSessionOperationAuthority(other_engine).acquire(
