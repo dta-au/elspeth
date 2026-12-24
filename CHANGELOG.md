@@ -32,6 +32,13 @@ or an image.
   change ends, also when it does not use the changed plugin or credential. Run
   it again. A credential that is only missing ends no run: the run waits and
   continues once the credential is back, or until its user cancels it.
+- **End a running web run before you take it over from the command line.** A
+  web server now continues a run that a web server started, for as long as the
+  run is recorded as `running`. `elspeth resume <run_id> --execute` refuses it
+  with the reason `run_owned_by_admitting_service` and writes nothing. To take
+  the run over, first end it with `elspeth abandon <run_id> --execute`. A web
+  run that has failed or is interrupted can be resumed from the command line
+  as before. Change scripts that resume a web run after its server was killed.
 - **Check the settings of the Landscape PostgreSQL server.** A run now
   starts only if the server stores each commit durably. PostgreSQL needs
   `fsync` and `full_page_writes` on, any `synchronous_commit` level except

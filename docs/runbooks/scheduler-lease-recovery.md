@@ -601,6 +601,18 @@ elspeth resume <RUN_ID>          # Dry run — confirms RUNNING + expired seat i
 elspeth resume <RUN_ID> --execute
 ```
 
+**Run started by a web server:** while it is `running`, the web service
+continues it by itself; start the web server again if none runs. `elspeth
+resume --execute` refuses such a run with the reason
+`run_owned_by_admitting_service` and writes nothing. The dry run and the hint
+that a follower prints do not check this. To take the run over from the
+command line, end it first:
+
+```bash
+elspeth abandon <RUN_ID> --execute   # Takes the expired seat; the run becomes interrupted
+elspeth resume <RUN_ID> --execute
+```
+
 The first durable act of `resume()` is the seat-acquisition CAS
 (`acquire_run_leadership`, `resume.py:614-623`), in one `BEGIN IMMEDIATE`
 transaction:
@@ -972,6 +984,7 @@ requires it, and no eviction, lease or barrier decision depends on it.
 | Situation | Signal | Operator action |
 |---|---|---|
 | **Leader dies** (clean) | seat expired, `runs.status='running'`, followers idle/exit | `elspeth resume <RUN_ID> --execute` |
+| **Web server that led the run dies** | the same | none — a web server continues the run; to take it over, `elspeth abandon <RUN_ID> --execute`, **then** `elspeth resume <RUN_ID> --execute` |
 | **Leader frozen** (holds the write lock) | `WriteLockHeldError` + pid roster | `kill -9 <pid>` (confirm wedged + local first), **then** `elspeth resume --execute` |
 | **Follower dies** | `run_workers` follower row heartbeat-expired | none — leader auto-evicts + reaps; optionally re-`join` |
 | **Two racing resumes** | one `leader_acquire`; loser `NonResumableRunError` | none — one CAS winner, loser is side-effect-free |
