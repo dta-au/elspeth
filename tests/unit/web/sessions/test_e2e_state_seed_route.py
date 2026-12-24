@@ -290,6 +290,38 @@ async def test_e2e_state_seed_route_surfaces_pending_review_cards(tmp_path: Path
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
+    ("section", "user_term"),
+    [
+        pytest.param("source", "unknown-term-sentinel", id="source-unknown-term"),
+        pytest.param("sink", "drop_raw_html_fields", id="sink-registered-term"),
+    ],
+)
+async def test_e2e_state_seed_route_refuses_a_review_row_that_the_saved_pipeline_could_not_hold(
+    tmp_path: Path, section: str, user_term: str
+) -> None:
+    app, service = _make_app(tmp_path, e2e_state_seed_enabled=True)
+    client = TestClient(app)
+    session = await service.create_session("alice", "Unusable review", "local")
+    payload = _valid_state(tmp_path, session_id=str(session.id)).to_dict()
+    options = payload["sources"]["source"]["options"] if section == "source" else payload["outputs"][0]["options"]
+    options["interpretation_requirements"] = [
+        {"id": "decision", "kind": "pipeline_decision", "user_term": user_term, "status": "pending", "draft": "Keep it."}
+    ]
+
+    async def _pass_preflight(*_args, **_kwargs):
+        return ValidationResult(is_valid=True, checks=[], errors=[], readiness=_ready_readiness())
+
+    with patch("elspeth.web.sessions.routes._helpers._runtime_preflight_for_state", side_effect=_pass_preflight):
+        response = client.post(f"/api/sessions/{session.id}/state/e2e-seed", json={"state": payload})
+
+    assert response.status_code == 400, response.text
+    assert response.json()["detail"].startswith("Source 'source'" if section == "source" else "Sink 'out'")
+    assert "unknown-term-sentinel" not in response.json()["detail"]
+    assert await service.get_current_state(session.id) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
     ("state", "missing_key"),
     [
         pytest.param({"version": 1}, "sources", id="missing-sections"),

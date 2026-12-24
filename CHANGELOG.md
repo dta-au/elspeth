@@ -1322,6 +1322,9 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
 - A stop signal is taken at every moment of a run. A signal that arrived in the instant in which the run itself was
   waiting on its stop signal, or a second signal in the instant of the first, could leave the process unable to answer
   any signal: the run stayed `running` until the process was killed. No row was lost by it.
+- An import refuses, with status 400 and the name of the component, a pipeline decision review whose term is not
+  registered, and a review block on a sink. Such a pipeline was saved, and the session then refused to load or to
+  change it.
 
 ### Known limits
 

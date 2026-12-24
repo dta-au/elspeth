@@ -277,6 +277,85 @@ async def test_import_refuses_hand_written_resolved_invented_source_row(tmp_path
     assert await service.list_interpretation_events(session.id, status="all") == []
 
 
+_UNKNOWN_TERM = "unknown-term-sentinel"
+
+
+def _decision_rows(user_term: str) -> str:
+    return f"""
+      interpretation_requirements:
+      - id: decision
+        kind: pipeline_decision
+        user_term: {user_term}
+        status: pending
+        draft: Keep it.
+        event_id: null
+        accepted_value: null
+        accepted_artifact_hash: null
+        resolved_prompt_template_hash: null
+"""
+
+
+def _yaml_with_decision(component: str, user_term: str) -> str:
+    anchor = {
+        "Source 'source'": "      schema:\n        mode: observed\n",
+        "Node 'score'": f"    prompt_template: '{_PROMPT}'\n",
+        "Sink 'main'": "      path: outputs/out.csv\n",
+    }[component]
+    rows = _decision_rows(user_term).lstrip("\n")
+    if component.startswith("Node"):
+        rows = "".join(line.removeprefix("  ") for line in rows.splitlines(keepends=True))
+    text = _llm_yaml("")
+    assert text.count(anchor) == 1
+    return text.replace(anchor, anchor + rows)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("component", "user_term"),
+    [
+        pytest.param("Source 'source'", _UNKNOWN_TERM, id="source-unknown-term"),
+        pytest.param("Node 'score'", _UNKNOWN_TERM, id="node-unknown-term"),
+        pytest.param("Sink 'main'", "drop_raw_html_fields", id="sink-registered-term"),
+    ],
+)
+async def test_import_refuses_a_review_row_that_the_saved_pipeline_could_not_hold(tmp_path: Path, component: str, user_term: str) -> None:
+    """The refusal comes before anything is saved, so the pipeline that was there stays the current one."""
+    app, service = _make_app(tmp_path)
+    client = TestClient(app)
+    session = await service.create_session("alice", "Unusable review", "local")
+    url = f"/api/sessions/{session.id}/state/yaml"
+
+    with patch("elspeth.web.sessions.routes.composer.state._runtime_preflight_for_state", side_effect=_pass_preflight):
+        control = client.post(url, json={"yaml": _llm_yaml("")})
+        assert control.status_code == 200, control.text
+        before = await service.get_current_state(session.id)
+        response = client.post(url, json={"yaml": _yaml_with_decision(component, user_term)})
+
+    assert response.status_code == 400, response.text
+    assert response.json()["detail"].startswith(component)
+    assert _UNKNOWN_TERM not in response.json()["detail"]
+    assert await service.get_current_state(session.id) == before
+
+
+@pytest.mark.asyncio
+async def test_import_keeps_a_pending_decision_row_with_a_registered_term(tmp_path: Path) -> None:
+    """Control: the same row with a registered term is saved, and the saved pipeline is readable."""
+    app, service = _make_app(tmp_path)
+    client = TestClient(app)
+    session = await service.create_session("alice", "Registered term", "local")
+
+    with patch("elspeth.web.sessions.routes.composer.state._runtime_preflight_for_state", side_effect=_pass_preflight):
+        response = client.post(
+            f"/api/sessions/{session.id}/state/yaml",
+            json={"yaml": _yaml_with_decision("Node 'score'", "prompt_injection_shield_recommendation")},
+        )
+
+    assert response.status_code == 200, response.text
+    record = await service.get_current_state(session.id)
+    assert record is not None
+    assert isinstance(materialize_state_for_execution(_state_from_record(record)), InterpretationReviewPending)
+
+
 async def _post_with_blob(tmp_path: Path, *, status: str, same_session: bool = True):
     app, service = _make_app(tmp_path)
     client = TestClient(app)
