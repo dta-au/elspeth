@@ -71,6 +71,7 @@ from elspeth.core.landscape.schema import (
 from elspeth.core.payload_ledger.dependencies import PayloadDependencyPlan
 from elspeth.core.payload_ledger.member import member_payload_store
 from elspeth.core.payload_ledger.runtime import RunPayloadContext, RunPayloadStore
+from elspeth.engine.answered_beats import AnsweredBeats
 from elspeth.engine.clock import MockClock
 from elspeth.engine.orchestrator.follower import FollowerProcessor, build_follower_processor
 from elspeth.engine.orchestrator.graph_wiring import assign_plugin_node_ids, build_source_id_map, load_edge_map
@@ -289,6 +290,7 @@ class _Run:
             telemetry=None,
             mode=ProcessorMode.LEADER,
             coordination_token=self.leader,
+            answered_beats=AnsweredBeats(),
         )
         ctx = PluginContext(
             run_id=self.run_id,
@@ -1305,4 +1307,5 @@ def test_a_leader_processor_refuses_a_follower_retry_config(tmp_path: Path) -> N
             mode=ProcessorMode.LEADER,
             coordination_token=run.leader,
             follower_retry_config=RuntimeRetryConfig.from_settings(_run_settings().retry),
+            answered_beats=AnsweredBeats(),
         )

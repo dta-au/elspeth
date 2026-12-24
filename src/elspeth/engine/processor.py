@@ -100,6 +100,7 @@ if TYPE_CHECKING:
     from elspeth.contracts.group_binding_view import GroupBindingView
     from elspeth.contracts.payload_store import PayloadStore
     from elspeth.core.landscape.scheduler import BarrierRestoreReadModel
+    from elspeth.engine.answered_beats import AnsweredBeats
     from elspeth.engine.clock import Clock
     from elspeth.engine.coalesce_executor import CoalesceExecutor
     from elspeth.engine.executors import GateOutcome
@@ -464,6 +465,7 @@ class RowProcessor:
         coordination_token: CoordinationToken | None = None,
         member_token: WorkerMembershipToken | None = None,
         run_coordination: RunCoordinationRepository | None = None,
+        answered_beats: AnsweredBeats | None = None,
         follower_barrier_node_ids: frozenset[NodeID] | None = None,
         mode: ProcessorMode = ProcessorMode.LEADER,
         max_expand_group_width: int | None = None,
@@ -548,6 +550,9 @@ class RowProcessor:
                 workers and calling ``evict_worker`` for each. None = no
                 dead-member enumeration; it never selects unfenced recovery,
                 and leader maintenance still requires ``coordination_token``.
+            answered_beats: The run's record of its leader's answered beats,
+                which its heartbeat writes. Required with ``run_coordination``
+                and refused without it.
             follower_barrier_node_ids: ADR-030 §B (slice 5, follower aggregation
                 barrier hand-off): frozenset of aggregation node IDs that this
                 follower must NOT execute locally.  When a batch-aware transform
@@ -923,6 +928,7 @@ class RowProcessor:
             clock=self._clock,
             span_factory=self._spans,
             run_coordination=run_coordination,
+            answered_beats=answered_beats,
             coordination_token=coordination_token,
             member_token=self._require_member_token(),
             scheduler_lease_owner=self._scheduler_lease_owner,

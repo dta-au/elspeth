@@ -85,6 +85,7 @@ if TYPE_CHECKING:
     from elspeth.core.payload_ledger.dependencies import PayloadDependencyPlan
     from elspeth.core.payload_ledger.runtime import RunPayloadContext
     from elspeth.core.rate_limit import RateLimitRegistry
+    from elspeth.engine.answered_beats import AnsweredBeats
     from elspeth.engine.clock import Clock
     from elspeth.engine.orchestrator.ports import TelemetryManagerProtocol
     from elspeth.engine.orchestrator.run_mode_policy import AdmittedRun
@@ -213,6 +214,7 @@ class Orchestrator:
         auth_provider_type: str | None = None,
         openrouter_catalog_sha256: str,
         openrouter_catalog_source: str,
+        answered_beats: AnsweredBeats,
         web_plugin_policy_evidence: WebPluginPolicyEvidence | None = None,
         run_prompt_inputs: tuple[RunPromptInputEvidence, ...] = (),
         run_start_permit: RunStartPermitBinding | None = None,
@@ -232,6 +234,7 @@ class Orchestrator:
             auth_provider_type=auth_provider_type,
             openrouter_catalog_sha256=openrouter_catalog_sha256,
             openrouter_catalog_source=openrouter_catalog_source,
+            answered_beats=answered_beats,
             web_plugin_policy_evidence=web_plugin_policy_evidence,
             run_prompt_inputs=run_prompt_inputs,
             run_start_permit=run_start_permit,
@@ -379,6 +382,7 @@ class Orchestrator:
         payload_store: PayloadStore,
         shutdown_event: threading.Event,
         coordination_token: CoordinationToken,
+        answered_beats: AnsweredBeats,
         check_coordination_latch: Callable[[], None] | None = None,
         before_plugin_effects: Callable[[], RecorderFactory | None] | None = None,
     ) -> RunResult:
@@ -399,6 +403,7 @@ class Orchestrator:
                 payload_store=payload_store,
                 shutdown_event=shutdown_event,
                 coordination_token=coordination_token,
+                answered_beats=answered_beats,
                 check_coordination_latch=check_coordination_latch,
                 before_plugin_effects=before_plugin_effects,
                 register_graph_nodes_and_edges=self._register_graph_nodes_and_edges,

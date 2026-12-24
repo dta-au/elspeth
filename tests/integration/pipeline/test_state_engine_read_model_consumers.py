@@ -22,6 +22,7 @@ import pytest
 import elspeth.engine.orchestrator.resume as resume_module
 from elspeth.contracts.coordination import DEFAULT_RUN_LIVENESS_WINDOW_SECONDS
 from elspeth.core.dag.group_bindings import GroupBindingRegistry
+from elspeth.engine.answered_beats import AnsweredBeats
 from elspeth.engine.barrier_coordination import BarrierIntakeCoordinator, BarrierIntakePassOutcome
 from elspeth.engine.orchestrator.resume import ResumeCoordinator
 from elspeth.engine.processor import RowProcessor
@@ -146,9 +147,6 @@ class _MaintenanceRunCoordination:
     def __init__(self, trace: list[object]) -> None:
         self._trace = trace
 
-    def silence_proves_death(self, *, member_token: object, window_seconds: float, grace_seconds: float) -> bool:
-        return True
-
     def dead_non_leader_workers(
         self,
         *,
@@ -191,6 +189,7 @@ def test_rm08_maintenance_evicts_exact_dead_worker_listing_in_order() -> None:
     drain._processor = _MaintenanceProcessor(token, trace)
     drain._coordination_token = token
     drain._run_coordination = _MaintenanceRunCoordination(trace)
+    drain._answered_beats = AnsweredBeats()
     drain._scheduler = _MaintenanceScheduler(trace)
     drain._run_id = RUN_ID
     drain._item_stall_seconds = 1234.5

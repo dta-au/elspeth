@@ -85,6 +85,7 @@ from elspeth.core.landscape.schema import (
     token_parents_table,
     token_work_items_table,
 )
+from elspeth.engine.answered_beats import AnsweredBeats
 from elspeth.engine.clock import MockClock
 from elspeth.engine.processor import SCHEDULER_MAINTENANCE_INTERVAL, DAGTraversalContext, RowProcessor
 from elspeth.engine.retry import RetryManager
@@ -318,6 +319,7 @@ def _build(
             else None
         ),
         run_coordination=(setup.factory.run_coordination if bind_run_coordination else None),
+        answered_beats=AnsweredBeats() if bind_run_coordination else None,
         clock=clock,
         mode=mode,
     )

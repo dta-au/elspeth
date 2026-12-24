@@ -74,6 +74,7 @@ from elspeth.core.payload_ledger.runtime import RunPayloadContext
 from elspeth.core.payload_store import FilesystemPayloadStore
 from elspeth.engine._best_effort import best_effort
 from elspeth.engine._tier_1_chain import raise_keeping_own_links
+from elspeth.engine.answered_beats import AnsweredBeats
 from elspeth.engine.orchestrator.authority_guard import CallerAuthorityGuard
 from elspeth.engine.orchestrator.bootstrap import prepare_for_run
 from elspeth.engine.orchestrator.export import (
@@ -161,6 +162,7 @@ class InitializeDatabasePhase(Protocol):
         auth_provider_type: str | None = None,
         openrouter_catalog_sha256: str,
         openrouter_catalog_source: str,
+        answered_beats: AnsweredBeats,
         web_plugin_policy_evidence: WebPluginPolicyEvidence | None = None,
         run_prompt_inputs: tuple[RunPromptInputEvidence, ...] = (),
         run_start_permit: RunStartPermitBinding | None = None,
@@ -187,6 +189,7 @@ class ExecuteRun(Protocol):
         payload_store: PayloadStore,
         shutdown_event: threading.Event,
         coordination_token: CoordinationToken,
+        answered_beats: AnsweredBeats,
         check_coordination_latch: Callable[[], None] | None = None,
         before_plugin_effects: Callable[[], RecorderFactory | None] | None = None,
     ) -> RunResult: ...
@@ -359,7 +362,7 @@ class RunLifecycleCoordinator:
 
     @staticmethod
     @contextmanager
-    def _seat_kept_during_activation(factory: RecorderFactory, token: CoordinationToken) -> Iterator[None]:
+    def _seat_kept_during_activation(factory: RecorderFactory, token: CoordinationToken, answered_beats: AnsweredBeats) -> Iterator[None]:
         """Renew the new run's seat while it takes over its payloads.
 
         That lasts as long as there are payloads, and the heartbeat of the run
@@ -368,7 +371,7 @@ class RunLifecycleCoordinator:
         it ends after that beat. A beat renews only this worker's own seat, so
         the caller may release the seat, and a start that succeeded goes on.
         """
-        heartbeat = RunHeartbeatThread(factory.run_coordination, member_token=token.membership)
+        heartbeat = RunHeartbeatThread(factory.run_coordination, member_token=token.membership, answered_beats=answered_beats)
         heartbeat.start()
         try:
             yield
@@ -388,6 +391,7 @@ class RunLifecycleCoordinator:
         auth_provider_type: str | None = None,
         openrouter_catalog_sha256: str,
         openrouter_catalog_source: str,
+        answered_beats: AnsweredBeats,
         web_plugin_policy_evidence: WebPluginPolicyEvidence | None = None,
         run_prompt_inputs: tuple[RunPromptInputEvidence, ...] = (),
         run_start_permit: RunStartPermitBinding | None = None,
@@ -521,7 +525,7 @@ class RunLifecycleCoordinator:
                 if payload_context is not None:
                     # Activation resolves the promoted generation under the leader
                     # fence before a prepared restart resets initialization state.
-                    with self._seat_kept_during_activation(header_factory, coordination_token):
+                    with self._seat_kept_during_activation(header_factory, coordination_token, answered_beats):
                         active = payload_context.activate(
                             token=coordination_token, prepared_permit=run_start_permit, dependencies=payload_dependencies
                         )
@@ -863,6 +867,7 @@ class RunLifecycleCoordinator:
                     payload_associations = payload_context.associations
                 elif payload_admission is None:
                     payload_admission = AuditOnlyAdmission()
+                answered_beats = AnsweredBeats()
                 factory, run, coordination_token = initialize_database_phase(
                     config,
                     payload_store,
@@ -872,6 +877,7 @@ class RunLifecycleCoordinator:
                     auth_provider_type=auth_provider_type,
                     openrouter_catalog_sha256=openrouter_catalog_sha256,
                     openrouter_catalog_source=openrouter_catalog_source,
+                    answered_beats=answered_beats,
                     web_plugin_policy_evidence=web_plugin_policy_evidence,
                     run_prompt_inputs=run_prompt_inputs,
                     run_start_permit=run_start_permit,
@@ -905,7 +911,9 @@ class RunLifecycleCoordinator:
 
         try:
             self._record_preflight_results(factory, preflight_results, coordination_token=coordination_token)
-            _heartbeat = RunHeartbeatThread(factory.run_coordination, member_token=coordination_token.membership)
+            _heartbeat = RunHeartbeatThread(
+                factory.run_coordination, member_token=coordination_token.membership, answered_beats=answered_beats
+            )
             _heartbeat.start()
 
             def _check_combined_coordination_latch() -> None:
@@ -947,6 +955,7 @@ class RunLifecycleCoordinator:
                     payload_store=payload_store,
                     shutdown_event=active_event,
                     coordination_token=coordination_token,
+                    answered_beats=answered_beats,
                     # ADR-030 §A.3 / §C.2: wire the heartbeat latch into the
                     # per-row drain boundary so a deposed leader raises
                     # RunWorkerEvictedError without waiting for the next fenced

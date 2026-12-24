@@ -22,6 +22,7 @@ from elspeth.contracts.schema_contract import FieldContract, PipelineRow, Schema
 from elspeth.core.canonical import canonical_json
 from elspeth.core.landscape.factory import RecorderFactory
 from elspeth.core.landscape.run_coordination_repository import fenced_leader_transaction
+from elspeth.engine.answered_beats import AnsweredBeats
 from elspeth.engine.orchestrator import Orchestrator, PipelineConfig, prepare_for_run
 from elspeth.engine.orchestrator.resume import ResumeCoordinator
 from elspeth.engine.orchestrator.sink_flush import SinkFlushCoordinator
@@ -201,6 +202,7 @@ def test_fresh_run_sweep_crash_finalizes_failed_and_preserves_evidence(
         auth_provider_type=None,
         openrouter_catalog_sha256: str = "0" * 64,
         openrouter_catalog_source: str = "bundled",
+        answered_beats: AnsweredBeats,
         web_plugin_policy_evidence=None,
         run_prompt_inputs: tuple[RunPromptInputEvidence, ...] = (),
         run_start_permit: RunStartPermitBinding | None = None,
@@ -222,6 +224,7 @@ def test_fresh_run_sweep_crash_finalizes_failed_and_preserves_evidence(
             auth_provider_type=auth_provider_type,
             openrouter_catalog_sha256=openrouter_catalog_sha256,
             openrouter_catalog_source=openrouter_catalog_source,
+            answered_beats=answered_beats,
             web_plugin_policy_evidence=web_plugin_policy_evidence,
             run_prompt_inputs=run_prompt_inputs,
             run_start_permit=run_start_permit,

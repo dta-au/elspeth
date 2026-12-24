@@ -97,6 +97,7 @@ from elspeth.core.payload_store import FilesystemPayloadStore
 from elspeth.engine._best_effort import best_effort
 from elspeth.engine._tier_1_chain import raise_keeping_own_links
 from elspeth.engine.admission import record_work_prevented, shutdown_requested, work_was_prevented
+from elspeth.engine.answered_beats import AnsweredBeats
 from elspeth.engine.barrier_coordination import BarrierJournalRestoreContext
 from elspeth.engine.executors.replay_sink_effect import verify_virtual_sink_members
 from elspeth.engine.executors.sink import validate_original_header_target
@@ -1164,7 +1165,10 @@ class ResumeCoordinator:
                 payload_store = active
             # Startup belongs to the cleanup boundary too: construction or
             # Thread.start() can fail after the resume has acquired its seat.
-            _heartbeat = RunHeartbeatThread(factory.run_coordination, member_token=coordination_token.membership)
+            answered_beats = AnsweredBeats()
+            _heartbeat = RunHeartbeatThread(
+                factory.run_coordination, member_token=coordination_token.membership, answered_beats=answered_beats
+            )
             _heartbeat.start()
 
             def check_combined_coordination_latch() -> None:
@@ -1304,6 +1308,7 @@ class ResumeCoordinator:
                     payload_store=payload_store,
                     shutdown_event=active_event,
                     coordination_token=coordination_token,
+                    answered_beats=answered_beats,
                     check_coordination_latch=check_combined_coordination_latch,
                     source_snapshot_rows=snapshot_rows,
                     next_ingest_sequence=next_ingest_sequence,
@@ -1424,6 +1429,7 @@ class ResumeCoordinator:
         payload_store: PayloadStore,
         shutdown_event: threading.Event,
         coordination_token: CoordinationToken,
+        answered_beats: AnsweredBeats,
         check_coordination_latch: Callable[[], None] | None = None,
         source_snapshot_rows: tuple[tuple[str, NodeID, int, SourceRow], ...] = (),
         next_ingest_sequence: int = 0,
@@ -1471,6 +1477,7 @@ class ResumeCoordinator:
                 barrier_restore=barrier_restore,
                 shutdown_event=shutdown_event,
                 coordination_token=coordination_token,
+                answered_beats=answered_beats,
             )
 
             loop_ctx = LoopContext(

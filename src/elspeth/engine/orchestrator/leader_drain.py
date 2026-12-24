@@ -64,6 +64,7 @@ if TYPE_CHECKING:
     from elspeth.core.dag import ExecutionGraph
     from elspeth.core.events import EventBusProtocol
     from elspeth.core.landscape.factory import RecorderFactory
+    from elspeth.engine.answered_beats import AnsweredBeats
     from elspeth.engine.coalesce_executor import CoalesceExecutor
     from elspeth.engine.orchestrator.checkpointing import CheckpointCoordinator
     from elspeth.engine.orchestrator.ports import EndOfInputBarrierProcessorPort, LateWorkDrainPort
@@ -145,6 +146,7 @@ class LeaderDrainCoordinator:
         payload_store: PayloadStore,
         shutdown_event: threading.Event,
         coordination_token: CoordinationToken,
+        answered_beats: AnsweredBeats,
         check_coordination_latch: Callable[[], None] | None = None,
         before_plugin_effects: Callable[[], RecorderFactory | None] | None = None,
         register_graph_nodes_and_edges: RegisterGraphNodesAndEdges,
@@ -203,6 +205,7 @@ class LeaderDrainCoordinator:
             admitted_run=admitted_run,
             shutdown_event=shutdown_event,
             coordination_token=coordination_token,
+            answered_beats=answered_beats,
         )
         preflight_retry_manager = RetryManager(
             RuntimeRetryConfig.from_settings(settings.retry if settings is not None else RetrySettings())

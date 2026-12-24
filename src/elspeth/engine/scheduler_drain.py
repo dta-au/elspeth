@@ -82,6 +82,7 @@ if TYPE_CHECKING:
     from elspeth.core.landscape.run_coordination_repository import RunCoordinationRepository
     from elspeth.core.landscape.scheduler import BarrierRestoreReadModel
     from elspeth.core.landscape.scheduler_repository import TokenSchedulerRepository
+    from elspeth.engine.answered_beats import AnsweredBeats
     from elspeth.engine.barrier_coordination import _LiveBarrierHold
     from elspeth.engine.clock import Clock
     from elspeth.engine.scheduler_work_codec import SchedulerWorkCodec
@@ -389,6 +390,7 @@ class SchedulerDrainCoordinator:
         clock: Clock,
         span_factory: SpanFactory,
         run_coordination: RunCoordinationRepository | None,
+        answered_beats: AnsweredBeats | None,
         coordination_token: CoordinationToken | None,
         member_token: WorkerMembershipToken,
         scheduler_lease_owner: str,
@@ -416,7 +418,10 @@ class SchedulerDrainCoordinator:
         self._barrier_restore_reads = barrier_restore_reads
         self._clock = clock
         self._spans = span_factory
+        if (run_coordination is None) is not (answered_beats is None):
+            raise OrchestrationInvariantError("The sweep for dead workers needs the run's record of answered beats")
         self._run_coordination = run_coordination
+        self._answered_beats = answered_beats
         self._coordination_token = coordination_token
         self._member_token = member_token
         if member_token.run_id != run_id or member_token.worker_id != scheduler_lease_owner:
@@ -494,13 +499,11 @@ class SchedulerDrainCoordinator:
         # §C.2 path 1: leader evicts dead non-leader members before reaping.
         # Individual, not bulk — one evict_worker call per dead member (§B.4,
         # §C.2 :233). evict_worker is idempotent (benign skip on CAS miss).
-        if self._run_coordination is not None:
+        if self._run_coordination is not None and self._answered_beats is not None:
             from elspeth.contracts.coordination import DEFAULT_RUN_LIVENESS_WINDOW_SECONDS
 
             grace = DEFAULT_RUN_LIVENESS_WINDOW_SECONDS
-            if not self._run_coordination.silence_proves_death(
-                member_token=coordination_token.membership, window_seconds=DEFAULT_RUN_LIVENESS_WINDOW_SECONDS, grace_seconds=grace
-            ):
+            if not self._answered_beats.silence_proves_death(window_seconds=DEFAULT_RUN_LIVENESS_WINDOW_SECONDS, grace_seconds=grace):
                 # Nobody's beats were answered, the leader's own included.
                 # The next pass sweeps, one grace period later at the latest.
                 return 0

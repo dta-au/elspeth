@@ -1584,7 +1584,7 @@ EXPECTED_SITES: dict[str, tuple[Site, ...]] = {
         (
             "RunLifecycleCoordinator.run",
             "store value",
-            "initialize_database_phase(config, payload_store, secret_resolutions, run_id=run_id, initiated_by_user_id=initiated_by_user_id, auth_provider_type=auth_provider_type, openrouter_catalog_sha256=openrouter_catalog_sha256, openrouter_catalog_source=openrouter_catalog_source, web_plugin_policy_evidence=web_plugin_policy_evidence, run_prompt_inputs=run_prompt_inputs, run_start_permit=run_start_permit, payload_admission=payload_admission, payload_associations=payload_associations, payload_context=payload_context, payload_dependencies=dependencies, pre_effect_guard=pre_effect_guard if run_start_permit is not None else None)",
+            "initialize_database_phase(config, payload_store, secret_resolutions, run_id=run_id, initiated_by_user_id=initiated_by_user_id, auth_provider_type=auth_provider_type, openrouter_catalog_sha256=openrouter_catalog_sha256, openrouter_catalog_source=openrouter_catalog_source, answered_beats=answered_beats, web_plugin_policy_evidence=web_plugin_policy_evidence, run_prompt_inputs=run_prompt_inputs, run_start_permit=run_start_permit, payload_admission=payload_admission, payload_associations=payload_associations, payload_context=payload_context, payload_dependencies=dependencies, pre_effect_guard=pre_effect_guard if run_start_permit is not None else None)",
         ),
         ("RunLifecycleCoordinator.run", "bind", "payload_store = factory.payload_store"),
         (

@@ -3853,7 +3853,7 @@ def _startup_payload_scope(owner, resolver):
         or not any(
             isinstance(n, ast.Try)
             and hashlib.sha256(stable_ast_dump(n).encode()).hexdigest()
-            == "40cbb1037249e50840c8fbcb5865da9f8474567ce00ea94830283ef1d83e726c"
+            == "2bfce607de894748b6c2e54d574c5330ec5efb2148b88ea4e66af1aa15a26da7"
             for n in _walk_same_scope(initialize)
         )
     ):
@@ -3862,7 +3862,7 @@ def _startup_payload_scope(owner, resolver):
         if (
             isinstance(statement, ast.With)
             and hashlib.sha256(stable_ast_dump(statement).encode()).hexdigest()
-            == "07dabc4c34cb45618b5f6a3d06d8bcef34837b6ae5b61eec28aefde0e12b4ea6"
+            == "8726998fc6e566efde73159d5c4fc8ddc664309f8acad6e6fe0a678052dec26d"
             and resolver.qualified_name(statement.items[0].context_expr.func, use=statement) == "contextlib.ExitStack"
         ):
             return statement

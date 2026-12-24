@@ -16,6 +16,7 @@ from elspeth.contracts.types import NodeID, SinkName
 from elspeth.core.events import EventBusProtocol
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.run_lifecycle_repository import RunLifecycleRepository
+from elspeth.engine.answered_beats import AnsweredBeats
 from elspeth.engine.orchestrator.ceremony import RunCeremony
 from elspeth.engine.orchestrator.checkpointing import CheckpointCoordinator
 from elspeth.engine.orchestrator.landscape_registration import (
@@ -77,6 +78,7 @@ def test_web_policy_audit_failure_prevents_run_started_telemetry() -> None:
             openrouter_catalog_sha256="d" * 64,
             openrouter_catalog_source="bundled",
             web_plugin_policy_evidence=_policy_evidence(),
+            answered_beats=AnsweredBeats(),
         )
 
     ceremony.emit_telemetry.assert_not_called()

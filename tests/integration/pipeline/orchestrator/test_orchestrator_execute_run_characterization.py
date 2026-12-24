@@ -29,6 +29,7 @@ from elspeth.core.config import AggregationSettings, SourceSettings, TriggerConf
 from elspeth.core.dag import ExecutionGraph
 from elspeth.core.landscape import LandscapeDB
 from elspeth.core.landscape.factory import RecorderFactory
+from elspeth.engine.answered_beats import AnsweredBeats
 from elspeth.engine.orchestrator import Orchestrator, PipelineConfig
 from elspeth.engine.orchestrator.core import _RunFailedWithPartialResultError
 from elspeth.plugins.infrastructure.base import BaseTransform
@@ -194,6 +195,7 @@ class TestExecuteRunCharacterization:
             payload_store=payload_store,
             shutdown_event=threading.Event(),
             coordination_token=leader_coordination_token(factory, run_id),
+            answered_beats=AnsweredBeats(),
         )
 
         # _execute_run returns RUNNING — run() wrapper sets COMPLETED
@@ -223,6 +225,7 @@ class TestExecuteRunCharacterization:
             payload_store=payload_store,
             shutdown_event=threading.Event(),
             coordination_token=leader_coordination_token(factory, run_id),
+            answered_beats=AnsweredBeats(),
         )
 
         # Output sink gets 3 valid rows (doubled)
@@ -260,6 +263,7 @@ class TestExecuteRunCharacterization:
                 payload_store=payload_store,
                 shutdown_event=threading.Event(),
                 coordination_token=leader_coordination_token(factory, run_id),
+                answered_beats=AnsweredBeats(),
             )
 
         # All 3 valid rows should have been processed
@@ -291,6 +295,7 @@ class TestExecuteRunCharacterization:
             payload_store=payload_store,
             shutdown_event=threading.Event(),
             coordination_token=leader_coordination_token(factory, run_id),
+            answered_beats=AnsweredBeats(),
         )
 
         # Check that field resolution was recorded on the runs table
@@ -326,6 +331,7 @@ class TestExecuteRunCharacterization:
             payload_store=payload_store,
             shutdown_event=threading.Event(),
             coordination_token=leader_coordination_token(factory, run_id),
+            answered_beats=AnsweredBeats(),
         )
 
         assert db._engine is not None
@@ -387,6 +393,7 @@ class TestExecuteRunCharacterization:
                 payload_store=payload_store,
                 shutdown_event=threading.Event(),
                 coordination_token=leader_coordination_token(factory, run_id),
+                answered_beats=AnsweredBeats(),
             )
         assert isinstance(exc_info.value.original_error, RuntimeError)
         assert str(exc_info.value.original_error) == "deliberate error for characterization test"
@@ -473,6 +480,7 @@ class TestResumePathCharacterization:
             payload_store=payload_store,
             shutdown_event=threading.Event(),
             coordination_token=leader_coordination_token(factory, run_id),
+            answered_beats=AnsweredBeats(),
         )
 
         # Reset counters — we only care about resume behavior
@@ -499,6 +507,7 @@ class TestResumePathCharacterization:
                 payload_store=payload_store,
                 shutdown_event=threading.Event(),
                 coordination_token=leader_coordination_token(factory, run_id),
+                answered_beats=AnsweredBeats(),
             )
 
         # _process_resumed_rows also returns RUNNING (same as _execute_run)
@@ -637,6 +646,7 @@ class TestAggregationCharacterization:
             # Slice 3 (ADR-030 §E.2): journal-first barrier intake requires
             # the run's leader token (begin_run minted the epoch-1 seat).
             coordination_token=leader_coordination_token(factory, run_id),
+            answered_beats=AnsweredBeats(),
         )
 
         assert result.status == RunStatus.RUNNING
@@ -661,6 +671,7 @@ class TestAggregationCharacterization:
             payload_store=payload_store,
             shutdown_event=threading.Event(),
             coordination_token=leader_coordination_token(factory, run_id),
+            answered_beats=AnsweredBeats(),
         )
 
         # The single output row should have value=60 (10+20+30) and count=3
@@ -694,6 +705,7 @@ class TestAggregationCharacterization:
             payload_store=payload_store,
             shutdown_event=threading.Event(),
             coordination_token=leader_coordination_token(factory, run_id),
+            answered_beats=AnsweredBeats(),
         )
 
         # Aggregated output reached the sink (proves flush was inside the loop)

@@ -111,6 +111,7 @@ from elspeth.contracts.errors import AuditIntegrityError, FollowerSeatDeadError,
 from elspeth.contracts.plugin_context import PluginContext
 from elspeth.core.landscape.held_locks import RunLockWaits
 from elspeth.engine._tier_1_chain import tier_1_error_in_chain
+from elspeth.engine.answered_beats import AnsweredBeats
 from elspeth.engine.orchestrator.heartbeat import RunHeartbeatThread
 from elspeth.engine.orchestrator.run_finalization import settle_staged_payloads
 
@@ -282,6 +283,8 @@ class FollowerProcessor:
             heartbeat = RunHeartbeatThread(
                 self._run_coordination,
                 member_token=self._token,
+                # A follower sweeps nobody, so nothing reads this record.
+                answered_beats=AnsweredBeats(),
                 heartbeat_seconds=self._heartbeat_seconds,
                 window_seconds=self._window_seconds,
             )
@@ -706,6 +709,7 @@ def build_follower_processor(
         config_gate_id_map=graph.get_config_gate_id_map(),
         coalesce_id_map=graph.get_coalesce_id_map(),
         payload_store=payload_store,
+        answered_beats=None,  # follower: no sweep for dead workers
         span_factory=span_factory,
         clock=clock,
         max_workers=concurrency_config.max_workers if concurrency_config is not None else None,

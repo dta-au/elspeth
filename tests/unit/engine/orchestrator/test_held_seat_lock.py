@@ -21,7 +21,9 @@ from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.run_coordination_repository import RunCoordinationRepository, fenced_leader_transaction
 from elspeth.core.landscape.scheduler_repository import TokenSchedulerRepository
 from elspeth.core.landscape.schema import run_workers_table, token_work_items_table
+from elspeth.engine.answered_beats import AnsweredBeats
 from elspeth.engine.orchestrator.follower import FollowerProcessor
+from elspeth.engine.orchestrator.heartbeat import RunHeartbeatThread
 from elspeth.engine.scheduler_drain import ProcessorMode, SchedulerDrainCoordinator
 from tests.fixtures.landscape import expire_leader_seat, landscape_database_now
 from tests.unit.core.landscape.test_evict_worker_housekeeping import RUN_ID, _seed_follower, _seed_leader, _seed_leased_item, _seed_run
@@ -43,9 +45,12 @@ class _Members(NamedTuple):
     token: CoordinationToken
     leader: RunCoordinationRepository
     follower: RunCoordinationRepository
+    answered_beats: AnsweredBeats
 
     def leader_beats(self) -> None:
-        assert isinstance(self.leader.worker_heartbeat(member_token=self.token.membership, window_seconds=_WINDOW), CoordinationSnapshot)
+        RunHeartbeatThread(
+            self.leader, member_token=self.token.membership, answered_beats=self.answered_beats, window_seconds=_WINDOW
+        )._beat_once()
 
     def follower_beats(self) -> None:
         member = WorkerMembershipToken(run_id=RUN_ID, worker_id=_FOLLOWER)
@@ -58,7 +63,7 @@ def _members(db: LandscapeDB) -> _Members:
     now = landscape_database_now(db.engine)
     token = _seed_leader(db.engine, leader_id=_LEADER, now=now)
     _seed_follower(db.engine, worker_id=_FOLLOWER, now=now, heartbeat_expires_at=now)
-    members = _Members(token, RunCoordinationRepository(db.engine), RunCoordinationRepository(db.engine))
+    members = _Members(token, RunCoordinationRepository(db.engine), RunCoordinationRepository(db.engine), AnsweredBeats())
     members.leader_beats()
     members.follower_beats()
     return members
@@ -98,6 +103,7 @@ class _Runs:
 
     def __init__(self) -> None:
         self.status = RunStatus.RUNNING
+        self.payload_store = None
 
     @property
     def run_lifecycle(self) -> _Runs:
@@ -137,8 +143,10 @@ def _sweep(db: LandscapeDB, members: _Members, monkeypatch: pytest.MonkeyPatch) 
     drain._mode = ProcessorMode.LEADER
     drain._coordination_token = members.token
     drain._run_coordination = members.leader
+    drain._answered_beats = members.answered_beats
     drain._scheduler = TokenSchedulerRepository(db.engine)
     drain._run_id = RUN_ID
+    drain._item_stall_seconds = 600.0
     drain._scheduler_drains_since_maintenance = 0
     return int(drain.run_maintenance())
 

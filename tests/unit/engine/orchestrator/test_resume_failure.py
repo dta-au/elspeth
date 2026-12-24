@@ -51,6 +51,7 @@ from elspeth.core.landscape.rejected_rows import RefusedRejectedRows
 from elspeth.core.landscape.run_lifecycle_repository import RunLifecycleRepository
 from elspeth.core.rate_limit.registry import RateLimitRegistry, RunRateLimitRegistry
 from elspeth.engine.admission import OwedWork, WorkPrevented, work_was_prevented
+from elspeth.engine.answered_beats import AnsweredBeats
 from elspeth.engine.coalesce_executor import CoalesceExecutor
 from elspeth.engine.orchestrator import PipelineConfig, prepare_for_run
 from elspeth.engine.orchestrator.cleanup import cleanup_plugins
@@ -1084,6 +1085,7 @@ class TestResumeFinalizesAsFailed:
                 payload_store=MagicMock(spec=PayloadStore),
                 shutdown_event=threading.Event(),
                 coordination_token=CoordinationToken(run_id="run-with-blocked-work", worker_id="worker:test", leader_epoch=1),
+                answered_beats=AnsweredBeats(),
             )
 
         assert isinstance(exc_info.value.__cause__, OrchestrationInvariantError)
@@ -1141,6 +1143,7 @@ class TestResumeFinalizesAsFailed:
                 payload_store=MagicMock(spec=PayloadStore),
                 shutdown_event=threading.Event(),
                 coordination_token=CoordinationToken(run_id="run-resume-runtime-preflight-fails", worker_id="worker:test", leader_epoch=1),
+                answered_beats=AnsweredBeats(),
             )
 
         source.on_complete.assert_not_called()
@@ -1205,6 +1208,7 @@ class TestResumeFinalizesAsFailed:
                         payload_store=MagicMock(spec=PayloadStore),
                         shutdown_event=threading.Event(),
                         coordination_token=CoordinationToken(run_id="run-resume-clean-boundary", worker_id="worker:test", leader_epoch=1),
+                        answered_beats=AnsweredBeats(),
                     )
 
         source.on_complete.assert_not_called()
@@ -1260,6 +1264,7 @@ class TestResumeFinalizesAsFailed:
                 payload_store=MagicMock(spec=PayloadStore),
                 shutdown_event=threading.Event(),
                 coordination_token=CoordinationToken(run_id="run-fresh-preflight-interrupt", worker_id="worker:test", leader_epoch=1),
+                answered_beats=AnsweredBeats(),
             )
 
         assert exc_info.value is preflight_error
@@ -1740,6 +1745,7 @@ class TestResumeFinalizesAsFailed:
                 payload_store=MagicMock(spec=PayloadStore),
                 shutdown_event=threading.Event(),
                 coordination_token=CoordinationToken(run_id="run-stuck-scheduler", worker_id="worker:test", leader_epoch=1),
+                answered_beats=AnsweredBeats(),
             )
 
         assert isinstance(exc_info.value.__cause__, OrchestrationInvariantError)
@@ -2320,6 +2326,7 @@ class TestBuildProcessorCallsCleanupOnFailure:
                 payload_store,
                 shutdown_event=threading.Event(),
                 include_source_on_start=True,
+                answered_beats=None,
             )
 
         # Verify _cleanup_plugins was called with include_source=True.
@@ -2379,6 +2386,7 @@ class TestBuildProcessorCallsCleanupOnFailure:
                 MagicMock(spec=PayloadStore),
                 shutdown_event=threading.Event(),
                 include_source_on_start=True,
+                answered_beats=None,
             )
 
         build_processor.assert_not_called()
@@ -2436,6 +2444,7 @@ class TestBuildProcessorCallsCleanupOnFailure:
                 MagicMock(spec=PayloadStore),
                 shutdown_event=threading.Event(),
                 include_source_on_start=True,
+                answered_beats=None,
             )
 
         build_processor.assert_not_called()
@@ -2493,6 +2502,7 @@ class TestBuildProcessorCallsCleanupOnFailure:
                 MagicMock(spec=PayloadStore),
                 shutdown_event=threading.Event(),
                 include_source_on_start=True,
+                answered_beats=None,
             )
 
         build_processor.assert_not_called()
@@ -2555,6 +2565,7 @@ class TestBuildProcessorCallsCleanupOnFailure:
                 MagicMock(spec=PayloadStore),
                 shutdown_event=shutdown,
                 include_source_on_start=True,
+                answered_beats=None,
             )
 
         assert run_ctx.ctx.shutdown_event is shutdown

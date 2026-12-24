@@ -200,7 +200,7 @@ _AUTHORITY_SCOPE_PREFIXES = (
 # SinkEffectLifecycle.reopen_plan opens one fenced_leader_transaction, +1 identity.
 # RunCoordinationRepository.leader_gone reads its own decision time under the seat lock:
 # 173c8f24… → the value below. Re-derived by RUNNING the gate.
-_CLOCK_BOUNDARY_DIGEST = "b99bf30535d1b2fc099053c7b5f54420501dad27dc764e45133e5164d8104e5f"
+_CLOCK_BOUNDARY_DIGEST = "39e8b3d36583fd8c6fbcdec6770bb120ae1932211e5724ebfcc9862481ab52b1"
 
 
 def _name_has_clock_marker(name: str) -> bool:
@@ -5045,7 +5045,6 @@ def worker_heartbeat(self, *, member_token, window_seconds):
         if reason is None:
             raise
         raise HeartbeatUnansweredError(reason) from exc
-    self._note_answered_beat(member_token, window_seconds)
     return CoordinationSnapshot(leader_worker_id=seat.leader_worker_id, leader_epoch=int(seat.leader_epoch),
                                 seat_live=seat.leader_worker_id is not None and bool(seat.seat_live), worker_active=True, worker_role=role)
 """
@@ -5540,7 +5539,6 @@ def test_worker_heartbeat_paired_issuance_positive_control() -> None:
         ("transient_reason(exc, self._engine)", "'lock'"),
         ("raise HeartbeatUnansweredError(reason) from exc", "return WorkerMembershipLost(member_token=member_token)"),
         ("arbitration import transient_reason", "foreign import transient_reason"),
-        ("self._note_answered_beat(member_token, window_seconds)", "pass"),
     ],
 )
 def test_worker_heartbeat_refuses_paired_deadline_or_registration_drift(old: str, new: str) -> None:

@@ -23,6 +23,7 @@ from elspeth.contracts.results import TransformResult
 from elspeth.contracts.types import CoalesceName, NodeID
 from elspeth.core.config import AggregationSettings
 from elspeth.core.dag.group_bindings import CloserKind, GroupBinding
+from elspeth.engine.answered_beats import AnsweredBeats
 from elspeth.testing import make_row, make_token_info
 from tests.fixtures.landscape import leader_coordination_token
 from tests.unit.engine.test_processor import (
@@ -499,6 +500,7 @@ def test_group_bindings_registry_identity_survives_processor_factory_wiring() ->
         clock=None,
         max_workers=None,
         telemetry=None,
+        answered_beats=AnsweredBeats(),
     )
 
     registry = graph.get_group_bindings()
