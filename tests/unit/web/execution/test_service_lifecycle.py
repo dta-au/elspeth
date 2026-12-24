@@ -33,6 +33,7 @@ from sqlalchemy.exc import TimeoutError as SQLAlchemyTimeoutError
 from elspeth.contracts.coordination import StopCause
 from elspeth.contracts.enums import RunStatus
 from elspeth.contracts.hashing import stable_hash
+from elspeth.contracts.plugin_capabilities import ControlMode, PluginCapability
 from elspeth.contracts.plugin_policy_audit import WebPluginPolicyEvidence
 from elspeth.contracts.secrets import AdmittedSecretSites
 from elspeth.contracts.session_operation import SessionOperationContext
@@ -103,6 +104,14 @@ mock_session_service = _service_tests.mock_session_service
 mock_settings = _service_tests.mock_settings
 real_loop = _service_tests.real_loop
 service = _service_tests.service
+
+
+_VALID = ValidationResult(
+    is_valid=True,
+    checks=[],
+    errors=[],
+    readiness=ValidationReadiness(authoring_valid=True, execution_ready=True, completion_ready=True, blockers=[]),
+)
 
 
 class TestExecutionFlow:
@@ -637,6 +646,64 @@ class TestExecutionFlow:
 
         mock_session_service.create_run.assert_not_awaited()
         instantiate.assert_not_called()
+        submit.assert_not_called()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("selected", [False, True], ids=["none-selected", "selected-not-available"])
+    @pytest.mark.parametrize("preflight", ["real", "passes-everything"])
+    async def test_execute_refuses_a_run_when_a_required_control_is_not_available(
+        self,
+        service: ExecutionServiceImpl,
+        mock_session_service: MagicMock,
+        mock_settings: _WebSettingsStub,
+        tmp_path: Path,
+        execution_fixture: ExecutionTestCustody,
+        selected: bool,
+        preflight: str,
+    ) -> None:
+        """The pipeline has no step that needs the control, so only its absence can refuse the run."""
+        session_id = uuid4()
+        (tmp_path / "blobs").mkdir()
+        (tmp_path / "outputs").mkdir()
+        source_path = tmp_path / "blobs" / "input.txt"
+        source_path.write_text("Ada\n", encoding="utf-8")
+        mock_settings.data_dir = tmp_path
+        mock_session_service.get_current_state.return_value = _composition_state_record(
+            session_id=session_id,
+            source_path=source_path,
+            output_path=tmp_path / "outputs" / "output.jsonl",
+            nodes=[],
+        )
+        unrestricted = PluginAvailabilitySnapshot.for_trained_operator(create_catalog_service())
+        control = PluginCapability.PROMPT_SHIELD
+        shield = dict(unrestricted.selected)[control]
+        assert shield is not None
+        snapshot = PluginAvailabilitySnapshot.create(
+            policy_hash="runtime-policy",
+            principal_scope="test:alice",
+            available=unrestricted.available - {shield},
+            unavailable=(PluginAvailability(shield, PluginUnavailableReason.NOT_AUTHORIZED),),
+            selected=((control, shield if selected else None),),
+            usable_profile_aliases=(),
+            selected_profile_aliases=(),
+            control_modes=((control, ControlMode.REQUIRED),),
+            binding_generation_fingerprint="runtime-policy-generation",
+        )
+        service._plugin_snapshot_factory = lambda _user_id: snapshot
+        validation = {"side_effect": _real_validate_pipeline} if preflight == "real" else {"return_value": _VALID}
+
+        with (
+            patch("elspeth.web.execution.validation.validate_pipeline", **validation),
+            patch.object(service._executor, "submit") as submit,
+            pytest.raises(PipelineValidationError if preflight == "real" else RuntimeError) as refused,
+        ):
+            await _execute(service, session_id=session_id, user_id="alice", execution_fixture=execution_fixture)
+
+        if isinstance(refused.value, PipelineValidationError):
+            assert [error.error_code for error in refused.value.errors] == ["required_control_unavailable"]
+        else:
+            assert "Plugin policy validation diverged" in str(refused.value)
+        mock_session_service.create_run.assert_not_awaited()
         submit.assert_not_called()
 
     @pytest.mark.asyncio
