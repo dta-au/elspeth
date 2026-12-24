@@ -33,7 +33,7 @@ from elspeth.web.composer_watch_reads import ComposerOperationWatchReader
 from elspeth.web.coordination.composer_operation_authority import ComposerAsyncOperationAuthority
 from elspeth.web.coordination.contracts import FenceLossReason, SessionOperationFenceLost
 from elspeth.web.coordination.lifecycle import SessionOperationLease, store_gave_no_answer
-from elspeth.web.coordination.repository import SessionOperationConflictError
+from elspeth.web.coordination.repository import SessionOperationConflictError, SessionOperationRecordDamagedError
 from elspeth.web.process_recovery import ProcessRecovery
 from elspeth.web.required_executor import RequiredGenerationUnavailable
 from elspeth.web.required_sql_outcomes import RequiredSQLRaised, RequiredSQLReturned
@@ -670,6 +670,20 @@ class ComposerAsyncWorker:
             )
             started_handoff = True
             await self._run_started(services, running, lease)
+        except SessionOperationRecordDamagedError as damage:
+            # Nobody holds the session: a turn left to be claimed again would be claimed at every scan. It ends with the damage.
+            # Once the turn has started, the damage is an error of that turn like any other.
+            if running is not None:
+                raise
+            await _owned(
+                run_sync_in_worker(
+                    self._authority.settle_unstarted,
+                    claim,
+                    session_id=claim.session_id,
+                    operation_id=claim.operation_id,
+                    failure=project_composer_operation_error(damage, request_id=record.request_id),
+                )
+            )
         except SessionOperationConflictError:
             await _owned(run_sync_in_worker(self._authority.release_claim, claim))
         except ComposerOperationPreconditionRefused as exc:

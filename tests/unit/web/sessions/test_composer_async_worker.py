@@ -1149,6 +1149,103 @@ async def test_poll_loop_waits_a_full_interval_after_a_scan_that_found_no_free_w
         await _stop_poll_loop(worker, engine)
 
 
+@pytest.mark.asyncio
+async def test_a_queued_turn_in_a_session_whose_lease_record_cannot_be_read_ends_at_once_with_the_damage(tmp_path) -> None:
+    """Nobody holds that session, so the turn is not left to be claimed again at every scan. Every other session's turn goes on."""
+    from elspeth.web.sessions.protocol import DAMAGED_SESSION_DETAIL
+    from tests.unit.web.coordination.test_ended_run_leases import damage_the_record
+
+    app, service, engine, _composer = _file_app(tmp_path)
+    authority = ComposerAsyncOperationAuthority(
+        engine, owner_instance_id=service.session_operation_owner_instance_id, claim_lease_seconds=30
+    )
+    record = await _admit(app, service, authority, operation_id=str(uuid4()))
+    other = await _admit(app, service, authority, operation_id=str(uuid4()))
+    damage_the_record(engine, str(record.session_id))
+    claims: list[str] = []
+    actual_claim = authority.claim_next
+
+    def counted_claim(*, limit):
+        claimed = actual_claim(limit=limit)
+        claims.extend(claim.operation_id for claim in claimed)
+        return claimed
+
+    authority.claim_next = counted_claim
+    worker = _worker(app, authority)
+    worker.start()
+
+    def settled(admitted):
+        return authority.get_for_turn(session_id=admitted.session_id, operation_id=admitted.operation_id)
+
+    watchdog = worker._process_recovery.watchdog
+    try:
+        with capture_logs() as logs:
+            assert await _until(lambda: settled(record).status != "queued" and settled(other).status not in ("queued", "running"))
+            ended, beside = settled(record), settled(other)
+            assert (ended.status, ended.started_at) == ("failed", None)
+            assert ended.result_json is not None and DAMAGED_SESSION_DETAIL in ended.result_json
+            assert beside.status == "completed"
+            # Scans go on, and the turn is not claimed a second time.
+            await asyncio.sleep(0.2)
+        assert claims.count(record.operation_id) == 1
+        assert not worker._loop_task.done() and watchdog.reasons == [] and watchdog.signals == []
+        assert [
+            (entry["log_level"], entry["session_id"], entry["error_type"])
+            for entry in logs
+            if entry["event"] == "session_operation.lease_record_damaged"
+        ] == [("warning", str(record.session_id), "ValueError")]
+    finally:
+        await _stop_poll_loop(worker, engine)
+
+
+@pytest.mark.asyncio
+async def test_a_turn_whose_sessions_lease_record_is_damaged_under_it_fails_alone_and_the_worker_goes_on(tmp_path) -> None:
+    """The damage comes after the turn's start: that turn fails as with any other error, and neither the worker nor the server ends."""
+    from elspeth.web.coordination.repository import SessionOperationRecordDamagedError
+    from tests.unit.web.coordination.test_ended_run_leases import damage_the_record
+
+    app, service, engine, _composer = _file_app(tmp_path)
+    authority = ComposerAsyncOperationAuthority(
+        engine, owner_instance_id=service.session_operation_owner_instance_id, claim_lease_seconds=30
+    )
+    first = await _admit(app, service, authority, operation_id=str(uuid4()))
+    second = await _admit(app, service, authority, operation_id=str(uuid4()))
+    damaged_under: list[str] = []
+
+    class _DamagedUnderItsTurn(_BudgetedComposer):
+        async def compose(self, *args, session_id=None, **kwargs):
+            if session_id == str(first.session_id):
+                damage_the_record(engine, session_id)
+                damaged_under.append(session_id)
+            return await super().compose(*args, session_id=session_id, **kwargs)
+
+    app.state.composer_service = _DamagedUnderItsTurn()
+    worker = _worker(app, authority)
+    watchdog = worker._process_recovery.watchdog
+
+    def status(admitted) -> str:
+        return authority.get(session_id=admitted.session_id, operation_id=admitted.operation_id).status
+
+    with capture_logs() as logs:
+        worker.start()
+        try:
+            assert await _until(lambda: (status(first) == "failed" and status(second) == "completed") or worker._loop_task.done())
+            assert damaged_under == [str(first.session_id)]
+            assert (status(first), status(second)) == ("failed", "completed")
+            # The next session's turn is served by the same worker.
+            third = await _admit(app, service, authority, operation_id=str(uuid4()))
+            assert await _until(lambda: status(third) == "completed" or worker._loop_task.done())
+            assert not worker._loop_task.done() and watchdog.reasons == [] and watchdog.signals == []
+            assert not worker._instance_draining.is_set()
+        finally:
+            await _stop_poll_loop(worker, engine)
+    unsettled = [entry for entry in logs if entry["event"] == "composer_operation.owner_unsettled"]
+    assert [(entry["session_id"], entry["exc_class"]) for entry in unsettled] == [
+        (str(first.session_id), SessionOperationRecordDamagedError.__name__)
+    ]
+    assert [entry["session_id"] for entry in logs if entry["event"] == "session_operation.lease_record_damaged"] == [str(first.session_id)]
+
+
 async def _poll_loop_reaping_one_lease(tmp_path, monkeypatch, *, fault: str, error: Exception | None = None):
     """Start a worker whose first reap finds one expired running job and fails on it.
 

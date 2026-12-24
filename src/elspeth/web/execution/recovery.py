@@ -59,7 +59,7 @@ from elspeth.web.coordination.contracts import (
 )
 from elspeth.web.coordination.lifecycle import SessionOperationLease, store_gave_no_answer
 from elspeth.web.coordination.quota_authority import RUN_TOKEN_USAGE_PAGE, TokenUsageEntry
-from elspeth.web.coordination.repository import SessionOperationConflictError
+from elspeth.web.coordination.repository import SessionOperationConflictError, SessionOperationRecordDamagedError
 from elspeth.web.execution.accounting import load_run_accounting_from_db
 from elspeth.web.execution.envelope import ExecutionEnvelopeRefused
 from elspeth.web.execution.schemas import CancelledData, CompletedData, FailedData, RunAccounting
@@ -1642,6 +1642,10 @@ class RunRecoveryCoordinator:
                 lease_seconds=self._sessions.session_operation_lease_seconds,
                 execution_obligation=obligation,
             )
+        except SessionOperationRecordDamagedError as damage:
+            # A relative of the conflict, but no other work ends it: the run waits for the repair of the record.
+            self._set_aside(DamagedRunRecordError(str(candidate.id), error_type=damage.error_type))
+            return
         except SessionOperationConflictError:
             self._keeps_logged_state.add(str(candidate.id))
             return

@@ -6695,7 +6695,7 @@ _reserve_CANCEL_ROUTE_SHA256 = "d765fb0354e409b65dd6214f176c45b2015431ed11def9b3
 _reserve_CANCEL_CONSUMERS = {
     "src/elspeth/web/composer_watch_reads.py": "099b7e92f3617d5d9f39b479c1f21f229375e24e20208d294c822d7099cf6e3f",
     "src/elspeth/web/sessions/composer_turn.py": "e55e114c8686f3002d8f3dac3ad102e1dd0b302d3634392a2bb9418bfbda9555",
-    "src/elspeth/web/sessions/composer_async_worker.py": "776a6c8f9c218b31c335d4ff24cf5a4db7bb22de5eaebbf26458693bbf1e0380",
+    "src/elspeth/web/sessions/composer_async_worker.py": "717833ec498ae0fb9879042b132250bdde76df4ab7cca3d3f986743e492ed2cc",
 }
 
 
@@ -11912,7 +11912,7 @@ def _reserve_sink_effect_disjoint_receipts(units):
         (
             "src/elspeth/web/coordination/lifecycle.py",
             "SessionOperationLease",
-            "bffb14703fe58c65be8fd77825255a8885747f7e4e7a166f9975876ba8a9c052",
+            "cf7a8978c929203cb56d1df84147c3aa7c05354f8d26958be334ca51664eed4e",
         ),
         (
             "src/elspeth/web/coordination/lifecycle.py",
@@ -11927,7 +11927,7 @@ def _reserve_sink_effect_disjoint_receipts(units):
         (
             "src/elspeth/web/coordination/repository.py",
             "_SessionOperationAuthorityRepository",
-            "08b64cc0020d5fe763e544362e2a213c407b0958b505d697ae5dded1479a7c4b",
+            "9dcb3c9a8be3f5c488ba53f2a0c320fb6195462a528efd85d4fd88052bc90328",
         ),
         (
             "src/elspeth/web/coordination/repository.py",

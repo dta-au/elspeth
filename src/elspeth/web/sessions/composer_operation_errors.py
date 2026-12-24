@@ -16,11 +16,16 @@ from elspeth.contracts.secrets import FingerprintKeyMissingError, SecretDecrypti
 from elspeth.web.async_workers import AsyncWorkerAdmissionTimeoutError
 from elspeth.web.composer.prompt_guard import PromptGuardRefused
 from elspeth.web.coordination.contracts import SessionOperationFenceLost
-from elspeth.web.coordination.repository import SessionOperationConflictError
+from elspeth.web.coordination.repository import SessionOperationConflictError, SessionOperationRecordDamagedError
 from elspeth.web.interpretation_state import EarlierReleaseStoredDataError
 from elspeth.web.required_executor import RequiredGenerationUnavailable
 from elspeth.web.sessions.composer_operations import CONTEXT_BUDGET_FAILURE_CODE, ComposerOperationError, ComposerRequiredRecoveryFailure
-from elspeth.web.sessions.protocol import PromptFileTooLargeError, StaleComposeStateError, StoredGraphIntegrityError
+from elspeth.web.sessions.protocol import (
+    DAMAGED_SESSION_DETAIL,
+    PromptFileTooLargeError,
+    StaleComposeStateError,
+    StoredGraphIntegrityError,
+)
 
 _JSON: TypeAdapter[JsonValue] = TypeAdapter(JsonValue)
 _RETRYABLE_STORAGE_ERRNOS = frozenset((errno.EIO, errno.ENOSPC, errno.EROFS))
@@ -239,6 +244,8 @@ def project_composer_operation_error(
         return _http_error(leaf.http_status, payload, str(payload["error_type"]))
     if isinstance(leaf, SessionOperationFenceLost):
         return _http_error(404, {"detail": "Session not found"})
+    if isinstance(leaf, SessionOperationRecordDamagedError):
+        return _http_error(409, {"detail": DAMAGED_SESSION_DETAIL})
     if isinstance(leaf, SessionOperationConflictError):
         return _http_error(409, {"detail": "Session operation is already active"})
     if isinstance(leaf, StaleComposeStateError):

@@ -26,7 +26,7 @@ from elspeth.web.required_executor import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator, Mapping
+    from collections.abc import Collection, Iterator, Mapping
 
     from elspeth.web.coordination.lifecycle import SessionOperationLease
     from elspeth.web.coordination.repository import OperationIdentity, _SessionOperationAuthorityRepository
@@ -219,8 +219,9 @@ class ExecutionLeaseSQLSubmission:
     def _keep_statement_error(self, original: Exception) -> None:
         """Keep what the store said to this statement. Any other error of the call is this process's own fault."""
         from elspeth.web.coordination.contracts import SessionOperationFenceLost
+        from elspeth.web.coordination.repository import SessionOperationRecordDamagedError
 
-        if isinstance(original, (SQLAlchemyError, SessionOperationFenceLost)):
+        if isinstance(original, (SQLAlchemyError, SessionOperationFenceLost, SessionOperationRecordDamagedError)):
             self.statement_error = original
 
     def _is_sent_again(self, original: Exception, ends_at: float) -> bool:
@@ -1031,17 +1032,20 @@ class ExecutionLeaseReleaseRegistry:
             unreported, self._given_up_unreported = self._given_up_unreported, 0
             return unreported
 
-    def ended_run_leases_left(self, left: Mapping[str, str]) -> dict[str, str]:
+    def ended_run_leases_left(self, left: Mapping[str, str], stays: Collection[str]) -> dict[str, str]:
         """Take the sessions whose ended run lease the recovery pass just had to leave, each with the class of the store's answer.
 
-        They replace those of the pass before, so a session whose row has
-        been repaired is forgotten. Returns the ones that are new, or left
-        for another cause than before: those are worth a log line.
+        ``stays`` names the sessions whose row is still an unreleased run
+        lease of this server that the pass had no cause to release. A session
+        known from an earlier pass is forgotten once its row is released or
+        is no run lease of this server any more, and not because one pass did
+        not have to leave it. Returns the ones that are new, or left for
+        another cause than before: those are worth a log line.
         """
         with self._lock:
-            new = dict(left.items() - self._ended_run_leases_left.items())
-            self._ended_run_leases_left = dict(left)
-        return new
+            known = self._ended_run_leases_left
+            self._ended_run_leases_left = {**{session_id: cause for session_id, cause in known.items() if session_id in stays}, **left}
+            return dict(left.items() - known.items())
 
     def ended_run_lease_was_left(self, session_id: str) -> bool:
         """Whether this server's last recovery pass had to leave the session's ended run lease. Any thread may ask."""

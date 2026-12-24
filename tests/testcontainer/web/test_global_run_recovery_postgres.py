@@ -11,6 +11,7 @@ from uuid import UUID, uuid4
 import pytest
 import structlog
 from sqlalchemy import Engine, select, update
+from structlog.testing import capture_logs
 from tests.fixtures.identities import ensure_test_identity
 
 from elspeth.web.coordination.contracts import SessionOperationContext, SessionOperationFenceLost, SessionOperationKind
@@ -244,6 +245,7 @@ def _released_by_the_pass_of(service: SessionServiceImpl, **given: Any) -> int:
         "held": frozenset(),
         "live_run_ids": frozenset(),
         "row_is_left": lambda _session_id, _error: False,
+        "row_stays": lambda _session_id: None,
     }
     request.update(given)
     named = request["held"]
@@ -258,6 +260,32 @@ def _lease_row(engine: Engine, session_id: UUID) -> dict[str, Any]:
             .mappings()
             .one()
         )
+
+
+@pytest.mark.asyncio
+async def test_a_sound_lease_row_is_read_as_it_is_while_held_and_after_its_release(deployment) -> None:
+    """Each value of an honest row is of the type this release writes: the read refuses nothing and says nothing."""
+    engine, _, service, _ = deployment
+    owner_id = str(uuid4())
+    with engine.begin() as conn:
+        ensure_test_identity(conn, identity_id=owner_id)
+    session = await service.create_session(owner_id, "Pipeline", "local")
+    authority = service.session_operation_authority
+    with capture_logs() as logs:
+        context = authority.acquire(
+            session_id=session.id,
+            operation_kind=SessionOperationKind.EXECUTE,
+            owner_instance_id=service.session_operation_owner_instance_id,
+            lease_seconds=service.session_operation_lease_seconds,
+        )
+        for held in (True, False):
+            with engine.begin() as conn:
+                read = authority._select_fence(conn, session_id=str(session.id))
+            assert dict(read._mapping) == _lease_row(engine, session.id)
+            assert (read.released_at is None) is held
+            if held:
+                authority.release(context)
+    assert [entry for entry in logs if entry["event"] == "session_operation.lease_record_damaged"] == []
 
 
 def _what_an_acquisition_meets(service: SessionServiceImpl, session_id: UUID, kind: SessionOperationKind) -> str:

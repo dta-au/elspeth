@@ -49,6 +49,7 @@ from tests.helpers.recovered_run_app import (
     request,
 )
 from tests.helpers.start_permits import store_issued_permit
+from tests.unit.web.coordination.test_ended_run_leases import damage_the_record
 
 # More than the passes in a row that may fail as a whole before the server ends.
 _PASSES = 7
@@ -166,6 +167,41 @@ async def test_any_failure_at_one_run_leaves_the_server_and_the_other_runs_alone
     assert [(entry["event"], entry["run_id"], entry["error_type"]) for entry in logs if entry["event"].startswith("run_recovery")] == [
         ("run_recovery_candidate_failed", str(broken.id), failure.__name__)
     ]
+
+
+@pytest.mark.asyncio
+async def test_a_damaged_lease_record_sets_only_its_own_run_aside_until_it_is_repaired(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The damage is in a value that only the take-over of the lease reads, not the list of the runs to recover."""
+    workers_are_back = lose_workers(monkeypatch)
+    first = recovery_app(tmp_path)
+    async with first.router.lifespan_context(first):
+        broken, healthy = await admit_runs(first, tmp_path, 2)
+    workers_are_back()
+    second = recovery_app(tmp_path)
+    engine, session_id = second.state.session_engine, str(broken.session_id)
+    with engine.connect() as conn:
+        token = conn.exec_driver_sql("SELECT lease_token FROM session_operation_fences WHERE session_id = ?", (session_id,)).scalar_one()
+    damage_the_record(engine, session_id, "a token that is no text")
+    passes = _count_passes(monkeypatch, lambda: None)
+    pass_often(monkeypatch)
+    with capture_logs() as logs:
+        async with second.router.lifespan_context(second):
+            assert (await ended(second, healthy)).status == "completed"
+            await _until(lambda: len(passes) > _PASSES)
+            waiting = await second.state.session_service.get_run(broken.id)
+            (listed,) = (await request(second, "GET", f"/api/sessions/{session_id}/runs")).json()
+            assert (waiting.status, waiting.finished_at) == (broken.status, None)
+            assert listed["accounting_corruption"]["violations"] == [DAMAGED_RUN_DETAIL]
+            assert [(entry["run_id"], entry["error_type"]) for entry in logs if entry["event"].startswith("run_recovery")] == [
+                (str(broken.id), "TypeError")
+            ]
+            assert not second.state.instance_draining.is_set()
+
+            with engine.begin() as conn:
+                conn.exec_driver_sql("UPDATE session_operation_fences SET lease_token = ? WHERE session_id = ?", (token, session_id))
+            assert (await ended(second, broken)).status == "completed"
 
 
 @pytest.mark.asyncio

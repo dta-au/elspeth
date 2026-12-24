@@ -27,6 +27,7 @@ from tests.fixtures.identities import grant_test_pipeline_user
 from tests.fixtures.process_watchdog import OwnedTestProcessWatchdog
 from tests.helpers import recovered_run_app
 from tests.helpers.recovered_run_app import recovery_app
+from tests.unit.web.coordination.test_ended_run_leases import damage_the_record
 
 # The unreadable one sorts first, so that it is met before the good one.
 _UNREADABLE = UUID("11111111-1111-4111-8111-111111111111")
@@ -84,6 +85,23 @@ async def test_a_note_that_cannot_be_read_lets_the_server_start_and_the_others_b
     kept = [entry for entry in logs if entry["event"] == "session_archive_leftover_kept"]
     assert [(entry["session_id"], entry["error_type"], entry["leftovers_kept"]) for entry in kept] == [
         (str(_UNREADABLE), "ArchiveQuarantineIntegrityError", 1)
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_leftover_of_a_session_whose_lease_record_is_damaged_is_left_alone(data_dir: Path) -> None:
+    first = recovery_app(data_dir)
+    async with first.router.lifespan_context(first), await client_of_a_new_user(first) as client:
+        session_id = (await client.post("/api/sessions", json={"title": "damaged"})).json()["id"]
+    kept, good = _leave_behind(data_dir, UUID(session_id)), _leave_behind(data_dir, _GOOD)
+    second = recovery_app(data_dir)
+    damage_the_record(second.state.session_engine, session_id)
+    with capture_logs() as logs:
+        async with second.router.lifespan_context(second):
+            assert not good.session_dir.exists()
+    assert kept.manifest.is_file() and kept.payload.is_dir()
+    assert [(entry["session_id"], entry["error_type"]) for entry in logs if entry["event"] == "session_archive_leftover_kept"] == [
+        (session_id, "SessionOperationRecordDamagedError")
     ]
 
 

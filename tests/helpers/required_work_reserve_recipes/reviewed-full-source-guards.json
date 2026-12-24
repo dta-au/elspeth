@@ -9,11 +9,11 @@
   },
   "src/elspeth/web/coordination/lifecycle.py": {
     "protected_exports": [],
-    "sha256": "a242be02db45b08533f733b26dc6f8bf215fde669b1f1315c976dd76967fe0b2"
+    "sha256": "4384e63b737fb31a5f968b1d6da6306771fea150ac3cd56b4e7b0b937f0154ac"
   },
   "src/elspeth/web/execution_lease_cleanup.py": {
     "protected_exports": [],
-    "sha256": "8fe82fb4609538c6140f711301e6f3078fab61eb491f2366bf6fbe3f089f4e11"
+    "sha256": "0650d67654a20a616bf092b55602e35b723676ce1955bfe0df8b292e575351ff"
   },
   "src/elspeth/web/required_executor.py": {
     "protected_exports": [],
@@ -30,7 +30,7 @@
       "worker_lost_error",
       "project_composer_operation_error"
     ],
-    "sha256": "e87d6d912d838589a4ac4da23b44fc17fd667bbefe846ea160732a137a7bb49f"
+    "sha256": "ee4efd2be476600f7309608caa10f12f8774980a6efab6fc0535e52ed3ce17e8"
   },
   "src/elspeth/web/sessions/composer_operations.py": {
     "protected_exports": [

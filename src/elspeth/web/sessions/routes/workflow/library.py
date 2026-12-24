@@ -40,7 +40,7 @@ from elspeth.web.coordination.library_authority import (
     RepositoryLibraryAuthority,
 )
 from elspeth.web.coordination.lifecycle import SessionOperationLease
-from elspeth.web.coordination.repository import SessionOperationConflictError
+from elspeth.web.coordination.repository import SessionOperationConflictError, SessionOperationRecordDamagedError
 from elspeth.web.credential_guard import require_no_credential_material_in_state
 from elspeth.web.interpretation_state import refuse_unregistered_stored_decision_reviews
 from elspeth.web.sessions.converters import state_from_committed_record
@@ -343,6 +343,9 @@ def create_library_router() -> APIRouter:
                 owner_instance_id=service.session_operation_owner_instance_id,
                 lease_seconds=service.session_operation_lease_seconds,
             )
+        except SessionOperationRecordDamagedError:
+            # Nobody is changing the session: its record is damaged, and the answer says so.
+            raise
         except SessionOperationConflictError as exc:
             raise HTTPException(
                 status_code=409,

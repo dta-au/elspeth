@@ -16,7 +16,7 @@ from fastapi.responses import JSONResponse
 
 import elspeth.contracts.errors as contract_errors
 from elspeth.web.coordination.contracts import SessionOperationFenceLost
-from elspeth.web.coordination.repository import SessionOperationConflictError
+from elspeth.web.coordination.repository import SessionOperationConflictError, SessionOperationRecordDamagedError
 from elspeth.web.execution_lease_cleanup import ExecutionLeaseReleaseRegistry
 from elspeth.web.sessions.protocol import DAMAGED_SESSION_DETAIL
 
@@ -26,13 +26,19 @@ _RUN_BEING_RECOVERED_DETAIL = "The last run in this session was interrupted and 
 
 
 def _conflict_detail(request: Request, exc: SessionOperationConflictError) -> str:
-    """What the session's user is told. Only the server that holds the row knows of its damage; any other says the run is being recovered."""
+    """What the session's user is told.
+
+    A record that cannot be read is damaged on every server. A row that this
+    server's last recovery pass could not release is known to this server
+    only; any other says that the run is being recovered.
+    """
+    if isinstance(exc, SessionOperationRecordDamagedError):
+        return DAMAGED_SESSION_DETAIL
     session_id = exc.session_of_ended_run_lease
     if session_id is None:
         return _ACTIVE_DETAIL
     # The lifespan sets the registry before the first request is served.
     registry: ExecutionLeaseReleaseRegistry = request.app.state.execution_lease_release_registry
-    # This server's last recovery pass could not release that row: the store refused it.
     return DAMAGED_SESSION_DETAIL if registry.ended_run_lease_was_left(session_id) else _RUN_BEING_RECOVERED_DETAIL
 
 

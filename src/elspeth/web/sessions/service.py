@@ -139,6 +139,7 @@ from elspeth.web.coordination.quota_authority import (
 from elspeth.web.coordination.repository import (
     PostgresSessionOperationRepository,
     SessionDerivedCustodyError,
+    SessionOperationRecordDamagedError,
     _ForkCreationTransaction,
     _RepositoryInterpretationMutations,
     _RepositoryMutationState,
@@ -2765,7 +2766,7 @@ class SessionServiceImpl:
                             purge_archive_quarantine(data_dir, identity, canonical)
                             retire_archive_quarantine(data_dir, identity)
                             retired += 1
-                except (ArchiveQuarantineError, AuditIntegrityError, OSError) as failure:
+                except (ArchiveQuarantineError, AuditIntegrityError, SessionOperationRecordDamagedError, OSError) as failure:
                     kept[session_id] = type(failure).__name__
             return retired, kept, entries.unknown
 

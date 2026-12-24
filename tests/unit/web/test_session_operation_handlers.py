@@ -154,7 +154,7 @@ async def test_a_conflict_over_a_run_lease_that_ran_out_says_what_this_server_kn
     """
     import asyncio
 
-    from elspeth.web.coordination.repository import SessionOperationConflictError
+    from elspeth.web.coordination.repository import SessionOperationConflictError, SessionOperationRecordDamagedError
 
     damaged, other = str(uuid4()), str(uuid4())
     app = FastAPI()
@@ -173,6 +173,11 @@ async def test_a_conflict_over_a_run_lease_that_ran_out_says_what_this_server_kn
     async def turn(session_id: str) -> None:
         raise SessionOperationConflictError
 
+    @app.post("/sessions/{session_id}/fork")
+    async def fork(session_id: str) -> None:
+        # The record cannot be read at all: every server says so, and no memory is asked.
+        raise SessionOperationRecordDamagedError(session_id=session_id, error_type="ValueError")
+
     async def told(path: str) -> tuple[int, str]:
         response = await client.post(path)
         return response.status_code, response.json()["detail"]
@@ -185,16 +190,22 @@ async def test_a_conflict_over_a_run_lease_that_ran_out_says_what_this_server_kn
         app.state.execution_lease_release_registry = registry
         assert await told(f"/sessions/{damaged}/runs") == being_recovered
         assert await told(f"/sessions/{damaged}/messages") == (409, "Session operation is already active")
+        assert await told(f"/sessions/{other}/fork") == record_damaged
 
         # A recovery pass had to leave the row: worth one log line, and no second one while the cause stays.
-        assert registry.ended_run_leases_left({damaged: "IntegrityError"}) == {damaged: "IntegrityError"}
-        assert registry.ended_run_leases_left({damaged: "IntegrityError"}) == {}
-        assert registry.ended_run_leases_left({damaged: "ValueError"}) == {damaged: "ValueError"}
+        assert registry.ended_run_leases_left({damaged: "IntegrityError"}, ()) == {damaged: "IntegrityError"}
+        assert registry.ended_run_leases_left({damaged: "IntegrityError"}, ()) == {}
+        assert registry.ended_run_leases_left({damaged: "ValueError"}, ()) == {damaged: "ValueError"}
         assert await told(f"/sessions/{damaged}/runs") == record_damaged
         assert await told(f"/runs/{uuid4()}/cancel") == record_damaged
         assert await told(f"/sessions/{other}/runs") == being_recovered
         assert await told(f"/sessions/{damaged}/messages") == (409, "Session operation is already active")
 
-        # A later pass did not meet the damage any more: the session is forgotten.
-        assert registry.ended_run_leases_left({}) == {}
+        # A pass that did not have to leave the row, which is still this server's run lease, forgets nothing.
+        assert registry.ended_run_leases_left({}, (damaged,)) == {}
+        assert await told(f"/sessions/{damaged}/runs") == record_damaged
+        assert registry.ended_run_leases_left({damaged: "ValueError"}, ()) == {}
+
+        # A later pass found the row released, or no run lease of this server any more: the session is forgotten.
+        assert registry.ended_run_leases_left({}, ()) == {}
         assert await told(f"/sessions/{damaged}/runs") == being_recovered
