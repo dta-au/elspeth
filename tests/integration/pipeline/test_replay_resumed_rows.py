@@ -8,6 +8,7 @@ import signal
 import subprocess
 import sys
 import threading
+import time
 from collections.abc import Callable
 from pathlib import Path
 from unittest.mock import patch
@@ -591,3 +592,52 @@ def test_the_checks_of_the_last_start_are_the_ones_repeated(tmp_path: Path, monk
         for repeat in (pipeline.replay, lambda: pipeline.verify(_NAMES)):
             _completed(repeat())
             assert _checks(pipeline, pipeline.last_run()) == ["completed", "completed"]
+
+
+@pytest.mark.parametrize(
+    ("plugin", "calls", "stop_at"),
+    [
+        pytest.param("web_scrape", 1, "/two", id="web-after-its-call"),
+        pytest.param("llm", 2, "/two-next", id="llm-in-the-next-step"),
+    ],
+)
+def test_a_row_that_a_hosts_stop_handed_back_is_repeated_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, plugin: str, calls: int, stop_at: str
+) -> None:
+    """The row has two completed attempts at its first step. The claim after the stop did the step again, and only that one counts."""
+    monkeypatch.setenv("ELSPETH_FINGERPRINT_KEY", "replay-test-key")
+    pipeline = _pipeline(tmp_path, plugin, "")
+    stops = [signal.SIGTERM]
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        if stops and _asked(request).endswith(stop_at):
+            sent = stops.pop()
+            # Without the run's own handler the signal would end the test process.
+            assert callable(signal.getsignal(sent))
+            signal.raise_signal(sent)
+            # The handler runs in the main thread; the answer comes after the stop.
+            while signal.getsignal(sent) is not signal.SIG_DFL:
+                time.sleep(0.01)
+            if stop_at == "/two-next":
+                # Without a failure here the row would be finished, and nothing would be handed back.
+                return httpx.Response(503)
+        return _answer(request)
+
+    with respx.mock(assert_all_mocked=True, assert_all_called=False) as router:
+        router.route().mock(side_effect=answer)
+        with _dns(_NAMES):
+            stopped = pipeline.invoke()
+        assert (stopped.exit_code, stops) == (3, []), stopped.output
+        run_id = pipeline.last_run()
+        resumed = _resume(tmp_path, run_id)
+        assert resumed.exit_code == 0, resumed.output
+        assert pipeline.attempts(run_id) == [
+            (0, 0, "completed", calls),
+            (1, 0, "completed", calls),
+            (1, 1, "completed", calls),
+            (2, 0, "completed", calls),
+        ]
+        pipeline.settings["replay_from"] = run_id
+        for repeat in (pipeline.replay, lambda: pipeline.verify(_NAMES)):
+            _completed(repeat())
+            assert pipeline.attempts(pipeline.last_run()) == [(row, 0, "completed", calls) for row in range(3)]
