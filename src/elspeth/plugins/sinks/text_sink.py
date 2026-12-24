@@ -88,7 +88,7 @@ class TextSink(BaseSink, ReplanningSinkEffectCapability):
     name = "text"
     determinism = Determinism.IO_WRITE
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:123b72b5563fcfb9"
+    source_file_hash: str | None = "sha256:d94387c80c0aff59"
     config_model = TextSinkConfig
     supports_resume = True
     effect_protocol_version = SINK_EFFECT_PROTOCOL_VERSION
@@ -152,9 +152,6 @@ class TextSink(BaseSink, ReplanningSinkEffectCapability):
         self._encoding = cfg.encoding
         self._mode = cfg.mode
         self._collision_policy: OutputCollisionPolicy | None = cfg.collision_policy
-        self._write_target = local_write_target(
-            self._requested_path, mode=cfg.mode, collision_policy=cfg.collision_policy, file_format="text"
-        )
         self._schema_config = cfg.schema_config
         self._schema_class: type[PluginSchema] = create_schema_from_config(
             self._schema_config,
@@ -192,7 +189,7 @@ class TextSink(BaseSink, ReplanningSinkEffectCapability):
         return OutputValidationResult.success(target_fields=[self._field])
 
     def write_target(self) -> SinkWriteTarget:
-        return self._write_target
+        return local_write_target(self._requested_path, mode=self._mode, collision_policy=self._collision_policy, file_format="text")
 
     def inspect_effect(
         self,

@@ -140,7 +140,7 @@ class JSONSink(BaseSink, ReplanningSinkEffectCapability):
     name = "json"
     determinism = Determinism.IO_WRITE
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:ec383fe1fab9c7fe"
+    source_file_hash: str | None = "sha256:6c020005b7683ddc"
     config_model = JSONSinkConfig
     effect_protocol_version = SINK_EFFECT_PROTOCOL_VERSION
     effect_call_type = CallType.FILESYSTEM
@@ -372,7 +372,6 @@ class JSONSink(BaseSink, ReplanningSinkEffectCapability):
         if fmt is None:
             fmt = "jsonl" if self._path.suffix == ".jsonl" else "json"
         self._format = fmt
-        self._write_target = local_write_target(self._requested_path, mode=cfg.mode, collision_policy=cfg.collision_policy, file_format=fmt)
 
         # Set resume capability based on format
         # The command line resumes JSONL and refuses a JSON array output
@@ -397,7 +396,7 @@ class JSONSink(BaseSink, ReplanningSinkEffectCapability):
         self.declared_required_fields = self._schema_config.get_effective_required_fields()
 
     def write_target(self) -> SinkWriteTarget:
-        return self._write_target
+        return local_write_target(self._requested_path, mode=self._mode, collision_policy=self._collision_policy, file_format=self._format)
 
     def inspect_effect(
         self,

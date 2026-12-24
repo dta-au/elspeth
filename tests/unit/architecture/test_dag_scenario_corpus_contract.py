@@ -1128,7 +1128,11 @@ EXPECTED_EVIDENCE_REGISTRY_SHA256 = "ce864e47072455449fc0498e7f0d5e39bf7f0fe25dd
 # same node records and in the reopen-resume full-history projection
 # (c40ca56f... -> 65776884..., measured by the production harness). Putting
 # both back reproduces the previous pin (010f7661...).
-EXPECTED_CASE_REGISTRY_SHA256 = "8bf279f3a5d5d91901309e88aaf3a272f2268112761817b4677ffe879e964d90"
+# Sinks work out that target when the graph asks for it: the JSON sink source
+# digest moves in the same node records and in the reopen-resume full-history
+# projection (65776884... -> 94c5f274..., measured by the production harness).
+# Nothing else in the registry changes. Previous registry pin 8bf279f3...
+EXPECTED_CASE_REGISTRY_SHA256 = "081ac6470d83f7cbe829438a084907c8e1110894801419944a755b79117e51aa"
 B2_COALESCE_POSITIVE_CASE_IDS = (
     "require-all-union",
     "require-all-nested",
