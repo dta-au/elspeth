@@ -106,6 +106,10 @@ _POLL_MAX_CONSECUTIVE_TRANSIENT_FAILURES = 5
 # custody-free one that got none is waited out and is not one of the five; inside
 # a reap's custody each of them ends the loop, as an OperationalError always did.
 _SCAN_STORE_ERRORS: tuple[type[Exception], ...] = (OperationalError, InterfaceError, PoolTimeoutError, DisconnectionError)
+# What a settlement of one turn raises when that turn's stored state, or its
+# session's lease record, is damaged. The reaper leaves that turn and goes on. A
+# statement that got no answer is none of these.
+_ONE_TURNS_DAMAGE: tuple[type[Exception], ...] = (AuditIntegrityError, SessionOperationRecordDamagedError)
 # While the store gives no answer, the loud line comes with the first such scan
 # and then at most this often.
 _POLL_UNANSWERED_REPORT_SECONDS = 60.0
@@ -1647,6 +1651,9 @@ class ComposerAsyncWorker:
                 count += 1
             except ComposerOperationFenceLost:
                 pass
+            except _ONE_TURNS_DAMAGE as damage:
+                # This one turn's stored state is damaged: it is left as it is, and the pass goes on with the others.
+                self._authority.set_aside(record, damage)
         expired = await _owned(run_sync_in_worker(self._authority.list_expired_running, limit=self._concurrency))
         for record in expired:
             if (record.session_id, record.operation_id) in self._jobs:
@@ -1665,20 +1672,27 @@ class ComposerAsyncWorker:
                     lease_seconds=services.session_service.session_operation_lease_seconds,
                 )
                 async with lease:
-                    await _owned(
-                        run_sync_in_worker(
-                            self._authority.settle_lost,
-                            session_operation_context=lease.context,
-                            session_id=record.session_id,
-                            operation_id=record.operation_id,
-                            failure=failure,
+                    try:
+                        await _owned(
+                            run_sync_in_worker(
+                                self._authority.settle_lost,
+                                session_operation_context=lease.context,
+                                session_id=record.session_id,
+                                operation_id=record.operation_id,
+                                failure=failure,
+                            )
                         )
-                    )
-                count += 1
+                    except _ONE_TURNS_DAMAGE as damage:
+                        self._authority.set_aside(record, damage)
+                    else:
+                        count += 1
             except _SCAN_STORE_ERRORS as exc:
                 # Acquire, settle or release may have committed: the fence's
                 # custody is unknown, so this is never a transient poll error.
                 raise ComposerReapCustodyUnknown("Reap session lease outcome is unknown") from exc
+            except SessionOperationRecordDamagedError as damage:
+                # Nobody can hold this session, so no settlement of its turn has a lease to stand on. The turn is left.
+                self._authority.set_aside(record, damage)
             except SessionOperationConflictError:
                 if record.claim_owner_instance_id == self._owner_instance_id:
                     try:
@@ -1694,6 +1708,8 @@ class ComposerAsyncWorker:
                         )
                     except ComposerOperationFenceLost:
                         pass
+                    except _ONE_TURNS_DAMAGE as damage:
+                        self._authority.set_aside(record, damage)
                     except _SCAN_STORE_ERRORS as exc:
                         # The settlement's custody outcome is unknown: end the worker.
                         raise ComposerReapCustodyUnknown("Reap settlement outcome is unknown") from exc
@@ -1702,15 +1718,19 @@ class ComposerAsyncWorker:
                         count += 1
             except SessionOperationFenceLost as exc:
                 if exc.reason is FenceLossReason.OWNER_INACTIVE:
-                    await _owned(
-                        run_sync_in_worker(
-                            self._authority.settle_lost_inactive_session,
-                            session_id=record.session_id,
-                            operation_id=record.operation_id,
-                            failure=failure,
+                    try:
+                        await _owned(
+                            run_sync_in_worker(
+                                self._authority.settle_lost_inactive_session,
+                                session_id=record.session_id,
+                                operation_id=record.operation_id,
+                                failure=failure,
+                            )
                         )
-                    )
-                    count += 1
+                    except _ONE_TURNS_DAMAGE as damage:
+                        self._authority.set_aside(record, damage)
+                    else:
+                        count += 1
                 elif exc.reason is not FenceLossReason.MISSING:
                     raise
             except ComposerOperationFenceLost:
