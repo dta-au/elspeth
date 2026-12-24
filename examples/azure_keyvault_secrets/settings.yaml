@@ -10,20 +10,28 @@ sources:
     plugin: csv
     on_success: source_out
     options:
-      path: ./input/data.csv
+      path: examples/azure_keyvault_secrets/input/data.csv
+      schema:
+        mode: observed
+      on_validation_failure: discard
 transforms:
 - name: passthrough_0
   plugin: passthrough
   input: source_out
   on_success: output
   on_error: discard
+  options:
+    schema:
+      mode: observed
 sinks:
   output:
     plugin: csv
     on_write_failure: discard
     options:
-      path: ./output/results.csv
+      path: examples/azure_keyvault_secrets/output/results.csv
+      schema:
+        mode: observed
 landscape:
-  url: sqlite:///./runs/audit.db
+  url: sqlite:///examples/azure_keyvault_secrets/runs/audit.db
 payload_store:
-  base_path: ./runs/payloads
+  base_path: examples/azure_keyvault_secrets/runs/payloads

@@ -39,6 +39,9 @@
       "text"
     ]
   },
+  "examples/azure_keyvault_secrets/settings.yaml": {
+    "transform:passthrough_0": []
+  },
   "examples/azure_search_rag/settings.yaml": {
     "transform:rag_0": [
       "question"

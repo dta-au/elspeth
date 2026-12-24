@@ -1330,6 +1330,8 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
 - `elspeth-composer` names the extras it needs, `mcp` and `webui`, when one of them is not installed. The guide named
   `mcp` alone, and the command then ended with an import error.
 - `examples/reset.sh` also clears the run folders of examples that have one folder for each variant (`runs_<variant>`).
+- The Key Vault example loads and runs from the repository root. Its settings named no schema and no rule for invalid
+  rows.
 
 ### Known limits
 

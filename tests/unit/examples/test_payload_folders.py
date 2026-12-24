@@ -23,10 +23,9 @@ from elspeth.core.config import PayloadStoreSettings
 
 _REPO_ROOT = Path(__file__).resolve().parents[3]
 
-# Relative paths in a config resolve against the working directory. Examples
-# run from the repository root, except for these.
-_RUN_FROM_THEIR_OWN_DIRECTORY = frozenset({"azure_keyvault_secrets"})
-# The container example mounts its directory here.
+# Relative paths in a config resolve against the working directory, and
+# examples run from the repository root. The container example mounts its
+# directory here.
 _CONTAINER_MOUNTS = {"threshold_gate_container": Path("/app/pipeline")}
 
 # Launchers that start from a clean slate by deleting their audit databases.
@@ -61,8 +60,7 @@ def _in_tree(root: Path, example: str, path: Path) -> Path:
     directory = root / "examples" / example
     if example in _CONTAINER_MOUNTS:
         return directory / path.relative_to(_CONTAINER_MOUNTS[example])
-    base = directory if example in _RUN_FROM_THEIR_OWN_DIRECTORY else root
-    return Path(os.path.normpath(base / path))
+    return Path(os.path.normpath(root / path))
 
 
 def _journal_files(landscape: dict[str, Any], database: Path) -> tuple[Path, ...]:

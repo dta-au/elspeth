@@ -115,6 +115,8 @@ az keyvault secret show --vault-name YOUR-VAULT-NAME --name elspeth-fingerprint-
 
 ### Step 3: Run the Pipeline
 
+Run it from the repository root: the paths in `settings.yaml` start there.
+
 ```bash
 # Execute with secret loading from Key Vault
 uv run elspeth run -s examples/azure_keyvault_secrets/settings.yaml --execute
@@ -388,7 +390,7 @@ secrets:
    Then:
    ```bash
    export ELSPETH_FINGERPRINT_KEY="dev-key-12345"
-   uv run elspeth run -s settings.yaml --execute
+   uv run elspeth run -s examples/azure_keyvault_secrets/settings.yaml --execute
    ```
 
 ## Audit Trail
