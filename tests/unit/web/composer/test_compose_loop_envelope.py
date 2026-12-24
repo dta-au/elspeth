@@ -171,7 +171,11 @@ ENVELOPE_MAX_PROMPT_TOKENS_TRIVIAL_PROMPT = 50_000
 # Rebaselined 2026-12-23 by the measured growth of the largest turn (+122 B,
 # 305,256 -> 305,378), keeping the 68 B headroom: the sentence about the names
 # that a trigger condition may use. The turn count is unchanged.
-ENVELOPE_MAX_PRODUCTION_BYTES_TRIVIAL_PROMPT = 305_446
+# Rebaselined 2026-12-24 by the measured growth of the largest turn (+229 B,
+# 305,378 -> 305,607), keeping the 68 B headroom: the guidance on bug reports
+# names the text that ends a turn (+115 B in the skill, +114 B in the
+# description of report_composer_bug). The turn count is unchanged.
+ENVELOPE_MAX_PRODUCTION_BYTES_TRIVIAL_PROMPT = 305_675
 
 # Keep the existing two-payload allowance for catalog discovery followed by a
 # concrete clarification. The scenario has two legitimate provider transitions;
@@ -376,10 +380,11 @@ class TestEnvelopeHarness:
         run = await _run_envelope(_ROOTLESS_TRIVIAL_SCRIPT)
         total_bytes = sum(run.per_turn_byte_sizes)
         assert _within_production_byte_envelope(run.per_turn_byte_sizes), (
-            f"Trivial first-turn creation emitted {total_bytes} bytes of "
-            f"messages+tools across {len(run.per_turn_byte_sizes)} turns "
-            f"({run.per_turn_byte_sizes}); exceeded named envelope "
-            f"({ENVELOPE_MAX_PRODUCTION_BYTES_ROOTLESS_RECOVERY}). The compose loop "
+            f"Trivial first-turn creation emitted messages+tools of "
+            f"{run.per_turn_byte_sizes} bytes per turn. Largest turn: "
+            f"{max(run.per_turn_byte_sizes)}, per-turn limit "
+            f"{ENVELOPE_MAX_PRODUCTION_BYTES_TRIVIAL_PROMPT}. All turns: {total_bytes}, "
+            f"total limit {ENVELOPE_MAX_PRODUCTION_BYTES_ROOTLESS_RECOVERY}. The compose loop "
             "is re-emitting bytes it should not, or the static prefix grew "
             "without compensating compaction."
         )
