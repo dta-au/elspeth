@@ -528,7 +528,8 @@ def test_cli_takeover_after_resumable_snapshot_defers_all_web_projection(recover
             "interrupted_mid_read",
             "cancelled",
             "error",
-            "This run was interrupted while reading its input. Its output is missing or incomplete. Run it again.",
+            "This run was interrupted while reading its input. Its output is missing or incomplete. Run it again. "
+            "No rows were written to the output.",
             id="interrupted-mid-read-cancelled-error",
         ),
     ],

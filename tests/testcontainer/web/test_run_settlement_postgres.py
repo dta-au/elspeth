@@ -562,7 +562,7 @@ def _request(harness: _Harness, pipe: Connection, command: str, value: str) -> t
 
 
 def _told(harness: _Harness, message: str) -> str:
-    """What the page says of a run that ended here: also whether rows are in its output, which a new run writes again."""
+    """What the page says of a run that ended here, with what the output files really hold."""
     lines = [len(path.read_bytes().splitlines()) for path in (harness.data_dir / "outputs").rglob("output.csv")]
     return f"{message} {WRITTEN_AGAIN if any(count > 1 for count in lines) else NOTHING_WRITTEN}"
 

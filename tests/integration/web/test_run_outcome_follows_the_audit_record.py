@@ -132,8 +132,9 @@ def _output_ids(run: _HeldRun) -> list[str]:
 
 
 def told(run: _HeldRun, message: str) -> str:
-    """What the page says of a run that ended here: its message, and what a new run finds in the output."""
-    return f"{message} {WRITTEN_AGAIN if run.output_file.exists() and _output_ids(run) else NOTHING_WRITTEN}"
+    """What the page says of a run that ended here, with what the output file really holds."""
+    rows_written = run.output_file.exists() and _output_ids(run) != []
+    return f"{message} {WRITTEN_AGAIN if rows_written else NOTHING_WRITTEN}"
 
 
 def _early_requests(run: _HeldRun, monkeypatch: pytest.MonkeyPatch) -> list[str]:

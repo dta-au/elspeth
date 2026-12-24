@@ -329,6 +329,10 @@ _REVIEWED_CALLBACKS: dict[tuple[str, str], str] = {
         "elspeth.web.doctor._initialize_via_engine",
     ): "Schema initializer or verification errors yield a failed initialization check with sanitized detail.",
     (
+        "src/elspeth/web/execution/service.py",
+        "elspeth.web.execution.service._lease_holds",
+    ): "Reads only what the lease renewal already met in this process; a loss ends the wait for a worker, and the run meets the loss itself.",
+    (
         "src/elspeth/web/sessions/locking.py",
         "elspeth.web.sessions.locking._run_lock_cleanup",
     ): "Lock cleanup failure propagates alone or is attached to the primary error to preserve its priority.",
