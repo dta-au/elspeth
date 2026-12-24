@@ -696,7 +696,14 @@ class TestTransformExecutor:
 
     def test_the_resume_offset_of_a_token_raises_the_attempt_and_the_start_of_its_claim(self) -> None:
         factory = _make_factory()
-        executor = TransformExecutor(factory.execution, _make_span_factory(), _make_step_resolver(), data_flow=factory.data_flow)
+        executor = TransformExecutor(
+            factory.execution,
+            _make_span_factory(),
+            _make_step_resolver(),
+            data_flow=factory.data_flow,
+            check_coordination_latch=None,
+            stop_cause=None,
+        )
         token = replace(_make_token(contract=_make_contract()), resume_attempt_offset=4, resume_checkpoint_id="checkpoint")
 
         transform = _make_transform()

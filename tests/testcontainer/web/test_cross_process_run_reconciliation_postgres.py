@@ -523,7 +523,13 @@ def test_cli_takeover_after_resumable_snapshot_defers_all_web_projection(recover
     "terminal_status,web_status,blob_status,expected_error",
     [
         pytest.param("failed", "failed", "error", "Recovered authoritative failed Landscape run", id="failed-failed-error"),
-        pytest.param("interrupted", "cancelled", "error", None, id="interrupted-cancelled-error"),
+        pytest.param(
+            "interrupted",
+            "cancelled",
+            "pending",
+            "This run was interrupted and then ended, and it cannot be continued here; run it again. No rows were written to the output.",
+            id="abandoned-cancelled-kept",
+        ),
         pytest.param(
             "interrupted_mid_read",
             "cancelled",
@@ -557,7 +563,8 @@ def test_resumable_terminal_projection_preserves_original_landscape_result(
     assert events[0].event_type == web_status
     assert blob.content_hash is None
     assert blob.size_bytes == 0
-    assert not Path(storage_path).exists()
+    # An administrator's end of the run leaves its outputs as they were found.
+    assert Path(storage_path).exists() is (blob_status == "pending")
     with LandscapeDB.from_url(landscape_url, create_tables=False) as db:
         current = RecorderFactory(db).run_lifecycle.get_run(run_id)
     assert current.status == original.status
