@@ -780,7 +780,10 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
   gives no answer for several recovery passes. It logs each failed pass with the
   count, from the fifth on as `periodic_orphan_cleanup_escalating`, and goes on
   when the store is back. A session database that refuses writes, as with a full
-  disk, does not stop a running server either.
+  disk, does not stop a running server either: runs that wait for recovery stay
+  as they are until it takes writes again, and the log says so once
+  (`run_recovery_list_refused`). A server that starts while such runs wait still
+  needs a database that takes writes.
 - Files that a deleted session left behind hold up nothing else. When one such
   leftover is damaged or cannot be removed, the server starts and runs, cleans up
   after the other sessions and logs that one (`session_archive_leftover_kept`).

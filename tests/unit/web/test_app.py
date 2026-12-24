@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import gc
+import sqlite3
 import sys
 import threading
 import time
@@ -100,7 +101,7 @@ from tests.fixtures.identities import ensure_test_identity
 from tests.fixtures.landscape import expire_leader_seat
 from tests.fixtures.process_watchdog import OwnedTestProcessWatchdog
 from tests.helpers.readiness_deadlines import raise_readiness_deadlines
-from tests.helpers.session_store_errors import busy_store, sqlite_engine
+from tests.helpers.session_store_errors import busy_store, refused, sqlite_engine
 from tests.helpers.timeline import Timeline
 from tests.unit.web._sync_asgi_client import SyncASGITestClient as TestClient
 
@@ -3344,6 +3345,7 @@ class TestPeriodicOrphanCleanup:
             pytest.param(OSError(116, "private archive path"), id="stale_handle"),
             pytest.param(ArchiveQuarantineIntegrityError("data directory is missing"), id="folder_absent"),
             pytest.param(AsyncWorkerAdmissionTimeoutError("private: no worker was free"), id="no_worker_free"),
+            pytest.param(refused(sqlite3.SQLITE_FULL, "private: database or disk is full"), id="store_refuses"),
         ],
     )
     async def test_archive_cleanup_that_cannot_look_never_ends_the_task(self, monkeypatch, failure: Exception) -> None:

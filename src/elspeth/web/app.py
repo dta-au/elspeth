@@ -118,6 +118,7 @@ from elspeth.web.coordination.identity_authority import (
     local_identity_retirer,
 )
 from elspeth.web.coordination.library_authority import RepositoryLibraryAuthority
+from elspeth.web.coordination.lifecycle import store_refused
 from elspeth.web.coordination.membership_authority import (
     RepositoryWebInstanceMembershipAuthority,
     web_instance_identity_from_settings,
@@ -560,16 +561,19 @@ async def _periodic_orphan_cleanup(
         try:
             try:
                 await session_service.reconcile_consumed_archives()
-            # The folder could not be listed, or no worker was free. The cleanup
-            # waits, however long that is, and the runs do not wait for it.
-            except (OSError, ArchiveQuarantineError) as cleanup_exc:
+            # The folder could not be listed, no worker was free, or the session
+            # store refused the look at a leftover. The cleanup waits, however
+            # long that is, and the runs do not wait for it.
+            except Exception as cleanup_exc:
+                if not (isinstance(cleanup_exc, (OSError, ArchiveQuarantineError)) or store_refused(cleanup_exc, session_engine)):
+                    raise
                 archive_cleanup_failures += 1
                 slog.error(
                     _failed_pass_event("periodic_archive_cleanup_pending", archive_cleanup_failures),
                     exc_class=type(cleanup_exc).__name__,
                     errno=cleanup_exc.errno if isinstance(cleanup_exc, OSError) else None,
                     consecutive_failures=archive_cleanup_failures,
-                    operator_action="restore the file store if it stays away; each pass tries the cleanup again",
+                    operator_action="restore the file store or the session database if this stays; each pass tries the cleanup again",
                 )
             else:
                 if archive_cleanup_failures:

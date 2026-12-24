@@ -57,7 +57,7 @@ from elspeth.web.coordination.contracts import (
     SessionOperationFenceLost,
     SessionOperationKind,
 )
-from elspeth.web.coordination.lifecycle import SessionOperationLease, store_gave_no_answer
+from elspeth.web.coordination.lifecycle import SessionOperationLease, store_gave_no_answer, store_refused
 from elspeth.web.coordination.quota_authority import RUN_TOKEN_USAGE_PAGE, TokenUsageEntry
 from elspeth.web.coordination.repository import SessionOperationConflictError, SessionOperationRecordDamagedError
 from elspeth.web.execution.accounting import load_run_accounting_from_db
@@ -834,6 +834,10 @@ class RunRecoveryCoordinator:
         self._found_damaged: set[str] = set()
         # How many run rows without a valid id the last pass passed over.
         self._unnamed_rows = 0
+        # What the session store refused the last list of runs with; None once it gave one.
+        self._list_refused_by: str | None = None
+        # Whether a pass of this process had the list of runs: the one at the start has to.
+        self._has_listed = False
 
     async def recover(self, *, early: bool = False) -> frozenset[str]:
         """Visit every recoverable run; a failure at one run is that run's alone.
@@ -843,8 +847,12 @@ class RunRecoveryCoordinator:
         are recovered, and nothing is raised: one run never stops a server or
         its start. The failure is logged as it happens, with the run and the
         failure's type, once for as long as it lasts. Raised is only what
-        belongs to the whole pass, such as a session store that cannot list the
-        runs. Cancellation (a BaseException) still ends the pass at once.
+        belongs to the whole pass, such as a session store that gives no answer
+        when it is asked for the runs. A store that refuses the list, as a full
+        or a read-only one does, ends the pass with nothing decided: every run
+        stays as it is, the refusal is logged once for as long as it lasts, and
+        the next pass asks again. Only the first pass, made at the start,
+        raises it: a server does not start on such a store. Cancellation (a BaseException) still ends the pass at once.
 
         An ``early`` pass, made between two periodic ones, hands a running run
         over for continuation only when this process has not done so since the
@@ -882,7 +890,15 @@ class RunRecoveryCoordinator:
         )
         # Read before the list: a run that a worker leaves open from here on is not forgotten by this pass.
         left_open = self._execution.get_left_open_runs()
-        listed = await self._sessions.list_recoverable_run_records()
+        try:
+            listed = await self._sessions.list_recoverable_run_records()
+        except Exception as refusal:
+            if not self._has_listed or self._session_engine is None or not store_refused(refusal, self._session_engine):
+                raise
+            self._report_refused_list(type(refusal).__name__)
+            return frozenset()
+        self._has_listed = True
+        self._report_refused_list(None)
         candidates = [entry for entry in listed if not isinstance(entry, UnnamedRunRowError)]
         self._report_unnamed_rows(len(listed) - len(candidates))
         self._undecided_now = set()
@@ -923,6 +939,23 @@ class RunRecoveryCoordinator:
         for run_id in self._on_hold.keys() - self._found_on_hold.keys() - self._keeps_logged_state:
             self._log_hold_ended(run_id, self._on_hold.pop(run_id))
         return frozenset(self._undecided_now)
+
+    def _report_refused_list(self, error_type: str | None) -> None:
+        """Say that the store refuses the list of runs, once for each cause, and once that it gives it again."""
+        before, self._list_refused_by = self._list_refused_by, error_type
+        if error_type == before:
+            return
+        if error_type is None:
+            slog.info("run_recovery_list_answered", error_type=before)
+        else:
+            slog.error(
+                "run_recovery_list_refused",
+                error_type=error_type,
+                operator_action=(
+                    "look at the session database: it refuses to list the runs that wait for recovery, as with a full disk; "
+                    "until then no run is recovered, and each recovery pass asks again"
+                ),
+            )
 
     def _report_unnamed_rows(self, rows: int) -> None:
         """Say how many run rows carry no valid id, each time the number changes; never what they hold instead."""

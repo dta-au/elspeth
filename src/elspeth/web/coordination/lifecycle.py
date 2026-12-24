@@ -200,6 +200,16 @@ def store_gave_no_answer(error: BaseException, engine: Engine) -> bool:
     return reason is not None and reason != "statement_timeout"
 
 
+def store_refused(error: BaseException, engine: Engine) -> bool:
+    """Whether the sessions store answered a step of a recovery pass with a refusal, as a full or a read-only one does.
+
+    Such an answer says nothing about the server: the pass leaves what it was
+    about for the next one. An error of this process's own code is no answer
+    of the store, and neither is a store that :func:`store_gave_no_answer`.
+    """
+    return isinstance(error, (SQLAlchemyError, contract_errors.AuditIntegrityError)) and not store_gave_no_answer(error, engine)
+
+
 def _has_required_lifecycle_failure(error: BaseException) -> bool:
     """Retain only nominal integrity/storage/accounting evidence at owned seams."""
     if isinstance(error, BaseExceptionGroup):
@@ -507,8 +517,7 @@ async def release_ended_run_leases(
             left[session_id] = error.error_type
             return True
         # An answer of the store, or the release that changed nothing. Anything else is this process's own fault.
-        # No answer is told by the rule by which the pass itself is tried again.
-        if store_gave_no_answer(error, authority._engine) or not isinstance(error, (SQLAlchemyError, contract_errors.AuditIntegrityError)):
+        if not store_refused(error, authority._engine):
             return False
         left[session_id] = type(error).__name__
         return True
