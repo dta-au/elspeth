@@ -1,5 +1,11 @@
 # Composer MCP process lifecycle
 
+`elspeth-composer` needs the `mcp` and the `webui` extra:
+
+```bash
+uv sync --frozen --extra mcp --extra webui
+```
+
 `elspeth-composer` retains its stdio protocol and `--scratch-dir` / `--data-dir`
 arguments. In its fresh console interpreter, the command executes the dedicated
 standard-library supervisor file, which

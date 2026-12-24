@@ -1327,6 +1327,8 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
   change it.
 - An upload whose file name holds a NUL character is refused with the answer for an invalid file name. It ended as a
   server error.
+- `elspeth-composer` names the extras it needs, `mcp` and `webui`, when one of them is not installed. The guide named
+  `mcp` alone, and the command then ended with an import error.
 
 ### Known limits
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import errno
+import importlib.util
 import json
 import os
 import signal
@@ -17,11 +18,24 @@ import pytest
 from mcp import ClientSession, StdioServerParameters
 from mcp.client import stdio
 
+from elspeth import composer_mcp
 from tests.helpers.composer_stdio_probe import linux_owned_children, probe
 
 ROOT = Path(__file__).resolve().parents[3]
 SUPERVISOR = ROOT / "src/elspeth/composer_mcp/portable_supervisor.py"
 CHILD = ROOT / "tests/helpers/composer_lifecycle_probe.py"
+
+
+@pytest.mark.parametrize("missing", ["mcp", "fastapi"])
+def test_command_names_the_extras_it_needs(monkeypatch: pytest.MonkeyPatch, missing: str) -> None:
+    find_spec = importlib.util.find_spec
+    monkeypatch.setattr(importlib.util, "find_spec", lambda name: None if name == missing else find_spec(name))
+
+    with pytest.raises(SystemExit) as stopped, patch("runpy.run_path") as launched:
+        composer_mcp.main()
+
+    assert "--extra mcp --extra webui" in str(stopped.value.code)
+    launched.assert_not_called()
 
 
 def test_dedicated_supervisor_releases_actual_transport_ends_while_alive(tmp_path: Path) -> None:
