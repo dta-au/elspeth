@@ -38,6 +38,14 @@ if sys.flags.optimize != 0:
         "which silently disables assertion-based test contracts.  Re-run without -O."
     )
 
+# Typer colours its help and error text whenever GITHUB_ACTIONS, FORCE_COLOR or
+# PY_COLORS is set, also when the output is captured. The colour codes split
+# option names and sentences, so a test that looks for a text fails there, and a
+# test that a text is absent passes for the wrong reason. Typer reads this once,
+# at its import, so it is set before anything imports typer. Child processes
+# inherit it. tests/unit/cli/test_cli.py asserts the effect.
+os.environ["_TYPER_FORCE_DISABLE_TERMINAL"] = "1"
+
 # ---------------------------------------------------------------------------
 # DeclarationContract registry population
 # ---------------------------------------------------------------------------

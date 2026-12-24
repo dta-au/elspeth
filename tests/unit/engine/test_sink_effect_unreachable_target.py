@@ -144,6 +144,20 @@ def _moved(folder: Path) -> Iterator[None]:
         aside.rename(folder)
 
 
+def _require_non_root() -> None:
+    """A file mode denies nothing to uid 0, and a container job runs as root.
+
+    Skipping there is truthful only because the `host-runner-unit` job
+    (.github/workflows/ci.yaml) sets ELSPETH_CI_NON_ROOT_REQUIRED and runs
+    this file as the runner user.
+    """
+    if os.geteuid() != 0:
+        return
+    if os.environ.get("ELSPETH_CI_NON_ROOT_REQUIRED"):
+        pytest.fail("a non-root uid is required by ELSPETH_CI_NON_ROOT_REQUIRED but the process runs as root")
+    pytest.skip("running as root: a file mode cannot deny access")
+
+
 @contextmanager
 def _mode(path: Path, mode: int) -> Iterator[None]:
     before = path.stat().st_mode
@@ -430,6 +444,8 @@ def _story(
 def test_a_target_that_could_not_be_asked_is_asked_again(
     setup: RecorderSetup, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, plugin: str, how: str, written: bool
 ) -> None:
+    if how == "no-permission":
+        _require_non_root()
     told = _story(setup, tmp_path, monkeypatch, plugin, how, written=written)
     assert told["during"] != "finished"
     assert told["attempt"] == "response_lost"
@@ -526,6 +542,8 @@ def test_the_error_names_the_output_and_never_the_providers_text(
 @pytest.mark.parametrize("published", [True, False], ids=["written", "not-written"])
 @pytest.mark.parametrize("how", ["folder-gone", "no-permission", "tree-no-permission", "file-no-permission"])
 def test_an_audit_bundle_that_cannot_be_read_gives_no_verdict(tmp_path: Path, how: str, published: bool) -> None:
+    if how.endswith("no-permission"):
+        _require_non_root()
     folder = tmp_path / "exports"
     folder.mkdir()
     plan = bundle._prepare(folder / "audit")

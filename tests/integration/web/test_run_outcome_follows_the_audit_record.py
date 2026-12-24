@@ -78,16 +78,20 @@ def _audit_store_held(run: _HeldRun) -> Iterator[None]:
 def _audit_store_not_openable(run: _HeldRun) -> Iterator[None]:
     """The storage under the audit store is away: a connection made now cannot open it.
 
-    Its folder is closed, not the file: for a file this process has open, SQLite
-    hands a kept descriptor to a new connection, whatever the file's mode is now.
+    Its folder is out of reach, not the file: for a file this process has open,
+    SQLite hands a kept descriptor to a new connection, whatever became of the
+    file. A link that leads to itself stands in for the folder: no process can
+    follow it, also not one of root, to whom a file mode denies nothing.
     """
     folder = _audit_path(run).parent
-    mode = folder.stat().st_mode
-    folder.chmod(0)
+    aside = folder.with_name(f"{folder.name}.aside")
+    folder.rename(aside)
+    folder.symlink_to(folder.name)
     try:
         yield
     finally:
-        folder.chmod(mode)
+        folder.unlink()
+        aside.rename(folder)
 
 
 def _let_the_seat_lapse(run: _HeldRun) -> None:
