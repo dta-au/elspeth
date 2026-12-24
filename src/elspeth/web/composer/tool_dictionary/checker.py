@@ -6,7 +6,7 @@ from dataclasses import dataclass
 
 from elspeth.web.composer.tool_dictionary.eligibility import eligibility_for
 from elspeth.web.composer.tool_dictionary.owners import REGISTRAR_OWNERS, PythonOwnerRef, Registrar
-from elspeth.web.composer.tool_dictionary.records import ClaimRef, InventoryRecord
+from elspeth.web.composer.tool_dictionary.records import ClaimRef, FloorAssessment, InventoryRecord, evaluate_inventory
 from elspeth.web.composer.tool_dictionary.yaml_contracts import Backlog, EntryDocument
 from elspeth.web.composer.tools.declarations import ToolKind
 
@@ -109,8 +109,8 @@ def check_backlog_members(backlog: Backlog, computed_outstanding: frozenset[Clai
         raise BacklogMismatch(frozenset(computed_outstanding - actual), frozenset(actual - computed_outstanding))
 
 
-def check_inventory(snapshot: RegistrarSnapshot, entries: tuple[EntryDocument, ...], backlog: Backlog) -> tuple[InventoryRecord, ...]:
-    """Compare the imported denominator with actual reviewed entry stems and debt members."""
+def inventory_records(snapshot: RegistrarSnapshot, entries: tuple[EntryDocument, ...]) -> tuple[InventoryRecord, ...]:
+    """Compare the imported denominator with the actual reviewed entry stems."""
     for label, family in (
         ("declared", snapshot.declared),
         ("async", snapshot.async_names),
@@ -132,14 +132,10 @@ def check_inventory(snapshot: RegistrarSnapshot, entries: tuple[EntryDocument, .
     for entry in entries:
         if len(entry.claims) != len({claim.id for claim in entry.claims}):
             raise ValueError(f"duplicate claim identity: {entry.namespace.value}")
-    claims = {ClaimRef(entry.namespace, claim.id) for entry in entries for claim in entry.claims}
-    check_backlog_members(backlog, frozenset(claims))
     origins = snapshot.origins()
     records: list[InventoryRecord] = []
     for entry in entries:
         name = entry.namespace.value
-        if not entry.claims:
-            raise ValueError(f"{name} requires a reviewed obligation")
         registrar = origins[name]
         members = eligibility_for(snapshot, name).members
         kind = kinds[name] if registrar is Registrar.DECLARED else None
@@ -147,3 +143,26 @@ def check_inventory(snapshot: RegistrarSnapshot, entries: tuple[EntryDocument, .
             InventoryRecord(entry.namespace, registrar, kind, tuple(ClaimRef(entry.namespace, claim.id) for claim in entry.claims), members)
         )
     return tuple(records)
+
+
+def check_inventory(
+    snapshot: RegistrarSnapshot,
+    entries: tuple[EntryDocument, ...],
+    backlog: Backlog,
+    assessments: tuple[FloorAssessment, ...] = (),
+) -> tuple[InventoryRecord, ...]:
+    """Hold the backlog to exactly the claims the proof still owes. A tool without an assessment owes them all."""
+    records = inventory_records(snapshot, entries)
+    proofs = {assessment.tool: assessment for assessment in assessments}
+    if len(proofs) != len(assessments) or not proofs.keys() <= {record.tool for record in records}:
+        raise ValueError("duplicate or unknown assessment")
+    owed = {
+        claim
+        for record in records
+        for claim in evaluate_inventory(record, proofs[record.tool] if record.tool in proofs else None).outstanding
+    }
+    check_backlog_members(backlog, frozenset(owed))
+    for record in records:
+        if not record.claims:
+            raise ValueError(f"{record.tool.value} requires a reviewed obligation")
+    return records

@@ -24,13 +24,13 @@ from typing import Any, Final, Literal, cast
 
 from jsonschema import Draft202012Validator
 from jsonschema.exceptions import ValidationError
-from pydantic import JsonValue
 from pydantic import ValidationError as PydanticValidationError
 from sqlalchemy import Engine
 
 from elspeth.contracts.composer_audit import SCHEMA_VIOLATION_MAX_LOC_DEPTH, SchemaViolation, SchemaViolationCode, ToolArgumentErrorCategory
 from elspeth.contracts.composer_effect_receipts import ComposerToolCall, ProposalAcceptance
 from elspeth.contracts.composer_paths import McpConfiguredRootAuthority
+from elspeth.contracts.composer_provider_request import FrozenToolDefinition, ToolDefinition
 from elspeth.contracts.errors import FrameworkBugError
 from elspeth.contracts.freeze import deep_freeze, deep_thaw
 from elspeth.contracts.secrets import WebSecretResolver
@@ -38,6 +38,7 @@ from elspeth.contracts.session_operation import SessionOperationContext
 from elspeth.web.catalog.policy_view import PolicyCatalogView
 from elspeth.web.composer.inline_prompt_limit import inline_prompt_refusal_message, new_long_inline_prompt
 from elspeth.web.composer.protocol import REQUEST_INTERPRETATION_REVIEW_KIND_VALUES, ToolArgumentError
+from elspeth.web.composer.received_arguments import DispatchableArguments, ReceivedToolArguments, ReviewedPipelineArguments
 from elspeth.web.composer.state import (
     CompositionState,
     ValidationSummary,
@@ -70,7 +71,7 @@ from elspeth.web.composer.tools._registry import (
     ASYNC_TOOL_EFFECTS,
     should_augment_with_plugin_schemas,
 )
-from elspeth.web.composer.tools.binding import BoundToolCall, ReceivedToolArguments
+from elspeth.web.composer.tools.binding import BoundToolCall
 from elspeth.web.composer.tools.declarations import EffectDomain, ToolDeclaration, ToolEffects
 from elspeth.web.composer.tools.discovery import _SESSION_AWARE_TOOL_NAMES
 from elspeth.web.composer.tools.generation import build_validation_guidance
@@ -110,7 +111,7 @@ __all__ = [
 # ---------------------------------------------------------------------------
 
 
-def _validate_and_freeze_tool_definition(defn: dict[str, Any]) -> Mapping[str, Any]:
+def _validate_and_freeze_tool_definition(defn: ToolDefinition) -> FrozenToolDefinition:
     """Meta-validate ``defn["parameters"]`` against JSON Schema Draft 2020-12, then deep-freeze.
 
     Declared tools meta-validate their ``json_schema`` inside
@@ -130,11 +131,10 @@ def _validate_and_freeze_tool_definition(defn: dict[str, Any]) -> Mapping[str, A
     arrays the deep-freeze produces.
     """
     Draft202012Validator.check_schema(defn["parameters"])
-    frozen: Mapping[str, Any] = deep_freeze(defn)
-    return frozen
+    return FrozenToolDefinition(**defn)
 
 
-_REQUEST_ADVISOR_HINT_DEFINITION: Final[Mapping[str, Any]] = _validate_and_freeze_tool_definition(
+_REQUEST_ADVISOR_HINT_DEFINITION: Final = _validate_and_freeze_tool_definition(
     {
         "name": "request_advisor_hint",
         "description": (
@@ -217,7 +217,7 @@ _REQUEST_ADVISOR_HINT_DEFINITION: Final[Mapping[str, Any]] = _validate_and_freez
 # The description below is normative documentation for the LLM (mirrored
 # in the composer skill markdown) and is reviewed by the audit panel as
 # part of the request_interpretation_review event row's provenance.
-_REQUEST_INTERPRETATION_REVIEW_DEFINITION: Final[Mapping[str, Any]] = _validate_and_freeze_tool_definition(
+_REQUEST_INTERPRETATION_REVIEW_DEFINITION: Final = _validate_and_freeze_tool_definition(
     {
         "name": "request_interpretation_review",
         "description": (
@@ -311,7 +311,7 @@ _REQUEST_INTERPRETATION_REVIEW_DEFINITION: Final[Mapping[str, Any]] = _validate_
 )
 
 
-def get_tool_definitions() -> list[dict[str, Any]]:
+def get_tool_definitions() -> list[ToolDefinition]:
     """Return JSON Schema tool definitions for the LLM.
 
     ``request_advisor_hint`` is always part of the LLM-visible list —
@@ -332,19 +332,19 @@ def get_tool_definitions() -> list[dict[str, Any]]:
     ``--check``, which regenerates the block from the same declaration
     registry (plus the two inline carve-outs) and fails on any difference.
     """
-    # Every entry on every call is freshly ``deep_thaw``ed from the deeply
+    # Every entry on every call is freshly thawed from the deeply
     # immutable module-level registry. This guarantees mutually-isolated
     # mutable copies — a caller modifying ``result[0]["parameters"]["required"]``
     # cannot taint the registry's source-of-truth, nor a subsequent call's
     # output (Python-engineer H1 review finding, 2026-05-23). The cost is
     # one deep-walk per emission; ``get_tool_definitions`` is called once per
     # compose turn, so the cost is negligible against correctness.
-    declared = [deep_thaw(defn) for name, defn in _TOOL_DEFS_BY_NAME.items() if name != "wire_secret_ref"]
+    declared = [defn.thawed() for name, defn in _TOOL_DEFS_BY_NAME.items() if name != "wire_secret_ref"]
     return [
         *declared,
-        deep_thaw(_REQUEST_ADVISOR_HINT_DEFINITION),
-        deep_thaw(_REQUEST_INTERPRETATION_REVIEW_DEFINITION),
-        deep_thaw(_TOOL_DEFS_BY_NAME["wire_secret_ref"]),
+        _REQUEST_ADVISOR_HINT_DEFINITION.thawed(),
+        _REQUEST_INTERPRETATION_REVIEW_DEFINITION.thawed(),
+        _TOOL_DEFS_BY_NAME["wire_secret_ref"].thawed(),
     ]
 
 
@@ -855,24 +855,24 @@ class PreparedDiscovery:
 
 
 def prepare_cacheable_discovery(
-    tool_name: str, arguments: dict[str, JsonValue], state: CompositionState, catalog: PolicyCatalogView, admission: AdmissionCapture
+    tool_name: str, arguments: ReceivedToolArguments, state: CompositionState, catalog: PolicyCatalogView, admission: AdmissionCapture
 ) -> PreparedDiscovery:
     """Run the schema, credential and model checks even for a cache hit."""
     decl = _lookup_tool_declaration(tool_name, discovery_only=True)
     if decl is None or not decl.cacheable:
         raise FrameworkBugError("Only declared cacheable discovery can be prepared")
-    require_no_credential_material_for_tool(tool_name, arguments, surface="composer_tool_arguments", credential_state=state)
-    require_schema_valid_arguments(tool_name, arguments)
+    plain = arguments.to_wire()
+    require_no_credential_material_for_tool(tool_name, plain, surface="composer_tool_arguments", credential_state=state)
+    require_schema_valid_arguments(tool_name, plain)
     context = ToolContext(catalog=catalog, plugin_snapshot=catalog.snapshot)
-    received = ReceivedToolArguments(arguments)
-    bound = decl.binding.admit(tool_name, received, state, context, default_effects=decl.default_effects())
+    bound = decl.binding.admit(tool_name, arguments, state, context, default_effects=decl.default_effects())
     admission.record(bound, state, context.plugin_snapshot)
-    return PreparedDiscovery(bound, received, state, catalog, admission)
+    return PreparedDiscovery(bound, arguments, state, catalog, admission)
 
 
 def execute_tool(
     tool_name: str,
-    arguments: dict[str, Any],
+    arguments: DispatchableArguments,
     state: CompositionState,
     catalog: PolicyCatalogView,
     *,
@@ -906,7 +906,6 @@ def execute_tool(
     require_explicit_file_sink_policy: bool = False,
     mcp_root_authority: McpConfiguredRootAuthority | None = None,
     raise_schema_argument_errors: bool = False,
-    _interpretation_requirements_are_internal: bool = False,
     admission: AdmissionCapture,
     prepared_discovery: PreparedDiscovery | None = None,
 ) -> ToolResult:
@@ -929,6 +928,9 @@ def execute_tool(
     ``state.validate()``).
 
     Args:
+        arguments: The arguments to admit. Their type decides how the review
+            rows of a ``set_pipeline`` draft are read: as authored input, or
+            as the server's own when they are ``ReviewedPipelineArguments``.
         data_dir: Base data directory for S2 path allowlist enforcement.
             When provided, source options containing ``path`` or ``file``
             keys are restricted to ``{data_dir}/blobs/``.
@@ -991,11 +993,13 @@ def execute_tool(
             on runnable candidates independently of path authority.
         raise_schema_argument_errors: Raise a typed refusal even when
             validate_arguments is set. Direct calls raise by default.
-        _interpretation_requirements_are_internal: Private server-owned
-            proposal revalidation seam. It is not a declared tool argument
-            and must remain false for public LLM/MCP dispatch.
     """
-    require_no_credential_material_for_tool(tool_name, arguments, surface="composer_tool_arguments", credential_state=state)
+    reviewed = type(arguments) is ReviewedPipelineArguments
+    if reviewed and tool_name != "set_pipeline":
+        raise FrameworkBugError("Reviewed pipeline arguments can only be dispatched to set_pipeline")
+    # The checks below read exact JSON containers, so they get one plain copy.
+    plain = arguments.to_wire()
+    require_no_credential_material_for_tool(tool_name, plain, surface="composer_tool_arguments", credential_state=state)
     if catalog.snapshot is not plugin_snapshot:
         raise ValueError("plugin_snapshot_catalog_mismatch")
 
@@ -1008,7 +1012,7 @@ def execute_tool(
 
         argument_error = _validate_tool_arguments(
             tool_name,
-            arguments,
+            plain,
             state,
             raise_on_error=raise_schema_argument_errors or not validate_arguments,
         )
@@ -1064,10 +1068,10 @@ def execute_tool(
             tool_arguments_hash=tool_arguments_hash,
             reviewed_source_authority=reviewed_source_authority,
             effect_origin=effect_origin if type(effect_origin) is ProposalAcceptance else None,
-            _interpretation_requirements_are_internal=_interpretation_requirements_are_internal,
+            _interpretation_requirements_are_internal=reviewed,
         )
 
-        received = ReceivedToolArguments(arguments)
+        received = arguments if isinstance(arguments, ReceivedToolArguments) else ReceivedToolArguments(arguments.value)
         if prepared_discovery is None:
             bound = decl.binding.admit(tool_name, received, state, context, default_effects=decl.default_effects())
             admission.record(bound, state, context.plugin_snapshot, baseline=context.baseline, baseline_kind=context.baseline_kind)
@@ -1122,7 +1126,7 @@ def execute_tool(
 
 def execute_discovery_tool_with_context(
     tool_name: str,
-    arguments: Mapping[str, Any],
+    arguments: ReceivedToolArguments,
     state: CompositionState,
     context: ToolContext,
     *,
@@ -1145,7 +1149,7 @@ def execute_discovery_tool_with_context(
             actual_type="mutation_or_unknown",
             code=ToolArgumentErrorCategory.DISCOVERY_ONLY.value,
         )
-    argument_error = _validate_tool_arguments(tool_name, arguments, state, raise_on_error=True)
+    argument_error = _validate_tool_arguments(tool_name, arguments.to_wire(), state, raise_on_error=True)
     assert argument_error is None
     if _requires_secret_context(tool_name) and (context.secret_service is None or context.user_id is None):
         admission.refuse()
@@ -1159,13 +1163,7 @@ def execute_discovery_tool_with_context(
             context.catalog,
         )
     prior_validation = context.current_validation or context.catalog.validate_composition_state(state).validation
-    # The closed-root schema admits dicts (including subclasses), not arbitrary mappings.
-    match arguments:
-        case dict() as raw:
-            received = ReceivedToolArguments(raw)
-        case _:
-            raise AssertionError("Discovery argument schema admitted a non-dict object.")
-    bound = decl.binding.admit(tool_name, received, state, context, default_effects=decl.default_effects())
+    bound = decl.binding.admit(tool_name, arguments, state, context, default_effects=decl.default_effects())
     admission.record(bound, state, context.plugin_snapshot, baseline=context.baseline, baseline_kind=context.baseline_kind)
     result = bound.run(state, context)
     return finalize_tool_result(

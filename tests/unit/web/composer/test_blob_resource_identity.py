@@ -8,8 +8,8 @@ import pytest
 from sqlalchemy import select
 
 from elspeth.web.blobs.service import content_hash
+from elspeth.web.composer.received_arguments import ReceivedToolArguments
 from elspeth.web.composer.state import SourceSpec
-from elspeth.web.composer.tools.binding import ReceivedToolArguments
 from elspeth.web.composer.tools.blobs import admit_blob_mutation
 from elspeth.web.sessions.models import blobs_table, sessions_table
 from tests.fixtures.resource_identity import BLOB_UUID, UUID_SPELLINGS, uuid_spelling

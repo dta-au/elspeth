@@ -97,7 +97,7 @@ async def _compose(
             updated_state=updated,
             validation=ValidationSummary(is_valid=True, errors=(), warnings=(), suggestions=(), semantic_contracts=()),
             affected_nodes=(),
-            data=None if tool_data is None else tool_data[arguments["patch"]["name"]],
+            data=None if tool_data is None else tool_data[arguments.value["patch"]["name"]],
         )
 
     with (
@@ -661,7 +661,7 @@ async def test_control_inline_worst_case_a_turn_carrying_a_32_query_500_kb_llm_s
         budget = call.context_budget
         assert budget is not None
         assert budget.request_wire_bytes == _wire_bytes(request)
-        assert 760_000 <= budget.request_wire_bytes <= 802_776
+        assert 760_000 <= budget.request_wire_bytes <= 802_861
         assert budget.request_wire_bytes <= service._context_budget_policy.max_request_bytes
         assert budget.max_prompt_tokens == _SETTING
         assert budget.estimated_tokens_after > _SETTING

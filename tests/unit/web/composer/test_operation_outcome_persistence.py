@@ -35,6 +35,7 @@ from elspeth.web.composer._compose_loop_carriers import (
 from elspeth.web.composer.advisor_transcript import AdvisorTranscriptHistory, AdvisorTranscriptOwner
 from elspeth.web.composer.audit import BufferingRecorder, dispatch_with_audit, finish_advisor_disposition, finish_arg_error, finish_success
 from elspeth.web.composer.audit_storage import private_tool_invocation_draft, redacted_tool_invocation_content_and_envelope
+from elspeth.web.composer.call_arguments import CustodySafeArguments
 from elspeth.web.composer.context_budget import CONTEXT_BUDGET_TOOL_RESULT_STUB
 from elspeth.web.composer.diagnostic_evidence import ComposerDiagnosticEvidence, build_private_tool_evidence
 from elspeth.web.composer.hint_projection import project_hatch_transcript
@@ -548,7 +549,7 @@ async def test_turn_writer_refuses_a_selected_result_without_its_variant(
                     sessions_service=service,
                     redaction_telemetry=NoopRedactionTelemetry(),
                     tool_outcomes=(_ToolOutcome(call, result, None, None, None, 1, 1),),
-                    decoded_args_by_call_id={call.id: {}},
+                    decoded_args_by_call_id={call.id: CustodySafeArguments.of_call(call.function.name, {})},
                     private_authorings=(authoring,),
                     private_invocations=(invocation,),
                     assistant_message=_AdmittedAssistantMessage("Checking the catalogue."),
@@ -603,7 +604,7 @@ async def test_turn_writer_refuses_a_failed_outcome_with_a_changed_revision(tmp_
                 sessions_service=service,
                 redaction_telemetry=NoopRedactionTelemetry(),
                 tool_outcomes=(_ToolOutcome(call, result, None, None, None, 1, 2),),
-                decoded_args_by_call_id={call.id: {"node_id": "missing"}},
+                decoded_args_by_call_id={call.id: CustodySafeArguments.of_call(call.function.name, {"node_id": "missing"})},
                 private_authorings=(authoring,),
                 private_invocations=(invocation,),
                 assistant_message=_AdmittedAssistantMessage("Checking the draft."),

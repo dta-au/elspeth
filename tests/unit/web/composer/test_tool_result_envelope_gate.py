@@ -2634,9 +2634,11 @@ def is_taught(shipped: ShippedKey, blocks: list[TeachingBlock] | None = None) ->
         return True
     # The echo and the state read restate the authoring payload the model itself wrote via
     # set_pipeline, so its property names are taught by the argument schema. No other surface
-    # gets this: ``id`` on a blob list is not the node ``id`` the model authored.
+    # gets this: ``id`` on a blob list is not the node ``id`` the model authored. ``data.source``
+    # is the one record of a state read outside a list or map that only the exact set_pipeline
+    # arguments carry; the ``source`` row of the canonical field table names the same keys.
     restates_authoring = shipped.surface == "echo" or (shipped.surface == "tool-data" and shipped.tool == "get_pipeline_state")
-    if restates_authoring and "[]" in shipped.key:
+    if restates_authoring and ("[]" in shipped.key or shipped.key.startswith("data.source.")):
         return leaf_of(shipped.key) in _authoring_vocabulary()
     return False
 
@@ -2725,6 +2727,12 @@ def test_full_state_census_rejects_an_unhandled_mapped_source_child(monkeypatch:
     # enters the live census via the full-state TypedDict's map value.
     monkeypatch.setitem(common._DiagnosticSourceStatePayload.__annotations__, "unhandled_nested_probe", object)
     with pytest.raises(AssertionError, match=r"tool-data get_pipeline_state data\.sources\[\]\.unhandled_nested_probe"):
+        test_every_shipped_envelope_key_is_taught_or_fenced()
+
+
+def test_state_read_census_rejects_an_unhandled_child_of_the_single_source(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setitem(common._SetPipelineSourcePayload.__annotations__, "unhandled_nested_probe", object)
+    with pytest.raises(AssertionError, match=r"tool-data get_pipeline_state data\.source\.unhandled_nested_probe"):
         test_every_shipped_envelope_key_is_taught_or_fenced()
 
 

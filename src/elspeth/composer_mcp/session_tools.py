@@ -1,20 +1,16 @@
 """Session tool declarations shared by Composer and its MCP transport."""
 
 from collections.abc import Mapping
+from dataclasses import dataclass
 from types import MappingProxyType
-from typing import Final, TypedDict
+from typing import Final
 
-from pydantic import BaseModel, ConfigDict, JsonValue
+from pydantic import BaseModel, ConfigDict
 
-
-class _SessionToolDefinition(TypedDict):
-    name: str
-    description: str
-    parameters: dict[str, JsonValue]
-
+from elspeth.contracts.composer_provider_request import ToolDefinition
 
 # Session tool definitions (added on top of filtered composer tools).
-SESSION_TOOL_DEFS: tuple[_SessionToolDefinition, ...] = (
+SESSION_TOOL_DEFS: tuple[ToolDefinition, ...] = (
     {
         "name": "new_session",
         "description": "Create a new empty composition session. Returns session_id.",
@@ -88,6 +84,26 @@ SESSION_TOOL_DEFS: tuple[_SessionToolDefinition, ...] = (
 )
 
 SESSION_TOOL_NAMES: frozenset[str] = frozenset(d["name"] for d in SESSION_TOOL_DEFS)
+
+
+@dataclass(frozen=True, slots=True)
+class SessionToolEffect:
+    """What a successful call can change: the sessions on disk, and the draft that the server works on."""
+
+    saved_sessions: bool
+    draft: bool
+
+
+SESSION_TOOL_EFFECTS: Final[Mapping[str, SessionToolEffect]] = MappingProxyType(
+    {
+        "new_session": SessionToolEffect(saved_sessions=True, draft=True),
+        "save_session": SessionToolEffect(saved_sessions=True, draft=False),
+        "load_session": SessionToolEffect(saved_sessions=False, draft=True),
+        "list_sessions": SessionToolEffect(saved_sessions=False, draft=False),
+        "delete_session": SessionToolEffect(saved_sessions=True, draft=False),
+        "generate_yaml": SessionToolEffect(saved_sessions=False, draft=False),
+    }
+)
 
 
 class _SessionToolArguments(BaseModel):

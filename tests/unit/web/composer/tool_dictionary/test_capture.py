@@ -8,6 +8,7 @@ from pathlib import Path
 
 import pytest
 from scripts.cicd.check_composer_tool_dictionary import main
+from scripts.cicd.composer_tool_page import PAGE_PATH
 
 from elspeth.web.composer.tool_dictionary.owners import ToolId
 from elspeth.web.composer.tool_dictionary.records import ObservationRef
@@ -43,9 +44,19 @@ def test_dictionary_command_checks_the_index_and_approved_cases(
     shutil.copyfile(root / config / "composer-tool-contract-backlog.yaml", repo / config / "composer-tool-contract-backlog.yaml")
     if (root / WITNESS_ROOT).exists():
         shutil.copytree(root / WITNESS_ROOT, repo / WITNESS_ROOT)
+    public = repo / PAGE_PATH
+    public.parent.mkdir(parents=True)
+    shutil.copyfile(root / PAGE_PATH, public)
     monkeypatch.setattr(sys, "path", sys.path.copy())
     args = ["--root", str(repo), "--dictionary-base", base]
     assert main(args) == 0
+    capsys.readouterr()
+    reviewed = public.read_text(encoding="utf-8")
+    public.write_text(reviewed.replace("| `set_metadata` |", "| `set_metadata_old` |"), encoding="utf-8")
+    assert main(args) == 1
+    assert "differs from the live tools" in capsys.readouterr().err
+    assert main([*args, "--write-page"]) == 0
+    assert public.read_text(encoding="utf-8") == reviewed
     candidate = write_candidate(repo, _TOOL, _CASE, _RAW)
     _git(repo, "add", "-f", "--", str(candidate))
     assert main(args) == 1

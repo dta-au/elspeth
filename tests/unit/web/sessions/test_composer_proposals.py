@@ -33,7 +33,6 @@ from elspeth.web.composer.pipeline_proposal import (
     composition_content_hash,
     owned_composition_state_authority,
     owned_composition_state_review_arguments,
-    pipeline_draft_hash,
 )
 from elspeth.web.composer.redaction import redact_tool_call_arguments
 from elspeth.web.composer.redaction_telemetry import NoopRedactionTelemetry
@@ -907,9 +906,8 @@ async def test_authoritative_pipeline_reload_admits_only_current_owned_state_sha
             row["tool_arguments_hash"] = composer_authority_hash(stored)
             event["payload"].update(
                 private_arguments_hash=_pipeline_private_arguments_hash(stored),
-                draft_hash=pipeline_draft_hash(
-                    pipeline=stored, base=plan.proposal.base, repair_count=plan.proposal.repair_count, skill_hash=plan.proposal.skill_hash
-                ),
+                # The valid draft hash of this exact stored shape, so only its shape can be refused.
+                draft_hash="99b00ef3732fdb08d9afc170c4dfb1a9afeac7724bd302a09042b08b1e7aecb3",
                 provenance_hash=_pipeline_provenance_hash(
                     user_message_id=donor.user_message_id,
                     composer_model_identifier=donor.composer_model_identifier,

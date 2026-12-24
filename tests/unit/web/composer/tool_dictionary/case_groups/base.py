@@ -1,0 +1,28 @@
+"""The shape of one group of like tools, and the variant sets its cases run on."""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+from dataclasses import dataclass, field
+
+PYTHON = ("direct.default", "direct.schema-raising", "direct.schema-returning", "discovery")
+WEB = ("web.none", "web.openai_strict")
+PLANNER = ("planner.none", "planner.openai_strict")
+COMMON = (*PYTHON, *WEB, "mcp")
+FULL = (*PYTHON, *WEB, *PLANNER, "mcp")
+
+type CaseKey = tuple[str, str]
+
+
+@dataclass(frozen=True, slots=True)
+class CaseGroup:
+    """Tools, the raw arguments of their cases, and the variants each case runs on."""
+
+    tools: tuple[str, ...]
+    inputs: Mapping[CaseKey, str] = field(default_factory=dict)
+    variants: Mapping[CaseKey, tuple[str, ...]] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        foreign = {tool for tool, _ in (*self.inputs, *self.variants)} - set(self.tools)
+        if foreign or len(self.tools) != len(set(self.tools)):
+            raise ValueError(f"case for a tool outside its group: {sorted(foreign)}")

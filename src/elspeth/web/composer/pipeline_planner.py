@@ -66,9 +66,11 @@ from elspeth.contracts.composer_planner_audit import (
     ComposerPlannerInformationClass,
 )
 from elspeth.contracts.composer_progress import ComposerProgressSink, ProviderSizeReason
+from elspeth.contracts.composer_provider_request import FunctionTool
 from elspeth.contracts.composer_result_origin import ToolResultOrigin, ToolResultVariant
+from elspeth.contracts.composer_state import CompositionStatePayload
 from elspeth.contracts.errors import AuditIntegrityError, FrameworkBugError
-from elspeth.contracts.freeze import deep_thaw, freeze_fields
+from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.hashing import canonical_json as _primitive_canonical_json
 from elspeth.contracts.hashing import canonical_json_loads
 from elspeth.contracts.http_header_values import InvalidHTTPHeaderValue
@@ -105,6 +107,7 @@ from elspeth.web.composer.audit import (
 )
 from elspeth.web.composer.authority_hashing import project_composer_authority_payload
 from elspeth.web.composer.bounded_json import JsonBoundaryError, bounded_tool_arguments, require_bounded_text
+from elspeth.web.composer.call_arguments import CustodySafeArguments, InvalidCallArguments, RefusedCallArguments, RefusedWireArguments
 from elspeth.web.composer.capability_skill import (
     PLANNER_DISCOVERY_TOOL_NAMES,
     PLANNER_RECOVERY_TOOL_NAMES,
@@ -212,6 +215,7 @@ from elspeth.web.composer.provider_quota import (
 )
 from elspeth.web.composer.provider_retry import retry_delay_seconds
 from elspeth.web.composer.reasoning import ReasoningEffort, apply_reasoning_kwargs
+from elspeth.web.composer.received_arguments import ReceivedToolArguments, ReviewedPipelineArguments
 from elspeth.web.composer.recovery_controls import parse_recovery_tool_call, recovery_context_message, recovery_tool_definitions
 from elspeth.web.composer.redaction import SetPipelineArgumentsModel, safe_arg_error_class
 from elspeth.web.composer.required_controls import RequiredControlRefusal
@@ -231,8 +235,8 @@ from elspeth.web.composer.state import (
     route_destination_facts,
 )
 from elspeth.web.composer.tool_admission import AdmissionCapture, admit_intercepted
-from elspeth.web.composer.tool_error_payloads import INVALID_TOOL_ARGUMENTS_REDACTION_STATUS, argument_refusal_body
-from elspeth.web.composer.tool_offer import TOOL_NOT_OFFERED_CODE, ToolOffer, refused_call_arguments
+from elspeth.web.composer.tool_error_payloads import argument_refusal_body
+from elspeth.web.composer.tool_offer import TOOL_NOT_OFFERED_CODE, ToolOffer
 from elspeth.web.composer.tools._common import (
     _FULL_STATE_COMPONENT_ALIAS_SET,
     COMPONENTS_WITHHELD_KEY,
@@ -435,7 +439,7 @@ class PlannerDiscoveryPolicy:
         # get_plugin_schema read (the list_transforms index does not carry it),
         # so the gap is the exact key that read produces.
         detail_gaps = frozenset(_CATALOG_DETAIL_INFORMATION_BY_TOOL[tool] for tool in required_catalog_detail_tools) | frozenset(
-            _tool_information_keys("get_plugin_schema", {"plugin_type": "transform", "name": name})[0]
+            _tool_information_keys("get_plugin_schema", ReceivedToolArguments({"plugin_type": "transform", "name": name}))[0]
             for name in required_transform_schema_reads
         )
         manifest = PlannerInformationManifest(
@@ -470,7 +474,10 @@ class PlannerDiscoveryPolicy:
         )
 
 
-def _tool_information_keys(name: str, arguments: Mapping[str, Any], *, state: CompositionState | None = None) -> tuple[str, ...]:
+def _tool_information_keys(
+    name: str, call_arguments: ReceivedToolArguments | AdmittedArguments, *, state: CompositionState | None = None
+) -> tuple[str, ...]:
+    arguments = call_arguments.value if isinstance(call_arguments, ReceivedToolArguments) else call_arguments.values
     if name == "get_pipeline_state":
         if "field_path" in arguments and arguments["field_path"] is not None:
             return ("pipeline.field:" + canonical_json(dict(arguments)),)
@@ -523,7 +530,10 @@ def _tool_information_keys(name: str, arguments: Mapping[str, Any], *, state: Co
     if name == "list_composer_blobs":
         return ("blob.index.composer",)
     if name in _BLOB_SELECTOR_TOOLS:
-        blob_id = canonical_resource_uuid(arguments["blob_id"])
+        selector = arguments["blob_id"]
+        if type(selector) is not str:
+            return ()
+        blob_id = canonical_resource_uuid(selector)
         if blob_id is None:
             return ()
         if name == "get_blob_metadata":
@@ -558,7 +568,7 @@ def planner_discovery_information_keys(call: _ParsedToolCall, *, state: Composit
     """Classify an attempted request for telemetry, without binding or granting credit."""
     if call.wire_error is not None:
         return ()
-    if call.name in _BLOB_SELECTOR_TOOLS and _schema_errors(call.name, deep_thaw(call.arguments)):
+    if call.name in _BLOB_SELECTOR_TOOLS and _schema_errors(call.name, call.arguments.to_wire()):
         return ()
     try:
         return _tool_information_keys(call.name, call.arguments, state=state)
@@ -575,7 +585,7 @@ def _rejected_argument_retry_hash(call: _ParsedToolCall) -> str:
     would count a changed request as an identical failure. The bounded
     JSON parser already admitted this object, including large integers.
     """
-    text = json.dumps(deep_thaw(call.arguments), sort_keys=True, separators=(",", ":"))
+    text = json.dumps(call.arguments.to_wire(), sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(b"rejected-arguments\0" + text.encode("ascii")).hexdigest()
 
 
@@ -654,7 +664,7 @@ def _resolved_discovery_information_keys(name: str, arguments: AdmittedArguments
     """
     if not discovery.result.success:
         return ()
-    keys = _tool_information_keys(name, arguments.values, state=discovery.result.updated_state)
+    keys = _tool_information_keys(name, arguments, state=discovery.result.updated_state)
     if name == "get_pipeline_state":
         if not isinstance(discovery.response, AdmittedPipelineStateResponse):
             raise AuditIntegrityError("planner received an invalid pipeline inspection response")
@@ -1711,7 +1721,7 @@ class _ParsedToolCall:
     call_id: str
     name: str
     raw_arguments: str
-    arguments: Mapping[str, Any]
+    arguments: ReceivedToolArguments
     # Wire facts (S1): ``strict_sent`` mirrors the ``strict`` key sent for
     # this tool on this call (``None`` when no key was sent, D16);
     # ``wire_conformant`` is whether the raw arguments validated against the
@@ -1727,7 +1737,6 @@ class _ParsedToolCall:
         for fact_name, fact in (("strict_sent", self.strict_sent), ("wire_conformant", self.wire_conformant)):
             if fact is not None and type(fact) is not bool:
                 raise TypeError(f"{fact_name} must be an exact bool or None")
-        freeze_fields(self, "arguments")
 
 
 @dataclass(frozen=True, slots=True)
@@ -1768,14 +1777,14 @@ class _PlannerTerminalPayload(BaseModel):
 def planner_terminal_tool_definition(
     *,
     dialect: ToolContractDialect,
-) -> dict[str, Any]:
+) -> FunctionTool:
     """Return the canonical full-document terminal, stamped for ``dialect``.
 
     The terminal is never strict-capable in S1: ``openai_strict`` adds an
     explicit ``strict: false`` and ``none`` keeps today's bytes. The
     ``parameters`` are the same on both dialects.
     """
-    definition = {
+    definition: FunctionTool = {
         "type": "function",
         "function": {
             "name": _TERMINAL_TOOL_NAME,
@@ -1797,7 +1806,7 @@ def build_planner_request_kwargs(
     *,
     model: str,
     messages: Sequence[Mapping[str, Any]],
-    tools: Sequence[Mapping[str, Any]],
+    tools: Sequence[FunctionTool],
     max_completion_tokens: int,
     temperature: float | None,
     seed: int | None,
@@ -1839,7 +1848,7 @@ def planner_tool_definitions(
     policy: PlannerDiscoveryPolicy | None = None,
     *,
     dialect: ToolContractDialect,
-) -> list[dict[str, Any]]:
+) -> list[FunctionTool]:
     """Return ordered discovery, recovery controls and proposal, stamped for ``dialect``.
 
     The discovery entries are the loop's own wire entries for ``dialect``
@@ -1860,7 +1869,7 @@ def planner_tool_definitions(
     return tools
 
 
-def _assert_tools_stamped_for(tools: Sequence[Mapping[str, Any]], dialect: ToolContractDialect) -> None:
+def _assert_tools_stamped_for(tools: Sequence[FunctionTool], dialect: ToolContractDialect) -> None:
     """Raise unless every tool carries an exact-bool ``strict`` exactly when ``dialect`` is ``openai_strict``."""
     stamped = dialect == ToolContractDialect.OPENAI_STRICT
     for tool in tools:
@@ -2080,7 +2089,7 @@ def _parse_response_tool_calls(
                 call_id,
                 name,
                 cast(str, raw_arguments),
-                arguments,
+                ReceivedToolArguments(arguments),
                 strict_sent=strict_sent,
                 wire_conformant=wire_conformant,
                 wire_error=wire_error,
@@ -2198,7 +2207,7 @@ def _parse_planner_recovery_control(calls: tuple[_ParsedToolCall, ...]) -> tuple
             "recovery control must be the only tool call", _recovery_control_not_alone_notice(recovery_call.name)
         )
     try:
-        recovery_intent = parse_recovery_tool_call(recovery_call.name, deep_thaw(recovery_call.arguments), recovery_call.call_id)
+        recovery_intent = parse_recovery_tool_call(recovery_call.name, recovery_call.arguments.to_wire(), recovery_call.call_id)
     except ValueError as exc:
         refusal = _unusable_response_error("recovery control arguments are malformed", _malformed_response_notice())
         refusal.__cause__ = exc
@@ -2245,9 +2254,7 @@ def _assistant_tool_calls_message(
                 ToolCallRecord(
                     id=call.call_id,
                     name=call.name,
-                    arguments=canonical_json(
-                        {"_redaction_status": INVALID_TOOL_ARGUMENTS_REDACTION_STATUS, "error_class": "ToolArgumentError"}
-                    )
+                    arguments=canonical_json(InvalidCallArguments(error_class="ToolArgumentError").to_wire())
                     if call.wire_error is not None
                     else call.raw_arguments,
                 )
@@ -3059,7 +3066,7 @@ def _attach_planner_evidence(
 
 async def _build_valid_pipeline_plan(
     *,
-    pipeline: Mapping[str, Any],
+    pipeline: ReceivedToolArguments,
     candidate_finalizer: PipelineCandidateFinalizer,
     current_state: CompositionState,
     base: ProposalBase,
@@ -3082,14 +3089,15 @@ async def _build_valid_pipeline_plan(
     # Validate the exact provider-authored payload before adding server-owned
     # interpretation identity/status. Otherwise a forged canonical-looking row
     # would be indistinguishable from the trusted canonicalizer's output.
+    authored = pipeline.to_wire()
     candidate_context = replace(
         terminal_context,
-        tool_arguments_hash=stable_hash({"pipeline": project_composer_authority_payload(pipeline)}),
+        tool_arguments_hash=stable_hash({"pipeline": project_composer_authority_payload(authored)}),
     )
     try:
         candidate = await run_sync(
             build_set_pipeline_candidate,
-            pipeline,
+            authored,
             current_state,
             candidate_context,
         )
@@ -3113,15 +3121,18 @@ async def _build_valid_pipeline_plan(
 
     # Seal and hash the canonical server-owned representation only after the
     # raw authoring boundary accepted the compact review shells.
-    pipeline = canonicalize_authored_node_review_requirements(pipeline, current_state=current_state)
+    reviewed = ReviewedPipelineArguments.of_accepted_candidate(
+        canonicalize_authored_node_review_requirements(pipeline, current_state=current_state), candidate
+    )
+    canonical = reviewed.to_wire()
     candidate_context = replace(
         terminal_context,
-        tool_arguments_hash=stable_hash({"pipeline": project_composer_authority_payload(pipeline)}),
+        tool_arguments_hash=stable_hash({"pipeline": project_composer_authority_payload(canonical)}),
         _interpretation_requirements_are_internal=True,
     )
     candidate = await run_sync(
         build_set_pipeline_candidate,
-        pipeline,
+        canonical,
         current_state,
         candidate_context,
     )
@@ -3131,7 +3142,7 @@ async def _build_valid_pipeline_plan(
     if review_error is not None:
         raise _PipelineCandidateRejected(_failure_result(current_state, review_error, error_code="server_owned_review_protected"))
 
-    safe_pipeline: Mapping[str, Any] = pipeline
+    safe_pipeline: ReviewedPipelineArguments | CustodySafeArguments = reviewed
     # The candidate state that corresponds to ``safe_pipeline``. Custody
     # rewriting below replaces BOTH together — carrying the pre-custody state
     # alongside a custody-rewritten pipeline would hand the staging announce a
@@ -3144,14 +3155,14 @@ async def _build_valid_pipeline_plan(
         if terminal_origin is None:
             raise AuditIntegrityError("Inline pipeline custody requires the exact planner terminal origin")
         preparation = prepare_pipeline_custody(
-            pipeline,
+            reviewed,
             candidate.prepared_inline_blob,
             session_id=originating_message.session_id,
             max_storage_per_session=custody_config.max_storage_per_session,
             prompt_blobs=candidate.prepared_prompt_blobs,
         )
         custody_effect_arguments = EffectArgumentsDigest.emit_pipeline_proposal(
-            envelope_hash=stable_hash({"pipeline": project_composer_authority_payload(preparation.arguments)})
+            envelope_hash=stable_hash({"pipeline": project_composer_authority_payload(preparation.arguments.value)})
         )
         await _await_custody_settlement(
             finalize_pipeline_custody(
@@ -3165,7 +3176,7 @@ async def _build_valid_pipeline_plan(
                 session_operation_authority=custody_config.session_operation_authority,
             )
         )
-        safe_pipeline = cast(dict[str, Any], deep_thaw(preparation.arguments))
+        safe_pipeline = preparation.arguments
         safe_context = replace(
             terminal_context,
             tool_arguments_hash=custody_effect_arguments.value,
@@ -3173,7 +3184,7 @@ async def _build_valid_pipeline_plan(
         )
         safe_candidate = await run_sync(
             build_set_pipeline_candidate,
-            safe_pipeline,
+            safe_pipeline.to_wire(),
             current_state,
             safe_context,
         )
@@ -3184,7 +3195,7 @@ async def _build_valid_pipeline_plan(
 
     return PipelinePlanResult(
         proposal=PipelineProposal.create(
-            pipeline=safe_pipeline,
+            pipeline=safe_pipeline.to_wire(),
             base=base,
             repair_count=repair_count,
             skill_hash=skill_hash,
@@ -3266,7 +3277,7 @@ def _hatch_transcript_message(transcript: AdvisorVisibleTranscript) -> UserMessa
     )
 
 
-def _planner_request_size(messages: Sequence[Mapping[str, Any]], tools: Sequence[Mapping[str, Any]]) -> int:
+def _planner_request_size(messages: Sequence[Mapping[str, Any]], tools: Sequence[FunctionTool]) -> int:
     """Wire bytes of a planner request as sent: what ``max_request_bytes`` bounds (see :func:`request_wire_bytes`)."""
     return detached_request_wire_bytes(messages, tools)
 
@@ -3332,7 +3343,7 @@ def _planner_mutable_positions(
 def _fit_planner_context_budget(
     *,
     messages: list[ComposerMessage],
-    tools: list[dict[str, Any]],
+    tools: list[FunctionTool],
     request_conversation_context: PlannerConversationContext | None,
     hatch_transcript_index: int | None,
     hatch_transcript: AdvisorVisibleTranscript | None,
@@ -3543,7 +3554,7 @@ async def plan_pipeline(
     *,
     intent: str,
     current_state: CompositionState,
-    provider_current_state: Mapping[str, Any],
+    provider_current_state: CompositionStatePayload,
     schemas_loaded: frozenset[tuple[str, str]],
     mark_schema_loaded: Callable[[str, str], None] | None,
     conversation_context: PlannerConversationContext | None = None,
@@ -3714,7 +3725,7 @@ async def _plan_pipeline_inner(
     trail: _PlannerAttemptTrail,
     intent: str,
     current_state: CompositionState,
-    provider_current_state: Mapping[str, Any],
+    provider_current_state: CompositionStatePayload,
     schemas_loaded: frozenset[tuple[str, str]],
     mark_schema_loaded: Callable[[str, str], None] | None,
     conversation_context: PlannerConversationContext | None,
@@ -3919,7 +3930,7 @@ async def _plan_pipeline_inner(
     async def call_model_body(
         *,
         model_override: str | None = None,
-        tools_override: list[dict[str, Any]] | None = None,
+        tools_override: list[FunctionTool] | None = None,
         allow_text_reply: bool = False,
         reasoning_effort: str | None = None,
         attempt_phase_hint: ComposerPlannerAttemptPhase = ComposerPlannerAttemptPhase.RESPONSE,
@@ -3990,7 +4001,7 @@ async def _plan_pipeline_inner(
         if type(call_input_snapshot) is not dict:
             raise AuditIntegrityError("planner call input snapshot must be an exact object")
         marked_messages = cast(list[dict[str, Any]], call_input_snapshot["messages"])
-        marked_tools = cast(list[dict[str, Any]], call_input_snapshot["tools"])
+        marked_tools: list[Any] = call_input_snapshot["tools"]
         # The offer is read from the list this request carries. It decides
         # which calls of the answer may run.
         offer = ToolOffer.from_sent_tools(marked_tools)
@@ -4089,7 +4100,7 @@ async def _plan_pipeline_inner(
             terminal_canonicalization_error = None
             for parsed_call in parsed_calls:
                 if parsed_call.name == _TERMINAL_TOOL_NAME:
-                    private_arguments = deep_thaw(parsed_call.arguments)
+                    private_arguments = parsed_call.arguments.to_wire()
                     try:
                         arguments_canonical = canonical_json(private_arguments)
                     except rfc8785.CanonicalizationError as exc:
@@ -4126,9 +4137,7 @@ async def _plan_pipeline_inner(
             for parsed_call in parsed_calls:
                 if parsed_call.name != _TERMINAL_TOOL_NAME:
                     continue
-                arguments = deep_thaw(parsed_call.arguments)
-                if type(arguments) is not dict:
-                    continue
+                arguments = parsed_call.arguments.to_wire()
                 candidate = arguments["pipeline"] if "pipeline" in arguments else None
                 if type(candidate) is dict:
                     candidate_shape_hash = _candidate_shape_hash(candidate)
@@ -4640,7 +4649,7 @@ async def _plan_pipeline_inner(
     async def call_model_legacy(
         *,
         model_override: str | None = None,
-        tools_override: list[dict[str, Any]] | None = None,
+        tools_override: list[FunctionTool] | None = None,
         allow_text_reply: bool = False,
         reasoning_effort: str | None = None,
         attempt_phase_hint: ComposerPlannerAttemptPhase = ComposerPlannerAttemptPhase.RESPONSE,
@@ -4656,7 +4665,7 @@ async def _plan_pipeline_inner(
     async def call_model(
         *,
         model_override: str | None = None,
-        tools_override: list[dict[str, Any]] | None = None,
+        tools_override: list[FunctionTool] | None = None,
         allow_text_reply: bool = False,
         reasoning_effort: str | None = None,
         attempt_phase_hint: ComposerPlannerAttemptPhase = ComposerPlannerAttemptPhase.RESPONSE,
@@ -5075,16 +5084,16 @@ async def _plan_pipeline_inner(
             # Only fingerprinted feedback kinds can repeat; schema feedback
             # carries no rejection identity to compare.
             repeated_terminal_fingerprint = False
-            pipeline: dict[str, Any] | None = None
+            pipeline: ReceivedToolArguments | None = None
             if reply.terminal_canonicalization_error is not None:
                 terminal_feedback = ArgumentErrorResponse(_canonicalization_refusal(call.name, reply.terminal_canonicalization_error))
-            elif "pipeline" not in call.arguments or set(call.arguments) != {"pipeline"}:
+            elif set(call.arguments.value) != {"pipeline"}:
                 terminal_feedback = _canonical_schema_feedback()
             else:
                 try:
-                    payload = _PlannerTerminalPayload.model_validate(deep_thaw(call.arguments))
+                    payload = _PlannerTerminalPayload.model_validate(call.arguments.to_wire())
                 except ValueError:
-                    terminal_feedback = _canonical_schema_feedback(_terminal_payload_shape_violations(call.arguments["pipeline"]))
+                    terminal_feedback = _canonical_schema_feedback(_terminal_payload_shape_violations(call.arguments.value["pipeline"]))
                 else:
                     schema_errors = (
                         [] if payload.pipeline is None else list(canonical_set_pipeline_validator().iter_errors(payload.pipeline))
@@ -5114,13 +5123,13 @@ async def _plan_pipeline_inner(
                                 validated,
                             )
                             recorder.admit_private_candidate(candidate_evidence_id, terminal_admission)
-                            pipeline = payload.pipeline
+                            pipeline = ReceivedToolArguments(payload.pipeline)
                         else:
                             terminal_feedback = validated
             if terminal_feedback is None:
                 assert pipeline is not None
-                authored_source = pipeline["source"] if "source" in pipeline else None
-                authored_sources = pipeline["sources"] if "sources" in pipeline else None
+                authored_source = pipeline.value["source"] if "source" in pipeline.value else None
+                authored_sources = pipeline.value["sources"] if "sources" in pipeline.value else None
                 if authored_source is None and authored_sources is None:
                     # Fingerprinted like every other candidate rejection: a
                     # sourceless candidate re-emitted unchanged must still draw
@@ -5462,7 +5471,9 @@ async def _plan_pipeline_inner(
             ),
             offer: ToolOffer = reply.offer,
         ) -> tuple[_ParsedToolCall, AdmittedDiscoveryResult | ArgumentErrorResponse, str, AdmittedArguments | None]:
-            since_start = call.name == "get_pipeline_state" and "since_start" in call.arguments and call.arguments["since_start"] is True
+            since_start = (
+                call.name == "get_pipeline_state" and "since_start" in call.arguments.value and call.arguments.value["since_start"] is True
+            )
             discovery_context = (
                 replace(request_context, baseline=turn_evidence.effects.initial_state if turn_evidence is not None else None)
                 if since_start
@@ -5481,11 +5492,11 @@ async def _plan_pipeline_inner(
                 call.call_id,
                 call.name,
                 (
-                    refused_call_arguments()
+                    RefusedCallArguments()
                     if not offer.admits(call.name)
-                    else {"_invalid_wire_arguments": True, "field_count": len(call.arguments)}
+                    else RefusedWireArguments(len(call.arguments.value))
                     if call.wire_error is not None
-                    else call.arguments
+                    else CustodySafeArguments.of_call(call.name, call.arguments.value)
                 ),
                 version_before=current_state.version,
                 actor=originating_message.user_id or "pipeline-planner",
@@ -5510,13 +5521,12 @@ async def _plan_pipeline_inner(
             async def execute_discovery(call_to_execute: _ParsedToolCall = call) -> _AuditedDiscoveryResult:
                 if call_to_execute.wire_error is not None:
                     raise call_to_execute.wire_error
-                execution_arguments = cast(dict[str, Any], deep_thaw(call_to_execute.arguments))
                 result = cast(
                     ToolResult,
                     await run_planner_sync(
                         partial(execute_discovery_tool_with_context, admission=capture),
                         call_to_execute.name,
-                        execution_arguments,
+                        call_to_execute.arguments,
                         current_state,
                         discovery_context,
                     ),
@@ -5685,7 +5695,7 @@ async def _plan_pipeline_inner(
                 # Only bound arguments open a gap. A partial or failed read
                 # leaves that gap open, and an argument refusal opens none.
                 if admitted_arguments is not None:
-                    requested = _tool_information_keys(call.name, admitted_arguments.values, state=current_state)
+                    requested = _tool_information_keys(call.name, admitted_arguments, state=current_state)
                     pending_information.update(requested)
                     if information_available:
                         resolved = _resolved_discovery_information_keys(call.name, admitted_arguments, discovery_result)
@@ -5744,6 +5754,8 @@ async def _plan_pipeline_inner(
             ComposerPlannerAttemptPhase.DISCOVERY,
             ComposerPlannerAttemptOutcome.DISCOVERY_EXECUTED,
             led_to=ComposerPlannerAttemptLedTo.CONTINUE,
+            # The attempt names nothing for such a call, so its record says why.
+            codes=tuple(call.wire_error.code for call in calls if call.wire_error is not None),
             tool_calls=len(calls),
             new_information=tuple(new_information),
         )

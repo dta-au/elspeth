@@ -22,7 +22,6 @@ from elspeth.web.composer.pipeline_proposal import (
     PipelineProposal,
     PresentBase,
     composition_content_hash,
-    pipeline_draft_hash,
     reviewed_anchor_hash,
 )
 
@@ -195,26 +194,8 @@ def test_create_rejects_over_budget_json_with_audit_integrity_error(pipeline: di
         pytest.param({"values": ["x" * 65_400] * 16}, id="bytes"),
     ],
 )
-def test_create_and_restore_accept_json_just_below_budgets(pipeline: dict[str, Any]) -> None:
-    proposal = _create_proposal(pipeline=pipeline)
-
-    assert PipelineProposal.from_dict(proposal.to_dict()) == proposal
-
-
-@pytest.mark.parametrize(
-    "pipeline",
-    [
-        pytest.param(_nested_json_mapping(65), id="depth"),
-        pytest.param({"values": [None] * 10_000}, id="nodes"),
-        pytest.param({"values": ["x" * 61_700] * 17}, id="bytes"),
-    ],
-)
-def test_restore_rejects_over_budget_json_with_audit_integrity_error(pipeline: dict[str, Any]) -> None:
-    payload = _create_proposal().to_dict()
-    payload["pipeline"] = pipeline
-
-    with pytest.raises(AuditIntegrityError, match="pipeline proposal payload"):
-        PipelineProposal.from_dict(payload)
+def test_create_accepts_json_just_below_budgets(pipeline: dict[str, Any]) -> None:
+    assert deep_thaw(_create_proposal(pipeline=pipeline).pipeline) == pipeline
 
 
 def test_pipeline_proposal_rejects_plain_tuple_inside_mapping_proxy() -> None:
@@ -258,12 +239,7 @@ def test_draft_hash_has_explicit_v4_order_bound_envelope_golden_preimage() -> No
 
     assert canonical_json(expected_preimage) == expected_canonical_json
     assert proposal.draft_hash == stable_hash(expected_preimage)
-    assert proposal.draft_hash == pipeline_draft_hash(
-        pipeline=proposal.pipeline,
-        base=proposal.base,
-        repair_count=proposal.repair_count,
-        skill_hash=proposal.skill_hash,
-    )
+    assert proposal.draft_hash == _HEAD_PRESENT_DRAFT_HASH
 
 
 @pytest.mark.parametrize(
@@ -299,33 +275,6 @@ def test_draft_hash_covers_every_authority_bearing_envelope_field(change: str) -
         kwargs["skill_hash"] = "e" * 64
 
     assert _create_proposal(**kwargs).draft_hash != baseline.draft_hash
-
-
-def test_absent_and_present_bases_have_unambiguous_serialized_tags() -> None:
-    absent = _create_proposal(base=AbsentBase()).to_dict()["base"]
-    present = _create_proposal().to_dict()["base"]
-
-    assert absent == {"kind": "absent"}
-    assert present == {
-        "kind": "present",
-        "state_id": str(_STATE_ID),
-        "composition_content_hash": "b" * 64,
-    }
-
-
-@pytest.mark.parametrize("base", [AbsentBase(), PresentBase(_STATE_ID, "b" * 64)], ids=["absent", "present"])
-def test_restore_each_proposal_base_requires_its_exact_wire_fields(base: AbsentBase | PresentBase) -> None:
-    proposal = _create_proposal(base=base)
-    envelope = proposal.to_dict()
-    assert PipelineProposal.from_dict(envelope) == proposal
-    with pytest.raises(AuditIntegrityError, match="persisted fields are malformed"):
-        PipelineProposal.from_dict({**envelope, "base": {**envelope["base"], "extra": "unknown"}})
-
-    for field in envelope["base"]:
-        incomplete = {key: value for key, value in envelope["base"].items() if key != field}
-        message = "base kind is malformed" if field == "kind" else "persisted fields are malformed"
-        with pytest.raises(AuditIntegrityError, match=message):
-            PipelineProposal.from_dict({**envelope, "base": incomplete})
 
 
 @pytest.mark.parametrize(
@@ -369,52 +318,6 @@ def test_construction_rejects_supplied_draft_mismatch() -> None:
 def test_direct_construction_rejects_draft_hash_mismatch() -> None:
     with pytest.raises(AuditIntegrityError, match="draft_hash mismatch"):
         replace(_create_proposal(), draft_hash="0" * 64)
-
-
-def test_strict_restore_round_trip_and_hash_reverification() -> None:
-    proposal = _create_proposal()
-    restored = PipelineProposal.from_dict(proposal.to_dict())
-    assert restored == proposal
-
-    bad_draft = proposal.to_dict()
-    bad_draft["draft_hash"] = "0" * 64
-    with pytest.raises(AuditIntegrityError, match="draft_hash mismatch"):
-        PipelineProposal.from_dict(bad_draft)
-
-
-@pytest.mark.parametrize("corrupt_value", [None, "", 42])
-def test_restore_rejects_null_empty_or_wrong_type_required_hash_before_resealing(
-    corrupt_value: object,
-) -> None:
-    payload = dict(_create_proposal().to_dict())
-    payload["draft_hash"] = corrupt_value
-
-    with pytest.raises(AuditIntegrityError, match="PipelineProposal draft_hash must be exactly 64 lowercase hexadecimal characters"):
-        PipelineProposal.from_dict(payload)
-
-
-def test_restore_rejects_missing_required_hash() -> None:
-    payload = dict(_create_proposal().to_dict())
-    del payload["draft_hash"]
-
-    with pytest.raises(AuditIntegrityError, match="persisted fields are malformed"):
-        PipelineProposal.from_dict(payload)
-
-
-@pytest.mark.parametrize("mutation", ["extra_top_level", "missing_top_level", "unknown_base", "extra_base"])
-def test_restore_rejects_noncanonical_envelope_shapes(mutation: str) -> None:
-    payload = _create_proposal().to_dict()
-    if mutation == "extra_top_level":
-        payload["rationale"] = "model-authored text must not enter the envelope"
-    elif mutation == "missing_top_level":
-        del payload["skill_hash"]
-    elif mutation == "unknown_base":
-        payload["base"] = {"kind": "wildcard"}
-    elif mutation == "extra_base":
-        payload["base"]["version"] = 3
-
-    with pytest.raises(AuditIntegrityError):
-        PipelineProposal.from_dict(payload)
 
 
 def test_envelope_defines_no_duplicate_topology_dataclasses_or_rationale() -> None:
@@ -491,38 +394,6 @@ def test_proposal_rejects_non_mapping_or_noncanonical_pipeline(pipeline: object)
 def test_create_rejects_values_outside_strict_json_tree(invalid_tree: dict[object, object]) -> None:
     with pytest.raises(AuditIntegrityError, match="pipeline"):
         _create_proposal(pipeline=invalid_tree)  # type: ignore[arg-type]
-
-
-@pytest.mark.parametrize(
-    "invalid_tree",
-    [tree for _, tree in _INVALID_JSON_TREES],
-    ids=[case_id for case_id, _ in _INVALID_JSON_TREES],
-)
-def test_pipeline_draft_hash_rejects_values_outside_strict_json_tree(invalid_tree: dict[object, object]) -> None:
-    with pytest.raises(AuditIntegrityError, match="pipeline"):
-        pipeline_draft_hash(
-            pipeline=invalid_tree,  # type: ignore[arg-type]
-            base=AbsentBase(),
-            repair_count=0,
-            skill_hash="b" * 64,
-        )
-
-
-@pytest.mark.parametrize(
-    ("valid_pipeline", "invalid_pipeline"),
-    [(valid, invalid) for _, valid, invalid in _CANONICAL_JSON_COLLISIONS],
-    ids=[case_id for case_id, _, _ in _CANONICAL_JSON_COLLISIONS],
-)
-def test_restore_rejects_non_json_values_even_when_they_collide_with_stored_hash(
-    valid_pipeline: dict[str, Any],
-    invalid_pipeline: dict[object, object],
-) -> None:
-    proposal = _create_proposal(pipeline=valid_pipeline)
-    payload = proposal.to_dict()
-    payload["pipeline"] = invalid_pipeline  # type: ignore[typeddict-item]
-
-    with pytest.raises(AuditIntegrityError, match="pipeline"):
-        PipelineProposal.from_dict(payload)
 
 
 @pytest.mark.parametrize(
@@ -681,7 +552,6 @@ def _instrument(monkeypatch: pytest.MonkeyPatch) -> dict[str, int]:
         monkeypatch, pipeline_proposal_module._validate_and_freeze_canonical_mapping, "_validate_and_freeze_canonical_mapping", counts
     )
     _count_calls(monkeypatch, pipeline_proposal_module._owned_pipeline_draft_hash, "_owned_pipeline_draft_hash", counts)
-    _count_calls(monkeypatch, pipeline_proposal_module.pipeline_draft_hash, "pipeline_draft_hash", counts)
     _count_calls(monkeypatch, stable_hash, "stable_hash", counts)
     _count_calls(monkeypatch, freeze_fields, "freeze_fields", counts)
     return counts
@@ -692,7 +562,7 @@ def test_create_freezes_once_and_hashes_once(monkeypatch: pytest.MonkeyPatch) ->
 
     Negative control (measured on af393ba6 with the same wrappers): one
     ``create`` performed 4 ``_validate_and_freeze_canonical_mapping``
-    traversals, 2 ``pipeline_draft_hash`` and 2 ``stable_hash`` calls, plus a
+    traversals, 2 draft hashes and 2 ``stable_hash`` calls, plus a
     ``freeze_fields`` rebuild; this assertion is red against that code.
     """
     counts = _instrument(monkeypatch)
@@ -702,7 +572,6 @@ def test_create_freezes_once_and_hashes_once(monkeypatch: pytest.MonkeyPatch) ->
     assert counts == {
         "_validate_and_freeze_canonical_mapping": 1,
         "_owned_pipeline_draft_hash": 1,
-        "pipeline_draft_hash": 0,
         "stable_hash": 1,
         "freeze_fields": 0,
     }
@@ -730,7 +599,6 @@ def test_direct_construction_still_runs_full_verification(monkeypatch: pytest.Mo
     assert counts == {
         "_validate_and_freeze_canonical_mapping": 1,
         "_owned_pipeline_draft_hash": 1,
-        "pipeline_draft_hash": 0,
         "stable_hash": 1,
         "freeze_fields": 1,
     }
@@ -748,7 +616,6 @@ def test_create_seals_exactly_what_full_verification_accepts() -> None:
     )
 
     assert reverified == proposal
-    assert PipelineProposal.from_dict(proposal.to_dict()) == proposal
 
 
 def test_hand_built_proposal_with_another_pipelines_valid_hash_is_refused() -> None:
@@ -762,14 +629,6 @@ def test_hand_built_proposal_with_another_pipelines_valid_hash_is_refused() -> N
             repair_count=other.repair_count,
             skill_hash=other.skill_hash,
         )
-
-
-def test_from_dict_with_another_pipelines_valid_hash_is_refused() -> None:
-    payload = _create_proposal().to_dict()
-    payload["draft_hash"] = _create_proposal(pipeline={"value": "other"}).draft_hash
-
-    with pytest.raises(AuditIntegrityError, match="draft_hash mismatch"):
-        PipelineProposal.from_dict(payload)
 
 
 def test_hand_built_proxy_is_not_trusted_as_already_frozen() -> None:
@@ -813,4 +672,3 @@ def test_create_owns_its_tree_after_the_caller_mutates_the_input(wrap: Callable[
 
     assert canonical_json(proposal.pipeline) == expected_canonical
     assert proposal.draft_hash == _HEAD_PRESENT_DRAFT_HASH
-    assert PipelineProposal.from_dict(proposal.to_dict()) == proposal

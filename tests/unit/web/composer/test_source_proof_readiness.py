@@ -616,7 +616,7 @@ async def test_unavailable_preview_stops_issued_suffix_after_saving_completed_pr
 
     def observed_dispatch(tool_name: str, arguments: dict[str, Any], *args: Any, **kwargs: Any) -> Any:
         calls.append(tool_name)
-        if tool_name == "set_metadata" and arguments["patch"]["name"] == "Forbidden suffix":
+        if tool_name == "set_metadata" and arguments.value["patch"]["name"] == "Forbidden suffix":
             raise AssertionError("Unavailable preview must stop the issued authoring suffix")
         return original_dispatch(tool_name, arguments, *args, **kwargs)
 

@@ -19,6 +19,7 @@ from openai import OpenAIError
 from elspeth.contracts.composer_llm_audit import ComposerContextBudgetRecord, ComposerLLMCallStatus, ToolContractDialect
 from elspeth.contracts.composer_messages import ComposerMessage, lower_for_provider
 from elspeth.contracts.composer_provider_context import PrivateProviderContext
+from elspeth.contracts.composer_provider_request import FunctionTool
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.http_header_values import InvalidHTTPHeaderValue, require_bearer_token, require_provider_headers
 from elspeth.contracts.prompt_guard import DetachedPromptGuardEvidence, PromptGuardMode, PromptGuardRole
@@ -399,7 +400,7 @@ def _apply_endpoint_kwargs(kwargs: dict[str, Any], *, base_url: str | None, api_
         kwargs["api_key"] = api_key
 
 
-def composer_loop_tool_definitions(dialect: ToolContractDialect) -> list[dict[str, Any]]:
+def composer_loop_tool_definitions(dialect: ToolContractDialect) -> list[FunctionTool]:
     """Return the tool list the freeform compose loop sends, in LiteLLM function format.
 
     The compose loop and the boot probe both call this, so the probe sends
@@ -429,7 +430,7 @@ def build_composer_loop_request_kwargs(
     *,
     model: str,
     messages: Sequence[Mapping[str, Any]],
-    tools: Sequence[Mapping[str, Any]],
+    tools: Sequence[FunctionTool],
     settings: ComposerSettings,
     api_base: str | None,
     api_key: str | None,
@@ -652,7 +653,7 @@ class ProviderGateway:
     async def _call_llm(
         self,
         messages: list[dict[str, Any]],
-        tools: list[dict[str, Any]],
+        tools: list[FunctionTool],
         *,
         provider_custody: ProviderCallCustody | None = None,
         credential_state: CompositionState | None = None,
@@ -838,7 +839,7 @@ class ProviderGateway:
     async def _call_llm_with_audit_body(
         self,
         messages: Sequence[ComposerMessage],
-        tools: Sequence[Mapping[str, Any]],
+        tools: Sequence[FunctionTool],
         *,
         timeout: float,
         recorder: BufferingRecorder | None,
@@ -851,7 +852,7 @@ class ProviderGateway:
         ``context_budget`` is the compose loop's decision for this request;
         it is ``None`` for every other caller.
         """
-        wire_tools = [dict(tool) for tool in tools]
+        wire_tools = [tool.copy() for tool in tools]
         if supports_anthropic_prompt_cache_markers(self._model):
             messages, tools_or_none = apply_anthropic_cache_markers(messages, wire_tools, mark_history_tail=True)
             wire_tools = tools_or_none if tools_or_none is not None else wire_tools
@@ -1207,7 +1208,7 @@ class ProviderGateway:
     async def _call_llm_with_audit_legacy(
         self,
         messages: Sequence[ComposerMessage],
-        tools: Sequence[Mapping[str, Any]],
+        tools: Sequence[FunctionTool],
         *,
         timeout: float,
         recorder: BufferingRecorder | None,
@@ -1221,7 +1222,7 @@ class ProviderGateway:
     async def _call_llm_with_audit(
         self,
         messages: Sequence[ComposerMessage],
-        tools: list[dict[str, Any]],
+        tools: list[FunctionTool],
         *,
         timeout: float,
         recorder: BufferingRecorder | None,

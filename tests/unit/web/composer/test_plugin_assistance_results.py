@@ -21,6 +21,7 @@ from elspeth.web.composer.audit_storage import redacted_tool_invocation_content_
 from elspeth.web.composer.discovery_cache import admitted_result_from_cached_discovery_payload, cached_discovery_payload
 from elspeth.web.composer.discovery_response import admit_discovery_result, serialize_admitted_discovery_result
 from elspeth.web.composer.pipeline_planner import _ParsedToolCall, _serialize_provider_discovery_result
+from elspeth.web.composer.received_arguments import ReceivedToolArguments
 from elspeth.web.composer.state import CompositionState
 from elspeth.web.composer.tools import ToolResult
 from elspeth.web.dependencies import create_catalog_service
@@ -162,7 +163,7 @@ def test_assistance_keeps_current_restored_version_through_provider_cache_and_au
     assert admitted.response is not None and admitted.response.to_wire() == payload["data"]
     expected_wire = json.dumps(payload)
     assert serialize_admitted_discovery_result(admitted) == expected_wire
-    call = _ParsedToolCall("assistance", _TOOL, json.dumps(arguments), arguments)
+    call = _ParsedToolCall("assistance", _TOOL, json.dumps(arguments), ReceivedToolArguments(arguments))
     assert _serialize_provider_discovery_result(call=call, result=admitted) == expected_wire
 
     # The cache validates the selected data again, but rebuilds framing from

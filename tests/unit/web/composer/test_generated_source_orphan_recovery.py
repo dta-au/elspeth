@@ -13,7 +13,6 @@ from sqlalchemy.pool import StaticPool
 from elspeth.contracts.composer_interpretation import InterpretationChoice, InterpretationKind
 from elspeth.web.composer.protocol import ToolArgumentError
 from elspeth.web.composer.state import CompositionState, OutputSpec
-from elspeth.web.composer.tools import _handle_request_interpretation_review
 from elspeth.web.coordination.sqlite_authority import SQLiteLocalSessionOperationAuthority
 from elspeth.web.interpretation_state import (
     INTERPRETATION_REQUIREMENTS_KEY,
@@ -30,6 +29,7 @@ from elspeth.web.sessions.telemetry import build_sessions_telemetry
 from tests.fixtures.identities import ensure_test_identity
 from tests.helpers.composer_tool_calls import call_declared_tool
 from tests.helpers.session_fences import fenced_operation_context
+from tests.helpers.tool_calls import handle_request_interpretation_review as _handle_request_interpretation_review
 from tests.unit.web.composer.test_promote_set_source_from_blob import ToolContext, _empty_state, _mock_catalog
 from tests.unit.web.composer.test_request_interpretation_review_tool import (
     _insert_test_session_with_released_create_fence,

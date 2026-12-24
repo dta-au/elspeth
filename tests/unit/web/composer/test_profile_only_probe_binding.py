@@ -36,6 +36,7 @@ from elspeth.plugins.infrastructure.manager import get_shared_plugin_manager
 from elspeth.plugins.transforms.aws.guardrail_profiles import BedrockGuardrailProfileSettings
 from elspeth.web.composer import yaml_generator
 from elspeth.web.composer._validation_probe import prepare_validation_probe_options
+from elspeth.web.composer.received_arguments import ReceivedToolArguments
 from elspeth.web.composer.source_demand import backtraced_source_demand
 from elspeth.web.composer.state import CompositionState, NodeSpec, OutputSpec, PipelineMetadata, SourceSpec, ValidationSummary
 from elspeth.web.composer.tool_batch import _finalize_complete_set_pipeline_candidate, _finalize_completed_incremental_mutation
@@ -608,7 +609,7 @@ def test_authored_control_after_a_profile_only_node_passes_without_rewriting(tmp
 
     admitted = asyncio.run(
         _finalize_complete_set_pipeline_candidate(
-            arguments,
+            ReceivedToolArguments(arguments),
             _empty_state(),
             context,
             plugin_snapshot=snapshot,

@@ -12,6 +12,7 @@ from pydantic import JsonValue
 
 from elspeth.contracts.composer_llm_audit import ComposerLLMCall, ComposerLLMCallStatus
 from elspeth.contracts.composer_messages import ComposerMessage, ToolResultMessage
+from elspeth.contracts.composer_provider_request import FunctionTool
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.freeze import freeze_fields
 from elspeth.contracts.hashing import stable_hash
@@ -526,7 +527,7 @@ class TurnEvidence:
         messages: Sequence[Mapping[str, Any]],
         *,
         previous_calls: Sequence[ComposerLLMCall],
-        tools: Sequence[Mapping[str, Any]] | None,
+        tools: Sequence[FunctionTool] | None,
         scope: DeliveryScope,
     ) -> BlobDeliveryAttempt:
         """Invalidate prior availability even if the next dispatch never succeeds."""

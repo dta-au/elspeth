@@ -77,6 +77,7 @@ from elspeth.web.blobs.service import (
 )
 from elspeth.web.composer._attachment_response import READ_ATTACHMENT_RESPONSE_CONTRACT
 from elspeth.web.composer.protocol import ToolArgumentError
+from elspeth.web.composer.received_arguments import ReceivedToolArguments
 from elspeth.web.composer.redaction import (
     ATTACHMENT_CONTENT_MAX_BYTES,
     READ_ATTACHMENT_MAX_UTF8_BYTES,
@@ -106,7 +107,7 @@ from elspeth.web.composer.tools._common import (
     _options_with_default_prompt_template_review,
     review_reconciliation_failure_message,
 )
-from elspeth.web.composer.tools.binding import ReceivedToolArguments, bind_arguments
+from elspeth.web.composer.tools.binding import bind_arguments
 from elspeth.web.composer.tools.blob_mutation_responses import (
     CREATE_BLOB_RESPONSE,
     DELETE_BLOB_RESPONSE,

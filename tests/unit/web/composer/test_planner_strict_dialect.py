@@ -30,7 +30,6 @@ import pytest
 from elspeth.contracts.composer_audit import ComposerToolStatus, ToolArgumentErrorCategory
 from elspeth.contracts.composer_llm_audit import ToolContractDialect
 from elspeth.contracts.errors import AuditIntegrityError
-from elspeth.contracts.freeze import deep_thaw
 from elspeth.core.canonical import canonical_json, stable_hash
 from elspeth.web.composer import pipeline_planner as planner_module
 from elspeth.web.composer.audit import BufferingRecorder
@@ -155,8 +154,8 @@ async def test_strict_null_discovery_arguments_reach_dispatch_in_semantic_form(
     assert (envelope["strict_sent"], envelope["wire_conformant"]) == (True, True)
     assert list_models_calls
     for call in list_models_calls:
-        assert deep_thaw(call.arguments) == {}
-        assert stable_hash(call.arguments) == stable_hash({})
+        assert call.arguments.to_wire() == {}
+        assert stable_hash(call.arguments.value) == stable_hash({})
         assert (call.strict_sent, call.wire_conformant) == (True, True)
 
 
@@ -222,7 +221,7 @@ async def test_get_pipeline_state_in_the_freeform_palette_is_decoded_and_dispatc
     assert "get_pipeline_state" in _sent_names(completion.requests[0])
     assert parsed
     for call in parsed:
-        assert deep_thaw(call.arguments) == {}
+        assert call.arguments.to_wire() == {}
         assert (call.strict_sent, call.wire_conformant) == (True, True)
     assert len(recorder.invocations) == 1
     assert recorder.invocations[0].tool_name == "get_pipeline_state"

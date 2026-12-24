@@ -44,16 +44,17 @@ from elspeth.web.composer.advisor_checkpoint import AdvisorCheckpointVerdict
 from elspeth.web.composer.anti_anchor import AntiAnchorTracker
 from elspeth.web.composer.audit import BufferingRecorder, ComposerToolFailure
 from elspeth.web.composer.authority_hashing import composer_authority_hash
+from elspeth.web.composer.call_arguments import CustodySafeArguments
 from elspeth.web.composer.diagnostic_evidence import (
     ComposerDiagnosticEvidence,
     build_private_tool_evidence,
     diagnostic_evidence_identity,
     is_diagnostic_evidence_envelope,
 )
-from elspeth.web.composer.pipeline_custody import inline_custody_audit_projection
 from elspeth.web.composer.protocol import ComposerConvergenceError, ComposerPluginCrashError
 from elspeth.web.composer.provider_gateway import _admit_composer_llm_completion
 from elspeth.web.composer.provider_quota import ProviderInvocationOwner
+from elspeth.web.composer.received_arguments import ReceivedToolArguments
 from elspeth.web.composer.service import ComposerAvailability, ComposerServiceImpl
 from elspeth.web.composer.state import CompositionState, PipelineMetadata, SourceSpec, ValidationEntry, ValidationSummary
 from elspeth.web.composer.tools import ToolResult
@@ -102,6 +103,7 @@ from elspeth.web.sessions.schemas import RecomposeRequest
 from elspeth.web.sessions.service import SessionServiceImpl
 from tests.fixtures.identities import ensure_test_identity, grant_test_pipeline_user
 from tests.fixtures.resource_identity import UUID_SPELLINGS, uuid_spelling
+from tests.helpers.call_arguments import stand_in_custody_safe
 from tests.helpers.composer_effect_origins import effect_binder
 from tests.helpers.composer_effect_receipts import (
     EFFECT_RECEIPTS,
@@ -528,9 +530,9 @@ def test_effect_receipt_census_matches_live_blob_mutation_declarations(tmp_path:
     plain = _valid_pipeline_args(tmp_path)
     source = _inline_pipeline_args(tmp_path)
     prompt = _inline_prompt_pipeline_args(tmp_path, "Summarize {{ row.value }}.")
-    assert EffectDomain.BLOB_STORE not in resolve_tool_effects("set_pipeline", plain).domains
+    assert EffectDomain.BLOB_STORE not in resolve_tool_effects("set_pipeline", ReceivedToolArguments(plain)).domains
     for case in (source, prompt):
-        assert EffectDomain.BLOB_STORE in resolve_tool_effects("set_pipeline", case).domains
+        assert EffectDomain.BLOB_STORE in resolve_tool_effects("set_pipeline", ReceivedToolArguments(case)).domains
     assert "emit_pipeline_proposal" not in {tool.name for tool in _REGISTERED_TOOLS}
 
 
@@ -1263,7 +1265,7 @@ async def test_proposal_custody_refuses_retained_inline_preparations(
 
     def retain_inline_arguments(arguments, *args, **kwargs):
         custody = prepare(arguments, *args, **kwargs)
-        return replace(custody, arguments=arguments)
+        return replace(custody, arguments=stand_in_custody_safe(arguments.value))
 
     async def observe_dispatch(**kwargs):
         try:
@@ -1365,7 +1367,7 @@ async def test_turn_reraises_original_retained_inline_custody_error(
             if not preparations:
                 return candidate
             ((custody, prepared, prompts),) = preparations
-            assert arguments == deep_thaw(custody.arguments)
+            assert arguments == custody.arguments.to_wire()
             assert composer_authority_hash(arguments) == custody.arguments_digest.value
             assert candidate.prepared_inline_blob is None and not candidate.prepared_prompt_blobs
             assert (prepared is not None, bool(prompts)) == (inline_kind == "source", inline_kind == "prompt")
@@ -2055,8 +2057,12 @@ def _assert_repaired_inline_builder_stages(builder: Any, *, first_valid_call: in
     assert custody_context._interpretation_requirements_are_internal is True
     _assert_context_authority_retained(initial_context, canonical_context)
     _assert_context_authority_retained(canonical_context, custody_context)
-    assert initial_context.tool_arguments_hash == composer_authority_hash(inline_custody_audit_projection(initial_arguments))
-    assert canonical_context.tool_arguments_hash == composer_authority_hash(inline_custody_audit_projection(canonical_arguments))
+    assert initial_context.tool_arguments_hash == composer_authority_hash(
+        CustodySafeArguments.of_call("set_pipeline", initial_arguments).to_wire()
+    )
+    assert canonical_context.tool_arguments_hash == composer_authority_hash(
+        CustodySafeArguments.of_call("set_pipeline", canonical_arguments).to_wire()
+    )
     assert custody_context.tool_arguments_hash == composer_authority_hash(custody_arguments)
 
     assert "inline_blob" in initial_arguments["source"]

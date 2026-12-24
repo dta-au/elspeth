@@ -16,12 +16,14 @@ shape (so a future refactor cannot silently re-author the LLM-facing schema).
 
 from __future__ import annotations
 
+from dataclasses import FrozenInstanceError
 from pathlib import Path
 
 import pytest
 from jsonschema import Draft202012Validator
 
 from elspeth.contracts.blobs import ALLOWED_MIME_TYPES
+from elspeth.contracts.composer_provider_request import FrozenToolDefinition
 from elspeth.web.composer.redaction import (
     CreateBlobArgumentsModel,
     SetSourceArgumentsModel,
@@ -410,7 +412,7 @@ class TestStep3DiscoveryTierMigration:
     def test_get_expression_grammar(self) -> None:
         assert self._get("get_expression_grammar") == {
             "name": "get_expression_grammar",
-            "description": "Get the gate expression syntax reference. The result carries the full reference text under `grammar`.",
+            "description": "Get the expression syntax reference for gate conditions, value_transform expressions and LLM result_checks. The result carries the full reference text under `grammar`.",
             "parameters": {"type": "object", "properties": {}, "required": [], "additionalProperties": False},
         }
 
@@ -1373,11 +1375,13 @@ class TestToolDeclarationInvariants:
             }
         )
         emitted = derive_tool_definitions_by_name([decl])[decl.name]
-        # Outer entry is frozen.
-        assert isinstance(emitted, MappingProxyType)
+        # The entry is a frozen record.
+        assert type(emitted) is FrozenToolDefinition
+        with pytest.raises(FrozenInstanceError):
+            emitted.parameters = {}
         # Parameters subtree is frozen — caller cannot append to ``required``.
-        assert isinstance(emitted["parameters"], MappingProxyType)
-        assert emitted["parameters"]["required"] == ("x",)  # tuple, not list
+        assert isinstance(emitted.parameters, MappingProxyType)
+        assert emitted.parameters["required"] == ("x",)  # tuple, not list
 
     def test_get_tool_definitions_returns_isolated_mutable_copies(self) -> None:
         """get_tool_definitions hands callers fresh mutable copies on every call.
@@ -1416,13 +1420,10 @@ class TestDerivationHelpers:
         assert derive_name_set_for([_CREATE_BLOB_DECLARATION], ToolKind.BLOB_MUTATION) == {"create_blob"}
 
     def test_tool_definitions_by_name_round_trip(self) -> None:
-        """The frozen derivation result is value-equal to the JSON-shaped
-        expected fixture once deep_thaw is applied — i.e. the migration is
-        round-trip safe through the freeze/thaw boundary."""
-        from elspeth.contracts.freeze import deep_thaw
-
+        """The thawed record is value-equal to the JSON-shaped expected fixture,
+        so it is round-trip safe through the freeze/thaw boundary."""
         result = derive_tool_definitions_by_name([_CREATE_BLOB_DECLARATION])
-        assert deep_thaw(result["create_blob"]) == _EXPECTED_CREATE_BLOB_DEFINITION
+        assert result["create_blob"].thawed() == _EXPECTED_CREATE_BLOB_DEFINITION
 
     def test_blob_store_only_names_includes_create_blob(self) -> None:
         assert derive_blob_store_only_names([_CREATE_BLOB_DECLARATION]) == {"create_blob"}

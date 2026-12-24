@@ -36,6 +36,7 @@ import elspeth.web.composer.tool_batch as tool_batch
 from elspeth.contracts.composer_llm_audit import ToolContractDialect
 from elspeth.contracts.composer_messages import AssistantMessage, ComposerMessage, ToolCallRecord, lower_for_provider
 from elspeth.contracts.prompt_guard import DetachedPromptGuardEvidence
+from elspeth.web.composer.call_arguments import CustodySafeArguments
 from elspeth.web.composer.service import ComposerServiceImpl
 from elspeth.web.composer.tool_batch import _BatchAssistant, _replace_llm_tool_call_arguments
 from elspeth.web.composer.tools.wire_projection import encode_semantic_arguments
@@ -153,9 +154,8 @@ class TestReplayFunctionKeepsKeyOrder:
             call_index=0,
             tool_name="set_pipeline",
             tool_call_id="call_1",
-            arguments=pipeline,
+            arguments=CustodySafeArguments.of_call("set_pipeline", pipeline),
             dialect=dialect,
-            semantic=True,
         )
         assert messages[0] is active.message and active.message.tool_calls
         encoded = active.message.tool_calls[0].arguments

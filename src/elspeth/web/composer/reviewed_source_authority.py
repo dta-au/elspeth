@@ -8,6 +8,7 @@ from uuid import UUID
 
 from sqlalchemy import Engine, select
 
+from elspeth.contracts.composer_state import ReviewedSourceFacts, ReviewedSourceRecord
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.trust_boundary import trust_boundary
@@ -21,7 +22,7 @@ _BLOB_PATH_PREFIX = "blob:"
 _BLOB_PATH_KEYS = frozenset({"path", "file"})
 
 
-def _recorded_content_hash_prefix(raw_source: Mapping[str, Any], *, stable_id: str) -> str | None:
+def _recorded_content_hash_prefix(raw_source: ReviewedSourceRecord, *, stable_id: str) -> str | None:
     """Parse the reviewed record's content identity anchor, if recorded.
 
     Source review captures the inspected blob's ``content_hash`` prefix into
@@ -93,7 +94,7 @@ def resolve_reviewed_source_authority(
     engine: Engine | None,
     session_id: str,
     user_id: str | None,
-    reviewed_facts: Mapping[str, Any],
+    reviewed_facts: ReviewedSourceFacts,
     expected_reviewed_anchor_hash: str,
 ) -> ReviewedSourceAuthority | None:
     """Verify current blob custody before granting private source authority.
@@ -240,18 +241,18 @@ def resolve_owned_composition_source_authority(
     ``ReviewedSourceAuthority`` contract without adding private source facts
     to the public proposal.
     """
-    reviewed_sources = {
-        source_name: {
-            "name": source_name,
-            "plugin": source.plugin,
-            "options": deep_thaw(source.options),
-            "observed_columns": [],
-            "sample_rows": [],
-            "on_validation_failure": source.on_validation_failure,
-        }
+    reviewed_sources: dict[str, ReviewedSourceRecord] = {
+        source_name: ReviewedSourceRecord(
+            name=source_name,
+            plugin=source.plugin,
+            options=deep_thaw(source.options),
+            observed_columns=[],
+            sample_rows=[],
+            on_validation_failure=source.on_validation_failure,
+        )
         for source_name, source in state.sources.items()
     }
-    private_facts = {"reviewed_sources": reviewed_sources}
+    private_facts: ReviewedSourceFacts = {"reviewed_sources": reviewed_sources}
     authority = resolve_reviewed_source_authority(
         engine=engine,
         session_id=session_id,

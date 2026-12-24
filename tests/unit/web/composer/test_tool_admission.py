@@ -22,6 +22,7 @@ from elspeth.web.composer.audit import (
     finish_success,
     rebind_dispatch_arguments,
 )
+from elspeth.web.composer.call_arguments import CustodySafeArguments
 from elspeth.web.composer.pipeline_proposal import composition_content_hash
 from elspeth.web.composer.protocol import ToolArgumentError
 from elspeth.web.composer.tool_admission import AdmissionCapture
@@ -210,7 +211,7 @@ def test_all_finalizers_retain_first_admission_across_argument_rebinding() -> No
     assert source.retry_hash == source.arguments_hash
     assert finish_cancelled(source, exc=asyncio.CancelledError()).admission is None
     capture.record(_bind("set_metadata", {"patch": {}}), state, None)
-    audit = rebind_dispatch_arguments(source, {"patch": {"description": "prepared"}})
+    audit = rebind_dispatch_arguments(source, CustodySafeArguments.of_call("set_metadata", {"patch": {"description": "prepared"}}))
     assert audit.arguments_hash != source.arguments_hash
     assert capture.operation is not None
     assert audit.retry_hash == capture.operation.digest
@@ -253,14 +254,26 @@ def test_private_candidate_admission_is_linked_to_one_started_attempt() -> None:
 def test_planner_dispatch_uses_the_same_admitted_projection() -> None:
     state = _empty_state()
     capture = AdmissionCapture.for_call("list_models", state, session_scope="session:a", plugin_snapshot=None)
-    audit, refusal = begin_dispatch_or_arg_error("id", "list_models", {}, actor="primary", version_before=state.version, admission=capture)
+    audit, refusal = begin_dispatch_or_arg_error(
+        "id",
+        "list_models",
+        CustodySafeArguments.of_call("list_models", {}),
+        actor="primary",
+        version_before=state.version,
+        admission=capture,
+    )
     assert refusal is None
     bound = _bind("list_models", {})
     capture.record(bound, state, None)
     assert capture.admitted_arguments is bound.admitted_arguments
     assert audit.operation is capture.operation
     refused, failure = begin_dispatch_or_arg_error(
-        "id", "list_models", {"invalid": float("nan")}, actor="primary", version_before=state.version, admission=capture
+        "id",
+        "list_models",
+        CustodySafeArguments.of_call("list_models", {"invalid": float("nan")}),
+        actor="primary",
+        version_before=state.version,
+        admission=capture,
     )
     assert failure is not None
     assert refused.operation is None

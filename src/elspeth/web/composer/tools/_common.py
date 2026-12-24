@@ -39,7 +39,13 @@ from elspeth.contracts.composer_audit import ToolArgumentErrorCategory
 from elspeth.contracts.composer_effect_receipts import ComposerToolCall, ProposalAcceptance
 from elspeth.contracts.composer_interpretation import InterpretationKind
 from elspeth.contracts.composer_paths import McpConfiguredRootAuthority
-from elspeth.contracts.composer_state import CompositionEdgePayload, CompositionJsonObject, CompositionMetadataPayload, NodeType
+from elspeth.contracts.composer_state import (
+    CompositionEdgePayload,
+    CompositionJsonObject,
+    CompositionMetadataPayload,
+    NodeType,
+    ReviewedSourceRecord,
+)
 from elspeth.contracts.emitted_option import emitted_option_values, env_placeholders_in
 from elspeth.contracts.errors import AuditIntegrityError, FrameworkBugError
 from elspeth.contracts.freeze import deep_thaw, freeze_fields
@@ -677,6 +683,12 @@ class _DiagnosticSourceStatePayload(TypedDict):
     description: str | None
 
 
+class _SetPipelineSourcePayload(_DiagnosticSourceStatePayload):
+    """A source of the exact ``set_pipeline`` arguments. A blob-backed one names its blob instead of a path."""
+
+    blob_id: NotRequired[str]
+
+
 class _DiagnosticOutputStatePayload(TypedDict):
     """A diagnostic sink, with an explicit description unlike the execution view."""
 
@@ -856,6 +868,17 @@ _DATA_CONTAINER_TYPES: Final[tuple[type, ...]] = (dict, MappingProxyType, list, 
 _MAPPING_TYPES: Final[tuple[type, ...]] = (dict, MappingProxyType)
 
 
+class _SetPipelineArgumentsPayload(TypedDict):
+    """The exact ``set_pipeline`` arguments of one graph: ``source`` for the default source alone, else ``sources``."""
+
+    nodes: list[_SetPipelineNodePayload]
+    edges: list[CompositionEdgePayload]
+    outputs: list[_DiagnosticOutputStatePayload]
+    metadata: CompositionMetadataPayload
+    source: NotRequired[_SetPipelineSourcePayload]
+    sources: NotRequired[dict[str, _SetPipelineSourcePayload]]
+
+
 class AppliedComponentEcho(TypedDict, total=False):
     """The post-change components a successful incremental mutation echoes (``_applied_component_echo``).
 
@@ -863,11 +886,11 @@ class AppliedComponentEcho(TypedDict, total=False):
     registry's ``APPLIED_COMPONENT_KEYS`` and the constructor refuses any other.
     """
 
-    source: dict[str, JsonValue]
-    sources: dict[str, dict[str, JsonValue]]
+    source: _SetPipelineSourcePayload
+    sources: dict[str, _SetPipelineSourcePayload]
     nodes: list[_SetPipelineNodePayload]
-    outputs: list[dict[str, JsonValue]]
-    edges: list[dict[str, JsonValue]]
+    outputs: list[_DiagnosticOutputStatePayload]
+    edges: list[CompositionEdgePayload]
 
 
 type _RuntimePreflightValue = None | bool | str | tuple[str, ...] | list[_RuntimePreflightValue] | dict[str, _RuntimePreflightValue]
@@ -3887,7 +3910,7 @@ class ReviewedSourceAuthority:
 
     session_id: str
     reviewed_anchor_hash: str
-    reviewed_sources: Mapping[str, Any]
+    reviewed_sources: Mapping[str, ReviewedSourceRecord]
     verified_blob_paths: Mapping[str, str]
 
     def __post_init__(self) -> None:
@@ -4275,7 +4298,7 @@ def _serialize_set_pipeline_source(
     source: SourceSpec,
     *,
     allow_blob_binding: bool,
-) -> tuple[dict[str, Any] | None, str | None]:
+) -> tuple[_SetPipelineSourcePayload | None, str | None]:
     options = _serialize_authoring_options(source.options)
     blob_ref = source.options["blob_ref"] if "blob_ref" in source.options else None
     if blob_ref is not None:
@@ -4317,10 +4340,10 @@ def _serialize_set_pipeline_source(
     )
 
 
-def _serialize_set_pipeline_arguments(state: CompositionState) -> tuple[dict[str, Any] | None, str | None]:
+def _serialize_set_pipeline_arguments(state: CompositionState) -> tuple[_SetPipelineArgumentsPayload | None, str | None]:
     """Build the exact public authoring payload accepted by set_pipeline."""
     try:
-        payload: dict[str, Any] = {
+        payload: _SetPipelineArgumentsPayload = {
             "nodes": [_serialize_set_pipeline_node(node) for node in state.nodes],
             "edges": [_serialize_edge(edge) for edge in state.edges],
             "outputs": [
@@ -4348,7 +4371,7 @@ def _serialize_set_pipeline_arguments(state: CompositionState) -> tuple[dict[str
         payload["source"] = source_payload
         return payload, None
 
-    serialized_sources: dict[str, dict[str, Any]] = {}
+    serialized_sources: dict[str, _SetPipelineSourcePayload] = {}
     for source_name, source in state.sources.items():
         try:
             source_payload, error = _serialize_set_pipeline_source(
@@ -4446,13 +4469,13 @@ def _applied_component_echo(
     # is narrowed: same bytes redacted, and the echo is then assembled directly
     # in its closed shape (AppliedComponentEcho) with no round-trip through an
     # open dict.
-    payload = redact_source_storage_path(payload)
+    redacted = redact_source_storage_path(dict(payload))
 
     echo: AppliedComponentEcho = {}
-    if "source" in payload and SOURCE_COMPONENT_ID in source_names:
-        echo["source"] = payload["source"]
-    if "sources" in payload:
-        serialized_sources = payload["sources"]
+    if "source" in redacted and SOURCE_COMPONENT_ID in source_names:
+        echo["source"] = redacted["source"]
+    if "sources" in redacted:
+        serialized_sources = redacted["sources"]
         selected = {name: serialized_sources[name] for name in source_names if name in serialized_sources}
         if selected:
             echo["sources"] = selected

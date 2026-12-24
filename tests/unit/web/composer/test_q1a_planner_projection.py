@@ -20,6 +20,7 @@ from elspeth.web.composer import pipeline_planner
 from elspeth.web.composer.audit import BufferingRecorder, PrivateCandidateStatus, PrivateCandidateWithoutResult
 from elspeth.web.composer.diagnostic_evidence import build_private_tool_evidence
 from elspeth.web.composer.pipeline_planner import PipelinePlannerError
+from elspeth.web.composer.received_arguments import ReceivedToolArguments
 from elspeth.web.composer.tool_dictionary.owners import ToolId
 from elspeth.web.composer.tools._common import ToolContext
 from tests.unit.web.composer.test_pipeline_planner import (
@@ -225,7 +226,7 @@ async def test_noncanonical_discovery_object_is_audited_then_repaired(
         )
     assert caught.value.planner_code is ComposerPlannerCode.DECLINED
     dispatch.assert_called_once()
-    assert dispatch.call_args.args[:2] == (name, semantic)
+    assert dispatch.call_args.args[:2] == (name, ReceivedToolArguments(semantic))
     initial, receiving, after_repair = completion.requests
     for request in (initial, receiving):
         assert name in {tool["function"]["name"] for tool in request["tools"]}

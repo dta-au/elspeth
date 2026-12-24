@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
 from dataclasses import dataclass, replace
-from typing import Any
 
 from elspeth.contracts.freeze import freeze_fields
+from elspeth.web.composer.call_arguments import RedactedToolArguments
+from elspeth.web.composer.received_arguments import ReceivedToolArguments
 from elspeth.web.composer.redaction import SetPipelineArgumentsModel
 from elspeth.web.composer.tools._common import _validate_mutation_arguments
 from elspeth.web.composer.tools._registry import resolve_tool_effects
@@ -17,10 +17,10 @@ class ToolProposalSummary:
     summary: str
     rationale: str
     affects: tuple[str, ...]
-    arguments_redacted_json: Mapping[str, Any]
+    redacted_arguments: RedactedToolArguments
 
     def __post_init__(self) -> None:
-        freeze_fields(self, "affects", "arguments_redacted_json")
+        freeze_fields(self, "affects")
 
     def with_notes(self, notes: tuple[str, ...]) -> ToolProposalSummary:
         """State what the preview left unchecked, for the planner and whoever approves the call."""
@@ -31,24 +31,17 @@ def _plural(count: int, singular: str) -> str:
     return f"{count} {singular}" if count == 1 else f"{count} {singular}s"
 
 
-def _string_argument(arguments: Mapping[str, Any], key: str) -> str | None:
-    if key not in arguments:
-        return None
-    value = arguments[key]
-    return value if type(value) is str and value and not value.startswith("<redacted") else None
-
-
 def build_tool_proposal_summary(
     *,
     tool_name: str,
-    arguments: Mapping[str, Any],
-    redacted_arguments: Mapping[str, Any],
+    arguments: ReceivedToolArguments,
+    redacted_arguments: RedactedToolArguments,
 ) -> ToolProposalSummary:
     rationale = "Requested by the current composer turn."
     affects = tuple(domain.value for domain in resolve_tool_effects(tool_name, arguments).domains)
 
     if tool_name == "set_pipeline":
-        validated = _validate_mutation_arguments(SetPipelineArgumentsModel, arguments, "set_pipeline arguments")
+        validated = _validate_mutation_arguments(SetPipelineArgumentsModel, arguments.to_wire(), "set_pipeline arguments")
         source_count = len(validated.sources) if validated.sources is not None else 1
         node_count = len(validated.nodes)
         output_count = len(validated.outputs)
@@ -59,57 +52,52 @@ def build_tool_proposal_summary(
             ),
             rationale=rationale,
             affects=affects,
-            arguments_redacted_json=redacted_arguments,
+            redacted_arguments=redacted_arguments,
         )
 
     if tool_name == "set_source":
-        label = _string_argument(redacted_arguments, "plugin") or "source"
+        label = redacted_arguments.text("plugin") or "source"
         return ToolProposalSummary(
             summary=f"Set the pipeline source to {label}.",
             rationale=rationale,
             affects=affects,
-            arguments_redacted_json=redacted_arguments,
+            redacted_arguments=redacted_arguments,
         )
 
-    if tool_name == "upsert_node" and "routing_only" in redacted_arguments and redacted_arguments["routing_only"] is True:
+    if tool_name == "upsert_node" and "routing_only" in redacted_arguments.value and redacted_arguments.value["routing_only"] is True:
         # A routing-only edit names exactly what it rewires; the generic card
         # would read as a whole-node replacement that drops the options.
-        label = _string_argument(redacted_arguments, "id") or "selected node"
-        routes = [
-            f'{key} "{value}"'
-            for key in ("input", "on_success", "on_error")
-            if (value := _string_argument(redacted_arguments, key)) is not None
-        ]
+        label = redacted_arguments.text("id") or "selected node"
+        routes = [f'{key} "{value}"' for key in ("input", "on_success", "on_error") if (value := redacted_arguments.text(key)) is not None]
         return ToolProposalSummary(
             summary=f'Rewire node "{label}": {", ".join(routes)}.',
             rationale=rationale,
             affects=affects,
-            arguments_redacted_json=redacted_arguments,
+            redacted_arguments=redacted_arguments,
         )
 
     if tool_name == "patch_node_options":
-        label = _string_argument(redacted_arguments, "node_id") or "selected node"
+        label = redacted_arguments.text("node_id") or "selected node"
         return ToolProposalSummary(
             summary=f'Update options for node "{label}".',
             rationale=rationale,
             affects=affects,
-            arguments_redacted_json=redacted_arguments,
+            redacted_arguments=redacted_arguments,
         )
 
     if tool_name == "change_substring":
-        target = redacted_arguments.get("target")
         label = "selected prompt"
-        if isinstance(target, Mapping) and _string_argument(target, "kind") in ("node_option", "prompt_part"):
-            node_id = _string_argument(target, "node_id")
+        if redacted_arguments.text("target", "kind") in ("node_option", "prompt_part"):
+            node_id = redacted_arguments.text("target", "node_id")
             if node_id is not None:
                 label = f'node "{node_id}"'
-        edits = redacted_arguments.get("edits")
+        edits = redacted_arguments.value.get("edits")
         count = len(edits) if isinstance(edits, list | tuple) else 0
         return ToolProposalSummary(
             summary=f"Edit prompt text on {label} — {_plural(count, 'exact edit')}.",
             rationale=rationale,
             affects=affects,
-            arguments_redacted_json=redacted_arguments,
+            redacted_arguments=redacted_arguments,
         )
 
     if tool_name == "patch_source_options":
@@ -117,16 +105,16 @@ def build_tool_proposal_summary(
             summary="Update source options.",
             rationale=rationale,
             affects=affects,
-            arguments_redacted_json=redacted_arguments,
+            redacted_arguments=redacted_arguments,
         )
 
     if tool_name == "patch_output_options":
-        label = _string_argument(redacted_arguments, "sink_name") or "selected output"
+        label = redacted_arguments.text("sink_name") or "selected output"
         return ToolProposalSummary(
             summary=f'Update options for output "{label}".',
             rationale=rationale,
             affects=affects,
-            arguments_redacted_json=redacted_arguments,
+            redacted_arguments=redacted_arguments,
         )
 
     if tool_name == "request_interpretation_review":
@@ -142,12 +130,12 @@ def build_tool_proposal_summary(
             summary="Surface an interpretation draft for user review.",
             rationale="Review the planner's proposed interpretation or assumption before it is accepted into the pipeline.",
             affects=affects,
-            arguments_redacted_json=redacted_arguments,
+            redacted_arguments=redacted_arguments,
         )
 
     if tool_name in {"create_blob", "update_blob", "delete_blob"}:
         verb = {"create_blob": "Create", "update_blob": "Overwrite", "delete_blob": "Delete"}[tool_name]
-        blob_id = _string_argument(redacted_arguments, "blob_id")
+        blob_id = redacted_arguments.text("blob_id")
         target = f'session file "{blob_id}"' if blob_id else "a session file"
         summary = f"{verb} {target}."
     elif tool_name == "request_advisor_hint":
@@ -160,5 +148,5 @@ def build_tool_proposal_summary(
         summary=summary,
         rationale=rationale,
         affects=affects,
-        arguments_redacted_json=redacted_arguments,
+        redacted_arguments=redacted_arguments,
     )

@@ -8,31 +8,15 @@ from typing import TYPE_CHECKING, Final, Literal, TypedDict
 
 from elspeth.contracts.composer_audit import ComposerArgErrorPayload, SchemaViolationCode
 from elspeth.web.composer.audit import canonicalize_pydantic_cause, canonicalize_schema_violations
+from elspeth.web.composer.call_arguments import UNKNOWN_TOOL_REDACTION_STATUS, InvalidCallArguments, UnknownToolArguments
 from elspeth.web.composer.error_codes import TOOL_ARGUMENT_ERROR_CODES
 from elspeth.web.composer.protocol import ToolArgumentError
 from elspeth.web.composer.redaction import safe_arg_error_class
 from elspeth.web.composer.tools._dispatch import declared_argument_length_bounds, declared_argument_names
 from elspeth.web.composer.tools.wire_projection import EmptyArgumentsMarker, EnvelopeUnwrap, WireTool
 
-INVALID_TOOL_ARGUMENTS_REDACTION_STATUS: Final[str] = "invalid_tool_arguments"
-UNKNOWN_TOOL_REDACTION_STATUS: Final[Literal["unknown_tool"]] = "unknown_tool"
-
 if TYPE_CHECKING:
     from elspeth.web.composer.redaction_telemetry import RedactionTelemetry
-
-
-class ArgErrorArgumentsProjection(TypedDict):
-    """The value-free arguments stored for an ARG_ERROR tool invocation."""
-
-    _redaction_status: str
-    error_class: str | None
-    field_count: int
-
-
-class UnknownToolArgumentsProjection(TypedDict):
-    """Value-free argument projection for an unknown tool."""
-
-    _redaction_status: Literal["unknown_tool"]
 
 
 class UnknownToolErrorData(TypedDict):
@@ -47,19 +31,19 @@ class UnknownToolResponseProjection(TypedDict):
     data: UnknownToolErrorData
 
 
-def arg_error_arguments_projection(*, error_class: str | None, field_count: int) -> ArgErrorArgumentsProjection:
-    """Return the value-free argument projection for an ARG_ERROR invocation."""
-    return {
-        "_redaction_status": INVALID_TOOL_ARGUMENTS_REDACTION_STATUS,
-        "error_class": safe_arg_error_class(error_class),
-        "field_count": field_count,
-    }
+def arg_error_arguments(*, error_class: str | None, field_count: int | None) -> InvalidCallArguments:
+    """Return the value-free arguments of an ARG_ERROR invocation.
+
+    ``field_count`` is the number of the tool's own fields that the model
+    sent; ``None``, where no object was decoded, leaves the key out.
+    """
+    return InvalidCallArguments(error_class=safe_arg_error_class(error_class), field_count=field_count)
 
 
-def unknown_tool_arguments_redaction(*, telemetry: RedactionTelemetry) -> UnknownToolArgumentsProjection:
-    """Return the fixed value-free argument shape for an unknown tool."""
+def unknown_tool_arguments_redaction(*, telemetry: RedactionTelemetry) -> UnknownToolArguments:
+    """Count the redaction and return the value-free arguments of an unknown tool."""
     telemetry.unknown_tool_redacted()
-    return {"_redaction_status": UNKNOWN_TOOL_REDACTION_STATUS}
+    return UnknownToolArguments()
 
 
 def unknown_tool_response_redaction() -> UnknownToolResponseProjection:

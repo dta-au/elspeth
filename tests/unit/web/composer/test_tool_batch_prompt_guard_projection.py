@@ -289,7 +289,7 @@ async def _produce_feedback(
         assert not dispatch.turn_has_mutation and not dispatch.turn_has_discovery
         assert dispatch.private_invocations[0].status is ComposerToolStatus.SUCCESS
     else:
-        assert tool.content == json.dumps({"error": error})
+        assert tool.content == json.dumps({"success": False, "error_code": "wire_not_object", "error": error})
         assert outcome.error_class == "ToolArgumentError"
         assert outcome.error_category is ToolArgumentErrorCategory.WIRE_NOT_OBJECT
         assert dispatch.turn_has_mutation and not dispatch.turn_has_discovery

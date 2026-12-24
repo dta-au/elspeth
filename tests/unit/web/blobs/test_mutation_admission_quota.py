@@ -13,7 +13,7 @@ from elspeth.contracts.blobs import StorageAccountingUnavailableError
 from elspeth.contracts.composer_effect_receipts import UserRequest
 from elspeth.contracts.session_operation import SessionOperationKind
 from elspeth.web.blobs.service import BlobServiceImpl, _atomic_write_blob, content_hash
-from elspeth.web.composer.tools.binding import ReceivedToolArguments
+from elspeth.web.composer.received_arguments import ReceivedToolArguments
 from elspeth.web.composer.tools.blobs import admit_blob_mutation
 from elspeth.web.coordination.sqlite_authority import SQLiteLocalSessionOperationAuthority
 from elspeth.web.sessions.models import output_storage_reservations_table, quota_policies_table

@@ -702,6 +702,13 @@ class PipelineMetadata:
         )
 
 
+class PipelineMetadataPatch(TypedDict, total=False):
+    """The metadata fields one edit replaces. An absent field keeps its value."""
+
+    name: str
+    description: str
+
+
 class CompositionRestoreError(ValueError):
     """A composition cannot be stored or restored in its given shape."""
 
@@ -9155,8 +9162,8 @@ class CompositionState:
         edges = tuple(e for e in self.edges if e.from_node != output_name and e.to_node != output_name)
         return replace(self, outputs=outputs, edges=edges, version=self.version + 1)
 
-    def with_metadata(self, patch: dict[str, Any]) -> CompositionState:
-        """Update metadata fields from partial dict. Version incremented."""
+    def with_metadata(self, patch: PipelineMetadataPatch) -> CompositionState:
+        """Replace the metadata fields that ``patch`` carries. Version incremented."""
         current = self.metadata
         name = patch["name"] if "name" in patch else current.name
         description = patch["description"] if "description" in patch else current.description

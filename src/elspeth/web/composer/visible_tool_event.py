@@ -23,7 +23,7 @@ from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.json_parser import parse_json_strict
 from elspeth.contracts.session_operation import SessionOperationContext, SessionOperationKind
 from elspeth.web.composer.bounded_json import bounded_json_loads
-from elspeth.web.composer.pipeline_custody import inline_custody_audit_projection
+from elspeth.web.composer.inline_content import INLINE_CONTENT_MARKER
 from elspeth.web.composer.stored_tool_invocation import (
     EarlierReleaseStoredToolInvocationError,
     StoredToolInvocation,
@@ -57,7 +57,8 @@ def _inline_custody_safe_text(value: str) -> tuple[str | None, str | None]:
         document = _unique_json_object(pairs)
         if "inline_blob" not in document:
             return document
-        projected = dict(inline_custody_audit_projection(document))
+        # The decoder calls this hook for the inner objects first, so only this level is left.
+        projected: dict[str, JsonValue] = {**document, "inline_blob": INLINE_CONTENT_MARKER}
         changed = changed or projected != document
         return projected
 

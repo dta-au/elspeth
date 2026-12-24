@@ -17,10 +17,9 @@ from collections import Counter
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from typing import Final
 
-from pydantic import JsonValue
-
 from elspeth.contracts.composer_llm_audit import ComposerContextBudgetRecord, ComposerLLMCall, ComposerLLMRequestByteSplit
 from elspeth.contracts.composer_messages import AssistantMessage, ComposerMessage, ToolResultMessage, lower_for_provider
+from elspeth.contracts.composer_provider_request import FunctionTool
 from elspeth.contracts.composer_result_origin import ToolResultOrigin, ToolResultVariant
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.core.canonical import canonical_json
@@ -50,12 +49,12 @@ CONTEXT_BUDGET_OMISSION_ALLOWANCE_BYTES: Final[int] = 256
 CONTEXT_BUDGET_TRANSCRIPT_GAP_ALLOWANCE_BYTES: Final[int] = 64
 
 
-def message_bytes(messages: Sequence[ComposerMessage], tools: Sequence[Mapping[str, JsonValue]] | None) -> ComposerLLMRequestByteSplit:
+def message_bytes(messages: Sequence[ComposerMessage], tools: Sequence[FunctionTool] | None) -> ComposerLLMRequestByteSplit:
     """Measure a request the way its call record will."""
     return _hash_and_measure_request(lower_for_provider(messages).messages, list(tools) if tools is not None else None)[2]
 
 
-def request_wire_bytes(messages: Sequence[ComposerMessage], tools: Sequence[Mapping[str, JsonValue]] | None) -> int:
+def request_wire_bytes(messages: Sequence[ComposerMessage], tools: Sequence[FunctionTool] | None) -> int:
     """Canonical UTF-8 bytes of a request's ``{messages, tools}`` as the wire carries them.
 
     The one measure the context budget judges both ceilings on. It is the
@@ -69,12 +68,12 @@ def request_wire_bytes(messages: Sequence[ComposerMessage], tools: Sequence[Mapp
     return detached_request_wire_bytes(lower_for_provider(messages).messages, tools)
 
 
-def detached_request_wire_bytes(messages: Sequence[Mapping[str, object]], tools: Sequence[Mapping[str, JsonValue]] | None) -> int:
+def detached_request_wire_bytes(messages: Sequence[Mapping[str, object]], tools: Sequence[FunctionTool] | None) -> int:
     """Measure already-detached wire messages without re-admitting them."""
     return len(canonical_json({"messages": list(messages), "tools": list(tools) if tools is not None else []}).encode("utf-8"))
 
 
-def message_wire_split(messages: Sequence[ComposerMessage], tools: Sequence[Mapping[str, JsonValue]] | None) -> ComposerLLMRequestByteSplit:
+def message_wire_split(messages: Sequence[ComposerMessage], tools: Sequence[FunctionTool] | None) -> ComposerLLMRequestByteSplit:
     """Each message's and the tool block's own wire bytes, for naming a refusal's largest component.
 
     A message is sized by its whole canonical JSON, so tool-call arguments

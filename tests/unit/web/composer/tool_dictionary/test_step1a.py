@@ -56,7 +56,7 @@ def test_live_universe_and_inventory() -> None:
     records = check_inventory(snapshot, entries, backlog)
     assert len(records) == 55
     assert {record.tool.value for record in records} == snapshot.universe
-    assert {evaluate_inventory(record).verdict for record in records} == {InventoryVerdict.INVENTORY_ONLY}
+    assert {evaluate_inventory(record, None).verdict for record in records} == {InventoryVerdict.INVENTORY_ONLY}
     audit = next(record for record in records if record.tool.value == "get_audit_info")
     assert len(audit.members) == 7
     assert [claim.id for claim in parse_shared(ENTRIES / "shared.yaml").claims] == ["framing.q1b_i"]
@@ -262,8 +262,19 @@ def test_f18_yaml_cannot_own_descriptor_fact() -> None:
         FactOwner(FactKind.WIRE_SCHEMA, ("parameters",), YamlOwnerRef(PurePosixPath("sample.yaml"), "qualification.complete"))
 
 
-def test_f1_verdict_type_has_no_verified() -> None:
-    assert tuple(InventoryVerdict) == (InventoryVerdict.INVENTORY_ONLY, InventoryVerdict.DIVERGENT)
+@pytest.mark.parametrize("verdict", tuple(InventoryVerdict))
+def test_f1_no_verdict_is_ever_read_from_an_entry(tmp_path: Path, verdict: InventoryVerdict) -> None:
+    path = tmp_path / "sample.yaml"
+    claim = "  - id: qualification.complete\n    kind: inventory\n    ruling: open\n"
+    path.write_text(f"schema_version: 1\nnamespace: sample\nclaims:\n{claim}", encoding="utf-8")
+    assert parse_entry(path).claims == (InventoryClaim("qualification.complete", "open"),)
+    for body in (
+        f"schema_version: 1\nnamespace: sample\nverdict: {verdict.value}\nclaims:\n{claim}",
+        f"schema_version: 1\nnamespace: sample\nclaims:\n{claim}    verdict: {verdict.value}\n",
+    ):
+        path.write_text(body, encoding="utf-8")
+        with pytest.raises(ValueError, match="unexpected or missing YAML fields"):
+            parse_entry(path)
 
 
 def test_entry_path_vocabulary_is_closed() -> None:

@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import hmac
 from collections.abc import Mapping
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
@@ -29,7 +29,6 @@ from elspeth.contracts.blobs import (
 from elspeth.contracts.composer_effect_receipts import EffectArgumentsDigest, EffectOrigin
 from elspeth.contracts.enums import CreationModality
 from elspeth.contracts.errors import AuditIntegrityError
-from elspeth.contracts.freeze import freeze_fields
 from elspeth.contracts.session_operation import SessionOperationContext
 from elspeth.web.async_workers import run_sync_in_worker
 from elspeth.web.blobs.service import (
@@ -43,13 +42,13 @@ from elspeth.web.blobs.service import (
     sanitize_filename,
 )
 from elspeth.web.composer.authority_hashing import canonical_json_and_hash, composer_authority_hash, project_composer_authority_payload
+from elspeth.web.composer.call_arguments import CustodySafeArguments
+from elspeth.web.composer.inline_content import INLINE_CONTENT_MARKER
+from elspeth.web.composer.received_arguments import DispatchableArguments
 from elspeth.web.sessions.protocol import SessionOperationAuthority
 
 if TYPE_CHECKING:
     from elspeth.web.composer.tools.blobs import _PreparedBlobCreate
-
-
-_AUDIT_REDACTION_MARKER = "[redacted inline content held for custody]"
 
 
 def _detached_json(value: Any) -> Any:
@@ -59,34 +58,6 @@ def _detached_json(value: Any) -> Any:
     if type(value) is list:
         return [_detached_json(child) for child in value]
     return value
-
-
-def inline_custody_audit_projection(arguments: Mapping[str, Any]) -> Mapping[str, Any]:
-    """Return an audit-safe projection before candidate validation begins.
-
-    Malformed drafts still open a dispatch audit.  Replacing the entire
-    untrusted ``content`` value up front prevents an invalid draft from
-    leaking bytes through ``DispatchAudit`` before the redaction manifest can
-    validate the surrounding shape.
-    """
-    projected_value = _detached_json(dict(arguments))
-    if type(projected_value) is not dict:
-        raise AuditIntegrityError("Pipeline custody audit projection must remain an object")
-    projected = projected_value
-
-    def _redact(value: Any) -> None:
-        if type(value) is dict:
-            for key, child in value.items():
-                if key == "inline_blob":
-                    value[key] = _AUDIT_REDACTION_MARKER
-                else:
-                    _redact(child)
-        elif type(value) is list:
-            for child in value:
-                _redact(child)
-
-    _redact(projected)
-    return projected
 
 
 def inline_custody_manifest_redaction_input(arguments: Mapping[str, Any]) -> dict[str, JsonValue]:
@@ -104,11 +75,11 @@ def inline_custody_manifest_redaction_input(arguments: Mapping[str, Any]) -> dic
     def _restore(value: Any) -> None:
         if type(value) is dict:
             for key, child in value.items():
-                if key == "inline_blob" and child == _AUDIT_REDACTION_MARKER:
+                if key == "inline_blob" and child == INLINE_CONTENT_MARKER:
                     value[key] = {
                         "filename": "redacted-inline-content",
                         "mime_type": "text/plain",
-                        "content": _AUDIT_REDACTION_MARKER,
+                        "content": INLINE_CONTENT_MARKER,
                     }
                 else:
                     _restore(child)
@@ -118,17 +89,6 @@ def inline_custody_manifest_redaction_input(arguments: Mapping[str, Any]) -> dic
 
     _restore(restored)
     return cast(dict[str, JsonValue], restored)
-
-
-def _contains_inline_blob(value: Any) -> bool:
-    """Find leftover inline content, treating a JSON null as an absent binding."""
-    if type(value) is dict:
-        if "inline_blob" in value and value["inline_blob"] is not None:
-            return True
-        return any(_contains_inline_blob(child) for child in value.values())
-    if type(value) is list:
-        return any(_contains_inline_blob(child) for child in value)
-    return False
 
 
 @dataclass(frozen=True, slots=True)
@@ -143,7 +103,7 @@ class PipelineCustodyPreparation:
     this recorded ceiling nothing would trip if they diverged.
     """
 
-    arguments: Mapping[str, Any]
+    arguments: CustodySafeArguments
     authority_arguments_canonical: str
     arguments_digest: EffectArgumentsDigest
     request: InlineCustodyRequest
@@ -154,29 +114,40 @@ class PipelineCustodyPreparation:
     def __post_init__(self) -> None:
         if type(self.max_storage_per_session) is not int or self.max_storage_per_session <= 0:
             raise AuditIntegrityError("Pipeline custody max_storage_per_session must be a positive exact integer")
-        freeze_fields(self, "arguments")
 
 
-def _validate_prepared_inline_blob(
-    inline_blob: Mapping[str, Any],
-    prepared: _PreparedBlobCreate,
-) -> None:
+@dataclass(frozen=True, slots=True)
+class _DraftInlineContent:
+    """The inline file of a draft, as far as custody compares it with the prepared file."""
+
+    content: str = field(repr=False)
+    mime_type: str
+    filename: str
+    description: str | None
+
+    @classmethod
+    def parse(cls, inline_blob: Mapping[str, Any]) -> _DraftInlineContent:
+        """Read the four fields of an authored ``inline_blob`` or refuse it."""
+        content = inline_blob["content"] if "content" in inline_blob else None
+        mime_type = inline_blob["mime_type"] if "mime_type" in inline_blob else None
+        filename = inline_blob["filename"] if "filename" in inline_blob else None
+        description = inline_blob["description"] if "description" in inline_blob else None
+        if type(content) is not str:
+            raise AuditIntegrityError("Pipeline custody inline content must be a string")
+        if type(mime_type) is not str:
+            raise AuditIntegrityError("Pipeline custody inline MIME type must be a string")
+        if type(filename) is not str:
+            raise AuditIntegrityError("Pipeline custody inline filename must be a string")
+        if description is not None and type(description) is not str:
+            raise AuditIntegrityError("Pipeline custody inline description must be a string or null")
+        return cls(content, mime_type, filename, description)
+
+
+def _validate_prepared_inline_blob(inline: _DraftInlineContent, prepared: _PreparedBlobCreate) -> None:
     """Fail closed unless candidate bytes exactly match removed arguments."""
-    inline_content = inline_blob["content"] if "content" in inline_blob else None
-    inline_mime_type = inline_blob["mime_type"] if "mime_type" in inline_blob else None
-    inline_filename = inline_blob["filename"] if "filename" in inline_blob else None
-    inline_description = inline_blob["description"] if "description" in inline_blob else None
-    if type(inline_content) is not str:
-        raise AuditIntegrityError("Pipeline custody inline content must be a string")
-    if type(inline_mime_type) is not str:
-        raise AuditIntegrityError("Pipeline custody inline MIME type must be a string")
-    if type(inline_filename) is not str:
-        raise AuditIntegrityError("Pipeline custody inline filename must be a string")
-    if inline_description is not None and type(inline_description) is not str:
-        raise AuditIntegrityError("Pipeline custody inline description must be a string or null")
     try:
-        inline_bytes = inline_content.encode("utf-8")
-        inline_safe_filename = sanitize_filename(inline_filename)
+        inline_bytes = inline.content.encode("utf-8")
+        inline_safe_filename = sanitize_filename(inline.filename)
     except (UnicodeEncodeError, ValueError) as exc:
         raise AuditIntegrityError("Pipeline custody inline candidate metadata is invalid") from exc
 
@@ -185,11 +156,11 @@ def _validate_prepared_inline_blob(
         raise AuditIntegrityError("Pipeline custody prepared content hash does not match prepared bytes")
     if not hmac.compare_digest(inline_bytes, prepared.content_bytes):
         raise AuditIntegrityError("Pipeline custody prepared bytes do not match inline arguments")
-    if inline_mime_type != prepared.mime_type:
+    if inline.mime_type != prepared.mime_type:
         raise AuditIntegrityError("Pipeline custody prepared MIME type does not match inline arguments")
     if inline_safe_filename != prepared.filename:
         raise AuditIntegrityError("Pipeline custody prepared filename does not match inline arguments")
-    if inline_description != prepared.description:
+    if inline.description != prepared.description:
         raise AuditIntegrityError("Pipeline custody prepared description does not match inline arguments")
 
 
@@ -207,7 +178,7 @@ def prompt_call_arguments_hash(arguments: Mapping[str, JsonValue], prepared_sour
         inline_blob = source.get("inline_blob")
         if type(inline_blob) is not dict:
             raise AuditIntegrityError("Pipeline custody requires canonical source.inline_blob arguments")
-        _validate_prepared_inline_blob(inline_blob, prepared_source)
+        _validate_prepared_inline_blob(_DraftInlineContent.parse(inline_blob), prepared_source)
         # Preserve every declared field of the original call. Only the source
         # bytes are replaced; source creation itself keeps its own identity.
         del inline_blob["content"]
@@ -216,7 +187,7 @@ def prompt_call_arguments_hash(arguments: Mapping[str, JsonValue], prepared_sour
 
 
 def prepare_pipeline_custody(
-    arguments: Mapping[str, Any],
+    arguments: DispatchableArguments,
     prepared: _PreparedBlobCreate | None,
     *,
     session_id: str,
@@ -241,7 +212,7 @@ def prepare_pipeline_custody(
     if str(session_uuid) != session_id:
         raise AuditIntegrityError("Pipeline custody session_id must be a canonical UUID string")
 
-    safe_arguments = _detached_json(dict(arguments))
+    safe_arguments = arguments.to_wire()
     if prepared is None and not prompt_blobs:
         raise AuditIntegrityError("Pipeline custody requires at least one prepared file")
 
@@ -272,7 +243,7 @@ def prepare_pipeline_custody(
         inline_blob = source["inline_blob"] if "inline_blob" in source else None
         if type(inline_blob) is not dict:
             raise AuditIntegrityError("Pipeline custody requires canonical source.inline_blob arguments")
-        _validate_prepared_inline_blob(inline_blob, prepared)
+        _validate_prepared_inline_blob(_DraftInlineContent.parse(inline_blob), prepared)
         if "blob_id" in source and source["blob_id"] is not None:
             raise AuditIntegrityError("Pipeline custody refuses source arguments containing both blob_id and inline_blob")
         options = source["options"] if "options" in source else None
@@ -317,7 +288,7 @@ def prepare_pipeline_custody(
         member = container.get(keys[-1])
         if type(member) is not dict or type(member.get("inline_blob")) is not dict:
             raise AuditIntegrityError("Pipeline custody prompt inline_blob is missing")
-        _validate_prepared_inline_blob(member["inline_blob"], item)
+        _validate_prepared_inline_blob(_DraftInlineContent.parse(member["inline_blob"]), item)
         prompt_request = _request(item)
         requests.append(prompt_request)
         marker = {
@@ -327,8 +298,6 @@ def prepare_pipeline_custody(
         }
         container[keys[-1]] = marker
         prompt_markers.append(marker)
-    if _contains_inline_blob(safe_arguments):
-        raise AuditIntegrityError("Pipeline custody rewrite left an inline_blob member in proposal arguments")
     if prompt_markers:
         identity_hash = prompt_arguments_hash or composer_authority_hash(safe_arguments)
         source_count = 1 if prepared is not None else 0
@@ -349,7 +318,7 @@ def prepare_pipeline_custody(
             raise AuditIntegrityError("Pipeline custody identity changed after safe argument hashing")
         rebound.append(final_request)
     return PipelineCustodyPreparation(
-        arguments=safe_arguments,
+        arguments=CustodySafeArguments.of_rewritten(safe_arguments),
         authority_arguments_canonical=authority_canonical,
         arguments_digest=arguments_digest,
         request=rebound[0],

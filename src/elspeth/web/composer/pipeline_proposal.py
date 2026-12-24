@@ -29,10 +29,11 @@ from elspeth.contracts.composer_state import (
     CompositionOutputPayload,
     CompositionSourcePayload,
     CompositionStatePayload,
+    ReviewedSourceFacts,
 )
 from elspeth.contracts.declaration_contracts import resolve_payload_schema_key_sets
 from elspeth.contracts.errors import AuditIntegrityError
-from elspeth.contracts.freeze import FrozenJsonArray, deep_thaw, freeze_fields
+from elspeth.contracts.freeze import FrozenJsonArray, freeze_fields
 from elspeth.core.canonical import canonical_json, stable_hash
 from elspeth.web.composer._state_json import thaw_composition_authority_object
 from elspeth.web.composer.authority_hashing import composer_authority_hash, project_composer_authority_payload
@@ -82,16 +83,6 @@ class PresentBase:
 ProposalBase = AbsentBase | PresentBase
 
 
-class PipelineProposalData(TypedDict):
-    """Strict JSON-safe persistence shape returned by ``to_dict``."""
-
-    pipeline: dict[str, Any]
-    draft_hash: str
-    base: dict[str, str]
-    repair_count: int
-    skill_hash: str
-
-
 class OwnedCompositionStateAuthorityData(CompositionContentPayload):
     """Closed proposer-owned state after its current shape and exact round trip."""
 
@@ -104,9 +95,6 @@ def _payload_field_names(schema: type) -> frozenset[str]:
 
 
 _OWNED_COMPOSITION_STATE_FIELDS = _payload_field_names(OwnedCompositionStateAuthorityData)
-_PROPOSAL_FIELDS = _payload_field_names(PipelineProposalData)
-_ABSENT_BASE_FIELDS = frozenset(field.name for field in dataclass_fields(AbsentBase))
-_PRESENT_BASE_FIELDS = frozenset(field.name for field in dataclass_fields(PresentBase))
 
 
 class _OwnedCompositionExecutionOutput(TypedDict):
@@ -138,18 +126,6 @@ def _base_to_dict(base: ProposalBase) -> dict[str, str]:
             "composition_content_hash": base.composition_content_hash,
         }
     raise AuditIntegrityError("PipelineProposal base must be AbsentBase or PresentBase")
-
-
-def _canonical_uuid_text(value: object, field_name: str) -> str:
-    if type(value) is not str:
-        raise AuditIntegrityError(f"{field_name} must be a canonical UUID string")
-    try:
-        parsed = UUID(value)
-    except ValueError as exc:
-        raise AuditIntegrityError(f"{field_name} must be a canonical UUID string") from exc
-    if str(parsed) != value:
-        raise AuditIntegrityError(f"{field_name} must be a canonical lowercase UUID string")
-    return value
 
 
 def _validate_and_freeze_strict_json_value(
@@ -255,7 +231,7 @@ def _validate_and_freeze_canonical_mapping(value: Mapping[str, Any], field_name:
     return cast(Mapping[str, Any], frozen)
 
 
-def reviewed_anchor_hash(reviewed_facts: Mapping[str, Any]) -> str:
+def reviewed_anchor_hash(reviewed_facts: ReviewedSourceFacts) -> str:
     """Hash a detached, recursively immutable snapshot of reviewed facts."""
     frozen_facts = _validate_and_freeze_canonical_mapping(reviewed_facts, "reviewed_facts")
     preimage = {
@@ -459,16 +435,6 @@ def restore_owned_composition_state_authority(
     return state
 
 
-def owned_composition_state_execution_arguments(
-    authority: Mapping[str, Any],
-    *,
-    version: int,
-) -> OwnedCompositionStateSetPipelineArguments:
-    """Build private set-pipeline execution arguments without losing state."""
-    state = restore_owned_composition_state_authority(authority, version=version)
-    return owned_composition_state_execution_arguments_from_restored(state)
-
-
 def _execution_output_from_restored(output: CompositionOutputPayload) -> _OwnedCompositionExecutionOutput:
     projected: _OwnedCompositionExecutionOutput = {
         "sink_name": output["name"],
@@ -540,22 +506,6 @@ def owned_composition_state_review_arguments(authority: Mapping[str, Any]) -> Ow
     return _execution_arguments(payload, safe_sources)
 
 
-def pipeline_draft_hash(
-    *,
-    pipeline: Mapping[str, Any],
-    base: ProposalBase,
-    repair_count: int,
-    skill_hash: str,
-) -> str:
-    """Hash the complete authority-bearing proposal envelope under v4."""
-    return _owned_pipeline_draft_hash(
-        frozen_pipeline=_validate_and_freeze_canonical_mapping(pipeline, "pipeline"),
-        base=base,
-        repair_count=repair_count,
-        skill_hash=skill_hash,
-    )
-
-
 def _owned_pipeline_draft_hash(
     *,
     frozen_pipeline: Mapping[str, Any],
@@ -571,8 +521,7 @@ def _owned_pipeline_draft_hash(
     every container afresh, so nothing outside this module holds a reference
     to the tree and it cannot change between freeze and hash. Being a
     ``MappingProxyType`` proves nothing (its backing dict may be mutable
-    elsewhere), which is why the public ``pipeline_draft_hash`` always
-    re-freezes.
+    elsewhere), which is why both callers freeze their input first.
 
     ``stable_hash`` is ``sha256(canonical_json(...))`` over the same
     normalisation, so it raises everything a separate ``canonical_json`` of
@@ -653,8 +602,8 @@ class PipelineProposal:
         flag field: the only way to reach the unchecked seal is through this
         method, which computes every sealed value itself, so a caller cannot
         hand it a pipeline or hash to trust. A hand-built
-        ``PipelineProposal(...)``, ``dataclasses.replace`` and ``from_dict``'s
-        payload freeze still run full verification.
+        ``PipelineProposal(...)`` (the reader of a stored proposal builds one)
+        and ``dataclasses.replace`` still run full verification.
         """
         frozen_pipeline = _validate_and_freeze_canonical_mapping(pipeline, "pipeline")
         computed_draft_hash = _owned_pipeline_draft_hash(
@@ -674,52 +623,6 @@ class PipelineProposal:
         object.__setattr__(proposal, "repair_count", repair_count)
         object.__setattr__(proposal, "skill_hash", skill_hash)
         return proposal
-
-    def to_dict(self) -> PipelineProposalData:
-        """Return the strict JSON-safe envelope used for persistence."""
-        return {
-            "pipeline": deep_thaw(self.pipeline),
-            "draft_hash": self.draft_hash,
-            "base": _base_to_dict(self.base),
-            "repair_count": self.repair_count,
-            "skill_hash": self.skill_hash,
-        }
-
-    @classmethod
-    def from_dict(cls, payload: Mapping[str, Any]) -> Self:
-        """Strictly restore and reverify an envelope."""
-        payload = _validate_and_freeze_canonical_mapping(payload, "pipeline proposal payload")
-        if set(payload) != _PROPOSAL_FIELDS:
-            raise AuditIntegrityError("PipelineProposal persisted fields are malformed")
-        _require_hash(payload["draft_hash"], "PipelineProposal draft_hash")
-
-        raw_base = payload["base"]
-        if type(raw_base) is not MappingProxyType:
-            raise AuditIntegrityError("PipelineProposal base must be a mapping")
-        base_mapping = cast(Mapping[str, Any], raw_base)
-        base_kind = base_mapping["kind"] if "kind" in base_mapping else None
-        if base_kind == "absent":
-            if set(base_mapping) != _ABSENT_BASE_FIELDS:
-                raise AuditIntegrityError("AbsentBase persisted fields are malformed")
-            base: ProposalBase = AbsentBase()
-        elif base_kind == "present":
-            if set(base_mapping) != _PRESENT_BASE_FIELDS:
-                raise AuditIntegrityError("PresentBase persisted fields are malformed")
-            state_id_text = _canonical_uuid_text(base_mapping["state_id"], "base.state_id")
-            base = PresentBase(
-                state_id=UUID(state_id_text),
-                composition_content_hash=base_mapping["composition_content_hash"],
-            )
-        else:
-            raise AuditIntegrityError("PipelineProposal base kind is malformed")
-
-        return cls.create(
-            pipeline=payload["pipeline"],
-            base=base,
-            repair_count=payload["repair_count"],
-            skill_hash=payload["skill_hash"],
-            supplied_draft_hash=payload["draft_hash"],
-        )
 
 
 def composition_content_hash(state: CompositionState) -> str:

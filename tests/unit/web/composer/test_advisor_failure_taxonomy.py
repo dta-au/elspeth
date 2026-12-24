@@ -91,6 +91,10 @@ async def test_mixed_abandonment_batch_refuses_every_call_before_effects(monkeyp
         assert invocation.status is ComposerToolStatus.ARG_ERROR
         assert invocation.error_class == "ToolArgumentError"
         assert "every call in this batch was refused before effects" in invocation.error_message
+    assert {invocation.tool_name: invocation.sent_field_count for invocation in result.tool_invocations} == {
+        "request_advisor_hint": 4,
+        "set_metadata": 1,
+    }
 
 
 async def _advisor_outcome(

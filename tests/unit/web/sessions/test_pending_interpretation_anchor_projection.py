@@ -56,7 +56,6 @@ from elspeth.web.app import create_app
 from elspeth.web.composer.interpretation_surfacing import surface_pending_interpretation_reviews_for_state
 from elspeth.web.composer.state import CompositionState, PipelineMetadata
 from elspeth.web.composer.tools._common import _options_with_default_prompt_template_review
-from elspeth.web.composer.tools.sessions import _handle_request_interpretation_review
 from elspeth.web.config import WebSettings
 from elspeth.web.coordination.composer_operation_authority import ComposerAsyncOperationAuthority
 from elspeth.web.coordination.lifecycle import SessionOperationLease
@@ -85,6 +84,7 @@ from tests.fixtures import composer_operation_store
 from tests.fixtures.identities import wire_test_pipeline_user_authority
 from tests.helpers.composer_effect_origins import effect_binder
 from tests.helpers.prompt_review import reviewed_anchor_for
+from tests.helpers.tool_calls import handle_request_interpretation_review as _handle_request_interpretation_review
 from tests.unit.web.composer import test_blob_inline_tools as blob_tools
 from tests.unit.web.coordination.test_composer_operation_authority import admit
 from tests.unit.web.sessions.test_approved_file_prompt_keeps_guarantees import _save_state

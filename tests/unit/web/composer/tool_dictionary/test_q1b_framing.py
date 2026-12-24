@@ -19,6 +19,7 @@ from elspeth.contracts.hashing import canonical_json, stable_hash
 from elspeth.web.composer import pipeline_planner, tool_batch
 from elspeth.web.composer.audit import BufferingRecorder
 from elspeth.web.composer.pipeline_planner import PipelinePlannerError
+from elspeth.web.composer.received_arguments import ReceivedToolArguments
 from elspeth.web.composer.tool_dictionary.eligibility import EntryPath, OfferProfile, SurfaceCapability, eligibility_for
 from elspeth.web.composer.tool_dictionary.floor import assess_floor, compile_floor
 from elspeth.web.composer.tool_dictionary.owners import resolve_owner
@@ -128,7 +129,7 @@ async def _web(name: str, raw: str, dialect: ToolContractDialect) -> dict[str, A
 
     initial, retry, final = requests
     dispatch.assert_called_once()
-    assert dispatch.call_args.args[:2] == (name, {})
+    assert dispatch.call_args.args[:2] == (name, ReceivedToolArguments({}))
     assert result.state == before
     for request, call in zip(requests, result.llm_calls, strict=True):
         assert call.status is ComposerLLMCallStatus.SUCCESS
@@ -159,14 +160,15 @@ async def _web(name: str, raw: str, dialect: ToolContractDialect) -> dict[str, A
         arguments = {"_redaction_status": "invalid_tool_arguments", "error_class": error_class}
     assert refused.error_category is category and refused.error_class == error_class
     assert refused.arguments_canonical == canonical_json(arguments)
-    assert refused.result_canonical == canonical_json({"error": error})
+    body = {"success": False, "error_code": category.value, "error": error}
+    assert refused.result_canonical == canonical_json(body)
     (assistant,) = [message for message in retry["messages"] if message["role"] == "assistant"]
     (replay,) = assistant["tool_calls"]
     assert replay["id"] == "bad" and replay["function"]["name"] == name
     expected_replay = [] if raw == "[]" else {"_redaction_status": "invalid_tool_arguments", "error_class": error_class}
     assert json.loads(replay["function"]["arguments"]) == expected_replay
     (feedback,) = [message for message in retry["messages"] if message["role"] == "tool"]
-    assert feedback == {"role": "tool", "tool_call_id": "bad", "content": json.dumps({"error": error})}
+    assert feedback == {"role": "tool", "tool_call_id": "bad", "content": json.dumps(body)}
     first, second = _persisted_tool_responses(composer, sid)
     assert (first["tool_call_id"], second["tool_call_id"]) == ("bad", "fixed")
     visible = json.loads(first["result_canonical"])
@@ -231,7 +233,7 @@ async def _planner(
         assert not recorder.invocations
     else:
         dispatch.assert_called_once()
-        assert dispatch.call_args.args[:2] == (name, {})
+        assert dispatch.call_args.args[:2] == (name, ReceivedToolArguments({}))
         _, corrected, terminal = recorder.planner_attempts
         assert corrected.selected_tools == (name,) and corrected.outcome is ComposerPlannerAttemptOutcome.DISCOVERY_EXECUTED
         assert corrected.to_dict()["requested_information"] == ["expression.grammar" if name == _GRAMMAR else "pipeline.full"]

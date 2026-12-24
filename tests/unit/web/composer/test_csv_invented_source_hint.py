@@ -16,6 +16,7 @@ from elspeth.web.composer.discovery_response import admit_discovery_result
 from elspeth.web.composer.hint_projection import project_request_messages
 from elspeth.web.composer.pipeline_planner import _ParsedToolCall, _serialize_provider_discovery_result, planner_tool_definitions
 from elspeth.web.composer.prompt_guard_rendering import json_content_parts
+from elspeth.web.composer.received_arguments import ReceivedToolArguments
 from elspeth.web.dependencies import create_catalog_service
 from tests.unit.web.composer.test_tools import _empty_state, execute_tool
 
@@ -31,7 +32,7 @@ def test_planner_receives_csv_guidance_that_leaves_invented_source_to_the_server
     arguments = {"plugin_type": "source", "name": "csv"}
     result = execute_tool(_TOOL, arguments, _empty_state(), catalog)
     sink: list[ToolResultVariant] = []
-    call = _ParsedToolCall(call_id="call_1", name=_TOOL, raw_arguments=json.dumps(arguments), arguments=arguments)
+    call = _ParsedToolCall(call_id="call_1", name=_TOOL, raw_arguments=json.dumps(arguments), arguments=ReceivedToolArguments(arguments))
     content = _serialize_provider_discovery_result(call=call, result=admit_discovery_result(_TOOL, result), variant_sink=sink)
     assert sink == [ToolResultVariant.PLANNER_SCHEMA]
     offer = frozenset(definition["function"]["name"] for definition in planner_tool_definitions(dialect=ToolContractDialect.NONE))

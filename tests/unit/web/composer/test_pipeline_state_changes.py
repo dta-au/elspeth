@@ -8,6 +8,7 @@ import pytest
 
 from elspeth.web.composer.pipeline_planner import _tool_information_keys
 from elspeth.web.composer.protocol import ToolArgumentError
+from elspeth.web.composer.received_arguments import ReceivedToolArguments
 from elspeth.web.composer.tool_error_payloads import arg_error_payload
 from tests.unit.web.composer.test_tools import TestGetPipelineState as _StateFixture
 from tests.unit.web.composer.test_tools import _empty_state, _mock_catalog, execute_tool
@@ -31,7 +32,7 @@ def test_changes_are_identity_keyed_and_accumulate_from_turn_start() -> None:
     assert result["data"]["baseline_kind"] == "request_start"
     assert result["data"]["from_version"] == baseline.version
     assert {"operation": "set", "path": ["nodes", node.id, "input"], "value": "second"} in result["data"]["changes"]
-    assert _tool_information_keys("get_pipeline_state", {"since_start": True}) == ("pipeline.diff",)
+    assert _tool_information_keys("get_pipeline_state", ReceivedToolArguments({"since_start": True})) == ("pipeline.diff",)
 
 
 def test_changes_refuse_missing_baseline_and_duplicate_ids() -> None:
@@ -109,7 +110,7 @@ def test_changes_reconstruct_identity_order_removals_nulls_and_boolean() -> None
 @pytest.mark.parametrize("alias", ["", "full", "all", "pipeline"])
 def test_full_state_aliases_are_classified_and_served(alias: str) -> None:
     arguments = {"component": alias}
-    assert _tool_information_keys("get_pipeline_state", arguments) == ("pipeline.full",)
+    assert _tool_information_keys("get_pipeline_state", ReceivedToolArguments(arguments)) == ("pipeline.full",)
     result = _read(arguments, _StateFixture()._build_populated_state())
     assert result["success"]
     assert result["data"]["inspection"]["accepted_full_state_aliases"] == ["", "full", "all", "pipeline"]
@@ -117,4 +118,4 @@ def test_full_state_aliases_are_classified_and_served(alias: str) -> None:
 
 def test_planner_keeps_authoring_document_and_unknown_components_distinct() -> None:
     for component, expected in (("set_pipeline_arguments", "pipeline.authoring_document"), ("unlisted", "pipeline.component:unlisted")):
-        assert _tool_information_keys("get_pipeline_state", {"component": component}) == (expected,)
+        assert _tool_information_keys("get_pipeline_state", ReceivedToolArguments({"component": component})) == (expected,)

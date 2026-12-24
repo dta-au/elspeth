@@ -312,7 +312,7 @@ def _project_component_options(options: Any) -> Any:
     invariant="returns a projected copy; any component whose shape is not the expected mapping/list is "
     "carried through unprojected rather than dropped or coerced — never raises",
 )
-def project_server_owned_option_metadata(serialized: CompositionStatePayload) -> dict[str, Any]:
+def project_server_owned_option_metadata(serialized: CompositionStatePayload) -> CompositionStatePayload:
     """Project server-owned option metadata out of a serialized state dict.
 
     Applied between ``CompositionState.to_dict()`` and any planner-facing
@@ -330,7 +330,7 @@ def project_server_owned_option_metadata(serialized: CompositionStatePayload) ->
 
     Returns a copied dict; the input is not mutated.
     """
-    projected = dict(serialized)
+    projected = serialized.copy()
     sources = serialized["sources"] if "sources" in serialized else None
     if isinstance(sources, Mapping):
         projected["sources"] = {
@@ -341,19 +341,22 @@ def project_server_owned_option_metadata(serialized: CompositionStatePayload) ->
             )
             for name, source in sources.items()
         }
-    for component_key, components in (
-        ("nodes", serialized["nodes"] if "nodes" in serialized else None),
-        ("outputs", serialized["outputs"] if "outputs" in serialized else None),
-    ):
-        if isinstance(components, list):
-            projected[component_key] = [
-                (
-                    {**component, "options": _project_component_options(component["options"])}
-                    if isinstance(component, Mapping) and "options" in component
-                    else component
-                )
-                for component in components
-            ]
+    nodes = serialized["nodes"] if "nodes" in serialized else None
+    if isinstance(nodes, list):
+        projected["nodes"] = [
+            ({**node, "options": _project_component_options(node["options"])} if isinstance(node, Mapping) and "options" in node else node)
+            for node in nodes
+        ]
+    outputs = serialized["outputs"] if "outputs" in serialized else None
+    if isinstance(outputs, list):
+        projected["outputs"] = [
+            (
+                {**output, "options": _project_component_options(output["options"])}
+                if isinstance(output, Mapping) and "options" in output
+                else output
+            )
+            for output in outputs
+        ]
     return projected
 
 
@@ -417,8 +420,8 @@ def build_context_string(
     # metadata BEFORE the storage-path redaction so what the planner reads can
     # be written back through set_pipeline without tripping the reserved-key
     # gates.
-    serialized = project_server_owned_option_metadata(state.to_dict())
-    serialized = redact_source_storage_path(serialized)  # B4: hide blob storage paths
+    projected = project_server_owned_option_metadata(state.to_dict())
+    serialized = redact_source_storage_path(dict(projected))  # B4: hide blob storage paths
     validation = catalog.validate_composition_state(state).validation
     serialized["validation"] = {
         "is_valid": validation.is_valid,

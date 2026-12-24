@@ -19,7 +19,8 @@ from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.hashing import stable_hash
 from elspeth.web.composer.authority_hashing import composer_authority_hash
-from elspeth.web.composer.pipeline_custody import inline_custody_audit_projection
+from elspeth.web.composer.call_arguments import CustodySafeArguments
+from elspeth.web.composer.received_arguments import ReceivedToolArguments
 from elspeth.web.composer.redaction import SetPipelineArgumentsModel
 from elspeth.web.composer.tool_batch import (
     _finalize_complete_set_pipeline_candidate,
@@ -96,28 +97,34 @@ async def test_finalization_preserves_actual_candidate_reviews_and_other_authore
     assert public.acceptable is True, public.result.to_dict()
     capture = open_call("set_pipeline", state, context)
     result = await _finalize_complete_set_pipeline_candidate(
-        arguments, state, context, plugin_snapshot=context.plugin_snapshot, policy_catalog=context.catalog, admission=capture
+        ReceivedToolArguments(arguments),
+        state,
+        context,
+        plugin_snapshot=context.plugin_snapshot,
+        policy_catalog=context.catalog,
+        admission=capture,
     )
     # The server's review rows change what is applied, never what the call is recorded as.
     authored = project_admitted_arguments(SetPipelineArgumentsModel.model_validate(before)).to_dict()
     assert capture.operation is not None and capture.operation.arguments_hash == stable_hash(authored)
-    assert result.changed is True
+    assert result.reviewed is not None
+    reviewed = result.reviewed.to_wire()
     assert result.context._interpretation_requirements_are_internal is True
-    assert result.context.tool_arguments_hash == composer_authority_hash(inline_custody_audit_projection(result.arguments))
+    assert result.context.tool_arguments_hash == composer_authority_hash(CustodySafeArguments.of_call("set_pipeline", reviewed).to_wire())
     assert arguments == before
-    assert _without_reviews(dict(result.arguments)) == _without_reviews(before)
-    node_rows = result.arguments["nodes"][0]["options"][INTERPRETATION_REQUIREMENTS_KEY]
+    assert _without_reviews(reviewed) == _without_reviews(before)
+    node_rows = reviewed["nodes"][0]["options"][INTERPRETATION_REQUIREMENTS_KEY]
     assert node_rows == deep_thaw(public.result.updated_state.nodes[0].options[INTERPRETATION_REQUIREMENTS_KEY])
     assert {row["kind"] for row in node_rows} == {"vague_term", "llm_prompt_template"}
     source_name = "source" if container == "source" else "statements"
-    source = result.arguments["source"] if container == "source" else result.arguments["sources"][source_name]
+    source = reviewed["source"] if container == "source" else reviewed["sources"][source_name]
     assert source["options"][INTERPRETATION_REQUIREMENTS_KEY] == deep_thaw(
         public.result.updated_state.sources[source_name].options[INTERPRETATION_REQUIREMENTS_KEY]
     )
-    trusted = build_set_pipeline_candidate(result.arguments, state, result.context)
+    trusted = build_set_pipeline_candidate(reviewed, state, result.context)
     assert trusted.acceptable is True, trusted.result.to_dict()
     assert trusted.result.updated_state == public.result.updated_state == result.candidate.result.updated_state
-    refused = build_set_pipeline_candidate(result.arguments, state, context)
+    refused = build_set_pipeline_candidate(reviewed, state, context)
     assert refused.acceptable is False
     assert {entry.error_code for entry in refused.result.validation.errors} == {"interpretation_requirements_invalid"}
 
@@ -127,7 +134,7 @@ async def test_no_review_no_control_finalization_keeps_original_arguments_and_co
     arguments = _linear_args(tmp_path)
     context = _trained_context(data_dir=tmp_path)
     result = await _finalize_complete_set_pipeline_candidate(
-        arguments,
+        ReceivedToolArguments(arguments),
         _empty_state(),
         context,
         plugin_snapshot=context.plugin_snapshot,
@@ -135,8 +142,7 @@ async def test_no_review_no_control_finalization_keeps_original_arguments_and_co
         admission=open_call("set_pipeline", _empty_state(), context),
     )
     assert result.candidate.acceptable is True
-    assert result.changed is False
-    assert result.arguments is arguments
+    assert result.reviewed is None
     assert result.context is context
 
 
@@ -149,7 +155,7 @@ async def test_public_canonical_rows_are_rejected_before_internal_handoff(tmp_pa
     assert admitted.acceptable is True
     canonical = _preserve_candidate_review_requirements(arguments, admitted.result.updated_state)
     refused = await _finalize_complete_set_pipeline_candidate(
-        canonical,
+        ReceivedToolArguments(canonical),
         state,
         context,
         plugin_snapshot=context.plugin_snapshot,
@@ -157,9 +163,8 @@ async def test_public_canonical_rows_are_rejected_before_internal_handoff(tmp_pa
         admission=open_call("set_pipeline", state, context),
     )
     assert refused.candidate.acceptable is False
-    assert refused.changed is False
+    assert refused.reviewed is None
     assert refused.context is context
-    assert refused.arguments is canonical
     assert {entry.error_code for entry in refused.candidate.result.validation.errors} == {"interpretation_requirements_invalid"}
 
 
@@ -171,7 +176,7 @@ async def test_public_resolver_field_refusal_never_gets_internal_authority(tmp_p
     before = deepcopy(arguments)
     context = _trained_context(data_dir=tmp_path)
     result = await _finalize_complete_set_pipeline_candidate(
-        arguments,
+        ReceivedToolArguments(arguments),
         _empty_state(),
         context,
         plugin_snapshot=context.plugin_snapshot,
@@ -180,9 +185,8 @@ async def test_public_resolver_field_refusal_never_gets_internal_authority(tmp_p
     )
     assert result.candidate.acceptable is False
     assert {entry.error_code for entry in result.candidate.result.validation.errors} == {"interpretation_requirements_invalid"}
-    assert result.changed is False
+    assert result.reviewed is None
     assert result.context is context
-    assert result.arguments is arguments
     assert arguments == before
 
 
@@ -202,7 +206,7 @@ async def test_existing_state_review_identity_is_retained_on_recompose_finalizat
     arguments["nodes"][0]["options"]["prompt_template_parts"][1]["requirement_id"] = "persisted-tone-review"
     current = replace(initial.result.updated_state, nodes=(replace(node, options=options),))
     result = await _finalize_complete_set_pipeline_candidate(
-        arguments,
+        ReceivedToolArguments(arguments),
         current,
         context,
         plugin_snapshot=context.plugin_snapshot,
@@ -210,7 +214,9 @@ async def test_existing_state_review_identity_is_retained_on_recompose_finalizat
         admission=open_call("set_pipeline", current, context),
     )
     assert result.candidate.acceptable is True
-    (retained,) = [row for row in result.arguments["nodes"][0]["options"][INTERPRETATION_REQUIREMENTS_KEY] if row["user_term"] == "tone"]
+    assert result.reviewed is not None
+    reviewed = result.reviewed.to_wire()
+    (retained,) = [row for row in reviewed["nodes"][0]["options"][INTERPRETATION_REQUIREMENTS_KEY] if row["user_term"] == "tone"]
     assert retained["id"] == "persisted-tone-review"
     assert retained["status"] == "pending"
     assert retained["draft"] == "Use a concise factual tone."
@@ -227,7 +233,7 @@ async def test_covered_candidate_keeps_authored_controls_and_canonical_reviews(t
     before = deepcopy(arguments)
     context = _custody_context(tmp_path, _INLINE_CONTENT, view=view, snapshot=snapshot)
     result = await _finalize_complete_set_pipeline_candidate(
-        arguments,
+        ReceivedToolArguments(arguments),
         _empty_state(),
         context,
         plugin_snapshot=snapshot,
@@ -235,9 +241,9 @@ async def test_covered_candidate_keeps_authored_controls_and_canonical_reviews(t
         admission=open_call("set_pipeline", _empty_state(), context),
     )
     assert result.candidate.acceptable is True, result.candidate.result.to_dict()
-    assert result.changed is True
+    assert result.reviewed is not None
     assert arguments == before
-    nodes = {node["id"]: node for node in result.arguments["nodes"]}
+    nodes = {node["id"]: node for node in result.reviewed.to_wire()["nodes"]}
     assert set(nodes) == {"assess_ticket", "screen_prompt", "screen_response"}
     for node_id in ("screen_prompt", "screen_response"):
         original = next(node for node in before["nodes"] if node["id"] == node_id)

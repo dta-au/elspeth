@@ -14,6 +14,7 @@ from pydantic import BaseModel
 from elspeth.contracts.errors import FrameworkBugError
 from elspeth.web.catalog.protocol import CatalogService
 from elspeth.web.composer.pipeline_planner import _ParsedToolCall, _serialize_provider_discovery_result
+from elspeth.web.composer.received_arguments import ReceivedToolArguments
 from elspeth.web.composer.response_contracts import ResponseContract
 from elspeth.web.composer.state import CompositionState, PipelineMetadata
 from elspeth.web.composer.tools import ToolContext, ToolResult
@@ -169,7 +170,7 @@ def test_provider_bytes_match_immutable_baseline(tool_name: str) -> None:
     from elspeth.web.composer.discovery_response import admit_discovery_result
 
     golden = json.loads(GOLDEN.read_text())
-    call = _ParsedToolCall(call_id="response-golden", name=tool_name, raw_arguments="{}", arguments={})
+    call = _ParsedToolCall(call_id="response-golden", name=tool_name, raw_arguments="{}", arguments=ReceivedToolArguments({}))
     admitted = admit_discovery_result(tool_name, _produce(tool_name))
     actual = _serialize_provider_discovery_result(
         call=call,
@@ -192,7 +193,7 @@ def test_original_data_is_not_serialization_authority_after_admission(tool_name:
     assert persisted.to_dict() == admitted.to_dict()
     assert serialize_tool_result(persisted) == expected
     golden = json.loads(GOLDEN.read_text())
-    call = _ParsedToolCall(call_id="response-golden", name=tool_name, raw_arguments="{}", arguments={})
+    call = _ParsedToolCall(call_id="response-golden", name=tool_name, raw_arguments="{}", arguments=ReceivedToolArguments({}))
     actual = _serialize_provider_discovery_result(call=call, result=persisted)
     assert actual == golden["responses"][tool_name]["freeform"]
 

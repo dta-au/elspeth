@@ -71,6 +71,7 @@ from elspeth.web.composer.protocol import (
 )
 from elspeth.web.composer.provider_gateway import _admit_composer_llm_completion
 from elspeth.web.composer.provider_quota import ProviderInvocationFamily, ProviderInvocationOwner
+from elspeth.web.composer.received_arguments import ReceivedToolArguments
 from elspeth.web.composer.service import ComposerAvailability, ComposerServiceImpl
 from elspeth.web.composer.state import (
     CompositionState,
@@ -130,6 +131,7 @@ from tests.fixtures.audit_hashing import fake_sha256
 from tests.fixtures.identities import ensure_test_identity, grant_test_pipeline_user
 from tests.fixtures.required_executor import assert_owned_executor_fixture_settled
 from tests.helpers.advisor_review import parse_advisor_publication_review
+from tests.helpers.call_arguments import stand_in_redacted
 from tests.helpers.composer_effect_origins import effect_binder
 from tests.helpers.litellm_dispatch import Failure, Route, provider_failure
 from tests.helpers.prompt_guard_clients import SingleCallPromptGuardClient, request_from_call
@@ -1137,9 +1139,11 @@ def test_effect_resolution_and_summaries_never_write_seeded_blob_storage(tmp_pat
         ("set_pipeline", pipeline_arguments),
     ):
         owned = deep_freeze(arguments)
-        assert tool_registry.resolve_tool_effects(name, owned).domains
-        summary = build_tool_proposal_summary(tool_name=name, arguments=owned, redacted_arguments={"blob_id": "safe-file"})
-        assert "SECRET_SENTINEL_RAW" not in repr(summary)
+        assert tool_registry.resolve_tool_effects(name, ReceivedToolArguments(owned)).domains
+        summary = build_tool_proposal_summary(
+            tool_name=name, arguments=ReceivedToolArguments(owned), redacted_arguments=stand_in_redacted({"blob_id": "safe-file"})
+        )
+        assert "SECRET_SENTINEL_RAW" not in repr((summary, summary.redacted_arguments.value))
     run.assert_not_called()
     with engine.connect() as conn:
         assert conn.execute(select(blobs_table)).all() == rows_before
@@ -10536,13 +10540,13 @@ class TestComposeLoopForcedRepair:
         authority = await self.service._require_sessions_service().get_authoritative_pipeline_proposal(
             session_id=UUID(self.session_id), proposal_id=result.pipeline_commit_intent.proposal_id
         )
-        proposal = authority.proposal.to_dict()
-        assert proposal["draft_hash"] == result.pipeline_commit_intent.draft_hash
-        assert proposal["pipeline"]["source"]["blob_id"] == event_blob_id
-        assert {node["id"] for node in proposal["pipeline"]["nodes"]} == {"gate_signup", "gate_upgrade"}
-        assert {output["sink_name"] for output in proposal["pipeline"]["outputs"]} == {"signups", "upgrades", "other"}
-        assert all(node["node_type"] == "gate" for node in proposal["pipeline"]["nodes"])
-        assert "from_json" not in json.dumps(proposal["pipeline"])
+        assert authority.proposal.draft_hash == result.pipeline_commit_intent.draft_hash
+        pipeline = deep_thaw(authority.proposal.pipeline)
+        assert pipeline["source"]["blob_id"] == event_blob_id
+        assert {node["id"] for node in pipeline["nodes"]} == {"gate_signup", "gate_upgrade"}
+        assert {output["sink_name"] for output in pipeline["outputs"]} == {"signups", "upgrades", "other"}
+        assert all(node["node_type"] == "gate" for node in pipeline["nodes"])
+        assert "from_json" not in json.dumps(pipeline)
         assert result.runtime_preflight is not None and result.runtime_preflight.is_valid is True
         assert await self.service._require_sessions_service().get_current_state(UUID(self.session_id)) is None
 

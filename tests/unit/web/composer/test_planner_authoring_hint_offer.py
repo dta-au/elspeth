@@ -20,6 +20,7 @@ from elspeth.web.composer.discovery_response import admit_discovery_result
 from elspeth.web.composer.hint_projection import project_request_messages
 from elspeth.web.composer.pipeline_planner import _ParsedToolCall, _serialize_provider_discovery_result, planner_tool_definitions
 from elspeth.web.composer.prompt_guard_rendering import json_content_parts
+from elspeth.web.composer.received_arguments import ReceivedToolArguments
 from elspeth.web.dependencies import create_catalog_service
 from tests.unit.web.composer.test_tools import _empty_state, execute_tool
 
@@ -61,7 +62,7 @@ def test_planner_offer_carries_the_interpretation_staging_rule(plugin: str, pref
     # A large description exceeds the planner's input bound before prose is
     # stripped. Keep the catalog entry intact and force full-card delivery.
     oversized = schema.model_copy(update={"json_schema": {**schema.json_schema, "description": "x" * (49 * 1024)}})
-    call = _ParsedToolCall(call_id="call_1", name=_TOOL, raw_arguments=json.dumps(arguments), arguments=arguments)
+    call = _ParsedToolCall(call_id="call_1", name=_TOOL, raw_arguments=json.dumps(arguments), arguments=ReceivedToolArguments(arguments))
     for candidate, variant in (
         (result, ToolResultVariant.PLANNER_SCHEMA),
         (replace(result, data=oversized), ToolResultVariant.COMPLETED),

@@ -1011,7 +1011,7 @@ async with ...:
                 run_sync_in_worker(
                     execute_tool,
                     proposal.tool_name,
-                    arguments,
+                    ReceivedToolArguments(arguments),
                     current_state,
                     policy_catalog,
                     ...,

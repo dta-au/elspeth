@@ -26,6 +26,7 @@ from elspeth.web.composer.inventory_response_contracts import (
 )
 from elspeth.web.composer.plugin_policy_disclosure import ProhibitedPluginDisclosure
 from elspeth.web.composer.protocol import ToolArgumentError
+from elspeth.web.composer.received_arguments import ReceivedToolArguments
 from elspeth.web.composer.redaction import (
     ChangeSubstringArgumentsModel,
     InspectPromptTargetsArgumentsModel,
@@ -42,6 +43,7 @@ from elspeth.web.composer.state import (
     CompositionState,
     EdgeSpec,
     NodeSpec,
+    PipelineMetadataPatch,
     SourceSpec,
     ValidationEntry,
     _batch_aware_placement_error,
@@ -93,7 +95,7 @@ from elspeth.web.composer.tools._common import (
     supplied_failure_route,
 )
 from elspeth.web.composer.tools._naming_disclosure import _disclose_node_name_constraints
-from elspeth.web.composer.tools.binding import ReceivedToolArguments, bind_arguments
+from elspeth.web.composer.tools.binding import bind_arguments
 from elspeth.web.composer.tools.blobs import (
     PROMPT_UNCHANGED_NODE_IDS_KEY,
     PROMPT_UNCHANGED_NOTE_KEY,
@@ -2167,9 +2169,17 @@ def _execute_set_metadata(
     instead of reading as a fresh change.
     """
     del context  # unused; signature uniformity with the other handlers.
-    patch = validated.patch.model_dump(exclude_unset=True)
-    current = {"name": state.metadata.name, "description": state.metadata.description}
-    changed_fields = [field for field in ("name", "description") if field in patch and patch[field] != current[field]]
+    # The model refuses a supplied null, so None means that the field was omitted.
+    patch: PipelineMetadataPatch = {}
+    changed_fields: list[str] = []
+    if validated.patch.name is not None:
+        patch["name"] = validated.patch.name
+        if validated.patch.name != state.metadata.name:
+            changed_fields.append("name")
+    if validated.patch.description is not None:
+        patch["description"] = validated.patch.description
+        if validated.patch.description != state.metadata.description:
+            changed_fields.append("description")
     new_state = state.with_metadata(patch)
     if not changed_fields:
         return _mutation_result(new_state, (), data={"changed_fields": [], "message": METADATA_UNCHANGED_MESSAGE})

@@ -100,6 +100,7 @@ from elspeth.web.composer.planner_authoring_aids import build_planner_authoring_
 from elspeth.web.composer.prompt_guard import PromptGuardMount, PromptGuardRefused
 from elspeth.web.composer.protocol import ToolArgumentError
 from elspeth.web.composer.provider_quota import ProviderInvocationOwner
+from elspeth.web.composer.received_arguments import ReceivedToolArguments
 from elspeth.web.composer.state import (
     CoalesceUnionTypeDetail,
     CompositionState,
@@ -1193,7 +1194,7 @@ def test_planner_palette_is_pinned_read_only_and_terminal_schema_is_exact() -> N
 
 def test_whole_attachment_discovery_is_audited_as_blob_content() -> None:
     arguments = {"blob_id": "00000000-0000-4000-8000-000000000001"}
-    call = pipeline_planner._ParsedToolCall("attachment", "read_attachment", canonical_json(arguments), arguments)
+    call = pipeline_planner._ParsedToolCall("attachment", "read_attachment", canonical_json(arguments), ReceivedToolArguments(arguments))
     keys = pipeline_planner.planner_discovery_information_keys(call)
     assert keys == ('blob.attachment:["00000000-0000-4000-8000-000000000001",null]',)
     assert pipeline_planner._planner_information_classes(keys) == (ComposerPlannerInformationClass.BLOB_CONTENT,)
@@ -1573,7 +1574,7 @@ def test_state_aware_canonicalization_uses_trusted_existing_source_and_node_ids(
         "outputs": [],
     }
 
-    canonical = canonicalize_authored_node_review_requirements(pipeline, current_state=current)
+    canonical = canonicalize_authored_node_review_requirements(ReceivedToolArguments(pipeline), current_state=current)
 
     source = canonical["sources"]["orders"]["options"][INTERPRETATION_REQUIREMENTS_KEY][0]
     node = canonical["nodes"][0]["options"][INTERPRETATION_REQUIREMENTS_KEY][0]
@@ -2364,9 +2365,14 @@ def test_pipeline_information_semantic_dominance_is_directional() -> None:
 
     empty = planner_module.PlannerInformationManifest(supplied=frozenset())
     source_call = planner_module._ParsedToolCall(
-        call_id="source", name="get_pipeline_state", arguments={"component": "source"}, raw_arguments='{"component":"source"}'
+        call_id="source",
+        name="get_pipeline_state",
+        arguments=ReceivedToolArguments({"component": "source"}),
+        raw_arguments='{"component":"source"}',
     )
-    full_call = planner_module._ParsedToolCall(call_id="full", name="get_pipeline_state", arguments={}, raw_arguments="{}")
+    full_call = planner_module._ParsedToolCall(
+        call_id="full", name="get_pipeline_state", arguments=ReceivedToolArguments({}), raw_arguments="{}"
+    )
     source_only = empty.with_result(planner_module.planner_discovery_information_keys(source_call), available=True)
     assert source_only.covers("pipeline.source")
     assert not source_only.covers("pipeline.full")
@@ -2385,18 +2391,22 @@ def test_blob_discovery_information_is_operation_specific_and_order_sensitive() 
         unresolved_classes=(),
     )
     blob_id = "00000000-0000-4000-8000-000000000001"
-    list_session = planner_module._ParsedToolCall(call_id="session", name="list_blobs", arguments={}, raw_arguments="{}")
-    list_composer = planner_module._ParsedToolCall(call_id="composer", name="list_composer_blobs", arguments={}, raw_arguments="{}")
+    list_session = planner_module._ParsedToolCall(
+        call_id="session", name="list_blobs", arguments=ReceivedToolArguments({}), raw_arguments="{}"
+    )
+    list_composer = planner_module._ParsedToolCall(
+        call_id="composer", name="list_composer_blobs", arguments=ReceivedToolArguments({}), raw_arguments="{}"
+    )
     get_metadata = planner_module._ParsedToolCall(
         call_id="metadata",
         name="get_blob_metadata",
-        arguments={"blob_id": blob_id},
+        arguments=ReceivedToolArguments({"blob_id": blob_id}),
         raw_arguments=canonical_json({"blob_id": blob_id}),
     )
     inspect = planner_module._ParsedToolCall(
         call_id="inspect",
         name="inspect_source",
-        arguments={"blob_id": blob_id},
+        arguments=ReceivedToolArguments({"blob_id": blob_id}),
         raw_arguments=canonical_json({"blob_id": blob_id}),
     )
 
@@ -2693,7 +2703,7 @@ def test_schema_tool_description_lists_the_owned_promised_fields() -> None:
     from elspeth.web.composer.tools._generation_schema_response import PLUGIN_SCHEMA_PROMISED_FIELDS
 
     name, arguments = _schema_read("source", "csv")
-    call = _ParsedToolCall("read", name, canonical_json(arguments), arguments)
+    call = _ParsedToolCall("read", name, canonical_json(arguments), ReceivedToolArguments(arguments))
     tools = planner_tool_definitions(dialect=ToolContractDialect.NONE)
     description = next(tool["function"]["description"] for tool in tools if tool["function"]["name"] == name)
     state = _empty_state()
@@ -2951,7 +2961,7 @@ def test_noncanonical_schema_serializer_raises_framework_bug() -> None:
         call_id="call-noncanonical",
         name="get_plugin_schema",
         raw_arguments='{"plugin_type":"transform","name":"noncanonical_transform"}',
-        arguments={"plugin_type": "transform", "name": "noncanonical_transform"},
+        arguments=ReceivedToolArguments({"plugin_type": "transform", "name": "noncanonical_transform"}),
     )
 
     with pytest.raises(FrameworkBugError):
@@ -2968,7 +2978,7 @@ def test_admitted_schema_projection_ignores_original_payload() -> None:
     state = _empty_state()
     schema = create_catalog_service().get_schema("source", "csv")
     result = ToolResult(success=True, updated_state=state, validation=state.validate(), affected_nodes=(), data=schema)
-    call = _ParsedToolCall(call_id="schema", name="get_plugin_schema", raw_arguments="{}", arguments={})
+    call = _ParsedToolCall(call_id="schema", name="get_plugin_schema", raw_arguments="{}", arguments=ReceivedToolArguments({}))
     expected = _serialize_provider_discovery_result(call=call, result=result)
     admitted = AdmittedDiscoveryResult(
         replace(result, data={"private": "NEVER_READ"}), PLUGIN_SCHEMA_RESPONSE_CONTRACT.admit(schema), PLUGIN_SCHEMA_RESPONSE_CONTRACT
@@ -2993,7 +3003,9 @@ def test_admitted_state_projection_ignores_original_payload(
     arguments = {} if component is None else {"component": component}
     result = call_declared_tool("get_pipeline_state", arguments, state, tool_context)
     assert result.success, [entry.error_code for entry in result.validation.errors]
-    call = _ParsedToolCall(call_id="state", name="get_pipeline_state", raw_arguments=json.dumps(arguments), arguments=arguments)
+    call = _ParsedToolCall(
+        call_id="state", name="get_pipeline_state", raw_arguments=json.dumps(arguments), arguments=ReceivedToolArguments(arguments)
+    )
     expected = _serialize_provider_discovery_result(
         call=call,
         result=result,
@@ -6700,10 +6712,10 @@ async def test_real_inline_custody_returns_only_blob_id_and_ready_row(
         ),
     )
 
-    public = proposal.proposal.to_dict()
+    public = deep_thaw(proposal.proposal.pipeline)
     assert "inline_blob" not in canonical_json(public)
     assert raw_content not in canonical_json(public)
-    blob_id = public["pipeline"]["source"]["blob_id"]
+    blob_id = public["source"]["blob_id"]
     with engine.begin() as conn:
         row = conn.execute(select(blobs_table).where(blobs_table.c.id == blob_id)).mappings().one()
         assert conn.execute(select(func.count()).select_from(composition_proposals_table)).scalar_one() == 0
@@ -6748,7 +6760,7 @@ async def test_inline_custody_provenance_uses_terminal_audited_model_returned_or
         ),
     )
 
-    blob_id = proposal.proposal.to_dict()["pipeline"]["source"]["blob_id"]
+    blob_id = deep_thaw(proposal.proposal.pipeline)["source"]["blob_id"]
     with engine.begin() as conn:
         row = conn.execute(select(blobs_table).where(blobs_table.c.id == blob_id)).mappings().one()
 
@@ -7775,10 +7787,10 @@ async def test_blob_content_discovery_buffers_admitted_result_and_redacts_persis
         originating_message=origin,
         custody_config=custody,
     )
-    blob_id = proposal.proposal.to_dict()["pipeline"]["source"]["blob_id"]
+    blob_id = deep_thaw(proposal.proposal.pipeline)["source"]["blob_id"]
     second = _ScriptedCompletion(
         _response_with_call_id("read-content", "get_blob_content", {"blob_id": blob_id}),
-        _response_with_call_id("reuse-source", "emit_pipeline_proposal", {"pipeline": proposal.proposal.to_dict()["pipeline"]}),
+        _response_with_call_id("reuse-source", "emit_pipeline_proposal", {"pipeline": deep_thaw(proposal.proposal.pipeline)}),
     )
     recorder = BufferingRecorder()
     await _plan(
@@ -8228,7 +8240,7 @@ async def test_escape_hatch_provider_identity_reaches_inline_custody(
         },
     )
 
-    blob_id = proposal.proposal.to_dict()["pipeline"]["source"]["blob_id"]
+    blob_id = deep_thaw(proposal.proposal.pipeline)["source"]["blob_id"]
     with engine.begin() as conn:
         row = conn.execute(select(blobs_table).where(blobs_table.c.id == blob_id)).mappings().one()
 
@@ -12139,7 +12151,7 @@ def test_discovery_argument_rejection_uses_owned_snapshot() -> None:
         error.argument = "PRIVATE_MUTATED_ARGUMENT"
     response.to_wire()["private"] = "PRIVATE_DATA"
     encoded = _serialize_provider_discovery_result(
-        call=_ParsedToolCall(call_id="arg-error", name="get_plugin_schema", raw_arguments="{}", arguments={}),
+        call=_ParsedToolCall(call_id="arg-error", name="get_plugin_schema", raw_arguments="{}", arguments=ReceivedToolArguments({})),
         result=response,
     )
     assert json.loads(encoded) == expected

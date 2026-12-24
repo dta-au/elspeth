@@ -144,7 +144,9 @@ _BLOB_INLINE_SITE = (
 _ARGUMENT_FORWARDERS: tuple[SiteKey, ...] = (
     ("composer/advisor_checkpoint.py", "_validate_advisor_arguments", "budget_rejection.code"),
     ("composer/advisor_checkpoint.py", "_validate_advisor_arguments", "exc.code"),
+    ("composer/tool_batch.py", "run_tool_batch", "not_object.code"),
     ("composer/tool_batch.py", "run_tool_batch", "rejection.code"),
+    ("composer/tool_batch.py", "run_tool_batch", "wire_category.value"),
     ("composer/tool_error_payloads.py", "arg_error_payload", "code"),
     ("composer/tools/_dispatch.py", "_validate_tool_arguments", "exc.code"),
 )

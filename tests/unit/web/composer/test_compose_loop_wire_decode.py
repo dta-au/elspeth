@@ -33,12 +33,15 @@ from elspeth.contracts.composer_messages import AssistantMessage, ComposerMessag
 from elspeth.contracts.prompt_guard import DetachedPromptGuardEvidence
 from elspeth.web.composer._compose_loop_carriers import _AdmittedLLMCompletion
 from elspeth.web.composer.advisor_checkpoint import AdvisorCheckpointOwner
+from elspeth.web.composer.audit_storage import redacted_tool_invocation_content_and_envelope
+from elspeth.web.composer.call_arguments import CustodySafeArguments, InvalidCallArguments, TranscriptArguments
 from elspeth.web.composer.protocol import ComposerPluginCrashError, ToolArgumentError
 from elspeth.web.composer.provider_gateway import _admit_composer_llm_completion
 from elspeth.web.composer.service import ComposerAvailability, ComposerServiceImpl
 from elspeth.web.composer.state import ValidationSummary
 from elspeth.web.composer.tools import ToolResult
 from elspeth.web.sessions.models import chat_messages_table
+from tests.helpers.call_arguments import stand_in_redacted
 from tests.helpers.tool_calls import answering
 from tests.helpers.tool_calls import execute_tool as _real_execute_tool
 from tests.unit.web.composer._helpers import (
@@ -144,7 +147,7 @@ class _Turn:
             return responses.pop(0) if responses else _text_response()
 
         def _spy(tool_name: str, arguments: dict[str, Any], *args: Any, **kwargs: Any) -> Any:
-            self.handler_arguments[tool_name] = json.loads(json.dumps(arguments))
+            self.handler_arguments[tool_name] = json.loads(json.dumps(arguments.to_wire()))
             return _real_execute_tool(tool_name, arguments, *args, **kwargs)
 
         with patch("elspeth.web.composer.tool_batch.execute_tool", side_effect=_spy):
@@ -267,6 +270,28 @@ class TestWireFactParity:
         assert invocation.status is expected_status
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("tool_name", "raw", "expected"),
+        [
+            ("set_pipeline", json.dumps({"x": 1, "y": 2, "z": 3}), 3),
+            ("set_pipeline", json.dumps({"pipeline": {"not_a_field": 1, "nodes": []}}), 2),
+            ("list_sources", json.dumps({}), 0),
+            ("set_metadata", json.dumps([1]), None),
+            ("set_metadata", "{not json", None),
+        ],
+        ids=["refused-wrapper", "refused-inside-wrapper", "empty-object", "non-object", "undecodable"],
+    )
+    async def test_invocation_and_p4_row_count_the_fields_the_model_sent(self, tool_name: str, raw: str, expected: int | None) -> None:
+        service, session_id, result = await _Turn(_STRICT, ("call_refused", tool_name, raw)).run()
+
+        _content, envelope = redacted_tool_invocation_content_and_envelope(_invocation(result, "call_refused"))
+        entry = _persisted_assistant_entries(service, session_id)["call_refused"]
+        for stored in (envelope["invocation"]["arguments_canonical"], entry["function"]["arguments"]):
+            arguments = json.loads(stored)
+            assert arguments["_redaction_status"] == "invalid_tool_arguments"
+            assert ("field_count" in arguments, arguments.get("field_count")) == (expected is not None, expected)
+
+    @pytest.mark.asyncio
     async def test_envelope_rejection_keeps_todays_record(self) -> None:
         turn = _Turn(_STRICT, ("call_envelope", "set_pipeline", json.dumps({"pipeline": None})))
         _service, _session_id, result = await turn.run()
@@ -284,10 +309,10 @@ class TestWireFactParity:
 
 
 class TestTranscriptBytes:
-    """``_replace_llm_tool_call_arguments`` with an explicit dialect and semantic flag."""
+    """``_replace_llm_tool_call_arguments`` with an explicit dialect; the type of the arguments selects the framing."""
 
     @staticmethod
-    def _rewrite(name: str, arguments: dict[str, Any], *, dialect: ToolContractDialect, semantic: bool) -> str:
+    def _rewrite(name: str, arguments: TranscriptArguments, *, dialect: ToolContractDialect) -> str:
         from elspeth.web.composer.tool_batch import _BatchAssistant, _replace_llm_tool_call_arguments
 
         assistant = AssistantMessage(content=None, tool_calls=(ToolCallRecord("call_1", name, "{}"),))
@@ -300,7 +325,6 @@ class TestTranscriptBytes:
             tool_call_id="call_1",
             arguments=arguments,
             dialect=dialect,
-            semantic=semantic,
         )
         assert messages[0] is active.message and active.message.tool_calls
         encoded = active.message.tool_calls[0].arguments
@@ -308,14 +332,14 @@ class TestTranscriptBytes:
         return encoded
 
     @pytest.mark.parametrize("dialect", [_STRICT, _NONE], ids=["openai_strict", "none"])
-    def test_semantic_and_sentinel_branches_give_identical_set_pipeline_bytes(self, dialect: ToolContractDialect) -> None:
+    def test_custody_safe_and_redacted_arguments_get_the_same_envelope(self, dialect: ToolContractDialect) -> None:
         semantic_arguments = {"source": {"plugin": "csv", "on_success": "rows"}, "nodes": [], "edges": [], "outputs": []}
 
-        semantic = self._rewrite("set_pipeline", semantic_arguments, dialect=dialect, semantic=True)
-        sentinel = self._rewrite("set_pipeline", semantic_arguments, dialect=dialect, semantic=False)
+        custody_safe = self._rewrite("set_pipeline", CustodySafeArguments.of_call("set_pipeline", semantic_arguments), dialect=dialect)
+        redacted = self._rewrite("set_pipeline", stand_in_redacted(semantic_arguments), dialect=dialect)
 
-        assert semantic == sentinel
-        assert json.loads(semantic) == {"pipeline": semantic_arguments}
+        expected = '{"pipeline":{"source":{"plugin":"csv","on_success":"rows"},"nodes":[],"edges":[],"outputs":[]}}'
+        assert custody_safe == redacted == expected
 
     @pytest.mark.parametrize("dialect", [_STRICT, _NONE], ids=["openai_strict", "none"])
     @pytest.mark.parametrize(
@@ -327,9 +351,7 @@ class TestTranscriptBytes:
     )
     def test_sentinel_bytes_equal_todays_output(self, dialect: ToolContractDialect, name: str, expected: str) -> None:
         """Expected strings: the lane's ``dispatch_probe.log`` item 1, measured on the base."""
-        sentinel = {"_redaction_status": "invalid_tool_arguments", "error_class": "ToolArgumentError"}
-
-        assert self._rewrite(name, sentinel, dialect=dialect, semantic=False) == expected
+        assert self._rewrite(name, InvalidCallArguments(error_class="ToolArgumentError"), dialect=dialect) == expected
 
 
 class TestPersistedP4RowCarriesTheFacts:

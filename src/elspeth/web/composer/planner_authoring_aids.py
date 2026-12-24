@@ -91,6 +91,8 @@ from elspeth.web.interpretation_state import (
     RAW_HTML_CLEANUP_USER_TERM,
     REGISTERED_PIPELINE_DECISION_USER_TERMS,
     EarlierReleasePlannerContractError,
+    PromptInterpretationRefPart,
+    PromptTextPart,
 )
 from elspeth.web.provider_config_policy import WEB_LLM_SEQUENTIAL_MULTI_QUERY_MAX_RETRY_SECONDS
 
@@ -199,6 +201,14 @@ class _ExemplarSource(TypedDict, total=False):
     on_validation_failure: Required[str]
     inline_blob: dict[str, str]
     blob_id: str
+
+
+class _ExemplarReviewRow(TypedDict):
+    """The part of a review row that the planner writes; the server fills in the rest."""
+
+    kind: str
+    user_term: str
+    draft: str
 
 
 class _ExemplarNode(TypedDict, total=False):
@@ -2199,8 +2209,8 @@ def planner_model_catalog() -> _ModelCatalog:
 
 
 _EXPRESSION_GRAMMAR_GUIDANCE: Final[str] = (
-    "This is the expression syntax reference for gate conditions and "
-    "value_transform expressions, verbatim from the same reference the "
+    "This is the expression syntax reference for gate conditions, "
+    "value_transform expressions and LLM result_checks, verbatim from the same reference the "
     "get_expression_grammar tool returns. It is deployment-static: author gate "
     "and fork conditions directly from it with no discovery call. When "
     "grammar_omitted replaces it, its whole sha256 and details_via marker "
@@ -2219,7 +2229,7 @@ def _expression_grammar_size(aid: _ExpressionGrammarAid) -> int:
 
 
 def planner_expression_grammar() -> _ExpressionGrammarAid:
-    """Carry the authoring reference for gate and value_transform expressions.
+    """Carry the authoring reference for gate, value_transform and LLM result_checks expressions.
 
     The grammar is static public text with no policy projection, yet every gate
     or fork shape paid a discovery turn to fetch it. It is carried whole: the
@@ -2382,8 +2392,8 @@ def fork_coalesce_exemplar_args(
         system_prompt: str,
         question: str,
         *,
-        prompt_template_parts: list[dict[str, Any]] | None = None,
-        interpretation_requirements: list[dict[str, Any]] | None = None,
+        prompt_template_parts: list[PromptTextPart | PromptInterpretationRefPart] | None = None,
+        interpretation_requirements: list[_ExemplarReviewRow] | None = None,
     ) -> _ExemplarNode:
         options: dict[str, Any] = {
             "profile": profile_alias,

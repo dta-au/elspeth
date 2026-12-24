@@ -105,6 +105,18 @@ def test_internal_authoring_receipt_requires_owned_nominal_type() -> None:
         _make_invocation(private_authoring=object())
 
 
+def test_sent_field_count_is_private_to_a_refused_call() -> None:
+    refused = {"status": ComposerToolStatus.ARG_ERROR, "error_category": ToolArgumentErrorCategory.SCHEMA_BOUND}
+    counted = _make_invocation(**refused, sent_field_count=2)
+    assert counted.to_dict() == _make_invocation(**refused).to_dict()
+    assert "sent_field_count" not in counted.to_dict() and "sent_field_count" not in repr(counted)
+    for value in (True, -1, "2"):
+        with pytest.raises(TypeError, match="must be a count"):
+            _make_invocation(**refused, sent_field_count=value)
+    with pytest.raises(ValueError, match="must not carry a sent_field_count"):
+        _make_invocation(sent_field_count=2)
+
+
 def test_cache_hit_set_true_serializes_correctly() -> None:
     inv = _make_invocation(cache_hit=True)
     assert inv.cache_hit is True

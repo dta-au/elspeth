@@ -9,6 +9,7 @@ from pathlib import Path
 import pytest
 
 from elspeth.web.composer import pipeline_planner
+from elspeth.web.composer.received_arguments import ReceivedToolArguments
 from elspeth.web.composer.tools import generation
 from elspeth.web.composer.tools._common import ToolContext
 from tests.unit.web.composer.test_pipeline_planner import _pipeline, _plan, _response, _ScriptedCompletion
@@ -91,24 +92,26 @@ async def test_model_discovery_surface_preserves_rereads_and_scope(
 def test_model_discovery_request_predicates_keep_partial_scope_unresolved() -> None:
     policy = pipeline_planner.PlannerDiscoveryPolicy.initial()
     arguments = {"provider": "anthropic", "limit": 1}
-    keys = pipeline_planner._tool_information_keys("list_models", arguments)
+    keys = pipeline_planner._tool_information_keys("list_models", ReceivedToolArguments(arguments))
     manifest = policy.manifest.with_result(keys, available=True)
 
     assert all(manifest.covers(key) for key in keys)
     assert not any(
-        manifest.covers(key) for key in pipeline_planner._tool_information_keys("list_models", {"provider": "anthropic", "limit": 2})
+        manifest.covers(key)
+        for key in pipeline_planner._tool_information_keys("list_models", ReceivedToolArguments({"provider": "anthropic", "limit": 2}))
     )
     assert not any(
-        manifest.covers(key) for key in pipeline_planner._tool_information_keys("list_models", {"provider": "openai", "limit": 1})
+        manifest.covers(key)
+        for key in pipeline_planner._tool_information_keys("list_models", ReceivedToolArguments({"provider": "openai", "limit": 1}))
     )
-    assert not any(manifest.covers(key) for key in pipeline_planner._tool_information_keys("list_models", {}))
+    assert not any(manifest.covers(key) for key in pipeline_planner._tool_information_keys("list_models", ReceivedToolArguments({})))
     assert "list_models" in policy.with_manifest(manifest).discovery_tool_names
 
 
 def test_full_authoring_catalog_covers_listing_scopes() -> None:
     policy = pipeline_planner.PlannerDiscoveryPolicy.initial(aid_supplied_information=frozenset({"model.catalog"}))
     for arguments in ({}, {"provider": "anthropic", "limit": 100}, {"provider": "", "limit": 1}):
-        keys = pipeline_planner._tool_information_keys("list_models", arguments)
+        keys = pipeline_planner._tool_information_keys("list_models", ReceivedToolArguments(arguments))
         assert all(policy.manifest.covers(key) for key in keys)
     assert "list_models" in policy.with_manifest(policy.manifest).discovery_tool_names
 

@@ -10,10 +10,11 @@ from pydantic import BaseModel
 from elspeth.contracts.composer_effect_receipts import ComposerToolCall
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.web.composer.protocol import ToolArgumentError
+from elspeth.web.composer.received_arguments import ReceivedToolArguments
 from elspeth.web.composer.state import CompositionState
 from elspeth.web.composer.tools._common import ToolContext, ToolResult
 from elspeth.web.composer.tools._registry import _DECLARATIONS_BY_NAME
-from elspeth.web.composer.tools.binding import BoundToolCall, ReceivedToolArguments, ToolArgumentBinding
+from elspeth.web.composer.tools.binding import BoundToolCall, ToolArgumentBinding
 from elspeth.web.composer.tools.declarations import ToolEffects
 from tests.helpers.composer_effect_origins import effect_binder
 from tests.helpers.tool_calls import execute_discovery_tool_with_context, execute_tool

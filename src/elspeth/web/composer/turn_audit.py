@@ -24,14 +24,20 @@ from elspeth.web.composer._compose_loop_carriers import (
     _ToolOutcome,
 )
 from elspeth.web.composer.bounded_json import bounded_json_loads
+from elspeth.web.composer.call_arguments import (
+    InvalidCallArguments,
+    NonObjectCallArguments,
+    RawCallText,
+    RedactedToolArguments,
+    RefusedCallArguments,
+    StoredCallArguments,
+    TurnCallArguments,
+    sent_field_count,
+)
 from elspeth.web.composer.discovery_cache import serialize_tool_result
 from elspeth.web.composer.graph_recovery import qualify_editable_checkpoint
 from elspeth.web.composer.redaction_telemetry import RedactionTelemetry
-from elspeth.web.composer.tool_error_payloads import (
-    INVALID_TOOL_ARGUMENTS_REDACTION_STATUS,
-    unknown_tool_arguments_redaction,
-)
-from elspeth.web.composer.tool_offer import refused_call_arguments
+from elspeth.web.composer.tool_error_payloads import arg_error_arguments, unknown_tool_arguments_redaction
 from elspeth.web.composer.tools._common import ToolResult
 from elspeth.web.composer.turn_effects import TurnEvidence
 from elspeth.web.composer.visible_tool_event import VisibleToolEvent
@@ -226,7 +232,7 @@ async def persist_turn_audit(
     sessions_service: SessionServiceProtocol | None,
     redaction_telemetry: RedactionTelemetry,
     tool_outcomes: tuple[_ToolOutcome, ...],
-    decoded_args_by_call_id: Mapping[str, Mapping[str, Any]],
+    decoded_args_by_call_id: Mapping[str, TurnCallArguments],
     private_authorings: tuple[PrivateToolAuthoring, ...],
     private_invocations: tuple[ComposerToolInvocation, ...],
     assistant_message: _AdmittedAssistantMessage,
@@ -273,31 +279,19 @@ async def persist_turn_audit(
     """
     from pydantic import ValidationError as PydanticValidationError
 
-    from elspeth.contracts.freeze import deep_thaw
-    from elspeth.web.composer.pipeline_custody import (
-        inline_custody_audit_projection,
-        inline_custody_manifest_redaction_input,
-    )
+    from elspeth.web.composer.pipeline_custody import inline_custody_manifest_redaction_input
     from elspeth.web.composer.redaction import (
         MANIFEST,
-        redact_arg_error_response,
         redact_failure_response,
-        redact_tool_call_arguments,
     )
 
     redacted_assistant_tool_calls: tuple[Mapping[str, Any], ...] = ()
     for index, tool_outcome in enumerate(tool_outcomes):
         tc = tool_outcome.call
-        decoded_args: dict[str, Any]
-        persisted_arguments: Mapping[str, Any]
+        turn_arguments: TurnCallArguments | NonObjectCallArguments | RawCallText
+        persisted_arguments: StoredCallArguments
         if tc.id in decoded_args_by_call_id:
-            # deep_thaw restores plain dict/list types from any
-            # MappingProxyType / tuple introduced by the carrier's
-            # freeze_fields contract. redact_tool_call_arguments has a
-            # ``dict[str, Any]`` signature and json.dumps cannot serialise
-            # MappingProxyType, so the thaw here is load-bearing once
-            # _DispatchOutcome carries frozen args.
-            decoded_args = deep_thaw(decoded_args_by_call_id[tc.id])
+            turn_arguments = decoded_args_by_call_id[tc.id]
         elif tool_outcome.error_class is not None:
             try:
                 decoded_json = bounded_json_loads(
@@ -305,54 +299,34 @@ async def persist_turn_audit(
                     label="composer tool-call arguments",
                 )
             except (TypeError, ValueError):
-                decoded_args = {
-                    "_redaction_status": INVALID_TOOL_ARGUMENTS_REDACTION_STATUS,
-                    "error_class": tool_outcome.error_class,
-                }
+                turn_arguments = InvalidCallArguments(error_class=tool_outcome.error_class)
             else:
-                decoded_args = (
+                turn_arguments = (
                     # bounded_json_loads forwards to json.loads with no
                     # object_hook and no object_pairs_hook at this call site,
                     # so a decoded object is always an exact dict, never a
                     # subclass.
-                    {"_decoded_non_object": decoded_json}
+                    NonObjectCallArguments(decoded_json)
                     if type(decoded_json) is not dict
-                    else {
-                        "_redaction_status": INVALID_TOOL_ARGUMENTS_REDACTION_STATUS,
-                        "error_class": tool_outcome.error_class,
-                    }
+                    else InvalidCallArguments(error_class=tool_outcome.error_class)
                 )
         else:
-            decoded_args = {"_raw_arguments": tc.function.arguments}
+            turn_arguments = RawCallText(tc.function.arguments)
+        decoded_args: Mapping[str, Any] = turn_arguments.to_wire()
         is_arg_error = tool_outcome.error_class is not None and not (crash_pending and index == len(tool_outcomes) - 1)
         if tool_outcome.error_category is ToolArgumentErrorCategory.TOOL_NOT_OFFERED:
-            persisted_arguments = refused_call_arguments()
+            persisted_arguments = RefusedCallArguments()
         elif is_arg_error:
-            arg_error_projection = redact_arg_error_response(
-                error_class=tool_outcome.error_class,
-                error_category=tool_outcome.error_category,
-                error_message=None,
-            )
-            persisted_arguments = {
-                "_redaction_status": INVALID_TOOL_ARGUMENTS_REDACTION_STATUS,
-                "error_class": arg_error_projection["error_class"],
-                "field_count": len(decoded_args),
-            }
+            persisted_arguments = arg_error_arguments(error_class=tool_outcome.error_class, field_count=sent_field_count(turn_arguments))
         elif tc.function.name in MANIFEST:
             try:
-                redaction_input = (
-                    inline_custody_manifest_redaction_input(decoded_args) if tc.function.name == "set_pipeline" else decoded_args
-                )
-                persisted_arguments = redact_tool_call_arguments(
+                persisted_arguments = RedactedToolArguments.of_call(
                     tc.function.name,
-                    redaction_input,
+                    inline_custody_manifest_redaction_input(decoded_args) if tc.function.name == "set_pipeline" else decoded_args,
                     telemetry=redaction_telemetry,
                 )
                 if tc.function.name == "set_pipeline":
-                    persisted_arguments = cast(
-                        dict[str, Any],
-                        inline_custody_audit_projection(persisted_arguments),
-                    )
+                    persisted_arguments = persisted_arguments.with_inline_content_marked()
             except PydanticValidationError:
                 if tool_outcome.error_class is None:
                     raise
@@ -361,11 +335,7 @@ async def persist_turn_audit(
                     error_class=tool_outcome.error_class,
                     error_message=tool_outcome.error_message,
                 )
-                persisted_arguments = {
-                    "_redaction_status": INVALID_TOOL_ARGUMENTS_REDACTION_STATUS,
-                    "error_class": failure_projection["error_class"],
-                    "field_count": len(decoded_args),
-                }
+                persisted_arguments = InvalidCallArguments(error_class=failure_projection["error_class"], field_count=len(decoded_args))
         else:
             persisted_arguments = unknown_tool_arguments_redaction(telemetry=redaction_telemetry)
         redacted_assistant_tool_calls = (
@@ -375,7 +345,7 @@ async def persist_turn_audit(
                 "type": "function",
                 "function": {
                     "name": tc.function.name,
-                    "arguments": json.dumps(persisted_arguments),
+                    "arguments": json.dumps(persisted_arguments.to_wire()),
                 },
                 # The call's wire facts (D1): which strict key was sent for the
                 # tool and whether its raw arguments conformed to the W they

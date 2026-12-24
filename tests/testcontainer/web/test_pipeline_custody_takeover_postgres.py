@@ -30,6 +30,7 @@ from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.session_operation import SessionOperationContext, SessionOperationKind
 from elspeth.web.blobs.service import BlobServiceImpl
 from elspeth.web.composer import pipeline_custody
+from elspeth.web.composer.received_arguments import ReceivedToolArguments
 from elspeth.web.coordination.contracts import FenceLossReason, SessionOperationFenceLost
 from elspeth.web.coordination.lifecycle import SessionOperationLease
 from elspeth.web.coordination.repository import PostgresSessionOperationRepository
@@ -88,7 +89,9 @@ async def test_pipeline_custody_verification(
     )
     session_id = str(session.id)
     prepared = _prepared(shared, session_id=session_id, created_from_message_id=str(message.id))
-    custody = pipeline_custody.prepare_pipeline_custody(_arguments(), prepared, session_id=session_id, max_storage_per_session=_CEILING)
+    custody = pipeline_custody.prepare_pipeline_custody(
+        ReceivedToolArguments(_arguments()), prepared, session_id=session_id, max_storage_per_session=_CEILING
+    )
     successor_engine = None
     successor_lease = None
     reserved = None
@@ -241,7 +244,9 @@ async def test_pipeline_custody_takeover_during_the_read(
     )
     session_id = str(session.id)
     prepared = _prepared(shared, session_id=session_id, created_from_message_id=str(message.id))
-    custody = pipeline_custody.prepare_pipeline_custody(_arguments(), prepared, session_id=session_id, max_storage_per_session=_CEILING)
+    custody = pipeline_custody.prepare_pipeline_custody(
+        ReceivedToolArguments(_arguments()), prepared, session_id=session_id, max_storage_per_session=_CEILING
+    )
     loop = asyncio.get_running_loop()
     armed: list[Path] = []
     fired: list[Path] = []

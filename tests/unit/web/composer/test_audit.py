@@ -592,6 +592,7 @@ def test_dispatch_envelopes_carry_the_same_canonical_text_and_hashes_as_before()
     from elspeth.core.canonical import canonical_json, stable_hash
     from elspeth.web.composer.audit import begin_dispatch_or_arg_error, finish_arg_error, finish_success, rebind_dispatch_arguments
     from elspeth.web.composer.authority_hashing import composer_authority_canonical_json, composer_authority_hash
+    from elspeth.web.composer.call_arguments import CustodySafeArguments
 
     arguments = _PAIR_CORPUS[-1]
     audit = begin_dispatch("tc", "set_pipeline", arguments, version_before=1, actor="t")
@@ -603,10 +604,12 @@ def test_dispatch_envelopes_carry_the_same_canonical_text_and_hashes_as_before()
     raw = begin_dispatch("tc", "set_pipeline", "{not json", version_before=1, actor="t")
     sentinel = {"_unparseable_arguments": "{not json", "_truncated": False}
     assert (raw.arguments_canonical, raw.arguments_hash) == (canonical_json(sentinel), stable_hash(sentinel))
-    rebound = rebind_dispatch_arguments(audit, _PAIR_CORPUS[0])
+    rebound = rebind_dispatch_arguments(audit, CustodySafeArguments.of_call("set_pipeline", _PAIR_CORPUS[0]))
     assert (rebound.arguments_canonical, rebound.arguments_hash) == (canonical_json(_PAIR_CORPUS[0]), stable_hash(_PAIR_CORPUS[0]))
     assert rebound.authority_arguments_hash == composer_authority_hash(_PAIR_CORPUS[0])
-    failed, exc = begin_dispatch_or_arg_error("tc", "upsert_node", {"x": float("nan")}, version_before=1, actor="t")
+    failed, exc = begin_dispatch_or_arg_error(
+        "tc", "upsert_node", CustodySafeArguments.of_call("upsert_node", {"x": float("nan")}), version_before=1, actor="t"
+    )
     assert exc is not None
     assert failed.arguments_hash == hashlib.sha256(failed.arguments_canonical.encode("utf-8")).hexdigest()
 

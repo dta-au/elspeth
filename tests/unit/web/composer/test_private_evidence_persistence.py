@@ -27,6 +27,7 @@ from elspeth.web.composer.audit import (
 )
 from elspeth.web.composer.audit_storage import private_tool_invocation_draft, redacted_tool_invocation_content_and_envelope
 from elspeth.web.composer.authority_hashing import composer_authority_canonical_json
+from elspeth.web.composer.call_arguments import CustodySafeArguments
 from elspeth.web.composer.diagnostic_evidence import ComposerDiagnosticEvidence, build_private_tool_evidence, diagnostic_evidence_identity
 from elspeth.web.composer.pipeline_planner import PlannerCustodyConfig, PlannerOriginatingMessage
 from elspeth.web.composer.protocol import ComposerRuntimePreflightError
@@ -589,7 +590,8 @@ async def test_send_turn_propagates_unlocated_private_transcript_refusal(tmp_pat
 async def test_numeric_domain_argument_error_keeps_checkpoint_and_explicit_unavailable_evidence(private_writer):
     service, session, context, _ = private_writer
     call = _AdmittedToolCall("numeric-call", _AdmittedToolFunction("get_pipeline_state", json.dumps({"limit": 2**60})))
-    dispatch, _ = begin_dispatch_or_arg_error("numeric-call", "get_pipeline_state", {"limit": 2**60}, version_before=0, actor="test")
+    arguments = CustodySafeArguments.of_call("get_pipeline_state", {"limit": 2**60})
+    dispatch, _ = begin_dispatch_or_arg_error("numeric-call", "get_pipeline_state", arguments, version_before=0, actor="test")
     invocation = finish_arg_error(
         dispatch,
         error_class="ToolArgumentError",
@@ -601,7 +603,7 @@ async def test_numeric_domain_argument_error_keeps_checkpoint_and_explicit_unava
         sessions_service=service,
         redaction_telemetry=NoopRedactionTelemetry(),
         tool_outcomes=(_ToolOutcome(call, None, "ToolArgumentError", ToolArgumentErrorCategory.SCHEMA_BOUND, "invalid number", 0, 0),),
-        decoded_args_by_call_id={"numeric-call": {"limit": 2**60}},
+        decoded_args_by_call_id={"numeric-call": arguments},
         private_authorings=(
             PrivateToolAuthoring("numeric-call", "get_pipeline_state", dispatch.arguments_canonical, None, call.function.arguments),
         ),

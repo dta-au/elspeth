@@ -51,6 +51,7 @@ from tests.unit.web.composer.test_compose_loop_wire_decode import _persisted_ass
 from tests.unit.web.composer.test_private_evidence_persistence import _private_rows
 from tests.unit.web.composer.test_prompt_patch_reviews import _amended_approved_state
 from tests.unit.web.composer.test_tools import _stage1_valid_preview_state
+from tests.unit.web.composer.tool_dictionary.case_groups import INPUTS as _INPUTS
 from tests.unit.web.composer.tool_dictionary.facts import surface_facts
 from tests.unit.web.composer.tool_dictionary.observations import (
     EvidenceObservation,
@@ -63,7 +64,6 @@ from tests.unit.web.composer.tool_dictionary.observations import (
     WireObservation,
     capture_step,
 )
-from tests.unit.web.composer.tool_dictionary.reference_cases import _INPUTS
 from tests.unit.web.conftest import _make_session
 
 _STRICT = ToolContractDialect.OPENAI_STRICT

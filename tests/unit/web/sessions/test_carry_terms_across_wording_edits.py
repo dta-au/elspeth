@@ -52,7 +52,6 @@ from elspeth.web.composer.prompts import build_context_string
 from elspeth.web.composer.protocol import ToolArgumentError
 from elspeth.web.composer.state import CompositionState
 from elspeth.web.composer.tools import ToolResult
-from elspeth.web.composer.tools.sessions import _handle_request_interpretation_review
 from elspeth.web.interpretation_state import (
     INTERPRETATION_REQUIREMENTS_KEY,
     PROMPT_SURFACE_REVIEW_MAX_CHARS,
@@ -69,6 +68,7 @@ from elspeth.web.sessions.service import SessionServiceImpl
 from elspeth.web.sessions.telemetry import build_sessions_telemetry
 from tests.fixtures.identities import ensure_test_identity
 from tests.helpers.prompt_review import reviewed_anchor_kwargs
+from tests.helpers.tool_calls import handle_request_interpretation_review as _handle_request_interpretation_review
 from tests.unit.web.composer import test_blob_inline_tools as blob_tools
 from tests.unit.web.composer.test_tools import _mock_catalog, execute_tool
 from tests.unit.web.sessions.session_test_authority import FencedSessionServiceHarness

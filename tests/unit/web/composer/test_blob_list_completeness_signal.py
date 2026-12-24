@@ -30,6 +30,7 @@ from elspeth.contracts.plugin_assistance import ComposerHint
 from elspeth.web.composer import tool_batch
 from elspeth.web.composer.discovery_response import admit_discovery_result, serialize_admitted_discovery_result
 from elspeth.web.composer.hint_projection import project_wire_result
+from elspeth.web.composer.received_arguments import ReceivedToolArguments
 from elspeth.web.composer.redaction import redact_tool_call_response
 from elspeth.web.composer.redaction_telemetry import NoopRedactionTelemetry
 from elspeth.web.composer.tools import _CACHEABLE_DISCOVERY_TOOL_NAMES, blobs
@@ -144,7 +145,7 @@ def _hints(visible: dict[str, Any]) -> list[str]:
 
 
 def _planner_call(tool: str) -> Any:
-    return planner._ParsedToolCall(call_id="c", name=tool, arguments={}, raw_arguments="{}")
+    return planner._ParsedToolCall(call_id="c", name=tool, arguments=ReceivedToolArguments({}), raw_arguments="{}")
 
 
 def _closed_keys(tool: str, result: ToolResult) -> tuple[str, ...]:

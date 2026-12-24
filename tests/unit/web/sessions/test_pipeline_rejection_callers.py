@@ -48,6 +48,7 @@ from elspeth.web.sessions.routes._helpers import _initial_composition_state
 from elspeth.web.sessions.routes.composer import pipeline_settlement
 from tests.fixtures import composer_operation_store
 from tests.fixtures.composer_fakes import install_restricted_plugin_policy, interpretation_surfacing_stub
+from tests.helpers.call_arguments import stand_in_reviewed
 from tests.helpers.proposal_admission import current_staged_admission
 from tests.helpers.session_fences import fenced_operation_context
 from tests.unit.web.sessions.test_pipeline_rejection_required import prepared_rejection
@@ -75,7 +76,6 @@ async def test_real_canonical_terminal_refusal_http_rejects_once_without_state_p
     from sqlalchemy import func
 
     from elspeth.contracts.composer_audit import ToolArgumentErrorCategory
-    from elspeth.contracts.freeze import deep_thaw
     from elspeth.core.canonical import stable_hash
     from elspeth.web.catalog.policy_view import PolicyCatalogView
     from elspeth.web.composer.audit import dispatch_with_audit
@@ -193,7 +193,7 @@ async def test_real_canonical_terminal_refusal_http_rejects_once_without_state_p
         async def dispatch():
             return execute_tool(
                 "set_pipeline",
-                deep_thaw(owned_composition_state_execution_arguments_from_restored(proposed)) if owned else public,
+                stand_in_reviewed(owned_composition_state_execution_arguments_from_restored(proposed) if owned else public),
                 base,
                 policy,
                 plugin_snapshot=snapshot,
@@ -204,7 +204,6 @@ async def test_real_canonical_terminal_refusal_http_rejects_once_without_state_p
                 session_operation_authority=service.session_operation_authority,
                 user_id="alice",
                 admission=admission,
-                _interpretation_requirements_are_internal=True,
             )
 
         outcome = await dispatch_with_audit(

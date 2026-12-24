@@ -76,6 +76,7 @@ from elspeth.contracts.composer_planner_audit import ComposerPlannerAttempt, Com
 from elspeth.contracts.errors import AuditIntegrityError, FrameworkBugError
 from elspeth.contracts.literal_values import literal_values
 from elspeth.web.composer.authority_hashing import canonical_json_and_hash, project_composer_authority_payload
+from elspeth.web.composer.call_arguments import CustodySafeArguments, DispatchArguments, UndecodedCallText, sent_field_count
 from elspeth.web.composer.protocol import ToolArgumentError
 from elspeth.web.composer.tool_admission import AdmissionCapture
 from elspeth.web.composer.visible_tool_event import VisibleToolEvent
@@ -749,7 +750,7 @@ class DispatchAudit:
     ``strict_sent`` and ``wire_conformant`` are the wire facts the caller
     knew before dispatch (see :class:`ComposerToolInvocation`); every
     finalizer copies them onto the invocation. ``None`` means unknown or not
-    applicable.
+    applicable. ``sent_field_count`` is copied by :func:`finish_arg_error` only.
     """
 
     tool_call_id: str
@@ -765,6 +766,7 @@ class DispatchAudit:
     strict_sent: bool | None = None
     wire_conformant: bool | None = None
     admission: AdmissionCapture | None = None
+    sent_field_count: int | None = None
 
     @property
     def operation(self) -> AdmittedOperation | None:
@@ -785,7 +787,7 @@ class DispatchAudit:
 def begin_dispatch(
     tool_call_id: str,
     tool_name: str,
-    arguments: Mapping[str, Any] | str,
+    arguments: DispatchArguments,
     *,
     version_before: int,
     actor: str,
@@ -795,32 +797,22 @@ def begin_dispatch(
 ) -> DispatchAudit:
     """Open a per-call audit envelope.
 
-    ``arguments`` is either a parsed dict (typical path) or a raw string
-    (JSON-decode failure path before parse succeeded). For the raw-string
-    case the canonical form wraps the (truncated) string in a sentinel
-    object so the audit trail still records what the LLM tried even
-    when it wasn't valid JSON. Truncation guards against unbounded
-    audit-row sizes for pathological LLM output.
+    ``arguments`` are the custody-safe arguments of the call, or a record
+    that says why it has none. Text that was never decoded is recorded
+    bounded, so the trail still shows what the LLM tried; it defines no
+    authority binding.
 
     ``strict_sent`` / ``wire_conformant`` are the caller's wire facts for
     this call. Callers that sent no wire schema leave the ``None`` defaults;
     the compose loop passes them.
     """
-    if isinstance(arguments, str):
-        # 4 KiB is the same boundary as POSIX PIPE_BUF — a sane upper
-        # bound that captures normal tool-call shapes while preventing
-        # a malformed multi-megabyte LLM response from blowing up audit
-        # rows. The full string is recoverable from upstream LiteLLM
-        # tracing if needed; the audit row records intent, not bytes.
-        truncated = arguments[:4096]
-        canon, h = canonical_json_and_hash({"_unparseable_arguments": truncated, "_truncated": len(arguments) > 4096})
-        authority_canon = None
-        authority_hash = None
-    else:
-        canon, h = canonical_json_and_hash(arguments)
-        authority_canon, authority_hash = (
-            canonical_json_and_hash(project_composer_authority_payload(arguments)) if tool_name == "set_pipeline" else (None, None)
-        )
+    wire = arguments.to_wire()
+    canon, h = canonical_json_and_hash(wire)
+    authority_canon, authority_hash = (
+        canonical_json_and_hash(project_composer_authority_payload(wire))
+        if tool_name == "set_pipeline" and type(arguments) is not UndecodedCallText
+        else (None, None)
+    )
     return DispatchAudit(
         tool_call_id=tool_call_id,
         tool_name=tool_name,
@@ -835,13 +827,14 @@ def begin_dispatch(
         admission=admission,
         strict_sent=strict_sent,
         wire_conformant=wire_conformant,
+        sent_field_count=sent_field_count(arguments),
     )
 
 
 def begin_dispatch_or_arg_error(
     tool_call_id: str,
     tool_name: str,
-    arguments: Mapping[str, Any] | str,
+    arguments: DispatchArguments,
     *,
     version_before: int,
     actor: str,
@@ -873,14 +866,10 @@ def begin_dispatch_or_arg_error(
             None,
         )
     except (ValueError, TypeError) as exc:
-        # Pass ``arguments`` only when it is a Mapping — the raw-string
-        # path goes through ``begin_dispatch`` directly and never lands
-        # here, but typing-narrow the call so ``_payload_keys`` is only
-        # emitted when meaningful (sentinel for ``arguments`` that's a
-        # str would emit a noisy index-key list).
+        # Undecoded text has no top-level keys of its own to name.
         sentinel = build_canonicalization_sentinel(
             exc,
-            arguments if isinstance(arguments, Mapping) else None,
+            None if type(arguments) is UndecodedCallText else arguments.to_wire(),
         )
         sentinel_canonical, sentinel_hash = canonical_json_and_hash(sentinel)
         return (
@@ -895,6 +884,7 @@ def begin_dispatch_or_arg_error(
                 actor=actor,
                 strict_sent=strict_sent,
                 wire_conformant=wire_conformant,
+                sent_field_count=sent_field_count(arguments),
             ),
             exc,
         )
@@ -902,7 +892,7 @@ def begin_dispatch_or_arg_error(
 
 def rebind_dispatch_arguments(
     audit: DispatchAudit,
-    arguments: Mapping[str, Any],
+    arguments: CustodySafeArguments,
 ) -> DispatchAudit:
     """Bind an open dispatch envelope to final custody-safe arguments.
 
@@ -910,9 +900,10 @@ def rebind_dispatch_arguments(
     before validation.  Only the authority-bearing argument canonicalization
     changes, before custody I/O or any durable proposal write occurs.
     """
-    arguments_canonical, arguments_hash = canonical_json_and_hash(arguments)
+    wire = arguments.to_wire()
+    arguments_canonical, arguments_hash = canonical_json_and_hash(wire)
     authority_canonical, authority_hash = (
-        canonical_json_and_hash(project_composer_authority_payload(arguments)) if audit.tool_name == "set_pipeline" else (None, None)
+        canonical_json_and_hash(project_composer_authority_payload(wire)) if audit.tool_name == "set_pipeline" else (None, None)
     )
     return replace(
         audit,
@@ -1111,6 +1102,7 @@ def finish_arg_error(
         strict_sent=audit.strict_sent,
         wire_conformant=audit.wire_conformant,
         error_category=error_category,
+        sent_field_count=audit.sent_field_count,
     )
 
 

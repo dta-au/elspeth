@@ -12,6 +12,7 @@ from elspeth.contracts.composer_audit import SchemaViolation, SchemaViolationCod
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.core.expression_parser import ExpressionParser
 from elspeth.web.composer.protocol import ToolArgumentError
+from elspeth.web.composer.received_arguments import ReceivedToolArguments
 from elspeth.web.composer.state import CompositionState, PipelineMetadata
 from elspeth.web.composer.tool_dictionary.checker import RegistrarSnapshot
 from elspeth.web.composer.tool_dictionary.eligibility import AdmissionMode, Carrier, EntryPath, SurfaceKey, eligibility_for
@@ -19,12 +20,13 @@ from elspeth.web.composer.tool_dictionary.owners import ToolId
 from elspeth.web.composer.tool_dictionary.records import InventoryRecord, ObservationRef
 from elspeth.web.composer.tools._common import ToolContext, ToolResult
 from elspeth.web.composer.tools._registry import _DECLARATIONS_BY_NAME
-from elspeth.web.composer.tools.binding import BoundToolCall, ReceivedToolArguments, ToolArgumentBinding
+from elspeth.web.composer.tools.binding import BoundToolCall, ToolArgumentBinding
 from elspeth.web.composer.tools.declarations import ToolEffects
 from tests.helpers.tool_calls import execute_tool
 from tests.unit.web.composer.test_output_rejection_contracts import _context
 from tests.unit.web.composer.test_prompt_patch_reviews import _amended_approved_state
 from tests.unit.web.composer.test_tools import _empty_state
+from tests.unit.web.composer.tool_dictionary.case_groups import INPUTS as _INPUTS
 from tests.unit.web.composer.tool_dictionary.facts import surface_facts
 from tests.unit.web.composer.tool_dictionary.observations import (
     EvidenceObservation,
@@ -34,15 +36,6 @@ from tests.unit.web.composer.tool_dictionary.observations import (
     capture_step,
 )
 
-_INPUTS = {
-    ("set_metadata", "rename"): '{"patch":{"name":"Dispatch"}}',
-    ("set_metadata", "extra"): '{"patch":{"name":"Dispatch"},"extra":true}',
-    ("inspect_prompt_targets", "multipart"): '{"node_id":"code_themes"}',
-    ("inspect_prompt_targets", "missing"): '{"node_id":"missing"}',
-    ("inspect_prompt_targets", "extra"): '{"node_id":"code_themes","extra":true}',
-    ("get_expression_grammar", "read"): "{}",
-    ("get_expression_grammar", "extra"): '{"extra":true}',
-}
 _REVISION = "inspection-revision"
 
 

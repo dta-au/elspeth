@@ -23,6 +23,7 @@ from elspeth.web.composer._compose_loop_carriers import AdvisorArgumentRejection
 from elspeth.web.composer.error_codes import REGISTERED_ERROR_CODES
 from elspeth.web.composer.protocol import ToolArgumentError
 from elspeth.web.composer.provider_gateway import composer_loop_tool_definitions
+from elspeth.web.composer.received_arguments import ReceivedToolArguments
 from elspeth.web.composer.service import ComposerServiceImpl
 from elspeth.web.composer.session_tool import SessionToolOwner
 from elspeth.web.composer.state import CompositionState, PipelineMetadata
@@ -73,6 +74,8 @@ class TestConstruction:
             ("rate_cap_per_term", ToolArgumentErrorCategory.RATE_CAP_PER_TERM),
             ("invalid_metadata_name", ToolArgumentErrorCategory.MODEL_VALIDATION),
             ("invalid_wire_envelope", ToolArgumentErrorCategory.WIRE_ENVELOPE),
+            ("wire_json_bounds", ToolArgumentErrorCategory.WIRE_JSON_BOUNDS),
+            ("wire_json_invalid", ToolArgumentErrorCategory.WIRE_JSON_INVALID),
             ("wire_not_object", ToolArgumentErrorCategory.WIRE_NOT_OBJECT),
             ("argument_canonicalization_failed", ToolArgumentErrorCategory.CANONICALIZATION),
             ("model_validation", ToolArgumentErrorCategory.MODEL_VALIDATION),
@@ -555,7 +558,7 @@ async def test_missing_session_id_invariant_names_the_real_guard() -> None:
         await owner._dispatch_session_aware_tool(
             tool_name="request_interpretation_review",
             tool_call_id="call_1",
-            arguments={},
+            arguments=ReceivedToolArguments({}),
             state=_empty_state(),
             audit=MagicMock(spec=DispatchAudit),
             recorder=MagicMock(spec=BufferingRecorder),

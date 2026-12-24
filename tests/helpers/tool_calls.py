@@ -17,19 +17,31 @@ from pydantic import JsonValue
 from elspeth.contracts.composer_admission import AdmittedOperation
 from elspeth.web.catalog.policy_view import PolicyCatalogView
 from elspeth.web.composer import audit
+from elspeth.web.composer.call_arguments import CustodySafeArguments, UndecodedCallText
+from elspeth.web.composer.received_arguments import DispatchableArguments, ReceivedToolArguments
 from elspeth.web.composer.state import CompositionState
 from elspeth.web.composer.tool_admission import AdmissionCapture
 from elspeth.web.composer.tools import _dispatch
 from elspeth.web.composer.tools._common import ToolContext, ToolResult
 from elspeth.web.composer.tools.admitted_arguments import AdmittedArguments
+from elspeth.web.composer.tools.sessions import _handle_request_interpretation_review
 from tests.helpers.proposal_admission import stand_in_admission
 
 SESSION_SCOPE = "session:test-tool-call"
 
 
+def _dispatchable(arguments: Mapping[str, JsonValue] | DispatchableArguments) -> DispatchableArguments:
+    return ReceivedToolArguments(arguments) if isinstance(arguments, Mapping) else arguments
+
+
+async def handle_request_interpretation_review(arguments: Mapping[str, Any], state: CompositionState, **options: Any) -> ToolResult:
+    """Call the review handler with arguments that nobody has admitted yet."""
+    return await _handle_request_interpretation_review(ReceivedToolArguments(arguments), state, **options)
+
+
 def execute_tool(
     tool_name: str,
-    arguments: dict[str, JsonValue],
+    arguments: Mapping[str, JsonValue] | DispatchableArguments,
     state: CompositionState,
     catalog: PolicyCatalogView,
     *,
@@ -45,12 +57,12 @@ def execute_tool(
             baseline=options.get("baseline"),
             baseline_kind=options.get("baseline_kind"),
         )
-    return _dispatch.execute_tool(tool_name, arguments, state, catalog, admission=admission, **options)
+    return _dispatch.execute_tool(tool_name, _dispatchable(arguments), state, catalog, admission=admission, **options)
 
 
 def execute_discovery_tool_with_context(
     tool_name: str,
-    arguments: Mapping[str, JsonValue],
+    arguments: Mapping[str, JsonValue] | ReceivedToolArguments,
     state: CompositionState,
     context: ToolContext,
     *,
@@ -58,7 +70,7 @@ def execute_discovery_tool_with_context(
 ) -> ToolResult:
     if admission is None:
         admission = open_call(tool_name, state, context)
-    return _dispatch.execute_discovery_tool_with_context(tool_name, arguments, state, context, admission=admission)
+    return _dispatch.execute_discovery_tool_with_context(tool_name, _dispatchable(arguments), state, context, admission=admission)
 
 
 def open_call(tool_name: str, state: CompositionState, context: ToolContext) -> AdmissionCapture:
@@ -75,13 +87,17 @@ def admitted_capture(operation: AdmittedOperation) -> AdmissionCapture:
 
 
 def begin_dispatch(
-    tool_call_id: str, tool_name: str, arguments: Mapping[str, Any], *, version_before: int, actor: str, **options: Any
+    tool_call_id: str, tool_name: str, arguments: Mapping[str, Any] | str, *, version_before: int, actor: str, **options: Any
 ) -> audit.DispatchAudit:
-    """Open the audit envelope of a call that a dispatcher has already admitted."""
+    """Open the audit envelope of a call that a dispatcher has already admitted.
+
+    Text stands for a call that was never decoded.
+    """
     if "admission" not in options:
         operation = stand_in_admission(tool_name, UUID(int=0))
         options["admission"] = admitted_capture(replace(operation, scope=replace(operation.scope, version=version_before)))
-    return audit.begin_dispatch(tool_call_id, tool_name, arguments, version_before=version_before, actor=actor, **options)
+    recorded = UndecodedCallText(arguments) if isinstance(arguments, str) else CustodySafeArguments.of_call(tool_name, arguments)
+    return audit.begin_dispatch(tool_call_id, tool_name, recorded, version_before=version_before, actor=actor, **options)
 
 
 def admit_stand_in(admission: AdmissionCapture) -> None:

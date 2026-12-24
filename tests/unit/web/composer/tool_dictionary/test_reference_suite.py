@@ -8,6 +8,8 @@ import pytest
 
 from elspeth.web.composer.tool_dictionary.owners import ToolId
 from elspeth.web.composer.tool_dictionary.records import ObservationRef
+from tests.unit.web.composer.tool_dictionary.case_groups import GROUPS
+from tests.unit.web.composer.tool_dictionary.case_groups.base import CaseGroup
 from tests.unit.web.composer.tool_dictionary.observations import assert_observed, case_bytes
 from tests.unit.web.composer.tool_dictionary.reference_suite import REFERENCE_CASES, observe_case
 from tests.unit.web.composer.tool_dictionary.snapshot import snapshot_live_registrars
@@ -15,12 +17,26 @@ from tests.unit.web.composer.tool_dictionary.snapshot import snapshot_live_regis
 
 def test_reference_cases_are_closed_and_unique() -> None:
     cases = {
-        "set_metadata": ("rename", "extra", "root-repair", "approval-accept", "approval-reject", "approval-stale", "approval-equal"),
-        "inspect_prompt_targets": ("multipart", "missing", "extra", "root-repair", "empty", "malformed"),
         "get_expression_grammar": ("read", "extra", "root-repair", "false-marker", "repeat", "omitted"),
+        "inspect_prompt_targets": ("multipart", "missing", "extra", "root-repair", "empty", "malformed"),
+        "set_metadata": ("rename", "extra", "root-repair", "approval-accept", "approval-reject", "approval-stale", "approval-equal"),
     }
     assert tuple((ToolId(name), case) for name, ids in cases.items() for case in ids) == REFERENCE_CASES
     assert len(set(REFERENCE_CASES)) == len(REFERENCE_CASES)
+
+
+def test_every_live_tool_is_in_exactly_one_case_group() -> None:
+    grouped = [tool for group in GROUPS for tool in group.tools]
+    assert len(grouped) == len(set(grouped)) == 55
+    assert set(grouped) == snapshot_live_registrars().universe
+    assert [len(group.tools) for group in GROUPS] == [9, 4, 6, 3, 14, 4, 7, 2, 6]
+
+
+def test_a_group_holds_cases_for_its_own_tools_only() -> None:
+    with pytest.raises(ValueError, match="outside its group"):
+        CaseGroup(("list_sources",), inputs={("set_metadata", "rename"): "{}"})
+    with pytest.raises(ValueError, match="outside its group"):
+        CaseGroup(("list_sources",), variants={("set_metadata", "rename"): ("mcp",)})
 
 
 @pytest.mark.asyncio

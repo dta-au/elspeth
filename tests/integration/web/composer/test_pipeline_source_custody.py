@@ -19,6 +19,7 @@ from elspeth.web.composer.audit import BufferingRecorder
 from elspeth.web.composer.pipeline_custody import prepare_pipeline_custody
 from elspeth.web.composer.pipeline_planner import PlannerCustodyConfig
 from elspeth.web.composer.protocol import ToolArgumentError
+from elspeth.web.composer.received_arguments import ReceivedToolArguments
 from elspeth.web.composer.tools import ToolResult, build_set_pipeline_candidate
 from elspeth.web.dependencies import create_catalog_service
 from elspeth.web.interpretation_state import INTERPRETATION_REQUIREMENTS_KEY
@@ -125,7 +126,7 @@ async def test_planner_accepts_prompt_file_with_null_source_inline_blob(tmp_path
     )
 
     assert result.proposal.repair_count == 0
-    pipeline = result.proposal.to_dict()["pipeline"]
+    pipeline = deep_thaw(result.proposal.pipeline)
     assert pipeline["source"]["options"]["path"] == source_path
     assert "blob_ref" not in result.candidate_state.sources["source"].options
     marker = pipeline["nodes"][0]["options"]["prompt_template"]
@@ -171,7 +172,7 @@ async def test_planner_materializes_only_the_admitted_source(tmp_path: Path, blo
         assert [e["error_code"] for e in feedback["validation"]["errors"]] == ["source_binding_ambiguous"]
     assert [attempt.outcome for attempt in recorder.planner_attempts] == expected
     assert result.proposal.repair_count == len(replies) - 1
-    source = result.proposal.to_dict()["pipeline"]["source"]
+    source = deep_thaw(result.proposal.pipeline)["source"]
     assert "inline_blob" not in source
     assert UUID(source["blob_id"]).version == 5
     assert result.candidate_state.sources["source"].options["blob_ref"] == source["blob_id"]
@@ -286,7 +287,9 @@ def test_custody_still_refuses_ambiguous_prepared_source(tmp_path: Path, blob_id
     assert isinstance(source, dict)
     source["blob_id"] = blob_id
     with pytest.raises(AuditIntegrityError, match="both blob_id and inline_blob"):
-        prepare_pipeline_custody(args, prepared, session_id=prepared.storage_path.parent.name, max_storage_per_session=1_000_000)
+        prepare_pipeline_custody(
+            ReceivedToolArguments(args), prepared, session_id=prepared.storage_path.parent.name, max_storage_per_session=1_000_000
+        )
     assert not prepared.storage_path.parent.exists()
 
 
@@ -343,5 +346,7 @@ def test_null_inline_member_does_not_hide_a_residual_inline_value(tmp_path: Path
     args = _arguments()
     args["nodes"] = [{"inline_blob": None, "options": {"prompt_template": {"inline_blob": {}}}}]
     with pytest.raises(AuditIntegrityError, match="rewrite left an inline_blob"):
-        prepare_pipeline_custody(args, prepared, session_id=prepared.storage_path.parent.name, max_storage_per_session=1_000_000)
+        prepare_pipeline_custody(
+            ReceivedToolArguments(args), prepared, session_id=prepared.storage_path.parent.name, max_storage_per_session=1_000_000
+        )
     assert not prepared.storage_path.parent.exists()

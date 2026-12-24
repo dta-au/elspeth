@@ -19,6 +19,7 @@ from elspeth.web.composer.discovery_response import admit_discovery_result, seri
 from elspeth.web.composer.hint_projection import project_wire_result
 from elspeth.web.composer.planner_authoring_aids import _SOURCE_CUSTODY_RULES
 from elspeth.web.composer.protocol import ToolArgumentError
+from elspeth.web.composer.received_arguments import ReceivedToolArguments
 from elspeth.web.composer.tools._common import ToolResult
 from elspeth.web.composer.tools.wire_projection import _WIRE_TOOL_DEFS, decode_wire_arguments
 from tests.unit.web.composer.test_admitted_arguments import _bind
@@ -73,7 +74,7 @@ def _read(
     result = _dispatch(tool, session, arguments)
     assert result.success and not result.affected_nodes
     admitted = admit_discovery_result(tool, result)
-    call = planner._ParsedToolCall(call_id="page", name=tool, arguments=arguments, raw_arguments=json.dumps(raw))
+    call = planner._ParsedToolCall(call_id="page", name=tool, arguments=ReceivedToolArguments(arguments), raw_arguments=json.dumps(raw))
     projection = _bind(tool, arguments).admitted_arguments
     assert projection is not None
     assert planner._resolved_discovery_information_keys(tool, projection, admitted) == ((_INFORMATION_KEY[tool],) if complete else ())

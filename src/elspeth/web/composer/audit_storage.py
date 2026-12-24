@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 from dataclasses import dataclass
-from typing import Any, cast, final
+from typing import cast, final
 
 from pydantic import ValidationError as PydanticValidationError
 
@@ -21,13 +21,20 @@ from elspeth.web.composer.authority_hashing import (
     project_composer_authority_payload,
     restore_composer_authority_payload,
 )
+from elspeth.web.composer.call_arguments import (
+    InvalidCallArguments,
+    RecordedArguments,
+    RedactedToolArguments,
+    RefusedCallArguments,
+    StoredCallArguments,
+)
 from elspeth.web.composer.diagnostic_evidence import (
     ComposerDiagnosticEvidence,
     DiagnosticPayload,
     build_private_tool_evidence,
     diagnostic_evidence_identity,
 )
-from elspeth.web.composer.pipeline_custody import inline_custody_audit_projection, inline_custody_manifest_redaction_input
+from elspeth.web.composer.pipeline_custody import inline_custody_manifest_redaction_input
 from elspeth.web.composer.pipeline_proposal import (
     is_owned_composition_state_authority,
     owned_composition_state_review_arguments,
@@ -36,18 +43,15 @@ from elspeth.web.composer.redaction import (
     MANIFEST,
     redact_arg_error_response,
     redact_failure_response,
-    redact_tool_call_arguments,
     redact_tool_call_response,
 )
 from elspeth.web.composer.redaction_telemetry import OtelRedactionTelemetry
 from elspeth.web.composer.stored_tool_invocation import StoredToolInvocation, StoredToolInvocationEnvelope
 from elspeth.web.composer.tool_error_payloads import (
-    INVALID_TOOL_ARGUMENTS_REDACTION_STATUS,
-    arg_error_arguments_projection,
+    arg_error_arguments,
     unknown_tool_arguments_redaction,
     unknown_tool_response_redaction,
 )
-from elspeth.web.composer.tool_offer import refused_call_arguments
 from elspeth.web.sessions._persist_payload import AuditMessageDraft
 from elspeth.web.sessions.composer_operations import ComposerOperationError
 
@@ -260,7 +264,7 @@ def _validated_canonical_mapping_pair(
     return payload
 
 
-def _validated_invocation_arguments(invocation: ComposerToolInvocation) -> dict[str, object]:
+def _validated_invocation_arguments(invocation: ComposerToolInvocation) -> RecordedArguments:
     """Validate both argument bindings and restore authored pipeline order."""
     arguments = _validated_canonical_mapping_pair(
         invocation.arguments_canonical,
@@ -272,11 +276,11 @@ def _validated_invocation_arguments(invocation: ComposerToolInvocation) -> dict[
     if invocation.tool_name != "set_pipeline":
         if authority_canonical is not None or authority_hash is not None:
             raise AuditIntegrityError("non-set_pipeline invocation carries a set-pipeline authority binding")
-        return arguments
+        return RecordedArguments.of_checked_record(arguments)
     if authority_canonical is None and authority_hash is None:
         if invocation.status is ComposerToolStatus.SUCCESS:
             raise AuditIntegrityError("successful set_pipeline invocation is missing its authority binding")
-        return arguments
+        return RecordedArguments.of_checked_record(arguments)
     if type(authority_canonical) is not str or type(authority_hash) is not str:
         raise AuditIntegrityError("set_pipeline invocation authority binding is incomplete")
     authority = _validated_canonical_mapping_pair(
@@ -292,21 +296,22 @@ def _validated_invocation_arguments(invocation: ComposerToolInvocation) -> dict[
         raise AuditIntegrityError("set_pipeline invocation authority projection differs from its tool arguments")
     if primitive_canonical_json(project_composer_authority_payload(restored)) != authority_canonical:
         raise AuditIntegrityError("set_pipeline invocation authority projection is not reversible")
-    return cast(dict[str, object], restored)
+    return RecordedArguments.of_checked_record(restored)
 
 
 def _redacted_arguments(
     invocation: ComposerToolInvocation,
-    arguments: dict[str, object],
+    recorded: RecordedArguments,
     *,
     telemetry: OtelRedactionTelemetry,
-) -> dict[str, object]:
+) -> StoredCallArguments:
     if invocation.error_category is ToolArgumentErrorCategory.TOOL_NOT_OFFERED:
-        return dict(refused_call_arguments())
+        return RefusedCallArguments()
     if invocation.status == ComposerToolStatus.ARG_ERROR:
-        return dict(arg_error_arguments_projection(error_class=invocation.error_class, field_count=len(arguments)))
+        return arg_error_arguments(error_class=invocation.error_class, field_count=invocation.sent_field_count)
     if invocation.tool_name not in MANIFEST:
-        return dict(unknown_tool_arguments_redaction(telemetry=telemetry))
+        return unknown_tool_arguments_redaction(telemetry=telemetry)
+    arguments = recorded.to_wire()
     review_arguments = (
         owned_composition_state_review_arguments(arguments)
         if invocation.tool_name == "set_pipeline" and is_owned_composition_state_authority(arguments)
@@ -317,11 +322,7 @@ def _redacted_arguments(
     )
     custody_projection = redaction_input != review_arguments
     try:
-        redacted = redact_tool_call_arguments(
-            invocation.tool_name,
-            cast(dict[str, Any], redaction_input),
-            telemetry=telemetry,
-        )
+        redacted = RedactedToolArguments.of_call(invocation.tool_name, redaction_input, telemetry=telemetry)
     except PydanticValidationError:
         if invocation.status not in {ComposerToolStatus.PLUGIN_CRASH, ComposerToolStatus.CANCELLED}:
             raise
@@ -330,12 +331,8 @@ def _redacted_arguments(
             error_class=invocation.error_class,
             error_message=invocation.error_message,
         )
-        redacted = {
-            "_redaction_status": INVALID_TOOL_ARGUMENTS_REDACTION_STATUS,
-            "error_class": failure_projection["error_class"],
-            "field_count": len(arguments),
-        }
-    return dict(inline_custody_audit_projection(redacted)) if custody_projection else redacted
+        return InvalidCallArguments(error_class=failure_projection["error_class"], field_count=len(arguments))
+    return redacted.with_inline_content_marked() if custody_projection else redacted
 
 
 def _redacted_result_canonical(
@@ -401,7 +398,7 @@ def redacted_tool_invocation_content_and_record(
 
     telemetry = OtelRedactionTelemetry()
     arguments = _validated_invocation_arguments(invocation)
-    redacted_arguments = _redacted_arguments(invocation, arguments, telemetry=telemetry)
+    redacted_arguments = _redacted_arguments(invocation, arguments, telemetry=telemetry).to_wire()
     arguments_canonical = canonical_json(redacted_arguments)
     result_canonical = _redacted_result_canonical(invocation, telemetry=telemetry)
     arg_error_projection = (

@@ -30,6 +30,7 @@ from elspeth.web.blobs.routes import create_blobs_router
 from elspeth.web.blobs.service import BlobServiceImpl
 from elspeth.web.composer._compose_loop_carriers import _AdmittedAssistantMessage, _AdmittedToolCall, _AdmittedToolFunction, _ToolOutcome
 from elspeth.web.composer.audit import begin_dispatch_or_arg_error, finish_arg_error
+from elspeth.web.composer.call_arguments import CustodySafeArguments
 from elspeth.web.composer.diagnostic_evidence import build_private_tool_evidence
 from elspeth.web.composer.redaction_telemetry import NoopRedactionTelemetry
 from elspeth.web.composer.turn_audit import persist_turn_audit
@@ -304,7 +305,8 @@ class TestForkSession:
         arguments = {"limit": 2**60}
         call = _AdmittedToolCall(call_id, _AdmittedToolFunction(tool_name, json.dumps(arguments)))
         category = ToolArgumentErrorCategory.SCHEMA_BOUND
-        dispatch, _ = begin_dispatch_or_arg_error(call_id, tool_name, arguments, version_before=0, actor="test")
+        custody_safe = CustodySafeArguments.of_call(tool_name, arguments)
+        dispatch, _ = begin_dispatch_or_arg_error(call_id, tool_name, custody_safe, version_before=0, actor="test")
         invocation = finish_arg_error(
             dispatch,
             error_class="ToolArgumentError",
@@ -317,7 +319,7 @@ class TestForkSession:
                 sessions_service=service,
                 redaction_telemetry=NoopRedactionTelemetry(),
                 tool_outcomes=(_ToolOutcome(call, None, "ToolArgumentError", category, "invalid number", 0, 0),),
-                decoded_args_by_call_id={call_id: arguments},
+                decoded_args_by_call_id={call_id: custody_safe},
                 private_authorings=(PrivateToolAuthoring(call_id, tool_name, dispatch.arguments_canonical, None, call.function.arguments),),
                 private_invocations=(invocation,),
                 assistant_message=_AdmittedAssistantMessage("I will check the pipeline."),

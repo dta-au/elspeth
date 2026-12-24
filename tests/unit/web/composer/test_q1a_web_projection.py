@@ -2,22 +2,41 @@
 
 from __future__ import annotations
 
+import ast
 import json
+import sys
+from dataclasses import dataclass
 from hashlib import sha256
+from pathlib import Path
 from unittest.mock import patch
 from uuid import UUID
 
 import pytest
 from sqlalchemy import update
 
-from elspeth.contracts.composer_audit import ComposerToolInvocation, ComposerToolStatus, ToolArgumentErrorCategory
+from elspeth.contracts.composer_audit import (
+    ComposerArgErrorPayload,
+    ComposerToolInvocation,
+    ComposerToolStatus,
+    ToolArgumentErrorCategory,
+)
 from elspeth.contracts.composer_llm_audit import ToolContractDialect
+from elspeth.contracts.composer_result_origin import ToolResultOrigin, ToolResultVariant
 from elspeth.contracts.hashing import canonical_json
+from elspeth.web.composer import tool_batch
+from elspeth.web.composer.error_codes import TOOL_ARGUMENT_ERROR_CODES
 from elspeth.web.composer.service import ComposeLoopTestResult, ComposerServiceImpl
 from elspeth.web.sessions.models import sessions_table
 from elspeth.web.sessions.service import SessionServiceImpl
 from tests.unit.web.composer._helpers import _persisted_tool_responses
-from tests.unit.web.composer.conftest import _fake_llm_response
+from tests.unit.web.composer.conftest import (
+    _fake_llm_response,
+    _FakeChoice,
+    _FakeFunction,
+    _FakeLLMResponse,
+    _FakeMessage,
+    _FakeToolCall,
+)
 from tests.unit.web.composer.test_schema_gate_repair_signal import _raw_call_llm, _RecordingComposeLLM, _run_schema_turn, _seed_state
 
 _MISSING = ("Required value is missing", "missing")
@@ -240,20 +259,13 @@ async def test_canonicalization_refusal_precedes_schema(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("dialect", list(ToolContractDialect))
 @pytest.mark.parametrize(
-    ("raw", "error_class", "category", "message"),
+    ("raw", "error_class", "message"),
     [
-        ("{", "JSONDecodeError", ToolArgumentErrorCategory.WIRE_JSON_INVALID, "Invalid JSON in arguments: "),
+        ("{", "JSONDecodeError", "Invalid JSON in arguments: "),
         (
             '{"PRIVATE": 1, "PRIVATE": 2}',
             "ValueError",
-            ToolArgumentErrorCategory.WIRE_JSON_INVALID,
             "Invalid JSON in arguments: list_sources arguments repeat a member name in one object",
-        ),
-        (
-            "[]",
-            "ToolArgumentError",
-            ToolArgumentErrorCategory.WIRE_NOT_OBJECT,
-            "Tool 'list_sources' arguments must be a JSON object, got list.",
         ),
     ],
 )
@@ -263,7 +275,6 @@ async def test_web_framing_still_returns_feedback_before_another_provider_call(
     dialect: ToolContractDialect,
     raw: str,
     error_class: str,
-    category: ToolArgumentErrorCategory,
     message: str,
 ) -> None:
     fake_composer_service._planner_dialect = dialect
@@ -271,7 +282,118 @@ async def test_web_framing_still_returns_feedback_before_another_provider_call(
     turn = await _run_schema_turn(fake_composer_service, result_session_id, llm)
     (sent,) = llm.tool_messages
     body = json.loads(sent["content"])
-    assert tuple(body) == ("error",)
+    assert tuple(body) == ("success", "error_code", "error")
+    assert body["success"] is False and body["error_code"] == "wire_json_invalid"
     assert body["error"].startswith(message)
     assert len(llm.requests) == 2 and "PRIVATE" not in "".join(llm.requests)
+    category = ToolArgumentErrorCategory.WIRE_JSON_INVALID
     _check_refusal(fake_composer_service, result_session_id, turn, llm, body, category, error_class)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("dialect", list(ToolContractDialect))
+@pytest.mark.parametrize("name", ["list_sources", "set_metadata"])
+@pytest.mark.parametrize(("raw", "kind"), [("[]", "list"), ('"PRIVATE"', "str"), ("null", "NoneType")])
+async def test_arguments_that_are_no_object_get_the_common_refusal(
+    fake_composer_service: ComposerServiceImpl, result_session_id: str, dialect: ToolContractDialect, name: str, raw: str, kind: str
+) -> None:
+    fake_composer_service._planner_dialect = dialect
+    llm = _raw_call_llm(name=name, raw_arguments=raw)
+    turn = await _run_schema_turn(fake_composer_service, result_session_id, llm)
+    body: dict[str, object] = {
+        "success": False,
+        "error_code": "wire_not_object",
+        "error": f"Tool '{name}' arguments must be a JSON object, got {kind}.",
+    }
+    _check_refusal(fake_composer_service, result_session_id, turn, llm, body, ToolArgumentErrorCategory.WIRE_NOT_OBJECT)
+
+
+@dataclass(frozen=True, slots=True)
+class _Refusal:
+    """One call that an arm of the tool batch refuses. ``arm`` counts the arms in source order."""
+
+    arm: int
+    code: str
+    calls: tuple[tuple[str, str], ...]
+    dialect: ToolContractDialect = ToolContractDialect.NONE
+
+
+def _advisor_call(trigger: str, *actions: str) -> tuple[str, str]:
+    arguments = {"trigger": trigger, "problem_summary": "stuck", "recent_errors": [], "attempted_actions": list(actions)}
+    return "request_advisor_hint", json.dumps(arguments)
+
+
+_REFUSALS = (
+    _Refusal(0, "tool_not_offered", (("no_such_tool", "{}"),)),
+    _Refusal(1, "model_validation", (_advisor_call("cannot_complete"), ("list_sources", "{}"))),
+    _Refusal(2, "wire_json_invalid", (("list_sources", "{"),)),
+    _Refusal(2, "wire_json_bounds", (("list_sources", "[" * 2_000 + "0" + "]" * 2_000),)),
+    _Refusal(3, "wire_not_object", (("list_sources", "[]"),)),
+    _Refusal(3, "argument_canonicalization_failed", (("set_metadata", "9007199254740993"),)),
+    _Refusal(4, "invalid_wire_envelope", (("list_sources", "{}"),), ToolContractDialect.OPENAI_STRICT),
+    _Refusal(5, "argument_canonicalization_failed", (("set_metadata", '{"patch": {"name": 9007199254740993}}'),)),
+    _Refusal(6, "schema_validation", (("set_metadata", "{}"),)),
+    _Refusal(7, "prompt_budget", (_advisor_call("proactive_security_safety", *["x" * 2_000] * 8),)),
+    _Refusal(8, "invalid_metadata_name", (("set_metadata", '{"patch": {"name": "   "}}'),)),
+)
+
+
+def _raw_calls_response(calls: tuple[tuple[str, str], ...]) -> _FakeLLMResponse:
+    tool_calls = [
+        _FakeToolCall(id=f"call_{index}", function=_FakeFunction(name=name, arguments=raw)) for index, (name, raw) in enumerate(calls)
+    ]
+    return _FakeLLMResponse(choices=[_FakeChoice(message=_FakeMessage(content=None, tool_calls=tool_calls))])
+
+
+def _batch_calls(name: str) -> list[ast.Call]:
+    """Every call of ``name`` inside ``run_tool_batch``, in source order."""
+    tree = ast.parse(Path(tool_batch.__file__).read_text(encoding="utf-8"))
+    (batch,) = [node for node in tree.body if isinstance(node, ast.AsyncFunctionDef) and node.name == "run_tool_batch"]
+    calls = [node for node in ast.walk(batch) if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == name]
+    return sorted(calls, key=lambda call: call.lineno)
+
+
+def _refusal_lines() -> list[int]:
+    return [call.lineno for call in _batch_calls("ToolResultOrigin") if ast.unparse(call.args[1]) == "ToolResultVariant.ARGUMENT_ERROR"]
+
+
+def test_every_refusal_arm_of_the_tool_batch_has_a_case() -> None:
+    lines = _refusal_lines()
+    assert {case.arm for case in _REFUSALS} == set(range(len(lines)))
+    # The last arm answers a handler's refusal, which dispatch_with_audit has
+    # recorded. Every other arm writes its own record, so an arm that records a
+    # refusal but labels its message as something else changes this count.
+    assert len(_batch_calls("dispatch_with_audit")) == 1
+    assert len(_batch_calls("finish_arg_error")) == len(lines) - 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", _REFUSALS, ids=lambda case: f"{case.arm}-{case.code}")
+async def test_every_refusal_arm_answers_with_failure_and_a_closed_code(
+    fake_composer_service: ComposerServiceImpl, result_session_id: str, monkeypatch: pytest.MonkeyPatch, case: _Refusal
+) -> None:
+    refused_at: list[int] = []
+
+    def origin(tool_name: str, variant: ToolResultVariant) -> ToolResultOrigin:
+        if variant is ToolResultVariant.ARGUMENT_ERROR:
+            refused_at.append(sys._getframe(1).f_lineno)
+        return ToolResultOrigin(tool_name, variant)
+
+    monkeypatch.setattr(tool_batch, "ToolResultOrigin", origin)
+    service = fake_composer_service
+    service._planner_dialect = case.dialect
+    base = await _seed_state(service, result_session_id)
+    llm = _RecordingComposeLLM((_raw_calls_response(case.calls), _fake_llm_response(content="Done.")))
+    turn = await _run_schema_turn(service, result_session_id, llm, current_state_id=base)
+
+    assert refused_at == [_refusal_lines()[case.arm]] * len(case.calls)
+    assert len(turn.tool_invocations) == len(llm.tool_messages) == len(case.calls)
+    for invocation, sent in zip(turn.tool_invocations, llm.tool_messages, strict=True):
+        body = json.loads(sent["content"])
+        assert body["success"] is False
+        assert body["error_code"] == case.code and case.code in TOOL_ARGUMENT_ERROR_CODES
+        assert type(body["error"]) is str and body["error"].strip()
+        assert set(body) <= set(ComposerArgErrorPayload.__annotations__)
+        assert invocation.tool_call_id == sent["tool_call_id"]
+        assert invocation.status is ComposerToolStatus.ARG_ERROR
+        assert invocation.result_canonical == canonical_json(body)
