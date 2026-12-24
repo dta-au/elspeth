@@ -24,13 +24,15 @@ A productive drain iteration ``continue``s without sleeping.
 
 from __future__ import annotations
 
+import math
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from typing import TYPE_CHECKING, Protocol
 
 import structlog
 
 from elspeth.contracts.coordination import DEFAULT_RUN_LIVENESS_WINDOW_SECONDS
+from elspeth.engine.admission import shutdown_requested
 
 if TYPE_CHECKING:
     import threading
@@ -53,6 +55,12 @@ class PeerLeaseProcessor(Protocol):
     def reap_expired_peer_leases(self) -> int: ...
 
     def peer_active_lease_owners(self) -> Sequence[str]: ...
+
+    def seconds_until_open_write_rows_are_free(self) -> float | None: ...
+
+    def peers_that_left_failed_work(self) -> Mapping[str, bool]: ...
+
+    def requeue_rows_of_departed_workers(self) -> int: ...
 
 
 class LeaderFollowerDrain:
@@ -91,6 +99,30 @@ class LeaderFollowerDrain:
         self._sleep = sleep if sleep is not None else time.sleep
         self._poll_interval = poll_interval
 
+    def wait_for_rows_of_open_writes(self) -> None:
+        """Wait until a resume can take every row of each output write that is not finished.
+
+        Such a write is finished with exactly the rows it was reserved for. The
+        rows of a former leader are free as soon as it has left the run. When
+        its registration cannot tell, its leases end by time, one after another,
+        and a resume that took the first of them would hold a part of a write.
+        Only the leader leases rows for an output, so nobody renews these
+        leases, and the wait ends with the last of them. The rows that a joined
+        worker processes are not among them, and neither start nor extend it.
+        """
+        told = False
+        while (seconds_left := self._processor.seconds_until_open_write_rows_are_free()) is not None:
+            self._raise_if_the_leader_must_end()
+            if self._processor.reap_expired_peer_leases():
+                continue
+            if not told:
+                told = True
+                slog.warning(
+                    "The resume waits for rows of a worker that has ended, because an output write needs all of its rows. "
+                    f"It waits for at most {math.ceil(seconds_left)} s."
+                )
+            self._sleep(self._poll_interval)
+
     def wait_for_peer_leases(self) -> None:
         """Wait until no peer holds an in-flight LEASED item.
 
@@ -120,6 +152,44 @@ class LeaderFollowerDrain:
                 break
             next_warning = self._warn_while_waiting(started, next_warning)
             self._sleep(self._poll_interval)
+
+    def take_back_rows_of_departed_workers(self) -> bool:
+        """Return to READY the rows that a worker failed without an outcome before it left the run.
+
+        Return whether there were any; the caller then processes them. A worker
+        that failed a row this way ends. Until it has, it is still a member of
+        the run, and membership alone admits some of its writes for the row, so
+        the leader waits until it has left or maintenance has evicted it for a
+        heartbeat that stopped. The wait has no limit of its own: a worker that
+        closes slowly is no error of the run. The rounds are bounded by the
+        workers that leave: a row that fails again in the leader ends the run
+        with its error.
+        """
+        next_notice = self._monotonic() + DEFAULT_RUN_LIVENESS_WINDOW_SECONDS
+        while peers := self._processor.peers_that_left_failed_work():
+            self._raise_if_the_leader_must_end()
+            if any(peers.values()):
+                return self._processor.requeue_rows_of_departed_workers() > 0
+            self._processor.reap_expired_peer_leases()
+            if self._monotonic() >= next_notice:
+                next_notice = self._monotonic() + PEER_WAIT_WARNING_SECONDS
+                slog.warning(
+                    f"The run waits for {', '.join(sorted(peers))} to end: it stopped on a row and is still running. "
+                    "Its row is processed again after that. You can stop that worker, or this run, at any time."
+                )
+            self._sleep(self._poll_interval)
+        return False
+
+    def _raise_if_the_leader_must_end(self) -> None:
+        """Raise for a lost seat, then for a stop.
+
+        A caller that lost its authority sets the stop event as well, and the
+        run must not end as if a user had stopped it.
+        """
+        if self._check_coordination_latch is not None:
+            self._check_coordination_latch()
+        if shutdown_requested(self._shutdown_event):
+            raise self._make_shutdown_error()
 
     def _warn_while_waiting(self, started: float, next_warning: float) -> float:
         """Say once per interval that the run still waits; return when to say it next."""

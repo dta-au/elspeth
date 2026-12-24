@@ -37,7 +37,12 @@ def resolve_sink_disposition_reason(
 
     The scheduler's node cursor predates the final route and is not evidence
     of the selecting gate. Completed state, immutable run graph, routing event
-    and reason payload must agree. Ambiguous retries refuse rather than guess.
+    and reason payload must agree. A claim whose worker died before the
+    hand-over leaves its decisions behind, and the next claim may take the row
+    another way. So only each gate's last decision stands, and of those that
+    select this sink the one with the highest attempt: a later claim numbers
+    its attempts above every earlier one, and one claim hands a row over once.
+    No such decision, or two of the same attempt, refuse.
     """
     if outcome is TerminalOutcome.FAILURE:
         return resolve_sink_error_reason(
@@ -101,11 +106,18 @@ def resolve_sink_disposition_reason(
             edge = factory.data_flow.get_edge(event.edge_id)
             if edge.run_id != run_id or edge.from_node_id != node.node_id or event.state_id != state.state_id:
                 raise LandscapeRecordError("Readable CSV gate retention event disagrees with its registered edge")
-            if edge.to_node_id == sink_node_id:
-                candidates.append((state, node, event, edge))
-    if len(candidates) != 1:
+            candidates.append((state, node, event, edge))
+    candidates.sort(key=lambda candidate: candidate[0].attempt)
+    last_attempts = {node.node_id: state.attempt for state, node, _event, _edge in candidates}
+    selecting = [
+        (state, node, event, edge)
+        for state, node, event, edge in candidates
+        if edge.to_node_id == sink_node_id and state.attempt == last_attempts[node.node_id]
+    ]
+    decisive = [candidate for candidate in selecting if candidate[0].attempt == selecting[-1][0].attempt]
+    if len(decisive) != 1:
         raise LandscapeRecordError("Readable CSV gate retention requires one unique selecting gate decision")
-    state, node, event, edge = candidates[0]
+    state, node, event, edge = decisive[0]
     if (
         type(state) is not NodeStateCompleted
         or event.mode is not RoutingMode.MOVE

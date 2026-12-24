@@ -53,6 +53,7 @@ def _session_fixture() -> tuple[AuditedCallModeSession, Mock, object, dict]:
     )
     factory = Mock(spec=RecorderFactory)
     factory.query.get_all_calls_for_run.return_value = []
+    factory.execution.superseded_call_ids.return_value = frozenset()
     factory.execution.get_all_operation_calls_for_run.return_value = [call]
     factory.execution.find_call_for_current_parent.return_value = call
     factory.execution.list_source_calls_for_current_parent.return_value = [call]
@@ -359,6 +360,7 @@ def test_forged_marker_policy_cannot_pass_nonlive_runtime_class_admission() -> N
 def test_scope_refuses_unreviewed_source_before_any_archive_access() -> None:
     factory = Mock(spec=RecorderFactory)
     factory.query.get_all_calls_for_run.return_value = []
+    factory.execution.superseded_call_ids.return_value = frozenset()
     factory.execution.get_all_operation_calls_for_run.return_value = []
     session = AuditedCallModeSession(
         factory,

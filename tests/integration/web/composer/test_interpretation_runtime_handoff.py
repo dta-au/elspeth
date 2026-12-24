@@ -58,6 +58,7 @@ from sqlalchemy import insert, select
 from sqlalchemy.pool import StaticPool
 
 from elspeth.contracts import NodeType
+from elspeth.contracts.audit import NodeAttempt
 from elspeth.contracts.chat_parts import ChatMessage
 from elspeth.contracts.composer_interpretation import InterpretationChoice, InterpretationKind
 from elspeth.contracts.hashing import stable_hash
@@ -335,7 +336,7 @@ async def test_runtime_handoff_cross_db_hash_anchored() -> None:
         token_id=token.token_id,
         node_id=llm_node.node_id,
         member_token=member,
-        attempt=work_item.attempt,
+        attempt=NodeAttempt.begins_claim(work_item.attempt),
         step_index=1,
         input_data={"input": "demo"},
     )
@@ -463,7 +464,7 @@ async def test_openrouter_hash_handoff_records_logical_llm_call_not_http_transpo
         token_id=token.token_id,
         node_id=llm_node.node_id,
         member_token=member,
-        attempt=work_item.attempt,
+        attempt=NodeAttempt.begins_claim(work_item.attempt),
         step_index=1,
         input_data={"input": "demo"},
     )
@@ -571,7 +572,7 @@ async def test_runtime_handoff_none_hash_records_null() -> None:
         token_id=token.token_id,
         node_id=llm_node.node_id,
         member_token=member,
-        attempt=work_item.attempt,
+        attempt=NodeAttempt.begins_claim(work_item.attempt),
         step_index=1,
         input_data={"input": "demo"},
     )

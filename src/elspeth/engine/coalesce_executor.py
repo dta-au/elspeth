@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING, Any
 import structlog
 
 from elspeth.contracts import TokenInfo
-from elspeth.contracts.audit import TokenRef
+from elspeth.contracts.audit import NodeAttempt, TokenRef
 from elspeth.contracts.barrier_scalars import CoalescePendingScalars
 from elspeth.contracts.coalesce_enums import CoalescePolicy, MergeStrategy
 from elspeth.contracts.coalesce_metadata import ArrivalOrderEntry, CoalesceMetadata
@@ -942,7 +942,7 @@ class CoalesceExecutor:
                 member_token=coordination_token.membership,
                 step_index=step,
                 input_data=token.row_data.to_dict(),  # Recorder expects dict
-                attempt=token.resume_attempt_offset,
+                attempt=NodeAttempt.begins_claim(token.resume_attempt_offset),
                 resume_checkpoint_id=token.resume_checkpoint_id,
             )
             error = CoalesceFailureReason(
@@ -1017,7 +1017,7 @@ class CoalesceExecutor:
             member_token=coordination_token.membership,
             step_index=step,
             input_data=token.row_data.to_dict(),  # Recorder expects dict
-            attempt=token.resume_attempt_offset,
+            attempt=NodeAttempt.begins_claim(token.resume_attempt_offset),
             resume_checkpoint_id=token.resume_checkpoint_id,
         )
         pending.branches[token.branch_name] = _BranchEntry(

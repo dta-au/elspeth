@@ -519,7 +519,11 @@ def _optional_enum_in_check(column_name: str, enum_type: type[StrEnum]) -> str:
 #        Waiting work items are indexed in the order of the two claims and
 #        held rows in the order of their intake. Groups without members and
 #        losses that no leader replayed have an index.
-SQLITE_SCHEMA_EPOCH = 54
+#   55 → the end of a payload pin and of a RUN reservation may move later
+#        while its owner makes progress. It never moves back.
+#        node_states records the attempt at which the claim of each attempt
+#        began, so that a row taken up again is told from a retried one.
+SQLITE_SCHEMA_EPOCH = 55
 
 schema_identity_table = create_schema_identity_table(metadata)
 
@@ -800,7 +804,7 @@ payload_holders_table = Table(
     _payload_text_storage("retirement_id", 64, nullable=True),
     CheckConstraint(
         "reserved_until > created_at AND (state = 'RETIRED' OR "
-        "(state = 'STAGING' AND expires_at IS NOT NULL AND expires_at = reserved_until) OR "
+        "(state = 'STAGING' AND expires_at IS NOT NULL AND (expires_at = reserved_until OR (kind = 'RUN' AND expires_at > reserved_until))) OR "
         "(state = 'ACTIVE' AND ((kind = 'RUN' AND expires_at IS NULL) OR "
         "(kind = 'SHARE' AND expires_at IS NOT NULL AND expires_at > created_at AND expires_at <= reserved_until))))",
         name="ck_payload_holder_deadline",
@@ -2011,8 +2015,10 @@ _PAYLOAD_UPDATE_RULES = (
     ),
     (
         payload_pins_table,
-        _retain_columns(payload_pins_table, changing=frozenset({"released_at"}))
-        + " AND OLD.released_at IS NULL AND NEW.released_at IS NOT NULL",
+        # A pin is released with the end it has, or its end moves later. Never both.
+        _retain_columns(payload_pins_table, changing=frozenset({"released_at", "expires_at"}))
+        + " AND OLD.released_at IS NULL AND ((NEW.released_at IS NOT NULL AND NEW.expires_at = OLD.expires_at) OR "
+        "(NEW.released_at IS NULL AND NEW.expires_at > OLD.expires_at))",
     ),
     (
         payload_pin_members_table,
@@ -2063,6 +2069,7 @@ _PAYLOAD_UPDATE_RULES = (
         payload_holders_table,
         _retain_columns(payload_holders_table, changing=frozenset({"state", "expires_at", "retired_at", "retirement_id"}))
         + " AND ((OLD.state = 'STAGING' AND NEW.state = 'ACTIVE') OR "
+        "(OLD.state = 'STAGING' AND NEW.state = 'STAGING' AND NEW.kind = 'RUN' AND NEW.expires_at > OLD.expires_at) OR "
         "(OLD.state IN ('STAGING', 'ACTIVE') AND NEW.state = 'RETIRED' AND "
         "((OLD.expires_at IS NULL AND NEW.expires_at IS NULL) OR "
         "(OLD.expires_at IS NOT NULL AND NEW.expires_at IS NOT NULL AND OLD.expires_at = NEW.expires_at))))",
@@ -2995,7 +3002,7 @@ def pending_sink_bundle_clause() -> ColumnElement[bool]:
 
 
 def failed_work_finished_clause() -> ColumnElement[bool]:
-    """EXISTS: a FAILED work item's token carries an outcome that leaves its claim nothing to do.
+    """A FAILED work item's token carries an outcome that leaves its claim nothing to do.
 
     A completed outcome is that, except a fork or expansion parent's. The
     parent's outcome commits with its children, and the claim's close, which
@@ -3005,16 +3012,23 @@ def failed_work_finished_clause() -> ColumnElement[bool]:
     Correlated to ``token_work_items`` (a SELECT over it or an UPDATE of it).
     The one rule for the payload purge of ``mark_failed`` and, through
     ``undecided_failed_work_clause``, for resume's return to READY.
+
+    A lookup of one value (a token has at most one completed outcome), not
+    EXISTS. PostgreSQL turns NOT EXISTS into a join, and on tables without
+    statistics that join compares every item with the outcomes of the whole
+    run. The lookup names the token alone, and both tables' foreign keys tie a
+    token to its one run. Naming the run as well would let PostgreSQL read each
+    outcome through the index on ``run_id``, which again visits the whole run.
     """
     return (
         select(token_outcomes_table.c.outcome_id)
-        .where(token_outcomes_table.c.run_id == token_work_items_table.c.run_id)
         .where(token_outcomes_table.c.token_id == token_work_items_table.c.token_id)
         .where(token_outcomes_table.c.completed == 1)
         # One bound value per path, not an IN list: SQLAlchemy cannot expand a
         # list in the executemany that rotates several items at once.
         .where(and_(*(token_outcomes_table.c.path != path for path in sorted(path.value for _outcome, path in CHILDREN_OWED_PAIRS))))
-        .exists()
+        .scalar_subquery()
+        .is_not(None)
     )
 
 
@@ -3520,6 +3534,11 @@ node_states_table = Table(
     Column("node_id", String(NODE_ID_COLUMN_LENGTH), nullable=False),
     Column("step_index", Integer, nullable=False),
     Column("attempt", Integer, nullable=False, default=0),
+    # The attempt at which the claim that wrote this state began at its nodes
+    # (contracts.audit.NodeAttempt). Equal numbers at one node are retries
+    # inside one claim; only the highest one belongs to the claim that ended
+    # the token there. No default: the writer has to know its claim.
+    Column("claim_first_attempt", Integer, nullable=False),
     Column("status", String(32), nullable=False),
     Column("input_hash", String(64), nullable=False),
     Column("output_hash", String(64)),
@@ -3553,6 +3572,7 @@ node_states_table = Table(
     ForeignKeyConstraint(["token_id", "run_id"], ["tokens.token_id", "tokens.run_id"]),
     # Composite FK to nodes (node_id, run_id)
     ForeignKeyConstraint(["node_id", "run_id"], ["nodes.node_id", "nodes.run_id"]),
+    CheckConstraint("claim_first_attempt >= 0 AND claim_first_attempt <= attempt", name="ck_node_states_claim_first_attempt"),
     CheckConstraint(_LowerHex64Check("input_hash"), name="ck_node_states_input_hash_hex"),
     CheckConstraint(_OptionalLowerHex64Check("output_hash"), name="ck_node_states_output_hash_hex"),
 )

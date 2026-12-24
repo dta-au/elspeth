@@ -34,6 +34,8 @@ from elspeth.core.payload_ledger.admission import run_header_publication_keys
 from elspeth.core.payload_ledger.inheritance import source_pin_id
 from elspeth.core.payload_ledger.publication import _matching_claim
 
+_PAGE = 100
+
 
 def _same_member() -> ColumnElement[bool]:
     f, o = fields.c, obligations.c
@@ -71,45 +73,42 @@ def source_roles_on(conn: Connection, pin: UsePin, page: tuple[PinMember, ...]) 
     return tuple(roles.values())
 
 
-def _require_source_role(
-    conn: Connection,
-    namespace: str,
-    holder: HolderKey,
-    issued_at: datetime,
-    ref: str,
-    field_name: str,
-    incarnation: int,
+def _require_source_roles(
+    conn: Connection, namespace: str, holder: HolderKey, issued_at: datetime, expected: set[tuple[str, str, int]]
 ) -> None:
     # Retirement retains the historical association. Do not require the
     # source's claim, pin or RUN to remain active after transfer.
     f, p = fields.c, publications.c
-    field = conn.scalar(
-        select(f.field_name)
+    published = conn.execute(
+        select(f.sha256, f.field_name, f.incarnation)
+        .distinct()
         .join_from(fields, obligations, _same_member())
         .join(publications, p.publication_id == f.publication_id)
         .where(
             _owner(namespace, holder),
-            f.sha256 == ref,
-            f.field_name == field_name,
-            f.incarnation == incarnation,
+            tuple_(f.sha256, f.field_name, f.incarnation).in_(sorted(expected)),
             p.published_at <= issued_at,
         )
-        .limit(1)
     )
-    if field != field_name:
+    if {(row.sha256, row.field_name, row.incarnation) for row in published} != expected:
         raise PayloadAuthorityError("Role was not published by the pinned source")
 
 
-def inherited_incarnation_on(
+def inherited_members_on(
     conn: Connection,
     binding: PayloadBinding,
     authority: PayloadAuthority,
     *,
-    ref: str,
-    field_name: str,
+    roles: frozenset[tuple[str, str]],
     source_run_id: str,
-) -> int:
-    """Confirm a target's own live dependency and original handoff on the fenced connection."""
+) -> dict[str, tuple[int, str]]:
+    """Confirm a target's own live dependencies and original handoff on the fenced connection.
+
+    ``roles`` is one bounded page of digests, each with its field name. Return
+    for each digest the incarnation and the target's attempt that holds it.
+    """
+    if not 1 <= len(roles) <= _PAGE:
+        raise PayloadAuthorityError("Expected one bounded page of inherited roles")
     r, h = runs.c, holders.c
     target = authority.holder
     row = conn.execute(
@@ -138,8 +137,8 @@ def inherited_incarnation_on(
     publication_id, operation_id = run_header_publication_keys(authority.reservation_id)
     p, f, o, a = publications.c, fields.c, obligations.c, acquisitions.c
     pin, m = pins.c, pin_members.c
-    transfer = conn.execute(
-        select(f.incarnation, pin.generation, pin.issued_at)
+    transfers = conn.execute(
+        select(f.sha256, f.field_name, f.incarnation, o.attempt_id, pin.generation, pin.issued_at)
         .join_from(fields, obligations, _same_member())
         .join(publications, p.publication_id == f.publication_id)
         .join(
@@ -156,8 +155,7 @@ def inherited_incarnation_on(
             p.operation_id == operation_id,
             p.owner_table == "runs",
             p.owner_key == target.holder_id,
-            f.sha256 == ref,
-            f.field_name == field_name,
+            tuple_(f.sha256, f.field_name).in_(sorted(roles)),
             f.retirement_id.is_(None),
             a.supplied.is_(False),
             pin.pin_id == pin_id,
@@ -165,12 +163,15 @@ def inherited_incarnation_on(
             pin.holder_id == source_run_id,
             pin.owner_id == authority.reservation_id,
         )
-    ).one_or_none()
-    if transfer is None:
+    ).all()
+    # One publication names each role once, and one attempt holds each digest.
+    held = {transfer.sha256: (transfer.incarnation, transfer.attempt_id) for transfer in transfers}
+    if len(transfers) != len(roles) or {(transfer.sha256, transfer.field_name) for transfer in transfers} != roles:
         raise PayloadAuthorityError("No matching inherited role in the target RUN")
-    incarnation = transfer.incarnation
-    if type(incarnation) is not int or incarnation < 1:
+    if any(type(incarnation) is not int or incarnation < 1 for incarnation, _ in held.values()):
         raise PayloadAuthorityError("Invalid inherited incarnation")
-    source = HolderKey(PayloadHolderKind.RUN, source_run_id, transfer.generation)
-    _require_source_role(conn, binding.namespace, source, transfer.issued_at, ref, field_name, incarnation)
-    return incarnation
+    # Every member came through the one pin that is named above.
+    source = HolderKey(PayloadHolderKind.RUN, source_run_id, transfers[0].generation)
+    expected = {(ref, field_name, held[ref][0]) for ref, field_name in roles}
+    _require_source_roles(conn, binding.namespace, source, transfers[0].issued_at, expected)
+    return held

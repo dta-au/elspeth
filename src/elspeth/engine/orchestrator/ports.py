@@ -10,7 +10,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Protocol
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Mapping, Sequence
 
     from elspeth.contracts import RowResult, SourceProtocol, SourceRow, TokenInfo, TransformProtocol
     from elspeth.contracts.barrier_scalars import BarrierScalars
@@ -140,6 +140,18 @@ class SchedulerQuiescencePort(RunIdentityPort, Protocol):
 
     def peer_active_lease_owners(self) -> tuple[str, ...]:
         """Return the distinct peers that still hold producer claims."""
+        ...
+
+    def seconds_until_open_write_rows_are_free(self) -> float | None:
+        """Time left on another worker's last lease of a row of an unfinished output write, or None."""
+        ...
+
+    def peers_that_left_failed_work(self) -> Mapping[str, bool]:
+        """Other workers behind a failed row that still owes work, each with whether it has left the run."""
+        ...
+
+    def requeue_rows_of_departed_workers(self) -> int:
+        """Return to READY the rows that other workers failed without an outcome before they left the run."""
         ...
 
     def reap_expired_peer_leases(self) -> int:

@@ -1427,7 +1427,9 @@ class ExecutionGraph:
 
         The backward walk follows ANY MOVE edge, not just ``"continue"`` edges,
         because branch chains may include intermediate routing gates whose
-        outgoing edges carry route-specific labels (e.g., ``"approved"``).
+        outgoing edges carry route-specific labels (e.g., ``"approved"``). At a
+        node without a MOVE edge coming in, it follows a COPY edge: a chain may
+        include an inner fork whose branches go straight into their barrier.
 
         Branch entry identification requires matching BOTH the edge label AND the
         edge origin (the fork gate), because intermediate gates within the branch
@@ -1489,14 +1491,18 @@ class ExecutionGraph:
                 # Walk backwards through any MOVE edge to find predecessor.
                 # Not restricted to "continue" because intermediate routing gates
                 # produce edges with route-specific labels (e.g., "approved").
+                # An inner barrier whose branches all come straight from their fork
+                # has only COPY edges coming in. Either one leads to that fork gate.
                 predecessor: NodeID | None = None
                 for from_id, _to_id, _key, data in self._graph.in_edges(current, keys=True, data=True):
                     if data["mode"] == RoutingMode.MOVE:
                         predecessor = NodeID(from_id)
                         break
+                    if data["mode"] == RoutingMode.COPY and predecessor is None:
+                        predecessor = NodeID(from_id)
 
                 if predecessor is None:
-                    break  # No MOVE predecessor — try next candidate
+                    break  # No predecessor on a success path: try next candidate
                 current = predecessor
 
         # Report the barrier's ACTUAL node type: this trace serves both coalesce

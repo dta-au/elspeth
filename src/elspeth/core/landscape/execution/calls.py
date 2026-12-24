@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import hashlib
 from collections import OrderedDict
-from collections.abc import Collection, Iterator
+from collections.abc import Collection, Iterator, Mapping
 from concurrent.futures import Future
 from dataclasses import replace
 from datetime import datetime
@@ -19,7 +19,7 @@ from threading import Lock
 from typing import TYPE_CHECKING, Literal, NamedTuple, cast
 
 import structlog
-from sqlalchemy import bindparam, func, or_, select
+from sqlalchemy import Exists, and_, bindparam, exists, func, or_, select
 from sqlalchemy.engine import Connection
 from sqlalchemy.exc import SQLAlchemyError
 
@@ -27,7 +27,7 @@ from elspeth.contracts import Call, CallStatus, CallType, FrameworkBugError
 from elspeth.contracts.audit import CallVerification, validate_approved_prompt_artifact_hash, validate_call_admission_outcome
 from elspeth.contracts.call_data import CallPayload, LLMCallResponse
 from elspeth.contracts.coordination import DEFAULT_RUN_LIVENESS_WINDOW_SECONDS, CoordinationToken, WorkerMembershipToken
-from elspeth.contracts.enums import RunMode, RunStatus
+from elspeth.contracts.enums import NodeType, RunMode, RunStatus
 from elspeth.contracts.errors import AuditIntegrityError, RunLeadershipLostError, RunMembershipLostError, SchedulerLeaseLostError
 from elspeth.contracts.hashing import canonical_json_loads
 from elspeth.contracts.payload_identity import PayloadAssociation, PayloadAuthorityError, PayloadLedgerError, PayloadRunMode
@@ -66,6 +66,7 @@ from elspeth.core.landscape.schema import (
     runs_table,
     token_lineage_frames_table,
     token_parents_table,
+    token_work_items_table,
     tokens_table,
 )
 from elspeth.core.landscape.transaction_ownership import require_no_active_transaction
@@ -187,6 +188,27 @@ class _LineageParent(NamedTuple):
     run_id: str
 
 
+def _preflight_was_repeated() -> Exists:
+    """Whether a later start of the run completed the same preflight again.
+
+    A preflight without such a successor counts, also when it failed or when
+    its start ended before it did.
+    """
+    later = operations_table.alias("later_operation")
+    return exists().where(
+        later.c.run_id == operations_table.c.run_id,
+        later.c.node_id == operations_table.c.node_id,
+        later.c.operation_type == operations_table.c.operation_type,
+        later.c.occurrence_index > operations_table.c.occurrence_index,
+        later.c.input_data_hash == operations_table.c.input_data_hash,
+        later.c.status == "completed",
+    )
+
+
+# Per token lineage, the attempts of each matching token by their position in its last claim at the node.
+type _SourceAttempts = dict[str, tuple[Mapping[int, str], ...]]
+
+
 class _LineageEvidence(NamedTuple):
     run_id: str
     row_id: str
@@ -272,8 +294,8 @@ class CallAuditRepository:
         # Source runs are immutable once completed. Retain a small number of
         # validated source-row indexes across sibling call lookups; live runs
         # are never cached. The limit bounds repository lifetime memory.
-        self._source_parent_indices: OrderedDict[tuple[str, str, int, int, str, int], dict[str, tuple[str, ...]]] = OrderedDict()
-        self._source_parent_builds: dict[tuple[str, str, int, int, str, int], Future[dict[str, tuple[str, ...]]]] = {}
+        self._source_parent_indices: OrderedDict[tuple[str, str, int, str, int], _SourceAttempts] = OrderedDict()
+        self._source_parent_builds: dict[tuple[str, str, int, str, int], Future[_SourceAttempts]] = {}
         self._source_parent_index_lock = Lock()
         self._source_parent_index_limit = 16
 
@@ -1600,18 +1622,21 @@ class CallAuditRepository:
         source_run_id: str,
         node_id: str,
         step_index: int,
-        attempt: int,
         source_node_id: str,
         source_row_index: int,
-    ) -> dict[str, tuple[str, ...]]:
+    ) -> _SourceAttempts:
         """Index every matching source parent before considering call fields.
+
+        Only the attempts of a token's last claim at the node count. An earlier
+        claim lost the row, so what it recorded decided nothing and this run
+        does not repeat it.
 
         A completed run's audit rows cannot change through repository writes.
         For a still-running source (used by direct repository callers), build
         afresh so subsequent writes remain visible. The small LRU also keeps
         unrelated source rows from accumulating for the repository's lifetime.
         """
-        key = (source_run_id, node_id, step_index, attempt, source_node_id, source_row_index)
+        key = (source_run_id, node_id, step_index, source_node_id, source_row_index)
         run = self._ops.execute_fetchone(select(runs_table.c.status, runs_table.c.completed_at).where(runs_table.c.run_id == source_run_id))
         completed = (
             run is not None
@@ -1623,7 +1648,7 @@ class CallAuditRepository:
             }
             and run.completed_at is not None
         )
-        pending: Future[dict[str, tuple[str, ...]]] | None = None
+        pending: Future[_SourceAttempts] | None = None
         build_here = True
         if completed:
             with self._source_parent_index_lock:
@@ -1641,18 +1666,24 @@ class CallAuditRepository:
 
         try:
             parent_query = (
-                select(node_states_table.c.state_id, node_states_table.c.token_id, tokens_table.c.row_id)
+                select(
+                    node_states_table.c.state_id,
+                    node_states_table.c.token_id,
+                    tokens_table.c.row_id,
+                    node_states_table.c.attempt,
+                    node_states_table.c.claim_first_attempt,
+                )
                 .join(tokens_table, node_states_table.c.token_id == tokens_table.c.token_id)
                 .join(rows_table, tokens_table.c.row_id == rows_table.c.row_id)
                 .where(
                     node_states_table.c.run_id == source_run_id,
                     node_states_table.c.node_id == node_id,
                     node_states_table.c.step_index == step_index,
-                    node_states_table.c.attempt == attempt,
                     rows_table.c.source_node_id == source_node_id,
                     rows_table.c.source_row_index == source_row_index,
                     rows_table.c.run_id == source_run_id,
                 )
+                .order_by(node_states_table.c.token_id, node_states_table.c.attempt)
             )
             source_parents = self._ops.execute_fetchall(parent_query)
             evidence_cache: dict[str, _LineageEvidence] = {}
@@ -1660,10 +1691,21 @@ class CallAuditRepository:
                 parent.token_id: self._token_lineage_hash(parent.token_id, source_run_id, parent.row_id, evidence_cache=evidence_cache)
                 for parent in {parent.token_id: parent for parent in source_parents}.values()
             }
-            grouped: dict[str, list[str]] = {}
+            last_claims: dict[str, int] = {}
             for parent in source_parents:
-                grouped.setdefault(token_hashes[parent.token_id], []).append(parent.state_id)
-            index = {lineage: tuple(state_ids) for lineage, state_ids in grouped.items()}
+                if parent.token_id in last_claims and parent.claim_first_attempt < last_claims[parent.token_id]:
+                    raise AuditIntegrityError(
+                        f"Attempt {parent.attempt + 1} of row {source_row_index} at node {node_id} belongs to an earlier claim than the one before it"
+                    )
+                last_claims[parent.token_id] = parent.claim_first_attempt
+            attempts: dict[str, dict[int, str]] = {}
+            for parent in source_parents:
+                if parent.claim_first_attempt == last_claims[parent.token_id]:
+                    attempts.setdefault(parent.token_id, {})[parent.attempt - parent.claim_first_attempt] = parent.state_id
+            grouped: dict[str, list[Mapping[int, str]]] = {}
+            for token_id, by_position in attempts.items():
+                grouped.setdefault(token_hashes[token_id], []).append(by_position)
+            index = {lineage: tuple(tokens) for lineage, tokens in grouped.items()}
         except BaseException as exc:
             if pending is not None:
                 pending.set_exception(exc)
@@ -1693,9 +1735,9 @@ class CallAuditRepository:
         """List source calls bound to the current parent identity.
 
         State calls bind to the node, source row, stable token lineage,
-        step and attempt. Operation calls bind to node and operation type.
-        A repeated operation with identical request/index is ambiguous and
-        must be refused rather than selected by timestamp order.
+        step and position of the attempt in its claim. Operation calls bind to node and operation type,
+        and a runtime preflight to the one of the last start. Another repeated
+        operation with identical request/index is ambiguous and must be refused rather than selected by timestamp order.
         """
         if (current_state_id is None) == (current_operation_id is None):
             raise ValueError("exactly one current call parent is required")
@@ -1708,6 +1750,7 @@ class CallAuditRepository:
                     node_states_table.c.node_id,
                     node_states_table.c.step_index,
                     node_states_table.c.attempt,
+                    node_states_table.c.claim_first_attempt,
                     rows_table.c.source_node_id,
                     rows_table.c.source_row_index,
                     rows_table.c.run_id.label("row_run_id"),
@@ -1725,11 +1768,15 @@ class CallAuditRepository:
                 source_run_id=source_run_id,
                 node_id=current.node_id,
                 step_index=current.step_index,
-                attempt=current.attempt,
                 source_node_id=current.source_node_id,
                 source_row_index=current.source_row_index,
             )
-            matching_parents = source_index[current_lineage] if current_lineage in source_index else ()
+            position = current.attempt - current.claim_first_attempt
+            matching_parents = [
+                by_position[position]
+                for by_position in (source_index[current_lineage] if current_lineage in source_index else ())
+                if position in by_position
+            ]
             # Identity is a property of the parent, independent of whether its
             # calls have the requested type, request hash or local index.
             if len(matching_parents) > 1:
@@ -1758,8 +1805,11 @@ class CallAuditRepository:
                     operations_table.c.input_data_hash == current.input_data_hash,
                 )
             )
-            if current.operation_type in ("source_load", "runtime_preflight") and current.occurrence_index is not None:
+            if current.operation_type == "source_load" and current.occurrence_index is not None:
                 query = query.where(operations_table.c.occurrence_index == current.occurrence_index)
+            elif current.operation_type == "runtime_preflight":
+                # Each start of the audited run made its own. The one that no later start repeated counts.
+                query = query.where(~_preflight_was_repeated())
         query = query.where(calls_table.c.call_type == call_type)
         if call_index is not None:
             query = query.where(calls_table.c.call_index == call_index)
@@ -1776,6 +1826,7 @@ class CallAuditRepository:
                 node_states_table.c.node_id,
                 node_states_table.c.step_index,
                 node_states_table.c.attempt,
+                node_states_table.c.claim_first_attempt,
                 rows_table.c.source_node_id,
                 rows_table.c.source_row_index,
                 rows_table.c.run_id.label("row_run_id"),
@@ -1791,14 +1842,81 @@ class CallAuditRepository:
             source_run_id=source_run_id,
             node_id=current.node_id,
             step_index=current.step_index,
-            attempt=current.attempt,
             source_node_id=current.source_node_id,
             source_row_index=current.source_row_index,
         )
         matches = index[lineage] if lineage in index else ()
         if len(matches) != 1:
             raise AuditIntegrityError("source row state is missing or ambiguous for replay")
-        return matches[0]
+        (by_position,) = matches
+        position = current.attempt - current.claim_first_attempt
+        if position not in by_position:
+            recorded = ", ".join(str(number + 1) for number in sorted(by_position))
+            raise AuditIntegrityError(
+                f"This run started attempt {position + 1} of row {current.source_row_index} at node {current.node_id}; "
+                f"the audited run recorded only: {recorded}"
+            )
+        return by_position[position]
+
+    def superseded_call_ids(self, *, run_id: str) -> frozenset[str]:
+        """The calls that a later start or claim of the run made again.
+
+        For a row these are the calls of attempts whose claim lost the row. The
+        later claim began at the same node, or it began before it and did that
+        piece of work again, took another route or ended the row on the way.
+        After a lost claim all further work of the row begins above every
+        recorded attempt, so it supersedes the lost claim too. The attempts of
+        a node where rows wait for others have their own numbers: that node was
+        not lost with a claim before it, and when its state was made again, the
+        work behind it can still begin at attempt 0 in another process.
+
+        A resumed run also checks its services again, so an earlier check does
+        not count once a later start completed the same one.
+        """
+        later = node_states_table.alias("later")
+        # Another piece of work of the row, which began behind the later claim's node and not behind this one.
+        begun_between = exists().where(
+            token_work_items_table.c.run_id == later.c.run_id,
+            token_work_items_table.c.token_id == later.c.token_id,
+            token_work_items_table.c.step_index > later.c.step_index,
+            token_work_items_table.c.step_index <= node_states_table.c.step_index,
+        )
+        checks = (
+            select(calls_table.c.call_id)
+            .join(operations_table, calls_table.c.operation_id == operations_table.c.operation_id)
+            .where(
+                operations_table.c.run_id == run_id,
+                operations_table.c.operation_type == "runtime_preflight",
+                _preflight_was_repeated(),
+            )
+        )
+        rows = self._ops.execute_fetchall(
+            select(calls_table.c.call_id)
+            .select_from(later)
+            .join(
+                node_states_table,
+                and_(
+                    node_states_table.c.token_id == later.c.token_id,
+                    node_states_table.c.step_index >= later.c.step_index,
+                    node_states_table.c.claim_first_attempt < later.c.claim_first_attempt,
+                ),
+            )
+            .join(
+                nodes_table,
+                and_(nodes_table.c.node_id == node_states_table.c.node_id, nodes_table.c.run_id == node_states_table.c.run_id),
+            )
+            .join(calls_table, calls_table.c.state_id == node_states_table.c.state_id)
+            .where(
+                later.c.run_id == run_id,
+                later.c.claim_first_attempt > 0,
+                or_(
+                    node_states_table.c.step_index == later.c.step_index,
+                    and_(nodes_table.c.node_type == NodeType.TRANSFORM.value, ~begun_between),
+                ),
+            )
+            .union(checks)
+        )
+        return frozenset(row.call_id for row in rows)
 
     def find_call_for_current_parent(
         self,

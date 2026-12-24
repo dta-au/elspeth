@@ -33,7 +33,6 @@ from elspeth.web.execution import service as service_module
 from elspeth.web.sessions.models import quota_provider_attempts_table
 from tests.helpers.recovered_run_app import pass_often
 from tests.integration.web import test_execute_terminal_write_held as held
-from tests.integration.web.test_a_continued_run_stopped_while_it_claims_its_rows import _let_the_claims_of_ended_servers_lapse
 from tests.integration.web.test_execute_terminal_write_held import _bounded, _HeldRun, _run_with_a_held_write
 from tests.integration.web.test_run_outcome_follows_the_audit_record import (
     _audit_store_held,
@@ -154,9 +153,6 @@ async def test_an_audit_store_away_for_seven_seconds_in_the_middle_of_a_run_cost
                 await asyncio.sleep(_AWAY_SECONDS)
             await run.until(run.thread_has_left_the_run)
             # No pass is driven from here: the application's recovery task continues the run.
-            await run.until(lambda: len(requests) == outages)
-            # A continuation that was cut had claimed the finished row for the output, for 300 s at most.
-            _let_the_claims_of_ended_servers_lapse(run)
             await run.until(lambda: run.stored_terminal_events() != [])
             ended, written = _ending(run), sorted(_output_ids(run))
             attempts = _attempts(run)

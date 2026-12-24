@@ -1,9 +1,10 @@
 """Guard the ADR-030 relinquishment decision against a real scheduler journal.
 
 After an empty claim, every pending item needs evidence of its own peer
-handoff. A peer may still hold the lease or have finished the item, including
-a row-level failure with a durable outcome. Missing work, a leader's own
-strays and failed claims without a decision must stay loud.
+handoff. A peer may still hold the lease, have finished the item, or have
+failed it. A row that a peer failed without an outcome stays FAILED in the
+journal until the leader takes it back. Missing work and a leader's own strays
+and failures must stay loud.
 """
 
 from __future__ import annotations
@@ -460,8 +461,9 @@ def test_mixed_self_failed_and_peer_still_raises() -> None:
     ("scenario", "release"),
     [
         ("peer_failed_decided", True),
-        ("peer_failed_undecided", False),
-        ("peer_failed_success", False),
+        ("peer_failed_undecided", True),
+        ("peer_failed_success", True),
+        ("wrong_failing_owner", False),
         ("self_failed_decided", False),
         ("peer_blocked", True),
         ("peer_terminal", True),
@@ -478,7 +480,14 @@ def test_mixed_self_failed_and_peer_still_raises() -> None:
     ],
 )
 def test_every_pending_item_needs_its_own_peer_handoff(scenario: str, release: bool) -> None:
-    """Even a genuine peer lease must not vouch for a second continuation."""
+    """Even a genuine peer lease must not vouch for a second continuation.
+
+    A row that a peer failed is let go whether it has an outcome or not. With
+    one it is finished. Without one it still owes work: it stays FAILED in the
+    journal, no run completes over it, and the leader takes it back at the end
+    of its input once the peer has left. To end the leader here instead would
+    make another worker's error the error of a healthy run.
+    """
     processor, scheduler, setup, clock = _build_processor(scheduler_lease_owner=LEADER_OWNER)
     leader = leader_coordination_token(setup.factory, setup.run_id)
     peer = member_token_for(setup.db.engine, worker_id=PEER_OWNER, run_id=setup.run_id)
@@ -492,7 +501,7 @@ def test_every_pending_item_needs_its_own_peer_handoff(scenario: str, release: b
     owner = member.worker_id
     claimed = scheduler.claim_ready(member_token=member, lease_owner=owner, lease_seconds=300)
     assert claimed is not None and claimed.work_item_id == item_id
-    if "failed" in scenario:
+    if "fail" in scenario:
         if scenario.endswith("_decided"):
             setup.data_flow.record_token_outcome(
                 ref=TokenRef(token_id=token.token_id, run_id=setup.run_id),
@@ -533,11 +542,13 @@ def test_every_pending_item_needs_its_own_peer_handoff(scenario: str, release: b
                 .where(events.work_item_id == item_id, events.event_type == "claim_ready")
                 .values(to_lease_owner="unknown", caller_owner="unknown")
             )
-    if scenario in {"wrong_claim_owner", "wrong_claim_attempt", "wrong_disposition_owner"}:
+    if scenario in {"wrong_claim_owner", "wrong_claim_attempt", "wrong_disposition_owner", "wrong_failing_owner"}:
         events = scheduler_events_table.c
         mutation = update(scheduler_events_table).where(events.work_item_id == item_id)
         if scenario == "wrong_disposition_owner":
             mutation = mutation.where(events.event_type == "mark_terminal").values(from_lease_owner=LEADER_OWNER)
+        elif scenario == "wrong_failing_owner":
+            mutation = mutation.where(events.event_type == "mark_failed").values(from_lease_owner=LEADER_OWNER, caller_owner=LEADER_OWNER)
         elif scenario == "wrong_claim_attempt":
             mutation = mutation.where(events.event_type == "claim_ready").values(to_attempt=claimed.attempt + 1)
         else:
@@ -696,3 +707,43 @@ def test_peer_blocked_passthrough_before_empty_claim(scenario: str) -> None:
         with pytest.raises(OrchestrationInvariantError, match="Stranded"):
             processor._drain_scheduler_claims(ctx=ctx, pending_items=pending, recover_pending_sinks=False)
         assert item_id in pending
+
+
+@pytest.mark.parametrize(
+    ("damage", "release"),
+    [
+        (None, True),
+        ("the caller fails the retry too", False),
+        ({"event_type": "recover_expired_lease"}, False),
+        ({"caller_owner": PEER_OWNER}, False),
+        ({"to_attempt": 3}, False),
+        ({"context_json": '{"previous_work_item_id":"other"}'}, False),
+        ({"from_status": "leased"}, False),
+        ("another worker recorded the failure", False),
+    ],
+    ids=["exact", "own-failure", "wrong-event", "wrong-actor", "wrong-attempt", "wrong-predecessor", "wrong-status", "wrong-failing-owner"],
+)
+def test_a_failed_row_that_the_leader_took_back_is_followed_to_its_retry(damage: dict[str, object] | str | None, release: bool) -> None:
+    """A worker can still hold the ID under which another one failed the row, while the leader has long taken it back."""
+    _, scheduler, setup, clock = _build_processor(scheduler_lease_owner=LEADER_OWNER)
+    leader = leader_coordination_token(setup.factory, setup.run_id)
+    peer = member_token_for(setup.db.engine, worker_id=PEER_OWNER, run_id=setup.run_id)
+    item_id, token = _enqueue_ready(setup, scheduler, clock, sequence=0)
+    assert scheduler.claim_ready(member_token=peer, lease_owner=PEER_OWNER, lease_seconds=300) is not None
+    scheduler.mark_failed(member_token=peer, work_item_id=item_id, expected_lease_owner=PEER_OWNER)
+    setup.factory.run_coordination.depart_worker(member_token=peer)
+    assert scheduler.leases.requeue_undecided_failed_work(coordination_token=leader, of_departed_workers=True) == 1
+    retry = scheduler.claim_ready(member_token=leader.membership, lease_owner=LEADER_OWNER, lease_seconds=300)
+    assert retry is not None and retry.work_item_id != item_id
+    finish = scheduler.mark_failed if damage == "the caller fails the retry too" else scheduler.mark_terminal
+    finish(member_token=leader.membership, work_item_id=retry.work_item_id, expected_lease_owner=LEADER_OWNER)
+    events = scheduler_events_table.c
+    with setup.db.engine.begin() as conn:
+        if isinstance(damage, dict):
+            requeue = update(scheduler_events_table).where(events.event_type == "resume_requeue_failed")
+            assert conn.execute(requeue.values(damage)).rowcount == 1
+        if damage == "another worker recorded the failure":
+            failure = update(scheduler_events_table).where(events.event_type == "mark_failed")
+            assert conn.execute(failure.values(from_lease_owner=LEADER_OWNER, caller_owner=LEADER_OWNER)).rowcount == 1
+    pending = {item_id: (token.token_id, token.row_id, NODE_ID)}
+    assert scheduler.reads.can_relinquish_pending(run_id=setup.run_id, caller_owner=LEADER_OWNER, pending=pending) is release

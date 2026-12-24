@@ -28,7 +28,7 @@ from sqlalchemy.dialects import sqlite
 from sqlalchemy.engine import Connection
 
 from elspeth.contracts import NodeStateStatus, NodeType
-from elspeth.contracts.audit import DISCARD_SINK_NAME, TokenRef
+from elspeth.contracts.audit import DISCARD_SINK_NAME, NodeAttempt, TokenRef
 from elspeth.contracts.enums import TerminalOutcome, TerminalPath
 from elspeth.contracts.errors import TransformErrorCategory, TransformErrorReason
 from elspeth.contracts.literal_values import literal_values
@@ -127,7 +127,9 @@ def _attempt(setup: RecorderSetup, token_id: str, node_id: str, *, attempt: int,
     """One attempt of the token at ``node_id``, through the real writer."""
     member = leader_coordination_token(setup.factory, setup.run_id).membership
     step = list(_PLUGINS).index(node_id) + 1
-    state = setup.execution.begin_node_state(token_id, node_id, step, {"x": 0}, member_token=member, attempt=attempt)
+    state = setup.execution.begin_node_state(
+        token_id, node_id, step, {"x": 0}, member_token=member, attempt=NodeAttempt(number=attempt, claim_first=0)
+    )
     if completed:
         setup.execution.complete_node_state(
             state.state_id, NodeStateStatus.COMPLETED, output_data={"x": 0}, duration_ms=1.0, member_token=member
@@ -876,6 +878,7 @@ def _seed_collector_plan_run(setup: RecorderSetup, *, count: int, failed_count: 
                     "node_id": "collector_x",
                     "step_index": 0,
                     "attempt": 0,
+                    "claim_first_attempt": 0,
                     "status": NodeStateStatus.FAILED.value if index < failed_count else NodeStateStatus.COMPLETED.value,
                     "input_hash": "a" * 64,
                     "started_at": now,
@@ -963,6 +966,7 @@ def test_collector_member_state_batches_keep_all_failed_states_and_run_pairs() -
                 node_id="collector_x",
                 step_index=0,
                 attempt=1,
+                claim_first_attempt=0,
                 status=NodeStateStatus.FAILED.value,
                 input_hash="a" * 64,
                 started_at=datetime.now(UTC),

@@ -16,8 +16,12 @@ Landscape subsystem.
 
 [`schema.py`](../../src/elspeth/core/landscape/schema.py) owns the SQLAlchemy
 metadata, constraints, indexes, and `SQLITE_SCHEMA_EPOCH`. The current release
-requires Landscape epoch 54 and Sessions epoch 84. Startup accepts an empty
-unstamped target or the exact current schema. Epoch 54 links each failed row
+requires Landscape epoch 55 and Sessions epoch 84. Startup accepts an empty
+unstamped target or the exact current schema. Epoch 55 lets the
+end of a payload pin and of a run's reservation move later while its owner makes
+progress. It also adds `node_states.claim_first_attempt`: the attempt at which
+the claim that made this one began. Replay and verify repeat the attempts of the
+last claim at a node. Epoch 54 links each failed row
 awaiting sink delivery to the decision that routed it there. Recovery checks
 that decision against the original scheduler event before claiming the row.
 Epoch 53 introduced the payload ledger and bound a payload store to its
@@ -360,7 +364,8 @@ for either source index or ingest sequence. See [Plugin Protocol — Source row 
 - `token_work_items` lease state mutations are CAS-gated on
   `expected_lease_owner` (ADR-026). The `LEASED` status carries a
   non-empty `lease_owner` by check constraint; `recover_expired_leases`
-  rotates `work_item_id` and `attempt` on lease expiry except for
+  rotates `work_item_id` and `attempt` when a lease expires or its holder
+  has left the run (`departed` or `evicted`), except for
   `PENDING_SINK` rows where both are preserved (sink work isn't replayed).
 - `token_parents` and `validation_errors` use run-scoped foreign keys; neither
   lineage nor quarantine evidence can cross a run boundary.

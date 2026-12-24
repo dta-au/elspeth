@@ -97,15 +97,16 @@ Nested environment variables use double underscore: `ELSPETH_LANDSCAPE__URL`.
 | `verify` | Read current sources and call providers, compare source rows and stable call response fields with `replay_from`, and publish no configured sinks |
 
 Replay and verify require a completed, compatible source run with retained
-payloads and call evidence. The runtime rejects missing or ambiguous evidence,
-changed graph or plugin implementations, and capabilities it cannot safely
-run in the selected mode. Both modes write a new Landscape audit run. They
-require `replay_from` to be a string; quote an all-digit run ID in YAML so the
-YAML parser does not turn it into an integer. They compare canonical rows at
-each sink boundary, including node, role, ingest
+payloads and call evidence. The source run may have been interrupted and
+resumed; only the attempts that decided a row are repeated. The runtime rejects
+missing or ambiguous evidence, changed graph or plugin implementations, and
+capabilities it cannot safely run in the selected mode. Both modes write a new
+Landscape audit run. They require `replay_from` to be a string; quote an
+all-digit run ID in YAML so the YAML parser does not turn it into an integer.
+They compare canonical rows at each sink boundary, including node, role, ingest
 sequence, disposition, and payload hash; this does not compare serialized sink
-bytes or external artifacts. A mismatch makes verify fail with exit code 2
-and a `verification_mismatch` event. Replay and verify must run with
+bytes or external artifacts. A mismatch makes verify fail with exit code 2 and
+a `verification_mismatch` event. Replay and verify must run with
 `concurrency.max_workers: 1`; the source live run may use a different worker
 count, including the default of 4.
 
@@ -2959,7 +2960,12 @@ Keep the original table name in sink settings. In artifact locations,
 `db+quoted://sales%402026@sqlite:///out.db`. Decode the table component
 once for `db+quoted://`. The artifact metadata retains the original name.
 
-### Landscape schema epoch 54
+### Landscape schema epoch 55
+
+Epoch 55 has these changes:
+
+- The end of a payload pin and of a run's reservation can move later while the
+  run that owns them makes progress. It never moves back.
 
 Epoch 54 records the decision that routed a failed row to a sink. The
 scheduler stores the decision kind, reference and, for a transform error,
@@ -2991,12 +2997,12 @@ before dispatch has no provider latency. A call with rate limiting disabled
 has no measured wait. Replay uses archived timings without acquiring
 capacity. Verify records fresh timings for live calls.
 
-This release refuses earlier Landscape stores, including epochs 51, 52 and 53.
+This release refuses earlier Landscape stores, including epochs 51, 52, 53 and 54.
 Preserve each database, its payload store and its compatible application.
 Provision an explicitly new, object-free target for a fresh installation.
 There is no in-place upgrade.
 Do not delete, recreate, restamp or downgrade an existing store, or roll an
-older application back over an epoch-54 store. PostgreSQL schema-owner and
+older application back over an epoch-55 store. PostgreSQL schema-owner and
 runtime/DML roles remain separate.
 
 #### Earlier Landscape schema epochs (26 to 51)
@@ -3177,7 +3183,7 @@ compatibility record rather than relying on a structural probe alone.
 `audit-export-v4` includes the decoded `rate_limit_policy` object on the run
 record. Both operation and state call records contain nullable `latency_ms`
 and `limiter_wait_ms` fields. Their meanings match the [Landscape
-columns](#landscape-schema-epoch-54). The `sink_effect_stream` record has no
+columns](#landscape-schema-epoch-55). The `sink_effect_stream` record has no
 `role` field; the `sink_effect` and `sink_effect_member` records have it. These
 differences change record hashes.
 Use the earlier application to finish pending exports and verify archived
@@ -3462,7 +3468,7 @@ Rate limits apply per-service across all uses in a pipeline. For example, if you
 The CLI announces the defaults and service count at run start when rate
 limiting is enabled. JSON mode includes a bounded `rate_limit_policy`
 summary in the `run_started` event.
-See [Landscape](#landscape-schema-epoch-54) for the complete policy.
+See [Landscape](#landscape-schema-epoch-55) for the complete policy.
 
 The request timeout covers the provider call. Waiting for capacity can
 extend wall time beyond that timeout. A run shutdown interrupts a pending
@@ -3914,7 +3920,7 @@ because unread source rows may exist. In that case, start a fresh run. See
 
 Configure storage for large binary payloads. When upgrading to 0.8.21,
 provision a new payload directory with the [new Landscape
-database](#landscape-schema-epoch-54). Preserve the old pair together.
+database](#landscape-schema-epoch-55). Preserve the old pair together.
 
 ```yaml
 payload_store:

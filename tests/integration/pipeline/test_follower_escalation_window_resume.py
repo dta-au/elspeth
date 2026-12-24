@@ -20,11 +20,11 @@ from elspeth.contracts.checkpoint import ResumeRefusalCause
 from elspeth.contracts.config.runtime import RuntimeCheckpointConfig, RuntimeRetryConfig
 from elspeth.contracts.contexts import TransformContext
 from elspeth.contracts.enums import FrameKind, NodeStateStatus, RunStatus
-from elspeth.contracts.errors import OrchestrationInvariantError
 from elspeth.contracts.plugin_context import PluginContext
 from elspeth.contracts.scheduler import GroupLossSpec, TokenWorkStatus
 from elspeth.contracts.sink_effects import SinkEffectExecutionPurpose, SinkEffectInputKind
 from elspeth.contracts.types import CoalesceName
+from elspeth.core.canonical import canonical_json
 from elspeth.core.checkpoint import CheckpointManager, RecoveryManager
 from elspeth.core.checkpoint.recovery import NonResumableRunError
 from elspeth.core.config import CheckpointSettings, ElspethSettings
@@ -40,6 +40,7 @@ from elspeth.core.landscape.schema import (
     node_states_table,
     run_sources_table,
     runs_table,
+    scheduler_events_table,
     token_lineage_frames_table,
     token_outcomes_table,
     token_work_items_table,
@@ -358,6 +359,7 @@ def _record(run: _Run) -> tuple[Any, ...]:
 
 _frames = token_lineage_frames_table
 _work = token_work_items_table
+_events = scheduler_events_table
 _outcomes = token_outcomes_table
 _work_frames = _work.join(_frames, and_(_frames.c.run_id == _work.c.run_id, _frames.c.token_id == _work.c.token_id))
 
@@ -716,10 +718,10 @@ def test_follower_consumed_members_preserve_record(tmp_path: Path, monkeypatch: 
 def test_a_follower_that_fails_with_a_staged_loss_leaves_no_loss_behind(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, taken_over: bool
 ) -> None:
-    """The follower stops on an error after it staged a member's loss, and the row is run again elsewhere.
+    """The follower stops on an error after it staged a member's loss, and the leader runs the row again.
 
-    The failed claim keeps the row undecided, so the run fails and a resume runs it. With ``taken_over`` the
-    leader reaps the claim while the follower is failing, and drives the row itself in the same run.
+    The failed claim keeps the row undecided, and the leader takes it back at the end of its input. With
+    ``taken_over`` the leader reaps the claim while the follower is failing.
     """
     monkeypatch.setattr(ValueTransform, "process", _lose(_ALL_LOST, ValueTransform.process))
     control = _build(tmp_path / "control", SinkEffectExecutionPurpose.FRESH, pipeline=_FOUR_ROUTED_LEAVES)
@@ -768,21 +770,22 @@ def test_a_follower_that_fails_with_a_staged_loss_leaves_no_loss_behind(
     try:
         with monkeypatch.context() as patch:
             patch.setattr(RowProcessor, "_run_barrier_intake_pass", interleave)
-            with nullcontext() if taken_over else pytest.raises(OrchestrationInvariantError):
-                run.run()
+            run.run()
         [(work_item_id, losses)] = dispositions
         assert losses == ()
         with run.db.connection() as conn:
             run_id = str(conn.execute(select(runs_table.c.run_id)).scalar_one())
-            kept = conn.execute(select(_work.c.status).where(_work.c.work_item_id == work_item_id)).scalar_one_or_none()
-        assert kept == (None if taken_over else TokenWorkStatus.FAILED.value)
+            returned = conn.execute(
+                select(_events.c.event_type).where(
+                    _events.c.run_id == run_id, _events.c.context_json == canonical_json({"previous_work_item_id": work_item_id})
+                )
+            ).scalar_one()
+        assert returned == ("recover_expired_lease" if taken_over else "resume_requeue_failed")
     finally:
         run.db.close()
 
     ended = _build(run.root, SinkEffectExecutionPurpose.RESUME, pipeline=_FOUR_ROUTED_LEAVES)
     try:
-        if not taken_over:
-            assert _resume(ended, run_id) == (True, None)
         assert _record(ended) == expected
         with ended.db.connection() as conn:
             unadopted = conn.execute(select(func.count()).where(group_losses_table.c.adopted_epoch.is_(None))).scalar_one()

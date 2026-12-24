@@ -4,6 +4,7 @@ from dataclasses import replace
 
 import pytest
 
+from elspeth.contracts.audit import FIRST_NODE_ATTEMPT
 from elspeth.contracts.errors import RunLeadershipLostError, RunMembershipLostError
 from elspeth.engine.executors import TransformExecutor
 from elspeth.engine.executors.sink import SinkExecutor
@@ -33,7 +34,7 @@ def test_transform_invocation_refusal_does_not_record_failed(refusal: Exception)
     transform.process.side_effect = refusal
 
     with pytest.raises(type(refusal)) as propagated:
-        executor.execute_transform(transform, _make_token(), make_context(), attempt=0)
+        executor.execute_transform(transform, _make_token(), make_context(), attempt=FIRST_NODE_ATTEMPT)
 
     assert propagated.value is refusal
     factory.execution.complete_node_state.assert_not_called()

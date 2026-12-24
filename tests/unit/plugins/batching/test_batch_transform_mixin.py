@@ -19,6 +19,7 @@ import pytest
 from structlog.testing import capture_logs
 
 from elspeth.contracts import Determinism, TransformResult
+from elspeth.contracts.audit import FIRST_NODE_ATTEMPT, NodeAttempt
 from elspeth.contracts.config import RuntimeRetryConfig
 from elspeth.contracts.contexts import TransformContext
 from elspeth.contracts.data import PluginSchema as _PermissiveSchema
@@ -454,7 +455,7 @@ class TestBatchTransformMixinEviction:
         shutdown_error = None
         try:
             with pytest.raises(SchedulerLeaseLostError) as caught:
-                executor.execute_transform(transform, token, make_context(token=token), attempt=0)
+                executor.execute_transform(transform, token, make_context(token=token), attempt=FIRST_NODE_ATTEMPT)
             assert caught.value is refusal
             assert isinstance(refusal.__context__, TimeoutError)
             factory.execution.complete_node_state.assert_not_called()
@@ -541,7 +542,7 @@ class TestBatchTransformMixinEviction:
                 nonlocal attempt
                 current_attempt = attempt
                 attempt += 1
-                return executor.execute_transform(transform, token, ctx, attempt=current_attempt)
+                return executor.execute_transform(transform, token, ctx, attempt=NodeAttempt(number=current_attempt, claim_first=0))
 
             try:
                 outcome["result"] = retry.execute_with_retry(

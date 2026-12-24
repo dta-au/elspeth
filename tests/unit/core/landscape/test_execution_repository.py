@@ -40,6 +40,7 @@ from elspeth.contracts import (
     RoutingSpec,
     TriggerType,
 )
+from elspeth.contracts.audit import FIRST_NODE_ATTEMPT, NodeAttempt
 from elspeth.contracts.call_data import RawCallPayload
 from elspeth.contracts.coordination import CoordinationToken
 from elspeth.contracts.errors import AuditIntegrityError, ConfigGateReason, ExecutionError, TransformSuccessReason
@@ -679,7 +680,13 @@ class TestCompleteNodeStateCrashPaths:
         """
         _db, repo, _fac, tok = _make_repo_with_token()
         repo.begin_node_state(
-            tok, "transform-1", 1, {"a": 1}, state_id="state-term-c", attempt=0, member_token=_leader_token(repo).membership
+            tok,
+            "transform-1",
+            1,
+            {"a": 1},
+            state_id="state-term-c",
+            attempt=FIRST_NODE_ATTEMPT,
+            member_token=_leader_token(repo).membership,
         )
         repo.complete_node_state(
             "state-term-c", NodeStateStatus.COMPLETED, output_data={"b": 2}, duration_ms=5.0, member_token=_leader_token(repo).membership
@@ -706,7 +713,13 @@ class TestCompleteNodeStateCrashPaths:
 
         _db, repo, _fac, tok = _make_repo_with_token()
         repo.begin_node_state(
-            tok, "transform-1", 1, {"a": 1}, state_id="state-term-f", attempt=0, member_token=_leader_token(repo).membership
+            tok,
+            "transform-1",
+            1,
+            {"a": 1},
+            state_id="state-term-f",
+            attempt=FIRST_NODE_ATTEMPT,
+            member_token=_leader_token(repo).membership,
         )
         error = ExecutionError(exception="first failure", exception_type="ValueError")
         repo.complete_node_state(
@@ -726,7 +739,7 @@ class TestCompleteNodeStateCrashPaths:
         """PENDING is non-terminal — completing a PENDING state to COMPLETED must succeed."""
         _db, repo, _fac, tok = _make_repo_with_token()
         repo.begin_node_state(
-            tok, "transform-1", 1, {"a": 1}, state_id="state-pend", attempt=0, member_token=_leader_token(repo).membership
+            tok, "transform-1", 1, {"a": 1}, state_id="state-pend", attempt=FIRST_NODE_ATTEMPT, member_token=_leader_token(repo).membership
         )
         repo.complete_node_state("state-pend", NodeStateStatus.PENDING, duration_ms=3.0, member_token=_leader_token(repo).membership)
         result = repo.complete_node_state(
@@ -739,14 +752,24 @@ class TestCompleteNodeStateCrashPaths:
         _db, repo, _fac, tok = _make_repo_with_token()
 
         # COMPLETED (attempt=0)
-        repo.begin_node_state(tok, "transform-1", 1, {"a": 1}, state_id="state-c", attempt=0, member_token=_leader_token(repo).membership)
+        repo.begin_node_state(
+            tok, "transform-1", 1, {"a": 1}, state_id="state-c", attempt=FIRST_NODE_ATTEMPT, member_token=_leader_token(repo).membership
+        )
         result_c = repo.complete_node_state(
             "state-c", NodeStateStatus.COMPLETED, output_data={"b": 2}, duration_ms=5.0, member_token=_leader_token(repo).membership
         )
         assert isinstance(result_c, NodeStateCompleted)
 
         # PENDING (attempt=1 to avoid UNIQUE constraint)
-        repo.begin_node_state(tok, "transform-1", 2, {"a": 1}, state_id="state-p", attempt=1, member_token=_leader_token(repo).membership)
+        repo.begin_node_state(
+            tok,
+            "transform-1",
+            2,
+            {"a": 1},
+            state_id="state-p",
+            attempt=NodeAttempt(number=1, claim_first=0),
+            member_token=_leader_token(repo).membership,
+        )
         result_p = repo.complete_node_state(
             "state-p", NodeStateStatus.PENDING, duration_ms=3.0, member_token=_leader_token(repo).membership
         )
@@ -755,7 +778,15 @@ class TestCompleteNodeStateCrashPaths:
         # FAILED (attempt=2 to avoid UNIQUE constraint)
         from elspeth.contracts.errors import ExecutionError
 
-        repo.begin_node_state(tok, "transform-1", 3, {"a": 1}, state_id="state-f", attempt=2, member_token=_leader_token(repo).membership)
+        repo.begin_node_state(
+            tok,
+            "transform-1",
+            3,
+            {"a": 1},
+            state_id="state-f",
+            attempt=NodeAttempt(number=2, claim_first=0),
+            member_token=_leader_token(repo).membership,
+        )
         error = ExecutionError(exception="test failure", exception_type="ValueError")
         result_f = repo.complete_node_state(
             "state-f", NodeStateStatus.FAILED, error=error, duration_ms=1.0, member_token=_leader_token(repo).membership
@@ -781,7 +812,12 @@ class TestReleasedTokenLookup:
 
         member = repo.begin_node_state(tok, "transform-1", 1, {"name": "test"}, member_token=_leader_token(repo).membership)
         residual = repo.begin_node_state(
-            "tok-late", "transform-1", 1, {"name": "test"}, attempt=1, member_token=_leader_token(repo).membership
+            "tok-late",
+            "transform-1",
+            1,
+            {"name": "test"},
+            attempt=NodeAttempt(number=1, claim_first=0),
+            member_token=_leader_token(repo).membership,
         )
         repo.complete_node_state(
             member.state_id,
@@ -2356,7 +2392,13 @@ class TestRegisterArtifact:
 
         state0 = repo.begin_node_state(tok, "sink-0", 2, {"x": 1}, member_token=_leader_token(repo).membership)
         state1 = repo.begin_node_state(
-            tok, "sink-1", 3, {"x": 1}, state_id="state-s1", attempt=1, member_token=_leader_token(repo).membership
+            tok,
+            "sink-1",
+            3,
+            {"x": 1},
+            state_id="state-s1",
+            attempt=NodeAttempt(number=1, claim_first=0),
+            member_token=_leader_token(repo).membership,
         )
 
         _register_artifact(
@@ -3253,6 +3295,12 @@ class TestDelegationSignatureAlignment:
             lambda execution: execution.member_keys_for_group,
             ExecutionRepository.member_keys_for_group,
             id="member_keys_for_group",
+        ),
+        pytest.param(
+            "superseded_call_ids",
+            lambda execution: execution.superseded_call_ids,
+            ExecutionRepository.superseded_call_ids,
+            id="superseded_call_ids",
         ),
     )
 

@@ -568,6 +568,10 @@ def run_end_of_input_barrier_flush(
                 # Recheck the journal before forcing any barrier.
                 accumulate_row_outcomes(processor.drain_ready_continuations(ctx), counters, pending_tokens)
                 continue
+        if peer_drain is not None and peer_drain.take_back_rows_of_departed_workers():
+            # Processed by the next round, before any barrier is forced.
+            unquiesced = processor.count_unquiesced_scheduler_work()
+            continue
         if not has_barriers:
             return
         # §E.2 intake: adopt anything deposited by the final drains (and, on

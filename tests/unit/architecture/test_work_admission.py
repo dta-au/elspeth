@@ -249,6 +249,8 @@ _UNREPORTED_STOP_SITES: dict[tuple[str, str, str], tuple[int, str]] = {
     ("processor.py", "_execute_transform_with_retry", "stop check"): (1, _CLAIM_DECIDES),
     ("token_traversal.py", "process_single_token", "stop check"): (1, _CLAIM_DECIDES),
     ("executors/sink_effects.py", "_check_wait_interruptions", "shutdown raise"): (1, _FACTORY_RECORDS),
+    ("orchestrator/leader_follower_drain.py", "_raise_if_the_leader_must_end", "stop check"): (1, _FACTORY_RECORDS),
+    ("orchestrator/leader_follower_drain.py", "_raise_if_the_leader_must_end", "shutdown raise"): (1, _FACTORY_RECORDS),
     ("orchestrator/leader_follower_drain.py", "drain_pending_sink_work", "shutdown raise"): (1, _FACTORY_RECORDS),
     ("orchestrator/leader_follower_drain.py", "wait_for_peer_leases", "shutdown raise"): (1, _FACTORY_RECORDS),
     ("orchestrator/sink_flush.py", "flush_and_write_sinks", "shutdown raise"): (1, _ON_THE_RECORD),

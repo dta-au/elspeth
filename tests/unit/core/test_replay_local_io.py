@@ -286,6 +286,7 @@ def test_payload_collector_binds_row_token_and_pdf_receipt_refs() -> None:
         node_id="pdf-node",
         step_index=1,
         attempt=0,
+        claim_first_attempt=0,
         status=NodeStateStatus.COMPLETED,
         input_hash="0" * 64,
         output_hash="1" * 64,
@@ -294,7 +295,9 @@ def test_payload_collector_binds_row_token_and_pdf_receipt_refs() -> None:
         duration_ms=1.0,
     )
     query = SimpleNamespace(
-        iter_rows_for_run=lambda run_id: [[SimpleNamespace(row_id="source-row", source_node_id="input", source_row_index=0)]],
+        iter_rows_for_run=lambda run_id: [
+            [SimpleNamespace(row_id="source-row", source_node_id="input", source_row_index=0, source_data_ref=None)]
+        ],
         get_row_data=lambda row_id: RowDataResult(state=RowDataState.AVAILABLE, data={"blob_ref": source_ref, "unrelated_hash": "f" * 64}),
         get_all_tokens_for_run=lambda run_id: [
             SimpleNamespace(
@@ -382,7 +385,9 @@ def test_payload_collector_reads_configured_image_ref_list() -> None:
     store = _MemoryStore(dict(zip(refs, images, strict=True)))
     factory = SimpleNamespace(
         query=SimpleNamespace(
-            iter_rows_for_run=lambda _run_id: [[SimpleNamespace(row_id="row", source_node_id="input", source_row_index=0)]],
+            iter_rows_for_run=lambda _run_id: [
+                [SimpleNamespace(row_id="row", source_node_id="input", source_row_index=0, source_data_ref=None)]
+            ],
             get_row_data=lambda _row_id: RowDataResult(state=RowDataState.AVAILABLE, data={"photos": refs}),
             get_all_tokens_for_run=lambda _run_id: [],
             get_all_node_states_for_run=lambda _run_id: [],
@@ -412,7 +417,9 @@ def test_payload_collector_admits_only_configured_multipart_file_refs() -> None:
     store = _MemoryStore({ref: body})
     factory = SimpleNamespace(
         query=SimpleNamespace(
-            iter_rows_for_run=lambda _run_id: [[SimpleNamespace(row_id="row", source_node_id="input", source_row_index=0)]],
+            iter_rows_for_run=lambda _run_id: [
+                [SimpleNamespace(row_id="row", source_node_id="input", source_row_index=0, source_data_ref=None)]
+            ],
             get_row_data=lambda _row_id: RowDataResult(state=RowDataState.AVAILABLE, data=row),
             get_all_tokens_for_run=lambda _run_id: [],
             get_all_node_states_for_run=lambda _run_id: [],
@@ -450,6 +457,7 @@ def test_payload_collector_accepts_failed_pdf_state_with_refusal_receipt() -> No
         node_id="pdf-node",
         step_index=1,
         attempt=0,
+        claim_first_attempt=0,
         status=NodeStateStatus.FAILED,
         input_hash="0" * 64,
         started_at=now,
@@ -520,6 +528,7 @@ def test_payload_collector_authorizes_only_audited_web_output_hash(canonical: bo
         node_id="web-node",
         step_index=1,
         attempt=0,
+        claim_first_attempt=0,
         status=NodeStateStatus.COMPLETED,
         input_hash="0" * 64,
         output_hash="1" * 64,
@@ -530,7 +539,9 @@ def test_payload_collector_authorizes_only_audited_web_output_hash(canonical: bo
     )
     factory = SimpleNamespace(
         query=SimpleNamespace(
-            iter_rows_for_run=lambda run_id: [[SimpleNamespace(row_id="row", source_node_id="input", source_row_index=0)]],
+            iter_rows_for_run=lambda run_id: [
+                [SimpleNamespace(row_id="row", source_node_id="input", source_row_index=0, source_data_ref=None)]
+            ],
             get_row_data=lambda row_id: RowDataResult(state=RowDataState.AVAILABLE, data={"url": "https://example.org/"}),
             get_all_tokens_for_run=lambda run_id: [],
             get_all_node_states_for_run=lambda run_id: [state],

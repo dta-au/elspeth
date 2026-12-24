@@ -130,6 +130,8 @@ def test_mixed_pdf_success_and_refusal_replay_and_verify(tmp_path: Path) -> None
         store = active_run_payload(db, tmp_path / "payloads", "pdf-producer")
         good_ref = store.store(minimal_pdf())
         refused_ref = store.store(MALFORMED_PDF)
+        # The producer ends in good order. Until then no record names its files, and another run cannot read them.
+        assert store.settle_staged() == (2, 0)
     (tmp_path / "input.csv").write_text(f"blob_ref\n{good_ref}\n{refused_ref}\n", encoding="utf-8")
     settings["transforms"] = [
         {

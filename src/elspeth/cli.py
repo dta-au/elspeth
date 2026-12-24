@@ -44,7 +44,7 @@ from elspeth.contracts.errors import (
     WriteLockHeldError,
 )
 from elspeth.contracts.freeze import freeze_fields
-from elspeth.contracts.payload_identity import PayloadLedgerError
+from elspeth.contracts.payload_identity import PayloadLedgerError, RunTakenOverError
 from elspeth.contracts.preflight import PreflightResult
 from elspeth.contracts.sink_effects import SinkEffectTargetUnavailableError
 from elspeth.contracts.transform_failures import TransformFailureSummary
@@ -544,7 +544,7 @@ def _emit_payload_error(error: PayloadLedgerError, output_format: str) -> None:
     if output_format == "json":
         typer.echo(json.dumps({"event": "payload_error", "error_type": type(error).__name__, "error": str(error)}), err=True)
     else:
-        typer.echo(f"Payload operation failed: {error}", err=True)
+        typer.echo(str(error) if isinstance(error, RunTakenOverError) else f"Payload operation failed: {error}", err=True)
 
 
 def _emit_worker_evicted_event(error: RunWorkerEvictedError, output_format: Literal["console", "json"]) -> None:

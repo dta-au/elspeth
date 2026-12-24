@@ -57,7 +57,7 @@ from elspeth.contracts import (
     TerminalPath,
     TriggerType,
 )
-from elspeth.contracts.audit import CallVerification, TokenRef
+from elspeth.contracts.audit import FIRST_NODE_ATTEMPT, CallVerification, NodeAttempt, TokenRef
 from elspeth.contracts.call_data import CallPayload
 from elspeth.contracts.coordination import DEFAULT_RUN_LIVENESS_WINDOW_SECONDS, CoordinationToken, WorkerMembershipToken
 from elspeth.contracts.enums import CollectorGroupFailureReason
@@ -217,7 +217,7 @@ class ExecutionRepository:
         *,
         member_token: WorkerMembershipToken,
         state_id: str | None = None,
-        attempt: int = 0,
+        attempt: NodeAttempt = FIRST_NODE_ATTEMPT,
         quarantined: bool = False,
         resume_checkpoint_id: str | None = None,
     ) -> NodeStateOpen:
@@ -245,7 +245,7 @@ class ExecutionRepository:
         *,
         coordination_token: CoordinationToken,
         state_id: str | None = None,
-        attempt: int = 0,
+        attempt: NodeAttempt = FIRST_NODE_ATTEMPT,
         quarantined: bool = False,
         success_reason: TransformSuccessReason | None = None,
         context_after: NodeStateContext | None = None,
@@ -278,7 +278,7 @@ class ExecutionRepository:
         *,
         coordination_token: CoordinationToken,
         state_id: str | None = None,
-        attempt: int = 0,
+        attempt: NodeAttempt = FIRST_NODE_ATTEMPT,
         quarantined: bool = False,
         success_reason: TransformSuccessReason | None = None,
         context_after: NodeStateContext | None = None,
@@ -400,6 +400,10 @@ class ExecutionRepository:
     def source_state_id_for_current_state(self, *, source_run_id: str, current_state_id: str) -> str:
         """Read the exact source state for a replay row, including call-free followers."""
         return self.calls.source_state_id_for_current_state(source_run_id=source_run_id, current_state_id=current_state_id)
+
+    def superseded_call_ids(self, *, run_id: str) -> frozenset[str]:
+        """The calls that a later start or claim of the run made again."""
+        return self.calls.superseded_call_ids(run_id=run_id)
 
     def get_max_node_state_attempts(self, run_id: str, token_ids: Sequence[str], *, step_index: int | None = None) -> dict[str, int]:
         """Max ``node_states.attempt`` per token (F1 resume attempt-offset derivation)."""

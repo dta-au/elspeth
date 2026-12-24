@@ -1523,6 +1523,7 @@ class ResumeCoordinator:
                         shutdown_event=shutdown_event,
                         check_coordination_latch=check_coordination_latch,
                     )
+                    loop_ctx.peer_drain.wait_for_rows_of_open_writes()
                 except GracefulShutdownError:
                     # Restore may have remapped batches and rebuilt barrier
                     # scalars. Retain that state without dispatching work or

@@ -1,8 +1,10 @@
 """Limiter waits in nested LLM workers pause only their own row's deadline."""
 
-from contextlib import nullcontext
-from threading import Event
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing, nullcontext
+from threading import Barrier, Event
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import patch
 
 import pytest
@@ -11,10 +13,12 @@ from elspeth.contracts import ExceptionResult, TokenInfo, TransformResult
 from elspeth.contracts.errors import AuditIntegrityError, OrchestrationInvariantError, SchedulerLeaseLostError
 from elspeth.contracts.limiter_wait import exclude_limiter_waits, measuring_limiter_wait, renew_claim_during_limiter_waits
 from elspeth.contracts.token_usage import TokenUsage
+from elspeth.core.rate_limit import RateLimiter
 from elspeth.engine.admission import admit_work
 from elspeth.engine.batch_adapter import SharedBatchAdapter
 from elspeth.engine.executors import TransformExecutor
-from elspeth.plugins.transforms.llm.provider import LLMQueryResult
+from elspeth.plugins.infrastructure.clients.base import CallTiming, acquire_rate_limit
+from elspeth.plugins.transforms.llm.provider import LLMAuditParent, LLMQueryResult
 from tests.fixtures.executors import _make_factory, _make_span_factory
 from tests.fixtures.factories import make_context
 from tests.unit.engine.conftest import make_test_step_resolver
@@ -178,3 +182,58 @@ def test_a_claim_lost_during_the_limiter_wait_leaves_no_waiter() -> None:
     ):
         waiter.wait(waits=waits)
     assert not adapter._entries
+
+
+def test_only_the_row_that_lost_its_claim_ends_its_limiter_wait() -> None:
+    """Two rows of one transform wait. One claim is lost, and the other row still gets its turn."""
+    factory = _make_factory()
+    executor = TransformExecutor(factory.execution, _make_span_factory(), make_test_step_resolver(), data_flow=factory.data_flow)
+    # One query for each row. The queries of several rows share a pool that takes one row after the other.
+    transform, provider = _make_transform_with_mock_provider(_make_config(pool_size=2))
+    transform.node_id = "llm"
+    executor._get_batch_adapter(transform)
+    granted, lost_row_ended = Event(), Event()
+    both_wait = Barrier(2)
+    sent: list[str | None] = []
+
+    def send(*args: Any, audit_parent: LLMAuditParent, **kwargs: Any) -> LLMQueryResult:
+        state_id = audit_parent.state_id
+        both_wait.wait(5)
+        try:
+            acquire_rate_limit(limiter, timing=CallTiming())
+        finally:
+            if state_id == "lost":
+                lost_row_ended.set()
+        sent.append(state_id)
+        return LLMQueryResult(content="ready", model="test", usage=TokenUsage.unknown())
+
+    def renew(state_id: str) -> None:
+        if state_id == "lost":
+            raise SchedulerLeaseLostError(work_item_id="item", lease_owner="worker", run_id="run")
+
+    def process(state_id: str) -> TransformResult:
+        token = TokenInfo(row_id=f"row-{state_id}", token_id=f"token-{state_id}", row_data=_make_row())
+        ctx = make_context(token=token, state_id=state_id)
+        admitted = admit_work(None)
+        assert admitted is not None
+        with renew_claim_during_limiter_waits(lambda: renew(state_id)):
+            return executor._invoke_transform(
+                permit=admitted, transform=transform, batch_runtime=transform, token=token, ctx=ctx, state_id=state_id
+            )
+
+    provider.execute_query.side_effect = send
+    with closing(RateLimiter("test", requests_per_minute=60)) as limiter, ThreadPoolExecutor(2) as workers:
+        grant = limiter._limiter.try_acquire
+        with patch.object(limiter._limiter, "try_acquire", lambda name, weight: granted.is_set() and grant(name, weight=weight)):
+            lost, kept = workers.submit(process, "lost"), workers.submit(process, "kept")
+            try:
+                with pytest.raises(SchedulerLeaseLostError):
+                    lost.result(5)
+                assert lost_row_ended.wait(5), "The lost row still waits for its turn"
+                assert not kept.done()
+                granted.set()
+                assert kept.result(5).status == "success"
+            finally:
+                granted.set()
+                transform.close()
+    assert sent == ["kept"]

@@ -10,17 +10,16 @@ of that claim are test-made.
 from __future__ import annotations
 
 import threading
-from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
 import pytest
 from httpx import ASGITransport, AsyncClient
-from sqlalchemy import func, select, update
+from sqlalchemy import func, select
 
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.scheduler_repository import TokenSchedulerRepository
-from elspeth.core.landscape.schema import run_workers_table, token_work_items_table
+from elspeth.core.landscape.schema import token_work_items_table
 from elspeth.core.payload_ledger.activation import ActivationTarget
 from elspeth.web.execution import recovery
 from tests.integration.web import test_execute_terminal_write_held as held_runs
@@ -84,17 +83,6 @@ def _claimed_rows(run: _HeldRun) -> int:
         )
 
 
-def _let_the_claims_of_ended_servers_lapse(run: _HeldRun) -> int:
-    """The next server gets a claimed row when that claim ends, 300 s at most; returns how many were claimed."""
-    with LandscapeDB.from_url(str(run.settings.landscape_url), create_tables=False) as db, db.write_connection() as conn:
-        ended = select(run_workers_table.c.worker_id).where(run_workers_table.c.status == "departed")
-        return conn.execute(
-            update(token_work_items_table)
-            .where(token_work_items_table.c.status == "leased", token_work_items_table.c.lease_owner.in_(ended))
-            .values(lease_expires_at=datetime.now(UTC) - timedelta(seconds=1))
-        ).rowcount
-
-
 @pytest.mark.integration
 @pytest.mark.parametrize("counts_as_few", [0, 300], ids=["many rows wait", "few rows wait"])
 @_bounded
@@ -127,7 +115,8 @@ async def test_a_stop_while_a_continued_run_claims_its_rows_leaves_it_to_the_nex
         assert _in_order(run) == (_LEFT_AS_IT_IS if left else _STOPPED_IN_ORDER)
         assert _seat_is_free(run)
         assert (_output_ids(run.output_file) if run.output_file.exists() else []) == ([] if left else ["1", "2", "3"])
-        assert _let_the_claims_of_ended_servers_lapse(run) == (_FINISHED if left else 0)
+        # The next server has the rows of a server that ended at once.
+        assert _claimed_rows(run) == (_FINISHED if left else 0)
 
         step.let_through(len(ten_rows))
         async with _next_server(run.settings, deployment) as app:

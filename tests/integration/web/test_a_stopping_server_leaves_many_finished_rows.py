@@ -13,7 +13,7 @@ import sqlite3
 import threading
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -24,7 +24,6 @@ from sqlalchemy.exc import OperationalError
 from elspeth.contracts.chat_parts import ChatMessage
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.factory import RecorderFactory
-from elspeth.core.landscape.schema import run_workers_table, token_work_items_table
 from elspeth.core.payload_ledger.activation import ActivationTarget
 from elspeth.plugins.infrastructure.clients.llm import AuditedLLMClient
 from elspeth.plugins.infrastructure.results import TransformResult
@@ -33,7 +32,7 @@ from elspeth.plugins.transforms.llm.provider import LLMAuditParent
 from elspeth.plugins.transforms.passthrough import PassThrough
 from elspeth.web.execution import recovery
 from elspeth.web.execution import service as service_module
-from elspeth.web.execution.settlement import BUILD_CHANGED_IMPLEMENTATION, CONTINUATIONS_USED_UP, NOTHING_WRITTEN
+from elspeth.web.execution.settlement import BUILD_CHANGED_IMPLEMENTATION, CONTINUATIONS_USED_UP, NOTHING_WRITTEN, WRITTEN_AGAIN
 from elspeth.web.sessions.models import runs_table, token_usage_ledger_table
 from tests.integration.web import test_execute_terminal_write_held as held_runs
 from tests.integration.web.test_a_stopping_server_leaves_its_runs import (
@@ -135,19 +134,6 @@ async def _stop_at_the_waiting_row(run: _HeldRun, step: _StepThatLetsThrough) ->
 def _seat_is_free(run: _HeldRun) -> bool:
     with LandscapeDB.from_url(str(run.settings.landscape_url), create_tables=False) as db:
         return RecorderFactory(db).run_coordination.live_leader(run_id=run.run_id) is None
-
-
-def _let_the_claims_of_ended_servers_lapse(run: _HeldRun) -> None:
-    """A continued run claims its finished rows for the output; the next server gets such a row when that claim ends, 300 s at most."""
-    now = datetime.now(UTC)
-    with LandscapeDB.from_url(str(run.settings.landscape_url), create_tables=False) as db, db.write_connection() as conn:
-        ended = select(run_workers_table.c.worker_id).where(run_workers_table.c.status == "departed")
-        lapsed = conn.execute(
-            update(token_work_items_table)
-            .where(token_work_items_table.c.status == "leased", token_work_items_table.c.lease_owner.in_(ended))
-            .values(lease_expires_at=now - timedelta(seconds=1))
-        )
-        assert lapsed.rowcount == 4
 
 
 async def _ended(run: _HeldRun, app: Any) -> tuple[str, list[str]]:
@@ -293,7 +279,9 @@ async def test_only_a_run_that_stops_getting_further_ends_after_many_stops(
 ) -> None:
     """Five stops in a row, more than the ceiling. A run that gets further each time is completed by the sixth server.
 
-    From the second stop on, the run is left with rows that a server had claimed for the output.
+    From the second stop on, the run is left with rows that a server had claimed for the output. The next
+    server has them at once. The run that repeats one row gets further once more: the server that finds the
+    ceiling reached writes the row that was finished. So it ends that many servers later.
     """
     monkeypatch.setattr(recovery, "ROWS_WRITTEN_AT_A_STOP", 0)
     monkeypatch.setattr(recovery, "RESUME_LEADER_EPOCH_CEILING", 3)
@@ -303,7 +291,7 @@ async def test_only_a_run_that_stops_getting_further_ends_after_many_stops(
         assert _in_order(run) == _LEFT_AS_IT_IS
 
         further_stops = 0
-        while further_stops < 4:
+        while further_stops < (4 if rows_for_each_server else 7):
             step.let_through(rows_for_each_server)
             async with _next_server(run.settings, deployment):
                 await run.until(lambda: step.waits.is_set() or _stored(run.session_engine, run.run_id)[1] != [])
@@ -312,16 +300,16 @@ async def test_only_a_run_that_stops_getting_further_ends_after_many_stops(
             further_stops += 1
 
         if rows_for_each_server == 0:
-            assert further_stops < 4
+            # Five or six: SQLite keeps the time of an arrival in whole seconds, that of the seat in milliseconds.
+            assert further_stops < 7
             assert _stored(run.session_engine, run.run_id) == ("cancelled", ["cancelled"])
-            assert _stored_error(run.session_engine, run.run_id) == f"{CONTINUATIONS_USED_UP.message} {NOTHING_WRITTEN}"
-            assert not run.output_file.exists()
+            assert _stored_error(run.session_engine, run.run_id) == f"{CONTINUATIONS_USED_UP.message} {WRITTEN_AGAIN}"
+            assert _output_ids(run.output_file) == ten_rows[:1]
             return
         assert further_stops == 4
         assert _in_order(run) == _LEFT_AS_IT_IS
         step.let_through(len(ten_rows))
         async with _next_server(run.settings, deployment) as app:
             await run.until(lambda: step.rows == 5)
-            _let_the_claims_of_ended_servers_lapse(run)
             assert await _ended(run, app) == ("completed", ["completed"])
             assert sorted(_output_ids(run.output_file), key=int) == ten_rows

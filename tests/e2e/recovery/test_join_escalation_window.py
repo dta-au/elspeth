@@ -137,7 +137,9 @@ def _joined_run(run: window._Run, all_lost: bool, *, interrupt: bool) -> str:
                 run.run()
         assert child is not None
         assert child.wait(30) == 0, log.read_text()
-        joined, departed = [json.loads(line) for line in log.read_text().splitlines() if line.startswith("{")]
+        # The command writes its log lines to the same file, also as JSON.
+        records = [json.loads(line) for line in log.read_text().splitlines() if line.startswith("{")]
+        joined, departed = [record for record in records if record["event"] in {"joined", "departed"}]
         assert joined["event"] == "joined" and departed["event"] == "departed"
         assert joined["worker_id"] == departed["worker_id"] == worker
         assert joined["run_id"] == departed["run_id"]

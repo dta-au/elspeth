@@ -702,10 +702,16 @@ EXPECTED_SITES: dict[str, tuple[Site, ...]] = {
     ),
     "core/landscape/run_lifecycle_repository.py": (
         ("", "import", "elspeth.core.payload_ledger.publication.publish_staging_on"),
+        ("", "import", "elspeth.core.payload_ledger.publication.store_staged_rows_on"),
         (
             "RunLifecycleRepository.begin_run",
             "route",
-            "publish_staging_on(conn, payload_admission.binding, payload_admission.staging, admission=admitted, publication_id=publication.publication_id, operation_id=publication.operation_id, owner_table=publication.owner_table, owner_key=publication.owner_key, seals=payload_admission.sealed, associations=publication.associations, source_load=None)",
+            "publish_staging_on(conn, payload_admission.binding, payload_admission.staging, admission=admitted, publication=publication)",
+        ),
+        (
+            "RunLifecycleRepository.begin_run",
+            "route",
+            "store_staged_rows_on(conn, payload_admission.binding, payload_admission.staging, publication, source_pin=payload_admission.source_pin)",
         ),
     ),
     "core/landscape/scheduler/queue.py": (
@@ -1105,7 +1111,7 @@ EXPECTED_SITES: dict[str, tuple[Site, ...]] = {
         (
             "_ledger",
             "construct",
-            "LedgerStore(db, binding, authority, limits=policy.limits, reopen_policy=policy.reopen_policy, max_members=policy.max_members, prepared_permit=prepared_permit, window_seconds=policy.window_seconds)",
+            "LedgerStore(db, binding, authority, limits=policy.limits, reopen_policy=policy.reopen_policy, max_members=policy.max_members, adopt_members=policy.adopt_members, prepared_permit=prepared_permit, window_seconds=policy.window_seconds)",
         ),
         ("_ledger", "returns", "LedgerStore"),
         ("_verify_root", "route", "_open_root(binding.root)"),
@@ -1120,7 +1126,6 @@ EXPECTED_SITES: dict[str, tuple[Site, ...]] = {
         ("RunPayloadStore.resume", "returns", "RunPayloadStore"),
         ("RunPayloadStore.store", "store", "self.store_as(content, field_name='preflight', critical=True)"),
         ("RunPayloadStore.store_as", "store", "self.retrieve(key)"),
-        ("RunPayloadStore._read", "store", "self._ledger.read_held(sealed, key, max_bytes=max_bytes)"),
         ("RunPayloadStore.exists", "store", "self.retrieve(content_hash)"),
         ("RunPayloadStore.for_operation", "returns", "RunPayloadStore"),
         (
@@ -1163,27 +1168,22 @@ EXPECTED_SITES: dict[str, tuple[Site, ...]] = {
         (
             "RunPayloadContext.activate",
             "route",
-            "active._ledger.acquire_many(supplied=(), adopt=tuple((m.sha256 for m in seal.members)), deadline=deadline)",
+            "active._ledger.acquire_many(supplied=(), adopt=missing[part], deadline=effective.adoption_deadline(part.stop - part.start))",
         ),
         ("RunPayloadContext.activate", "returns", "RunPayloadStore"),
         ("RunPayloadContext.inherit", "store value", "store = self.store"),
-        ("RunPayloadContext.inherit", "store value", "store._policy"),
-        ("RunPayloadContext.inherit", "store value", "store._policy"),
+        ("RunPayloadContext.inherit", "store value", "store.binding"),
         ("RunPayloadContext.inherit", "store value", "store._policy"),
         ("RunPayloadContext.inherit", "store value", "store._policy"),
         ("RunPayloadContext.inherit", "store value", "store._source_pin"),
         ("RunPayloadContext.inherit", "store value", "store._source_pin"),
+        ("RunPayloadContext.inherit", "store value", "store._check_pin"),
         ("RunPayloadContext.inherit", "store value", "store._check_pin"),
         ("RunPayloadContext.inherit", "store value", "store._receipts"),
         ("RunPayloadContext.inherit", "store value", "store._receipts"),
         ("RunPayloadContext.inherit", "construct", "RunPayloadStore(store._ledger, store._policy, pin)"),
         ("RunPayloadContext.inherit", "store value", "store._ledger"),
         ("RunPayloadContext.inherit", "store value", "store._ledger"),
-        ("RunPayloadContext.inherit", "store value", "store._ledger"),
-        ("RunPayloadContext.inherit", "store value", "store.binding"),
-        ("RunPayloadContext.inherit", "store value", "store.binding"),
-        ("RunPayloadContext.inherit", "store value", "store.authority"),
-        ("RunPayloadContext.inherit", "store value", "store.authority"),
         (
             "RunPayloadContext.inherit",
             "route",
@@ -1191,6 +1191,9 @@ EXPECTED_SITES: dict[str, tuple[Site, ...]] = {
         ),
         ("RunPayloadContext.inherit", "construct", "RunPayloadContext(copied, self._request_id)"),
         ("RunPayloadContext.inherit", "returns", "RunPayloadContext"),
+        ("RunPayloadStore._read", "store", "self._ledger.read_held(sealed, key, max_bytes=max_bytes, checked_later=page is not None)"),
+        ("RunPayloadContext.inherit", "store value", "store._policy"),
+        ("RunPayloadContext.inherit", "store value", "store._policy"),
     ),
     # The wait of an acquisition for a removal. It reads the ledger and the folder's lock, and removes nothing.
     "core/payload_ledger/removals.py": (
@@ -1265,8 +1268,6 @@ EXPECTED_SITES: dict[str, tuple[Site, ...]] = {
         ("_require_declaration", "construct value", "isinstance(store, RunPayloadStore)"),
         ("_pdf_outputs", "construct value", "isinstance(store, RunPayloadStore)"),
         ("collect_source_payload_refs", "construct value", "isinstance(source_store, RunPayloadStore)"),
-        ("collect_source_payload_refs", "construct value", "isinstance(source_store, RunPayloadStore)"),
-        ("collect_source_payload_refs", "store", "source_store.retrieve(token.token_data_ref)"),
         ("collect_source_payload_refs", "store", "source_store.retrieve(ref)"),
         ("SourceBoundPayloadStore.retrieve", "store", "self._source_store.retrieve(content_hash)"),
         ("SourceBoundPayloadStore.retrieve", "store", "self._current_store.retrieve(content_hash)"),
@@ -1282,6 +1283,16 @@ EXPECTED_SITES: dict[str, tuple[Site, ...]] = {
         ("_source_refusals", "construct value", "store: RunPayloadStore"),
         ("SourceRefusals.__init__", "construct value", "store: RunPayloadStore"),
         ("source_refusals", "construct value", "isinstance(store, RunPayloadStore)"),
+        ("require_published_refs", "construct value", "store: RunPayloadStore"),
+        ("source_page", "construct value", "isinstance(store, RunPayloadStore)"),
+        (
+            "collect_source_payload_refs",
+            "store",
+            "source_store.retrieve(_audited_ref(token.token_data_ref, location='tokens.token_data_ref'))",
+        ),
+        ("_refused_by_source", "construct value", "store: RunPayloadStore"),
+        ("_Declarations.match", "construct value", "isinstance(self._store, RunPayloadStore)"),
+        ("_Declarations.require_held", "construct value", "isinstance(self._store, RunPayloadStore)"),
     ),
     # Files that no ledger row accounts for. Canonical names take the reconcile route.
     "core/payload_ledger/leftovers.py": (
@@ -1363,10 +1374,6 @@ EXPECTED_SITES: dict[str, tuple[Site, ...]] = {
     ),
     "engine/orchestrator/call_mode_session.py": (
         ("", "import", "elspeth.core.payload_ledger.runtime.RunPayloadStore"),
-        ("AuditedCallModeSession._archived_request", "alias", "store = self._factory.payload_store"),
-        ("AuditedCallModeSession._archived_request", "construct value", "isinstance(store, RunPayloadStore)"),
-        ("AuditedCallModeSession._archived_response", "alias", "store = self._factory.payload_store"),
-        ("AuditedCallModeSession._archived_response", "construct value", "isinstance(store, RunPayloadStore)"),
         ("AuditedCallModeSession._require_source_policy_operation", "alias", "store = self._factory.payload_store"),
         ("AuditedCallModeSession._require_source_policy_operation", "construct value", "isinstance(store, RunPayloadStore)"),
         (
@@ -1374,6 +1381,10 @@ EXPECTED_SITES: dict[str, tuple[Site, ...]] = {
             "store",
             "store.retrieve_bounded(operation.input_data_ref, max_bytes=4096)",
         ),
+        ("AuditedCallModeSession._require_call_payload", "alias", "store = self._factory.payload_store"),
+        ("AuditedCallModeSession._require_call_payload", "construct value", "isinstance(store, RunPayloadStore)"),
+        ("AuditedCallModeSession._preflight_source_calls", "alias", "store = self._factory.payload_store"),
+        ("AuditedCallModeSession._preflight_source_calls", "construct value", "isinstance(store, RunPayloadStore)"),
     ),
     "engine/orchestrator/cleanup.py": (("_trusted_source_codes", "filesystem", "path.open('rb')"),),
     "engine/orchestrator/core.py": (
@@ -1600,7 +1611,6 @@ EXPECTED_SITES: dict[str, tuple[Site, ...]] = {
         ("", "import", "elspeth.core.payload_ledger.runtime.RunPayloadStore"),
         ("_quarantine_details", "construct value", "isinstance(source_store, RunPayloadStore)"),
         ("_quarantine_details", "store", "factory.payload_store.retrieve(event.reason_ref)"),
-        ("prepare_audited_sources", "construct value", "isinstance(source_store, RunPayloadStore)"),
     ),
     "engine/orchestrator/source_snapshot.py": (
         ("", "import", "elspeth.core.payload_ledger.runtime.RunPayloadStore"),
