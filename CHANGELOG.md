@@ -695,6 +695,8 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
 
 ### Fixed
 
+- A message in a fork of a conversation with a refused plugin option no longer ends with an error; a fork that failed this way can continue.
+  The tool rows of a conversation can be listed after such a refusal and in a draft with more than 64 findings.
 - A run interrupted by the loss of its server continues when the next server
   has the same installation on another host. The kernel release and the name of
   the host no longer count as a change of the runtime. Another Python version,
