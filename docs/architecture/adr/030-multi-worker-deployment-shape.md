@@ -120,8 +120,10 @@ rows never return to `active`; a returning process mints a fresh uuid.
 Shutdown: follower SIGINT = finish/abandon current claim, depart, exit 0;
 leader SIGINT = `checkpoint_interrupted_progress`, fenced
 `update_run_status(INTERRUPTED)`, `leader_release` with the seat zeroed.
-Recovery of any leaderless run is `elspeth resume` when the shared resume
-gates admit it, and `elspeth abandon` when they refuse (2026-09-08,
+A leaderless RUNNING run that a web server started is continued by the web
+service; `elspeth resume` refuses it until `elspeth abandon` has ended it.
+Recovery of any other leaderless run is `elspeth resume` when the shared
+resume gates admit it, and `elspeth abandon` when they refuse (2026-09-08,
 elspeth-5dd23f4df9): resume's source-lifecycle gate (ADR-038) refuses while
 any source is outside the source-complete set, and the pull-then-process
 ingest loop records `EXHAUSTED` only after the last row's traversal returns —
@@ -252,10 +254,11 @@ follower auto-promotion.
   bounded to one in-flight batch, ledger-refused and audit-attributed — the
   irreducible residue of fencing non-transactional side effects with a
   database token.
-- Leader failover requires operator action (`elspeth resume`); a dead-leader
-  run stalls until then, and a *frozen* lock-holder additionally requires an
-  operator SIGKILL before recovery can proceed. A deliberate
-  availability-for-explainability trade.
+- Leader failover of a run that the command line started requires operator
+  action (`elspeth resume`); a dead-leader run stalls until then. The web
+  service continues its own runs, as D3 says. A *frozen* lock-holder
+  additionally requires an operator SIGKILL before recovery can proceed. A
+  deliberate availability-for-explainability trade.
 - Every leader-fenced verb adds one `run_coordination` UPDATE, and claims add
   one indexed membership probe — negligible against seconds-per-row LLM work,
   but measured in the contention tests rather than assumed.
