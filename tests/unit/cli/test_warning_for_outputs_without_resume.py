@@ -51,8 +51,10 @@ def test_a_json_array_is_named_before_the_run(tmp_path: Path) -> None:
     result = CliRunner().invoke(app, ["run", "--settings", str(settings), "--execute", "--format", "json"])
 
     assert result.exit_code == 0, result.output
-    assert _warnings(result.stderr) == [
-        "Warning: elspeth resume cannot continue a run with output 'out' (json). If this run is interrupted, start it again."
+    # In JSON mode the warning is a log record, so a reader of stderr still finds one JSON object in each line.
+    records = [json.loads(line) for line in result.stderr.splitlines()]
+    assert [(record["level"], record["event"]) for record in records if "cannot continue" in record["event"]] == [
+        ("warning", "elspeth resume cannot continue a run with output 'out' (json). If this run is interrupted, start it again.")
     ]
     # The warning stays out of the event stream.
     assert all(json.loads(line) for line in result.stdout.splitlines())

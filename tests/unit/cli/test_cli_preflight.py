@@ -82,6 +82,7 @@ class _FakeGraph:
 class _EffectCapableSink(SinkEffectContract):
     effect_call_type = CallType.FILESYSTEM
     name = "effect-capable"
+    supports_resume = True
     effect_protocol_version = SINK_EFFECT_PROTOCOL_VERSION
     supported_effect_modes = frozenset({"write"})
     supported_effect_input_kinds = frozenset({SinkEffectInputKind.PIPELINE_MEMBERS})

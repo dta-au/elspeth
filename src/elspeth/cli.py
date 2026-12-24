@@ -1158,12 +1158,19 @@ def _preflight_execution_sinks(
     return sinks, modes, admission
 
 
-def _warn_of_outputs_without_resume(execution_sinks: Mapping[str, SinkProtocol]) -> None:
+def _warn_of_outputs_without_resume(execution_sinks: Mapping[str, SinkProtocol], output_format: Literal["console", "json"]) -> None:
     """Say before a run starts which outputs keep ``elspeth resume`` from continuing it."""
     names = [f"'{name}' ({sink.name})" for name, sink in execution_sinks.items() if not sink.supports_resume]
     if names:
         outputs = f"output {names[0]}" if len(names) == 1 else f"outputs {', '.join(names)}"
-        typer.echo(f"Warning: elspeth resume cannot continue a run with {outputs}. If this run is interrupted, start it again.", err=True)
+        message = f"elspeth resume cannot continue a run with {outputs}. If this run is interrupted, start it again."
+        if output_format == "json":
+            import structlog
+
+            # In JSON mode a warning on stderr is a log record, one JSON object in its line.
+            structlog.get_logger(__name__).warning(message)
+        else:
+            typer.echo(f"Warning: {message}", err=True)
 
 
 def _configure_execution_sinks_for_resume(execution_sinks: Mapping[str, SinkProtocol]) -> None:
@@ -1480,7 +1487,7 @@ def run(
         raise typer.Exit(4) from e
 
     if config.run_mode is RunMode.LIVE:
-        _warn_of_outputs_without_resume(execution_sinks)
+        _warn_of_outputs_without_resume(execution_sinks, output_format)
 
     # Execute pipeline with pre-instantiated plugins
     try:

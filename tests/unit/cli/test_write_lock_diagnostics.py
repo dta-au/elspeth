@@ -22,7 +22,7 @@ from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.run_coordination_repository import RunCoordinationRepository
 from elspeth.core.landscape.schema import run_coordination_table, run_workers_table, runs_table
 from elspeth.core.payload_ledger.provisioning import provision_payload_root
-from tests.integration.cli.test_cli import _make_jsonl_settings, _make_minimal_settings
+from tests.integration.cli.test_cli import _make_jsonl_settings
 from tests.unit.cli.test_abandon_command import RUN_ID, _abandoned_count, _seed_leaderless_run
 from tests.unit.cli.test_abandon_command import _write_settings as _abandon_settings
 from tests.unit.cli.test_export_resume_command import _make_landscape_db_with_run
@@ -101,7 +101,7 @@ def test_execution_boundary_delivers_exact_roster(
     error = WriteLockHeldError(run_id="run-injected", workers=workers)
     error.__cause__ = RuntimeError("private-cause-marker")
     if command == "run":
-        settings = _make_minimal_settings(tmp_path)
+        settings = _make_jsonl_settings(tmp_path)
         with patch("elspeth.cli._execute_pipeline_with_instances", autospec=True, side_effect=error):
             result = runner.invoke(app, ["run", "-s", str(settings), "--execute", "--format", output_format])
     else:
