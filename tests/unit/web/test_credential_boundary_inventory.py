@@ -208,7 +208,6 @@ _ROUTE_GUARD_ARGUMENTS = {
 _REQUEST_GUARD_CALLS = frozenset(
     {
         "reject_credential_material",
-        "reject_credential_shaped_content",
         "_validate_accepted_value_content",
     }
 )
@@ -384,7 +383,7 @@ _PROVIDER_GUARD_OWNERS = {
         ("_litellm_acompletion", "require_no_credential_material"),
     ),
     "src/elspeth/web/sessions/_auto_title.py:_maybe_auto_title_session_required._litellm_acompletion": (
-        ("_admit_title_candidate", "reject_credential_shaped_content"),
+        ("_admit_title_candidate", "reject_credential_material"),
     ),
 }
 

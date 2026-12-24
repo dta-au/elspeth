@@ -286,20 +286,23 @@ def test_the_advisor_summary_shows_the_trigger(trigger: dict[str, Any]) -> None:
     assert f"trigger={json.dumps(trigger, separators=(',', ':'))}" in summarize_pipeline_for_advisor(_imported(trigger))
 
 
+_KEY = "sk-" + "A1b2C3d4E5f6G7h8" * 2
+
+
 @pytest.mark.parametrize(
     ("trigger", "shown"),
     [
-        ({"note": "ask ada@example.org", "count": 5}, {"note": "ask <redacted-sensitive:email>", "count": 5}),
-        ({"ada@example.org": 5}, {"<redacted-sensitive:email>": 5}),
-        ({"any": ["ada@example.org", 12_345_678_901]}, {"any": ["<redacted-sensitive:email>", 12_345_678_901]}),
+        ({"note": "ask " + _KEY, "count": 5}, {"note": "ask <redacted-sensitive:openai_key>", "count": 5}),
+        ({_KEY: 5}, {"<redacted-sensitive:openai_key>": 5}),
+        ({"any": [_KEY, 12_345_678_901]}, {"any": ["<redacted-sensitive:openai_key>", 12_345_678_901]}),
     ],
     ids=["value", "key", "list-beside-a-number"],
 )
-def test_the_advisor_summary_replaces_an_address_in_the_trigger(trigger: dict[str, Any], shown: dict[str, Any]) -> None:
+def test_the_advisor_summary_replaces_a_known_key_in_the_trigger(trigger: dict[str, Any], shown: dict[str, Any]) -> None:
     summary = summarize_pipeline_for_advisor(_imported(trigger))
 
     assert f"trigger={json.dumps(shown, separators=(',', ':'))}" in summary
-    assert "ada@example.org" not in summary
+    assert _KEY not in summary
 
 
 def test_the_kept_record_of_the_response_holds_neither_options_nor_trigger() -> None:

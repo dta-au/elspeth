@@ -526,14 +526,11 @@ async def test_advisor_credential_arguments_are_refused_before_egress() -> None:
     state = _empty_state()
     openai_key = "sk-" + ("A" * 48)
     bearer_token = "Bearer " + ("b" * 24)
-    ssn = "123-45-6789"
-    card_number = "4111 1111 1111 1111"
-    email = "operator@example.com"
     args = {
         "trigger": "proactive_security_safety",
-        "problem_summary": f"Validator repeated api_key={openai_key} for {email}",
-        "recent_errors": [f"provider echoed {bearer_token}", f"row owner ssn {ssn}"],
-        "attempted_actions": [f"replayed payment card {card_number}"],
+        "problem_summary": f"Validator repeated api_key={openai_key}",
+        "recent_errors": [f"provider echoed {bearer_token}"],
+        "attempted_actions": ["replayed the call"],
         "schema_excerpt": f"password field example contains {openai_key}",
     }
     advisor_tool_call = _FakeLLMResponse(

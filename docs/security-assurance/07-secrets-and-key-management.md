@@ -273,7 +273,10 @@ Further controls on this path:
   blocks cannot be edited or omitted. Opaque encrypted reasoning data, native
   signatures and redacted-thinking data are not pattern-scanned [EV-227].
 
-These controls are not a general data-loss-prevention system. Recognised token
+These controls are not a general data-loss-prevention system. The detector
+looks for known credential formats, best effort. A word such as "password"
+beside a value, or a shape of personal data such as an e-mail address or a
+phone number, is not a finding. Recognised token
 shapes are detected even under ordinary control-field names, but arbitrary
 encoded, low-entropy or cross-field values under an unrecognised name may not
 be. Pipeline rows, inline blob bodies, runtime model data, telemetry content
@@ -388,8 +391,7 @@ its key-strength and generation controls in § 7.1.
   pattern-based scrubber first (`src/elspeth/contracts/secret_scrub.py`): it
   replaces the whole string on a match for common key formats (AWS, OpenAI,
   OpenRouter, GitHub, Google, Slack, JWT, PEM private keys, Azure storage
-  keys and SAS signatures) and for credential-bearing connection strings and
-  URLs. Mapping and legacy container subclasses are traversed with fixed
+  keys and SAS signatures) and for credential-bearing URLs. Mapping and legacy container subclasses are traversed with fixed
   resource bounds and fail to value-free sentinels on hostile traversal. It
   is a last line of defence behind typed payloads [EV-218] [EV-227].
 - The exporter serialises `secret_resolution` records with the resolution

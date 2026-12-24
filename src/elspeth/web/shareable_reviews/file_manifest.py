@@ -316,7 +316,7 @@ def collect_sink_paths(state: CompositionState, *, data_dir: str | Path, session
             # credential guard has run, and refuses a credential-shaped one;
             # recording it would make every import of the link fail. This
             # mirrors that guard's match rule; it is not a scan of its own.
-            finding = find_credential_material(relative_path, purpose="admission")
+            finding = find_credential_material(relative_path)
             if finding is not None and is_credential_match(finding):
                 continue
             found.append(SinkPathEntry(output.name, cast(SinkPathOption, option), folder, relative_path))

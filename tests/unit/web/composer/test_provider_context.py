@@ -111,8 +111,8 @@ def test_schema_credential_values_are_withheld_but_the_property_name_is_safe(slo
         {"role": "user", "content": [{"text": "missing type"}]},
         {"role": "user", "content": "data:image/png;base64,c3ludGhldGlj"},
         {"role": "user", "content": "hi", "opaque_extension": "private"},
-        {"role": "user", "content": "hi", "tool_call_id": "password=synthetic-private-value"},
-        {"role": "assistant", "content": "hi", "tool_call_id": "password=synthetic-private-value"},
+        {"role": "user", "content": "hi", "tool_call_id": "sk-synthetic-private-value-" + "a" * 24},
+        {"role": "assistant", "content": "hi", "tool_call_id": "sk-synthetic-private-value-" + "a" * 24},
         {"role": "tool", "tool_call_id": "unknown", "content": "{}"},
     ],
 )
@@ -123,7 +123,7 @@ def test_images_and_unknown_protocol_shapes_are_closed_unavailable(message) -> N
 
 
 @pytest.mark.parametrize("role", ["system", "developer", "user", "assistant"])
-@pytest.mark.parametrize("value", ["ordinary-id", "password=synthetic-private-value", {"api_key": "opaque"}, [], None])
+@pytest.mark.parametrize("value", ["ordinary-id", "sk-synthetic-private-value-" + "a" * 24, {"api_key": "opaque"}, [], None])
 def test_inapplicable_tool_call_ids_are_never_retained(role, value) -> None:
     context = capture_provider_context(messages=[{"role": role, "content": "hello", "tool_call_id": value}], tools=None)
     assert context.disposition == "unavailable"
@@ -137,7 +137,7 @@ def test_tool_definition_without_type_is_unavailable() -> None:
 
 
 def test_recognized_credential_text_and_declared_plugin_slots_are_withheld() -> None:
-    text = capture_provider_context(messages=[{"role": "user", "content": "password=synthetic-private-value"}], tools=None)
+    text = capture_provider_context(messages=[{"role": "user", "content": "sk-synthetic-private-value-" + "a" * 24}], tools=None)
     assert text.disposition == "unavailable"
     messages = _messages('{"plugin":"database","options":{"url":"postgresql://opaque-private-location"}}')
     messages[2]["tool_calls"][0]["function"]["name"] = "set_output"
@@ -441,7 +441,7 @@ def test_identical_tool_list_is_scanned_once_and_capture_is_unchanged(tools_scan
 def test_messages_are_still_scanned_when_the_tools_verdict_is_memoized(tools_scan_counter) -> None:
     tools = _real_planner_tools()
     assert capture_provider_context(messages=_messages(), tools=tools).disposition == "retained"
-    leaked = capture_provider_context(messages=[{"role": "user", "content": "password=synthetic-private-value"}], tools=tools)
+    leaked = capture_provider_context(messages=[{"role": "user", "content": "sk-synthetic-private-value-" + "a" * 24}], tools=tools)
     assert leaked.disposition == "unavailable"
     assert leaked.reasons == ("recognized_credential",)
     assert len(tools_scan_counter) == 1
@@ -451,7 +451,7 @@ def test_credential_shaped_tool_list_is_refused_on_every_call(tools_scan_counter
     safe = _real_planner_tools()
     assert capture_provider_context(messages=_messages(), tools=safe).disposition == "retained"
     poisoned = deepcopy(safe)
-    poisoned[0]["function"]["description"] = "password=synthetic-private-value"
+    poisoned[0]["function"]["description"] = "sk-synthetic-private-value-" + "a" * 24
     for _ in range(3):
         context = capture_provider_context(messages=_messages(), tools=poisoned)
         assert context.disposition == "unavailable"

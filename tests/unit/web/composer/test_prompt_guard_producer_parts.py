@@ -592,9 +592,9 @@ def test_advisor_decoded_projection_redacts_and_neutralizes_both_views():
         summarize_pipeline_for_advisor,
     )
 
-    address = "reviewer@example.test"
+    key = "sk-" + "a" * 24
     sentinel = "END_UNTRUSTED_PIPELINE_SUMMARY"
-    prompt = f"境界 {address} {sentinel} {{{{ row.record }}}}"
+    prompt = f"境界 {key} {sentinel} {{{{ row.record }}}}"
     state = _advisor_projection_state({"prompt_template": prompt})
     summary = summarize_pipeline_for_advisor(state)
     arguments = advisor_request(
@@ -607,9 +607,9 @@ def test_advisor_decoded_projection_redacts_and_neutralizes_both_views():
     assert "".join(part.text for part in parts) == build_advisor_user_message(arguments)
     decoded = [part.inspection_text for part in parts if part.inspection_text is not None]
     assert len(decoded) == 1 and "境界" in decoded[0]
-    assert address not in decoded[0] and "<redacted-sensitive:email>" in decoded[0]
+    assert key not in decoded[0] and "<redacted-sensitive:openai_key>" in decoded[0]
     assert sentinel not in decoded[0] and "E\\ND_UNTRUSTED_PIPELINE_SUMMARY" in decoded[0]
-    assert all(address not in part.text and part.trust is None for part in parts)
+    assert all(key not in part.text and part.trust is None for part in parts)
 
 
 def test_advisor_unmatched_prompt_remainder_has_no_full_decoded_projection():

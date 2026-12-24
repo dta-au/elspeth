@@ -237,7 +237,6 @@ class AdvisorCheckpointVerdict:
     response_schema_valid: bool | None = None
     response_note_present: bool | None = None
     url_redactions: int | None = None
-    email_redactions: int | None = None
     publication_verdict: Literal["ADMIT", "WITHHOLD"] | None = None
     publication_binding: str | None = None
 
@@ -265,7 +264,6 @@ def _parse_advisor_checkpoint_guidance(guidance: str, *, phase: AdvisorCheckpoin
         response_schema_valid=True,
         response_note_present=response.note is not None,
         url_redactions=sanitized.url_redactions,
-        email_redactions=sanitized.email_redactions,
         publication_verdict=response.publication_verdict if isinstance(response, AdvisorEndResponse) else None,
     )
 
@@ -1570,7 +1568,6 @@ class AdvisorCheckpointOwner:
                     else None,
                     note_present=verdict.response_note_present if source == "model" and verdict.ok else None,
                     url_redactions=verdict.url_redactions if source == "model" and verdict.ok else None,
-                    email_redactions=verdict.email_redactions if source == "model" and verdict.ok else None,
                     publication_verdict=verdict.publication_verdict if phase == "end" and source == "model" and verdict.ok else None,
                     publication_binding=verdict.publication_binding if phase == "end" and source == "model" and verdict.ok else None,
                     request_rejection=verdict.provider_failure.details if verdict.provider_failure is not None else None,

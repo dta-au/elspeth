@@ -843,8 +843,8 @@ class TurnEvidence:
         payload.update(authoring_decisions)
         if self._retained_history is not None:
             payload.update(json.loads(self._retained_history))
-        # Preserve owned identities; only authored/provider text is PII-shaped
-        # prose. Scrubbing serialized JSON also corrupts numeric digest runs.
+        # Preserve owned identities; only authored/provider text is
+        # redacted. Scrubbing serialized JSON also corrupts numeric digest runs.
         provider_payload = payload | {
             "candidate_reply": _redact_sensitive_content(candidate),
             "current_request": _redact_sensitive_content(request),

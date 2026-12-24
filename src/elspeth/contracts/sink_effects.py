@@ -316,7 +316,7 @@ def _freeze_bounded_evidence(evidence: Mapping[str, object], field_name: str) ->
     canonical = canonical_json(detached)
     if len(canonical.encode("utf-8")) > _SINK_EFFECT_EVIDENCE_MAX_BYTES:
         raise ValueError(f"{field_name} canonical JSON exceeds the 64 KiB limit")
-    if find_credential_material(detached, _SINK_EFFECT_EVIDENCE_CREDENTIAL_POLICY, purpose="conservative") is not None:
+    if find_credential_material(detached, _SINK_EFFECT_EVIDENCE_CREDENTIAL_POLICY) is not None:
         raise ValueError(f"{field_name} must be credential-free (known secret form detected)")
     return frozen
 
@@ -422,7 +422,7 @@ def _freeze_effect_evidence(evidence: Mapping[str, object], field_name: str, *, 
         max_width=max(len(_MEMBER_LIST_FIELDS), len(accepted), len(diverted)),
     )
     member_lists = {key: value for key, value in read.frozen.items() if key in _MEMBER_LIST_FIELDS}
-    if find_credential_material(member_lists, policy, purpose="conservative") is not None:
+    if find_credential_material(member_lists, policy) is not None:
         raise ValueError(f"{field_name} must be credential-free (known secret form detected)")
     return read
 

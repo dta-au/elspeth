@@ -85,7 +85,7 @@ _REDACTED_PATH_SEGMENT = REDACTED_CREDENTIAL_TEXT.replace("~", "~0").replace("/"
         pytest.param([1, 2], [1, 2], id="list"),
         pytest.param((1, 2), [1, 2], id="tuple"),
         pytest.param({1, "a"}, ["a", 1], id="set"),
-        pytest.param({"a", "password=synthetic"}, ["<redacted-secret>", "a"], id="set-redacted-order"),
+        pytest.param({"a", "sk-" + "a" * 24}, ["<redacted-secret>", "a"], id="set-redacted-order"),
         pytest.param(frozenset({1, "a"}), ["a", 1], id="frozenset"),
         pytest.param(Decimal("1.20"), "1.20", id="decimal"),
         pytest.param(b"abc", "YWJj", id="bytes"),

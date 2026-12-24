@@ -896,15 +896,16 @@ async def test_historical_hash_valid_inline_evidence_is_private_readable_but_ref
     assert stored == [legacy_envelope]
 
 
-def test_pipeline_capture_with_credential_assignment_records_explicit_gaps_and_roundtrips():
+def test_pipeline_capture_with_a_redaction_across_json_fields_records_explicit_gaps_and_roundtrips():
     from tests.unit.web.composer.test_turn_effects import CONTEXT
 
     authored = json.dumps(
         {
             "source": {"inline_blob": {"content": "PRIVATE_INLINE_CANARY"}},
             "ordinary": "KEEP",
-            "options": {"api_key": "SYNTHETIC_ASSIGNMENT_CANARY"},  # secret-scan: allow-this-line
-        }
+            "options": {"target": "mysql://user:SYNTHETIC_ASSIGNMENT_CANARY", "note": "x@y"},
+        },
+        separators=(",", ":"),
     )
     event = VisibleToolEvent.capture(
         context=CONTEXT,

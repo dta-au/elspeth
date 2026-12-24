@@ -330,7 +330,6 @@ class AdvisorCheckpointPassData(TypedDict):
     step_ids_kept: int | None
     note_present: bool | None
     url_redactions: int | None
-    email_redactions: int | None
     publication_verdict: AdvisorPublicationVerdict | None
     publication_binding: str | None
     request_rejection: NotRequired[SafeRequestRejectionData]
@@ -390,7 +389,6 @@ class AdvisorCheckpointPassRecord:
     step_ids_kept: int | None
     note_present: bool | None
     url_redactions: int | None
-    email_redactions: int | None
     publication_verdict: AdvisorPublicationVerdict | None
     publication_binding: str | None
     request_rejection: SafeRequestRejection | None = None
@@ -462,7 +460,6 @@ class AdvisorCheckpointPassRecord:
             ("step_ids_offered", self.step_ids_offered),
             ("step_ids_kept", self.step_ids_kept),
             ("url_redactions", self.url_redactions),
-            ("email_redactions", self.email_redactions),
         ):
             if value is not None and (type(value) is not int or value < 0):
                 raise AuditIntegrityError(f"AdvisorCheckpointPassRecord.{name} must be a non-negative exact int or None")
@@ -472,7 +469,7 @@ class AdvisorCheckpointPassRecord:
             raise AuditIntegrityError("AdvisorCheckpointPassRecord.note_present applies exactly to accepted model responses")
         if self.step_ids_kept is not None and self.step_ids_offered is not None and self.step_ids_kept > self.step_ids_offered:
             raise AuditIntegrityError("AdvisorCheckpointPassRecord cannot keep more step ids than offered")
-        if self.note_present is False and (self.url_redactions != 0 or self.email_redactions != 0):
+        if self.note_present is False and self.url_redactions != 0:
             raise AuditIntegrityError("AdvisorCheckpointPassRecord cannot redact an absent note")
         if self.verdict == "clean" and (self.step_ids_offered != 0 or self.step_ids_kept != 0 or self.note_present is not False):
             raise AuditIntegrityError("AdvisorCheckpointPassRecord CLEAN must have no offered steps or note")
@@ -494,7 +491,6 @@ class AdvisorCheckpointPassRecord:
         step_ids_kept: int | None,
         note_present: bool | None,
         url_redactions: int | None,
-        email_redactions: int | None,
         publication_verdict: AdvisorPublicationVerdict | None,
         publication_binding: str | None,
         request_rejection: SafeRequestRejection | None = None,
@@ -518,7 +514,6 @@ class AdvisorCheckpointPassRecord:
             step_ids_kept=step_ids_kept,
             note_present=note_present,
             url_redactions=url_redactions,
-            email_redactions=email_redactions,
             publication_verdict=publication_verdict,
             publication_binding=publication_binding,
             request_rejection=request_rejection,
@@ -555,7 +550,6 @@ class AdvisorCheckpointPassRecord:
             "step_ids_kept": self.step_ids_kept,
             "note_present": self.note_present,
             "url_redactions": self.url_redactions,
-            "email_redactions": self.email_redactions,
             "publication_verdict": self.publication_verdict,
             "publication_binding": self.publication_binding,
         }
@@ -726,7 +720,6 @@ async def persist_advisor_checkpoint_pass(
         step_ids_kept=record.step_ids_kept,
         note_present=record.note_present,
         url_redactions=record.url_redactions,
-        email_redactions=record.email_redactions,
     )
 
 

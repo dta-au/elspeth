@@ -1055,7 +1055,6 @@ def test_advisor_checkpoint_telemetry_counter_uses_phase_verdict_and_source(monk
         step_ids_kept=0,
         note_present=False,
         url_redactions=0,
-        email_redactions=0,
     )
 
     counter.add.assert_called_once_with(1, {"phase": "early", "verdict": "clean", "source": "model"})
@@ -1075,7 +1074,6 @@ def test_advisor_checkpoint_telemetry_counter_uses_phase_verdict_and_source(monk
         step_ids_kept=0,
         note_present=False,
         url_redactions=0,
-        email_redactions=0,
     )
 
 
@@ -1540,7 +1538,6 @@ async def test_run_advisor_checkpoint_emits_one_bounded_pass_event(make_service,
             "step_ids_kept": 0,
             "note_present": True,
             "url_redactions": 0,
-            "email_redactions": 0,
         }
     ]
     assert "TELEMETRY_FINDINGS_CANARY" not in repr(pass_events)
@@ -1590,7 +1587,6 @@ async def test_run_advisor_checkpoint_telemetry_failure_does_not_replace_complet
         response_schema_valid=True,
         response_note_present=True,
         url_redactions=0,
-        email_redactions=0,
         publication_verdict="WITHHOLD",
         publication_binding=fenced["publication_review"].binding,
     )
@@ -6842,7 +6838,6 @@ class TestCheckpointTelemetryHelperShape:
             step_ids_kept=0,
             note_present=False,
             url_redactions=0,
-            email_redactions=0,
         )
 
     def test_both_sinks_failing_is_acknowledged_twice_and_does_not_raise(self, monkeypatch: pytest.MonkeyPatch) -> None:

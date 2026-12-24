@@ -326,14 +326,14 @@ def test_state_guard_still_scans_database_url_as_a_credential_field() -> None:
         require_no_credential_material_in_state(state, surface="test_surface")
 
 
-@pytest.mark.parametrize("pii", ["111-22-3333", "4111 1111 1111 1111"])
-def test_new_workflow_metadata_guards_do_not_widen_legacy_pii_rejection(pii: str) -> None:
-    assert ApprovalRequestBody(approver_identity_id="reviewer", note=pii).note == pii
-    assert ApprovalDecisionBody(decision="approved", note=pii).note == pii
-    assert RequestReviewBody(state_id="state", note=pii).note == pii
-    assert AttestBody(verdict="signed_off", note=pii).note == pii
-    assert PublishLibraryEntryRequest(title=pii).title == pii
-    assert CurateLibraryEntryRequest(note=pii).note == pii
+@pytest.mark.parametrize("text", ["111-22-3333", "4111 1111 1111 1111"])
+def test_workflow_metadata_keeps_text_that_looks_like_personal_data(text: str) -> None:
+    assert ApprovalRequestBody(approver_identity_id="reviewer", note=text).note == text
+    assert ApprovalDecisionBody(decision="approved", note=text).note == text
+    assert RequestReviewBody(state_id="state", note=text).note == text
+    assert AttestBody(verdict="signed_off", note=text).note == text
+    assert PublishLibraryEntryRequest(title=text).title == text
+    assert CurateLibraryEntryRequest(note=text).note == text
 
 
 def test_structured_refusal_contains_only_closed_evidence() -> None:
@@ -351,7 +351,7 @@ def test_structured_refusal_contains_only_closed_evidence() -> None:
         ),
         "category": "token_shape",
         "surface": "test_surface",
-        "detector_version": "2",
+        "detector_version": "3",
     }
     assert candidate not in repr(caught.value)
     assert candidate not in repr(payload)
@@ -389,7 +389,7 @@ def test_model_output_refusal_identifies_model_and_keeps_evidence_closed(surface
         "detail": detail,
         "category": "token_shape",
         "surface": surface,
-        "detector_version": "2",
+        "detector_version": "3",
     }
     assert candidate not in repr(caught.value)
     assert candidate not in repr(caught.value.to_payload())

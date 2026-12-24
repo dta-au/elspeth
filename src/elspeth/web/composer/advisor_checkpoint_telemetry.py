@@ -77,7 +77,6 @@ def record_advisor_checkpoint_pass(
     step_ids_kept: int | None,
     note_present: bool | None,
     url_redactions: int | None,
-    email_redactions: int | None,
 ) -> None:
     """Event and metric increment mirroring one persisted checkpoint pass.
 
@@ -105,7 +104,6 @@ def record_advisor_checkpoint_pass(
             step_ids_kept=step_ids_kept,
             note_present=note_present,
             url_redactions=url_redactions,
-            email_redactions=email_redactions,
         )
     except contract_errors.TIER_1_ERRORS:
         raise
