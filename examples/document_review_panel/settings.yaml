@@ -289,3 +289,6 @@ sinks:
 
 landscape:
   url: sqlite:///examples/document_review_panel/runs/clean.db
+
+payload_store:
+  base_path: examples/document_review_panel/runs/payloads/clean

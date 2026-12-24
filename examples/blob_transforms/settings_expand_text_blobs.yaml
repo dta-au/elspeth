@@ -66,4 +66,4 @@ landscape:
 
 payload_store:
   backend: filesystem
-  base_path: examples/blob_transforms/payloads/text_blob
+  base_path: examples/blob_transforms/runs/payloads/text_blob

@@ -58,6 +58,7 @@ cleanup() {
 trap cleanup EXIT
 
 rm -f "$DB" "$DB-wal" "$DB-shm"
+rm -rf examples/join_refused/runs/payloads  # belongs to the database
 rm -f examples/join_refused/output/results.json examples/join_refused/output/quarantined.json
 mkdir -p examples/join_refused/runs examples/join_refused/output
 

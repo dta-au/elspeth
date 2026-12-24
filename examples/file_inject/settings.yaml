@@ -83,3 +83,6 @@ sinks:
 
 landscape:
   url: sqlite:///examples/file_inject/runs/audit.db
+
+payload_store:
+  base_path: examples/file_inject/runs/payloads/audit

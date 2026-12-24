@@ -35,7 +35,7 @@ from elspeth.plugins.transforms.aws.textract_regions import TEXTRACT_REGIONS
 ROOT = Path(__file__).resolve().parents[3]
 EXAMPLE_DIR = ROOT / "examples" / "textract_inline"
 INPUT_DIR = EXAMPLE_DIR / "input"
-PAYLOAD_DIR = EXAMPLE_DIR / "payloads" / "offline"
+PAYLOAD_DIR = EXAMPLE_DIR / "runs" / "payloads"
 SETTINGS_PATH = EXAMPLE_DIR / "settings.generated.yaml"
 
 _FORMATS = ("jpeg", "png", "pdf")
@@ -160,7 +160,7 @@ def main() -> None:
         "landscape": {"url": "sqlite:///examples/textract_inline/runs/audit.db"},
         "payload_store": {
             "backend": "filesystem",
-            "base_path": "examples/textract_inline/payloads/offline",
+            "base_path": "examples/textract_inline/runs/payloads",
         },
     }
 

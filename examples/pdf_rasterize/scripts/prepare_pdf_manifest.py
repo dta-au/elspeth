@@ -15,7 +15,7 @@ from elspeth.core.payload_ledger.runtime import RunPayloadContext
 
 ROOT = Path(__file__).resolve().parents[3]
 EXAMPLE_DIR = ROOT / "examples" / "pdf_rasterize"
-PAYLOAD_DIR = EXAMPLE_DIR / "payloads" / "offline"
+PAYLOAD_DIR = EXAMPLE_DIR / "runs" / "payloads"
 MANIFEST_PATH = EXAMPLE_DIR / "input" / "pdf_manifest.csv"
 
 INPUTS = (

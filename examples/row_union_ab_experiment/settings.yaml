@@ -136,3 +136,6 @@ sinks:
 
 landscape:
   url: sqlite:///examples/row_union_ab_experiment/runs/audit.db
+
+payload_store:
+  base_path: examples/row_union_ab_experiment/runs/payloads/audit

@@ -732,6 +732,10 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
   in its output, and a new run does all of its work again. Let long runs end before you update the server.
 - A web run that its server stopped and that cannot continue says what its output holds: rows that were already written stay there and a
   new run writes them again, or no rows were written.
+- The YAML import accepts a `payload_store` section that holds only `backend` and `base_path` and leaves it out, because the
+  deployment supplies its own payload folder. A section with any other key is still refused, and the refusal names the key.
+- Each shipped example names its own payload folder under its `runs/` folder, so the examples run one after another from one
+  checkout. `examples/reset.sh` and the launchers delete a database together with its payload folder.
 
 ### Removed
 

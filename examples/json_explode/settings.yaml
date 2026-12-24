@@ -32,3 +32,5 @@ sinks:
         mode: observed
 landscape:
   url: sqlite:///examples/json_explode/runs/audit.db
+payload_store:
+  base_path: examples/json_explode/runs/payloads

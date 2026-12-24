@@ -77,6 +77,8 @@ sinks:
       format: jsonl
 landscape:
   url: sqlite:///examples/multi_worker/runs/audit.db
+payload_store:
+  base_path: examples/multi_worker/runs/payloads
 retry:
   max_attempts: 5
   initial_delay_seconds: 0.5

@@ -292,3 +292,13 @@ workers — the heaviest of the three). For a bounded smoke, run `multi_worker`
 | `concurrent_scheduler` | 6 (2×3 CSV rows) | Count-6 rendezvous; proves concurrent scheduling; `elspeth run` only |
 | `multi_worker` | 120 (1 JSONL row → 120 exploded items) | `elspeth join` leader+follower; asserts ≥2 workers shared rows; `WORKERS` env |
 | `multi_worker_showcase` | 200 (10×20 exploded items) | 4-worker swarm + stats card; asserts ≥2 workers shared outcomes; NOT for dogfood gate |
+
+## One payload folder per database
+
+ELSPETH refuses a payload folder that belongs to another audit database. Every
+settings file here therefore names its own `payload_store.base_path`:
+`examples/<name>/runs/payloads`, or `examples/<name>/runs/payloads/<database>`
+in an example with several databases. Settings files share a folder only when
+they share a database. When you delete a database, delete its payload folder
+with it; `./examples/reset.sh` and the launchers do both. A new example follows
+the same rule (`tests/unit/examples/test_payload_folders.py` checks it).

@@ -48,3 +48,6 @@ sinks:
 
 landscape:
   url: sqlite:///examples/multi_source_queue/runs/audit.db
+
+payload_store:
+  base_path: examples/multi_source_queue/runs/payloads

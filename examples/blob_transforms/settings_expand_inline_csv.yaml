@@ -92,4 +92,4 @@ landscape:
 # Only the audit trail needs storage. The expander reads the row field.
 payload_store:
   backend: filesystem
-  base_path: examples/blob_transforms/payloads/inline_csv
+  base_path: examples/blob_transforms/runs/payloads/inline_csv

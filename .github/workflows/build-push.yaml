@@ -906,10 +906,7 @@ jobs:
           # on another user's file fails even when the mode would not change.
           chmod a+rX .
           find examples -user "$(id -u)" -exec chmod a+rX {} +
-          # These examples use the default payload store, .elspeth/payloads
-          # under the checkout root, so the image user must be able to create it.
-          mkdir -p .elspeth
-          chmod a+rwx .elspeth
+          # Each example keeps its database and payloads in its own runs/ folder.
           for example in boolean_routing batch_aggregation json_explode schema_contracts_demo; do
             echo "Running example: ${example}"
             rm -rf "examples/${example}/output" "examples/${example}/runs"
@@ -943,7 +940,7 @@ jobs:
       - name: Remove image-owned smoke outputs
         # Runs after failures too, so no per-run checkout directory is left
         # holding files the runner user cannot delete. The image user removes
-        # what it wrote (inside the runner-owned output/, runs/ and .elspeth/
+        # what it wrote (inside the runner-owned output/ and runs/
         # directories it was given); the runner then owns everything left.
         if: always() && env.SMOKE_IMAGE != ''
         run: |
@@ -952,7 +949,7 @@ jobs:
           paths=()
           while IFS= read -r p; do
             paths+=("/app/${p#./}")
-          done < <(find ./examples ./.elspeth -maxdepth 2 -type d -perm -0002 -user "$(id -u)" 2>/dev/null)
+          done < <(find ./examples -maxdepth 2 -type d -perm -0002 -user "$(id -u)" 2>/dev/null)
           if [[ ${#paths[@]} -gt 0 ]]; then
             # An earlier failure may have skipped the steps that let the image
             # user traverse the checkout; grant search (not read) on the

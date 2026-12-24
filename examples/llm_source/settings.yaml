@@ -31,3 +31,6 @@ sinks:
 
 landscape:
   url: sqlite:///examples/llm_source/runs/audit.db
+
+payload_store:
+  base_path: examples/llm_source/runs/payloads

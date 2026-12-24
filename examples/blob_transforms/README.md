@@ -38,7 +38,7 @@ Run all five:
 ./examples/blob_transforms/run.sh
 ```
 
-Each audit database has its own registered directory under `payloads/`.
+Each audit database has its own registered directory under `runs/payloads/`.
 For each blob configuration the launcher stages the input bytes, writes the
 manifest and keeps the staging hold until the pipeline succeeds. The running
 pipeline verifies and adopts the references for its own audit trail.
@@ -184,7 +184,7 @@ Run:
 ./examples/blob_transforms/run_hosted_fetch.sh
 ```
 
-The launcher makes the dedicated `payloads/hosted` root private (`0700`) before execution,
+The launcher makes the dedicated `runs/payloads/hosted` root private (`0700`) before execution,
 so the example also works in checkouts created under a collaborative umask.
 
 Output:

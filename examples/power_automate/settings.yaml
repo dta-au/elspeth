@@ -53,3 +53,5 @@ sinks:
         mode: observed
 landscape:
   url: sqlite:///examples/power_automate/runs/landscape.db
+payload_store:
+  base_path: examples/power_automate/runs/payloads

@@ -49,3 +49,5 @@ sinks:
       format: jsonl
 landscape:
   url: sqlite:///examples/openrouter_sentiment/runs/audit_pooled.db
+payload_store:
+  base_path: examples/openrouter_sentiment/runs/payloads/audit_pooled

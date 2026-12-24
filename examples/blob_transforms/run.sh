@@ -11,7 +11,7 @@ ELSPETH_BIN="${ELSPETH_BLOB_TRANSFORMS_CLI_BIN:-$PROJECT_ROOT/.venv/bin/elspeth}
 cd "$PROJECT_ROOT"
 
 umask 0077
-mkdir -p "$EXAMPLE_DIR/input" "$EXAMPLE_DIR/output" "$EXAMPLE_DIR/payloads" "$EXAMPLE_DIR/runs"
+mkdir -p "$EXAMPLE_DIR/input" "$EXAMPLE_DIR/output" "$EXAMPLE_DIR/runs"
 
 # Clear ONLY this example's generated offline artifacts. The list stays
 # explicit rather than a glob so the opt-in hosted-fetch outputs, and anything

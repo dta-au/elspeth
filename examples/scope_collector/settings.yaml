@@ -132,3 +132,6 @@ sinks:
 
 landscape:
   url: sqlite:///examples/scope_collector/runs/require_all.db
+
+payload_store:
+  base_path: examples/scope_collector/runs/payloads/require_all

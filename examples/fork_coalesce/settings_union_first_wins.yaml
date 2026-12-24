@@ -100,3 +100,6 @@ sinks:
 
 landscape:
   url: sqlite:///examples/fork_coalesce/runs/union_first_wins.db
+
+payload_store:
+  base_path: examples/fork_coalesce/runs/payloads/union_first_wins

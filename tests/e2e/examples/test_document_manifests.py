@@ -44,7 +44,7 @@ def test_pdf_launcher_adopts_both_documents_and_retires_staging(tmp_path: Path) 
         ((run_id, status),) = db.execute("SELECT run_id, status FROM runs").fetchall()
         assert status == "completed_with_failures", result
         assert db.execute("SELECT state FROM payload_holders ORDER BY state").fetchall() == [("ACTIVE",), ("RETIRED",)]
-    root = example / "payloads/offline"
+    root = example / "runs/payloads"
     assert root.stat().st_mode & 0o777 == 0o700
     with LandscapeDB.from_url(f"sqlite:///{example / 'runs/audit.db'}", create_tables=False, read_only=True) as landscape:
         reader = DiagnosticPayloadStore(landscape, root, run_id=run_id)
@@ -61,7 +61,7 @@ def test_pdf_launcher_preserves_unregistered_payloads(tmp_path: Path) -> None:
     (example / "scripts").mkdir(parents=True)
     for name in ("run.sh", "scripts/prepare_pdf_manifest.py"):
         shutil.copy2(EXAMPLES / "pdf_rasterize" / name, example / name)
-    root = example / "payloads/offline"
+    root = example / "runs/payloads"
     root.mkdir(mode=0o700, parents=True)
     sentinel = root / "unregistered"
     sentinel.write_bytes(b"preserve")

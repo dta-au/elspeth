@@ -244,3 +244,6 @@ sinks:
 
 landscape:
   url: sqlite:///examples/deep_routing/runs/audit.db
+
+payload_store:
+  base_path: examples/deep_routing/runs/payloads

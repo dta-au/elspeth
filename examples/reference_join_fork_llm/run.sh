@@ -47,6 +47,7 @@ start_server() {
 }
 
 rm -f "$EXAMPLE_DIR"/runs/audit.db "$EXAMPLE_DIR"/runs/audit.db-wal "$EXAMPLE_DIR"/runs/audit.db-shm
+rm -rf "$EXAMPLE_DIR"/runs/payloads  # belongs to the database
 rm -f "$EXAMPLE_DIR"/output/handled_tickets.json "$EXAMPLE_DIR"/output/quarantine.json
 
 echo "=== reference_join + fork + two LLM calls + coalesce ==="

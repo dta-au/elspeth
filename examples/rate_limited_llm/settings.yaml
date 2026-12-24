@@ -71,6 +71,9 @@ sinks:
 landscape:
   url: sqlite:///examples/rate_limited_llm/runs/audit.db
 
+payload_store:
+  base_path: examples/rate_limited_llm/runs/payloads
+
 # Rate limiting: cap external API calls to 30 per minute.
 # Without this, a pipeline with pool_size=30 could flood the API.
 rate_limit:

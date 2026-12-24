@@ -70,6 +70,9 @@ sinks:
 landscape:
   url: sqlite:///examples/checkpoint_resume/runs/audit.db
 
+payload_store:
+  base_path: examples/checkpoint_resume/runs/payloads
+
 # A checkpoint is due every 5 finished rows, at most one for each output write.
 # The frequency does not decide which rows a resume repeats: finished rows are
 # recorded with the write itself.

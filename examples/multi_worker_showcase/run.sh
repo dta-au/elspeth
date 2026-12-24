@@ -95,6 +95,7 @@ trap 'exit 143' TERM
 rm -f examples/multi_worker_showcase/runs/audit.db \
       examples/multi_worker_showcase/runs/audit.db-wal \
       examples/multi_worker_showcase/runs/audit.db-shm
+rm -rf examples/multi_worker_showcase/runs/payloads  # belongs to the database
 rm -f examples/multi_worker_showcase/output/results.json \
       examples/multi_worker_showcase/output/quarantined.json
 mkdir -p examples/multi_worker_showcase/runs examples/multi_worker_showcase/output

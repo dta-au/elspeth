@@ -189,10 +189,11 @@ See the `batch_aggregation` example for batch processing at scale.
 
 ## Cleanup
 
-Remove generated outputs and audit databases while preserving the committed
+Remove generated outputs, audit databases and their payload folder while preserving the committed
 10,000-row input fixture:
 
 ```bash
 rm -rf examples/large_scale_test/output/*.csv
 rm -rf examples/large_scale_test/runs/*.db
+rm -rf examples/large_scale_test/runs/payloads
 ```

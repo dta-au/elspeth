@@ -9,8 +9,9 @@ from pathlib import Path
 import pytest
 import yaml
 
+from elspeth.config_loading import load_settings_from_yaml_string
 from elspeth.contracts.hashing import canonical_json
-from elspeth.core.config import ElspethSettings, SourceSettings
+from elspeth.core.config import ElspethSettings, PayloadStoreSettings, SourceSettings
 from elspeth.web.composer.state import CompositionState, NodeSpec, OutputSpec, PipelineMetadata, SourceSpec, queue_node_contract_error
 from elspeth.web.composer.yaml_generator import generate_public_yaml, generate_yaml
 from elspeth.web.composer.yaml_importer import (
@@ -37,6 +38,7 @@ from elspeth.web.composer.yaml_importer import (
     _string_tuple,
     composition_state_from_runtime_yaml,
 )
+from elspeth.web.execution.preflight import resolve_runtime_yaml_paths
 
 _REPO_ROOT = Path(__file__).resolve().parents[4]
 
@@ -1418,7 +1420,7 @@ _SECTION_PROBE_YAML: dict[str, str] = {
     "llm_profiles": "llm_profiles:\n  fast:\n    provider: openrouter\n    model: test\n",
     "max_bound_region_depth": "max_bound_region_depth: 3\n",
     "max_expand_group_width": "max_expand_group_width: 500\n",
-    "payload_store": "payload_store:\n  backend: filesystem\n",
+    "payload_store": "payload_store:\n  retention_days: 30\n",
     "queues": "queues:\n  inbound: {}\n",
     "rate_limit": "rate_limit:\n  default_limiter_wait_seconds: 2.5\n  services:\n    api:\n      limiter_wait_seconds: 1.5\n",
     "replay_from": "replay_from: run-123\n",
@@ -1543,6 +1545,47 @@ def test_every_modelled_section_is_imported_or_refused_by_name(section: str) -> 
 
     with pytest.raises(RuntimeYamlImportError, match=section):
         composition_state_from_runtime_yaml(doc)
+
+
+_FOLDER_OF_THE_FILE = "/srv/folder-named-by-the-file"
+
+
+@pytest.mark.parametrize(
+    "section",
+    [
+        f"payload_store:\n  base_path: {_FOLDER_OF_THE_FILE}\n",
+        f"payload_store:\n  backend: filesystem\n  base_path: {_FOLDER_OF_THE_FILE}\n",
+        "payload_store: {}\n",
+    ],
+)
+def test_the_payload_folder_of_a_file_is_left_out_of_the_import(section: str) -> None:
+    """The deployment supplies the folder, so the file's own reaches neither state, export nor run settings."""
+    imported = composition_state_from_runtime_yaml(_minimal_pipeline_doc() + section)
+    exported = generate_yaml(imported)
+    run_settings = load_settings_from_yaml_string(resolve_runtime_yaml_paths(exported, "/srv/data"), expand_env_vars=False)
+
+    assert imported == composition_state_from_runtime_yaml(_minimal_pipeline_doc())
+    assert _FOLDER_OF_THE_FILE not in json.dumps(imported.to_dict())
+    assert "payload_store" not in yaml.safe_load(exported)
+    assert composition_state_from_runtime_yaml(exported).to_dict() == imported.to_dict()
+    assert run_settings.payload_store == PayloadStoreSettings()
+
+
+@pytest.mark.parametrize(
+    ("section", "named"),
+    [
+        ("payload_store:\n  base_path: payloads\n  retention_days: 30\n", "payload_store keys ['retention_days']"),
+        ("payload_store:\n  shared: true\n  retention_days: 30\n", "payload_store keys ['retention_days', 'shared']"),
+        ("payload_store:\n  base_paht: payloads\n", "payload_store keys ['base_paht']"),
+        ("payload_store:\n  7: payloads\n", "payload_store keys [7]"),
+        ("payload_store:\n", "payload_store is not a mapping"),
+        ("payload_store: payloads\n", "payload_store is not a mapping"),
+        ("payload_store: [base_path]\n", "payload_store is not a mapping"),
+    ],
+)
+def test_a_payload_store_wish_that_the_import_would_lose_is_refused_by_name(section: str, named: str) -> None:
+    with pytest.raises(RuntimeYamlImportError, match=re.escape(named)):
+        composition_state_from_runtime_yaml(_minimal_pipeline_doc() + section)
 
 
 def test_a_newly_modelled_section_is_refused_rather_than_dropped(monkeypatch: pytest.MonkeyPatch) -> None:

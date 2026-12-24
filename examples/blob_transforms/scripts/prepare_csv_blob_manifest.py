@@ -21,7 +21,7 @@ INPUT_DIR = EXAMPLE_DIR / "input"
 def prepare(kind: str, files: tuple[str, ...], cli: str | None) -> None:
     """Hold the inputs until the consumer has acquired its own verified references."""
     stem = "offline" if kind == "csv" else f"{kind}_blob"
-    root = EXAMPLE_DIR / "payloads" / stem
+    root = EXAMPLE_DIR / "runs" / "payloads" / stem
     url = f"sqlite:///{EXAMPLE_DIR / 'runs' / (stem + '_audit.db')}"
     manifest = INPUT_DIR / f"{kind}_blob_manifest.csv"
     fields = ["manifest_index", "source_name", "source_url", "blob_ref"]

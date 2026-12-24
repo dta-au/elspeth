@@ -76,3 +76,6 @@ sinks:
 
 landscape:
   url: sqlite:///examples/explicit_routing/runs/audit.db
+
+payload_store:
+  base_path: examples/explicit_routing/runs/payloads

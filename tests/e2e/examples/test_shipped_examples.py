@@ -947,7 +947,7 @@ class TestShippedExamples:
         (tmp_path / ".venv").symlink_to(repository_root / ".venv")
 
         hosted_state = {
-            copied_example_dir / "payloads" / "hosted-sentinel": b"hosted payload sentinel\n",
+            copied_example_dir / "runs" / "payloads" / "hosted" / "sentinel": b"hosted payload sentinel\n",
             copied_example_dir / "runs" / "audit.db": b"hosted audit sentinel\n",
             copied_example_dir / "output" / "tutorial_html_blobs.jsonl": b'{"blob_ref":"hosted-sentinel"}\n',
         }
@@ -998,7 +998,7 @@ class TestShippedExamples:
         for stem in (*fixtures, "inline_csv", "inline_json"):
             url = f"sqlite:///{copied_example_dir / 'runs' / (stem + '_audit.db')}"
             with LandscapeDB.from_url(url, create_tables=False, read_only=True) as db, db.engine.connect() as conn:
-                binding = require_ready_payload_root(db, copied_example_dir / "payloads" / stem)
+                binding = require_ready_payload_root(db, copied_example_dir / "runs" / "payloads" / stem)
                 run_id, status = conn.execute(select(runs_table.c.run_id, runs_table.c.status)).one()
                 assert status == RunStatus.COMPLETED.value
                 states = Counter(conn.scalars(select(payload_holders_table.c.state)))
@@ -1040,9 +1040,9 @@ class TestShippedExamples:
 
     def test_blob_transform_refuses_unregistered_payloads(self, example_pipeline_dir: Path, tmp_path: Path) -> None:
         copied = tmp_path / "examples" / "blob_transforms"
-        shutil.copytree(example_pipeline_dir / "blob_transforms", copied, ignore=shutil.ignore_patterns("payloads", "runs", "output"))
+        shutil.copytree(example_pipeline_dir / "blob_transforms", copied, ignore=shutil.ignore_patterns("runs", "output"))
         (tmp_path / ".venv").symlink_to(example_pipeline_dir.parent / ".venv")
-        sentinel = copied / "payloads" / "offline" / "existing"
+        sentinel = copied / "runs" / "payloads" / "offline" / "existing"
         sentinel.parent.mkdir(parents=True, mode=0o700)
         sentinel.write_bytes(b"existing input")
         result = subprocess.run(
@@ -1075,14 +1075,15 @@ class TestShippedExamples:
         copied_example_dir = tmp_path / "examples" / "blob_transforms"
         shutil.copytree(source_example_dir, copied_example_dir)
 
-        payload_dir = copied_example_dir / "payloads"
+        payload_dir = copied_example_dir / "runs" / "payloads"
+        payload_dir.mkdir(exist_ok=True)
         payload_dir.chmod(0o775)
         hosted = payload_dir / "hosted"
         hosted.mkdir(exist_ok=True)
         hosted.chmod(0o775)
         fake_cli = tmp_path / "verify-hosted-payload-mode"
         fake_cli.write_text(
-            '#!/usr/bin/env bash\ntest "$(stat -c %a examples/blob_transforms/payloads/hosted)" = "700"\n',
+            '#!/usr/bin/env bash\ntest "$(stat -c %a examples/blob_transforms/runs/payloads/hosted)" = "700"\n',
             encoding="utf-8",
         )
         fake_cli.chmod(0o755)

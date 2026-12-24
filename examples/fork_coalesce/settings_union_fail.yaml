@@ -110,3 +110,6 @@ sinks:
 
 landscape:
   url: sqlite:///examples/fork_coalesce/runs/union_fail.db
+
+payload_store:
+  base_path: examples/fork_coalesce/runs/payloads/union_fail

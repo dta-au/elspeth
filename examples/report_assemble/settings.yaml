@@ -35,3 +35,5 @@ sinks:
         mode: observed
 landscape:
   url: sqlite:///examples/report_assemble/runs/audit.db
+payload_store:
+  base_path: examples/report_assemble/runs/payloads

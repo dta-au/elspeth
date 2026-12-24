@@ -64,3 +64,5 @@ sinks:
         mode: observed
 landscape:
   url: sqlite:///examples/azure_blob_sentiment/runs/audit_pooled.db
+payload_store:
+  base_path: examples/azure_blob_sentiment/runs/payloads/audit_pooled

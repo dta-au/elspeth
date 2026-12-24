@@ -44,3 +44,5 @@ sinks:
       format: jsonl
 landscape:
   url: sqlite:///examples/statistical_batch_plugins/runs/data_quality_report.db
+payload_store:
+  base_path: examples/statistical_batch_plugins/runs/payloads/data_quality_report

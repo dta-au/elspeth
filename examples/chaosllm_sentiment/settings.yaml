@@ -58,6 +58,8 @@ sinks:
       format: jsonl
 landscape:
   url: sqlite:///examples/chaosllm_sentiment/runs/audit.db
+payload_store:
+  base_path: examples/chaosllm_sentiment/runs/payloads
 retry:
   max_attempts: 5
   initial_delay_seconds: 0.5

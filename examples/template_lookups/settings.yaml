@@ -1,5 +1,7 @@
 landscape:
   url: sqlite:///examples/template_lookups/runs/audit.db
+payload_store:
+  base_path: examples/template_lookups/runs/payloads
 sources:
   primary:
     plugin: csv

@@ -95,6 +95,17 @@ _INTENTIONALLY_DROPPED_SECTIONS: dict[str, str] = {
     "landscape": "the audit URL comes from the deployment at execution time (yaml_generator.py:392, security fix S1)",
 }
 
+# ``payload_store`` is dropped only while it holds nothing but these keys, by the
+# same decision as ``landscape``: the deployment supplies both at execution time
+# (``WebSettings.get_payload_store_path``, read by ``ExecutionServiceImpl`` when a
+# run starts), so a file's folder must never reach the server. A payload folder
+# belongs to one audit database, so each of the 105 shipped example configs names
+# its own; refusing the section would make all of them unimportable, including
+# the 66 that import without it. Any other key, such as ``retention_days`` or
+# ``shared``, states a wish that the drop would lose, so the import is refused
+# and names it.
+_DEPLOYMENT_PAYLOAD_STORE_KEYS = frozenset({"backend", "base_path"})
+
 # Top-level sections the composer cannot import, including runtime-modelled
 # sections plus the explicitly invalid singular source and metadata surfaces.
 # ``CompositionState`` carries sources, nodes, edges and outputs and has no
@@ -122,7 +133,6 @@ _DECLINED_SECTION_REASONS: dict[str, str] = {
     "metadata": "runtime pipeline YAML cannot represent Composer metadata on export",
     "max_bound_region_depth": "run-execution settings are not part of a composition",
     "max_expand_group_width": "run-execution settings are not part of a composition",
-    "payload_store": "payload storage is deployment configuration",
     "rate_limit": "run-execution settings are not part of a composition",
     "replay_from": "replay selection is a run invocation concern",
     "retry": "run-execution settings are not part of a composition",
@@ -139,7 +149,8 @@ _DECLINED_SECTION_REASONS: dict[str, str] = {
     suppresses=("R1", "R5"),
     invariant=(
         "raises RuntimeYamlImportError naming every top-level key the composer neither imports nor "
-        "intentionally drops; a section is never dropped silently"
+        "intentionally drops, and every payload_store key the deployment does not supply; "
+        "a section is never dropped silently"
     ),
     test_ref="tests/unit/web/composer/test_yaml_importer.py::test_reject_unimportable_sections_refuses_a_declined_section_by_name",
     test_fingerprint="4da1ef30fbf924dacfe63db077385076afcef93cca41512cb1b555d88026ab0d",
@@ -157,7 +168,7 @@ def _reject_unimportable_sections(doc: Mapping[Any, object]) -> None:
     """
     from elspeth.core.config import ElspethSettings
 
-    keys = tuple(doc)
+    keys = tuple(key for key in doc if key != "payload_store")  # Classified by its own keys below.
     non_string = sorted(f"{key!r} ({type(key).__name__})" for key in keys if not isinstance(key, str))
     string_keys = tuple(key for key in keys if isinstance(key, str))
     modelled = frozenset(ElspethSettings.model_fields)
@@ -189,6 +200,14 @@ def _reject_unimportable_sections(doc: Mapping[Any, object]) -> None:
             f"{section} ({_DECLINED_SECTION_REASONS.get(section, 'not supported by the composer')})" for section in declined
         )
         parts.append(f"unsupported sections [{details}]")
+    if "payload_store" in doc:
+        payload_store = doc["payload_store"]
+        if not isinstance(payload_store, Mapping):
+            parts.append("payload_store is not a mapping")
+        else:
+            lost = ", ".join(sorted(repr(key) for key in payload_store if key not in _DEPLOYMENT_PAYLOAD_STORE_KEYS))
+            if lost:
+                parts.append(f"payload_store keys [{lost}] (only backend and base_path, which the deployment supplies, can be left out)")
     parts.extend(conflicts)
     if not parts:
         return

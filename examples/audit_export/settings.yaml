@@ -73,3 +73,5 @@ landscape:
       policy_version: audit-store-policy-v1
       retention_days: 365
       durability: fsync
+payload_store:
+  base_path: examples/audit_export/runs/payloads

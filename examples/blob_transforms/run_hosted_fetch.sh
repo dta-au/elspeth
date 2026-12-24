@@ -11,8 +11,8 @@ cd "$PROJECT_ROOT"
 
 # The payload store rejects group/world-writable roots. Hosts commonly use a
 # collaborative umask such as 0002, so make the example safe before startup.
-mkdir -p "$EXAMPLE_DIR/output" "$EXAMPLE_DIR/payloads/hosted" "$EXAMPLE_DIR/runs"
-chmod 700 "$EXAMPLE_DIR/payloads" "$EXAMPLE_DIR/payloads/hosted"
+mkdir -p "$EXAMPLE_DIR/output" "$EXAMPLE_DIR/runs/payloads/hosted"
+chmod 700 "$EXAMPLE_DIR/runs/payloads" "$EXAMPLE_DIR/runs/payloads/hosted"
 
 echo "Fetching hosted tutorial HTML into the payload store..."
 "$ELSPETH_BIN" run --settings examples/blob_transforms/settings_fetch_tutorial_html.yaml --execute

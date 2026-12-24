@@ -337,3 +337,5 @@ sinks:
         mode: observed
 landscape:
   url: sqlite:///examples/openrouter_multi_query_assessment/runs/overflow_audit.db
+payload_store:
+  base_path: examples/openrouter_multi_query_assessment/runs/payloads/overflow_audit

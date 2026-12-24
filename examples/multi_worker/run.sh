@@ -90,6 +90,7 @@ trap 'exit 143' TERM
 
 # Clean previous run artifacts
 rm -f examples/multi_worker/runs/audit.db examples/multi_worker/runs/audit.db-wal examples/multi_worker/runs/audit.db-shm
+rm -rf examples/multi_worker/runs/payloads  # belongs to the database
 rm -f examples/multi_worker/output/results.json examples/multi_worker/output/quarantined.json
 mkdir -p examples/multi_worker/runs examples/multi_worker/output
 BARRIER_DIR="$(mktemp -d "$PROJECT_ROOT/examples/multi_worker/runs/start-barrier.XXXXXX")"
