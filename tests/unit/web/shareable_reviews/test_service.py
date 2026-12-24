@@ -50,6 +50,7 @@ from elspeth.contracts.payload_store import PayloadNotFoundError
 from elspeth.contracts.session_operation import SessionOperationContext, SessionOperationKind
 from elspeth.core.canonical import canonical_json
 from elspeth.core.landscape.database import LandscapeDB
+from elspeth.core.landscape.database_clock import read_landscape_decision_time
 from elspeth.core.landscape.schema import payload_grants_table, payload_pins_table
 from elspeth.core.payload_ledger.provisioning import provision_payload_root, provision_share_root
 from elspeth.web.audit_readiness.models import AuditReadinessSnapshot, ReadinessRow
@@ -3654,7 +3655,9 @@ async def test_exact_grant_is_active_before_signing_and_readers_require_it(
         with payload_store.db.read_only_connection() as conn:
             pin = conn.execute(select(payload_pins_table)).one()
             assert pin.pin_id == held.pin_id and pin.released_at is None
-            assert timedelta(0) < pin.expires_at - pin.issued_at <= timedelta(minutes=5)
+            # Each use starts the five minutes again, so they count from the present time and not from the issue.
+            assert pin.issued_at < pin.expires_at
+            assert pin.expires_at.replace(tzinfo=UTC) <= read_landscape_decision_time(conn) + timedelta(minutes=5)
     with payload_store.db.read_only_connection() as conn:
         assert conn.execute(select(payload_pins_table.c.released_at)).scalar_one() is not None
     service.grants.close(grant)

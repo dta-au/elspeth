@@ -3296,6 +3296,12 @@ class TestDelegationSignatureAlignment:
             ExecutionRepository.member_keys_for_group,
             id="member_keys_for_group",
         ),
+        pytest.param(
+            "superseded_call_ids",
+            lambda execution: execution.superseded_call_ids,
+            ExecutionRepository.superseded_call_ids,
+            id="superseded_call_ids",
+        ),
     )
 
     def test_delegation_table_covers_every_public_repository_method(self) -> None:

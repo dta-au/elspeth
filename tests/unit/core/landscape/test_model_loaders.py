@@ -878,6 +878,7 @@ class TestNodeStateLoader:
             "node_id": "node-1",
             "step_index": 0,
             "attempt": 1,
+            "claim_first_attempt": 0,
             "status": "open",
             "sink_effect_id": None,
             "input_hash": "in123",
@@ -938,6 +939,7 @@ class TestNodeStateLoader:
         assert result.status == NodeStateStatus.OPEN
         assert result.state_id == "state-1"
         assert result.token_id == "tok-1"
+        assert (result.attempt, result.claim_first_attempt) == (1, 0)
         assert result.input_hash == "in123"
 
     def test_open_with_context_before(self) -> None:

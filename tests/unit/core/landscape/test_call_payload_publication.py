@@ -162,10 +162,12 @@ def _observe_reads(monkeypatch: pytest.MonkeyPatch) -> list[str]:
     held = LedgerStore.read_held
     reads: list[str] = []
 
-    def read(store: LedgerStore, sealed: SealedAttempt, key: str, *, max_bytes: int | None = None) -> bytes | None:
+    def read(
+        store: LedgerStore, sealed: SealedAttempt, key: str, *, max_bytes: int | None = None, checked_later: bool = False
+    ) -> bytes | None:
         require_no_active_transaction(store.db.engine)
         reads.append(key)
-        return held(store, sealed, key, max_bytes=max_bytes)
+        return held(store, sealed, key, max_bytes=max_bytes, checked_later=checked_later)
 
     monkeypatch.setattr(LedgerStore, "read_held", read)
     return reads

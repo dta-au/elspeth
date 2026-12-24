@@ -74,29 +74,24 @@ class _Stop:
     nodes: tuple[str, ...]
     # The step after which a follower stops: its class, its name and the method itself.
     patched: tuple[type, str, Callable[..., Any]]
-    left: str
 
 
 STOPS: Mapping[str, _Stop] = {
     "expansion-committed": _Stop(
-        _EXPANDING, frozenset(), ("split",), (RowTokenRepository, "expand_token", RowTokenRepository.expand_token), "owed"
+        _EXPANDING, frozenset(), ("split",), (RowTokenRepository, "expand_token", RowTokenRepository.expand_token)
     ),
-    "fork-committed": _Stop(
-        _FOUR_LEAVES, frozenset(), ("outer_fork",), (RowTokenRepository, "fork_token", RowTokenRepository.fork_token), "owed"
-    ),
+    "fork-committed": _Stop(_FOUR_LEAVES, frozenset(), ("outer_fork",), (RowTokenRepository, "fork_token", RowTokenRepository.fork_token)),
     "loss-staged": _Stop(
         _FOUR_ROUTED_LEAVES,
         _ALL_LOST,
         ("mark_x1", "mark_x2", "mark_y1", "mark_y2"),
         (RowProcessor, "_settle_member_losses", RowProcessor._settle_member_losses),
-        "owed",
     ),
     "row-finished": _Stop(
         _LINEAR,
         frozenset({"'x1'"}),
         ("mark_first",),
         (RowProcessor, "_process_single_token", RowProcessor._process_single_token),
-        "finished",
     ),
 }
 # (rows, pieces of each expanded row, whether the bind budget is lowered so that the rows exceed it)
@@ -211,7 +206,8 @@ def scenario_many_followers_stop_on_an_error(
                 raised = exc
         assert len(followers) == offered, raised
         [run_id] = run_ids
-        assert (raised is not None) == (leader_stops or stop.left == "owed"), raised
+        # A leader that goes on takes back what its workers left and finishes the run itself.
+        assert (raised is not None) == leader_stops, raised
         if raised is not None:
             run.db.close()
             run = _build(root, SinkEffectExecutionPurpose.RESUME, pipeline=stop.pipeline, db_url=db_url)
