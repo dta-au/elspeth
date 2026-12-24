@@ -49,7 +49,6 @@ from typing import Any
 import pytest
 
 from elspeth.web import credential_scan
-from elspeth.web.composer.protocol import ToolArgumentError
 from elspeth.web.composer.state import NodeSpec, queue_node_contract_error
 from elspeth.web.composer.tools.transforms import _UpsertNodeArgumentsModel
 from tests.unit.web.composer.test_tools import (
@@ -155,17 +154,15 @@ class TestBranchesSurviveTheUpsertAsNamedBranches:
         )
         assert dict(node.branches) == _BRANCH_MAP
 
-    def test_public_dispatch_refuses_a_carrier_that_is_not_a_json_object(self) -> None:
-        """Every dispatch holds arguments to the declared schema, which admits only a JSON object here."""
-        with pytest.raises(ToolArgumentError) as caught:
-            execute_tool("upsert_node", _coalesce_arguments(MappingProxyType(dict(_BRANCH_MAP))), _empty_state(), _mock_catalog())
-
-        assert caught.value.code == "schema_validation"
-        assert [violation.loc for violation in caught.value.schema_violations] == [("branches",)]
-
-    def test_public_dispatch_counts_a_dict_subclass_as_a_scan_skip_and_stores_owned_branches(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        # The credential scan cannot traverse a dict subclass: a counted skip (best effort), not a
-        # refusal. Normalisation then stores the branches as an owned read-only mapping.
+    @pytest.mark.parametrize(
+        "carrier",
+        [
+            pytest.param(MappingProxyType(dict(_BRANCH_MAP)), id="mappingproxy"),
+            pytest.param(_PlainDictSubclass(_BRANCH_MAP), id="dict-subclass"),
+        ],
+    )
+    def test_public_dispatch_checks_any_mapping_carrier_as_a_plain_json_object(self, carrier: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+        """The received-argument record hands every check a plain JSON object, so no carrier is refused or skipped for its type."""
         skips: list[dict[str, str]] = []
 
         class _Recorder:
@@ -174,9 +171,9 @@ class TestBranchesSurviveTheUpsertAsNamedBranches:
 
         monkeypatch.setattr(credential_scan, "_CREDENTIAL_SCAN_SKIPPED_COUNTER", _Recorder())
 
-        result = execute_tool("upsert_node", _coalesce_arguments(_PlainDictSubclass(_BRANCH_MAP)), _empty_state(), _mock_catalog())
+        result = execute_tool("upsert_node", _coalesce_arguments(carrier), _empty_state(), _mock_catalog())
 
-        assert skips == [{"surface": "composer_tool_arguments", "reason": "unsupported_value"}]
+        assert skips == []
         assert result.success is True
         node = next(candidate for candidate in result.updated_state.nodes if candidate.id == "joined")
         assert type(node.branches) is MappingProxyType
