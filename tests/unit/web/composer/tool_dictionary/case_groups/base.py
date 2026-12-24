@@ -5,9 +5,17 @@ from __future__ import annotations
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 
-PYTHON = ("direct.default", "direct.schema-raising", "direct.schema-returning", "discovery")
+DIRECT = ("direct.default", "direct.schema-raising", "direct.schema-returning", "direct.audited")
+PYTHON = (*DIRECT, "discovery")
 WEB = ("web.none", "web.openai_strict")
 PLANNER = ("planner.none", "planner.openai_strict")
+STRICT = ("web.openai_strict", "planner.openai_strict")
+# The paths where a model reads the tool's own schema. Null is there a value like any other.
+PLAIN = (*DIRECT, "web.none", "mcp")
+# The same call while the user approves each edit first. The draft stays as it is.
+STAGED = ("staged.none", "staged.openai_strict")
+# Every path that calls a write. The discovery executor and the planner refuse one.
+CALLS = (*DIRECT, *WEB, "mcp")
 COMMON = (*PYTHON, *WEB, "mcp")
 FULL = (*PYTHON, *WEB, *PLANNER, "mcp")
 

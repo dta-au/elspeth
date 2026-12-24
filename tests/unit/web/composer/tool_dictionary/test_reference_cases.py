@@ -8,9 +8,10 @@ import pytest
 
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.web.composer.tool_dictionary.checker import RegistrarSnapshot
-from elspeth.web.composer.tool_dictionary.eligibility import AdmissionMode
+from elspeth.web.composer.tool_dictionary.eligibility import AdmissionMode, Carrier
 from elspeth.web.composer.tool_dictionary.owners import ToolId
 from elspeth.web.composer.tools._common import ToolResult
+from tests.unit.web.composer.tool_dictionary.metadata_cases import EDITS, REFUSALS
 from tests.unit.web.composer.tool_dictionary.observations import assert_observed, case_bytes
 from tests.unit.web.composer.tool_dictionary.reference_cases import assert_direct_meaning, run_direct_case
 from tests.unit.web.composer.tool_dictionary.snapshot import snapshot_live_registrars
@@ -24,13 +25,14 @@ def live() -> RegistrarSnapshot:
 @pytest.mark.parametrize(
     ("name", "case"),
     (
-        ("set_metadata", "rename"),
-        ("set_metadata", "extra"),
+        *(("set_metadata", case) for case in (*EDITS, *REFUSALS)),
         ("inspect_prompt_targets", "multipart"),
         ("inspect_prompt_targets", "missing"),
         ("inspect_prompt_targets", "extra"),
         ("get_expression_grammar", "read"),
         ("get_expression_grammar", "extra"),
+        ("get_expression_grammar", "array"),
+        ("get_expression_grammar", "repeat"),
     ),
 )
 def test_direct_reference_meaning_and_repeatable_capture(live: RegistrarSnapshot, name: str, case: str) -> None:
@@ -40,14 +42,37 @@ def test_direct_reference_meaning_and_repeatable_capture(live: RegistrarSnapshot
         AdmissionMode.DEFAULT,
         AdmissionMode.SCHEMA_RAISING,
         AdmissionMode.SCHEMA_RETURNING,
+        AdmissionMode.ADAPTER,
     )
+    assert [run.surface.carrier for run in first] == [Carrier.DIRECT] * 3 + [Carrier.AUDITED]
     for run in first:
         assert_direct_meaning(run)
     observations = tuple(run.observation() for run in first)
-    assert tuple(item.ref.variant_id for item in observations) == ("direct.default", "direct.schema-raising", "direct.schema-returning")
+    assert tuple(item.ref.variant_id for item in observations) == (
+        "direct.default",
+        "direct.schema-raising",
+        "direct.schema-returning",
+        "direct.audited",
+    )
     baseline = case_bytes(tool, case, "test", observations)
     repeated = run_direct_case(live, tool, case)
     assert_observed(baseline, tool, case, "test", tuple(run.observation() for run in repeated))
+
+
+def test_audited_direct_call_records_its_own_arguments_and_outcome(live: RegistrarSnapshot) -> None:
+    tool = ToolId("get_expression_grammar")
+    read, refused = (run_direct_case(live, tool, case)[-1] for case in ("read", "extra"))
+    for run, other in ((read, refused), (refused, read)):
+        assert_direct_meaning(run)
+        assert run.invocation is not None and other.invocation is not None
+        for changed in (
+            replace(run, invocation=None),
+            replace(run, invocation=other.invocation),
+            replace(run, invocation=replace(run.invocation, cache_hit=True)),
+            replace(run, invocation=replace(run.invocation, tool_call_id="another-call")),
+        ):
+            with pytest.raises(AssertionError):
+                assert_direct_meaning(changed)
 
 
 def test_g10_changed_captured_bytes_fail_independently_of_meaning(live: RegistrarSnapshot) -> None:

@@ -12,7 +12,7 @@ from scripts.cicd.composer_teaching import teaching_blocks
 from elspeth.contracts.composer_state import CompositionStatePayload
 from elspeth.contracts.declaration_contracts import resolve_payload_schema_key_sets
 from elspeth.contracts.freeze import deep_thaw
-from elspeth.web.composer.discovery_response import AdmittedDiscoveryPayload
+from elspeth.web.composer.discovery_response import BOUNDED_READS_WITHOUT_VALIDATION, AdmittedDiscoveryPayload
 from elspeth.web.composer.pipeline_planner import _tool_information_keys, planner_tool_definitions
 from elspeth.web.composer.prompts import build_system_prompt
 from elspeth.web.composer.provider_gateway import composer_loop_tool_definitions
@@ -21,6 +21,7 @@ from elspeth.web.composer.tool_batch import _ProposalPayload
 from elspeth.web.composer.tool_dictionary import owners
 from elspeth.web.composer.tool_dictionary.checker import RegistrarSnapshot
 from elspeth.web.composer.tool_dictionary.eligibility import (
+    AdmissionMode,
     Carrier,
     EntryPath,
     Lifecycle,
@@ -29,14 +30,15 @@ from elspeth.web.composer.tool_dictionary.eligibility import (
     SurfaceKey,
     eligibility_for,
 )
-from elspeth.web.composer.tool_dictionary.floor import ResultLeaf, SurfaceFacts
+from elspeth.web.composer.tool_dictionary.floor import CarriedEnvelope, Presence, ResultLeaf, SurfaceFacts
 from elspeth.web.composer.tool_dictionary.records import InventoryRecord, SchemaDocument
 from elspeth.web.composer.tools._common import ToolResultPayload
-from elspeth.web.composer.tools._registry import _DECLARATIONS_BY_NAME
+from elspeth.web.composer.tools._dispatch import _ALL_MUTATION_TOOL_NAMES
+from elspeth.web.composer.tools._registry import _DECLARATIONS_BY_NAME, should_augment_with_plugin_schemas
 from elspeth.web.composer.tools.declarations import ToolDeclaration, ToolKind
 from elspeth.web.composer.tools.discovery import is_cacheable_discovery_tool
 from elspeth.web.composer.tools.generation import EXPRESSION_GRAMMAR_RESPONSE_CONTRACT, ExpressionGrammarResponse, get_expression_grammar
-from elspeth.web.composer.tools.graph_mutation_responses import SET_METADATA_RESPONSE
+from elspeth.web.composer.tools.mutation_responses import MutationResponseContract
 from elspeth.web.composer.tools.prompt_target_responses import PROMPT_TARGETS_RESPONSE_CONTRACT, PromptTargetsResponse
 from elspeth.web.composer.tools.wire_projection import _WIRE_TOOL_DEFS, StripNull
 from elspeth.web.sessions.schemas import CompositionProposalResponse
@@ -82,39 +84,144 @@ def _properties(schema: dict[str, Any]) -> Iterator[tuple[_Path, dict[str, Any]]
     yield from walk(schema, (), frozenset())
 
 
-def _response_paths(tool: ToolDeclaration) -> tuple[_Path, ...]:
+def _presence(schema: dict[str, Any]) -> dict[_Path, Presence]:
+    """Classify each position of a parsed response. A null counts as absent, and so does a key that one variant omits."""
+
+    def nullable(node: dict[str, Any], active: frozenset[str]) -> bool:
+        if "$ref" in node:
+            ref = node["$ref"]
+            return ref not in active and nullable(schema["$defs"][ref.removeprefix("#/$defs/")], active | {ref})
+        branches = [branch for keyword in ("anyOf", "oneOf") if keyword in node for branch in node[keyword]]
+        # A schema that names no type at all accepts null as well.
+        unconstrained = not branches and not node.keys() & {"type", "enum", "const", "allOf"}
+        return unconstrained or node.get("type") == "null" or any(nullable(branch, active) for branch in branches)
+
+    def walk(node: dict[str, Any], active: frozenset[str]) -> dict[_Path, Presence]:
+        found: dict[_Path, Presence] = {}
+        if "$ref" in node:
+            ref = node["$ref"]
+            if not ref.startswith("#/$defs/") or ref in active:
+                raise ValueError(f"unsupported response schema: {ref}")
+            found.update(walk(schema["$defs"][ref.removeprefix("#/$defs/")], active | {ref}))
+        for key, child in node.get("properties", {}).items():
+            if key not in node.get("required", ()) and ("default" not in child or child["default"] is not None):
+                # A default of null reads as absent whether the answer writes it or leaves it out. Any other default
+                # would depend on the writer, and the schema alone could not say whether the position can be absent.
+                raise ValueError(f"unsupported response default: {key}")
+            always = key in node.get("required", ()) and not nullable(child, frozenset())
+            found[(key,)] = Presence.ALWAYS if always else Presence.OPTIONAL
+            found.update({(key, *path): presence for path, presence in walk(child, active).items()})
+        for members in (node.get("items"), node.get("additionalProperties")):
+            if isinstance(members, dict):
+                found.update({("*", *path): presence for path, presence in walk(members, active).items()})
+        for keyword in ("anyOf", "oneOf"):
+            if keyword in node:
+                found.update(_either([walk(branch, active) for branch in node[keyword] if branch.get("type") != "null"]))
+        if "allOf" in node:
+            raise ValueError("unsupported response schema: allOf")
+        return found
+
+    return walk(schema, frozenset())
+
+
+def _either(variants: list[dict[_Path, Presence]]) -> dict[_Path, Presence]:
+    """Join variants. A position is certain only if every variant that has the object around it is certain of it."""
+    joined: dict[_Path, Presence] = {}
+    for path in dict.fromkeys(path for variant in variants for path in variant):
+        parent = path[:-1]
+        while parent and parent[-1] == "*":
+            parent = parent[:-1]
+        around = [variant for variant in variants if not parent or parent in variant]
+        certain = all(variant.get(path) is Presence.ALWAYS for variant in around)
+        joined[path] = Presence.ALWAYS if certain else Presence.OPTIONAL
+    return joined
+
+
+def _data_leaves(tool: ToolDeclaration) -> dict[_Path, Presence]:
+    """The tool's own positions below ``data``, and ``data`` itself."""
     contract = tool.response_contract
-    if tool.name == "set_metadata" and contract is SET_METADATA_RESPONSE:
-        models = (*SET_METADATA_RESPONSE.success, *SET_METADATA_RESPONSE.failure)
-        paths = tuple(path for model in models for path, _ in _properties(model.model_json_schema(mode="serialization")))
+    if isinstance(contract, MutationResponseContract):
+        success = _either([_presence(model.model_json_schema()) for model in contract.success])
+        failure = _either([_presence(model.model_json_schema()) for model in contract.failure])
+        # Success decides what a write always sends. A refusal adds its own keys, which a success does not have.
+        extra = {path: presence if len(path) > 1 else Presence.OPTIONAL for path, presence in failure.items() if path not in success}
+        root = Presence.ALWAYS if contract.success and not contract.optional else Presence.OPTIONAL
+        if not contract.success and not contract.failure:
+            root = Presence.NEVER
+        own = {**success, **extra}
     elif tool.name == "inspect_prompt_targets" and contract is PROMPT_TARGETS_RESPONSE_CONTRACT:
-        paths = tuple(path for path, _ in _properties(PromptTargetsResponse.model_json_schema(mode="serialization")))
+        own, root = _presence(PromptTargetsResponse.model_json_schema()), Presence.ALWAYS
     elif tool.name == "get_expression_grammar" and contract is EXPRESSION_GRAMMAR_RESPONSE_CONTRACT:
-        paths = tuple((field.name,) for field in fields(ExpressionGrammarResponse))
+        own, root = {(field.name,): Presence.ALWAYS for field in fields(ExpressionGrammarResponse)}, Presence.ALWAYS
     else:
         raise ValueError(f"{tool.name}: no qualified response owner")
-    if not paths:
-        raise ValueError(f"{tool.name}: empty response contract")
-    return tuple(dict.fromkeys(("data", *path) for path in paths))
+    return {("data",): root, **{("data", *path): presence for path, presence in own.items()}}
 
 
-def _result_leaves(surface: SurfaceKey, data: tuple[_Path, ...], *, discovery: bool) -> tuple[ResultLeaf, ...]:
+def _record_leaves(schema: type) -> dict[_Path, Presence]:
+    required, optional = resolve_payload_schema_key_sets(schema)
+    return {(key,): Presence.ALWAYS if key in required else Presence.OPTIONAL for key in sorted(required | optional)}
+
+
+def _envelope_leaves(tool: ToolDeclaration, schema: type, lifecycle: Lifecycle, *, wire: bool) -> dict[_Path, Presence]:
+    """The top-level envelope keys. NEVER comes only from the code that decides the key by the tool's name.
+
+    A key that no handler of a tool sets or fills, but that nothing forbids, keeps its PRESENT cell. Only a reviewed
+    claim that says why can then meet that cell.
+    """
+    leaves = {path: presence for path, presence in _record_leaves(schema).items() if path != ("data",)}
+    if tool.name not in _ALL_MUTATION_TOOL_NAMES:
+        leaves[("validation_guidance",)] = Presence.NEVER
+    else:
+        # The dispatcher gives every successful write the validation from before it, and a refused one none. A staged
+        # write changed nothing yet, and both of its successful answers leave the earlier validation out.
+        leaves[("validation_delta",)] = Presence.NEVER if lifecycle is Lifecycle.STAGE else Presence.ALWAYS
+    if not should_augment_with_plugin_schemas(tool.name):
+        leaves[("plugin_schemas",)] = Presence.NEVER
+    if wire and schema is AdmittedDiscoveryPayload:
+        omitted = tool.name in BOUNDED_READS_WITHOUT_VALIDATION
+        leaves[("validation",)] = Presence.OPTIONAL if omitted else Presence.ALWAYS
+    return leaves
+
+
+def _nested(schema: type, prefix: _Path = ()) -> tuple[_Path, ...]:
+    return tuple(path for path in _payload_paths(schema, prefix) if len(path) > 1 and path[0] != "data")
+
+
+def _nested_on_wire(schema: type) -> tuple[_Path, ...]:
+    """A caller receives each hint as one sentence. The tools that the hint requires stay on the server."""
+    return (*(path for path in _nested(schema) if path[0] != "post_call_hints"), ("post_call_hints", "*"))
+
+
+def _result_leaves(
+    surface: SurfaceKey, tool: ToolDeclaration, data: dict[_Path, Presence]
+) -> tuple[tuple[ResultLeaf, ...], tuple[CarriedEnvelope, ...]]:
     path = surface.member.path
     if surface.lifecycle is Lifecycle.STAGE:
-        # The candidate receipt is not the result returned to the provider while approval is pending.
-        data = tuple(_payload_paths(_ProposalPayload, ("data",)))
-    result = (*_payload_paths(ToolResultPayload), *data)
-    leaves = [ResultLeaf("result", key) for key in result]
+        # A change is answered with its proposal. A write that changes nothing makes no proposal and keeps its own answer.
+        proposal = {("data", *key): presence for key, presence in _record_leaves(_ProposalPayload).items()}
+        own: dict[_Path, Presence] = {key: presence for key, presence in data.items() if presence is not Presence.NEVER}
+        data = _either([{("data",): Presence.ALWAYS, **proposal}, own])
+    elif surface.admission is AdmissionMode.SCHEMA_RETURNING and data[("data",)] is Presence.NEVER:
+        # This mode answers refused arguments with a result whose data names the error.
+        data = {**data, ("data",): Presence.OPTIONAL}
+    result = {**_envelope_leaves(tool, ToolResultPayload, surface.lifecycle, wire=False), **data}
+    projections: dict[str, dict[_Path, Presence]] = {"result": result}
+    carried = [CarriedEnvelope("result", _nested(ToolResultPayload))]
     if path in (EntryPath.WEB, EntryPath.PLANNER):
-        envelope = AdmittedDiscoveryPayload if discovery else ToolResultPayload
-        leaves.extend(ResultLeaf(path.value, key) for key in (*_payload_paths(envelope), *data))
+        envelope = AdmittedDiscoveryPayload if tool.kind is ToolKind.DISCOVERY else ToolResultPayload
+        projections[path.value] = {**_envelope_leaves(tool, envelope, surface.lifecycle, wire=True), **data}
+        carried.append(CarriedEnvelope(path.value, _nested_on_wire(envelope)))
     elif path is EntryPath.MCP:
         # _dispatch_tool adds state. The SDK adds a text block and independent operation flag.
-        leaves.extend(ResultLeaf("mcp", key) for key in (*result, ("state",), *_payload_paths(CompositionStatePayload, ("state",))))
-        leaves.extend(ResultLeaf("mcp", key) for key in (("isError",), ("content", "*", "type"), ("content", "*", "text")))
+        transport: tuple[_Path, ...] = (("state",), ("isError",), ("content", "*", "type"), ("content", "*", "text"))
+        projections["mcp"] = {**result, **dict.fromkeys(transport, Presence.ALWAYS)}
+        carried.append(CarriedEnvelope("mcp", (*_nested_on_wire(ToolResultPayload), *_payload_paths(CompositionStatePayload, ("state",)))))
     elif path is EntryPath.APPROVAL_REPLAY:
-        leaves.extend(ResultLeaf("approval", (key,)) for key in CompositionProposalResponse.model_fields)
-    return tuple(leaves)
+        response = _presence(CompositionProposalResponse.model_json_schema())
+        projections["approval"] = {key: presence for key, presence in response.items() if len(key) == 1}
+    leaves = tuple(ResultLeaf(name, key, presence) for name, found in projections.items() for key, presence in found.items())
+    return leaves, tuple(carried)
 
 
 def _all_optional(schema: dict[str, Any], layer: str) -> Iterator[str]:
@@ -126,7 +233,7 @@ def _all_optional(schema: dict[str, Any], layer: str) -> Iterator[str]:
 
 
 def surface_facts(snapshot: RegistrarSnapshot, record: InventoryRecord) -> tuple[SurfaceFacts, ...]:
-    """Resolve all executable rows of one qualified reference. Claims cannot supply any facts."""
+    """Resolve all executable rows of one qualified tool. Claims cannot supply any facts."""
     name = record.tool.value
     origins = snapshot.origins()
     if name not in _DECLARATIONS_BY_NAME or name not in origins:
@@ -141,7 +248,7 @@ def surface_facts(snapshot: RegistrarSnapshot, record: InventoryRecord) -> tuple
         or record.members != eligibility.members
     ):
         raise ValueError(f"{name}: contradictory inventory record")
-    data = _response_paths(tool)
+    data = _data_leaves(tool)
     semantic = deep_thaw(tool.json_schema)
     model = tool.binding.model.model_json_schema()
     owner = snapshot.owner_refs[0]
@@ -152,7 +259,8 @@ def surface_facts(snapshot: RegistrarSnapshot, record: InventoryRecord) -> tuple
     passages = tuple(
         block.text
         for block in blocks
-        if (any(scope.tool == name for scope in block.scopes) if block.scopes else block.implicit_tool == name)
+        # The blank line after a scope marker is a block of its own. It teaches nothing.
+        if block.text.strip() and (any(scope.tool == name for scope in block.scopes) if block.scopes else block.implicit_tool == name)
     )
     facts: list[SurfaceFacts] = []
     for row in eligibility.rows:
@@ -183,18 +291,21 @@ def surface_facts(snapshot: RegistrarSnapshot, record: InventoryRecord) -> tuple
             teaching.extend(passages)
         if tool.response_contract is EXPRESSION_GRAMMAR_RESPONSE_CONTRACT:
             teaching.append(get_expression_grammar())
+        leaves, carried = _result_leaves(surface, tool, data)
         facts.append(
             SurfaceFacts(
+                tool=record.tool,
                 surface=surface,
                 arguments=arguments,
                 model_schema=model_schema,
                 wire_schema=wire,
-                result_leaves=_result_leaves(surface, data, discovery=tool.kind is ToolKind.DISCOVERY),
+                result_leaves=leaves,
+                carried=carried,
                 teaching=tuple(dict.fromkeys(teaching)),
                 audited=surface.carrier is not Carrier.DIRECT,
                 cacheable=path is EntryPath.WEB and is_cacheable_discovery_tool(name),
                 credit_bearing=path is EntryPath.PLANNER and bool(_tool_information_keys(name, ReceivedToolArguments({}))),
-                mutating=tool.kind is ToolKind.MUTATION,
+                mutating=name in _ALL_MUTATION_TOOL_NAMES,
                 widenings=tuple(addresses),
             )
         )

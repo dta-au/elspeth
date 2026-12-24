@@ -36,7 +36,7 @@ from elspeth.web.composer.tool_dictionary.records import (
     Scenario,
     WitnessAssessment,
 )
-from elspeth.web.composer.tool_dictionary.yaml_contracts import ClaimSelector, parse_shared
+from elspeth.web.composer.tool_dictionary.yaml_contracts import ClaimSelector, SharedBasis, parse_shared
 from elspeth.web.composer.tools._common import ToolContext
 from elspeth.web.sessions.service import SessionServiceImpl
 from tests.helpers.session_fences import acquire_compose_context, seed_session_operation_fence
@@ -148,10 +148,15 @@ async def _web(name: str, raw: str, dialect: ToolContractDialect) -> dict[str, A
         error_class = "ToolArgumentError"
         error = f"Tool '{name}' arguments must be a JSON object, got list."
         arguments = {"_decoded_non_object": []}
-    elif raw == "{":
+    elif raw in ("{", ""):
         category = ToolArgumentErrorCategory.WIRE_JSON_INVALID
         error_class = "JSONDecodeError"
-        error = "Invalid JSON in arguments: Expecting property name enclosed in double quotes: line 1 column 2 (char 1)"
+        place = (
+            "Expecting property name enclosed in double quotes: line 1 column 2 (char 1)"
+            if raw
+            else "Expecting value: line 1 column 1 (char 0)"
+        )
+        error = f"Invalid JSON in arguments: {place}"
         arguments = {"_unparseable_arguments": raw, "_truncated": False}
     else:
         category = ToolArgumentErrorCategory.WIRE_JSON_BOUNDS
@@ -246,11 +251,12 @@ async def _planner(
 
 def _assess(case_id: str, dialect: ToolContractDialect, web: dict[str, Any], planner: dict[str, Any]) -> None:
     document = parse_shared(ENTRIES / "shared.yaml")
-    (claim,) = document.claims
-    assert claim.id == "framing.q1b_i" and claim.applies is ClaimSelector.WEB_PLANNER_FRAMING
-    assert claim.kind is RequirementKind.EVIDENCE and claim.ruling == "reviewed"
+    (claim,) = (claim for claim in document.claims if claim.applies is ClaimSelector.WEB_PLANNER_FRAMING)
+    assert claim.id == "framing.q1b_i"
+    assert claim.kind is RequirementKind.EVIDENCE and claim.basis == SharedBasis("reviewed")
     assert claim.assertion_id == test_identifiable_framing.__name__
-    assert resolve_owner(claim.implementation_owner, ROOT / "src") is pipeline_planner._plan_pipeline_inner
+    (owner,) = claim.owners
+    assert resolve_owner(owner.ref, ROOT / "src") is pipeline_planner._plan_pipeline_inner
     snapshot = snapshot_live_registrars()
     record = _record(snapshot, _GRAMMAR)
     eligibility = eligibility_for(snapshot, _GRAMMAR)
@@ -259,9 +265,7 @@ def _assess(case_id: str, dialect: ToolContractDialect, web: dict[str, Any], pla
     reference = ClaimRef(document.namespace, claim.id)
     case = CaseRef(reference, case_id)
     refs = tuple(ObservationRef(record.tool, case_id, f"{path.value}.{dialect.value}") for path in (EntryPath.WEB, EntryPath.PLANNER))
-    witness = DivergenceWitness(
-        reference, case, refs, "web_feedback_planner_retry", "both_send_correlated_feedback", claim.implementation_owner
-    )
+    witness = DivergenceWitness(reference, case, refs, "web_feedback_planner_retry", "both_send_correlated_feedback", owner.ref)
     reproduced = web["tool_call_id"] == "bad" and planner == {"role": "user", "content": _MALFORMED_NOTICE}
     converged = planner["role"] == web["role"] == "tool" and planner["tool_call_id"] == web["tool_call_id"]
     observed = WitnessAssessment(witness, reproduced, converged)
@@ -292,8 +296,9 @@ def _assess(case_id: str, dialect: ToolContractDialect, web: dict[str, Any], pla
 @pytest.mark.parametrize("name", [_GRAMMAR, "get_pipeline_state"])
 @pytest.mark.parametrize(
     ("case_id", "raw"),
-    [("brace", "{"), ("array", "[]"), ("depth", '{"x":' + "[" * 64 + "0" + "]" * 64 + "}")],
-    ids=["brace", "array", "depth"],
+    # No text at all is the likeliest wrong call of a tool without arguments. It is not read as an empty object.
+    [("brace", "{"), ("empty", ""), ("array", "[]"), ("depth", '{"x":' + "[" * 64 + "0" + "]" * 64 + "}")],
+    ids=["brace", "empty", "array", "depth"],
 )
 async def test_identifiable_framing(
     tmp_path: Path, tool_context: ToolContext, name: str, dialect: ToolContractDialect, case_id: str, raw: str

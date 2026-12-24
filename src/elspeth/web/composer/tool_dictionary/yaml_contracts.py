@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import date
 from enum import StrEnum
 from pathlib import Path
 
@@ -62,9 +64,53 @@ class ExceptionDefinition:
     retirement_condition: str
 
 
+NAMED_TEST = re.compile(r"tests/[\w/]+\.py::\w+")
+
+
 class ClaimSelector(StrEnum):
     GRAPH_MUTATIONS = "graph_mutations"
     WEB_PLANNER_FRAMING = "web_planner_framing"
+    WEB_TURN = "web_turn"
+
+
+@dataclass(frozen=True, slots=True)
+class RulingBasis:
+    """The maintainer decided the rule. The text says what was decided, and no more."""
+
+    date: date
+    says: str
+
+
+@dataclass(frozen=True, slots=True)
+class ImplementationBasis:
+    """The implementation owner decides the rule. If a model is told the same, the sentence is quoted from its text."""
+
+    teaching: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class FindingBasis:
+    """Nothing settles the rule yet. Such a claim proves nothing."""
+
+    question: str
+
+
+@dataclass(frozen=True, slots=True)
+class SharedBasis:
+    """A shared claim is held to the base word for word, and names its review in one text."""
+
+    ruling: str
+
+
+type Basis = RulingBasis | ImplementationBasis | FindingBasis | SharedBasis
+
+
+@dataclass(frozen=True, slots=True)
+class ClaimOwner:
+    """Code that decides a claim's rule. ``part`` says which part of it, or is ``None`` for the one owner of a whole rule."""
+
+    ref: PythonOwnerRef
+    part: str | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -72,8 +118,8 @@ class ReviewedClaim:
     id: str
     kind: RequirementKind
     rule: str
-    ruling: str
-    implementation_owner: PythonOwnerRef
+    basis: Basis
+    owners: tuple[ClaimOwner, ...]
     assertion_id: str
     replaces: tuple[Replacement, ...]
     cases: tuple[ReviewedCase, ...]
@@ -152,6 +198,19 @@ def _owner(value: JsonValue) -> PythonOwnerRef:
     row = _object(value, frozenset({"module", "qualname", "selector"}), frozenset({"module", "qualname"}))
     selector = tuple(_string(item) for item in _sequence(row["selector"])) if "selector" in row else ()
     return PythonOwnerRef(SymbolRef(_string(row["module"]), _string(row["qualname"])), selector)
+
+
+def _owners(row: dict[str, JsonValue]) -> tuple[ClaimOwner, ...]:
+    """One owner decides the whole rule. Where several decide it, each is named with its part."""
+    if "implementation_owner" in row:
+        return (ClaimOwner(_owner(row["implementation_owner"]), None),)
+    owners: list[ClaimOwner] = []
+    for value in _sequence(row["implementation_owners"]):
+        item = _object(value, frozenset({"module", "qualname", "selector", "part"}), frozenset({"module", "qualname", "part"}))
+        owners.append(ClaimOwner(_owner({key: entry for key, entry in item.items() if key != "part"}), _string(item["part"])))
+    if len(owners) < 2 or len({owner.ref for owner in owners}) != len(owners):
+        raise ValueError("a list of owners names two or more different ones")
+    return tuple(owners)
 
 
 def _case(value: JsonValue) -> ReviewedCase:
@@ -254,8 +313,25 @@ def _exception(
     )
 
 
+def _basis(value: JsonValue) -> Basis:
+    """What a tool's claim rests on: exactly one of a ruling, its implementation owner, or an open question."""
+    row = _object(value, frozenset({"kind", "date", "says", "teaching", "question"}), frozenset({"kind"}))
+    kind, fields = _string(row["kind"]), row.keys() - {"kind"}
+    if kind == "ruling" and fields == {"date", "says"}:
+        return RulingBasis(date.fromisoformat(_string(row["date"])), _string(row["says"]))
+    if kind == "implementation" and fields <= {"teaching"}:
+        return ImplementationBasis(_string(row["teaching"]) if "teaching" in row else None)
+    if kind == "finding" and fields == {"question"}:
+        return FindingBasis(_string(row["question"]))
+    raise ValueError(f"claim basis has the wrong fields: {kind}: {sorted(fields)}")
+
+
 def parse_entry(path: Path) -> EntryDocument:
     return parse_entry_text(path.read_text(encoding="utf-8"), path.stem, source_root=path.parents[3])
+
+
+def names_a_test(text: str) -> bool:
+    return NAMED_TEST.fullmatch(text) is not None
 
 
 def parse_shared(path: Path) -> SharedDocument:
@@ -284,8 +360,23 @@ def parse_entry_text(
     for value in _sequence(root["claims"]):
         row = _object(
             value,
-            frozenset({"id", "kind", "ruling", "rule", "implementation_owner", "assertion", "replaces", "cases", "exceptions", "applies"}),
-            frozenset({"id", "kind", "ruling"}),
+            frozenset(
+                {
+                    "id",
+                    "kind",
+                    "ruling",
+                    "basis",
+                    "rule",
+                    "implementation_owner",
+                    "implementation_owners",
+                    "assertion",
+                    "replaces",
+                    "cases",
+                    "exceptions",
+                    "applies",
+                }
+            ),
+            frozenset({"id", "kind"}),
         )
         claim_id = _string(row["id"])
         kind = _string(row["kind"])
@@ -296,11 +387,17 @@ def parse_entry_text(
             continue
         if kind not in RequirementKind:
             raise ValueError(f"unknown claim kind: {kind}")
-        if not {"rule", "implementation_owner", "assertion"} <= row.keys():
-            raise ValueError("reviewed claim requires rule, owner and assertion")
+        if not {"rule", "assertion"} <= row.keys() or len(row.keys() & {"implementation_owner", "implementation_owners"}) != 1:
+            raise ValueError("reviewed claim requires rule, assertion and either one owner or a list of them")
+        source = "ruling" if namespace.value == "shared" else "basis"
+        if row.keys() & {"ruling", "basis"} != {source}:
+            raise ValueError(f"reviewed claim must name its {source} and nothing else as its source: {namespace.value}/{claim_id}")
         replacements = tuple(Replacement(_claim_ref(item)) for item in _sequence(row["replaces"])) if "replaces" in row else ()
-        if replacements and namespace.value == "shared":
-            raise ValueError(f"shared claim cannot replace a backlog member: {claim_id}")
+        for replacement in replacements:
+            if (replacement.old.namespace is SharedNamespace.SHARED) != (namespace.value == "shared"):
+                if namespace.value == "shared":
+                    raise ValueError(f"shared claim cannot replace a backlog member: {claim_id}")
+                raise ValueError(f"tool claim cannot replace a shared claim: {namespace.value}/{claim_id}")
         replaced: set[ClaimRef] = set()
         for replacement in replacements:
             old = replacement.old
@@ -331,13 +428,15 @@ def parse_entry_text(
             applies = None
         if (namespace.value == "shared") != (applies is not None):
             raise ValueError("only shared claims use the closed selector")
+        if applies is ClaimSelector.WEB_TURN and (cases or not names_a_test(_string(row["assertion"]))):
+            raise ValueError(f"a claim about a whole Web answer is held by a named test, not by a tool's runs: {claim_id}")
         claims.append(
             ReviewedClaim(
                 claim_id,
                 RequirementKind(kind),
                 _string(row["rule"]),
-                _string(row["ruling"]),
-                _owner(row["implementation_owner"]),
+                SharedBasis(_string(row["ruling"])) if source == "ruling" else _basis(row["basis"]),
+                _owners(row),
                 _string(row["assertion"]),
                 replacements,
                 cases,

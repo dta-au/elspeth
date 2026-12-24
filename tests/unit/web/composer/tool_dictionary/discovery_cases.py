@@ -36,6 +36,7 @@ _DISCOVERY_INPUTS = {
 }
 _VIOLATIONS = {
     "extra": SchemaViolation((), SchemaViolationCode.UNEXPECTED),
+    "array": SchemaViolation((), SchemaViolationCode.INVALID_TYPE),
     "empty": SchemaViolation(("node_id",), SchemaViolationCode.MISSING),
     "malformed": SchemaViolation(("node_id",), SchemaViolationCode.INVALID_TYPE),
 }
@@ -77,7 +78,7 @@ def _execute(ref: ObservationRef, surface: SurfaceKey, before: CompositionState,
     assert before.to_dict() == prior and len(calls) <= 1
     admitted = admissions[0] if admissions else None
     fields = tuple(json.loads(admitted)) if admitted is not None else ()
-    return DirectExecution(ref, surface, before, actual, raw, bool(calls), admitted, fields)
+    return DirectExecution(ref, surface, before, actual, raw, bool(calls), admitted, fields, ref.variant_id)
 
 
 def run_discovery_case(snapshot: RegistrarSnapshot, tool: ToolId, case_id: str, data_dir: Path) -> tuple[DirectExecution, ...]:
@@ -99,6 +100,8 @@ def run_discovery_case(snapshot: RegistrarSnapshot, tool: ToolId, case_id: str, 
     first = _execute(ObservationRef(tool, case_id, "discovery"), row.surface, before, request)
     if name == "set_metadata" or case_id in ("multipart", "read"):
         return (first,)
+    if case_id == "repeat":
+        return first, _execute(ObservationRef(tool, case_id, "discovery.again"), row.surface, before, request)
     repair = "multipart" if name == "inspect_prompt_targets" else "read"
     return first, _execute(ObservationRef(tool, repair, "discovery.repair"), row.surface, before, request)
 
@@ -129,6 +132,11 @@ def assert_discovery_meaning(runs: tuple[DirectExecution, ...]) -> None:
         assert error.schema_violations == (expected,)
     else:
         assert_direct_meaning(first)
+        if case == "repeat":
+            _, second = runs
+            assert second.received == first.received and second.binding_reached
+            assert_direct_meaning(second)
+            return
         if case != "missing":
             assert len(runs) == 1
             return

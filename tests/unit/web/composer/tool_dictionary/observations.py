@@ -34,8 +34,15 @@ def _identifier(value: str) -> None:
         raise ValueError("expected nonempty identity")
 
 
+def _set_members(value: object) -> list[str]:
+    """A semantic requirement holds sets of names. Sort them, so that two captures of one run agree."""
+    if type(value) is not frozenset or any(not isinstance(item, str) for item in value):
+        raise TypeError(f"not recordable: {type(value).__name__}")
+    return sorted(value)
+
+
 def _json(value: object) -> str:
-    return json.dumps(value, allow_nan=False, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return json.dumps(value, allow_nan=False, ensure_ascii=False, sort_keys=True, separators=(",", ":"), default=_set_members)
 
 
 def _document(text: str) -> None:
@@ -131,6 +138,27 @@ class CrashObservation:
         object.__setattr__(self, "python_type", f"{type(error).__module__}.{type(error).__qualname__}")
 
 
+class FrameBoundary(StrEnum):
+    WEB_REPLY = "web-reply"
+    PLANNER_REPLY = "planner-reply"
+    MCP_REQUEST = "mcp-request"
+
+
+@dataclass(frozen=True, slots=True)
+class RefusedFrameObservation:
+    """A call whose arguments are not an object, so that no tool arguments exist to admit or to refuse."""
+
+    boundary: FrameBoundary
+    code: str
+    answer: str
+
+    def __post_init__(self) -> None:
+        if type(self.boundary) is not FrameBoundary:
+            raise TypeError("unknown frame boundary")
+        _identifier(self.code)
+        _identifier(self.answer)
+
+
 @dataclass(frozen=True, slots=True)
 class WireBlock:
     role: str
@@ -174,13 +202,25 @@ class TerminalObservation:
 
 @dataclass(frozen=True, slots=True)
 class ResourceObservation:
-    """Measured before/after counts, or None when the resource is inapplicable."""
+    """Measured before/after counts, or None when the resource is inapplicable.
+
+    ``information`` holds what the planner recorded for the attempt: the information classes the call asked for, and
+    those it was credited with as new. ``attempt`` holds how that record says the attempt ended: its outcome, then its codes.
+    """
 
     pending_proposals: tuple[int, int] | None
     blob_writes: tuple[int, int] | None
     review_writes: tuple[int, int] | None
+    information: tuple[tuple[str, ...], tuple[str, ...]] | None = None
+    attempt: tuple[str, ...] | None = None
 
     def __post_init__(self) -> None:
+        if self.information is not None:
+            requested, credited = self.information
+            for name in (*requested, *credited):
+                _identifier(name)
+        for name in self.attempt or ():
+            _identifier(name)
         for pair in (self.pending_proposals, self.blob_writes, self.review_writes):
             if pair is not None and (type(pair) is not tuple or len(pair) != 2 or any(type(n) is not int or n < 0 for n in pair)):
                 raise ValueError("invalid resource counts")
@@ -241,7 +281,7 @@ class EvidenceObservation:
 @dataclass(frozen=True, slots=True)
 class StepObservation:
     call_id: str
-    actual: ReturnedObservation | ToolArgumentErrorObservation | CrashObservation
+    actual: ReturnedObservation | ToolArgumentErrorObservation | CrashObservation | RefusedFrameObservation
     state: StateObservation
     received_arguments_json: str
     admitted_arguments_json: str | None
@@ -252,7 +292,7 @@ class StepObservation:
 
     def __post_init__(self) -> None:
         _identifier(self.call_id)
-        if type(self.actual) not in (ReturnedObservation, ToolArgumentErrorObservation, CrashObservation):
+        if type(self.actual) not in (ReturnedObservation, ToolArgumentErrorObservation, CrashObservation, RefusedFrameObservation):
             raise TypeError("unknown outcome")
         if (
             type(self.state) is not StateObservation
@@ -273,12 +313,16 @@ class StepObservation:
             raise ValueError("wire lacks the observed call")
         if any(item.call_id != self.call_id for item in self.evidence.receipts):
             raise ValueError("receipt names another call")
+        if type(self.actual) is RefusedFrameObservation:
+            answered = self.actual.boundary is FrameBoundary.WEB_REPLY
+            if self.admitted_arguments_json is not None or (self.wire is not None) != answered or bool(self.evidence.receipts) != answered:
+                raise ValueError("a refused frame is never admitted, and only the Web answers and records it as a call")
 
 
 def capture_step(
     *,
     call_id: str,
-    actual: ToolResult | Exception,
+    actual: ToolResult | Exception | RefusedFrameObservation,
     before: CompositionState,
     after: CompositionState,
     received_arguments_json: str,
@@ -288,8 +332,10 @@ def capture_step(
     resources: ResourceObservation,
     evidence: EvidenceObservation,
 ) -> StepObservation:
-    outcome: ReturnedObservation | ToolArgumentErrorObservation | CrashObservation
-    if type(actual) is ToolResult:
+    outcome: ReturnedObservation | ToolArgumentErrorObservation | CrashObservation | RefusedFrameObservation
+    if type(actual) is RefusedFrameObservation:
+        outcome = actual
+    elif type(actual) is ToolResult:
         outcome = ReturnedObservation(actual)
     elif type(actual) is ToolArgumentError:
         outcome = ToolArgumentErrorObservation(actual)
@@ -346,6 +392,13 @@ class VariantObservation:
             raise ValueError("ordered steps required")
         for step in self.steps:
             wire = step.wire
+            if type(step.actual) is RefusedFrameObservation and wire is None:
+                if (path, step.actual.boundary) not in (
+                    (EntryPath.PLANNER, FrameBoundary.PLANNER_REPLY),
+                    (EntryPath.MCP, FrameBoundary.MCP_REQUEST),
+                ):
+                    raise ValueError("refused frame belongs to another path")
+                continue
             if path is EntryPath.MCP:
                 if (
                     type(wire) is not WireObservation
@@ -396,6 +449,8 @@ def _step_document(step: StepObservation) -> dict[str, object]:
         }
     elif type(actual) is ToolArgumentErrorObservation:
         outcome = {"kind": "raised", "python_type": f"{ToolArgumentError.__module__}.{ToolArgumentError.__qualname__}", **asdict(actual)}
+    elif type(actual) is RefusedFrameObservation:
+        outcome = {"kind": "refused-frame", **asdict(actual)}
     else:
         outcome = {"kind": "crash", **asdict(actual)}
     if step.wire is None:

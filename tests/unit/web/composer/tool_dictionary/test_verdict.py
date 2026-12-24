@@ -18,7 +18,7 @@ from elspeth.web.composer.tool_dictionary.eligibility import (
     SurfaceKey,
     ToolEligibility,
 )
-from elspeth.web.composer.tool_dictionary.floor import ResultLeaf, SurfaceFacts, assess_floor, compile_floor
+from elspeth.web.composer.tool_dictionary.floor import Presence, ResultLeaf, SurfaceFacts, assess_floor, compile_floor
 from elspeth.web.composer.tool_dictionary.owners import PythonOwnerRef, Registrar, SymbolRef, ToolId
 from elspeth.web.composer.tool_dictionary.records import (
     SHARED_EXCEPTION,
@@ -49,9 +49,11 @@ _SURFACE = SurfaceKey(_MEMBER, AdmissionMode.DEFAULT, Lifecycle.CALL, OfferProfi
 _RECORD = InventoryRecord(_TOOL, Registrar.DECLARED, ToolKind.DISCOVERY, (_CLAIM,), (_MEMBER,))
 _ELIGIBILITY = ToolEligibility((EligibilityRow(_SURFACE, SurfaceCapability.CALLABLE, Reach.ELIGIBLE, _OWNER),))
 _FACTS = SurfaceFacts(
+    _TOOL,
     _SURFACE,
     SchemaDocument(_OWNER, '{"type":"object","additionalProperties":false}'),
-    (ResultLeaf("direct", ("success",)),),
+    (ResultLeaf("direct", ("success",), Presence.OPTIONAL),),
+    (),
     ("description",),
     audited=False,
     cacheable=False,
@@ -130,7 +132,7 @@ def test_g13_conformance_requires_exact_bound_evidence(observations: tuple[Obser
 
 
 def test_g13_recomputed_floor_rejects_stale_projection_or_identity() -> None:
-    changed = replace(_FACTS, result_leaves=(ResultLeaf("history", ("success",)),))
+    changed = replace(_FACTS, result_leaves=(ResultLeaf("history", ("success",), Presence.OPTIONAL),))
     for stale in (changed, replace(_FACTS, credit_bearing=True)):
         with pytest.raises(ValueError, match="unrecognized proof cell"):
             assess_floor(_RECORD, _ELIGIBILITY, (stale,), _BINDINGS, _PROOFS)
@@ -266,12 +268,20 @@ def test_g13_verified_shows_the_one_shared_exception_and_admits_no_second(name: 
         RequirementAssessment(requirement, ProofOutcome.CONTRADICTS, refs),
     )
     result = assess_floor(record, eligibility, facts, bindings, proofs, (_exception(requirement),), shared_claims=(shared,))
+    assert result.missing == () and result.shared == (shared,)
+    if name != "framing.q1b_i":
+        assert result.divergent and not result.shared_framing
+        with pytest.raises(ValueError, match="other shared claims"):
+            evaluate_inventory(record, result)
+        return
+    assert shared == SHARED_EXCEPTION
     verdict = evaluate_inventory(record, result)
-    if name == "framing.q1b_i":
-        assert shared == SHARED_EXCEPTION
-        assert verdict.verdict is InventoryVerdict.VERIFIED and verdict.shared_exception
-    else:
-        assert verdict.verdict is InventoryVerdict.DIVERGENT and not verdict.shared_exception
+    assert verdict.verdict is InventoryVerdict.VERIFIED and verdict.shared_exception
+    # A proof that never looked at the shared difference is no proof for a tool that has it.
+    silent = assess_floor(record, eligibility, facts, own, proofs[:-1])
+    assert silent.complete
+    with pytest.raises(ValueError, match="other shared claims"):
+        evaluate_inventory(record, silent)
     # Leaving the shared difference unproved is a gap in the tool, never a silent pass.
     unproved = evaluate_inventory(record, assess_floor(record, eligibility, facts, own, proofs[:-1], shared_claims=(shared,)))
     assert unproved.verdict is InventoryVerdict.INVENTORY_ONLY and unproved.outstanding == (_CLAIM,)
@@ -281,6 +291,7 @@ def test_g13_an_assessment_has_no_verdict_field_to_set() -> None:
     assert {field.name for field in fields(FloorAssessment)} == {
         "tool",
         "claims",
+        "shared",
         "missing",
         "outstanding",
         "divergent",

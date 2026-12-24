@@ -15,14 +15,17 @@ from elspeth.web.composer.tool_dictionary.owners import ToolId
 from elspeth.web.composer.tool_dictionary.yaml_contracts import (
     WITNESS_ROOT,
     Backlog,
+    ClaimSelector,
     EntryDocument,
     ReviewedClaim,
+    SharedDocument,
     parse_backlog_text,
     parse_entry_text,
 )
 
 BACKLOG_PATH = "config/cicd/composer-tool-contract-backlog.yaml"
 CHECKER_PATH = "scripts/cicd/check_composer_tool_dictionary.py"
+SHARED_PATH = "config/cicd/composer-tool-contracts/shared.yaml"
 
 
 @dataclass(frozen=True, slots=True)
@@ -220,6 +223,41 @@ def compare_named_base(
     return BaseComparison(named_ref, base_commit, merge_base, False, added, removed, discharged - (base_claims - old_members))
 
 
+def compare_shared_base(repo: Path, merge_base: str, current: SharedDocument) -> None:
+    """Hold the shared claims to the base. They speak for every tool, and no backlog names them.
+
+    A shared claim keeps its meaning. To correct or retire one, give the new rule its own name and let it name the
+    old claim of the same kind that it replaces. A claim about a whole Web answer may be new, because it can hold no
+    difference between paths and only adds a demand. Any other shared claim needs such a predecessor.
+    """
+    raw = _base_blob(repo, merge_base, SHARED_PATH)
+    if raw is None:
+        return
+    try:
+        document = parse_entry_text(raw.decode("utf-8"), "shared")
+    except (UnicodeDecodeError, yaml.YAMLError, ValueError) as exc:
+        raise ValueError(f"base shared claim file unreadable: {exc}") from exc
+    before = {claim.id: claim for claim in document.claims}
+    kinds = {claim.id: claim.applies if isinstance(claim, ReviewedClaim) else None for claim in document.claims}
+    after = {claim.id: claim for claim in current.claims}
+    changed = sorted(name for name in before.keys() & after.keys() if before[name] != after[name])
+    if changed:
+        raise ValueError(f"shared claim meaning changed: {changed}")
+    replaced: set[str] = set()
+    for name in sorted(after.keys() - before.keys()):
+        old = {replacement.old.claim_id for replacement in after[name].replaces}
+        if not old and after[name].applies is ClaimSelector.WEB_TURN:
+            continue
+        if not old or not old <= before.keys() - after.keys():
+            raise ValueError(f"new shared claim must replace a removed one: {name}")
+        if any(kinds[lost] is not after[name].applies for lost in old):
+            raise ValueError(f"shared claim cannot replace a claim of another kind: {name}")
+        replaced |= old
+    lost = before.keys() - after.keys() - replaced
+    if lost:
+        raise ValueError(f"shared claims removed without a replacement: {sorted(lost)}")
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dictionary-base", required=True)
@@ -228,11 +266,12 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     root: Path = args.root.resolve()
     sys.path.insert(0, str(root))
+    from tests.unit.web.composer.tool_dictionary.binder import assess_entries
     from tests.unit.web.composer.tool_dictionary.capture import audit_observations
     from tests.unit.web.composer.tool_dictionary.snapshot import snapshot_live_registrars
 
     from elspeth.web.composer.tool_dictionary.checker import check_inventory
-    from elspeth.web.composer.tool_dictionary.records import FloorAssessment, InventoryVerdict, evaluate_inventory
+    from elspeth.web.composer.tool_dictionary.records import InventoryVerdict, evaluate_inventory
     from elspeth.web.composer.tool_dictionary.yaml_contracts import parse_backlog, parse_entry, parse_shared
     from scripts.cicd.composer_tool_page import PAGE_PATH, render_block, with_block
 
@@ -240,11 +279,11 @@ def main(argv: list[str] | None = None) -> int:
     try:
         current_path = root / BACKLOG_PATH
         current = parse_backlog(current_path)
-        parse_shared(entries_dir / "shared.yaml")
+        shared = parse_shared(entries_dir / "shared.yaml")
         entries = tuple(parse_entry(path) for path in sorted(entries_dir.glob("*.yaml")) if path.name != "shared.yaml")
-        # No entry holds a reviewed claim yet, so there is no proof to compute and every tool owes all its claims.
-        assessments: tuple[FloorAssessment, ...] = ()
-        records = check_inventory(snapshot_live_registrars(), entries, current, assessments)
+        snapshot = snapshot_live_registrars()
+        assessments = assess_entries(root, snapshot, entries, shared)
+        records = check_inventory(snapshot, entries, current, assessments)
         proofs = {assessment.tool: assessment for assessment in assessments}
         verdicts = tuple(evaluate_inventory(record, proofs[record.tool] if record.tool in proofs else None) for record in records)
         discharged = frozenset(
@@ -257,6 +296,7 @@ def main(argv: list[str] | None = None) -> int:
         comparison = compare_named_base(
             root, args.dictionary_base, current_path.read_bytes(), current_entries=entries, discharged=discharged
         )
+        compare_shared_base(root, comparison.merge_base, shared)
         page = (root / PAGE_PATH).read_text(encoding="utf-8")
         generated = with_block(page, render_block(records, verdicts))
         if args.write_page:

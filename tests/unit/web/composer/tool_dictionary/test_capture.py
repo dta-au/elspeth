@@ -67,6 +67,16 @@ def test_dictionary_command_checks_the_index_and_approved_cases(
     orphan.write_bytes(_envelope(_VARIANT, case_id="orphan"))
     assert main(args) == 1
     assert "orphan" in capsys.readouterr().err
+    orphan.unlink()
+    _git(repo, "add", "--", str(config))
+    _git(repo, "commit", "-qm", "shared claims")
+    against_shared = ["--root", str(repo), "--dictionary-base", _git(repo, "rev-parse", "HEAD")]
+    assert main(against_shared) == 0
+    shared = repo / config / "composer-tool-contracts/shared.yaml"
+    shared.write_text(shared.read_text(encoding="utf-8").replace("Web sends feedback.", "Web sends no feedback."), encoding="utf-8")
+    capsys.readouterr()
+    assert main(against_shared) == 1
+    assert "shared claim meaning changed" in capsys.readouterr().err
 
 
 def test_candidates_are_exclusive_and_never_approved_by_the_writer(tmp_path: Path) -> None:

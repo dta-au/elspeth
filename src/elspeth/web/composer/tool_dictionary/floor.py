@@ -5,13 +5,14 @@ from __future__ import annotations
 import json
 from collections.abc import Iterator
 from dataclasses import dataclass
+from enum import StrEnum
 from types import MappingProxyType
 
 from jsonschema import Draft202012Validator
 from pydantic import JsonValue
 
 from elspeth.web.composer.tool_dictionary.eligibility import Carrier, EntryPath, Reach, SurfaceCapability, SurfaceKey, ToolEligibility
-from elspeth.web.composer.tool_dictionary.owners import Registrar
+from elspeth.web.composer.tool_dictionary.owners import Registrar, ToolId
 from elspeth.web.composer.tool_dictionary.records import (
     Binding,
     ClaimRef,
@@ -53,19 +54,58 @@ MANDATORY_FLOOR = MappingProxyType(
 )
 
 
+NEVER_ABSENT = "never absent"
+NEVER_PRESENT = "never present"
+
+
+DECIDED_KEYS = frozenset({"affected_nodes", "applied_component", "post_call_hints", "validation_delta", "version"})
+"""The keys of the shared envelope whose value each tool decides. Their shape is shared, what they say is not."""
+
+
+class Presence(StrEnum):
+    """Whether a position can be there, judged only where the object that holds it is there."""
+
+    ALWAYS = "always"
+    OPTIONAL = "optional"
+    NEVER = "never"
+
+
 @dataclass(frozen=True, slots=True)
 class ResultLeaf:
+    """One position of a result.
+
+    Each leaf keeps two cells. PRESENT needs a real value; null and an empty container are not one. ABSENT needs a run
+    without it. Where the owner says that one of the two cannot happen, the cell stays and asks every executed run to
+    show that it did not. A key in ``DECIDED_KEYS`` has a third cell, which asks what the tool puts there.
+    """
+
     projection: str
     path: tuple[str, ...]
+    presence: Presence
+
+
+@dataclass(frozen=True, slots=True)
+class CarriedEnvelope:
+    """The nested positions of the shared envelope on one projection.
+
+    A tool shows that the projection carries its envelope unchanged. That the envelope can hold every one of these
+    positions is shown once for the path, by one case that fills all of them. What a tool itself decides inside the
+    envelope is not covered here: its own cases assert those values.
+    """
+
+    projection: str
+    paths: tuple[tuple[str, ...], ...]
 
 
 @dataclass(frozen=True, slots=True)
 class SurfaceFacts:
-    """Resolved owner inputs for one executable surface. Never populated from the reviewed cases."""
+    """Resolved owner inputs for one tool on one executable surface. Never populated from the reviewed cases."""
 
+    tool: ToolId
     surface: SurfaceKey
     arguments: SchemaDocument
     result_leaves: tuple[ResultLeaf, ...]
+    carried: tuple[CarriedEnvelope, ...]
     teaching: tuple[str, ...]
     audited: bool
     cacheable: bool
@@ -146,10 +186,19 @@ def _obligations(facts: SurfaceFacts, record: InventoryRecord) -> Iterator[tuple
             for path in _constraint_paths(schema, layer):
                 yield RequirementKind.ARGUMENTS, Scenario.CONSTRAINT, path
     for leaf in facts.result_leaves:
-        if not leaf.projection or not leaf.path or not all(leaf.path):
+        if not leaf.projection or not leaf.path or not all(leaf.path) or {NEVER_ABSENT, NEVER_PRESENT} & set(leaf.path):
             raise ValueError("invalid projection leaf")
-        for scenario in (Scenario.PRESENT, Scenario.ABSENT):
-            yield RequirementKind.RESULT, scenario, (leaf.projection, *leaf.path)
+        subject = (leaf.projection, *leaf.path)
+        yield RequirementKind.RESULT, Scenario.PRESENT, (*subject, NEVER_PRESENT) if leaf.presence is Presence.NEVER else subject
+        yield RequirementKind.RESULT, Scenario.ABSENT, (*subject, NEVER_ABSENT) if leaf.presence is Presence.ALWAYS else subject
+        if len(leaf.path) == 1 and leaf.path[0] in DECIDED_KEYS:
+            # Whether the key is there says nothing about its value, and the shared case cannot know it.
+            yield RequirementKind.RESULT, Scenario.DECIDED, subject
+    named = {(leaf.projection, leaf.path) for leaf in facts.result_leaves}
+    for envelope in facts.carried:
+        if not envelope.projection or not envelope.paths or any((envelope.projection, path) in named for path in envelope.paths):
+            raise ValueError("invalid carried envelope")
+        yield RequirementKind.RESULT, Scenario.CARRIED, (envelope.projection,)
     for span in facts.teaching:
         yield RequirementKind.TEACHING, Scenario.TEACHING, (span,)
     for address in facts.widenings:
@@ -164,6 +213,8 @@ def compile_floor(record: InventoryRecord, eligibility: ToolEligibility, facts: 
     surfaces = {row.surface for row in eligibility.rows if row.reach is Reach.ELIGIBLE and row.capability in _EXECUTABLE}
     if not surfaces or eligibility.members != record.members:
         raise ValueError("executable surfaces differ from inventory members")
+    if any(fact.tool != record.tool for fact in facts):
+        raise ValueError(f"surface facts belong to another tool: {record.tool.value}")
     by_surface = {fact.surface: fact for fact in facts}
     if len(by_surface) != len(facts) or len({(r.surface, r.capability) for r in eligibility.rows}) != len(eligibility.rows):
         raise ValueError("duplicate surface facts or eligibility")
@@ -278,6 +329,7 @@ def assess_floor(
     return FloorAssessment(
         record.tool,
         record.claims,
+        shared_claims,
         tuple(cell for cell in required if cell in missing),
         tuple(claim for claim in claims if claim in outstanding),
         divergent,

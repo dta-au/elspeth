@@ -18,7 +18,7 @@ from elspeth.web.composer.tool_dictionary.eligibility import (
     SurfaceKey,
     ToolEligibility,
 )
-from elspeth.web.composer.tool_dictionary.floor import MANDATORY_FLOOR, ResultLeaf, SurfaceFacts, compile_floor
+from elspeth.web.composer.tool_dictionary.floor import MANDATORY_FLOOR, CarriedEnvelope, Presence, ResultLeaf, SurfaceFacts, compile_floor
 from elspeth.web.composer.tool_dictionary.owners import PythonOwnerRef, Registrar, SymbolRef, ToolId
 from elspeth.web.composer.tool_dictionary.records import ClaimRef, InventoryRecord, RequirementKind, Scenario, SchemaDocument
 from elspeth.web.composer.tools.declarations import ToolKind
@@ -36,9 +36,15 @@ _SCHEMA = SchemaDocument(
     '"$defs":{"T":{"anyOf":[{"type":"string","minLength":1},{"type":"null"}]}}}',
 )
 _FACTS = SurfaceFacts(
+    _TOOL,
     _DIRECT,
     _SCHEMA,
-    (ResultLeaf("public", ("data", "x")), ResultLeaf("public", ("data", "y")), ResultLeaf("history", ("data", "y"))),
+    (
+        ResultLeaf("public", ("data", "x"), Presence.ALWAYS),
+        ResultLeaf("public", ("data", "y"), Presence.OPTIONAL),
+        ResultLeaf("history", ("data", "y"), Presence.NEVER),
+    ),
+    (CarriedEnvelope("public", (("validation", "errors"),)),),
     ("description", "usage"),
     audited=False,
     cacheable=True,
@@ -70,15 +76,51 @@ def test_f1_complete_constraint_paths_and_projection_leaves() -> None:
         ("semantic", "properties", "y", "items", "anyOf", "0", "minLength"),
         ("semantic", "properties", "y", "items", "anyOf", "1", "type"),
     }
-    for scenario in (Scenario.PRESENT, Scenario.ABSENT):
-        assert {cell.subject for cell in cells if cell.scenario is scenario} == {
-            ("public", "data", "x"),
-            ("public", "data", "y"),
-            ("history", "data", "y"),
-        }
+    # Two cells for every leaf. A state that cannot happen is still asked for: no run may show it.
+    assert [cell.subject for cell in cells if cell.scenario is Scenario.PRESENT] == [
+        ("public", "data", "x"),
+        ("public", "data", "y"),
+        ("history", "data", "y", "never present"),
+    ]
+    assert [cell.subject for cell in cells if cell.scenario is Scenario.ABSENT] == [
+        ("public", "data", "x", "never absent"),
+        ("public", "data", "y"),
+        ("history", "data", "y"),
+    ]
+    assert [cell.subject for cell in cells if cell.scenario is Scenario.CARRIED] == [("public",)]
     assert {cell.subject for cell in cells if cell.kind is RequirementKind.TEACHING} == {("description",), ("usage",)}
     assert {cell.subject for cell in cells if cell.kind is RequirementKind.WIDENING} == {("patch",)}
     assert {cell.kind for cell in cells} >= {RequirementKind.ARGUMENTS, RequirementKind.REFUSAL, RequirementKind.IDENTITY}
+
+
+def test_f1_a_leaf_that_becomes_optional_asks_for_new_proof() -> None:
+    certain, _, _ = _FACTS.result_leaves
+    before = compile_floor(_RECORD, ToolEligibility((_ROW,)), (replace(_FACTS, result_leaves=(certain,)),))
+    loose = replace(certain, presence=Presence.OPTIONAL)
+    after = compile_floor(_RECORD, ToolEligibility((_ROW,)), (replace(_FACTS, result_leaves=(loose,)),))
+    assert len(before) == len(after)
+    assert [cell.subject for cell in set(after) - set(before)] == [("public", "data", "x")]
+
+
+@pytest.mark.parametrize(
+    "envelope",
+    [
+        CarriedEnvelope("", (("validation", "errors"),)),
+        CarriedEnvelope("public", ()),
+        # A position the tool owns cannot be handed to the shared case.
+        CarriedEnvelope("public", (("data", "x"),)),
+    ],
+)
+def test_f1_invalid_carried_envelope_is_refused(envelope: CarriedEnvelope) -> None:
+    with pytest.raises(ValueError, match="carried envelope"):
+        compile_floor(_RECORD, ToolEligibility((_ROW,)), (replace(_FACTS, carried=(envelope,)),))
+
+
+@pytest.mark.parametrize("marker", ["never absent", "never present"])
+def test_f1_a_result_key_cannot_imitate_a_marker(marker: str) -> None:
+    leaf = ResultLeaf("public", ("data", marker), Presence.OPTIONAL)
+    with pytest.raises(ValueError, match="projection leaf"):
+        compile_floor(_RECORD, ToolEligibility((_ROW,)), (replace(_FACTS, result_leaves=(leaf,)),))
 
 
 def test_f1_member_and_mode_coverage_is_independent_of_supplied_facts() -> None:
@@ -95,6 +137,23 @@ def test_f1_member_and_mode_coverage_is_independent_of_supplied_facts() -> None:
         scenarios = {cell.scenario for cell in cells if cell.surface == surface}
         assert scenarios >= {Scenario.ADMITTED, Scenario.SUCCESS, Scenario.REFUSAL, Scenario.EQUAL_CONTENT, Scenario.LIFECYCLE}
     assert any(cell.surface == audited and cell.scenario is Scenario.AUDIT for cell in cells)
+
+
+@pytest.mark.parametrize("presence", Presence)
+def test_f1_what_a_tool_decides_is_asked_beside_whether_it_is_there(presence: Presence) -> None:
+    leaves = (
+        ResultLeaf("public", ("version",), presence),
+        ResultLeaf("public", ("success",), presence),
+        ResultLeaf("public", ("data", "version"), presence),
+    )
+    cells = compile_floor(_RECORD, ToolEligibility((_ROW,)), (replace(_FACTS, result_leaves=leaves),))
+    assert [cell.subject for cell in cells if cell.scenario is Scenario.DECIDED] == [("public", "version")]
+    assert sum(cell.scenario in (Scenario.PRESENT, Scenario.ABSENT) for cell in cells) == 6
+
+
+def test_f1_facts_of_another_tool_are_refused() -> None:
+    with pytest.raises(ValueError, match="facts belong to another tool: synthetic"):
+        compile_floor(_RECORD, ToolEligibility((_ROW,)), (replace(_FACTS, tool=ToolId("other")),))
 
 
 def test_f1_strict_wire_and_semantic_constraints_are_independent() -> None:

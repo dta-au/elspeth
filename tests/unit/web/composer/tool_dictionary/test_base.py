@@ -9,13 +9,22 @@ from dataclasses import replace
 from pathlib import Path
 
 import pytest
-from scripts.cicd.check_composer_tool_dictionary import base_witness_reader, compare_named_base
+from scripts.cicd.check_composer_tool_dictionary import base_witness_reader, compare_named_base, compare_shared_base
 
 from elspeth.web.composer.tool_dictionary.checker import BacklogMismatch, RegistrarSnapshot, check_inventory
 from elspeth.web.composer.tool_dictionary.owners import REGISTRAR_OWNERS, PythonOwnerRef, SymbolRef, ToolId
-from elspeth.web.composer.tool_dictionary.records import ClaimRef, FloorAssessment, InventoryVerdict, RequirementKind, evaluate_inventory
+from elspeth.web.composer.tool_dictionary.records import (
+    SHARED_EXCEPTION,
+    ClaimRef,
+    FloorAssessment,
+    InventoryVerdict,
+    RequirementKind,
+    evaluate_inventory,
+)
 from elspeth.web.composer.tool_dictionary.yaml_contracts import (
+    ClaimOwner,
     EntryDocument,
+    ImplementationBasis,
     InventoryClaim,
     Replacement,
     ReviewedClaim,
@@ -31,7 +40,7 @@ _BACKLOG = b"schema_version: 1\noutstanding:\n  - tool: set_metadata\n    claim:
 _REPLACED_BACKLOG = _BACKLOG.replace(b"qualification.complete", b"effects.empty_patch")
 _REPLACED_ENTRY = (
     "schema_version: 1\nnamespace: set_metadata\nclaims:\n"
-    "  - id: effects.empty_patch\n    kind: effects\n    ruling: reviewed\n"
+    "  - id: effects.empty_patch\n    kind: effects\n    basis: {kind: implementation}\n"
     "    rule: Preserve equal content.\n"
     "    implementation_owner:\n      module: elspeth.web.composer.tools._dispatch\n"
     "      qualname: get_tool_definitions\n"
@@ -255,8 +264,8 @@ def test_g4_reviewed_replacement_retains_old_base_identity(tmp_path: Path) -> No
         "effects.empty_patch",
         RequirementKind.EFFECTS,
         "Preserve equal content.",
-        "reviewed",
-        PythonOwnerRef(SymbolRef("elspeth.web.composer.tools._dispatch", "get_tool_definitions")),
+        ImplementationBasis(None),
+        (ClaimOwner(PythonOwnerRef(SymbolRef("elspeth.web.composer.tools._dispatch", "get_tool_definitions")), None),),
         "metadata_empty_patch",
         (Replacement(ClaimRef(ToolId("set_metadata"), "qualification.complete")),),
         (),
@@ -287,7 +296,7 @@ def test_g4_modified_carried_replacement_refused(tmp_path: Path) -> None:
 def test_g4_second_relation_to_carried_old_refused(tmp_path: Path, new_first: bool, addition_note: bool) -> None:
     repo, base = _repo(tmp_path, baseline=_REPLACED_BACKLOG, entry_text=_REPLACED_ENTRY)
     new_claim = (
-        "  - id: effects.new\n    kind: effects\n    ruling: reviewed\n"
+        "  - id: effects.new\n    kind: effects\n    basis: {kind: implementation}\n"
         "    rule: New effect.\n    implementation_owner:\n"
         "      module: elspeth.web.composer.tools._dispatch\n"
         "      qualname: get_tool_definitions\n"
@@ -328,7 +337,7 @@ _INVENTORY_ROW = "  - id: qualification.complete\n    kind: inventory\n    rulin
 
 def _reviewed_row(claim_id: str, *olds: str) -> str:
     row = (
-        f"  - id: {claim_id}\n    kind: effects\n    ruling: reviewed\n    rule: Reviewed {claim_id}.\n"
+        f"  - id: {claim_id}\n    kind: effects\n    basis: {{kind: implementation}}\n    rule: Reviewed {claim_id}.\n"
         "    implementation_owner:\n      module: elspeth.web.composer.tools._dispatch\n"
         "      qualname: get_tool_definitions\n"
         f"    assertion: metadata_{claim_id.replace('.', '_')}\n"
@@ -753,6 +762,113 @@ def test_g4_shared_claim_replacement_refused(tmp_path: Path) -> None:
         parse_shared(shared)
 
 
+_SHARED_SUCCESSOR = _SHARED_CLAIM.replace("framing.q1b_i", "framing.answered")
+_TURN_TEST = "tests/unit/web/composer/test_tool_offer.py::test_loop_runs_a_tool_its_request_offered"
+_SHARED_TURN = (
+    _SHARED_CLAIM.replace("framing.q1b_i", "turn.offered")
+    .replace("web_planner_framing", "web_turn")
+    .replace("assertion: identifiable_framing", f"assertion: {_TURN_TEST}")
+    .partition("claims:\n")[2]
+)
+_SHARED_TURN_ALONE = "schema_version: 1\nnamespace: shared\nclaims:\n" + _SHARED_TURN
+_SHARED_REPLACES = "    replaces:\n      - namespace: shared\n        claim_id: framing.q1b_i\n"
+
+
+@pytest.mark.parametrize(
+    ("current", "message"),
+    [
+        (_SHARED_CLAIM, None),
+        (_SHARED_CLAIM.replace("Identifiable framing.", "Any framing."), "shared claim meaning changed"),
+        ("schema_version: 1\nnamespace: shared\nclaims: []\n", "shared claims removed without a replacement"),
+        (_SHARED_CLAIM + _SHARED_SUCCESSOR.partition("claims:\n")[2], "new shared claim must replace a removed one: framing.answered"),
+        (_SHARED_CLAIM + _SHARED_TURN, None),
+        (_SHARED_TURN_ALONE, "shared claims removed without a replacement"),
+        (_SHARED_TURN_ALONE + _SHARED_REPLACES, "shared claim cannot replace a claim of another kind: turn.offered"),
+        (_SHARED_CLAIM + _SHARED_TURN + _SHARED_REPLACES, "new shared claim must replace a removed one: turn.offered"),
+        (_SHARED_TURN_ALONE.replace("turn.offered", "framing.q1b_i"), "shared claim meaning changed"),
+        (_SHARED_SUCCESSOR, "new shared claim must replace a removed one: framing.answered"),
+        (_SHARED_SUCCESSOR + _SHARED_REPLACES, None),
+        (
+            _SHARED_CLAIM + _SHARED_SUCCESSOR.partition("claims:\n")[2] + _SHARED_REPLACES,
+            "new shared claim must replace a removed one: framing.answered",
+        ),
+    ],
+    ids=[
+        "same",
+        "reworded",
+        "deleted",
+        "second",
+        "turn",
+        "turn-instead",
+        "turn-replaces",
+        "turn-replaces-beside",
+        "turn-same-name",
+        "renamed",
+        "replaced",
+        "replaced-but-kept",
+    ],
+)
+def test_g4_shared_claims_are_held_to_the_base(tmp_path: Path, current: str, message: str | None) -> None:
+    _hold_to_base(tmp_path, _SHARED_CLAIM, current, message)
+
+
+@pytest.mark.parametrize(
+    ("current", "message"),
+    [
+        (
+            _SHARED_CLAIM
+            + _SHARED_TURN.replace("turn.offered", "turn.answered")
+            + _SHARED_REPLACES.replace("framing.q1b_i", "turn.offered"),
+            None,
+        ),
+        (_SHARED_CLAIM + _SHARED_TURN.replace("turn.offered", "turn.answered"), "shared claims removed without a replacement"),
+        (
+            _SHARED_TURN_ALONE + _SHARED_TURN.replace("turn.offered", "turn.answered") + _SHARED_REPLACES,
+            "shared claim cannot replace a claim of another kind: turn.answered",
+        ),
+    ],
+    ids=["replaced", "added-instead", "takes-the-framing"],
+)
+def test_g4_a_claim_about_a_whole_answer_succeeds_only_its_own_kind(tmp_path: Path, current: str, message: str | None) -> None:
+    _hold_to_base(tmp_path, _SHARED_CLAIM + _SHARED_TURN, current, message)
+
+
+def _hold_to_base(tmp_path: Path, before: str, current: str, message: str | None) -> None:
+    repo, _ = _repo(tmp_path)
+    path = repo / "config/cicd/composer-tool-contracts/shared.yaml"
+    path.write_text(before, encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-qm", "shared")
+    base = _git(repo, "rev-parse", "HEAD")
+    path.write_text(current, encoding="utf-8")
+    if message is None:
+        compare_shared_base(repo, base, parse_shared(path))
+        return
+    with pytest.raises(ValueError, match=message):
+        compare_shared_base(repo, base, parse_shared(path))
+
+
+@pytest.mark.parametrize("change", ["no-test", "with-case"])
+def test_g4_a_claim_about_a_whole_answer_is_held_by_a_named_test(change: str) -> None:
+    text = _SHARED_CLAIM + _SHARED_TURN
+    assert len(parse_entry_text(text, "shared").claims) == 2
+    if change == "no-test":
+        text = text.replace(_TURN_TEST, "offered_calls_run")
+    else:
+        text += (
+            "    cases:\n      - id: read\n        recipe: observe_case\n        assertion: offered\n"
+            "        inputs: {semantic_json: '{}'}\n        observation_bindings: []\n"
+        )
+    with pytest.raises(ValueError, match=r"held by a named test, not by a tool's runs: turn\.offered$"):
+        parse_entry_text(text, "shared")
+
+
+def test_g4_tool_claim_cannot_replace_a_shared_claim() -> None:
+    row = _reviewed_row("effects.single", "framing.q1b_i").replace("namespace: set_metadata", "namespace: shared")
+    with pytest.raises(ValueError, match=r"^tool claim cannot replace a shared claim: set_metadata/effects\.single$"):
+        parse_entry_text(_entry_text(row), "set_metadata")
+
+
 @pytest.mark.parametrize("with_exception", [False, True], ids=["no-exception", "exception"])
 def test_g4_shared_claim_exception_refused(tmp_path: Path, with_exception: bool) -> None:
     # Observation identity is (tool, case, variant); "shared" is not a tool, and this grammar's exception names no
@@ -817,7 +933,7 @@ def test_g4_cross_tool_replacement_reads_old_entry_witness_from_base(tmp_path: P
     # site); its exception witness must go through the same merge-base reader and decoder.
     old_entry = (
         "schema_version: 1\nnamespace: list_sources\nclaims:\n"
-        "  - id: effects.old_other\n    kind: effects\n    ruling: reviewed\n    rule: Old other.\n"
+        "  - id: effects.old_other\n    kind: effects\n    basis: {kind: implementation}\n    rule: Old other.\n"
         "    implementation_owner:\n      module: elspeth.web.composer.tools._dispatch\n      qualname: get_tool_definitions\n"
         "    assertion: old_other\n    cases: []\n"
         "    exceptions:\n      - id: observed_mismatch\n        witness_case: empty_patch\n"
@@ -872,8 +988,8 @@ def test_g4_replacement_requires_old_base_identity(tmp_path: Path) -> None:
         "effects.empty_patch",
         RequirementKind.EFFECTS,
         "Preserve equal content.",
-        "reviewed",
-        PythonOwnerRef(SymbolRef("elspeth.web.composer.tools._dispatch", "get_tool_definitions")),
+        ImplementationBasis(None),
+        (ClaimOwner(PythonOwnerRef(SymbolRef("elspeth.web.composer.tools._dispatch", "get_tool_definitions")), None),),
         "metadata_empty_patch",
         (Replacement(ClaimRef(ToolId("set_metadata"), "qualification.missing")),),
         (),
@@ -1041,7 +1157,7 @@ def test_g4_backlog_equals_what_the_proof_still_owes() -> None:
     entry = parse_entry_text(_REPLACED_ENTRY, "set_metadata")
     owed, empty = parse_backlog_text(_REPLACED_BACKLOG.decode()), parse_backlog_text(_EMPTY_BACKLOG.decode())
     claims = (ClaimRef(ToolId("set_metadata"), "effects.empty_patch"),)
-    complete = FloorAssessment(ToolId("set_metadata"), claims, (), (), False, False)
+    complete = FloorAssessment(ToolId("set_metadata"), claims, (SHARED_EXCEPTION,), (), (), False, False)
     check_inventory(snapshot, (entry,), owed)
     check_inventory(snapshot, (entry,), empty, (complete,))
     for backlog, assessments in ((empty, ()), (owed, (complete,)), (empty, (replace(complete, outstanding=claims),))):

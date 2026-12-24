@@ -52,11 +52,16 @@ from tests.unit.web.composer.test_private_evidence_persistence import _private_r
 from tests.unit.web.composer.test_prompt_patch_reviews import _amended_approved_state
 from tests.unit.web.composer.test_tools import _stage1_valid_preview_state
 from tests.unit.web.composer.tool_dictionary.case_groups import INPUTS as _INPUTS
+from tests.unit.web.composer.tool_dictionary.case_groups import VARIANTS
 from tests.unit.web.composer.tool_dictionary.facts import surface_facts
+from tests.unit.web.composer.tool_dictionary.instructions import instructed_arguments
+from tests.unit.web.composer.tool_dictionary.metadata_cases import EDITS, REFUSALS, UNCONFORMING
 from tests.unit.web.composer.tool_dictionary.observations import (
     EvidenceObservation,
+    FrameBoundary,
     Missing,
     Receipt,
+    RefusedFrameObservation,
     ResourceObservation,
     StepObservation,
     VariantObservation,
@@ -74,16 +79,42 @@ _REPAIR = {
 }
 
 
+_EDITS = {**EDITS, **UNCONFORMING}
+_READS = ("read", "repeat")
+_REFUSED = ("extra", "array", "unmarked", "false-marker", "true-marker", "text-marker", "marked-extra")
+_MARKERS: dict[str, dict[str, object]] = {
+    "unmarked": {},
+    "false-marker": {"_elspeth_no_arguments": False},
+    # Right on the strict wire. The plain wire has no marker, so that it is one more argument there.
+    "true-marker": {"_elspeth_no_arguments": True},
+    "text-marker": {"_elspeth_no_arguments": "yes"},
+    "marked-extra": {"_elspeth_no_arguments": True, "extra": True},
+}
+
+
+def _refused(name: str, case: str) -> bool:
+    return case in REFUSALS if name == "set_metadata" else case in _REFUSED
+
+
+def _sequence(name: str, case: str) -> tuple[str, ...]:
+    """The calls that the scripted provider makes in turn."""
+    if case == "root-repair":
+        return "extra", _REPAIR[name]
+    return ("repeat", "repeat") if case == "repeat" else (case,)
+
+
 def _instruction(name: str, strict: bool) -> str:
-    if name == "get_expression_grammar":
-        if strict:
-            return "Tool 'get_expression_grammar' takes no semantic arguments. Call it with {\"_elspeth_no_arguments\": true} exactly."
-        return "This tool takes no arguments. Call it with {}."
-    assert name == "set_metadata"
-    return "Remove unsupported root properties. Allowed properties: patch."
+    assert name == "get_expression_grammar"
+    if strict:
+        return "Tool 'get_expression_grammar' takes no semantic arguments. Call it with {\"_elspeth_no_arguments\": true} exactly."
+    return "This tool takes no arguments. Call it with {}."
 
 
-def _extra_refusal(name: str, strict: bool) -> dict[str, object]:
+def _refusal(name: str, case: str, strict: bool) -> dict[str, object]:
+    if case == "array":
+        return {"error": f"Tool '{name}' arguments must be a JSON object, got list."}
+    if name == "set_metadata":
+        return REFUSALS[case].body()
     if strict and name == "get_expression_grammar":
         return {"success": False, "error_code": "invalid_wire_envelope", "error": _instruction(name, strict)}
     body: dict[str, object] = {
@@ -97,7 +128,7 @@ def _extra_refusal(name: str, strict: bool) -> dict[str, object]:
     return body
 
 
-def _observe_schema_rejection(patch: pytest.MonkeyPatch, outcomes: list[ToolResult | ToolArgumentError]) -> None:
+def _observe_schema_rejection(patch: pytest.MonkeyPatch, outcomes: list[ToolResult | ToolArgumentError | RefusedFrameObservation]) -> None:
     validate = tool_batch.require_schema_valid_arguments
 
     def observe_schema(tool_name: str, arguments: object) -> None:
@@ -110,11 +141,21 @@ def _observe_schema_rejection(patch: pytest.MonkeyPatch, outcomes: list[ToolResu
     patch.setattr(tool_batch, "require_schema_valid_arguments", observe_schema)
 
 
-def _arguments(name: str, case: str, strict: bool) -> dict[str, Any]:
+def _arguments(name: str, case: str, strict: bool) -> Any:
+    if case in _MARKERS:
+        assert name == "get_expression_grammar" and (strict or case in ("false-marker", "true-marker"))
+        return _MARKERS[case]
     arguments = json.loads(_INPUTS[name, case])
-    if strict and name == "set_metadata":
-        arguments["patch"]["description"] = None
-    if strict and name == "get_expression_grammar" and case == "read":
+    if (
+        strict
+        and name == "set_metadata"
+        and case not in ("array", *UNCONFORMING)
+        and "patch" in arguments
+        and type(arguments["patch"]) is dict
+    ):
+        # The strict wire names every field. Null stands for a field that the call leaves alone.
+        arguments["patch"] = {"name": None, "description": None, **arguments["patch"]}
+    if strict and name == "get_expression_grammar" and case in _READS:
         return {"_elspeth_no_arguments": True}
     return arguments
 
@@ -128,7 +169,7 @@ def _feedback(messages: list[dict[str, Any]], call_id: str) -> tuple[WireBlock, 
 class WebStep:
     before: CompositionState
     after: CompositionState
-    actual: ToolResult | ToolArgumentError
+    actual: ToolResult | ToolArgumentError | RefusedFrameObservation
     admitted: str | None
     invocation: ComposerToolInvocation
     stored: ComposerDiagnosticEvidence
@@ -143,8 +184,10 @@ class WebStep:
         assert stored.tool_name == inv.tool_name and stored.tool_call_id == inv.tool_call_id
         assert stored.status == inv.status.value
         assert stored.arguments.disposition == stored.result.disposition == "retained"
-        if inv.strict_sent and (inv.tool_name == "set_metadata" or (inv.tool_name == "get_expression_grammar" and inv.wire_conformant)):
-            # Strict padding and the no-argument marker are decoded before P4 compares
+        assert authoring.raw_arguments is not None and authoring.arguments_canonical is not None
+        sent = json.loads(authoring.raw_arguments)
+        if type(sent) is dict and sent != json.loads(authoring.arguments_canonical):
+            # Null for a field left alone and the no-argument marker are decoded before P4 compares
             # wire to semantic bytes. P4 explicitly omits that wire text today.
             assert stored.wire_arguments.disposition == "unavailable"
             assert stored.wire_arguments.reasons == ("semantic_mismatch",)
@@ -159,6 +202,9 @@ class WebStep:
                 "_redaction_status": "invalid_tool_arguments",
                 "error_class": "ToolArgumentError",
             }
+        elif inv.error_category is ToolArgumentErrorCategory.WIRE_NOT_OBJECT:
+            # The record of a call always holds an object. The private copy keeps what was sent.
+            assert json.loads(inv.arguments_canonical) == {"_decoded_non_object": sent}
         else:
             assert (stored.arguments.content, stored.arguments.retained_sha256) == (inv.arguments_canonical, inv.arguments_hash)
         assert (stored.result.content, stored.result.retained_sha256) == (inv.result_canonical, inv.result_hash)
@@ -204,7 +250,7 @@ async def _execute(ref: ObservationRef, surface: SurfaceKey) -> WebExecution:
     dialect = surface.member.dialect
     assert dialect is not None
     strict = dialect is _STRICT
-    cases = ("extra", _REPAIR[name]) if ref.case_id == "root-repair" else (ref.case_id,)
+    cases = _sequence(name, ref.case_id)
     session_id = UUID(int=1, version=4)
     sid = str(session_id)
     settings = _settings_for(dialect)
@@ -229,7 +275,7 @@ async def _execute(ref: ObservationRef, surface: SurfaceKey) -> WebExecution:
         )
     requests: list[dict[str, Any]] = []
     batches: list[tuple[CompositionState, _DispatchOutcome]] = []
-    outcomes: list[ToolResult | ToolArgumentError] = []
+    outcomes: list[ToolResult | ToolArgumentError | RefusedFrameObservation] = []
     admissions: dict[int, str] = {}
     ids = tuple(f"call_{index}" for index in range(len(cases)))
     pending: list[int] = []
@@ -243,10 +289,15 @@ async def _execute(ref: ObservationRef, surface: SurfaceKey) -> WebExecution:
         if index >= len(cases):
             assert index <= len(cases) + 2, kwargs["messages"][-1]
             return _make_llm_response(content="Done.")
-        if index:
+        arguments = _arguments(name, cases[index], strict)
+        if index and _refused(name, cases[index - 1]):
             feedback = json.loads(_feedback(kwargs["messages"], ids[index - 1])[0].text)
-            assert feedback == _extra_refusal(name, strict)
-        return _tool_batch_response((ids[index], name, _arguments(name, cases[index], strict)))
+            told = instructed_arguments(feedback, _arguments(name, cases[index - 1], strict))
+            # The repaired call is the one that the refusal asks for. Only a refusal that names no call leaves it to the case.
+            arguments = arguments if told is None else told
+        reply = _tool_batch_response((ids[index], name, {}))
+        reply.choices[0].message.tool_calls[0].function.arguments = json.dumps(arguments)
+        return reply
 
     batch = tool_batch.run_tool_batch
     admit = ToolArgumentBinding.admit
@@ -257,6 +308,16 @@ async def _execute(ref: ObservationRef, surface: SurfaceKey) -> WebExecution:
         initial = acc.state
         dispatch, used = await batch(acc=acc, **kwargs)
         batches.append((initial, dispatch))
+        if len(outcomes) < len(batches):
+            # No executor ran: the call was answered from the cache, or its arguments were not an object.
+            (answered,) = dispatch.tool_outcomes
+            (record,) = dispatch.private_invocations
+            if type(answered.response) is ToolResult:
+                assert record.cache_hit is True
+                outcomes.append(answered.response)
+            else:
+                assert record.error_category is ToolArgumentErrorCategory.WIRE_NOT_OBJECT and record.result_canonical is not None
+                outcomes.append(RefusedFrameObservation(FrameBoundary.WEB_REPLY, record.error_category.value, record.result_canonical))
         return dispatch, used
 
     def observe_admit(self: ToolArgumentBinding, tool_name: str, *args: Any, **kwargs: Any) -> BoundToolCall:
@@ -340,16 +401,19 @@ async def _execute(ref: ObservationRef, surface: SurfaceKey) -> WebExecution:
                 ResourceObservation((pending[index], pending[index + 1]), None, None),
             )
         )
-    if name == "set_metadata" and cases[-1] == "rename":
+    if name == "set_metadata" and cases[-1] in _EDITS:
         head = await sessions.get_current_state(session_id)
         assert head is not None and str(head.id) == responses[-1]["composition_state_id"]
-        assert head.metadata_ == {"name": "Dispatch", "description": "Saved description"}
+        saved = _EDITS[cases[-1]].applied(before.metadata)
+        assert head.metadata_ == {"name": saved.name, "description": saved.description}
     return WebExecution(ref, surface, tuple(steps))
 
 
 async def run_web_case(snapshot: RegistrarSnapshot, tool: ToolId, case_id: str) -> tuple[WebExecution, ...]:
+    """Run the case on each dialect that has it. The two forms of the arguments do not have all their faults in common."""
     name = tool.value
-    if name not in _REPAIR or (case_id != "root-repair" and (name, case_id) not in _INPUTS):
+    variants = VARIANTS[name, case_id] if (name, case_id) in VARIANTS else ()
+    if name not in _REPAIR or case_id.startswith("approval-") or not any(variant.startswith("web.") for variant in variants):
         raise ValueError(f"unknown Web case: {name}/{case_id}")
     record = InventoryRecord(
         tool, snapshot.origins()[name], dict(snapshot.declared_kinds)[name], (), eligibility_for(snapshot, name).members
@@ -359,7 +423,9 @@ async def run_web_case(snapshot: RegistrarSnapshot, tool: ToolId, case_id: str) 
         surface = fact.surface
         if surface.carrier is Carrier.WEB_TURN and surface.lifecycle is Lifecycle.CALL:
             assert surface.member.dialect is not None
-            runs.append(await _execute(ObservationRef(tool, case_id, f"web.{surface.member.dialect.value}"), surface))
+            variant = f"web.{surface.member.dialect.value}"
+            if variant in variants:
+                runs.append(await _execute(ObservationRef(tool, case_id, variant), surface))
     return tuple(runs)
 
 
@@ -389,36 +455,54 @@ def _assert_targets(state: CompositionState, data: dict[str, Any]) -> None:
 def assert_web_meaning(run: WebExecution) -> None:
     name, case = run.ref.tool.value, run.ref.case_id
     strict = run.surface.member.dialect is _STRICT
-    cases = ("extra", _REPAIR[name]) if case == "root-repair" else (case,)
+    cases = _sequence(name, case)
     for index, (step, expected) in enumerate(zip(run.steps, cases, strict=True)):
         step.check_reload()
         inv = step.invocation
         actual = step.actual
         assert inv.tool_call_id == f"call_{index}" and inv.tool_name == name
         assert inv.version_before == step.before.version
-        assert step.before == run.steps[0].before
+        assert step.before == (run.steps[index - 1].after if index else run.steps[0].before)
         assert step.resources.pending_proposals == (0, 0)
-        assert step.wire.wire_conformant is (expected != "extra")
+        # The wire schema cannot say that a name is not blank. The tool's own model refuses such a name.
+        conformant = expected == "blank-name" or not (_refused(name, expected) or expected in UNCONFORMING)
+        assert step.wire.wire_conformant is conformant
+        # Only a repeated read may come from the cache of this turn. A write is run each time.
+        assert inv.cache_hit is (name != "set_metadata" and expected == "repeat" and index == 1)
         assert step.wire.strict_stamp is (True if strict else None)
         assert inv.private_authoring is not None and inv.private_authoring.raw_arguments == json.dumps(_arguments(name, expected, strict))
         assert step.stored.arguments.content is not None
-        assert json.loads(step.stored.arguments.content) == json.loads(_INPUTS[name, expected])
+        if expected == "array":
+            assert json.loads(step.stored.arguments.content) == []
+        else:
+            semantic = _MARKERS[expected] if expected in _MARKERS else json.loads(_INPUTS[name, expected])
+            assert json.loads(step.stored.arguments.content) == semantic
         tool = step.wire.blocks[0]
         assert tool.role == "tool" and tool.call_id == inv.tool_call_id
         payload = json.loads(tool.text)
-        if expected == "extra":
+        if expected == "array":
+            assert type(actual) is RefusedFrameObservation and step.admitted is None
+            assert step.after == step.before and inv.version_after is None and inv.status is ComposerToolStatus.ARG_ERROR
+            assert actual.code == inv.error_category == ToolArgumentErrorCategory.WIRE_NOT_OBJECT
+            assert payload == _refusal(name, expected, strict) == json.loads(actual.answer)
+            continue
+        if _refused(name, expected):
             assert type(actual) is ToolArgumentError and step.admitted is None
             assert step.after == step.before and inv.version_after is None
             assert inv.status is ComposerToolStatus.ARG_ERROR and inv.error_category is actual.category
             if strict and name == "get_expression_grammar":
                 assert actual.category is ToolArgumentErrorCategory.WIRE_ENVELOPE
                 assert actual.code == "invalid_wire_envelope"
+            elif name == "set_metadata":
+                refused = REFUSALS[expected]
+                assert (actual.code, actual.category) == (refused.code, refused.category)
+                assert actual.schema_violations == (refused.schema_violation,)
             else:
                 assert actual.category is ToolArgumentErrorCategory.SCHEMA_SHAPE and actual.code == "schema_validation"
                 assert actual.schema_violations == (
                     SchemaViolation((), SchemaViolationCode.UNEXPECTED, remove_root_extras=name != "inspect_prompt_targets"),
                 )
-            assert tool.text == json.dumps(_extra_refusal(name, strict))
+            assert tool.text == json.dumps(_refusal(name, expected, strict))
             assert inv.result_canonical is not None and json.loads(inv.result_canonical) == payload
             continue
         assert type(actual) is ToolResult and actual.updated_state == step.after
@@ -436,10 +520,9 @@ def assert_web_meaning(run: WebExecution) -> None:
         data = deep_thaw(actual.data)
         assert payload["data"] == data
         if name == "set_metadata":
-            assert step.after == replace(
-                step.before, version=step.before.version + 1, metadata=PipelineMetadata(name="Dispatch", description="Saved description")
-            )
-            assert data == {"changed_fields": ["name"]}
+            edit = _EDITS[expected]
+            assert step.after == replace(step.before, version=step.before.version + 1, metadata=edit.applied(step.before.metadata))
+            assert data == edit.receipt(step.before.metadata)
         else:
             assert step.after == step.before and actual.affected_nodes == ()
             if name == "inspect_prompt_targets":
