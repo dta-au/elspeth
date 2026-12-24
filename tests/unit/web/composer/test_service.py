@@ -5890,7 +5890,7 @@ class TestComposerSamplingConfig:
             assert call.kwargs["max_retries"] == 0
         assert guard_requests == [
             {"userPrompt": "Hello", "documents": []},
-            {"userPrompt": "", "documents": ['{"content":"Hello","role":"user"}']},
+            {"userPrompt": "", "documents": ['{"role":"user"}\nMessage 0, content part 0:\nHello']},
         ]
 
     @pytest.mark.asyncio

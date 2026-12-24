@@ -204,7 +204,7 @@ def test_an_unparseable_url_does_not_stop_the_scan(value: object) -> None:
 )
 def test_url_text_the_parser_rejects_still_gets_the_userinfo_and_parameter_checks(value: str, category: str) -> None:
     with pytest.raises(ValueError):
-        urlparse(value)
+        urlparse(value.removeprefix("see "))
 
     finding = find_credential_material(value)
 

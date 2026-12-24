@@ -710,10 +710,10 @@ async def test_visible_companion_rolls_back_with_its_actual_tool_cohort(visible_
     assert await service.get_messages(session.id, limit=None) == []
 
 
-def test_capture_redacts_whole_assignment_and_has_no_authored_uuid_key_exemption():
+def test_capture_redacts_a_key_and_keeps_an_ordinary_identity():
     from tests.unit.web.composer.test_turn_effects import CONTEXT
 
-    secret = '{"api_key":"SYNTHETIC_DURABLE_SECRET_CANARY"}'  # secret-scan: allow-this-line
+    secret = json.dumps({"api_key": "sk-" + "d" * 30})
     captured = VisibleToolEvent.capture(
         context=CONTEXT,
         request_id="request",
@@ -726,7 +726,7 @@ def test_capture_redacts_whole_assignment_and_has_no_authored_uuid_key_exemption
         display_arguments="{}",
         display_result="{}",
     )
-    assert "SYNTHETIC_DURABLE_SECRET_CANARY" not in captured.payload_json
+    assert "d" * 30 not in captured.payload_json
     assert captured.payload_hash == hashlib.sha256(captured.payload_json.encode()).hexdigest()
     identity = "12345678-1234-1234-1234-123456789012"
     for key in ("blob_id", "ordinary_key"):
@@ -743,7 +743,7 @@ def test_capture_redacts_whole_assignment_and_has_no_authored_uuid_key_exemption
             display_arguments="{}",
             display_result="{}",
         )
-        assert identity not in projected.payload_json
+        assert identity in projected.payload_json
 
 
 @pytest.mark.parametrize(
@@ -896,14 +896,15 @@ async def test_historical_hash_valid_inline_evidence_is_private_readable_but_ref
     assert stored == [legacy_envelope]
 
 
-def test_pipeline_capture_with_a_redaction_across_json_fields_records_explicit_gaps_and_roundtrips():
+def test_pipeline_capture_whose_redaction_breaks_the_json_records_explicit_gaps_and_roundtrips():
     from tests.unit.web.composer.test_turn_effects import CONTEXT
 
     authored = json.dumps(
         {
             "source": {"inline_blob": {"content": "PRIVATE_INLINE_CANARY"}},
             "ordinary": "KEEP",
-            "options": {"target": "mysql://user:SYNTHETIC_ASSIGNMENT_CANARY", "note": "x@y"},
+            # The marker replaces the address up to its closing quote, and the escape of that quote goes with it.
+            "options": {"note": 'Read "https://user:SYNTHETIC_LOGIN_CANARY@db.test/" first'},
         },
         separators=(",", ":"),
     )
@@ -924,7 +925,7 @@ def test_pipeline_capture_with_a_redaction_across_json_fields_records_explicit_g
         assert payload[slot] is None
         assert slot + "_credential_redaction_invalid_json" in payload["availability_gaps"]
     assert "PRIVATE_INLINE_CANARY" not in event.payload_json
-    assert "SYNTHETIC_ASSIGNMENT_CANARY" not in event.payload_json
+    assert "SYNTHETIC_LOGIN_CANARY" not in event.payload_json
     assert VisibleToolEvent.from_envelope(event.to_envelope()) == event
 
 

@@ -527,7 +527,7 @@ def test_graph_redacts_nested_credentials_preserving_ordinary_values_and_blob_id
     options = {
         "profile": {"label": "ORDINARY_PROFILE_CANARY", "authorization": "PRIVATE_HEADER_CANARY"},
         "lookup": {"ordinary": "ORDINARY_LOOKUP_CANARY", "api_key": "PRIVATE_LOOKUP_CANARY"},
-        "prompt_template": "Review {{ row.field_01 }}. " + "x " * 600 + " api_key=PRIVATE_PROMPT_CANARY END_PROMPT_CANARY",
+        "prompt_template": "Review {{ row.field_01 }}. " + "x " * 600 + f" sk-{'p' * 30} END_PROMPT_CANARY",
     }
     state = replace(
         state,
@@ -538,14 +538,14 @@ def test_graph_redacts_nested_credentials_preserving_ordinary_values_and_blob_id
     )
     arguments = _owner()._build_checkpoint_arguments(phase="end", state=state)
     message = build_advisor_user_message(arguments)
-    assert "PRIVATE_" not in message
+    assert "PRIVATE_" not in message and "p" * 30 not in message
     for marker in ("ORDINARY_PROFILE_CANARY", "ORDINARY_LOOKUP_CANARY", "END_PROMPT_CANARY", "12345678-1234-1234-1234-123456789012"):
         assert marker in message, marker
     assert "redacted" in message
     parts = advisor_user_content_parts(arguments)
     assert "".join(part.text for part in parts) == message
     inspection = "\n".join(part.inspection_text or part.text for part in parts)
-    assert "PRIVATE_" not in inspection
+    assert "PRIVATE_" not in inspection and "p" * 30 not in inspection
     assert all(part.trust is None for part in parts)
 
 
@@ -564,7 +564,7 @@ def test_multi_query_templates_and_additional_query_semantics_survive(query_shap
     assert template in "\n".join(part.inspection_text or part.text for part in parts)
 
 
-def test_configured_source_reference_preservation_is_positional_and_grants_no_trust() -> None:
+def test_only_the_configured_source_reference_is_marked_and_grants_no_trust() -> None:
     reference = "12345678-1234-1234-1234-123456789012"
     state = _graph()
     state = replace(
@@ -576,8 +576,9 @@ def test_configured_source_reference_preservation_is_positional_and_grants_no_tr
     )
     arguments = _owner()._build_checkpoint_arguments(phase="end", state=state)
     message = build_advisor_user_message(arguments)
-    assert message.count(reference) == 1
-    assert "configured reference; existence and access not verified" in message
+    # The prompt and the profile hold the same text and stay as written; only the source's own reference gets the mark.
+    assert message.count(reference) == 3
+    assert message.count("configured reference; existence and access not verified") == 1
     assert "INTERNAL_FILE_CANARY" not in message
     parts = advisor_user_content_parts(arguments)
     assert "".join(part.text for part in parts) == message
@@ -592,7 +593,7 @@ def test_configured_source_reference_preservation_is_positional_and_grants_no_tr
         content_parts=(parts,),
     )
     assert supported
-    assert "\n".join(request.documents).count(reference) == 1
+    assert "\n".join(request.documents).count(reference) == 3
 
 
 @pytest.mark.parametrize("reference", ["private-storage/path", "api_key=PRIVATE_SOURCE_REF_CANARY", 1234])
@@ -609,9 +610,7 @@ def test_invalid_configured_source_reference_is_explicitly_redacted(reference: o
 
 
 def test_real_cross_unit_credential_redaction_preserves_exact_opaque_fallback() -> None:
-    summary = AdvisorSummaryParts(
-        (PromptGuardContentPart("VISIBLE_BEFORE api_"), PromptGuardContentPart("key=PRIVATE_JOINED_CANARY VISIBLE_AFTER"))
-    )
+    summary = AdvisorSummaryParts((PromptGuardContentPart("VISIBLE_BEFORE sk-"), PromptGuardContentPart("j" * 30 + " VISIBLE_AFTER")))
     arguments = advisor_request(
         trigger="deterministic_end_checkpoint",
         problem_summary="Inspect supplied evidence.",
@@ -619,7 +618,7 @@ def test_real_cross_unit_credential_redaction_preserves_exact_opaque_fallback() 
         summary_parts=summary,
     )
     message = build_advisor_user_message(arguments)
-    assert "PRIVATE_JOINED_CANARY" not in message
+    assert "j" * 30 not in message
     assert "VISIBLE_BEFORE" in message and "VISIBLE_AFTER" in message
     parts = advisor_user_content_parts(arguments)
     assert "".join(part.text for part in parts) == message
@@ -650,7 +649,7 @@ def test_existing_guard_limit_preserves_or_refuses_complete_configured_prompt(ex
 @pytest.mark.parametrize("surface", ["lookup", "mapping", "field_mapping", "headers"])
 @pytest.mark.parametrize("ambiguous", [False, True], ids=["ordinary-keys", "redacted-key-collision"])
 def test_redaction_never_silently_merges_authored_mapping_values(surface: str, ambiguous: bool) -> None:
-    keys = ("first@example.test", "second@example.test") if ambiguous else ("first", "second")
+    keys = ("sk-" + "f" * 30, "sk-" + "s" * 30) if ambiguous else ("first", "second")
     values = {keys[0]: "FIRST_MAPPING_VALUE", keys[1]: "SECOND_MAPPING_VALUE"}
     state = _graph()
     if surface == "field_mapping":

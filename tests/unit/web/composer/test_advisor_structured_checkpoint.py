@@ -185,7 +185,7 @@ async def test_structured_reply_records_counts_before_any_terminal_publication(m
     assert verdict.findings_text == "TECHNICAL_CANARY: rate needs page content."
     assert verdict.ok and verdict.blocking
     assert verdict.note is not None and "USER_CANARY" in verdict.note
-    assert "https://" not in verdict.note and "person@example.org" not in verdict.note
+    assert "https://" not in verdict.note
     record = service._sessions_service.add_message.calls[0].kwargs["tool_calls"][0]["pass"]
     expected = {
         "provider_attempts": 1,

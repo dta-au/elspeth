@@ -75,7 +75,6 @@ def test_tools_absence_and_empty_are_distinct(tools) -> None:
     [
         ('{"password":"synthetic-private-value"}', "{}", "credential_field"),
         ('{"pass\\u0077ord":"synthetic-private-value"}', "{}", "credential_field"),
-        ('{"note":"password\\u003dsynthetic-private-value"}', "{}", "recognized_credential"),
         ('{"note":"https://synthetic-user:synthetic-pass@example.invalid"}', "{}", "recognized_credential"),
         ("{}", '{"api_key":"synthetic-private-value"}', "credential_field"),
         ('{"a":1,"a":2}', "{}", "duplicate_keys"),

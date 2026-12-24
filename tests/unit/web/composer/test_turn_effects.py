@@ -322,7 +322,7 @@ def test_scoped_limitation_survives_supported_work_without_authorizing_a_request
     review = evidence.abandonment_context(request="Inspect", current_state=_state(), plugin_snapshot=snapshot, messages=())
     decision = AdvisorAbandonmentResponse(
         decision="CONTINUE_WITH_LIMITATION",
-        reason="Operation B is unavailable; contact private@example.test.",
+        reason=f"Operation B is unavailable; the reply named sk-{'t' * 30}.",
         next_action="Complete supported operation A.",
         question=None,
     )
@@ -341,7 +341,7 @@ def test_scoped_limitation_survives_supported_work_without_authorizing_a_request
     assert limitations[0]["binding"] == review.binding
     assert limitations[0]["reviewed_graph_hash"] == review.graph_hash
     assert limitations[0]["reason"] == decision.reason
-    assert "private@example.test" not in provider["historical_authoring_limitations"][0]["reason"]
+    assert "t" * 30 not in provider["historical_authoring_limitations"][0]["reason"]
     assert "authoring_stop_review" not in payload
     assert not evidence.confirmed_abandonment(current_state=changed, plugin_snapshot=snapshot)
     other = _evidence().review_candidate(candidate="A is saved; B remains unavailable.", request="Inspect", current_state=changed)

@@ -391,7 +391,9 @@ def test_copy_cannot_restore_independent_category_or_digest() -> None:
 
 
 def test_structured_reason_is_not_scrubbed_again_as_prose() -> None:
-    carrier = audit.record_transform_reason({"reason": "invalid_input", "response": {"password": "synthetic"}})
+    # Read as one text, the address and the next field's "@" look like one address with a login.
+    response = {"password": "synthetic", "server": "mysql://db:3306", "to": "a@b"}
+    carrier = audit.record_transform_reason({"reason": "invalid_input", "response": response})
     assert "synthetic" not in carrier.text
     assert scrub_text_for_audit(carrier.text) != carrier.text
     assert FailureInfo.from_recorded(carrier).message == carrier.text

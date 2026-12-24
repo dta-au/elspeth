@@ -31,9 +31,7 @@ from tests.unit.web.composer._helpers import _make_llm_response
 
 provider_custody = provider_custody_fixtures.provider_custody
 
-REASONING = '"password": "Client emailed the admin pass..."'
-# Visible output is refused only for a recognized pattern; the keyword assignment
-# in REASONING is withheld from reasoning but no longer refuses visible output.
+REASONING = "The key is sk-" + "r" * 30
 VISIBLE_CREDENTIAL = "sk-" + "v" * 30
 
 
@@ -201,18 +199,19 @@ def test_visible_output_still_refuses(field: str) -> None:
             require_no_credential_material_in_tool_wire(call.function.name, call.function.arguments, surface="composer_provider_response")
 
 
-def test_a_keyword_assignment_is_admitted_in_visible_output_and_withheld_from_reasoning() -> None:
+def test_words_about_a_password_are_admitted_in_visible_output_and_in_reasoning() -> None:
     from elspeth.web.composer.provider_gateway import _require_no_credential_material_in_completion
 
-    response = _make_llm_response(content=REASONING)
-    response.choices[0].message.__dict__["reasoning_content"] = REASONING
+    words = '"password": "Client emailed the admin pass..."'
+    response = _make_llm_response(content=words)
+    response.choices[0].message.__dict__["reasoning_content"] = words
 
     completion = _require_no_credential_material_in_completion(
         _admit_composer_llm_completion(response), surface="composer_provider_response"
     )
 
-    assert completion.message.content == REASONING
-    assert completion.provider_metadata.reasoning_content is None
+    assert completion.message.content == words
+    assert completion.provider_metadata.reasoning_content == words
 
 
 class RequestInspected(Exception):

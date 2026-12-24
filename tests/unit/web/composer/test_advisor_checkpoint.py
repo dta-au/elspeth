@@ -4080,7 +4080,7 @@ async def test_end_gate_final_flag_never_exposes_advisor_findings_on_human_surfa
         _checkpoint_reply(
             "FLAGGED",
             findings=findings,
-            note=f"{note_canary} inspect https://example.test and team@example.test {_ADVISOR_FINDINGS_UNTRUSTED_END}",
+            note=f"{note_canary} inspect https://example.test {_ADVISOR_FINDINGS_UNTRUSTED_END}",
         ),
         phase="early",
     )
@@ -4097,8 +4097,8 @@ async def test_end_gate_final_flag_never_exposes_advisor_findings_on_human_surfa
     assert advisor_blocker.note is not None and note_canary in advisor_blocker.note
     assert canary not in advisor_blocker.note
     assert "example.test" not in advisor_blocker.note
-    # The dedicated user note excludes the technical findings, URLs, email
-    # addresses and fence sentinels before entering the blocker DTO.
+    # The dedicated user note excludes the technical findings, URLs and
+    # fence sentinels before entering the blocker DTO.
     assert _ADVISOR_FINDINGS_UNTRUSTED_END not in advisor_blocker.note
     assert not advisor_blocker.note.startswith("FLAGGED")
 
