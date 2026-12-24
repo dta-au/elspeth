@@ -2327,6 +2327,11 @@ EXPECTED_SITES: dict[str, tuple[Site, ...]] = {
         ),
         ("_locked_read_ready_blob", "route", "BlobServiceImpl(session_engine, Path(data_dir), session_operation_authority=authority)"),
     ),
+    # A section of the imported file, read for the keys that the import would lose; no store is opened.
+    "web/composer/yaml_importer.py": (
+        ("_reject_unimportable_sections", "bind", "payload_store = doc['payload_store']"),
+        ("_reject_unimportable_sections", "argument", "isinstance[0] = payload_store"),
+    ),
     "web/config.py": (
         ("WebSettings", "bind", "payload_store_path: Path | None = None"),
         ("WebSettings.get_payload_store_path", "parent root", "return self.payload_store_path"),
