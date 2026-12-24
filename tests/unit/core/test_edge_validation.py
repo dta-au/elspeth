@@ -221,6 +221,9 @@ def test_edge_validation_timing_from_plugin_instances() -> None:
             # SinkProtocol spelling surface: this fake declares no schema field names beyond its required fields.
             return frozenset(self.declared_required_fields)
 
+        def write_target(self) -> None:
+            return None
+
         config: ClassVar[dict[str, Any]] = {}
         input_schema: ClassVar[type[PluginSchema]] = ConsumerSchema  # Needs: id, name, email
         _on_write_failure: str = "discard"
