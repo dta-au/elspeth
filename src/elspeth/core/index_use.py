@@ -1,9 +1,9 @@
-"""Write statements so that a database finds the narrow index whatever order the indexes have.
+"""Write statements so that SQLite finds the narrow index whatever order the indexes have.
 
 Without statistics SQLite rates two indexes as equal when a statement fixes as
 many of their columns, and then takes one by creation order. One of them may
-hold a handful of rows and the other the whole run. PostgreSQL breaks a tie in
-the same way.
+hold a handful of rows and the other the whole run. PostgreSQL chooses by its
+statistics, so both forms here change the text for SQLite alone.
 """
 
 from __future__ import annotations
@@ -15,6 +15,7 @@ from sqlalchemy import BinaryExpression, ColumnElement, MetaData, tuple_
 from sqlalchemy.ext.compiler import compiles
 from sqlalchemy.sql.compiler import SQLCompiler
 from sqlalchemy.sql.elements import Grouping
+from sqlalchemy.sql.operators import and_
 from sqlalchemy.util import OrderedSet
 
 
@@ -30,12 +31,13 @@ def fix_index_order(metadata: MetaData) -> None:
 
 
 def checked_only(condition: ColumnElement[bool]) -> ColumnElement[bool]:
-    """Test ``condition`` on the rows that the rest of the statement finds. No index is used for it.
+    """Let SQLite test ``condition`` on the rows that the rest of the statement finds, and use no index for it.
 
     Put it around a condition that a whole run shares, beside a key that names
-    a few rows.
+    a few rows. Other databases get the plain condition.
     """
-    return condition.is_(True)
+    test = condition.is_(True)
+    return _Checked(test.left, test.right, test.operator, type_=test.type, negate=test.negate)
 
 
 def rows_in(columns: Sequence[ColumnElement[Any]], rows: Collection[tuple[Any, ...]]) -> ColumnElement[bool]:
@@ -47,6 +49,23 @@ def rows_in(columns: Sequence[ColumnElement[Any]], rows: Collection[tuple[Any, .
     """
     test = tuple_(*columns).in_(rows)
     return BinaryExpression(test.left, _RowList(test.right), test.operator, type_=test.type)
+
+
+class _Checked(BinaryExpression[bool]):
+    """``condition IS 1`` for SQLite, and ``condition`` for every other database."""
+
+    inherit_cache = True
+
+
+@compiles(_Checked)
+def _checked(element: _Checked, compiler: SQLCompiler, **kw: Any) -> str:
+    condition = element.left.element if isinstance(element.left, Grouping) else element.left
+    return compiler.process(condition.self_group(against=and_), **kw)
+
+
+@compiles(_Checked, "sqlite")
+def _checked_sqlite(element: _Checked, compiler: SQLCompiler, **kw: Any) -> str:
+    return compiler.process(BinaryExpression(element.left, element.right, element.operator), **kw)
 
 
 class _RowList(Grouping[Any]):

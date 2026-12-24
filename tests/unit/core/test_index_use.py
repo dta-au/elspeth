@@ -1,7 +1,7 @@
 """One creation order for the indexes of a table, and statements that do not depend on it.
 
-SQLite and PostgreSQL break ties between equally good indexes by their creation
-order, so the order is part of what a store does.
+SQLite breaks a tie between equally good indexes by their creation order, so
+the order is part of what a store does.
 """
 
 from __future__ import annotations
@@ -9,8 +9,9 @@ from __future__ import annotations
 from typing import Any
 
 import pytest
-from sqlalchemy import Column, Connection, Engine, Index, Integer, MetaData, String, Table, create_engine, select, tuple_
+from sqlalchemy import Column, Connection, Engine, Index, Integer, MetaData, String, Table, and_, create_engine, event, or_, select, tuple_
 from sqlalchemy.dialects import postgresql, sqlite
+from sqlalchemy.engine.interfaces import CacheStats
 from sqlalchemy.pool import StaticPool
 
 from elspeth.core.index_use import checked_only, fix_index_order, rows_in
@@ -105,6 +106,54 @@ def test_a_list_of_rows_is_looked_up_in_the_index_of_its_columns(work: Engine, c
         # An older SQLite seeks by the text column and tests the number.
         assert "USING INDEX by_row (token=?" in _plan(conn, statement)
         assert sorted(tuple(row) for row in conn.execute(statement)) == ROWS[:count]
+
+
+def _text(statement: Any, dialect: Any) -> str:
+    return str(statement.compile(dialect=dialect, compile_kwargs={"render_postcompile": True}))
+
+
+RUN, TOKEN, PART = WORK.c.run, WORK.c.token, WORK.c.part
+
+
+@pytest.mark.parametrize(
+    "write",
+    [
+        pytest.param(lambda form: select(PART).where(form(RUN == "r")), id="alone"),
+        pytest.param(lambda form: select(PART).where(form(RUN == "r"), TOKEN == "a").where(form(PART == 1)), id="beside-others"),
+        pytest.param(lambda form: select(PART).where(form(and_(RUN == "r", PART == 1)), TOKEN == "a"), id="and-inside"),
+        pytest.param(lambda form: select(PART).where(form(or_(RUN == "r", PART == 1)), TOKEN == "a"), id="or-inside"),
+        pytest.param(lambda form: select(PART).where(or_(form(RUN == "r"), TOKEN == "a")), id="in-an-or"),
+        pytest.param(lambda form: select(PART).where(form(RUN.in_(["r", "s"])), TOKEN == "a"), id="list"),
+        pytest.param(lambda form: WORK.update().where(form(RUN == "r"), TOKEN == "a").values(part=2), id="update"),
+    ],
+)
+def test_a_checked_condition_changes_its_text_for_sqlite_alone(write: Any) -> None:
+    ours = write(checked_only)
+    steered, plain = write(lambda condition: condition.is_(True)), write(lambda condition: condition)
+
+    assert _text(ours, sqlite.dialect()) == _text(steered, sqlite.dialect()) != _text(plain, sqlite.dialect())
+    assert _text(ours, postgresql.dialect()) == _text(plain, postgresql.dialect()) != _text(steered, postgresql.dialect())
+
+
+def test_a_negated_checked_condition_negates_all_of_it(work: Engine) -> None:
+    others = select(TOKEN, PART).where(~checked_only(and_(TOKEN == "a", PART == 1))).order_by(TOKEN, PART)
+
+    with work.connect() as conn:
+        assert [tuple(row) for row in conn.execute(others)] == [("a", 2), ("b", 2), ("c", 3), ("d", 4)]
+    assert "WHERE (work.token = %(token_1)s AND work.part = %(part_1)s) IS NOT true" in _text(others, postgresql.dialect())
+
+
+def test_both_forms_keep_a_statement_in_the_compile_cache() -> None:
+    engine = create_engine("sqlite://", poolclass=StaticPool, query_cache_size=10)
+    compiled: list[bool] = []
+    event.listen(engine, "after_cursor_execute", lambda *call: compiled.append(call[4].cache_hit is CacheStats.CACHE_HIT))
+    with engine.connect() as conn:
+        WORK.create(conn)
+        compiled.clear()
+        for run, rows in (("r", ROWS), ("s", ROWS[:1])):
+            conn.execute(select(PART).where(checked_only(WORK.c.run == run), rows_in((TOKEN, PART), rows)))
+
+    assert compiled == [False, True]
 
 
 def test_a_list_of_rows_changes_its_text_for_sqlite_alone() -> None:
