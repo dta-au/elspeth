@@ -17,8 +17,9 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$SCRIPT_DIR"
 
-# Per-example audit trails (the SchemaCompatibilityError culprit).
-find . -type d -name runs -prune -print0 | while IFS= read -r -d '' d; do
+# Per-example audit trails (the SchemaCompatibilityError culprit). An example
+# with one folder for each variant names them runs_<variant>.
+find . -type d \( -name runs -o -name 'runs_*' \) -prune -print0 | while IFS= read -r -d '' d; do
   rm -f "$d"/*.db "$d"/*.db-wal "$d"/*.db-shm "$d"/*.journal.jsonl "$d"/*.journal.*.jsonl
   rm -rf "$d/payloads"
 done

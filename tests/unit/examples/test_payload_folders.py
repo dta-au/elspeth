@@ -220,8 +220,7 @@ def test_reset_deletes_each_database_with_its_payload_folder(tmp_path: Path) -> 
 
     assert result.returncode == 0, result.stdout + result.stderr
     deleted = _deleted_databases(configs, result.stdout)
-    assert {"threshold_gate/settings.yaml", "ab_llm_experiment/settings_models.yaml", "pdf_rasterize/settings.yaml"} <= deleted
-    assert {config.name for config in configs if config.journals} <= deleted
+    assert deleted == {config.name for config in configs}
     assert all(path.exists() for path in bystanders)
 
 

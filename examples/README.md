@@ -185,7 +185,8 @@ Some examples deliberately exercise failure accounting:
 
 Examples write a local audit trail to a database under their own `runs/`
 folder, usually `runs/audit.db`, and the payloads of that database to a folder
-beside it. The two belong together: ELSPETH refuses a payload folder with
+beside it. An example with one folder for each variant names them
+`runs_<variant>/`. The two belong together: ELSPETH refuses a payload folder with
 another database, so each settings file names its own `payload_store.base_path`
 and a database is deleted together with its payload folder. ELSPETH is pre-1.0 and
 does not migrate audit databases in place, so re-running an example after
