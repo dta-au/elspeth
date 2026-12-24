@@ -1302,7 +1302,8 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
 - A CSV sink with `include_error_reason` or `include_disposition_reason` writes a row whose error text the credential
   check withholds, with `<redacted-secret>` in place of the text, and the run continues.
 - Three displays read a row correctly that was processed more than once at a step, after a retry or when an interrupted
-  run was continued. The tree of `elspeth explain` shows the row and its outcome; it was missing there. The Web's
+  run was continued. The tree of `elspeth explain` shows the row and its outcome; it was missing there, and it now
+  stands under the steps of the attempt that counts, also when that attempt took another way or ended earlier. The Web's
   discard summary counts a row that a gate error discarded once, at that gate; it could count the row at two gates. A
   failed run's message and event no longer name a step whose failed attempt the same row later replaced.
 - The report of an interrupted run, and `elspeth resume` without `--execute`, say that a run with an output that

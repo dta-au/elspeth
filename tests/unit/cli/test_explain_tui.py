@@ -215,9 +215,9 @@ class TestExplainScreenLoading:
         lineage_result = SimpleNamespace(
             token=SimpleNamespace(token_id="tok-123", row_id="row-456"),
             node_states=(
-                SimpleNamespace(node_id="src-1"),
-                SimpleNamespace(node_id="tfm-1"),
-                SimpleNamespace(node_id="sink-1"),
+                SimpleNamespace(node_id="src-1", step_index=0, claim_first_attempt=0),
+                SimpleNamespace(node_id="tfm-1", step_index=1, claim_first_attempt=0),
+                SimpleNamespace(node_id="sink-1", step_index=2, claim_first_attempt=0),
             ),
             parent_tokens=(),
             outcome=None,
@@ -264,10 +264,10 @@ class TestExplainScreenLoading:
             self._make_node(node_id="sink-1", plugin_name="csv_sink", node_type=NodeType.SINK),
         ]
         edges = [FakeEdge(edge_id="edge-sink", from_node_id="src-1", to_node_id="sink-1", label="default")]
-        sink_state = SimpleNamespace(node_id="sink-1", state_id="state-sink")
+        sink_state = SimpleNamespace(node_id="sink-1", state_id="state-sink", step_index=1, claim_first_attempt=0)
         lineage_result = SimpleNamespace(
             token=SimpleNamespace(token_id="tok-123", row_id="row-456"),
-            node_states=(SimpleNamespace(node_id="src-1", state_id="state-src"), sink_state),
+            node_states=(SimpleNamespace(node_id="src-1", state_id="state-src", step_index=0, claim_first_attempt=0), sink_state),
             parent_tokens=(),
             outcome=TokenOutcome(
                 outcome_id="outcome-1",

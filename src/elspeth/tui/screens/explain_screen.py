@@ -6,12 +6,23 @@ Invalid state combinations are prevented at the type level.
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
+from itertools import groupby
 from typing import Protocol
 
 import structlog
 from sqlalchemy.exc import DatabaseError, OperationalError
 
-from elspeth.contracts import Artifact, NodeState, NodeStateCompleted, NodeStateFailed, NodeStateOpen, NodeStatePending, Token, TokenOutcome
+from elspeth.contracts import (
+    Artifact,
+    NodeState,
+    NodeStateCompleted,
+    NodeStateFailed,
+    NodeStateOpen,
+    NodeStatePending,
+    NodeType,
+    Token,
+    TokenOutcome,
+)
 from elspeth.contracts.audit import CallVerification
 from elspeth.contracts.freeze import freeze_fields
 from elspeth.core.landscape import LandscapeDB
@@ -42,6 +53,31 @@ class _LineageResultLike(Protocol):
 
     @property
     def outcome(self) -> TokenOutcome | None: ...
+
+
+# A row is taken up again at these nodes. The other kinds number their
+# attempts for themselves, and work behind one of them can start at 0 again.
+_NODES_A_CLAIM_WORKS_AT = frozenset({NodeType.TRANSFORM, NodeType.GATE})
+
+
+def _path_that_stands(states: Sequence[NodeState], node_types: Mapping[str, NodeType]) -> list[str]:
+    """The nodes the token went through, in step order, each named once.
+
+    Every attempt at a node is a state of its own. A run that is continued can
+    take a row up again and send it another way or end it earlier; the states
+    of the lost attempt behind that point are no part of the token's path.
+    """
+    path: list[str] = []
+    newest_claim = 0
+    for _step, at_step in groupby(sorted(states, key=lambda state: state.step_index), key=lambda state: state.step_index):
+        attempts = list(at_step)
+        if any(node_types[state.node_id] not in _NODES_A_CLAIM_WORKS_AT for state in attempts):
+            newest_claim = 0
+        else:
+            newest_claim = max(newest_claim, *(state.claim_first_attempt for state in attempts))
+            attempts = [state for state in attempts if state.claim_first_attempt == newest_claim]
+        path.extend(dict.fromkeys(state.node_id for state in attempts))
+    return path
 
 
 class InvalidStateTransitionError(Exception):
@@ -219,7 +255,11 @@ class ExplainScreen:
                         elif artifact.artifact_id in effect_members:
                             for token_id in effect_members[artifact.artifact_id]:
                                 artifacts_by_token_id.setdefault(token_id, []).append(artifact)
-                focused_tokens.append(self._token_display_info(lineage_result, artifacts_by_state_id, artifacts_by_token_id))
+                focused_tokens.append(
+                    self._token_display_info(
+                        lineage_result, artifacts_by_state_id, artifacts_by_token_id, {node.node_id: node.node_type for node in nodes}
+                    )
+                )
                 focused_state_by_node_id = {state.node_id: state for state in lineage_result.node_states}
             lineage_view = build_lineage_view_model(
                 run_id=run_id,
@@ -268,15 +308,13 @@ class ExplainScreen:
         lineage_result: _LineageResultLike,
         artifacts_by_state_id: Mapping[str, Sequence[Artifact]],
         artifacts_by_token_id: Mapping[str, Sequence[Artifact]],
+        node_types: Mapping[str, NodeType],
     ) -> TokenDisplayInfo:
         """Build the focused token display row from full lineage evidence."""
         token_info: TokenDisplayInfo = {
             "token_id": lineage_result.token.token_id,
             "row_id": lineage_result.token.row_id,
-            # The path through the graph names a node once. Every attempt at a
-            # node is a state of its own, so a token that was processed again
-            # at a node holds several states there.
-            "path": list(dict.fromkeys(state.node_id for state in lineage_result.node_states)),
+            "path": _path_that_stands(lineage_result.node_states, node_types),
         }
         if lineage_result.parent_tokens:
             token_info["parent_tokens"] = [
