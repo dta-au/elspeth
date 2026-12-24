@@ -46,7 +46,7 @@ def main() -> None:
     if budget:
         from elspeth.contracts.payload_policy import RunPayloadPolicy
 
-        def deadline(policy: RunPayloadPolicy) -> float:
+        def deadline(policy: RunPayloadPolicy, *, members: int = 0) -> float:
             return time.monotonic() + float(budget)
 
         RunPayloadPolicy.deadline = deadline

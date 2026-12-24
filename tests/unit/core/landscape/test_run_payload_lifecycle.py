@@ -360,19 +360,22 @@ class LifecycleCases:
     def test_final_leader_deadline_follows_staging_promotion(self, ledger_db: LandscapeDB, tmp_path: Path) -> None:
         repo = make_factory(ledger_db).run_lifecycle
         stage = _reserve(ledger_db, tmp_path, run_id="run")
-        updates: list[str] = []
+        updates: list[tuple[str, object]] = []
 
         def record(connection: Connection, cursor: object, statement: str, params: object, context: ExecutionContext, many: bool) -> None:
             operation = context.invoked_statement
             if isinstance(operation, Update) and (operation.table is holders or operation.table is workers or operation.table is seats):
-                updates.append(operation.table.name)
+                changed = context.compiled_parameters[0]
+                updates.append((operation.table.name, changed["state"] if "state" in changed else None))
 
         event.listen(ledger_db.engine, "after_cursor_execute", record)
         try:
             repo.begin_run({}, "v1", run_id="run", payload_admission=stage)
         finally:
             event.remove(ledger_db.engine, "after_cursor_execute", record)
-        assert updates == [holders.name, seats.name, workers.name]
+        # The start may renew the hold of its reservation first, when the clock has moved past its old end.
+        assert updates[-3:] == [(holders.name, PayloadHolderState.ACTIVE), (seats.name, None), (workers.name, None)]
+        assert set(updates[:-3]) <= {(holders.name, None)}
 
 
 class TestRunPayloadLifecycleSQLite(LifecycleCases):
