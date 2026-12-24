@@ -119,10 +119,11 @@ _HTTP_URL_CANDIDATE_RE = re.compile(r"https?://[^\s'\"<>]+", re.IGNORECASE)
 # Userinfo in http(s) text the URL parser rejects: the parsed path's
 # ``username is not None`` rule, applied to the raw text.
 _UNPARSED_URL_USERINFO_RE = re.compile(r"https?://[^\s/?#@]*@", re.IGNORECASE)
+# A database address with a password before the host. The scheme may name its
+# driver ("postgresql+psycopg"); a Redis address needs no user.
 _CREDENTIAL_URL_PATTERNS: Final[tuple[re.Pattern[str], ...]] = (
-    re.compile(r"postgres(?:ql)?://[^:/\s]+:[^@/\s]+@"),
-    re.compile(r"mysql://[^:/\s]+:[^@/\s]+@"),  # secret-scan: allow-this-line
-    re.compile(r"mongodb(?:\+srv)?://[^:/\s]+:[^@/\s]+@"),
+    re.compile(r"(?:postgres(?:ql)?|mysql|mongodb|mssql|amqp)(?:\+[a-z0-9_]+)?://[^:/\s]+:[^@/\s]+@"),
+    re.compile(r"redis(?:\+[a-z0-9_]+)?://[^:/\s]*:[^@/\s]+@"),
 )
 
 

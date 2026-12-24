@@ -238,8 +238,9 @@ or an image.
   in the new store.
 - **Text is no longer hidden for the words around it.** The credential check
   looks for known credential formats, best effort: provider and cloud key
-  formats, private keys, credentials in URLs, and fields whose name is a
-  credential name. Text beside a word such as "password" or "token", e-mail
+  formats, private keys, credentials in URLs (database addresses also with a
+  driver, such as `postgresql+psycopg://`, and `mssql`, `redis` and `amqp`
+  addresses), and fields whose name is a credential name. Text beside a word such as "password" or "token", e-mail
   addresses, phone numbers and other shapes of personal data are no longer
   hidden in stored records, in advisor requests or in advisor notes. A file,
   table or column name of that kind can be written by an output. A password in

@@ -35,6 +35,20 @@ _WORDS = (
     "authorization",
     "connection_string",
 )
+DATABASE_ADDRESSES = (
+    "postgres",
+    "postgresql",
+    "postgresql+psycopg",
+    "postgresql+psycopg2",
+    "mysql",
+    "mysql+pymysql",
+    "mongodb",
+    "mongodb+srv",
+    "mssql",
+    "mssql+pyodbc",
+    "redis",
+    "amqp",
+)
 ORDINARY = (
     *(f"The {word}: Hunter2xyz is what the field held" for word in _WORDS),
     *(f"the form shows {word}=Hunter2xyz in row 3" for word in _WORDS),
@@ -51,6 +65,10 @@ ORDINARY = (
     "Call +61 2 6123 4567 or 1234567890",
     "Identity 123-45-6789 is missing",
     "Card 4111 1111 1111 1111 was declined",
+    *(f"The step could not reach {scheme}://db.example.test:6379/0 at noon" for scheme in DATABASE_ADDRESSES),
+    *(f"The step could not reach {scheme}://reader@db.example.test/0 at 10:15" for scheme in DATABASE_ADDRESSES),
+    "The driver postgresql+psycopg: reader@example.test asked about it at 10:15",
+    "redis: 6379, mail reader@example.test",
     str(uuid4()),
     uuid4().hex,
     *(hashlib.new(name, b"row").hexdigest() for name in ("md5", "sha1", "sha256", "sha512")),
@@ -91,6 +109,20 @@ def test_an_address_with_a_password_stays_hidden_also_when_the_url_parser_reject
     assert password not in str(scrub_credential_material(text))
     assert password not in _redact_sensitive_content(text)
     assert password not in str(safe_failure_text(text, 2048))
+
+
+@pytest.mark.parametrize("address", [*(f"{scheme}://alice:" for scheme in DATABASE_ADDRESSES), "redis://:"])
+def test_a_database_address_with_a_password_is_found_and_hidden(address: str) -> None:
+    password = secrets.token_hex(8)
+    text = f"The step could not reach {address}{password}@db.example.test:6379/0 at noon"
+
+    finding = find_credential_material(text)
+
+    assert finding is not None and finding.category == "credential_url"
+    assert scrub_credential_material(text) == REDACTED_CREDENTIAL_TEXT
+    assert _redact_sensitive_content(text) == "The step could not reach <redacted-sensitive:credential_url>db.example.test:6379/0 at noon"
+    with pytest.raises(ValueError, match="credential-free"):
+        _freeze_bounded_evidence({"target": text}, "evidence")
 
 
 def test_an_address_without_a_credential_that_the_url_parser_rejects_is_hidden_in_stored_text_only() -> None:
