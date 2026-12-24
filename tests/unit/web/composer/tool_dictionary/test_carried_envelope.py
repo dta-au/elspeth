@@ -79,6 +79,8 @@ async def test_mcp_shows_the_filled_envelope_and_draft_unchanged(
     _fill(monkeypatch, draft=True)
     # The runner also holds each case to the meaning of the tool. This result is a sample and means nothing.
     monkeypatch.setattr(mcp_cases, "assert_direct_meaning", lambda run: None)
+    # Its draft is part of the sample too, and no session holds it.
+    monkeypatch.setattr(mcp_cases, "assert_saved_draft", lambda described, saved: None)
     (answer,) = _answers(((await run_mcp_case(live, tmp_path, _TOOL, "read")).observation(),))
     _assert_carried(answer, shown_envelope("mcp"))
 

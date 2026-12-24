@@ -112,7 +112,11 @@ def _instruction(name: str, strict: bool) -> str:
 
 def _refusal(name: str, case: str, strict: bool) -> dict[str, object]:
     if case == "array":
-        return {"error": f"Tool '{name}' arguments must be a JSON object, got list."}
+        return {
+            "success": False,
+            "error_code": "wire_not_object",
+            "error": f"Tool '{name}' arguments must be a JSON object, got list.",
+        }
     if name == "set_metadata":
         return REFUSALS[case].body()
     if strict and name == "get_expression_grammar":

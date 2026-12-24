@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import shutil
 import sys
 from pathlib import Path
@@ -44,6 +45,13 @@ def test_dictionary_command_checks_the_index_and_approved_cases(
     shutil.copyfile(root / config / "composer-tool-contract-backlog.yaml", repo / config / "composer-tool-contract-backlog.yaml")
     if (root / WITNESS_ROOT).exists():
         shutil.copytree(root / WITNESS_ROOT, repo / WITNESS_ROOT)
+    # The claims cite Composer modules and tests, and the check reads both in the same checkout.
+    composer = Path("src/elspeth/web/composer")
+    shutil.copytree(root / composer, repo / composer, ignore=shutil.ignore_patterns("__pycache__"))
+    entries = (root / config / "composer-tool-contracts").rglob("*.yaml")
+    for cited in sorted({path for entry in entries for path in re.findall(r"tests/[\w/]+\.py", entry.read_text(encoding="utf-8"))}):
+        (repo / cited).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(root / cited, repo / cited)
     public = repo / PAGE_PATH
     public.parent.mkdir(parents=True)
     shutil.copyfile(root / PAGE_PATH, public)

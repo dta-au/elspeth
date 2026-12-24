@@ -55,6 +55,8 @@ def reference_is_taught(run: Run, cell: ProofCell, ground: Ground) -> Facet | No
         assert _true_of_the_language(text)
         if span != text:
             assert "The result carries the full reference text under `grammar`." in span and text == get_expression_grammar()
+            (uses,) = (line.removeprefix("Applies to ") for line in text.splitlines() if line.startswith("Applies to "))
+            assert f"the expression syntax reference for {uses} " in span, "the description does not name every use"
             assert not run.strict or f"Call it with {json.dumps(step.received)} exactly." in span
         shown = Facet.SHOWN
     return shown

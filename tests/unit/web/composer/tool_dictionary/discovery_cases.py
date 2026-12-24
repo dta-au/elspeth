@@ -72,7 +72,7 @@ def _execute(ref: ObservationRef, surface: SurfaceKey, before: CompositionState,
     with pytest.MonkeyPatch.context() as observer:
         observer.setattr(ToolArgumentBinding, "admit", observe)
         try:
-            actual = execute_discovery_tool_with_context(name, json.loads(raw), before, request)
+            actual = execute_discovery_tool_with_context(name, ReceivedToolArguments(json.loads(raw)), before, request)
         except ToolArgumentError as error:
             actual = error
     assert before.to_dict() == prior and len(calls) <= 1

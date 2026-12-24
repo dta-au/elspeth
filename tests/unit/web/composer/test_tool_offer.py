@@ -235,7 +235,8 @@ async def test_loop_runs_a_tool_that_the_refusal_names() -> None:
 
     told = instructed_tools(_tool_feedback(requests[1], "call_unknown"))
     assert told == _names(requests[1]["tools"]) and "list_sources" in told
-    assert ran == ["list_sources"] and _tool_feedback(requests[2], "call_told")["success"] is True
+    # A read that can be cached is prepared once and then run once.
+    assert ran == ["list_sources", "list_sources"] and _tool_feedback(requests[2], "call_told")["success"] is True
 
 
 @pytest.mark.asyncio

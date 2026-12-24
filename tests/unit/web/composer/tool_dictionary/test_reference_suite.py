@@ -50,6 +50,8 @@ def test_reference_cases_are_closed_and_unique() -> None:
             "field-left-out",
             "name-left-out",
             "root-repair",
+            "waiting",
+            "waiting-moved",
             "approval-accept",
             "approval-reject",
             "approval-stale",

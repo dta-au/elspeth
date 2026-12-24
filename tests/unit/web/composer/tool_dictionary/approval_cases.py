@@ -101,11 +101,13 @@ async def _checkpoint(sessions: SessionServiceImpl, sid: UUID) -> Checkpoint:
     pending = await sessions.list_composition_proposals(sid, status="pending")
     history = [event for event in await sessions.list_proposal_events(sid) if event.proposal_id is not None]
     events = tuple((str(event.id), event.event_type, event.actor) for event in history)
-    if rows:
-        (row,) = rows
+    # The newest proposal is the one in question. An earlier one can only stand beside it once it is decided.
+    row = (pending or rows)[-1] if rows else None
+    if row is not None:
+        assert all(item.status != "pending" for item in rows if item.id != row.id)
         authority = await sessions.get_authoritative_composition_proposal(session_id=sid, proposal_id=row.id)
         assert authority.row == row and authority.pipeline is None
-        assert all(event.proposal_id == row.id for event in history)
+        assert {event.proposal_id for event in history} == {item.id for item in rows}
         if row.status == "committed":
             assert row.committed_state_id == current.id
         else:
@@ -115,8 +117,8 @@ async def _checkpoint(sessions: SessionServiceImpl, sid: UUID) -> Checkpoint:
         current.version,
         state_from_record(current).metadata,
         len(pending),
-        str(rows[0].id) if rows else None,
-        rows[0].status if rows else None,
+        str(row.id) if row is not None else None,
+        row.status if row is not None else None,
         events[-1][2] if events else None,
         events,
     )

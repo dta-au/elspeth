@@ -33,7 +33,8 @@ def live() -> RegistrarSnapshot:
 @pytest.mark.parametrize(
     ("name", "case", "status", "difference"),
     (
-        *(("set_metadata", case, ComposerToolStatus.SUCCESS, None) for case in EDITS),
+        # The repeated edit is two calls and has its own test.
+        *(("set_metadata", case, ComposerToolStatus.SUCCESS, None) for case in EDITS if case != "repeat"),
         # An array is refused by the protocol and has its own test.
         *(("set_metadata", case, ComposerToolStatus.ARG_ERROR, None) for case in REFUSALS if case != "array"),
         ("inspect_prompt_targets", "multipart", ComposerToolStatus.SUCCESS, None),
@@ -60,6 +61,16 @@ async def test_registered_mcp_capture_and_reloaded_outcome(
     baseline = case_bytes(tool, case, "test", (variant,))
     repeated = await run_mcp_case(live, tmp_path / "second", tool, case)
     assert_observed(baseline, tool, case, "test", (repeated.observation(),))
+
+
+@pytest.mark.asyncio
+async def test_a_repeated_mcp_edit_is_applied_and_recorded_again(tmp_path: Path, live: RegistrarSnapshot) -> None:
+    first, second = await run_mcp_calls(live, tmp_path, ToolId("set_metadata"), "repeat")
+    for run in (first, second):
+        assert run.invocation.status is ComposerToolStatus.SUCCESS and run.wire.sdk_is_error is False
+        assert assert_mcp_meaning(run) is None
+    assert first.invocation.tool_call_id != second.invocation.tool_call_id and first.received == second.received
+    assert second.before == first.after and second.after.metadata == first.after.metadata
 
 
 @pytest.mark.asyncio

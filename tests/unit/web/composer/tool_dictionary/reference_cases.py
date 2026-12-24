@@ -24,6 +24,7 @@ from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.hashing import canonical_json
 from elspeth.core.expression_parser import ExpressionParser
 from elspeth.web.composer import audit
+from elspeth.web.composer.call_arguments import CustodySafeArguments, NonObjectCallArguments
 from elspeth.web.composer.protocol import ToolArgumentError
 from elspeth.web.composer.received_arguments import ReceivedToolArguments
 from elspeth.web.composer.state import CompositionState, PipelineMetadata
@@ -112,6 +113,7 @@ def _audited(
 ) -> tuple[ToolResult | ToolArgumentError, ComposerToolInvocation]:
     """Run one call inside the envelope that every audited owner opens. Both share the one admission."""
     recorder = audit.BufferingRecorder()
+    recorded = CustodySafeArguments.of_call(name, arguments) if type(arguments) is dict else NonObjectCallArguments(arguments)
     outcome: ToolResult | ToolArgumentError
 
     async def dispatch() -> ToolResult:
@@ -120,7 +122,7 @@ def _audited(
     async def envelope() -> ToolResult:
         done = await audit.dispatch_with_audit(
             recorder=recorder,
-            audit=audit.begin_dispatch(call_id, name, arguments, version_before=version, actor="direct-audited", admission=admission),
+            audit=audit.begin_dispatch(call_id, name, recorded, version_before=version, actor="direct-audited", admission=admission),
             do_dispatch=dispatch,
             version_after_provider=lambda result: result.updated_state.version,
             arg_error_payload_factory=lambda error: arg_error_payload(error, name),
@@ -169,7 +171,7 @@ def _execute(ref: ObservationRef, surface: SurfaceKey, before: CompositionState,
     def run() -> ToolResult:
         return execute_tool(
             name,
-            arguments,
+            ReceivedToolArguments(arguments),
             before,
             context.catalog,
             plugin_snapshot=context.plugin_snapshot,
@@ -345,7 +347,8 @@ def _assert_audited(run: DirectExecution) -> None:
         assert row is None
         return
     assert row is not None and row.tool_call_id == run.call_id and row.tool_name == run.ref.tool.value
-    assert row.arguments_canonical == canonical_json(json.loads(run.received))
+    received = json.loads(run.received)
+    assert row.arguments_canonical == canonical_json(received if type(received) is dict else {"_decoded_non_object": received})
     assert row.version_before == run.before.version and row.cache_hit is False
     assert row.result_canonical is not None
     if type(run.actual) is ToolArgumentError:

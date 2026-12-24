@@ -147,6 +147,11 @@ def _surface(snapshot: RegistrarSnapshot, name: str) -> SurfaceKey:
     return surface
 
 
+def assert_saved_draft(described: CompositionState, saved: CompositionState) -> None:
+    """The saved session holds the draft that the last answer described."""
+    assert described == saved
+
+
 async def run_mcp_case(snapshot: RegistrarSnapshot, root: Path, tool: ToolId, case: str) -> McpExecution:
     """Run the registered tools/list and tools/call routes against a fresh checkout."""
     (run,) = await run_mcp_calls(snapshot, root, tool, case)
@@ -272,8 +277,7 @@ async def run_mcp_calls(snapshot: RegistrarSnapshot, root: Path, tool: ToolId, c
             )
         )
     assert not taken
-    # The saved session holds the draft that the last answer described.
-    assert reached == after
+    assert_saved_draft(reached, after)
     return tuple(runs)
 
 

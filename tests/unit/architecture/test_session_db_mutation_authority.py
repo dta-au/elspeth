@@ -6894,7 +6894,7 @@ _REVIEWED_NON_SESSION_CONNECTIONS: tuple[WriterIdentity, ...] = (
         "_project_live_tutorial_output",
         "<non-session-write-connection>",
         "write_connection",
-        "5684c68046118475",
+        "3be6dcc3b0d2110b",
         1,
         None,
         connection_escape=True,
