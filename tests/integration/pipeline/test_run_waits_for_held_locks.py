@@ -20,6 +20,7 @@ from typer.testing import CliRunner
 
 from elspeth.cli import app
 from elspeth.contracts import RunStatus
+from elspeth.contracts.coordination import StopCause
 from elspeth.contracts.errors import GracefulShutdownError
 from elspeth.contracts.payload_policy import RunPayloadPolicy
 from elspeth.contracts.scheduler import TokenWorkStatus
@@ -215,10 +216,11 @@ def test_a_stop_ends_the_wait_and_leaves_an_interrupted_run(
     stop = threading.Event()
 
     @contextmanager
-    def stoppable() -> Iterator[threading.Event]:
-        yield stop
+    def stoppable(*_callers: None) -> Iterator[tuple[threading.Event, Callable[[], StopCause]]]:
+        # As a signal to the process does it.
+        yield stop, lambda: StopCause.HOST
 
-    monkeypatch.setattr(run_lifecycle, "shutdown_handler_context", stoppable)
+    monkeypatch.setattr(run_lifecycle, "stop_signal_context", stoppable)
     _shorten_requests(monkeypatch, holder)
 
     def take_and_stop_later() -> None:

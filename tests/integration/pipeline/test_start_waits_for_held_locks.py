@@ -17,6 +17,7 @@ import yaml
 from typer.testing import CliRunner
 
 from elspeth.cli import app
+from elspeth.contracts.coordination import StopCause
 from elspeth.core.landscape import database
 from elspeth.core.landscape.held_locks import LockWaitStopped
 from elspeth.core.landscape.run_coordination_repository import RunCoordinationRepository
@@ -108,11 +109,12 @@ def _interrupted(settings: Path, recorded: Callable[[], dict[str, str]], monkeyp
         raise LockWaitStopped("a stop ended the wait")
 
     @contextmanager
-    def stoppable() -> Iterator[threading.Event]:
-        yield stop
+    def stoppable(*_callers: None) -> Iterator[tuple[threading.Event, Callable[[], StopCause]]]:
+        # As a signal to the process does it.
+        yield stop, lambda: StopCause.HOST
 
     with monkeypatch.context() as patch:
-        patch.setattr(run_lifecycle, "shutdown_handler_context", stoppable)
+        patch.setattr(run_lifecycle, "stop_signal_context", stoppable)
         _before_the_first(patch, "record", stopped)
         result = _invoke("run", settings=settings)
     assert result.exit_code == 3, result.output
