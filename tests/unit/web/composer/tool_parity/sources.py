@@ -1,5 +1,6 @@
 """Argument path specimens for the sources tool plane."""
 
+from contextlib import ExitStack
 from datetime import UTC, datetime
 from hashlib import sha256
 from pathlib import Path
@@ -15,7 +16,7 @@ from elspeth.web.sessions.models import blobs_table, sessions_table
 from elspeth.web.sessions.schema import initialize_session_schema
 from tests.fixtures.identities import ensure_test_identity
 from tests.unit.web.composer.test_output_rejection_contracts import _context
-from tests.unit.web.composer.test_tools import _empty_state
+from tests.unit.web.composer.test_tools import _blob_operation, _empty_state
 from tests.unit.web.composer.tool_parity import (
     Admission,
     ExpectedOutcome,
@@ -26,7 +27,7 @@ from tests.unit.web.composer.tool_parity import (
     model_error,
 )
 
-_SESSION = "test-session"
+_SESSION = "00000000-0000-4000-8000-000000000010"
 _CSV_ID = "00000000-0000-4000-8000-000000000001"
 _PNG_ID = "00000000-0000-4000-8000-000000000002"
 _OPTIONS = {"path": f"blobs/{_SESSION}/source.csv", "schema": {"mode": "observed"}}
@@ -46,8 +47,10 @@ def _with_blobs(request: pytest.FixtureRequest) -> tuple[CompositionState, ToolC
     root: Path = request.getfixturevalue("tmp_path")
     storage = root / "blobs" / _SESSION
     storage.mkdir(parents=True)
+    resources = ExitStack()
+    request.addfinalizer(resources.close)
     engine = create_session_engine("sqlite:///:memory:")
-    request.addfinalizer(engine.dispose)
+    resources.callback(engine.dispose)
     initialize_session_schema(engine)
     now = datetime.now(UTC)
     with engine.begin() as conn:
@@ -61,7 +64,7 @@ def _with_blobs(request: pytest.FixtureRequest) -> tuple[CompositionState, ToolC
             (_CSV_ID, "source.csv", "text/csv", b"value\n123\n"),
             (_PNG_ID, "page.png", "image/png", b"\x89PNG\r\n\x1a\n" + b"\x00" * 16),
         ):
-            path = storage / name
+            path = storage / f"{blob_id}_{name}"
             path.write_bytes(content)
             conn.execute(
                 blobs_table.insert().values(
@@ -76,7 +79,14 @@ def _with_blobs(request: pytest.FixtureRequest) -> tuple[CompositionState, ToolC
                     created_by="user",
                 )
             )
-    return _empty_state(), _context(data_dir=str(root), session_id=_SESSION, session_engine=engine)
+    authority, fence = resources.enter_context(_blob_operation(engine, _SESSION))
+    return _empty_state(), _context(
+        data_dir=str(root),
+        session_id=_SESSION,
+        session_engine=engine,
+        session_operation_authority=authority,
+        session_operation_context=fence,
+    )
 
 
 def _paths(
