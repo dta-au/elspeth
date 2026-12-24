@@ -40,7 +40,7 @@ from elspeth.web.composer.state import (
     ValidationSummary,
 )
 from elspeth.web.composer.tool_result_envelope import ValidationGuidance
-from elspeth.web.composer.tools._common import AppliedComponentEcho, ToolResult
+from elspeth.web.composer.tools._common import AppliedComponentEcho, ToolResult, _serialize_output
 
 type _Path = tuple[str, ...]
 
@@ -117,11 +117,13 @@ def filled_result() -> ToolResult:
     """The delta compares two different summaries, so that all four of its lists hold a finding."""
     state = filled_state()
     draft = state.to_dict()
+    # An echo speaks in the arguments of set_pipeline: a source may name its blob, and an output is a sink.
+    source = {**deep_thaw(draft["sources"]["main"]), "blob_id": "sample-blob"}
     echo: AppliedComponentEcho = {
-        "source": deep_thaw(draft["sources"]["main"]),
-        "sources": deep_thaw(draft["sources"]),
+        "source": source,
+        "sources": {"main": source},
         "nodes": deep_thaw(draft["nodes"]),
-        "outputs": deep_thaw(draft["outputs"]),
+        "outputs": [_serialize_output(output) for output in state.outputs],
         "edges": deep_thaw(draft["edges"]),
     }
     guidance: ValidationGuidance = {
