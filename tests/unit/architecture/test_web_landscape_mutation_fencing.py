@@ -1475,6 +1475,10 @@ def _imports_the_start_runner(tree: ast.Module) -> bool:
         or (isinstance(part, ast.arg) and part.arg == name)
         or (isinstance(part, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and part.name == name)
         or (isinstance(part, (ast.Import, ast.ImportFrom)) and part not in imports and any(name in (a.asname, a.name) for a in part.names))
+        or (isinstance(part, ast.ImportFrom) and any(alias.name == "*" for alias in part.names))
+        or (isinstance(part, (ast.ExceptHandler, ast.MatchAs, ast.MatchStar)) and part.name == name)
+        or (isinstance(part, ast.MatchMapping) and part.rest == name)
+        or (isinstance(part, (ast.TypeVar, ast.ParamSpec, ast.TypeVarTuple)) and part.name == name)
         for part in ast.walk(tree)
     )
     return len(imports) == 1 and not rebound
@@ -23811,6 +23815,14 @@ def test_a_value_bound_in_a_try_counts_after_it_only_when_nothing_swallows_its_f
         ("elspeth.core.payload_ledger.arbitration", "foreign"),
         ("def start(repo, db, policy):", "def start(repo, db, policy, repeat_while_held):"),
         ("    run =", "    repeat_while_held = other\n    run ="),
+        ("def start(repo, db, policy):", "from foreign import *\ndef start(repo, db, policy):"),
+        ("    run =", "    try:\n        pass\n    except OSError as repeat_while_held:\n        pass\n    run ="),
+        ("    run =", "    match db:\n        case repeat_while_held:\n            pass\n    run ="),
+        ("    run =", "    match db:\n        case [*repeat_while_held]:\n            pass\n    run ="),
+        ("    run =", "    match db:\n        case {**repeat_while_held}:\n            pass\n    run ="),
+        ("def start(repo, db, policy):", "def start[repeat_while_held](repo, db, policy):"),
+        ("def start(repo, db, policy):", "def start[**repeat_while_held](repo, db, policy):"),
+        ("def start(repo, db, policy):", "def start[*repeat_while_held](repo, db, policy):"),
     ],
 )
 def test_a_step_of_the_start_belongs_to_its_function_only_in_the_exact_form(changed: tuple[str, str]) -> None:

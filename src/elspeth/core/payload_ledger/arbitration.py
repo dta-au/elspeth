@@ -261,14 +261,15 @@ class PhaseWaits:
     """The waits of one phase. After each failed attempt it decides whether another may start.
 
     A run that is at work waits for a held lock for as long as it is held.
-    That time is added to the operation's deadline. A statement that reached
-    its limit was at work, so the step is repeated with twice the limit for
-    this operation alone, and its time does not count either. The first eight
-    attempts in a row that such a run loses to a deadlock or with its session
-    do not count, however long each of them worked. Every other reason, and
-    every reason outside a run at work, uses the deadline up. Each attempt was
-    a transaction of its own and has been rolled back, so no database lock is
-    held between two attempts.
+    That time is added to the operation's deadline. The first eight attempts
+    in a row that such a run loses to a deadlock or with its session do not
+    count, however long each of them worked. A statement that reached its
+    limit was at work, so the step is repeated with twice the limit for this
+    operation alone, and its time does not count either. That holds outside a
+    run at work too, and the doubling has no upper end. Every other reason,
+    and a held lock or a lost attempt outside a run at work, uses the deadline
+    up. Each attempt was a transaction of its own and has been rolled back, so
+    no database lock is held between two attempts.
     """
 
     db: LandscapeDB
