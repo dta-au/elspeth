@@ -302,7 +302,7 @@ def _advanced_in_the_last_leaderships(conn: Connection, run_id: str, leaderships
 def _observe_continuation(db: LandscapeDB, run_id: str, status: RunStatus) -> RecoveryObservation:
     """What the audit record says about going on with the run; its seat, its calls and its counters are not read."""
     sources_complete = check_source_lifecycle_resumable(db, run_id).check.can_resume
-    with db.engine.connect() as conn:
+    with db.read_only_connection() as conn:
         admission_state = conn.execute(
             select(run_start_admissions_table.c.state).where(run_start_admissions_table.c.run_id == run_id)
         ).scalar_one_or_none()
@@ -362,7 +362,7 @@ def leaves_it_to_the_next_server(db: LandscapeDB, run_id: str) -> bool:
         token_work_items_table.c.status.in_((TokenWorkStatus.PENDING_SINK.value, TokenWorkStatus.LEASED.value)),
         token_work_items_table.c.pending_sink_name.is_not(None),
     )
-    with db.engine.connect() as conn:
+    with db.read_only_connection() as conn:
         if conn.execute(begun.limit(1)).first() is not None:
             return False
         return conn.execute(waiting.offset(ROWS_WRITTEN_AT_A_STOP).limit(1)).first() is not None

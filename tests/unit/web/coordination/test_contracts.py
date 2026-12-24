@@ -154,6 +154,7 @@ def test_coordination_state_and_reason_enums_are_bounded() -> None:
         "released",
         "consumed",
         "lost",
+        "given_up",
         "unknown",
     }
 

@@ -37,7 +37,7 @@ from elspeth.web.execution import recovery
 from elspeth.web.execution import service as service_module
 from elspeth.web.execution.recovery import RunRecoveryCoordinator
 from elspeth.web.execution.schemas import RunEvent
-from elspeth.web.execution.settlement import CONTINUATIONS_USED_UP, WRITTEN_AGAIN
+from elspeth.web.execution.settlement import CONTINUATIONS_USED_UP, NOTHING_WRITTEN, WRITTEN_AGAIN
 from elspeth.web.sessions.models import runs_table
 from elspeth.web.sessions.protocol import RunEventRecord
 from tests.integration.web import test_execute_terminal_write_held as held
@@ -129,8 +129,9 @@ def _output_ids(run: _HeldRun) -> list[str]:
 
 
 def told(run: _HeldRun, message: str) -> str:
-    """What the page says of a run that ended here: with rows in its output, also that a new run writes them again."""
-    return f"{message} {WRITTEN_AGAIN}" if run.output_file.exists() and _output_ids(run) else message
+    """What the page says of a run that ended here, with what the output file really holds."""
+    rows_written = run.output_file.exists() and _output_ids(run) != []
+    return f"{message} {WRITTEN_AGAIN if rows_written else NOTHING_WRITTEN}"
 
 
 def _early_requests(run: _HeldRun, monkeypatch: pytest.MonkeyPatch) -> list[str]:

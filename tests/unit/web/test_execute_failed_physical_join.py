@@ -15,7 +15,7 @@ import pytest
 
 _TERMINAL_PREFIX = "ACTUAL_TERMINAL_SNAPSHOT "
 _REGISTRY_PATH = "src/elspeth/web/execution_lease_cleanup.py"
-_REGISTRY_SHA = "4e4cd915e93ae99be36b98bf81f989d97e6e33fb9e300287795d77cc2296bb42"
+_REGISTRY_SHA = "fd8fba78638a84c219188a240d04654a27bae7dde2ee836eecaad9214054e89d"
 _CHILD_PATH = "tests/helpers/execute_failed_physical_join_child.py"
 _CHILD_SHA = "cca2195062f2a5cba23ae2e5c1c5cac0e1e5de44695af8dc45e472ef32fa83a4"
 _BOOLEAN_STATUS = (

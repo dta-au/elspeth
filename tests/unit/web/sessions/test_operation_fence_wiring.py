@@ -1621,7 +1621,7 @@ def _assert_background_completion_close_custody(
     # accept an unreachable branch, detached Task, or discarded close result.
     expected = (
         "e7a8f83154514fc9914c7ec746ab5252923c3dd6fbb9e6b27e66143491b07fdb",
-        "e749535b4ff010c0b4063ce9a3d4f55f15f10633e42f5a09a7b91ff5760a89ec",
+        "a6745250e88562cfddf54fe2815e10c36f35bd20f084f4eab018a95cb949cbe3",
         "62563bc01a2af20846053d30bb70583462c71eb3ac76ad49a7cf910bd33859f2",
         "2b58bf6b6eecb7aa94745bc0506939eb778cf4de1cfe95a9ae3fbb28cd13afda",
     )

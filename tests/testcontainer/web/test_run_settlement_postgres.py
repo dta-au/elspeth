@@ -65,7 +65,7 @@ from elspeth.web.composer.state import CompositionState, OutputSpec, PipelineMet
 from elspeth.web.coordination.contracts import RecoveryRequiredReason, SessionOperationKind
 from elspeth.web.coordination.lifecycle import SessionOperationLease
 from elspeth.web.coordination.run_cancellation_authority import RepositoryRunCancellationAuthority
-from elspeth.web.execution.settlement import WRITTEN_AGAIN
+from elspeth.web.execution.settlement import NOTHING_WRITTEN, WRITTEN_AGAIN
 from elspeth.web.schema_probe import SchemaState, init_landscape_schema, init_session_schema, probe_landscape_schema, probe_session_schema
 from elspeth.web.sessions.engine import create_session_engine
 from elspeth.web.sessions.models import (
@@ -516,9 +516,9 @@ def _request(harness: _Harness, pipe: Connection, command: str, value: str) -> t
 
 
 def _told(harness: _Harness, message: str) -> str:
-    """What the page says of a run that ended here: with rows in its output, also that a new run writes them again."""
+    """What the page says of a run that ended here, with what the output files really hold."""
     lines = [len(path.read_bytes().splitlines()) for path in (harness.data_dir / "outputs").rglob("output.csv")]
-    return f"{message} {WRITTEN_AGAIN}" if any(count > 1 for count in lines) else message
+    return f"{message} {WRITTEN_AGAIN if any(count > 1 for count in lines) else NOTHING_WRITTEN}"
 
 
 def _artifact_download_statuses(harness: _Harness, pipe: Connection, run_id: str) -> list[int]:
