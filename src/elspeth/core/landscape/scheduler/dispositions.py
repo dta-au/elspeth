@@ -29,6 +29,7 @@ from elspeth.contracts.scheduler import (
     TokenWorkStatus,
 )
 from elspeth.core.canonical import canonical_json
+from elspeth.core.index_use import checked_only
 from elspeth.core.landscape.bind_budget import bind_budget_chunks
 from elspeth.core.landscape.database import Tier1Engine, _maybe_serialize_shared_connection
 from elspeth.core.landscape.database_clock import read_landscape_transaction_time
@@ -396,7 +397,7 @@ class SchedulerDispositionRepository:
             token_work_items_table.c.token_id == token_id,
             token_work_items_table.c.status.in_((TokenWorkStatus.PENDING_SINK.value, TokenWorkStatus.LEASED.value)),
             token_work_items_table.c.pending_sink_name.is_not(None),
-            token_work_items_table.c.lease_owner == expected_lease_owner,
+            checked_only(token_work_items_table.c.lease_owner == expected_lease_owner),
         ]
         try:
             with fenced_leader_transaction(
@@ -861,7 +862,7 @@ class SchedulerDispositionRepository:
                     for chunk in bind_budget_chunks(tuple(events_by_id))
                     for row in conn.execute(
                         select(token_work_items_table).where(
-                            token_work_items_table.c.run_id == member_token.run_id,
+                            checked_only(token_work_items_table.c.run_id == member_token.run_id),
                             token_work_items_table.c.work_item_id.in_(chunk),
                         )
                     )

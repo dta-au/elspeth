@@ -14,6 +14,7 @@ from elspeth.contracts.pending_decision import PendingDecisionKind, PendingDecis
 from elspeth.contracts.recorded_error import decode_recorded_json, read_node_error
 from elspeth.contracts.scheduler import TokenWorkItem
 from elspeth.core.canonical import canonical_json, stable_hash
+from elspeth.core.index_use import checked_only
 from elspeth.core.landscape.data_flow.serialization import canonical_or_recorded_hash
 from elspeth.core.landscape.execution.node_states import NodeStateRepository
 from elspeth.core.landscape.scheduler.payload_codec import deserialize_row_payload
@@ -80,7 +81,7 @@ def pending_producer_states(conn: Connection, run_id: str, state_ids: Sequence[s
         .join(edges_table, and_(e.run_id == s.run_id, e.from_node_id == s.node_id, e.default_mode == RoutingMode.DIVERT))
         .join(sink, and_(sink.c.run_id == s.run_id, sink.c.node_id == e.to_node_id, sink.c.node_type == NodeType.SINK))
         .outerjoin(routing_events_table, and_(route.state_id == s.state_id, route.run_id == s.run_id))
-        .where(s.run_id == run_id, s.state_id.in_(state_ids), s.completed_at.is_not(None), ~superseded.exists())
+        .where(checked_only(s.run_id == run_id), s.state_id.in_(state_ids), s.completed_at.is_not(None), ~superseded.exists())
     )
     states: dict[str, Row[Any]] = {}
     for row in conn.execute(query):

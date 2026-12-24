@@ -16,7 +16,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any, NoReturn
 
-from sqlalchemy import String, and_, bindparam, case, false, func, or_, select, tuple_, update
+from sqlalchemy import String, and_, bindparam, case, false, func, or_, select, update
 from sqlalchemy.dialects.postgresql import insert as postgresql_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.engine import Connection, Row, RowMapping
@@ -29,6 +29,7 @@ from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.group_binding_view import GroupBindingView
 from elspeth.contracts.scheduler import GroupLossSpec, TokenWorkStatus
 from elspeth.core.ids import generate_id
+from elspeth.core.index_use import rows_in
 from elspeth.core.landscape.bind_budget import bind_budget_chunks
 from elspeth.core.landscape.database import Tier1Engine, _maybe_serialize_shared_connection
 from elspeth.core.landscape.database_clock import read_landscape_transaction_time
@@ -334,7 +335,7 @@ def record_group_losses(
         for row in conn.execute(
             select(group_losses_table).where(
                 group_losses_table.c.run_id == run_id,
-                tuple_(group_losses_table.c.closer_name, group_losses_table.c.group_id, group_losses_table.c.member_key).in_(chunk),
+                rows_in((group_losses_table.c.closer_name, group_losses_table.c.group_id, group_losses_table.c.member_key), chunk),
             )
         )
         .mappings()

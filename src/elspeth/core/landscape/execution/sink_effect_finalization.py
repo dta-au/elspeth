@@ -34,6 +34,7 @@ from elspeth.contracts.sink_effects import (
     SinkEffectState,
 )
 from elspeth.core.canonical import canonical_json, stable_hash
+from elspeth.core.index_use import checked_only
 from elspeth.core.landscape._database_ops import DatabaseOps
 from elspeth.core.landscape._helpers import now
 from elspeth.core.landscape.bind_budget import bind_budget_chunks
@@ -444,7 +445,7 @@ class SinkEffectFinalization:
                     .label("attempt_rank"),
                 )
                 .where(
-                    states.run_id == effect.run_id,
+                    checked_only(states.run_id == effect.run_id),
                     states.node_id == effect.sink_node_id,
                     states.token_id.in_(chunk),
                 )

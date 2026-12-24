@@ -1334,6 +1334,11 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
   rows.
 - A CSV sink in append mode finds the header of an existing file below blank lines, as the CSV source does. It took the
   blank line for the header. A file that holds only blank lines gets a header.
+- The speed of a long run no longer depends on the order in which its audit store happened to create its indexes.
+  That order differed from store to store. In some stores, and in others with SQLite 3.40, sealing a page of payloads,
+  releasing a group, writing a page to a sink or recovering an expired lease read the whole run, so the time grew with
+  the square of the rows. A store now creates its indexes in one fixed order, and these reads and writes find their
+  rows by the narrow index in any order.
 
 ### Known limits
 

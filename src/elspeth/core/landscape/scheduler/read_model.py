@@ -31,6 +31,7 @@ from elspeth.contracts.scheduler import (
 )
 from elspeth.contracts.sink_effects import SinkEffectState
 from elspeth.core.canonical import canonical_json
+from elspeth.core.index_use import checked_only
 from elspeth.core.landscape.bind_budget import bind_budget_chunks
 from elspeth.core.landscape.database import Tier1Engine, _maybe_serialize_shared_connection
 from elspeth.core.landscape.database_clock import read_landscape_decision_time
@@ -678,7 +679,7 @@ class SchedulerReadModel:
                 result = conn.execute(
                     select(func.count())
                     .select_from(token_work_items_table)
-                    .where(token_work_items_table.c.run_id == run_id)
+                    .where(checked_only(token_work_items_table.c.run_id == run_id))
                     .where(token_work_items_table.c.work_item_id.in_(chunk))
                     .where(token_work_items_table.c.status == TokenWorkStatus.READY.value)
                 ).scalar_one()
@@ -703,7 +704,7 @@ class SchedulerReadModel:
                 result = conn.execute(
                     select(func.count())
                     .select_from(token_work_items_table)
-                    .where(token_work_items_table.c.run_id == run_id)
+                    .where(checked_only(token_work_items_table.c.run_id == run_id))
                     .where(token_work_items_table.c.work_item_id.in_(chunk))
                     .where(token_work_items_table.c.status == TokenWorkStatus.FAILED.value)
                 ).scalar_one()

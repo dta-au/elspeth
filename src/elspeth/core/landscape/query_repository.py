@@ -32,6 +32,7 @@ from elspeth.contracts.payload_store import IntegrityError as PayloadIntegrityEr
 from elspeth.contracts.payload_store import PayloadNotFoundError, PayloadStore
 from elspeth.contracts.row_data import RowDataResult, RowDataState
 from elspeth.contracts.scheduler import TokenWorkItem
+from elspeth.core.index_use import checked_only
 from elspeth.core.landscape._database_ops import ReadOnlyDatabaseOps
 from elspeth.core.landscape.lineage_frames import load_lineage_frame
 from elspeth.core.landscape.model_loaders import (
@@ -793,7 +794,7 @@ class QueryRepository:
             chunk = row_ids[offset : offset + self._QUERY_CHUNK_SIZE]
             query = (
                 select(tokens_table)
-                .where(tokens_table.c.run_id == run_id)
+                .where(checked_only(tokens_table.c.run_id == run_id))
                 .where(tokens_table.c.row_id.in_(chunk))
                 .order_by(tokens_table.c.row_id, tokens_table.c.created_at, tokens_table.c.token_id)
             )
@@ -849,7 +850,7 @@ class QueryRepository:
             chunk = token_ids[offset : offset + self._QUERY_CHUNK_SIZE]
             query = (
                 select(node_states_table)
-                .where(node_states_table.c.run_id == run_id)
+                .where(checked_only(node_states_table.c.run_id == run_id))
                 .where(node_states_table.c.token_id.in_(chunk))
                 .order_by(
                     node_states_table.c.token_id,

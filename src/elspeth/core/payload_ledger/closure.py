@@ -17,6 +17,7 @@ from sqlalchemy import ColumnElement, Connection, FromClause, RowMapping, Select
 
 from elspeth.contracts import ReproducibilityGrade, RunStatus
 from elspeth.contracts.payload_identity import PayloadBinding, PayloadHolderKind, PayloadLedgerError, PayloadRunMode
+from elspeth.core.index_use import rows_in
 from elspeth.core.landscape.database import WRITE_INTENT_OPTION
 from elspeth.core.landscape.database_clock import read_landscape_decision_time
 from elspeth.core.landscape.run_coordination_repository import _utc
@@ -935,7 +936,7 @@ def _verify(conn: Connection, binding: PayloadBinding, plan: ClosurePlan, limit:
             m.namespace == plan.namespace,
             m.work_id == plan.work_id,
             m.state.in_((PayloadMemberState.FROZEN, PayloadMemberState.VERIFIED)),
-            tuple_(m.sha256, m.incarnation).in_(expected),
+            rows_in((m.sha256, m.incarnation), expected),
         )
         if set(conn.execute(covered)) != expected:
             return _discrepancy(conn, binding, plan, "closure_missing_endpoint", row)
