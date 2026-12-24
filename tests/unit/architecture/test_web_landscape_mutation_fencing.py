@@ -1216,7 +1216,9 @@ _EXPECTED_CALL_COUNT = 273
 # SinkEffectCoordinator._execute_effect_under_lease -> reopen_plan: one arrival, 272 -> 273.
 # update_node_output_contract moves within TransformExecutor from _prepare_success_completion to
 # _record_output_contract with the same member token: 2e7150bf… -> e3899b62…, still 273.
-_EXPECTED_PRODUCTION_CALLER_SHA256 = "e3899b620ffa7be421185b046a210f03bc9378b499f3a81b5235081b74e93df1"
+# record_routing_event and complete_node_state move within SinkExecutor from _handle_failsink_effect_diversions
+# to _close_refusing_states with the same member token: e3899b62… -> 3a23792f…, still 273.
+_EXPECTED_PRODUCTION_CALLER_SHA256 = "3a23792f0555ba20e0b0d0aeece75b2951d6081dea511561047f1c296f2fd1fe"
 # C4 (recorded FAILED verdict): 138 -> 143, d3b83b4c… -> the value below. Arrived:
 # ExecutionRepository.complete_aggregation_failure -> insert_batch_transform_errors_on,
 # -> NodeStateRepository.record_routing_event_on, -> NodeStateRepository.complete_node_state_on,
