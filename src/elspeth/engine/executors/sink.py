@@ -75,6 +75,7 @@ from elspeth.contracts.sink_effects import (
 from elspeth.core.canonical import canonical_json as pipeline_canonical_json
 from elspeth.core.canonical import normalize_for_canonical
 from elspeth.core.clock import Clock
+from elspeth.core.landscape.data_flow.serialization import read_node_error
 from elspeth.core.landscape.data_flow_repository import DataFlowRepository
 from elspeth.core.landscape.errors import LandscapeRecordError
 from elspeth.core.landscape.execution.sink_effect_attempt_results import decode_sink_effect_returned_result
@@ -1367,7 +1368,7 @@ class SinkExecutor:
         ctx: PluginContext,
         on_token_written: Callable[[TokenInfo], None] | None,
     ) -> DiversionCounts:
-        """Publish one linked failsink effect and then close its per-member primary anchors.
+        """Close the state of each row at the output that refused it, then publish one linked failsink effect.
 
         A row the failsink refuses as well is discarded there: a failsink's own
         ``on_write_failure`` is always ``discard``. So is a row without a field
@@ -1415,6 +1416,13 @@ class SinkExecutor:
         enriched = [entry.enriched for entry in fallback_rows]
         refused = self._rows_without_required_fields(failsink, sink_node_id=failsink_node_id, rows=enriched)
         self._let_refused_rows_go(failsink, rows=enriched, refused=refused)
+        self._close_refusing_states(
+            failsink_name=failsink_name,
+            failsink_edge_id=failsink_edge_id,
+            primary_divert_states=primary_divert_states,
+            diversion_by_index=diversion_by_index,
+            diversion_reason_hashes=diversion_reason_hashes,
+        )
         failsink_states = self._reuse_or_open_states(
             rows=[row for row in enriched if row.token.token_id in refused],
             sink_node_id=failsink_node_id,
@@ -1436,11 +1444,40 @@ class SinkExecutor:
             refused.update(partition.diversion_by_token)
             failsink_states.extend(written_states)
 
-        for token, index, primary_state in primary_divert_states:
+        if on_token_written is not None:
+            for token, _index, _primary_state in primary_divert_states:
+                if token.token_id not in refused:
+                    on_token_written(token)
+        discard_count = self._handle_discard_diversions(
+            divert_states=[(token, state, refused[token.token_id]) for token, state in failsink_states if token.token_id in refused],
+            on_token_written=on_token_written,
+        )
+        return DiversionCounts(failsink_mode=len(primary_divert_states) - discard_count, discard_mode=discard_count)
+
+    def _close_refusing_states(
+        self,
+        *,
+        failsink_name: str,
+        failsink_edge_id: str,
+        primary_divert_states: Sequence[tuple[TokenInfo, int, NodeState]],
+        diversion_by_index: Mapping[int, RowDiversion],
+        diversion_reason_hashes: Mapping[int, str],
+    ) -> None:
+        """Record at the output that refused each row why it did, and where the row is sent.
+
+        This comes before the fallback writes. The sink's own words exist only
+        in this process, and once the fallback's write is final its rows have
+        their end and no resume asks for them again. That a row was written is
+        told by the fallback's own state and by the row's end, never here.
+        """
+        if self._factory is None:
+            raise OrchestrationInvariantError("linked failsink effects require an owning factory")
+        for _token, index, primary_state in primary_divert_states:
             current = self._execution.get_node_state(primary_state.state_id)
             reason_hash = diversion_reason_hashes[index]
             reason: SinkDiversionReason = {"diversion_reason": f"effect-diversion:{reason_hash}"}
             if isinstance(current, NodeStateOpen):
+                # A cut can fall between the two records. The same route is not recorded twice.
                 self._execution.record_routing_event(
                     member_token=self._require_coordination_token().membership,
                     state_id=current.state_id,
@@ -1474,16 +1511,12 @@ class SinkExecutor:
             elif isinstance(current, NodeStateFailed):
                 events = self._factory.query.get_routing_events(current.state_id)
                 if len(events) != 1 or events[0].edge_id != failsink_edge_id or events[0].mode is not RoutingMode.DIVERT:
-                    raise AuditIntegrityError("finalized linked failsink has divergent primary routing evidence")
+                    raise AuditIntegrityError("a refused row has divergent primary routing evidence")
+                recorded = {} if current.error_json is None else read_node_error(current.error_json)
+                if "context" not in recorded or recorded["context"] != {"diversion_reason_hash": reason_hash}:
+                    raise AuditIntegrityError("a refused row's recorded reason disagrees with the output's write result")
             else:
-                raise AuditIntegrityError("finalized linked failsink primary anchor is not OPEN or FAILED")
-            if on_token_written is not None and token.token_id not in refused:
-                on_token_written(token)
-        discard_count = self._handle_discard_diversions(
-            divert_states=[(token, state, refused[token.token_id]) for token, state in failsink_states if token.token_id in refused],
-            on_token_written=on_token_written,
-        )
-        return DiversionCounts(failsink_mode=len(primary_divert_states) - discard_count, discard_mode=discard_count)
+                raise AuditIntegrityError("a refused row's primary anchor is not OPEN or FAILED")
 
     def _rows_without_required_fields(
         self, sink: SinkProtocol, *, sink_node_id: str, rows: Sequence[_UnpromisedRow]
@@ -1653,26 +1686,17 @@ class SinkExecutor:
             )
             self._validate_sink_input(failsink, enriched_rows, skip_schema=True)
         except (DeclarationContractViolation, AggregateDeclarationContractViolation, PluginContractViolation) as violation:
-            # Terminalize fresh open failsink members and their primary divert
-            # anchors. Durable members retain their recovery witnesses.
+            # Terminalize fresh open failsink members. Durable members retain
+            # their recovery witnesses. The state at the refusing output is
+            # closed already and keeps its own reason.
             boundary_error = self._build_boundary_error(exc=violation, phase="failsink_write")
             failing = [
                 (token, state)
                 for token, state in failsink_states
                 if type(state) is NodeStateOpen and token.token_id not in failsink_durable_member_ids
             ]
-            failing_ids = {token.token_id for token, _state in failing}
             self._complete_states_failed(
                 states=failing,
-                duration_ms=0.0,
-                error=boundary_error,
-            )
-            self._complete_states_failed(
-                states=[
-                    (token, state)
-                    for (token, _row), _index, state in fallback_rows
-                    if type(state) is NodeStateOpen and token.token_id in failing_ids
-                ],
                 duration_ms=0.0,
                 error=boundary_error,
             )

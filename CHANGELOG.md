@@ -776,14 +776,21 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
   output refuses it, and the `on_write_failure` output takes it or it is
   discarded. A run with rows of the first kind ends `completed_with_failures`
   with exit code 1; it used to end `completed` with exit code 0. A run in which
-  every row was rejected and then discarded ends the same way; it used to end
-  `failed` with exit code 2. A discarded row stays in the count of discarded
-  rows as well. The web run status and the MCP diagnosis count these rows alike.
+  the source rejected every row and the output refused them all ends the same
+  way, whether the `on_write_failure` output takes them or they are discarded;
+  it used to end `failed` with exit code 2. A discarded row stays in the count
+  of discarded rows as well. The web run status and the MCP diagnosis count
+  these rows alike.
+- A run can be replayed and verified when an output refused a row that the
+  source had rejected.
 - A run that was cut while it recorded discarded rows can be resumed.
 - A CSV output with `include_disposition_reason` is written also when the process
   died between a gate's decision and the hand-over of the row, also when the
   resumed run takes the row another way. Every resume of such a run used to
   refuse.
+- The reason why an output refused a row is recorded before the row is written to
+  the `on_write_failure` output. A run that is cut after that write no longer
+  completes without the reason.
 - `__diversion_timestamp` in a diverted row is the start of the run in UTC. With
   a SQLite audit database it was off by the machine's own offset from UTC.
 - A resumed run replaces the earlier file of a `mode: write` output also when
@@ -1141,6 +1148,12 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
   failed. From then on each later claim of a row whose work was interrupted numbers its transform and gate attempts
   above every attempt recorded for the row, so the highest attempt at such a step is the one that stands. A row that
   was never interrupted keeps its numbers and costs no further read.
+
+### Known limits
+
+- If a run is cut after an output has planned a write and before the rows it
+  refused are recorded, the resumed run records the hash of each reason instead
+  of its text. This also holds when the output had not written anything yet.
 
 ### Dependencies
 

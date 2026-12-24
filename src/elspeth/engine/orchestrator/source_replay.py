@@ -19,7 +19,7 @@ from typing import TYPE_CHECKING, Any
 from pydantic import ValidationError
 
 from elspeth.contracts import SourceRow
-from elspeth.contracts.audit import NodeStateFailed, ValidationErrorRecord
+from elspeth.contracts.audit import DISCARD_SINK_NAME, NodeStateCompleted, NodeStateFailed, TokenOutcome, ValidationErrorRecord
 from elspeth.contracts.enums import NodeType, RoutingMode, RunMode, TerminalPath
 from elspeth.contracts.errors import (
     AuditIntegrityError,
@@ -251,15 +251,61 @@ def prepare_verified_sources(
     return verified
 
 
+_ENDS_OF_A_REJECTED_ROW = frozenset(
+    {TerminalPath.QUARANTINED_AT_SOURCE, TerminalPath.SINK_FALLBACK_TO_FAILSINK, TerminalPath.SINK_DISCARDED}
+)
+
+
+def _require_recorded_refusal(
+    factory: RecorderFactory | LandscapeReadRepositories, *, run_id: str, row_id: str, outcome: TokenOutcome, quarantine_node_id: str
+) -> None:
+    """Hold the end of a rejected row that its quarantine output refused to the row's own states.
+
+    The refusing output has one failed state. With a fallback, that state holds
+    the one route there, and the fallback has the row's last state: completed if
+    it took the row, failed if the row was discarded there.
+    """
+    states = sorted(
+        (state for state in factory.query.get_node_states_for_token(outcome.token_id) if state.step_index > 0),
+        key=lambda state: state.step_index,
+    )
+    disagree = AuditIntegrityError(f"Source replay row {row_id}: the refusal by the quarantine output disagrees with the row's end")
+    discarded = outcome.path is TerminalPath.SINK_DISCARDED
+    if not states or states[0].node_id != quarantine_node_id or (outcome.sink_name == DISCARD_SINK_NAME) != discarded:
+        raise disagree
+    ends = []
+    for state in states:
+        if type(state) is NodeStateFailed and state.error_json is not None:
+            error = read_node_error(state.error_json)
+            ends.append(error["type"] if "type" in error else None)
+        else:
+            ends.append("written" if type(state) is NodeStateCompleted else None)
+    routes = factory.query.get_routing_events(states[0].state_id)
+    if not routes:
+        if ends != ["SinkDiscard"] or not discarded:
+            raise disagree
+        return
+    if ends != ["SinkDiversion", "SinkDiscard" if discarded else "written"] or len(routes) != 1 or routes[0].mode is not RoutingMode.DIVERT:
+        raise disagree
+    edge = factory.data_flow.get_edge(routes[0].edge_id)
+    if (edge.run_id, edge.from_node_id, edge.to_node_id, edge.label) != (run_id, quarantine_node_id, states[1].node_id, "__failsink__"):
+        raise disagree
+
+
 def _quarantine_details(
     factory: RecorderFactory | LandscapeReadRepositories,
     run_id: str,
     row_id: str,
     source_node_id: str,
     *,
+    validation_error: ValidationErrorRecord | None,
     source_store: PayloadStore | None = None,
 ) -> tuple[str, str] | None:
-    """Recover the source quarantine decision from its durable audit path."""
+    """Recover the source quarantine decision from its durable audit path.
+
+    The output that the source chose may have refused the row. The row's end
+    then names where it went from there, and the validation record the choice.
+    """
     source_failures = [
         state
         for token in factory.query.get_tokens(row_id)
@@ -275,9 +321,7 @@ def _quarantine_details(
         raise AuditIntegrityError(f"Source replay row {row_id}: source validation error evidence missing")
     outcomes = factory.data_flow.get_token_outcomes_for_row(run_id, row_id)
     quarantined = [
-        outcome
-        for outcome in outcomes
-        if outcome.path is TerminalPath.QUARANTINED_AT_SOURCE and outcome.token_id == source_failure.token_id
+        outcome for outcome in outcomes if outcome.path in _ENDS_OF_A_REJECTED_ROW and outcome.token_id == source_failure.token_id
     ]
     if not quarantined:
         raise AuditIntegrityError(f"Source replay row {row_id}: failed source state has no quarantine outcome")
@@ -333,7 +377,12 @@ def _quarantine_details(
         raise AuditIntegrityError(f"Source replay row {row_id}: unencodable quarantine reason") from exc
     if raw_reason != expected:
         raise AuditIntegrityError(f"Source replay row {row_id}: quarantine reason disagrees with the canonical ordinary reason")
-    return error, outcome.sink_name
+    if outcome.path is TerminalPath.QUARANTINED_AT_SOURCE:
+        return error, outcome.sink_name
+    _require_recorded_refusal(factory, run_id=run_id, row_id=row_id, outcome=outcome, quarantine_node_id=edge.to_node_id)
+    if validation_error is None:
+        raise AuditIntegrityError(f"Source replay row {row_id}: quarantine validation evidence missing")
+    return error, validation_error.destination
 
 
 def prepare_audited_sources(
@@ -463,7 +512,9 @@ def prepare_audited_sources(
                 # evidence or emitting rows back into the pipeline.
                 data = deep_thaw(payload.data)
                 validation_error = quarantine_errors_by_row.get(row.row_id)
-                quarantine = _quarantine_details(factory, replay_from, row.row_id, row.source_node_id, source_store=source_store)
+                quarantine = _quarantine_details(
+                    factory, replay_from, row.row_id, row.source_node_id, validation_error=validation_error, source_store=source_store
+                )
                 contract = None
                 if row.source_contract_json is not None:
                     try:
