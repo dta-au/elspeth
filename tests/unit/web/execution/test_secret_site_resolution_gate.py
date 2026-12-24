@@ -62,11 +62,14 @@ RESOLVE_SECRET_REFS_CALLERS = frozenset(
 )
 
 # The one walk over admitted positions: resolution, and the envelope's
-# position-aware checks (which write markers, never values).
+# position-aware checks and deferred validation (which write markers, never
+# values).
 ADMITTED_SITE_WALK_CALLERS = frozenset(
     {
         ("core/secrets.py", "resolve_secret_refs"),
         ("web/execution/envelope.py", "capture_execution_envelope"),
+        # Validation without a resolver: an admitted exact ``${NAME}`` becomes its marker.
+        ("web/execution/_validation_runtime.py", "load_runtime_settings"),
     }
 )
 

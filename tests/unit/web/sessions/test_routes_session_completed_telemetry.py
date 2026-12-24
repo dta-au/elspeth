@@ -20,7 +20,7 @@ via ``_make_app``.
 from __future__ import annotations
 
 from pathlib import Path
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, create_autospec, patch
 from uuid import UUID
 
 import pytest
@@ -40,6 +40,7 @@ from elspeth.web.execution.schemas import ValidationError, ValidationReadiness, 
 from elspeth.web.middleware.rate_limit import ComposerRateLimiter
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
 from elspeth.web.plugin_policy.profiles import OperatorProfileRegistry
+from elspeth.web.secrets.service import ScopedSecretResolver, WebSecretService
 from elspeth.web.sessions.engine import create_session_engine
 from elspeth.web.sessions.models import composer_completion_events_table
 from elspeth.web.sessions.protocol import (
@@ -126,7 +127,10 @@ def _make_app_with_telemetry(tmp_path: Path) -> tuple[FastAPI, SessionServiceImp
     app.state.composer_service = None
     app.state.rate_limiter = ComposerRateLimiter(limit=100)
     app.state.composer_progress_registry = None
-    app.state.scoped_secret_resolver = None
+    # A user without secrets. The export reads the names of the user's secrets.
+    empty_secret_service = create_autospec(WebSecretService, instance=True)
+    empty_secret_service.list_refs.return_value = []
+    app.state.scoped_secret_resolver = ScopedSecretResolver(empty_secret_service, auth_provider_type=app.state.settings.auth_provider)
     app.state.execution_service = None
     catalog = create_catalog_service()
     snapshot = PluginAvailabilitySnapshot.for_trained_operator(catalog)

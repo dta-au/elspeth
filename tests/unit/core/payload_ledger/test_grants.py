@@ -12,6 +12,7 @@ from uuid import uuid4
 
 import pytest
 from sqlalchemy import Connection, event, select
+from structlog.testing import capture_logs
 
 from elspeth.contracts.hashing import stable_hash
 from elspeth.contracts.payload_admission import VerifiedMember
@@ -19,11 +20,13 @@ from elspeth.contracts.payload_identity import (
     ImportAcceptance,
     PayloadAssociation,
     PayloadAttemptError,
+    PayloadAuthority,
     PayloadBinding,
     PayloadHolderKind,
     PayloadLedgerError,
     PayloadPinError,
     ShareGrant,
+    UsePin,
 )
 from elspeth.contracts.payload_policy import ReopenPolicy
 from elspeth.contracts.payload_store import PayloadNotFoundError
@@ -42,7 +45,7 @@ from elspeth.core.landscape.schema import payload_quarantine_table as quarantine
 from elspeth.core.payload_ledger import discrepancy, files
 from elspeth.core.payload_ledger import grants as module
 from elspeth.core.payload_ledger import pins as custody
-from elspeth.core.payload_ledger.arbitration import arbitrate
+from elspeth.core.payload_ledger.arbitration import PayloadContentionError, arbitrate
 from elspeth.core.payload_ledger.authority import reserve_holder_on
 from elspeth.core.payload_ledger.durability import PayloadCommitUnknown, durable_transaction
 from elspeth.core.payload_ledger.grants import ShareGrants
@@ -388,6 +391,79 @@ class GrantCases:
         with service.db.connection() as conn:
             assert set(conn.scalars(select(holders.c.state))) == {PayloadHolderState.RETIRED}
             assert set(conn.scalars(select(claims.c.retirement_id))) == {None}
+
+    @pytest.mark.parametrize("damage", ["pin", "grant", "stage"])
+    def test_one_damaged_decision_does_not_stop_the_expiry_of_others(
+        self, service: ShareGrants, monkeypatch: pytest.MonkeyPatch, damage: str
+    ) -> None:
+        damaged, sound = _issue(service), _issue(service)
+        with service.db.write_connection() as conn:
+            for name in ("damaged-stage", "sound-stage"):
+                reserve_holder_on(
+                    conn,
+                    service.binding,
+                    kind=PayloadHolderKind.SHARE,
+                    holder_id=name,
+                    owner_id="abandoned",
+                    request_id=name,
+                    expires_at=damaged.expires_at,
+                )
+        with service.hold(damaged, owner_id="damaged") as first, service.hold(sound, owner_id="sound") as second:
+            identity = {"pin": first.pin_id, "grant": damaged.holder.holder_id, "stage": "damaged-stage"}[damage]
+            if damage == "grant":
+                # The holder was retired without its grant.
+                with service.db.write_connection() as conn:
+                    conn.execute(
+                        holders.update()
+                        .where(holders.c.holder_id == identity)
+                        .values(state=PayloadHolderState.RETIRED, retired_at=damaged.expires_at, retirement_id="0" * 64)
+                    )
+            late = max(damaged.expires_at, sound.expires_at)
+            monkeypatch.setattr(module, "read_landscape_decision_time", lambda _: late)
+            monkeypatch.setattr(custody, "read_landscape_decision_time", lambda _: late)
+            if damage == "pin":
+                load = module.pins.load_pin_on
+
+                def refuse_pin(conn: Connection, binding: PayloadBinding, pin_id: str) -> UsePin:
+                    if pin_id == identity:
+                        raise PayloadPinError("Expected one exact share pin")
+                    return load(conn, binding, pin_id)
+
+                monkeypatch.setattr(module.pins, "load_pin_on", refuse_pin)
+            elif damage == "stage":
+                original = module.retire_staging_on
+
+                def refuse_damaged(conn: Connection, binding: PayloadBinding, stage: PayloadAuthority, *, retirement_id: str) -> None:
+                    if stage.holder.holder_id == identity:
+                        raise PayloadAttemptError("Incomplete payload attempt retirement")
+                    original(conn, binding, stage, retirement_id=retirement_id)
+
+                monkeypatch.setattr(module, "retire_staging_on", refuse_damaged)
+            with capture_logs() as logs:
+                # Two pins, two grants and two stages have expired; one of the six is damaged.
+                assert service.cleanup(limit=10) == 5
+            assert [(entry["event"], entry["decision"], entry["identifier"], entry["log_level"]) for entry in logs] == [
+                ("share_expiry_refused", damage, identity, "error")
+            ]
+            with service.db.connection() as conn:
+                assert conn.scalar(select(pins.c.released_at).where(pins.c.pin_id == second.pin_id)) is not None
+                assert (conn.scalar(select(pins.c.released_at).where(pins.c.pin_id == first.pin_id)) is None) is (damage == "pin")
+                closed = dict(conn.execute(select(grants.c.holder_id, grants.c.closed_at)).tuples().all())
+                assert closed[sound.holder.holder_id] is not None
+                assert (closed[damaged.holder.holder_id] is None) is (damage == "grant")
+                state = dict(conn.execute(select(holders.c.holder_id, holders.c.state)).tuples().all())
+                assert state["sound-stage"] == PayloadHolderState.RETIRED
+                assert (state["damaged-stage"] == PayloadHolderState.STAGING) is (damage == "stage")
+
+    def test_a_refused_transaction_still_stops_the_expiry_of_shares(self, service: ShareGrants, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Contention is a fault of the whole pass, never of one decision."""
+        grant = _issue(service)
+        monkeypatch.setattr(module, "read_landscape_decision_time", lambda _: grant.expires_at)
+        with (
+            patch.object(custody, "expire_grant_on", side_effect=PayloadContentionError("busy")),
+            pytest.raises(PayloadContentionError),
+        ):
+            service.cleanup(limit=1)
 
     def test_exact_import_and_expiry_survive_generation_reissue_but_ambiguous_remint_refuses(
         self, service: ShareGrants, monkeypatch: pytest.MonkeyPatch

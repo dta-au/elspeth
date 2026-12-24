@@ -22,6 +22,7 @@ _ALLOWED = frozenset(
         ("elspeth/core/secrets.py", "deferred_secret_value_validation", "value", _CONSTRUCTOR),
         ("elspeth/core/secrets.py", "deferred_secret_value_validation", "call", _CONTEXT_SET),
         ("elspeth/core/secrets.py", "deferred_secret_value_validation", "value", _CONTEXT_VAR),
+        ("elspeth/core/secrets.py", "deferred_secret_names", "value", _CONTEXT_VAR),
         ("elspeth/core/secrets.py", "is_deferred_secret_value", "value", _CONTEXT_VAR),
         ("elspeth/core/secrets.py", "is_deferred_secret_value", "value", _CONSTRUCTOR),
         ("elspeth/core/secrets.py", "refuse_deferred_secret_validation_in_run", "value", _CONTEXT_VAR),

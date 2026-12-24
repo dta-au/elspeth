@@ -465,6 +465,7 @@ def _forbid_content_reads(monkeypatch: pytest.MonkeyPatch) -> None:
 
     monkeypatch.setattr(sources, "_locked_read_ready_blob", forbidden)
     monkeypatch.setattr(sources, "inspect_blob_content", forbidden)
+    monkeypatch.setattr(sources, "open_blob_custody_content", forbidden)
     monkeypatch.setattr(Path, "read_bytes", forbidden)
     monkeypatch.setattr(Path, "open", forbidden)
 

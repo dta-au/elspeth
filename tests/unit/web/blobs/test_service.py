@@ -18,12 +18,12 @@ import json
 import multiprocessing
 import os
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import asdict, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, BinaryIO
 from uuid import UUID, uuid4
 
 import pytest
@@ -32,6 +32,7 @@ from sqlalchemy import delete, event, func, insert, select
 from sqlalchemy.dialects import postgresql
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.pool import StaticPool
+from structlog.testing import capture_logs
 
 from elspeth.contracts.composer_effect_receipts import ComposerToolCall, EffectArgumentsDigest, UserRequest
 from elspeth.contracts.enums import CreationModality
@@ -1879,6 +1880,10 @@ def _custody_process(
         result_queue.put(("error", type(exc).__name__, str(exc)))  # type: ignore[attr-defined]
 
 
+def _reported_inline_damage(logs: Sequence[Mapping[str, Any]]) -> list[tuple[str | None, str]]:
+    return [(entry["session_id"], entry["error_type"]) for entry in logs if entry["event"] == "session_inline_custody_damaged"]
+
+
 class TestInlineCustodyStartupReconciliation:
     def test_startup_rejects_symbolic_link_custody_root(self, db_engine, session_id: UUID, tmp_path: Path) -> None:
         outside_root = tmp_path / "outside-blobs"
@@ -1894,7 +1899,7 @@ class TestInlineCustodyStartupReconciliation:
 
         assert staging.read_bytes() == b"external-inline-content\n"
 
-    def test_startup_rejects_session_directory_swapped_to_symlink_after_listing(
+    def test_startup_leaves_session_directory_swapped_to_symlink_after_listing(
         self,
         db_engine,
         session_id: UUID,
@@ -1927,10 +1932,44 @@ class TestInlineCustodyStartupReconciliation:
 
         monkeypatch.setattr(blob_service_module, "_blob_custody_session_lock", _swap_before_lock)
 
-        with require_stage_entry() as entered, pytest.raises(AuditIntegrityError, match="session directory is not stable"):
+        with require_stage_entry() as entered, capture_logs() as logs:
             blob_service_module.reconcile_inline_custody_publications(db_engine, tmp_path)
 
+        assert _reported_inline_damage(logs) == [(str(session_id), "AuditIntegrityError")]
+
         assert outside_temp.read_bytes() == b"external-inline-content\n"
+
+    @pytest.mark.parametrize("lost", ["custody connection", "blob root"])
+    def test_startup_stops_when_no_one_session_is_damaged(
+        self, db_engine, session_id: UUID, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, lost: str
+    ) -> None:
+        custody_root = tmp_path.resolve() / "blobs"
+        session_dir = custody_root / str(session_id)
+        session_dir.mkdir(parents=True)
+        staging = blob_service_module.inline_custody_staging_path(session_dir / f"{uuid4()}_rolled-back.csv")
+        staging.write_bytes(b"staged-inline-content\n")
+        kept = staging
+        if lost == "blob root":
+            kept = tmp_path / "parked" / str(session_id) / staging.name
+
+        @contextlib.contextmanager
+        def _losing_lock(engine, _session_id: str):
+            if lost == "blob root":
+                custody_root.rename(tmp_path / "parked")
+                custody_root.mkdir()
+                yield None
+                return
+            with engine.connect() as connection:
+                connection.close()
+                yield connection
+
+        monkeypatch.setattr(blob_service_module, "_blob_custody_session_lock", _losing_lock)
+        refusal = {"custody connection": "without its custody lock", "blob root": "custody root changed"}[lost]
+        with capture_logs() as logs, pytest.raises(AuditIntegrityError, match=refusal):
+            blob_service_module.reconcile_inline_custody_publications(db_engine, tmp_path)
+
+        assert _reported_inline_damage(logs) == []
+        assert kept.read_bytes() == b"staged-inline-content\n"
 
     @pytest.mark.asyncio
     async def test_startup_promotes_committed_stage_and_removes_rowless_stage(
@@ -2006,7 +2045,7 @@ class TestInlineCustodyStartupReconciliation:
         assert not storage.exists()
 
     @pytest.mark.asyncio
-    async def test_startup_rejects_symbolic_link_canonical_storage(
+    async def test_startup_leaves_symbolic_link_canonical_storage(
         self,
         db_engine,
         session_id: UUID,
@@ -2031,9 +2070,10 @@ class TestInlineCustodyStartupReconciliation:
         staging = blob_service_module.inline_custody_staging_path(storage)
         staging.write_bytes(content)
 
-        with pytest.raises(AuditIntegrityError, match="regular file"):
+        with capture_logs() as logs:
             blob_service_module.reconcile_inline_custody_publications(db_engine, tmp_path)
 
+        assert _reported_inline_damage(logs) == [(str(session_id), "AuditIntegrityError")]
         assert outside.read_bytes() == content
         assert storage.is_symlink()
         assert staging.exists()
@@ -2073,14 +2113,15 @@ class TestInlineCustodyStartupReconciliation:
         atomic_temp = staging.with_name(f".{staging.name}.custody.tmp")
         storage.rename(atomic_temp)
 
-        with pytest.raises(BlobContentMissingError):
+        with capture_logs() as logs:
             blob_service_module.reconcile_inline_custody_publications(db_engine, tmp_path)
 
+        assert _reported_inline_damage(logs) == [(str(session_id), "BlobContentMissingError")]
         assert not storage.exists()
         assert not atomic_temp.exists()
 
     @pytest.mark.asyncio
-    async def test_startup_rejects_row_storage_path_with_different_filename(
+    async def test_startup_leaves_stage_of_row_with_different_filename(
         self,
         db_engine,
         session_id: UUID,
@@ -2104,9 +2145,10 @@ class TestInlineCustodyStartupReconciliation:
         with db_engine.begin() as conn:
             conn.execute(blobs_table.update().where(blobs_table.c.id == str(record.id)).values(storage_path=str(tampered_storage)))
 
-        with pytest.raises(AuditIntegrityError, match="does not match its committed row"):
+        with capture_logs() as logs:
             blob_service_module.reconcile_inline_custody_publications(db_engine, tmp_path)
 
+        assert _reported_inline_damage(logs) == [(str(session_id), "AuditIntegrityError")]
         assert staging.read_bytes() == content
         assert not storage.exists()
         assert not tampered_storage.exists()
@@ -2208,15 +2250,16 @@ class TestInlineCustodyStartupReconciliation:
         assert staging.read_bytes() == b"bounded-stage-name\n"
         assert len(os.fsencode(staging.name)) <= os.pathconf(staging.parent, "PC_NAME_MAX")
 
-    def test_startup_rejects_malformed_inline_stage_identity(self, db_engine, session_id: UUID, tmp_path: Path) -> None:
+    def test_startup_leaves_malformed_inline_stage_identity(self, db_engine, session_id: UUID, tmp_path: Path) -> None:
         session_dir = tmp_path.resolve() / "blobs" / str(session_id)
         session_dir.mkdir(parents=True)
         malformed = session_dir / ".not-a-uuid.inline-custody-staged"
         malformed.write_bytes(b"unbound-inline-content\n")
 
-        with pytest.raises(AuditIntegrityError, match="invalid blob identity"):
+        with capture_logs() as logs:
             blob_service_module.reconcile_inline_custody_publications(db_engine, tmp_path)
 
+        assert _reported_inline_damage(logs) == [(str(session_id), "AuditIntegrityError")]
         assert malformed.exists()
 
     def test_candidate_replacement_during_hashing_fails_closed(
@@ -3721,22 +3764,24 @@ class TestCopyBlobsForFork:
         read_entered = threading.Event()
         release_read = threading.Event()
         checkpoint_seen = threading.Event()
-        original_read_bytes = Path.read_bytes
+        open_content = blob_service_module.open_blob_custody_content
 
         monkeypatch.setattr(blob_service_module, "_FORK_COPY_LEASE_CHECKPOINT_INTERVAL_SECONDS", 0.01)
 
-        def _blocked_source_read(path: Path) -> bytes:
+        @contextlib.contextmanager
+        def _blocked_source_read(path: Path, **identity: str) -> Iterator[BinaryIO]:
             if path == source_path and not read_entered.is_set():
                 read_entered.set()
                 if not release_read.wait(timeout=5):
                     raise TimeoutError("test did not release blocked fork source read")
-            return original_read_bytes(path)
+            with open_content(path, **identity) as handle:
+                yield handle
 
         async def _checkpoint() -> None:
             if read_entered.is_set():
                 checkpoint_seen.set()
 
-        monkeypatch.setattr(Path, "read_bytes", _blocked_source_read)
+        monkeypatch.setattr(blob_service_module, "open_blob_custody_content", _blocked_source_read)
         copy_task = asyncio.create_task(
             blob_service.copy_blobs_for_fork(
                 session_id,
@@ -3999,17 +4044,17 @@ class TestCopyBlobsForFork:
         write_fence = await self._authorize_copy(blob_service, session_id, target_session_id, plan)
 
         target = Path(source.storage_path)
-        real_open = Path.open
+        real_open = os.open
         deleted = False
 
-        def delete_then_open(self: Path, *args: object, **kwargs: object) -> object:
+        def delete_then_open(path: Any, flags: int, *args: Any, **kwargs: Any) -> int:
             nonlocal deleted
-            if self == target and not deleted:
+            if path == target.name and not deleted:
                 deleted = True
-                self.unlink()
-            return real_open(self, *args, **kwargs)
+                target.unlink()
+            return real_open(path, flags, *args, **kwargs)
 
-        monkeypatch.setattr(Path, "open", delete_then_open)
+        monkeypatch.setattr(os, "open", delete_then_open)
 
         with pytest.raises(BlobContentMissingError, match="backing file"):
             await blob_service.copy_blobs_for_fork(
@@ -5754,17 +5799,17 @@ class TestReadBlobContentLifecycleGuard:
             origin=UserRequest(),
         )
         target = Path(record.storage_path)
-        real_open = Path.open
+        real_open = os.open
         deleted = False
 
-        def delete_then_open(self: Path, *args: object, **kwargs: object) -> object:
+        def delete_then_open(path: Any, flags: int, *args: Any, **kwargs: Any) -> int:
             nonlocal deleted
-            if self == target and not deleted:
+            if path == target.name and not deleted:
                 deleted = True
-                self.unlink()
-            return real_open(self, *args, **kwargs)
+                target.unlink()
+            return real_open(path, flags, *args, **kwargs)
 
-        monkeypatch.setattr(Path, "open", delete_then_open)
+        monkeypatch.setattr(os, "open", delete_then_open)
 
         with pytest.raises(BlobContentMissingError, match="backing file"):
             await blob_service.read_blob_content(record.id, session_operation_context=compose_context)
@@ -5824,12 +5869,6 @@ class _ReadSizeSpyFile:
         self.requested_sizes.append(size)
         return self._handle.read(size)
 
-    def __enter__(self) -> _ReadSizeSpyFile:
-        return self
-
-    def __exit__(self, exc_type: object, exc: object, tb: object) -> None:
-        self._handle.__exit__(exc_type, exc, tb)
-
 
 class TestReadBlobContentPrefixVerifiedStreaming:
     """read_blob_content_prefix_verified must stream + verify without holding
@@ -5858,18 +5897,15 @@ class TestReadBlobContentPrefixVerifiedStreaming:
         )
 
         spies: list[_ReadSizeSpyFile] = []
-        real_open = Path.open
-        target = str(Path(record.storage_path))
+        real_open = blob_service_module._open_custody_content
 
-        def spy_open(self: Path, *args: object, **kwargs: object) -> object:
-            handle = real_open(self, *args, **kwargs)
-            if str(self) == target:
-                spy = _ReadSizeSpyFile(handle)
-                spies.append(spy)
-                return spy
-            return handle
+        @contextlib.contextmanager
+        def spy_open(storage: Path, **identity: Any) -> Iterator[_ReadSizeSpyFile]:
+            with real_open(storage, **identity) as handle:
+                spies.append(_ReadSizeSpyFile(handle))
+                yield spies[-1]
 
-        monkeypatch.setattr(Path, "open", spy_open)
+        monkeypatch.setattr(blob_service_module, "_open_custody_content", spy_open)
 
         prefix, verified_hash, total_size = await blob_service.read_blob_content_prefix_verified(
             record.id, prefix_bytes=100, session_operation_context=compose_context
@@ -5916,7 +5952,7 @@ class TestReadBlobContentPrefixVerifiedStreaming:
             await blob_service.read_blob_content_prefix_verified(record.id, prefix_bytes=8, session_operation_context=compose_context)
 
     @pytest.mark.asyncio
-    async def test_translates_file_deleted_between_exists_check_and_open(
+    async def test_translates_file_deleted_before_the_open(
         self,
         blob_service,
         session_id,
@@ -5935,17 +5971,17 @@ class TestReadBlobContentPrefixVerifiedStreaming:
             origin=UserRequest(),
         )
         target = Path(record.storage_path)
-        real_open = Path.open
+        real_open = os.open
         deleted = False
 
-        def delete_then_open(self: Path, *args: object, **kwargs: object) -> object:
+        def delete_then_open(path: Any, flags: int, *args: Any, **kwargs: Any) -> int:
             nonlocal deleted
-            if self == target and not deleted:
+            if path == target.name and not deleted:
                 deleted = True
-                self.unlink()
-            return real_open(self, *args, **kwargs)
+                target.unlink()
+            return real_open(path, flags, *args, **kwargs)
 
-        monkeypatch.setattr(Path, "open", delete_then_open)
+        monkeypatch.setattr(os, "open", delete_then_open)
 
         with pytest.raises(BlobContentMissingError, match="backing file"):
             await blob_service.read_blob_content_prefix_verified(record.id, prefix_bytes=8, session_operation_context=compose_context)
@@ -6016,7 +6052,7 @@ class TestReadBlobPreviewLifecycleGuard:
             await blob_service.read_blob_preview(record.id, limit_bytes=8, session_operation_context=compose_context)
 
     @pytest.mark.asyncio
-    async def test_translates_file_deleted_between_exists_check_and_open(
+    async def test_translates_file_deleted_before_the_open(
         self,
         blob_service,
         session_id,
@@ -6035,17 +6071,17 @@ class TestReadBlobPreviewLifecycleGuard:
             origin=UserRequest(),
         )
         target = Path(record.storage_path)
-        real_open = Path.open
+        real_open = os.open
         deleted = False
 
-        def delete_then_open(self: Path, *args: object, **kwargs: object) -> object:
+        def delete_then_open(path: Any, flags: int, *args: Any, **kwargs: Any) -> int:
             nonlocal deleted
-            if self == target and not deleted:
+            if path == target.name and not deleted:
                 deleted = True
-                self.unlink()
-            return real_open(self, *args, **kwargs)
+                target.unlink()
+            return real_open(path, flags, *args, **kwargs)
 
-        monkeypatch.setattr(Path, "open", delete_then_open)
+        monkeypatch.setattr(os, "open", delete_then_open)
 
         with pytest.raises(BlobContentMissingError, match="backing file"):
             await blob_service.read_blob_preview(record.id, limit_bytes=8, session_operation_context=compose_context)

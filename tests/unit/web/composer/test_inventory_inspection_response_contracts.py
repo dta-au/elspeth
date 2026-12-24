@@ -80,19 +80,18 @@ def test_inventory_real_handlers_preserve_baseline_bytes(tool: str, kind: str) -
 
 
 def test_inspection_real_handler_preserves_baseline_bytes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    path = tmp_path / "data.csv"
-    path.write_bytes(b"z,a\n1,true\n")
+    content = b"z,a\n1,true\n"
     blob_id = "00000000-0000-0000-0000-000000000001"
     blob = {
         "id": blob_id,
         "status": "ready",
-        "storage_path": str(path),
+        "storage_path": str(tmp_path / "data.csv"),
         "filename": "data.csv",
         "mime_type": "text/csv",
-        "content_hash": hashlib.sha256(path.read_bytes()).hexdigest(),
+        "content_hash": hashlib.sha256(content).hexdigest(),
         "size_bytes": 11,
     }
-    monkeypatch.setattr(sources, "_sync_get_blob", lambda *args: blob)
+    monkeypatch.setattr(sources, "_locked_read_ready_blob", lambda *args, **kwargs: (blob, content))
     context = ToolContext(
         catalog=MagicMock(spec=PolicyCatalogView),
         plugin_snapshot=MagicMock(spec=PluginAvailabilitySnapshot),

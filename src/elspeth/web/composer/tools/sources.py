@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import codecs
 import csv
-import hashlib
 import io
 import json
 from collections.abc import Iterator, Mapping, Sequence
@@ -27,6 +26,8 @@ from elspeth.plugins.sources.blob_rows import _ROW_FIELDS as _BLOB_ROWS_ROW_FIEL
 from elspeth.plugins.sources.csv_source import CSVSourceConfig
 from elspeth.plugins.sources.field_normalization import declarable_field_name
 from elspeth.plugins.sources.json_source import JSONSourceConfig
+from elspeth.web.blobs.protocol import BlobContentMissingError
+from elspeth.web.blobs.service import open_blob_custody_content, read_verified_custody_content
 from elspeth.web.composer.authority_hashing import project_composer_authority_payload
 from elspeth.web.composer.inventory_response_contracts import PLUGIN_INVENTORY_RESPONSE_CONTRACT
 from elspeth.web.composer.protocol import ToolArgumentError
@@ -97,7 +98,6 @@ from elspeth.web.composer.tools.blobs import (
     _locked_read_ready_blob,
     _PreparedBlobCreate,
     _sync_get_blob,
-    _verify_blob_content_hash,
 )
 from elspeth.web.composer.tools.declarations import (
     ToolDeclaration,
@@ -119,7 +119,6 @@ from elspeth.web.resource_identity import canonical_resource_uuid
 from elspeth.web.sessions.models import blobs_table
 
 _INSPECT_SOURCE_MAX_BYTES = 8 * 1024
-_BLOB_HASH_CHUNK_BYTES = 1024 * 1024
 _INLINE_CSV_HEADER_READ_BYTES = 64 * 1024
 _CSV_FIELD_MAX_CHARS = 64 * 1024
 _CSV_MAX_COLUMNS = 4096
@@ -1904,10 +1903,16 @@ def _first_nonempty_csv_row(content: str, *, delimiter: str = ",") -> tuple[str,
     return None
 
 
-def _first_nonempty_csv_row_from_path(path: Path) -> tuple[str, ...] | None:
+def _first_nonempty_csv_row_of_blob(storage: Path, *, session_id: str, blob_id: str) -> tuple[str, ...] | None:
+    """Return the CSV header of one stored blob from a bounded prefix of its own file."""
+    with open_blob_custody_content(storage, session_id=session_id, blob_id=blob_id) as handle:
+        return _first_nonempty_csv_row_in_window(handle.read(_INLINE_CSV_HEADER_READ_BYTES + 1))
+
+
+def _first_nonempty_csv_row_in_window(raw: bytes) -> tuple[str, ...] | None:
     """Return a candidate CSV header from a bounded file prefix.
 
-    Reads one byte past ``_INLINE_CSV_HEADER_READ_BYTES`` solely to tell apart
+    Takes one byte past ``_INLINE_CSV_HEADER_READ_BYTES`` solely to tell apart
     two situations that both start out looking like a parse failure:
 
     * The file genuinely ends within the window and the parser still can't
@@ -1932,8 +1937,6 @@ def _first_nonempty_csv_row_from_path(path: Path) -> tuple[str, ...] | None:
     UTF-8 regardless of what follows, and still raises on any incomplete
     sequence when the file's real EOF was reached (``final=True``).
     """
-    with path.open("rb") as handle:
-        raw = handle.read(_INLINE_CSV_HEADER_READ_BYTES + 1)
     truncated_by_window = len(raw) > _INLINE_CSV_HEADER_READ_BYTES
     content = raw[:_INLINE_CSV_HEADER_READ_BYTES]
     decoder = codecs.getincrementaldecoder("utf-8")()
@@ -1956,22 +1959,6 @@ def _is_header_only_csv(content: str) -> tuple[str, ...] | None:
             return None
         header = tuple(row)
     return header
-
-
-def _read_inspection_prefix_and_hash(path: Path) -> tuple[bytes, str]:
-    """Read the bounded inspection prefix while hashing the full file."""
-    digest = hashlib.sha256()
-    prefix = bytearray()
-    with path.open("rb") as handle:
-        while True:
-            chunk = handle.read(_BLOB_HASH_CHUNK_BYTES)
-            if not chunk:
-                break
-            digest.update(chunk)
-            remaining = _INSPECT_SOURCE_MAX_BYTES - len(prefix)
-            if remaining > 0:
-                prefix.extend(chunk[:remaining])
-    return bytes(prefix), digest.hexdigest()
 
 
 @dataclass(frozen=True, slots=True)
@@ -2025,12 +2012,16 @@ def _header_only_inline_csv_conflict(
     for row in rows:
         blob = _blob_row_to_tool_dict(row)
         try:
-            candidate_header = _first_nonempty_csv_row_from_path(Path(blob["storage_path"]))
+            candidate_header = _first_nonempty_csv_row_of_blob(Path(blob["storage_path"]), session_id=session_id, blob_id=blob["id"])
+            if candidate_header == header:
+                # The refusal below rests on this file, so all of it must be the stored version.
+                with open_blob_custody_content(Path(blob["storage_path"]), session_id=session_id, blob_id=blob["id"]) as handle:
+                    read_verified_custody_content(handle, blob_id=blob["id"], expected_hash=blob["content_hash"], prefix_bytes=1)
         except UnicodeDecodeError as exc:
             raise AuditIntegrityError(
                 f"Ready uploaded blob '{blob['id']}' storage_path could not be decoded during set_pipeline inline CSV custody check"
             ) from exc
-        except OSError as exc:
+        except (BlobContentMissingError, OSError) as exc:
             raise AuditIntegrityError(
                 f"Ready uploaded blob '{blob['id']}' storage_path could not be read during set_pipeline inline CSV custody check"
             ) from exc
@@ -2082,7 +2073,15 @@ def _execute_inspect_source(
     blob_id = canonical_resource_uuid(validated.blob_id)
     if blob_id is None:
         return _failure_result(state, _BLOB_ID_UUID_ERROR)
-    blob = _sync_get_blob(context.session_engine, blob_id, context.session_id)
+    blob, data = _locked_read_ready_blob(
+        context.session_engine,
+        context.session_id,
+        blob_id,
+        data_dir=context.data_dir,
+        session_operation_context=context.session_operation_context,
+        session_operation_authority=context.session_operation_authority,
+        prefix_bytes=_INSPECT_SOURCE_MAX_BYTES,
+    )
     if blob is None:
         return _failure_result(state, f"Blob '{blob_id}' not found.")
 
@@ -2092,13 +2091,8 @@ def _execute_inspect_source(
             state,
             f"Blob '{blob_id}' is not readable — status is '{blob_status}', expected 'ready'.",
         )
-
-    storage_path = Path(blob["storage_path"])
-    if not storage_path.exists():
+    if data is None:
         return _failure_result(state, f"Blob storage file missing for '{blob_id}'.")
-
-    data, actual_hash = _read_inspection_prefix_and_hash(storage_path)
-    _verify_blob_content_hash(blob, actual_hash)
 
     facts = inspect_blob_content(
         content=data,

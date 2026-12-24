@@ -111,6 +111,17 @@ def admitted_env_reference_as_marker(site: AdmittedSecretSite, _held: object) ->
     return None
 
 
+def exact_env_reference_as_marker(site: AdmittedSecretSite, held: object) -> dict[str, str] | None:
+    """As ``admitted_env_reference_as_marker``, but only for exactly ``${NAME}``.
+
+    A string with fallback text (``${NAME:-text}``) is not a deferred secret a
+    run can pin, so it stays the literal text it is.
+    """
+    if held != "${" + site.secret_name + "}":
+        return None
+    return admitted_env_reference_as_marker(site, held)
+
+
 @trust_boundary(
     tier=3,
     source="one node of a web-authored or YAML-authored config tree — an untyped value ELSPETH does not own",
@@ -171,6 +182,12 @@ def is_deferred_secret_value(value: object) -> bool:
 def refuse_deferred_secret_validation_in_run() -> None:
     if _DEFERRED_SECRET_VALUE_VALIDATION.get() is not None:
         raise FrameworkBugError("A run cannot start during deferred secret validation")
+
+
+def deferred_secret_names() -> frozenset[str]:
+    """The secret names the active deferred validation was given; none outside one."""
+    context = _DEFERRED_SECRET_VALUE_VALIDATION.get()
+    return frozenset() if context is None else context.secret_names
 
 
 def redact_secret_refs_for_validation(config: dict[str, Any]) -> dict[str, Any]:

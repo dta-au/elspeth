@@ -15,6 +15,7 @@ from uuid import UUID, uuid4
 import pytest
 import structlog
 from sqlalchemy import Connection, Engine, inspect, select
+from structlog.testing import capture_logs
 
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.payload_identity import HolderKey, ImportAcceptance, PayloadHolderKind, PayloadPinError, ShareGrant
@@ -190,12 +191,31 @@ class ImportCustodyCases:
                 conn.execute(sessions_table.update().where(sessions_table.c.id == str(draft)).values(user_id="another"))
         if mismatch == "already_seeded":
             _seed(sessions, None, draft)
-        with pytest.raises(AuditIntegrityError):
-            repo.orphans(limit=2, idle_seconds=60)
+        other = _copy(sessions)
+        repo.prepare(other)
+        other_accepted = repo.accept(other.manifest, _receipt(other.manifest))
+        with sessions.begin() as conn:
+            sound = _session(conn)
+            shared_imports.attach_import_on(conn, other_accepted, session_id=sound)
+            conn.execute(
+                shared_import_attempts_table.update()
+                .where(shared_import_attempts_table.c.session_id == str(sound))
+                .values(created_at=_NOW + timedelta(seconds=1))
+            )
+        # The sweep never hands the mismatched draft to deletion, reports it, and goes on.
+        with capture_logs() as logs:
+            assert repo.orphans(limit=2, idle_seconds=60) == (sound,)
+        assert [(entry["event"], entry["session_id"], entry["import_id"], entry["log_level"]) for entry in logs] == [
+            ("shared_import_draft_unfit", str(draft), copy.manifest.import_id, "error")
+        ]
+        # Its own withdrawal still fails closed.
         with pytest.raises(AuditIntegrityError):
             repo.abandon(accepted, draft)
         with sessions.connect() as conn:
-            assert conn.execute(select(shared_import_attempts_table.c.abandoned_at)).scalar_one() is None
+            withdrawn = dict(
+                conn.execute(select(shared_import_attempts_table.c.session_id, shared_import_attempts_table.c.abandoned_at)).tuples().all()
+            )
+        assert withdrawn[str(draft)] is None and withdrawn[str(sound)] is not None
         assert repo.lookup(copy.manifest.request) == accepted
 
     def test_two_concurrent_consumers_publish_one_exact_session(self, sessions: Engine) -> None:
@@ -330,6 +350,36 @@ class ImportCustodyCases:
                 attached.manifest.import_id,
             }
 
+    @pytest.mark.parametrize("damage", ["manifest_hash", "request_id"])
+    def test_one_unreadable_acceptance_does_not_stop_the_reclaim_of_others(self, sessions: Engine, damage: str) -> None:
+        repo = SessionImportRepository(sessions, private_file_limit=2048)
+        stored = []
+        for _ in range(2):
+            copy = _copy(sessions)
+            manifest = replace(copy.manifest, request=replace(copy.manifest.request, keyed=False))
+            repo.prepare(replace(copy, manifest=manifest))
+            repo.accept(manifest, _receipt(manifest))
+            stored.append(manifest)
+        damaged, sound = stored
+        with sessions.begin() as conn:
+            conn.execute(shared_imports_table.update().values(prepared_at=_NOW))
+            conn.execute(
+                shared_imports_table.update()
+                .where(shared_imports_table.c.import_id == damaged.import_id)
+                .values(prepared_at=_NOW - timedelta(days=1), **{damage: "0" * (64 if damage == "manifest_hash" else 36)})
+            )
+        with capture_logs() as logs:
+            assert repo.discard_unclaimed(limit=2, idle_seconds=60) == 1
+        assert [(entry["event"], entry["import_id"], entry["log_level"]) for entry in logs] == [
+            ("shared_import_record_damaged", damaged.import_id, "error")
+        ]
+        with sessions.connect() as conn:
+            status = dict(conn.execute(select(shared_imports_table.c.import_id, shared_imports_table.c.status)).tuples().all())
+            assert status == {damaged.import_id: "ACCEPTED", sound.import_id: "DISCARDED"}
+            assert conn.scalars(select(shared_import_files_table.c.import_id)).all() == [damaged.import_id]
+        with pytest.raises(AuditIntegrityError):
+            repo.read_copy(damaged)
+
     def test_expired_acceptance_or_unrecognized_recipient_is_rejected(self, sessions: Engine) -> None:
         repo = SessionImportRepository(sessions, private_file_limit=2048)
         copy = _copy(sessions)
@@ -460,11 +510,22 @@ class ImportCustodyCases:
                     held.accept_import(import_id=held.pin_id, destination_id=str(manifest.destination_id), manifest_hash="0" * 64)
             prepared = replace(copy, manifest=manifest)
             repository.prepare(prepared)
-            with pytest.raises(AuditIntegrityError):
-                if operation == "resolve":
+            if operation == "resolve":
+                with pytest.raises(AuditIntegrityError):
                     repository.resolve(manifest, grants)
-                else:
-                    repository.reconcile(grants, limit=1)
+            else:
+                # A later sound transfer settles; the damaged one is reported and kept.
+                with grants.hold(grant, owner_id="recipient") as held:
+                    following = _copy(sessions)
+                    sound = replace(following.manifest, grant=grant, import_id=held.pin_id)
+                    repository.prepare(replace(following, manifest=sound))
+                with capture_logs() as logs:
+                    assert repository.reconcile(grants, limit=2) == 1
+                assert [(entry["event"], entry["import_id"], entry["log_level"]) for entry in logs] == [
+                    ("shared_import_record_damaged", manifest.import_id, "error")
+                ]
+                with pytest.raises(shared_imports.ImportGone):
+                    repository.lookup(sound.request)
             record = repository.lookup(manifest.request)
             assert record is not None and record.status is shared_imports.ImportStatus.PREPARED
             assert repository.read_copy(manifest) == prepared

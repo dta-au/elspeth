@@ -860,6 +860,15 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
   such rows to reach the sound ones, logs each one once per process and reads
   it again every minute in case it was repaired. Each scan still reads past
   them, so remove or repair damaged rows if there are thousands.
+- A shared pipeline can be imported while another user's unfinished import is
+  damaged. The damaged import stays hidden, is kept as it is and is logged.
+- YAML export accepts an imported pipeline whose credential option is exactly
+  `${NAME}`, where `NAME` is one of your secrets and may be used there. The
+  exported file keeps `${NAME}`.
+- A damaged leftover of one session on disk is reported and kept for repair by hand;
+  the server starts, and the cleanup of all other sessions goes on.
+- A blob preview, a source inspection and the start of a run return or use a stored
+  file only after its whole content matches the recorded hash, as a download does.
 - One stored Composer operation whose text is not valid UTF-8 no longer stops
   the worker and admission for every other session on SQLite. A lost or
   locked database is still reported as before.

@@ -604,7 +604,7 @@ def test_retained_source_and_catalog_survive_source_edit(tmp_path: Path) -> None
     source = tmp_path / "source.csv"
     source.write_text("value\nadmitted\n")
     original = FrozenRunSettings(snapshot(), {"source": {"plugin": "csv", "options": {"path": str(source)}}}, {}, None)
-    frozen, retained = retain_execution_inputs(original, root=tmp_path / "retained")
+    frozen, retained = retain_execution_inputs(original, root=tmp_path / "retained", source_blobs={})
     envelope = capture_execution_envelope(
         frozen,
         user_id="user",

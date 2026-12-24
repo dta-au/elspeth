@@ -16,10 +16,12 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from functools import partial
+from io import BufferedReader
 from pathlib import Path
-from typing import Any, Final, Never, TypedDict, TypeVar, cast
+from typing import Any, BinaryIO, Final, Never, TypedDict, TypeVar, cast
 from uuid import UUID, uuid4, uuid5
 
+import structlog
 from opentelemetry import metrics
 from sqlalchemy import Engine, select
 from sqlalchemy.engine import Connection, Row
@@ -79,6 +81,7 @@ from elspeth.web.coordination.quota_authority import (
     refuse_unrecorded_quota_exceeded,
     session_storage_bytes_on_connection,
 )
+from elspeth.web.sessions.archive_quarantine import reports_storage_failure
 from elspeth.web.sessions.converters import pipeline_dict_from_record
 from elspeth.web.sessions.fork_custody import _fork_blob_plan_identity_from_content
 from elspeth.web.sessions.locking import _blob_custody_session_lock as _blob_custody_session_lock
@@ -1043,8 +1046,9 @@ def _inline_custody_directory_fds(
         yield None
         return
     try:
-        session_exists = session_id in os.listdir(custody_root_fd)
-        if not session_exists:
+        try:
+            os.stat(session_id, dir_fd=custody_root_fd, follow_symlinks=False)
+        except FileNotFoundError:
             if not create:
                 yield None
                 return
@@ -1069,6 +1073,95 @@ def _inline_custody_directory_fds(
             os.close(session_fd)
     finally:
         os.close(custody_root_fd)
+
+
+@contextmanager
+def _open_custody_content(storage: Path, *, blob_id: str, session_fd: int | None) -> Iterator[BufferedReader]:
+    """Open one blob's own regular file inside its pinned session directory.
+
+    A link in place of the file is refused, whatever it leads to. A file that
+    a peer removed (ENOENT), or whose inode a peer's delete revoked under the
+    open handle on NFS (ESTALE), is missing content; any other error of the
+    storage propagates (elspeth-632373963d).
+    """
+    if session_fd is None:
+        raise BlobContentMissingError(blob_id, storage_path=str(storage))
+    try:
+        descriptor = os.open(storage.name, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=session_fd)
+        if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+            os.close(descriptor)
+            raise AuditIntegrityError(f"Blob content is not a regular file: {storage}")
+        with os.fdopen(descriptor, "rb") as handle:
+            yield handle
+    except OSError as exc:
+        if exc.errno in _RACED_DELETION_ERRNOS:
+            raise BlobContentMissingError(blob_id, storage_path=str(storage)) from None
+        if exc.errno in {errno.ELOOP, errno.ENXIO}:
+            raise AuditIntegrityError(f"Blob content is not a regular file: {storage}") from exc
+        raise
+
+
+@contextmanager
+def open_blob_custody_content(storage: Path, *, session_id: str, blob_id: str) -> Iterator[BufferedReader]:
+    """Open one blob's file for a reader that compares the bytes with its own evidence."""
+    with (
+        _inline_custody_directory_fds(storage, session_id=session_id, create=False) as directory_fds,
+        _open_custody_content(storage, blob_id=blob_id, session_fd=None if directory_fds is None else directory_fds[1]) as handle,
+    ):
+        yield handle
+
+
+@contextmanager
+def open_source_content(path: Path) -> Iterator[BufferedReader]:
+    """Open a pipeline source file; one in a session's blob folder only as that session's own regular file."""
+    with (
+        open_blob_custody_content(path, session_id=path.parent.name, blob_id=path.name)
+        if path.parent.parent.name == "blobs"
+        else path.open("rb")
+    ) as handle:
+        yield handle
+
+
+def read_verified_custody_content(
+    handle: BinaryIO, *, blob_id: str, expected_hash: str | None, prefix_bytes: int | None
+) -> tuple[bytes, str, int]:
+    """Return the first ``prefix_bytes`` (all with ``None``), the hash and the size, once the whole file matches the hash.
+
+    The rest of the file is hashed in ``_STREAM_CHUNK_BYTES`` chunks and not
+    kept, so memory is bounded by the prefix and one chunk.
+    """
+    # A ready blob always has a content_hash: create_blob() and the authority
+    # facet's mark_run_output_blob_ready set it.
+    if expected_hash is None:
+        raise AuditIntegrityError(f"Tier 1: ready blob {blob_id} has NULL content_hash — DB integrity anomaly, cannot verify")
+    kept = handle.read() if prefix_bytes is None else handle.read(prefix_bytes)
+    digest = hashlib.sha256(kept)
+    total_bytes = len(kept)
+    while chunk := handle.read(_STREAM_CHUNK_BYTES):
+        digest.update(chunk)
+        total_bytes += len(chunk)
+    actual = digest.hexdigest()
+    if not hmac.compare_digest(actual, expected_hash):
+        raise BlobIntegrityError(blob_id, expected=expected_hash, actual=actual)
+    return kept, actual, total_bytes
+
+
+@dataclass(frozen=True, slots=True)
+class LockedBlobContent:
+    """One blob row and its pinned session directory, valid while the custody lock is held."""
+
+    record: BlobRecord
+    session_fd: int | None
+
+    def read_verified(self, *, prefix_bytes: int | None) -> tuple[bytes, str, int]:
+        """Return the first ``prefix_bytes`` (all with ``None``), the hash and the size of one ready, wholly verified file."""
+        record = self.record
+        blob_id = str(record.id)
+        # Lifecycle guard: only ready blobs have finalized content.
+        if record.status != "ready":
+            raise BlobStateError(blob_id, message=f"Cannot read blob {blob_id} — status is '{record.status}', expected 'ready'")
+        with _open_custody_content(Path(record.storage_path), blob_id=blob_id, session_fd=self.session_fd) as handle:
+            return read_verified_custody_content(handle, blob_id=blob_id, expected_hash=record.content_hash, prefix_bytes=prefix_bytes)
 
 
 def _content_hash_from_file(path: Path, *, directory_fd: int | None = None) -> str:
@@ -1890,6 +1983,44 @@ def publish_inline_custody_publication_locked(engine: Engine, publication: Inlin
         _require_stable_custody_root(publication.storage.parent.parent, custody_root_fd)
 
 
+def _report_damaged_inline_custody(session_name: str, *, error_type: str) -> None:
+    """Name the damage and, where the directory names one, its session; never the path."""
+    try:
+        session_id = str(UUID(session_name))
+    except ValueError:
+        session_id = None
+    structlog.get_logger(__name__).error(
+        "session_inline_custody_damaged",
+        session_id=session_id,
+        error_type=error_type,
+    )
+
+
+@contextmanager
+def _confine_inline_custody_damage(
+    session_name: str,
+    *,
+    held_connection: Connection | None,
+    custody_root: Path,
+    custody_root_fd: int,
+) -> Iterator[None]:
+    """Let a damaged stage or blob row cost only its own session.
+
+    The damaged files are kept and every later read of their content refuses. A lost
+    custody connection, a replaced blob root and a failure of the storage
+    belong to no one session and still end the reconciliation.
+    """
+    try:
+        yield
+    except (AuditIntegrityError, BlobContentMissingError, BlobIntegrityError) as damage:
+        if held_connection is not None and (held_connection.closed or held_connection.invalidated):
+            raise
+        if reports_storage_failure(damage):
+            raise
+        _require_stable_custody_root(custody_root, custody_root_fd)
+        _report_damaged_inline_custody(session_name, error_type=type(damage).__name__)
+
+
 def reconcile_inline_custody_publications(engine: Engine, data_dir: Path) -> None:
     """Complete committed inline stages and purge stages whose rows rolled back."""
     custody_root = data_dir.expanduser().resolve() / "blobs"
@@ -1901,11 +2032,20 @@ def reconcile_inline_custody_publications(engine: Engine, data_dir: Path) -> Non
             session_observed = os.stat(session_name, dir_fd=custody_root_fd, follow_symlinks=False)
             session_dir = custody_root / session_name
             if stat.S_ISLNK(session_observed.st_mode):
-                raise AuditIntegrityError(f"Inline custody session directory is a symbolic link: {session_dir}")
+                _report_damaged_inline_custody(session_name, error_type=AuditIntegrityError.__name__)
+                continue
             if not stat.S_ISDIR(session_observed.st_mode):
                 continue
             session_id = session_name
-            with _blob_custody_session_lock(engine, session_id) as held_connection:
+            with (
+                _blob_custody_session_lock(engine, session_id) as held_connection,
+                _confine_inline_custody_damage(
+                    session_name,
+                    held_connection=held_connection,
+                    custody_root=custody_root,
+                    custody_root_fd=custody_root_fd,
+                ),
+            ):
                 _require_stable_custody_root(custody_root, custody_root_fd)
                 session_fd = _open_stable_custody_session(
                     custody_root_fd,
@@ -1954,7 +2094,10 @@ def reconcile_inline_custody_publications(engine: Engine, data_dir: Path) -> Non
                         if type(row.storage_path) is not str or type(row.filename) is not str:
                             raise AuditIntegrityError(f"Inline custody artifact for {blob_id} has a non-string storage path")
                         storage = Path(row.storage_path)
-                        sanitized_filename = sanitize_filename(row.filename)
+                        try:
+                            sanitized_filename = sanitize_filename(row.filename)
+                        except ValueError as exc:
+                            raise AuditIntegrityError(f"Inline custody artifact for {blob_id} has an invalid filename") from exc
                         expected_storage = inline_custody_storage_path(
                             data_dir,
                             session_id=session_id,
@@ -2431,21 +2574,6 @@ class BlobServiceImpl:
             )
         except SessionDerivedCustodyError:
             raise BlobNotFoundError(str(blob_id)) from None
-
-    def _read_bytes_or_missing(self, storage: Path, *, blob_id_str: str, storage_path: str) -> bytes:
-        """Read a ready blob's bytes, typing a raced deletion as missing content."""
-        try:
-            return storage.read_bytes()
-        except OSError as exc:
-            # The file may be deleted after the existence guard but before
-            # the descriptor is acquired (ENOENT), or a sibling replica's
-            # delete on a shared NFS mount may revoke the inode under the
-            # open handle (ESTALE). Both are the raced-deletion case the blob
-            # lifecycle contract types as missing content; any other errno is
-            # a real I/O fault and propagates (elspeth-632373963d).
-            if exc.errno in _RACED_DELETION_ERRNOS:
-                raise BlobContentMissingError(blob_id_str, storage_path=storage_path) from None
-            raise
 
     async def reconcile_inline_custody_publications(self) -> None:
         """Reconcile tracked pre-commit inline stages before serving traffic."""
@@ -3374,8 +3502,8 @@ class BlobServiceImpl:
         await self._run_sync(_sync)
 
     @contextmanager
-    def _locked_blob_row_for_read(self, blob_id_str: str, context: SessionOperationContext) -> Iterator[BlobRecord]:
-        """Yield one blob row observed under its session custody lock.
+    def _locked_blob_row_for_read(self, blob_id_str: str, context: SessionOperationContext) -> Iterator[LockedBlobContent]:
+        """Yield one blob row and its content reader under the session custody lock.
 
         Blob mutation swaps/tombstones the storage file while holding the
         blob-custody lock across its separate metadata transactions. A reader
@@ -3386,7 +3514,9 @@ class BlobServiceImpl:
         metadata with another version's bytes — escalating a false-positive
         ``BlobIntegrityError`` (or ``BlobContentMissingError``) for a blob
         that was never corrupted (elspeth-3d1d1fcb6c).  Every content read
-        MUST perform its file I/O and hash verification inside this context.
+        MUST perform its file I/O and hash verification inside this context,
+        through the yielded ``read_verified``: it reads only the blob's own
+        file in the pinned session directory.
 
         Exact-context metadata reads bracket the filesystem phase. Neither
         metadata transaction retains SESSIONS while bytes are inspected.
@@ -3396,12 +3526,17 @@ class BlobServiceImpl:
             row = self._fenced_blob_record(UUID(blob_id_str), context)
             # Crash leftovers (pre-update sidecar / delete tombstone) heal
             # to the committed version before any caller touches the file.
-            reconcile_blob_storage_versions(
-                Path(row.storage_path),
-                expected_hash=row.content_hash,
-                write_guard=lambda: self._session_operation_authority.compare_and_swap(context),
-            )
-            yield row
+            storage = Path(row.storage_path)
+            with _inline_custody_directory_fds(storage, session_id=context.fence.session_id, create=False) as directory_fds:
+                session_fd = None if directory_fds is None else directory_fds[1]
+                if session_fd is not None:
+                    reconcile_blob_storage_versions(
+                        storage,
+                        expected_hash=row.content_hash,
+                        directory_fd=session_fd,
+                        write_guard=lambda: self._session_operation_authority.compare_and_swap(context),
+                    )
+                yield LockedBlobContent(row, session_fd)
             after = self._fenced_blob_record(UUID(blob_id_str), context)
             if after != row:
                 raise AuditIntegrityError("blob metadata changed during fenced content read")
@@ -3445,23 +3580,9 @@ class BlobServiceImpl:
     def read_blob_content_sync(self, blob_id: UUID, context: SessionOperationContext) -> tuple[BlobRecord, bytes]:
         """Return one verified metadata/content version under the exact fence."""
         _require_blob_operation_context(context, allowed_kinds=_READ_BLOB_OPERATION_KINDS)
-        blob_id_str = str(blob_id)
-        with self._locked_blob_row_for_read(blob_id_str, context) as record:
-            if record.status != "ready":
-                raise BlobStateError(
-                    blob_id_str,
-                    message=f"Cannot read blob {blob_id_str} — status is '{record.status}', expected 'ready'",
-                )
-            storage = Path(record.storage_path)
-            if not storage.exists():
-                raise BlobContentMissingError(blob_id_str, storage_path=record.storage_path)
-            data = self._read_bytes_or_missing(storage, blob_id_str=blob_id_str, storage_path=record.storage_path)
-            if record.content_hash is None:
-                raise AuditIntegrityError(f"Tier 1: ready blob {blob_id_str} has NULL content_hash — DB integrity anomaly, cannot verify")
-            actual = content_hash(data)
-            if not hmac.compare_digest(actual, record.content_hash):
-                raise BlobIntegrityError(blob_id_str, expected=record.content_hash, actual=actual)
-        return record, data
+        with self._locked_blob_row_for_read(str(blob_id), context) as locked:
+            data, _digest, _total_bytes = locked.read_verified(prefix_bytes=None)
+        return locked.record, data
 
     async def read_blob_content_prefix_verified(
         self,
@@ -3486,59 +3607,10 @@ class BlobServiceImpl:
         _require_blob_operation_context(session_operation_context, allowed_kinds=_READ_BLOB_OPERATION_KINDS)
         if prefix_bytes < 1:
             raise ValueError("prefix_bytes must be >= 1")
-        blob_id_str = str(blob_id)
 
         def _sync() -> tuple[bytes, str, int]:
-            with self._locked_blob_row_for_read(blob_id_str, session_operation_context) as row:
-                # Lifecycle guard — only ready blobs have finalized content
-                if row.status != "ready":
-                    raise BlobStateError(
-                        blob_id_str,
-                        message=f"Cannot read blob {blob_id_str} — status is '{row.status}', expected 'ready'",
-                    )
-
-                storage = Path(row.storage_path)
-                if not storage.exists():
-                    raise BlobContentMissingError(blob_id_str, storage_path=row.storage_path)
-
-                # Integrity verification — Tier 1: our data must be pristine.
-                # A ready blob must always have a content_hash — it is set
-                # by create_blob() and required by the authority facet's
-                # mark_run_output_blob_ready when transitioning to ready.
-                # NULL here is a DB anomaly.
-                if row.content_hash is None:
-                    raise AuditIntegrityError(
-                        f"Tier 1: ready blob {blob_id_str} has NULL content_hash — DB integrity anomaly, cannot verify"
-                    )
-
-                digest = hashlib.sha256()
-                prefix = bytearray()
-                total_bytes = 0
-                try:
-                    with storage.open("rb") as handle:
-                        while True:
-                            chunk = handle.read(_STREAM_CHUNK_BYTES)
-                            if not chunk:
-                                break
-                            digest.update(chunk)
-                            total_bytes += len(chunk)
-                            if len(prefix) < prefix_bytes:
-                                prefix.extend(chunk[: prefix_bytes - len(prefix)])
-                except OSError as exc:
-                    # Raced deletion between the existence guard and the open
-                    # (ENOENT), or a sibling replica's delete revoking the
-                    # inode under the open handle on NFS (ESTALE): typed as
-                    # missing content; any other errno propagates
-                    # (elspeth-632373963d).
-                    if exc.errno in _RACED_DELETION_ERRNOS:
-                        raise BlobContentMissingError(blob_id_str, storage_path=row.storage_path) from None
-                    raise
-
-                actual = digest.hexdigest()
-                if not hmac.compare_digest(actual, row.content_hash):
-                    raise BlobIntegrityError(blob_id_str, expected=row.content_hash, actual=actual)
-
-            return bytes(prefix[:prefix_bytes]), actual, total_bytes
+            with self._locked_blob_row_for_read(str(blob_id), session_operation_context) as locked:
+                return locked.read_verified(prefix_bytes=prefix_bytes)
 
         return await self._run_sync(_sync)
 
@@ -3551,43 +3623,17 @@ class BlobServiceImpl:
     ) -> tuple[bytes, bool]:
         """Read a bounded prefix of a ready blob for inline UI preview.
 
-        This shares the full-content fence bracket and lifecycle/missing-file
-        guards but does not verify the full SHA-256 digest, because doing so
-        would require reading the whole blob and defeat the preview
-        endpoint's resource cap.
+        The fence, lifecycle and integrity guards are those of
+        ``read_blob_content``: the prefix is returned only when the whole file
+        matches its hash. The file is hashed in chunks, so the memory stays
+        within ``limit_bytes`` and one chunk.
         """
-        _require_blob_operation_context(session_operation_context, allowed_kinds=_READ_BLOB_OPERATION_KINDS)
         if limit_bytes < 1:
             raise ValueError("limit_bytes must be >= 1")
-
-        blob_id_str = str(blob_id)
-
-        def _sync() -> tuple[bytes, bool]:
-            with self._locked_blob_row_for_read(blob_id_str, session_operation_context) as row:
-                if row.status != "ready":
-                    raise BlobStateError(
-                        blob_id_str,
-                        message=f"Cannot preview blob {blob_id_str} — status is '{row.status}', expected 'ready'",
-                    )
-
-                storage = Path(row.storage_path)
-                if not storage.exists():
-                    raise BlobContentMissingError(blob_id_str, storage_path=row.storage_path)
-
-                try:
-                    with storage.open("rb") as handle:
-                        data = handle.read(limit_bytes + 1)
-                except OSError as exc:
-                    # Raced deletion (ENOENT) or a sibling replica's delete
-                    # revoking the inode under the open handle on NFS
-                    # (ESTALE): typed as missing content; any other errno
-                    # propagates (elspeth-632373963d).
-                    if exc.errno in _RACED_DELETION_ERRNOS:
-                        raise BlobContentMissingError(blob_id_str, storage_path=row.storage_path) from None
-                    raise
-            return data[:limit_bytes], len(data) > limit_bytes
-
-        return await self._run_sync(_sync)
+        prefix, _content_hash, total_bytes = await self.read_blob_content_prefix_verified(
+            blob_id, prefix_bytes=limit_bytes, session_operation_context=session_operation_context
+        )
+        return prefix, total_bytes > limit_bytes
 
     async def link_blob_to_run(
         self,
@@ -4204,19 +4250,12 @@ class BlobServiceImpl:
             await checkpoint()
 
             def _read_frozen_source(
-                storage_path: str = source_blob.storage_path,
-                source_blob_id: UUID = source_blob.id,
+                source_blob: BlobRecord = source_blob,
             ) -> bytes:
-                storage = Path(storage_path)
-                if not storage.exists():
-                    raise BlobContentMissingError(str(source_blob_id), storage_path=storage_path)
-                try:
-                    return storage.read_bytes()
-                except FileNotFoundError:
-                    # The file may be deleted after the existence guard but
-                    # before the descriptor is acquired. Preserve the blob
-                    # lifecycle error contract for that raced deletion.
-                    raise BlobContentMissingError(str(source_blob_id), storage_path=storage_path) from None
+                with open_blob_custody_content(
+                    Path(source_blob.storage_path), session_id=str(source_blob.session_id), blob_id=str(source_blob.id)
+                ) as handle:
+                    return handle.read()
 
             content = await _await_fork_copy_io_with_checkpoints(
                 self._run_sync(_read_frozen_source),

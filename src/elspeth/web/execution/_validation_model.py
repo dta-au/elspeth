@@ -137,8 +137,9 @@ class PolicyLoweredState:
 class SecretValidatedState:
     """Policy-lowered state plus secret evidence collected at its boundary.
 
-    ``admitted_secret_sites`` is ``None`` when the gate had no secret service
-    or principal and so judged nothing: nothing may then be resolved.
+    ``admitted_secret_sites`` is ``None`` when the gate had no secret names to
+    judge: nothing may then be resolved. Under deferred validation the sites
+    are only read as deferred; there is no resolver to resolve them with.
     """
 
     policy: PolicyLoweredState

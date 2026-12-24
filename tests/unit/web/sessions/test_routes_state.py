@@ -28,6 +28,7 @@ from elspeth.contracts.blobs import BlobServiceProtocol
 from elspeth.contracts.composer_effect_receipts import UserRequest
 from elspeth.contracts.composer_interpretation import InterpretationChoice, InterpretationKind, InterpretationSurfaceOrigin
 from elspeth.contracts.errors import AuditIntegrityError
+from elspeth.contracts.secrets import DeferredSecretValueValidation, SecretInventoryItem
 from elspeth.contracts.session_operation import SessionOperationContext, SessionOperationKind
 from elspeth.web.auth.middleware import get_current_user
 from elspeth.web.auth.models import UserIdentity
@@ -3836,7 +3837,13 @@ sinks:
         resolved_secret = "__RESOLVED_SECRET_CANARY_DO_NOT_EXPORT__"  # secret-scan: allow-this-line
 
         class FakeResolvedSecretService:
+            """Names only: a call for a value fails the export."""
+
             resolved_value = resolved_secret
+
+            def list_refs(self, user_id: str) -> list[SecretInventoryItem]:
+                assert user_id == "alice"
+                return [SecretInventoryItem(name="OPENAI_API_KEY", scope="user", available=True)]
 
         app.state.scoped_secret_resolver = FakeResolvedSecretService()
         session = await service.create_session("alice", "Pipeline", "local")
@@ -3868,8 +3875,11 @@ sinks:
             provenance="session_seed",
         )
 
-        async def fake_runtime_preflight(state, *, settings, secret_service, user_id, session_id, **_policy_context):
+        async def fake_runtime_preflight(
+            state, *, settings, secret_service, user_id, session_id, deferred_secret_values, **_policy_context
+        ):
             assert secret_service is None
+            assert deferred_secret_values == DeferredSecretValueValidation(secret_names=frozenset({"OPENAI_API_KEY"}))
             # YAML export preflight must not receive the scoped resolver. It only
             # serializes the original state snapshot with the secret_ref marker.
             assert state.to_dict()["sources"]["source"]["options"]["api_key"] == {"secret_ref": "OPENAI_API_KEY"}

@@ -10,8 +10,9 @@ import threading
 import traceback
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager
 from datetime import timedelta
+from io import BufferedReader
 from pathlib import Path
 from typing import Any, cast
 from unittest.mock import patch
@@ -28,6 +29,7 @@ from tests.helpers.stage_entry import require_stage_entry
 from elspeth.contracts.advisory_locks import ELSPETH_BLOB_CUSTODY_LOCK_CLASSID, ELSPETH_SESSIONS_LOCK_CLASSID
 from elspeth.contracts.blobs import BlobForkWriteFence
 from elspeth.contracts.composer_effect_receipts import UserRequest
+from elspeth.web.blobs import service as blob_service_module
 from elspeth.web.blobs.protocol import BlobForkFenceLostError
 from elspeth.web.blobs.service import BlobServiceImpl, _require_live_fork_write_fence
 from elspeth.web.coordination import repository as coordination_repository
@@ -921,14 +923,14 @@ async def test_postgres_dual_fence_atomic_takeover_stale_refusal_and_fs_has_no_c
 
     entered = threading.Event()
     release = threading.Event()
-    original_read_bytes = Path.read_bytes
+    original_open = blob_service_module._open_custody_content
 
-    def paused_read_bytes(path: Path) -> bytes:
+    def paused_open(storage: Path, *, blob_id: str, session_fd: int | None) -> AbstractContextManager[BufferedReader]:
         entered.set()
         assert release.wait(timeout=10)
-        return original_read_bytes(path)
+        return original_open(storage, blob_id=blob_id, session_fd=session_fd)
 
-    with patch.object(Path, "read_bytes", paused_read_bytes):
+    with patch.object(blob_service_module, "_open_custody_content", paused_open):
         copy_task = asyncio.create_task(
             blobs.copy_blobs_for_fork(
                 parent.id,

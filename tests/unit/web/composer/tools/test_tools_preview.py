@@ -13,6 +13,7 @@ import pytest
 from elspeth.contracts.composer_audit import SchemaViolationCode
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.session_operation import SessionOperationContext
+from elspeth.web.blobs.service import LockedBlobContent
 from elspeth.web.catalog.schemas import PluginSummary
 from elspeth.web.composer.state import CompositionState, NodeSpec, OutputSpec, SourceSpec
 from elspeth.web.composer.tools import _prevalidate_plugin_options
@@ -2492,14 +2493,16 @@ class TestInspectSourceTool:
                 .values(size_bytes=len(large_content), content_hash=_content_hash(large_content))
             )
 
-        original_read_bytes = Path.read_bytes
+        read_verified = LockedBlobContent.read_verified
+        kept: list[int] = []
 
-        def _forbid_storage_read_bytes(path: Path) -> bytes:
-            if path == self.storage_path:
-                raise AssertionError("inspect_source must not slurp the full blob with Path.read_bytes")
-            return original_read_bytes(path)
+        def _bounded_read(content: LockedBlobContent, *, prefix_bytes: int | None) -> tuple[bytes, str, int]:
+            assert prefix_bytes is not None, "inspect_source must keep only a prefix of the blob"
+            prefix, digest, total_bytes = read_verified(content, prefix_bytes=prefix_bytes)
+            kept.append(len(prefix))
+            return prefix, digest, total_bytes
 
-        monkeypatch.setattr(Path, "read_bytes", _forbid_storage_read_bytes)
+        monkeypatch.setattr(LockedBlobContent, "read_verified", _bounded_read)
 
         with _blob_operation(self.engine, self.session_id) as (blob_authority, blob_operation_context):
             result = execute_tool(
@@ -2515,6 +2518,7 @@ class TestInspectSourceTool:
             )
 
         assert result.success is True
+        assert kept == [8 * 1024]
         assert result.data["byte_range_inspected"][1] <= 8 * 1024
         assert result.data["sample_row_count"] <= 100
 
@@ -2988,9 +2992,9 @@ class TestPreviewProofStep:
                 ),
             )
             original_locked_read = generation_module._locked_read_ready_blob
-            original_read_bytes = Path.read_bytes
+            read_verified = LockedBlobContent.read_verified
             metadata_reads: list[str] = []
-            content_reads: list[Path] = []
+            content_reads: list[str] = []
 
             def counted_locked_read(
                 engine: Any,
@@ -3011,13 +3015,13 @@ class TestPreviewProofStep:
                     session_operation_context=session_operation_context,
                 )
 
-            def counted_read_bytes(path: Path) -> bytes:
-                content_reads.append(path)
-                return original_read_bytes(path)
+            def counted_read_verified(content: LockedBlobContent, *, prefix_bytes: int | None) -> tuple[bytes, str, int]:
+                content_reads.append(content.record.storage_path)
+                return read_verified(content, prefix_bytes=prefix_bytes)
 
             with (
                 patch.object(generation_module, "_locked_read_ready_blob", side_effect=counted_locked_read),
-                patch.object(Path, "read_bytes", counted_read_bytes),
+                patch.object(LockedBlobContent, "read_verified", counted_read_verified),
             ):
                 result = execute_tool(
                     "preview_pipeline",
@@ -3045,7 +3049,7 @@ class TestPreviewProofStep:
                 for diagnostic in matching
             ] == [("orders", "orders_gate"), ("refunds", "refunds_gate")]
             assert metadata_reads == [self.csv_blob_id]
-            assert content_reads == [self.csv_storage_path]
+            assert content_reads == [str(self.csv_storage_path)]
 
     @pytest.mark.parametrize("status", ["pending", "error"])
     def test_non_ready_blob_metadata_is_unavailable_before_any_path_or_integrity_access(
@@ -3055,7 +3059,6 @@ class TestPreviewProofStep:
         """Lifecycle status is checked before touching concurrent blob bytes."""
         from sqlalchemy import update
 
-        from elspeth.web.composer.tools import blobs as blobs_module
         from elspeth.web.composer.tools import generation as generation_module
 
         with _blob_operation(self.engine, self.session_id) as (blob_authority, blob_operation_context):
@@ -3078,8 +3081,8 @@ class TestPreviewProofStep:
                 side_effect=AssertionError("non-ready proof blob must not read bytes"),
             ) as read_bytes,
             patch.object(
-                blobs_module,
-                "_verify_blob_content_integrity",
+                LockedBlobContent,
+                "read_verified",
                 side_effect=AssertionError("non-ready proof blob must not verify content"),
             ) as verify,
         ):
