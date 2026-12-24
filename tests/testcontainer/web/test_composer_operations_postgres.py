@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 from datetime import timedelta
+from typing import Any
 from uuid import uuid4
 
 import pytest
 import structlog
+from sqlalchemy import event, func, select
 from sqlalchemy.engine import make_url
+from sqlalchemy.exc import OperationalError
 from tests.fixtures.identities import ensure_test_identity
 from tests.helpers.postgres_target import postgres_test_target
 from tests.testcontainer.web.test_session_operation_fence_postgres import _register_instance
@@ -232,6 +235,7 @@ from tests.unit.web.sessions.test_composer_recovery_security import (
 )
 
 from elspeth.web.coordination.composer_operation_authority import ComposerAsyncOperationAuthority
+from elspeth.web.coordination.lifecycle import store_gave_no_answer
 from elspeth.web.coordination.repository import PostgresSessionOperationRepository
 from elspeth.web.sessions.engine import create_session_engine
 from elspeth.web.sessions.schema import initialize_session_schema
@@ -281,3 +285,34 @@ def operation_store(operation_postgres_target, tmp_path):
         with admin.connect() as conn:
             conn.exec_driver_sql(f'DROP DATABASE "{database}" WITH (FORCE)')
         admin.dispose()
+
+
+@pytest.mark.parametrize(
+    "scan",
+    [
+        ComposerAsyncOperationAuthority.claim_next,
+        ComposerAsyncOperationAuthority.list_expired_queued,
+        ComposerAsyncOperationAuthority.list_expired_running,
+    ],
+)
+def test_a_scan_whose_connection_ends_before_its_rows_are_read_got_no_answer(operation_store, scan):
+    """The database's own error reaches the caller, who waits for the database; no second read hides it."""
+    engine, _repository, authority, _service, _sid = operation_store
+    other = create_session_engine(engine.url.render_as_string(hide_password=False))
+    ended: list[int] = []
+
+    def end_the_connection(conn: Any, _cursor: Any, statement: str, *_: Any) -> None:
+        if "composer_async_operations" in statement and not ended:
+            ended.append(conn.connection.driver_connection.info.backend_pid)
+            with other.connect() as administrator:
+                assert administrator.scalar(select(func.pg_terminate_backend(ended[0], 5_000)))
+
+    event.listen(engine, "before_cursor_execute", end_the_connection)
+    try:
+        with pytest.raises(OperationalError) as raised:
+            scan(authority, limit=1)
+        assert len(ended) == 1 and store_gave_no_answer(raised.value, engine)
+        assert scan(authority, limit=1) == ()
+    finally:
+        event.remove(engine, "before_cursor_execute", end_the_connection)
+        other.dispose()

@@ -784,6 +784,8 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
   as they are until it takes writes again, and the log says so once
   (`run_recovery_list_refused`). A server that starts while such runs wait still
   needs a database that takes writes.
+- A web server on PostgreSQL no longer stops when the connection to the session
+  database ends while it looks for Composer work. It waits and looks again.
 - Files that a deleted session left behind hold up nothing else. When one such
   leftover is damaged or cannot be removed, the server starts and runs, cleans up
   after the other sessions and logs that one (`session_archive_leftover_kept`).

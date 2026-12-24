@@ -347,6 +347,10 @@ def _sound_records(
         try:
             rows = conn.execute(_next_page(_SCANNED_COLUMNS, predicates, after)).all()
         except (ValueError, TypeError, DataError, OperationalError) as exc:
+            if isinstance(exc, OperationalError) and conn.dialect.name != "sqlite":
+                # Only SQLite's driver reports damaged text with this type. Here
+                # the database is at fault, and the connection may be gone.
+                raise
             keys, page = _decode_each_alone(conn, predicates, after, unread=exc)
         else:
             keys = tuple((row.session_id, row.operation_id) for row in rows)
