@@ -629,6 +629,7 @@ _PLAIN_REPOSITORY_READS: tuple[tuple[str, Callable[[LandscapeDB], Callable[[], o
     ("count_failed_in_set", lambda db: partial(_scheduler(db).reads.count_failed_in_set, run_id=RUN_ID, work_item_ids=("item",))),
     ("has_peer_owned_work", lambda db: partial(_scheduler(db).reads.has_peer_owned_work, run_id=RUN_ID, caller_owner="worker")),
     ("count_active_work", lambda db: partial(_scheduler(db).reads.count_active_work, run_id=RUN_ID)),
+    ("count_work_awaiting_resume", lambda db: partial(_scheduler(db).reads.count_work_awaiting_resume, run_id=RUN_ID)),
     ("count_unquiesced_work", lambda db: partial(_scheduler(db).reads.count_unquiesced_work, run_id=RUN_ID)),
     ("summarize_unquiesced_work", lambda db: partial(_scheduler(db).reads.summarize_unquiesced_work, run_id=RUN_ID)),
     ("count_unresolved_work", lambda db: partial(_scheduler(db).reads.count_unresolved_work, run_id=RUN_ID)),

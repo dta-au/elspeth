@@ -61,7 +61,7 @@ from tests.helpers.start_permits import store_issued_permit
 pytestmark = pytest.mark.integration
 
 # Every pass reads the session's fence before it can be kept out of the session.
-FOUND_BY_DISCOVERY = ("fence_missing", "fence_expiry")
+FOUND_BY_DISCOVERY = ("fence_missing", "fence_expiry", "fence_undecodable")
 
 
 @pytest.fixture

@@ -107,6 +107,7 @@ class _NonConvergingFlushHarness:
             pending_tokens={},
             coalesce_executor=_NonConvergingCoalesceExecutor(),  # type: ignore[arg-type]
             coalesce_node_map={},
+            check_coordination_latch=None,
         )
 
 

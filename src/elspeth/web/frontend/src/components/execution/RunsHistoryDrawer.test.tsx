@@ -718,7 +718,7 @@ describe("detail level (elspeth-34e810312c)", () => {
   beforeEach(() => resetStore(usePreferencesStore));
 
   it("shows only typed settlement messages in the normal run list", async () => {
-    const message = "This run was interrupted while reading its input; run it again.";
+    const message = "This run was interrupted while reading its input. Its output is missing or incomplete. Run it again.";
     usePreferencesStore.setState({ showAdvanced: true });
     render(
       <RunsHistoryDrawer

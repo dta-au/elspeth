@@ -1327,7 +1327,8 @@ render only, never to waiting for or starting a worker:
 Stopping a run with Ctrl-C (SIGINT) or SIGTERM lets a template render already
 in progress finish. systemd's default stop sends SIGTERM to every process in
 the service, render workers included. The render worker ignores both signals
-and leaves the stop to the run, which stops after its in-flight rows.
+and leaves the stop to the run. The run ends in order as `interrupted`; a row
+that was in work is kept undecided, and `elspeth resume` finishes it.
 
 **Template variables.** A `prompt_template` sees two variables, `row` and
 `lookup` (the configured lookup mapping). `row` holds the field values the node

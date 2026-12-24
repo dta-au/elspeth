@@ -49,6 +49,7 @@ from elspeth.web.sessions.http_group_reduction import (
 from elspeth.web.sessions.operation_receipts import operation_receipt_request_hash, operation_receipt_response_hash
 from elspeth.web.sessions.prompt_file_review import prompt_file_binding_paths
 from elspeth.web.sessions.protocol import (
+    DAMAGED_RUN_DETAIL,
     CompositionStateRecord,
     OperationReceiptActive,
     OperationReceiptCompleted,
@@ -1020,7 +1021,11 @@ def register_session_routes(router: APIRouter) -> None:
             if active_run is not None:
                 raise HTTPException(
                     status_code=409,
-                    detail="Cannot delete session while a pipeline run is active. Cancel the run first.",
+                    detail=(
+                        f"Cannot delete this session yet. {DAMAGED_RUN_DETAIL}"
+                        if str(active_run.id) in execution_service.get_damaged_run_ids()
+                        else "Cannot delete session while a pipeline run is active. Cancel the run first."
+                    ),
                 )
 
             archive_error: BaseExceptionGroup[BaseException] | None = None

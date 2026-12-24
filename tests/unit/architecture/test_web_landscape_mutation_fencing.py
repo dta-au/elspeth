@@ -1214,11 +1214,13 @@ _EXPECTED_CALL_COUNT = 273
 # expand_token moves from handle_transform_node to _mint_expansion with the same
 # authority arguments: a re-claim after an expansion mints through it too.
 # SinkEffectCoordinator._execute_effect_under_lease -> reopen_plan: one arrival, 272 -> 273.
+# The drain method that returns a claim undecided has a new name,
+# _return_claim_undecided; its one mark_failed call is the same. 273 with both.
 # update_node_output_contract moves within TransformExecutor from _prepare_success_completion to
-# _record_output_contract with the same member token: 2e7150bf… -> e3899b62…, still 273.
-# record_routing_event and complete_node_state move within SinkExecutor from _handle_failsink_effect_diversions
-# to _close_refusing_states with the same member token: e3899b62… -> 3a23792f…, still 273.
-_EXPECTED_PRODUCTION_CALLER_SHA256 = "3a23792f0555ba20e0b0d0aeece75b2951d6081dea511561047f1c296f2fd1fe"
+# _record_output_contract with the same member token. record_routing_event and complete_node_state move
+# within SinkExecutor from _handle_failsink_effect_diversions to _close_refusing_states with the same
+# member token. Still 273 with all three.
+_EXPECTED_PRODUCTION_CALLER_SHA256 = "41fdb14a05c62795eafb0ea1b377a79495d760dcd08a0654cf949b6bf7ccf216"
 # C4 (recorded FAILED verdict): 138 -> 143, d3b83b4c… -> the value below. Arrived:
 # ExecutionRepository.complete_aggregation_failure -> insert_batch_transform_errors_on,
 # -> NodeStateRepository.record_routing_event_on, -> NodeStateRepository.complete_node_state_on,
@@ -1340,12 +1342,15 @@ _EXPECTED_SUBORDINATE_EDGE_COUNT = 275
 # publication.write_publications_on passes a page to _write_on. Measured by the gate's
 # scanner against the merge before this step: four moved, one of them with its caller
 # renamed, no arrivals or departures.
+# acquire_run_leadership passes resumed_by_admitting_service to
+# _acquire_run_leadership_on (55783a5ca984586e -> 357e53ce5cafdd3d): one moved, no
+# arrivals or departures.
 # The three steps that compose into a source row's transaction (insert_row_with_token_on,
 # record_completed_node_state_on, record_failed_source_quarantine_state_on) take their fence through
 # require_leader_fence_on, which calls verify_and_extend_leader_fence unless fenced_leader_transaction
 # holds it: 81ddac04… -> 29cfb50f…, 258 -> 259. Measured by scripts/fencing_inventory.py against an
 # archive of the base: four arrived, three departed. The same seven beside the renewals above: 273 -> 274.
-_EXPECTED_SUBORDINATE_EDGE_SHA256 = "17ce66c9c1a3b9a5a52d2492e27915cc2a9d86dc898f37912fe2b9c2fc77e1f4"
+_EXPECTED_SUBORDINATE_EDGE_SHA256 = "9606d4e8a306712479452d5962d6cfe986426635753daac3e098f4b85876f2c7"
 # X1 join admission records departure after a post-admission refusal:
 # JoinAdmissionService.join_run -> depart_worker joins the existing admit_follower call.
 # Measured against a02f25747: 43/0ff714e7… -> 44/a980dd0f…; one arrival.
@@ -5633,13 +5638,31 @@ def _admission_refusal_establishment_is_proven(owner: ast.FunctionDef | ast.Asyn
         ast.parse(
             "async def run_lease_owned_in_thread[T](lease: SessionOperationLease, work: Callable[[], T], *, name: str) -> T:\n"
             "    failures: list[Exception] = []\n"
+            "    caller_left = threading.Event()\n"
+            "    def log_unread(failure: Exception) -> None:\n"
+            "        slog.warning('run_work_failed_after_its_caller_left', work=name, session_id=lease.context.fence.session_id,\n"
+            "                     exc_class=type(failure).__name__)\n"
             "    def keep_failure() -> T | None:\n"
             "        try:\n"
             "            return work()\n"
             "        except Exception as failure:\n"
             "            failures.append(failure)\n"
+            "            if caller_left.is_set():\n"
+            "                log_unread(failure)\n"
             "            return None\n"
-            "    value = await asyncio.shield(lease.create_task(asyncio.to_thread(keep_failure), name=name))\n"
+            "    task = lease.create_task(asyncio.to_thread(keep_failure), name=name)\n"
+            "    try:\n"
+            "        value = await asyncio.shield(task)\n"
+            "    except asyncio.CancelledError:\n"
+            "        caller_left.set()\n"
+            "        caller = asyncio.current_task()\n"
+            "        if task.cancelled() and (caller is None or caller.cancelling() == 0):\n"
+            "            if failures:\n"
+            "                raise failures.pop() from None\n"
+            "            lease.raise_if_lost()\n"
+            "        if failures:\n"
+            "            log_unread(failures.pop())\n"
+            "        raise\n"
             "    if failures:\n"
             "        raise failures.pop()\n"
             "    return cast(T, value)"
@@ -5706,11 +5729,12 @@ def _admission_refusal_establishment_is_proven(owner: ast.FunctionDef | ast.Asyn
         ("if expected_status not in {RunStatus.FAILED, RunStatus.INTERRUPTED}:", "if False:"),
         ("await run_lease_owned_in_thread(lease, reconcile_landscape,", "await other(lease, reconcile_landscape,"),
         (
-            "await asyncio.shield(lease.create_task(asyncio.to_thread(keep_failure), name=name))",
-            "await lease.create_task(asyncio.to_thread(keep_failure), name=name)",
+            "task = lease.create_task(asyncio.to_thread(keep_failure), name=name)\n    try:\n        value = await asyncio.shield(task)",
+            "task = lease.create_task(asyncio.to_thread(keep_failure), name=name)\n    try:\n        value = await task",
         ),
-        ("shield(lease.create_task(asyncio.to_thread(keep_failure)", "shield(asyncio.create_task(asyncio.to_thread(keep_failure)"),
-        ("        raise failures.pop()", "        failures.pop()"),
+        ("task = lease.create_task(asyncio.to_thread(keep_failure)", "task = asyncio.create_task(asyncio.to_thread(keep_failure)"),
+        ("    if failures:\n        raise failures.pop()\n", "    if failures:\n        failures.pop()\n"),
+        ("                raise failures.pop() from None\n", "                failures.pop()\n"),
         (
             "async def close_execute_lease_before_transfer(",
             "async def run_lease_owned_in_thread(lease, work, *, name):\n    return work()\n\n\nasync def close_execute_lease_before_transfer(",
@@ -5787,11 +5811,17 @@ def _establishment_call_shape_violation(method: str, call: ast.Call) -> str | No
         "ResumeCoordinator._acquire_resume_leadership",
     ):
         if (
-            set(arguments) != required | {"payload_binding"}
+            set(arguments) != required | {"payload_binding", "resumed_by_admitting_service"}
             or _dotted_name(arguments["payload_binding"]) != "snapshot.payload_binding"
             or ast.unparse(arguments["entry_point"]) != "'resume'"
         ):
             return "resume takeover must forward the exact snapshot payload binding"
+        # Whether the admitting service is the one resuming is the caller's
+        # statement. The takeover forwards it; it never decides it.
+        if _dotted_name(arguments["resumed_by_admitting_service"]) != "resumed_by_admitting_service" or _subject_rebound(
+            owner, "resumed_by_admitting_service"
+        ):
+            return "resume takeover must forward its caller's statement of who resumes"
     elif method == "acquire_run_leadership" and _EXACT_TAKEOVER_HELPERS.get(identity) == "abandon":
         if (
             set(arguments) != required | {"payload_binding"}
@@ -6694,7 +6724,7 @@ _reserve_CANCEL_ROUTE_SHA256 = "d765fb0354e409b65dd6214f176c45b2015431ed11def9b3
 _reserve_CANCEL_CONSUMERS = {
     "src/elspeth/web/composer_watch_reads.py": "099b7e92f3617d5d9f39b479c1f21f229375e24e20208d294c822d7099cf6e3f",
     "src/elspeth/web/sessions/composer_turn.py": "e55e114c8686f3002d8f3dac3ad102e1dd0b302d3634392a2bb9418bfbda9555",
-    "src/elspeth/web/sessions/composer_async_worker.py": "6f401e07f254066a90e0941356d6e4f7bf62748704ae67773f9323560bbd210f",
+    "src/elspeth/web/sessions/composer_async_worker.py": "f9df82606e0046c73cff90bb4f43c5b09df2c6bc430239f693a3043556182db9",
 }
 
 
@@ -7585,7 +7615,8 @@ def _reserve_authority_receiver_contract(units):
     if cls.bases or cls.keywords or cls.decorator_list or cls.type_params:
         return ["canonical SQL authority class lookup is not ordinary"]
     methods = {
-        name: [node for node in cls.body if isinstance(node, ast.FunctionDef) and node.name == name] for name in ("acquire", "release")
+        name: [node for node in cls.body if isinstance(node, ast.FunctionDef) and node.name == name]
+        for name in ("acquire", "acquire_identified", "release")
     }
     if any(len(nodes) != 1 for nodes in methods.values()):
         return ["canonical SQL authority captured method is not unique"]
@@ -7607,14 +7638,15 @@ def _reserve_authority_receiver_contract(units):
     if any(isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name in forbidden for node in cls.body):
         return ["canonical SQL authority class supplies an overriding lookup or constructor"]
     for statement in cls.body:
-        if statement in methods["acquire"] + methods["release"]:
+        if statement in methods["acquire"] + methods["acquire_identified"] + methods["release"]:
             continue
         if isinstance(statement, (ast.Assign, ast.AnnAssign, ast.AugAssign, ast.Delete, ast.Import, ast.ImportFrom)):
             for part in ast.walk(statement):
                 if (
                     isinstance(part, ast.Name)
                     and isinstance(part.ctx, (ast.Store, ast.Del))
-                    and part.id in {"acquire", "release", "__getattribute__", "__getattr__", "__setattr__", "__delattr__"}
+                    and part.id
+                    in {"acquire", "acquire_identified", "release", "__getattribute__", "__getattr__", "__setattr__", "__delattr__"}
                 ):
                     return ["canonical SQL authority class namespace shadows captured method"]
         if isinstance(statement, (ast.If, ast.For, ast.AsyncFor, ast.While, ast.With, ast.AsyncWith, ast.Try, ast.TryStar, ast.Match)):
@@ -10731,7 +10763,7 @@ def _reserve_exception_registration_effect(units, app_uses):
             for statement in registrar.body[1:]
         )
         or hashlib.sha256(stable_ast_dump(registrar).encode("utf-8")).hexdigest()
-        != "0393632015d4152dfdbc6e3b22badbda6a4ce23cd77f1f9b3f2924a280645762"
+        != "4fdd913edb12f7f556ddb7d968627f29b0e64000b02c2b21f52817d4fef5b61b"
     ):
         return ["application exception registration has unreviewed source-visible effects"], None
     imports = [
@@ -11103,18 +11135,23 @@ def _reserve_local_owner_call_receipts(units):
 _reserve_SINK_OWNER_DIGESTS = {
     "RecorderFactory": "d352f6b584213b95e54b12b9648fad48d4d78ce3e1c11854a33691a1b6afabd9",
     # Reviewed: get_group_member_keys reads the same rows and checks each stored key's type. No sink effect use changed.
+    # Reviewed: the two reads that find a recorded aggregation receipt moved into _aggregation_receipt_is_recorded,
+    # which complete_aggregation_result and _probe_existing_aggregation_receipt both call. No sink effect use changed.
     # A node state takes its attempt with the place where its claim began, and superseded_call_ids reads the calls that a
     # later claim made again. No sink effect use changed.
-    "ExecutionRepository": "cb65cb0dc85e066ec21d07991ae5e59a152e21cd5cdcf3ec2d6b1402832eb393",
+    "ExecutionRepository": "7b2946c2650cf13d20970f1d6d69e2b97f2703d6edf39bdf3c7aab72b71b74f6",
     # Reviewed: published_before reads the effects before one and their artifacts, and writes nothing.
     "SinkEffectRepository": "2396ab1a2a96b95aebfbbf57ce6ba783bff1d8e251fbd0571377006707ae0d11",
     # Reviewed: origins are read, and token and state rows locked, a page at a time in ascending ID order. The checks stay.
     "SinkEffectReservation": "a76c00a26b80e5cf1ca3865fc994016b8b99c94ec65578e30017eaeae0877fcd",
+    # Reviewed: _check_wait_interruptions asks the caller's authority before it reads the stop, and _prepare and
+    # _plan_and_execute end the lease renewal through stop_at_the_end_of_its_work. No member, receiver or reserve call
+    # changed.
     # Reviewed: a member write that was provably refused is looked up as if it had not been tried. The coordinator
     # reads the recorded attempts for that and asks the sink. No Landscape write was added. The failed write it
     # already recorded can also name the cause "not sent". The wait for a held write logs one line when it starts.
     # It takes the descriptor of an earlier effect from published_before.
-    "SinkEffectCoordinator": "c7de79e04c5866ade0342b94f4afb00d4419b9bef77c19fe8f08cf320fe5a9b7",
+    "SinkEffectCoordinator": "8a02f3284e590a5171ec65f892ca995cc9f749a7dfc5532592bf2855e5a6a530",
 }
 # Every member the coordinator keeps, with the value its constructor gives it.
 _reserve_SINK_COORDINATOR_MEMBERS = (
@@ -11888,7 +11925,7 @@ def _reserve_sink_effect_disjoint_receipts(units):
         (
             "src/elspeth/engine/orchestrator/resume.py",
             "ResumeCoordinator.reconstruct_resume_state",
-            "67a558d373270cfd1ff06999934d419d7841d740ad8fb18819bda91697b41a4b",
+            "326da99c158167a5b784e77065b08f4d2ee32850ed5645153b9eab1410ebcb76",
         ),
         (
             "src/elspeth/engine/orchestrator/resume.py",
@@ -11903,12 +11940,12 @@ def _reserve_sink_effect_disjoint_receipts(units):
         (
             "src/elspeth/engine/orchestrator/authority_guard.py",
             "CallerAuthorityGuard",
-            "76e99571f3b81281b9c40357a00fd25732ae1ea3a8f99429e573e60a01819c35",
+            "0d557259148d35810b19acab61774da803f156dd022d171b6dd1f0ea323e295f",
         ),
         (
             "src/elspeth/web/coordination/lifecycle.py",
             "SessionOperationLease",
-            "3b879168cad5ac6c6edf6fc2d310933a8ce6e8e27bcd6cf97bee7cc8f9c79e4e",
+            "3da25ec360440815d4dd15fe25f9e8fce41062b572b413f8a59acaa76ea6e680",
         ),
         (
             "src/elspeth/web/coordination/lifecycle.py",
@@ -11923,7 +11960,7 @@ def _reserve_sink_effect_disjoint_receipts(units):
         (
             "src/elspeth/web/coordination/repository.py",
             "_SessionOperationAuthorityRepository",
-            "698d5cb20876b56cdcbbc5915914b5effbaaa5a9cc593647651d64625d1ca61d",
+            "a0c604083c32c8eb3d5f8db67123da6133c9666acd848f17bdd98a69124cf1d2",
         ),
         (
             "src/elspeth/web/coordination/repository.py",
@@ -11996,8 +12033,12 @@ def _reserve_sink_effect_disjoint_receipts(units):
             for name, value in (
                 ("payload_store", "payload_store"),
                 (route, route),
-                ("pre_effect_guard", "session_operation_lease.guard_external_effect"),
-                ("check_coordination_latch", "session_operation_lease.guard_external_effect"),
+                ("pre_effect_guard", "session_operation_lease.guard_running_pipeline"),
+                (
+                    "check_coordination_latch",
+                    "lambda: self._check_run_goes_on_here(bridged_run, session_operation_lease.guard_running_pipeline, "
+                    "landscape_db, shutdown_event)",
+                ),
             )
         ):
             return ["sink-effect Web store or latch dispatch changed"], {}
@@ -13052,7 +13093,7 @@ def _reserve_supported_boundary(units):
     receivers.setdefault("elspeth.core.landscape.execution.result_payloads.SinkPayloads", set()).update({"acquire", "publish_on"})
     receivers.setdefault("elspeth.engine.orchestrator.export_renewal.ExportRenewal", set()).add("reserve")
     receivers.setdefault("elspeth.web.coordination.lifecycle.SessionOperationLease", set()).update(
-        {"guard_external_effect", "raise_if_lost"}
+        {"guard_external_effect", "guard_running_pipeline", "until_answered", "raise_if_lost"}
     )
     installation = [unit for unit in units if unit.path == "src/elspeth/web/operator_telemetry_installation.py"]
     if len(installation) != 1:
@@ -16282,7 +16323,7 @@ _NEW_LANDSCAPE_STAMP_SOURCES = {
     # One stream per output changes two required schema names, and four index names join them.
     # Locked EMPTY admission, occupancy and stamping are unchanged.
     # A node state requires the column of the attempt its claim began with. No admission or stamp change.
-    "src/elspeth/core/landscape/database.py": "76a7b98b0425c8e42f24b644264722ea5fbb0ebbd96e7958f54ca9583d7f4e7c",
+    "src/elspeth/core/landscape/database.py": "24f5be924abbe838803e6530b23c25f3bfc4b7a1f1869b114d0190fe4a76d88f",
     "src/elspeth/core/schema_shape.py": "5b32f7faf09a03a7c482b48a092eb0f7cf5811eb927302ad72820fde81ceccb0",
 }
 
@@ -18404,7 +18445,7 @@ _REVIEWED_REGISTRY_MODULES = {
     # losses that no leader replayed.
     # The diff is those entries; guard installation and order and clock issuance are unchanged.
     # node_states.claim_first_attempt joins _REQUIRED_COLUMNS. That one entry is the whole difference.
-    "src/elspeth/core/landscape/database.py": "66445f15f6fa49f74c4f8c7861040a2f5988952149daeec3507bbd599a48d00a",
+    "src/elspeth/core/landscape/database.py": "0032c96fbd6ba9dd11b450cd7127b4da5e26a79df78e0e8647cf2ef9ef919d06",
     # ed3327b4… -> the value below: a confirmation read that has an arbitration budget of
     # its own is repeated in a loop inside the confirmation. The guard, the commit route
     # checks, the independent transaction and the required lookup are unchanged, and the
@@ -20083,7 +20124,7 @@ def register_run_leader_on(self, conn: Connection, *, run_id: str, worker_id: st
     return token
 """,
     ("src/elspeth/core/landscape/run_coordination_repository.py", "RunCoordinationRepository.acquire_run_leadership"): """
-def acquire_run_leadership(self, *, run_id: str, worker_id: str, window_seconds: float, entry_point: TakeoverEntryPoint, payload_binding: PayloadBinding | None=None) -> CoordinationToken:
+def acquire_run_leadership(self, *, run_id: str, worker_id: str, window_seconds: float, entry_point: TakeoverEntryPoint, payload_binding: PayloadBinding | None=None, resumed_by_admitting_service: bool=False) -> CoordinationToken:
     if entry_point not in _TAKEOVER_ENTRY_POINTS:
         raise AuditIntegrityError(f'Unknown run-leadership takeover entry point {entry_point!r}')
 
@@ -20091,7 +20132,7 @@ def acquire_run_leadership(self, *, run_id: str, worker_id: str, window_seconds:
         return _confirmed_seat(conn, token, expires, export=False) and (invalidated is None or invalidated.matches_on(conn))
     try:
         with durable_engine_transaction(self._engine, confirm=confirm) as conn:
-            token = self._acquire_run_leadership_on(conn, run_id=run_id, worker_id=worker_id, window_seconds=window_seconds, entry_point=entry_point)
+            token = self._acquire_run_leadership_on(conn, run_id=run_id, worker_id=worker_id, window_seconds=window_seconds, entry_point=entry_point, resumed_by_admitting_service=resumed_by_admitting_service)
             invalidated = invalidate_displaced_on(conn, token=token, binding=payload_binding)
             expires = self._finalize_leader_registration_on(conn, token=token, window_seconds=window_seconds)
         return token
@@ -20101,7 +20142,7 @@ def acquire_run_leadership(self, *, run_id: str, worker_id: str, window_seconds:
         raise WriteLockHeldError(run_id=run_id, workers=self._read_registered_workers(run_id)) from exc
 """,
     ("src/elspeth/core/landscape/run_coordination_repository.py", "RunCoordinationRepository._acquire_run_leadership_on"): """
-def _acquire_run_leadership_on(self, conn: Connection, *, run_id: str, worker_id: str, window_seconds: float, entry_point: TakeoverEntryPoint) -> CoordinationToken:
+def _acquire_run_leadership_on(self, conn: Connection, *, run_id: str, worker_id: str, window_seconds: float, entry_point: TakeoverEntryPoint, resumed_by_admitting_service: bool=False) -> CoordinationToken:
     seat = conn.execute(select(run_coordination_table.c.leader_worker_id, run_coordination_table.c.leader_epoch, run_coordination_table.c.leader_heartbeat_expires_at).where(run_coordination_table.c.run_id == run_id).with_for_update()).one_or_none()
     if seat is None:
         raise AuditIntegrityError(f'Run {run_id!r} has no run_coordination seat row; at schema epoch 21 begin_run creates it atomically with the run. The audit DB is corrupt or was written by incompatible code.')
@@ -20121,6 +20162,11 @@ def _acquire_run_leadership_on(self, conn: Connection, *, run_id: str, worker_id
     if run_status in _IMMUTABLE_SUCCESS_RUN_STATUSES:
         status_enum = RunStatus(run_status)
         raise AuditIntegrityError(f"Cannot acquire run leadership: cannot transition run {run_id} from {status_enum.name} ({status_enum.value!r}) to 'running'. Successful terminal runs are immutable. FAILED/INTERRUPTED runs can be resumed via seat takeover.")
+    if entry_point == 'resume' and run_status == RunStatus.RUNNING.value and (resumed_by_admitting_service is not True):
+        admitted_by_service = conn.execute(select(run_start_admissions_table.c.run_id).where(run_start_admissions_table.c.run_id == run_id)).one_or_none()
+        if admitted_by_service is not None:
+            from elspeth.core.checkpoint.recovery import NonResumableRunError
+            raise NonResumableRunError(run_id, 'this run was started by the web service and is still running there; the service continues it by itself. To take it over from the command line, end it first with `elspeth abandon`.', cause=ResumeRefusalCause.RUN_OWNED_BY_ADMITTING_SERVICE)
     cas = conn.execute(update(run_coordination_table).where(run_coordination_table.c.run_id == run_id, run_coordination_table.c.leader_worker_id.is_(None) | (run_coordination_table.c.leader_heartbeat_expires_at < database_now)).values(leader_worker_id=worker_id, leader_epoch=run_coordination_table.c.leader_epoch + 1, leader_heartbeat_expires_at=expires, updated_at=database_now))
     if cas.rowcount != 1:
         from elspeth.core.checkpoint.recovery import NonResumableRunError
@@ -21937,6 +21983,13 @@ def test_resume_uses_the_same_snapshot_for_payload_binding_and_coordination():
     assert source.count(target) == 1
     for replacement in ("", "payload_binding=other.payload_binding,", "payload_binding=None,"):
         assert shape(source.replace(target, replacement)) is not None
+    target = "resumed_by_admitting_service=resumed_by_admitting_service,"
+    start = source.index("    def _acquire_resume_leadership(")
+    end = source.index("\n    def ", start + 1)
+    takeover = source[start:end]
+    assert takeover.count(target) == 1
+    for replacement in ("", "resumed_by_admitting_service=True,", "resumed_by_admitting_service=snapshot.worker_id is not None,"):
+        assert shape(source[:start] + takeover.replace(target, replacement) + source[end:]) is not None
 
 
 def _web_permit_calls(unit: SourceUnit) -> dict[str, ast.Call]:
@@ -32039,7 +32092,7 @@ def test_actual_lifecycle_release_calls_have_proven_authority():
             arguments = {keyword.arg: keyword.value for keyword in call.keywords}
             assert len(arguments) == len(call.keywords) and set(arguments) in (
                 {"coordination_token"},
-                {"coordination_token", "authority_lost"},
+                {"coordination_token", "authority_lost", "left_for_successor"},
             )
             owner = _owner_function(call)
             assert owner is not None and proof.expression(arguments["coordination_token"], owner, resolver, call, _LEADER_SCOPE), (

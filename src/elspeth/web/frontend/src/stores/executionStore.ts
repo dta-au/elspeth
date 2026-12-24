@@ -1025,7 +1025,8 @@ export const useExecutionStore = create<ExecutionState>((set, get) => ({
         : "Could not confirm whether the run started. Check Run history before you run it again.";
       const message =
         apiErr.status === 409 && apiErr.error_type === "run_already_active"
-          ? "A run is already in progress for this pipeline."
+          ? get().runs.flatMap((run) => run.session_id === sessionId ? damagedRunMessage(run) ?? [] : [])[0]
+            ?? "A run is already in progress for this pipeline."
           : apiErr.status >= 500 || apiErr.status === 408
             ? [apiErr.detail, unknownOutcome].filter(Boolean).join(" ")
             : apiErr.detail ?? unknownOutcome;

@@ -53,8 +53,10 @@ from elspeth.core.rate_limit.registry import RateLimitRegistry, RunRateLimitRegi
 from elspeth.engine.admission import OwedWork, WorkPrevented, work_was_prevented
 from elspeth.engine.coalesce_executor import CoalesceExecutor
 from elspeth.engine.orchestrator import PipelineConfig, prepare_for_run
+from elspeth.engine.orchestrator.aggregation import check_aggregation_timeouts, flush_remaining_aggregation_buffers
 from elspeth.engine.orchestrator.cleanup import cleanup_plugins
 from elspeth.engine.orchestrator.core import Orchestrator
+from elspeth.engine.orchestrator.leader_drain import run_end_of_input_barrier_flush
 from elspeth.engine.orchestrator.resume import _ResumeAuditSnapshot, run_resume_processing_loop, setup_resume_context
 from elspeth.engine.orchestrator.run_state import LoopContext, LoopResult, ResumeState, _RunFailedWithPartialResultError
 from elspeth.engine.orchestrator.types import ExecutionCounters
@@ -390,7 +392,9 @@ def test_checkpoint_race_refusal_preserves_cause_and_releases_seat(damage: str, 
         patch.object(orch._ceremony, "safe_flush_telemetry"),
         pytest.raises(NonResumableRunError) as exc_info,
     ):
-        orch._resume_coordinator.reconstruct_resume_state(ResumePoint(checkpoint=checkpoint, sequence_number=1), store)
+        orch._resume_coordinator.reconstruct_resume_state(
+            ResumePoint(checkpoint=checkpoint, sequence_number=1), store, check_coordination_latch=None
+        )
     assert exc_info.value.cause is expected_cause
     run = factory.run_lifecycle.get_run(run_id)
     assert run is not None
@@ -507,7 +511,7 @@ class TestResumeFinalizesAsFailed:
             patch("elspeth.engine.orchestrator.resume.RecorderFactory") as recorder_factory,
             pytest.raises(NonResumableRunError, match="missing format_version") as exc_info,
         ):
-            orch._resume_coordinator.reconstruct_resume_state(resume_point, MagicMock(spec=PayloadStore))
+            orch._resume_coordinator.reconstruct_resume_state(resume_point, MagicMock(spec=PayloadStore), check_coordination_latch=None)
 
         assert exc_info.value.cause is ResumeRefusalCause.CHECKPOINT_FORMAT_MISSING
         recorder_factory.assert_not_called()
@@ -863,7 +867,7 @@ class TestResumeFinalizesAsFailed:
             coalesce_node_map={},
         )
 
-        interrupted = run_resume_processing_loop(loop_ctx)
+        interrupted = run_resume_processing_loop(loop_ctx, check_coordination_latch=None)
 
         assert interrupted is False
         processor.drain_scheduled_work.assert_called_once_with(loop_ctx.ctx)
@@ -916,7 +920,7 @@ class TestResumeFinalizesAsFailed:
             coalesce_node_map={},
         )
 
-        run_resume_processing_loop(loop_ctx)
+        run_resume_processing_loop(loop_ctx, check_coordination_latch=None)
 
         assert call_order, "neither the sweep nor the drain ran"
         assert call_order[0] == "sweep", call_order
@@ -954,7 +958,7 @@ class TestResumeFinalizesAsFailed:
             coalesce_node_map={},
         )
 
-        interrupted = run_resume_processing_loop(loop_ctx, shutdown_event=event)
+        interrupted = run_resume_processing_loop(loop_ctx, shutdown_event=event, check_coordination_latch=None)
 
         processor.drain_scheduled_work.assert_called_once()
         assert interrupted is True
@@ -977,9 +981,64 @@ class TestResumeFinalizesAsFailed:
             coalesce_node_map={},
         )
 
-        interrupted = run_resume_processing_loop(loop_ctx, shutdown_event=event, flush_end_of_input=False)
+        interrupted = run_resume_processing_loop(loop_ctx, shutdown_event=event, flush_end_of_input=False, check_coordination_latch=None)
 
         assert interrupted is False
+        assert work_was_prevented(processor.work_prevented) is False
+
+    @pytest.mark.parametrize("loop", ["resume", "end_of_input", "aggregation_timeouts", "aggregation_end_of_input"])
+    def test_a_lost_authority_leaves_the_loop_and_no_prevented_work_is_recorded(self, loop: str) -> None:
+        """The stop is set because the caller lost the run. Its refusal leaves the loop, and nothing says that a user stopped it."""
+
+        class LeaseLost(Exception):
+            pass
+
+        def refuse() -> None:
+            raise LeaseLost
+
+        processor = _mock_processor()
+        processor.has_scheduled_work.return_value = False
+        processor.owed_barrier_work.return_value = _owed(blocked_holds=1)
+        event = threading.Event()
+        event.set()
+        ctx = _registered_context(f"run-lost-{loop}")
+        ctx.shutdown_event = event
+        config = PipelineConfig(
+            sources={"primary": _specced_source()},
+            transforms=(),
+            sinks={"default": _specced_sink()},
+            aggregation_settings={"agg-node": MagicMock(spec=AggregationSettings)},
+        )
+        pending: dict[str, list[Any]] = {"default": []}
+
+        with pytest.raises(LeaseLost):
+            if loop == "resume":
+                loop_ctx = LoopContext(
+                    counters=ExecutionCounters(),
+                    pending_tokens=pending,
+                    processor=processor,
+                    ctx=ctx,
+                    config=config,
+                    agg_transform_lookup={},
+                    coalesce_executor=None,
+                    coalesce_node_map={},
+                )
+                run_resume_processing_loop(loop_ctx, shutdown_event=event, check_coordination_latch=refuse)
+            elif loop == "end_of_input":
+                run_end_of_input_barrier_flush(
+                    config=config,
+                    processor=processor,
+                    ctx=ctx,
+                    counters=ExecutionCounters(),
+                    pending_tokens=pending,
+                    coalesce_executor=None,
+                    coalesce_node_map={},
+                    check_coordination_latch=refuse,
+                )
+            else:
+                check = check_aggregation_timeouts if loop == "aggregation_timeouts" else flush_remaining_aggregation_buffers
+                check(config=config, processor=processor, ctx=ctx, pending_tokens=pending, check_coordination_latch=refuse)
+
         assert work_was_prevented(processor.work_prevented) is False
 
     @pytest.mark.parametrize("flush_end_of_input", [True, False])
@@ -1028,7 +1087,7 @@ class TestResumeFinalizesAsFailed:
             coalesce_node_map={CoalesceName("merge"): NodeID("coalesce-node")},
         )
 
-        run_resume_processing_loop(loop_ctx, flush_end_of_input=flush_end_of_input)
+        run_resume_processing_loop(loop_ctx, flush_end_of_input=flush_end_of_input, check_coordination_latch=None)
 
         assert call_order, "neither the sweep nor the drain ran"
         assert call_order[0] == "sweep", call_order
@@ -1082,6 +1141,8 @@ class TestResumeFinalizesAsFailed:
                 payload_store=MagicMock(spec=PayloadStore),
                 shutdown_event=threading.Event(),
                 coordination_token=CoordinationToken(run_id="run-with-blocked-work", worker_id="worker:test", leader_epoch=1),
+                check_coordination_latch=None,
+                stop_cause=None,
             )
 
         assert isinstance(exc_info.value.__cause__, OrchestrationInvariantError)
@@ -1139,6 +1200,8 @@ class TestResumeFinalizesAsFailed:
                 payload_store=MagicMock(spec=PayloadStore),
                 shutdown_event=threading.Event(),
                 coordination_token=CoordinationToken(run_id="run-resume-runtime-preflight-fails", worker_id="worker:test", leader_epoch=1),
+                check_coordination_latch=None,
+                stop_cause=None,
             )
 
         source.on_complete.assert_not_called()
@@ -1203,6 +1266,8 @@ class TestResumeFinalizesAsFailed:
                         payload_store=MagicMock(spec=PayloadStore),
                         shutdown_event=threading.Event(),
                         coordination_token=CoordinationToken(run_id="run-resume-clean-boundary", worker_id="worker:test", leader_epoch=1),
+                        check_coordination_latch=None,
+                        stop_cause=None,
                     )
 
         source.on_complete.assert_not_called()
@@ -1258,6 +1323,7 @@ class TestResumeFinalizesAsFailed:
                 payload_store=MagicMock(spec=PayloadStore),
                 shutdown_event=threading.Event(),
                 coordination_token=CoordinationToken(run_id="run-fresh-preflight-interrupt", worker_id="worker:test", leader_epoch=1),
+                check_coordination_latch=None,
             )
 
         assert exc_info.value is preflight_error
@@ -1380,6 +1446,7 @@ class TestResumeFinalizesAsFailed:
                 active_source=source,
                 flush_end_of_input=True,
                 coordination_token=CoordinationToken(run_id="run-1", worker_id="worker:test", leader_epoch=1),
+                check_coordination_latch=None,
             )
 
         assert events == ["record:loading", "load", "process"]
@@ -1445,6 +1512,7 @@ class TestResumeFinalizesAsFailed:
                 active_source=source,
                 shutdown_event=shutdown,
                 coordination_token=CoordinationToken(run_id="run-row-union-boundary", worker_id="worker:test", leader_epoch=1),
+                check_coordination_latch=None,
             )
 
         assert shutdown.is_set()
@@ -1526,6 +1594,7 @@ class TestResumeFinalizesAsFailed:
                 active_source=source,
                 shutdown_event=shutdown,
                 coordination_token=authority_ctx.require_coordination_token(),
+                check_coordination_latch=None,
             )
 
         assert idle_sweep_seen.is_set()
@@ -1612,6 +1681,7 @@ class TestResumeFinalizesAsFailed:
                 active_source=source,
                 flush_end_of_input=True,
                 coordination_token=CoordinationToken(run_id="run-1", worker_id="worker:test", leader_epoch=1),
+                check_coordination_latch=None,
             )
 
         assert events == ["record:loading", "load", "process", "record:exhausted", "eof_flush"]
@@ -1682,6 +1752,7 @@ class TestResumeFinalizesAsFailed:
                 active_source=source,
                 flush_end_of_input=True,
                 coordination_token=CoordinationToken(run_id="run-1", worker_id="worker:test", leader_epoch=1),
+                check_coordination_latch=None,
             )
 
         assert events == ["source_contract", "node_contract", "process"]
@@ -1738,6 +1809,7 @@ class TestResumeFinalizesAsFailed:
                 payload_store=MagicMock(spec=PayloadStore),
                 shutdown_event=threading.Event(),
                 coordination_token=CoordinationToken(run_id="run-stuck-scheduler", worker_id="worker:test", leader_epoch=1),
+                check_coordination_latch=None,
             )
 
         assert isinstance(exc_info.value.__cause__, OrchestrationInvariantError)
@@ -1793,7 +1865,7 @@ class TestResumeFinalizesAsFailed:
             patch("elspeth.engine.orchestrator.resume.RecorderFactory", return_value=mock_factory),
             patch("elspeth.core.checkpoint.RecoveryManager", return_value=mock_recovery),
         ):
-            state = orch._resume_coordinator.reconstruct_resume_state(resume_point, MockPayloadStore())
+            state = orch._resume_coordinator.reconstruct_resume_state(resume_point, MockPayloadStore(), check_coordination_latch=None)
 
         assert state.source_names_by_source == {
             NodeID("source-orders"): "orders",
@@ -1847,7 +1919,7 @@ class TestResumeFinalizesAsFailed:
             patch("elspeth.engine.orchestrator.resume.RecorderFactory", return_value=mock_factory),
             patch("elspeth.core.checkpoint.RecoveryManager", return_value=mock_recovery),
         ):
-            state = orch._resume_coordinator.reconstruct_resume_state(resume_point, MockPayloadStore())
+            state = orch._resume_coordinator.reconstruct_resume_state(resume_point, MockPayloadStore(), check_coordination_latch=None)
 
         assert state.source_lifecycle_by_source == {NodeID("source-primary"): "exhausted"}
         mock_recovery.count_blocked_barrier_items.assert_called_once_with(run_id)
@@ -2318,6 +2390,8 @@ class TestBuildProcessorCallsCleanupOnFailure:
                 payload_store,
                 shutdown_event=threading.Event(),
                 include_source_on_start=True,
+                check_coordination_latch=None,
+                stop_cause=None,
             )
 
         # Verify _cleanup_plugins was called with include_source=True.
@@ -2377,6 +2451,8 @@ class TestBuildProcessorCallsCleanupOnFailure:
                 MagicMock(spec=PayloadStore),
                 shutdown_event=threading.Event(),
                 include_source_on_start=True,
+                check_coordination_latch=None,
+                stop_cause=None,
             )
 
         build_processor.assert_not_called()
@@ -2434,6 +2510,8 @@ class TestBuildProcessorCallsCleanupOnFailure:
                 MagicMock(spec=PayloadStore),
                 shutdown_event=threading.Event(),
                 include_source_on_start=True,
+                check_coordination_latch=None,
+                stop_cause=None,
             )
 
         build_processor.assert_not_called()
@@ -2491,6 +2569,8 @@ class TestBuildProcessorCallsCleanupOnFailure:
                 MagicMock(spec=PayloadStore),
                 shutdown_event=threading.Event(),
                 include_source_on_start=True,
+                check_coordination_latch=None,
+                stop_cause=None,
             )
 
         build_processor.assert_not_called()
@@ -2553,6 +2633,8 @@ class TestBuildProcessorCallsCleanupOnFailure:
                 MagicMock(spec=PayloadStore),
                 shutdown_event=shutdown,
                 include_source_on_start=True,
+                check_coordination_latch=None,
+                stop_cause=None,
             )
 
         assert run_ctx.ctx.shutdown_event is shutdown

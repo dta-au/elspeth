@@ -72,6 +72,10 @@ Investigate and resolve production pipeline issues.
    Run `elspeth resume <RUN_ID>` without `--execute` only when you want to
    inspect whether the run can resume without continuing processing.
 
+   If a web server started the run and it is still `running`, restart the web
+   server: it continues the run. `elspeth resume` refuses such a run until you
+   end it with `elspeth abandon <RUN_ID> --execute`.
+
 2. **If disk full:**
    ```bash
    # Emergency cleanup

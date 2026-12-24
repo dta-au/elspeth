@@ -126,7 +126,7 @@ class LLMSource(BaseSource):
     name = "llm"
     determinism = Determinism.NON_DETERMINISTIC
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:1899ea02c71c2b58"
+    source_file_hash: str | None = "sha256:702229371fe964a8"
     web_config_authority = WebConfigAuthority.OPERATOR_PROFILED
     policy_capabilities = frozenset({CapabilityDeclaration(PluginCapability.LLM)})
     capability_tags: tuple[str, ...] = ("llm", "generation", "single-row")
@@ -435,6 +435,9 @@ class LLMSource(BaseSource):
             execute_attempt,
             is_retryable=is_transient_error,
             shutdown_event=ctx.shutdown_event,
+            # A stop here only ends this advance of the source. The run asks
+            # its caller before the stop decides anything about the run.
+            check_coordination_latch=None,
         )
         yield from self._validated_result_rows(
             result,

@@ -7,6 +7,7 @@ from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from typing import Any
 from uuid import UUID, uuid4
 
 import pytest
@@ -2772,3 +2773,51 @@ def test_sqlite_archive_delete_cascades_the_read_admissions(engine) -> None:
         with pytest.raises(SessionOperationFenceLost) as lost:
             proof()
         assert lost.value.reason is FenceLossReason.MISSING
+
+
+def _execute_request(session_id: UUID) -> dict[str, Any]:
+    return {
+        "session_id": session_id,
+        "operation_kind": SessionOperationKind.EXECUTE,
+        "owner_instance_id": "sqlite-owner",
+        "lease_seconds": 30,
+    }
+
+
+def test_sqlite_identified_acquire_sent_again_returns_the_row_its_first_try_wrote(engine) -> None:
+    authority = SQLiteLocalSessionOperationAuthority(engine)
+    created = _created(authority)
+    request = _execute_request(created.id)
+    identity = coordination_repository.new_operation_identity(owner_instance_id="sqlite-owner")
+
+    first = authority.acquire_identified(**request, identity=identity)
+    again = authority.acquire_identified(**request, identity=identity)
+
+    assert again == first
+    assert (first.fence.operation_id, first.fence.lease_token) == (identity.operation_id, identity.lease_token)
+    # Any other acquisition finds the session held: with an identity of its own, or without one.
+    other = coordination_repository.new_operation_identity(owner_instance_id="sqlite-owner")
+    with pytest.raises(SessionOperationConflictError):
+        authority.acquire_identified(**request, identity=other)
+    with pytest.raises(SessionOperationConflictError):
+        authority.acquire(**request)
+    authority.release(first)
+    # Released, the row is no longer that acquisition's: the same identity is not accepted for it again.
+    assert authority.acquire_identified(**request, identity=identity).fence.operation_epoch == first.fence.operation_epoch + 1
+
+
+def test_sqlite_identified_acquire_needs_its_identity_and_the_plain_acquire_takes_none(engine) -> None:
+    authority = SQLiteLocalSessionOperationAuthority(engine)
+    created = _created(authority)
+    request = _execute_request(created.id)
+    identity = coordination_repository.new_operation_identity(owner_instance_id="sqlite-owner")
+
+    with pytest.raises(TypeError):
+        authority.acquire_identified(**request)
+    with pytest.raises(TypeError):
+        authority.acquire(**request, identity=identity)
+    with pytest.raises(ValueError, match="identity must be an OperationIdentity"):
+        authority.acquire_identified(**request, identity=(identity.operation_id, identity.lease_token))
+    with pytest.raises(ValueError, match="identity must be an OperationIdentity"):
+        authority.acquire_identified(**{**request, "operation_kind": SessionOperationKind.BLOB_READ}, identity=identity)
+    assert authority.unreleased_holder(created.id) is None

@@ -28,7 +28,7 @@ from elspeth.web.sessions.models import (
     session_operation_fences_table,
     sessions_table,
 )
-from elspeth.web.sessions.protocol import DamagedRunRecordError, RunAlreadyActiveError
+from elspeth.web.sessions.protocol import DamagedRunRecordError, RunAlreadyActiveError, UnnamedRunRowError
 
 NO_QUOTA_POLICY = ChargeableAdmissionPolicy(secret_wiring_hash=EMPTY_SECRET_WIRING_POLICY.canonical_hash)
 
@@ -303,10 +303,14 @@ def test_a_run_row_that_cannot_be_read_does_not_hide_the_other_candidates(engine
     assert [entry.id for entry in found if entry is not error] == [healthy.id]
 
 
-def test_a_run_whose_own_id_is_malformed_still_ends_the_discovery(engine):
-    """Such a row names no run that could be set aside."""
-    authority, context, run, _ = _admission(engine)
-    authority.release(context)
+def test_a_run_whose_own_id_is_malformed_does_not_hide_the_other_candidates(engine):
+    """Such a row names no run that could be set aside, so its place says only that."""
+    runs = []
+    for _ in range(2):
+        authority, context, run, _ = _admission(engine)
+        authority.release(context)
+        runs.append(run)
+    run, healthy = runs
     raw = engine.raw_connection()
     try:
         raw.driver_connection.execute("PRAGMA foreign_keys = OFF")
@@ -316,8 +320,10 @@ def test_a_run_whose_own_id_is_malformed_still_ends_the_discovery(engine):
     finally:
         raw.close()
 
-    with pytest.raises(ValueError):
-        RepositoryGlobalRunRecoveryAuthority(engine).list_recoverable_run_records()
+    found = RepositoryGlobalRunRecoveryAuthority(engine).list_recoverable_run_records()
+    (unnamed,) = [entry for entry in found if isinstance(entry, UnnamedRunRowError)]
+    assert "not-a-run-id" not in str(unnamed)
+    assert [entry.id for entry in found if entry is not unnamed] == [healthy.id]
 
 
 def test_fresh_owner_adopts_only_linked_pending_output_custody(engine):

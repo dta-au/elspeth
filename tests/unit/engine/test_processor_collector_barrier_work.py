@@ -195,6 +195,7 @@ def _run_eof_flush(processor: RowProcessor) -> None:
         pending_tokens={},
         coalesce_executor=None,
         coalesce_node_map={},
+        check_coordination_latch=None,
     )
 
 

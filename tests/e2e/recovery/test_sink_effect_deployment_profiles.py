@@ -567,6 +567,27 @@ def _resume_profile_via_cli(
         raise AssertionError(f"CLI resume failed with exit {result.exit_code}: {result.output}") from result.exception
 
 
+def _end_web_run_via_cli(
+    db: LandscapeDB,
+    run_id: str,
+    settings_path: str,
+    database_path: str,
+) -> None:
+    """A running run of the web service is no resume's to take: refused without a write, until an operator ends it."""
+    from elspeth.cli import app
+
+    _install_short_sink_lease(_PROFILE_SINK_LEASE_SECONDS)
+    _install_profile_run_liveness()
+    _install_short_scheduler_lease()
+    options = ["--settings", settings_path, "--database", database_path, "--execute", "--format", "json"]
+    before = capture_state_engine_image(db, run_id=run_id)
+    refused = CliRunner().invoke(app, ["resume", run_id, *options])
+    assert refused.exit_code == 1 and '"reason": "run_owned_by_admitting_service"' in refused.output, refused.output
+    assert capture_state_engine_image(db, run_id=run_id) == before
+    ended = CliRunner().invoke(app, ["abandon", run_id, *options])
+    assert ended.exit_code == 0, ended.output
+
+
 def _wait_for_fork_ready(database_url: str, run_id: str, child: SpawnedProcessAtSeam) -> None:
     deadline = time.monotonic() + _PROCESS_TIMEOUT_SECONDS
     last_error: OperationalError | None = None
@@ -780,6 +801,16 @@ def _exercise_worker_profile(
         assert len(killed_image.tables["artifacts"]) == expected_killed_artifacts
 
         _wait_until_run_is_resumable(database_url, run_id)
+        if web_attributed:
+            with spawn_database_process_at_seam(
+                database_url=database_url,
+                seam="profile-web-run-ended",
+                action=_end_web_run_via_cli,
+                action_args=(run_id, str(effective_settings_path), str(database_path)),
+            ) as child:
+                child.wait_until_ready(timeout=_PROCESS_TIMEOUT_SECONDS)
+                child.release()
+                assert child.wait_for_exit(timeout=_PROCESS_TIMEOUT_SECONDS).exitcode == 0
         with spawn_database_process_at_seam(
             database_url=database_url,
             seam="profile-resume-completed",

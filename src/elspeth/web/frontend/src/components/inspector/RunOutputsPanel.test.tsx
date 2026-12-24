@@ -175,6 +175,27 @@ describe("RunOutputsPanel", () => {
     expect(screen.queryByText("Download")).not.toBeInTheDocument();
   });
 
+  it("says of an entry whose file the run wrote again that a later write replaced it", async () => {
+    (fetchRunOutputs as ReturnType<typeof vi.fn>).mockResolvedValue(
+      manifest([
+        fileArtifact({ artifact_id: "art-first", downloadable: false }),
+        fileArtifact({ artifact_id: "art-last", content_hash: "f".repeat(64) }),
+      ]),
+    );
+
+    render(<RunOutputsPanel runId={RUN_ID} />);
+
+    await waitFor(() =>
+      expect(
+        screen.getAllByText("Replaced by a later write of this run."),
+      ).toHaveLength(1),
+    );
+    expect(screen.getAllByText("Download")).toHaveLength(1);
+    expect(
+      screen.queryByText(/outside allowed sink directories/i),
+    ).not.toBeInTheDocument();
+  });
+
   it("renders non-file artifacts as metadata-only with no action buttons", async () => {
     (fetchRunOutputs as ReturnType<typeof vi.fn>).mockResolvedValue(
       manifest([

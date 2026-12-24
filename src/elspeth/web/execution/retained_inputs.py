@@ -16,7 +16,7 @@ from collections.abc import Mapping
 from contextlib import suppress
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any, BinaryIO, cast
+from typing import Any, BinaryIO, Never, cast
 
 from elspeth.contracts.blobs import BlobIntegrityError, BlobRecord
 from elspeth.contracts.freeze import deep_thaw
@@ -36,11 +36,30 @@ class RetainedInputUnavailable(ValueError):
     """The admitted input cannot be restored without changing its bytes."""
 
 
+class RetainedInputStoreAway(OSError):
+    """The store of the retained inputs gave no answer about a file: its folder is not there, or the file cannot be read now."""
+
+
+def _refuse_absent(retained: RetainedRunInput, absent: FileNotFoundError) -> Never:
+    """A file that is not there: missing from the store, or the store itself is away.
+
+    The folder is the store's one sign. The first retained input creates it and
+    nothing removes it, so a run that has a retained input had a folder. A
+    folder left behind on a mount point without its share still reads as the
+    store.
+    """
+    if not Path(retained.retained_path).parent.is_dir():
+        raise RetainedInputStoreAway("The folder of the retained run inputs is not there") from absent
+    raise RetainedInputUnavailable("retained_input_missing") from absent
+
+
 def read_retained_input(retained: RetainedRunInput) -> bytes:
     try:
         content = Path(retained.retained_path).read_bytes()
     except FileNotFoundError as exc:
-        raise RetainedInputUnavailable("retained_input_missing") from exc
+        _refuse_absent(retained, exc)
+    except OSError as exc:
+        raise RetainedInputStoreAway("A retained run input cannot be read now") from exc
     if len(content) != retained.size_bytes or hashlib.sha256(content).hexdigest() != retained.content_hash:
         raise RetainedInputUnavailable("retained_input_changed")
     return content
@@ -52,7 +71,7 @@ def verify_retained_input(retained: RetainedRunInput) -> None:
             digest = hashlib.file_digest(stream, "sha256").hexdigest()
             size = stream.tell()
     except FileNotFoundError as exc:
-        raise RetainedInputUnavailable("retained_input_missing") from exc
+        _refuse_absent(retained, exc)
     if digest != retained.content_hash or size != retained.size_bytes:
         raise RetainedInputUnavailable("retained_input_changed")
 

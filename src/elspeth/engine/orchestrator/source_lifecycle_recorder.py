@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import json
 from datetime import UTC, datetime
+from threading import Lock
 from typing import TYPE_CHECKING
 
 from elspeth.contracts.events import FieldResolutionApplied
@@ -31,7 +32,7 @@ from elspeth.core.landscape.schema import RunSourceLifecycleState
 from elspeth.engine.orchestrator.ceremony import RunCeremony
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import Iterable, Mapping
 
     from elspeth.contracts import SourceProtocol
     from elspeth.contracts.coordination import CoordinationToken
@@ -48,15 +49,50 @@ def _source_field_resolution(
     return audited_source.field_resolution, audited_source.normalization_version
 
 
+class SourceReadProgress:
+    """The lifecycle state that this process last recorded for each source of a run it leads.
+
+    A copy in memory of what the recorder wrote, kept for the one question
+    that cannot be put to the audit database: has this run read all of its
+    input, asked at the moment that database gives no answer. A state is
+    noted only after its write returned, so this never runs ahead of the
+    record; a source that was declared and not yet noted is ``ready``.
+    """
+
+    def __init__(self) -> None:
+        self._lock = Lock()
+        self._states: dict[str, dict[str, str]] = {}
+
+    def note(self, run_id: str, source_name: str, lifecycle_state: RunSourceLifecycleState) -> None:
+        with self._lock:
+            if run_id not in self._states:
+                self._states[run_id] = {}
+            self._states[run_id][source_name] = lifecycle_state.value
+
+    def states(self, run_id: str, declared_sources: Iterable[str]) -> dict[str, str]:
+        """The state of every declared source of the run."""
+        with self._lock:
+            noted = dict(self._states[run_id]) if run_id in self._states else {}
+        return {name: noted[name] if name in noted else RunSourceLifecycleState.READY.value for name in declared_sources}
+
+    def forget(self, run_id: str) -> None:
+        with self._lock:
+            if run_id in self._states:
+                del self._states[run_id]
+
+
 class SourceLifecycleRecorder:
     """Record source field-resolution and run_source lifecycle evidence.
 
-    Holds only the ``RunCeremony`` used to emit ``FieldResolutionApplied``
-    telemetry; all per-source state arrives through method arguments.
+    Holds the ``RunCeremony`` used to emit ``FieldResolutionApplied``
+    telemetry and the ``SourceReadProgress`` that keeps each recorded
+    lifecycle state in memory; all per-source state arrives through method
+    arguments.
     """
 
-    def __init__(self, *, ceremony: RunCeremony) -> None:
+    def __init__(self, *, ceremony: RunCeremony, progress: SourceReadProgress | None = None) -> None:
         self._ceremony = ceremony
+        self._progress = progress if progress is not None else SourceReadProgress()
 
     def record_field_resolution(
         self,
@@ -143,3 +179,4 @@ class SourceLifecycleRecorder:
             lifecycle_state=lifecycle_state,
             coordination_token=coordination_token,
         )
+        self._progress.note(coordination_token.run_id, source_name, lifecycle_state)

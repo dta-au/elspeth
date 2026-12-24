@@ -28,6 +28,7 @@ from sqlalchemy.engine import make_url
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.run_start_admission import RunStartAdmissionRepository
 from elspeth.plugins.transforms.batch_replicate import BatchReplicate
+from elspeth.web import app as app_module
 from elspeth.web.app import create_app
 from elspeth.web.auth.local import LocalAuthProvider
 from elspeth.web.composer.state import CompositionState, NodeSpec, OutputSpec, PipelineMetadata, SourceSpec
@@ -190,37 +191,75 @@ def lose_workers(monkeypatch: pytest.MonkeyPatch) -> Callable[[], None]:
     return workers_are_back
 
 
+def pass_often(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The periodic recovery pass comes every 0.1 s instead of every 30 s or more."""
+    periodic = app_module._periodic_orphan_cleanup
+
+    async def often(*args: Any, **kwargs: Any) -> None:
+        await periodic(*args, **{**kwargs, "interval_seconds": 0.1})
+
+    monkeypatch.setattr(app_module, "_periodic_orphan_cleanup", often)
+
+
+def count_failed_attempts(monkeypatch: pytest.MonkeyPatch) -> list[None]:
+    """One entry for each worker that failed and has looked at the run's audit record."""
+    attempts: list[None] = []
+    allows_failed = ExecutionServiceImpl._audit_record_allows_failed
+
+    def counted(self: ExecutionServiceImpl, *args: Any, **kwargs: Any) -> bool:
+        allowed = allows_failed(self, *args, **kwargs)
+        attempts.append(None)
+        return allowed
+
+    monkeypatch.setattr(ExecutionServiceImpl, "_audit_record_allows_failed", counted)
+    return attempts
+
+
 async def kill_before_the_first_effect(monkeypatch: pytest.MonkeyPatch, data_dir: Path, **settings: Any) -> RunRecord:
     """The stores of a server that was killed when its run had an audit header and had not begun any effect."""
-    return await _kill_at(RunStartAdmissionRepository, "mark_executing", monkeypatch, data_dir, with_step=False, **settings)
+    (run,) = await _kill_at(RunStartAdmissionRepository, "mark_executing", monkeypatch, data_dir, 1, with_step=False, **settings)
+    return run
 
 
 async def kill_during_the_step(monkeypatch: pytest.MonkeyPatch, data_dir: Path, **settings: Any) -> RunRecord:
     """The stores of a server that was killed in its run's step, after the input was read to its end."""
-    return await _kill_at(BatchReplicate, "process", monkeypatch, data_dir, with_step=True, **settings)
+    (run,) = await _kill_at(BatchReplicate, "process", monkeypatch, data_dir, 1, with_step=True, **settings)
+    return run
+
+
+async def kill_during_the_step_with_another_run_queued(
+    monkeypatch: pytest.MonkeyPatch, data_dir: Path, **settings: Any
+) -> tuple[RunRecord, RunRecord]:
+    """As ``kill_during_the_step``, with a second run that waited for the one pipeline worker."""
+    begun, queued = await _kill_at(BatchReplicate, "process", monkeypatch, data_dir, 2, with_step=True, **settings)
+    return begun, queued
 
 
 async def _kill_at(
-    owner: type, method: str, monkeypatch: pytest.MonkeyPatch, data_dir: Path, *, with_step: bool, **settings: Any
-) -> RunRecord:
-    """Copy both databases while the worker calls ``method``, stop the server as usual, and put the copies back with its leases run out."""
-    copied = threading.Event()
+    owner: type, method: str, monkeypatch: pytest.MonkeyPatch, data_dir: Path, count: int, *, with_step: bool, **settings: Any
+) -> list[RunRecord]:
+    """Copy both databases while the first run's worker calls ``method``, stop the server as usual, and put the copies back with its leases run out."""
+    copied, admitted = threading.Event(), threading.Event()
     app = recovery_app(data_dir, **settings)
     session_url, landscape_url = str(app.state.session_engine.url), app.state.settings.get_landscape_url()
     stores = [Path(str(make_url(url).database)) for url in (session_url, landscape_url)]
 
     def copy_and_stop(*_args: Any, **_kwargs: Any) -> None:
-        for store in stores:
-            with closing(sqlite3.connect(store)) as live, closing(sqlite3.connect(store.with_suffix(".killed"))) as copy:
-                live.backup(copy)
-        copied.set()
+        assert admitted.wait(60)
+        if not copied.is_set():
+            for store in stores:
+                with closing(sqlite3.connect(store)) as live, closing(sqlite3.connect(store.with_suffix(".killed"))) as copy:
+                    live.backup(copy)
+            copied.set()
         raise RuntimeError("the server is gone")
 
     with monkeypatch.context() as patched:
         patched.setattr(owner, method, copy_and_stop)
         async with app.router.lifespan_context(app):
-            (run,) = await admit_runs(app, data_dir, 1, with_step=with_step)
-            await ended(app, run)
+            runs = await admit_runs(app, data_dir, count, with_step=with_step)
+            admitted.set()
+            for run in runs:
+                await ended(app, run)
     assert copied.is_set()
     for store in stores:
         for left in store.parent.glob(f"{store.name}-*"):
@@ -231,8 +270,8 @@ async def _kill_at(
         conn.execute(update(session_operation_fences_table).values(lease_expires_at=datetime(2000, 1, 1, tzinfo=UTC)))
     engine.dispose()
     with LandscapeDB.from_url(landscape_url, create_tables=False) as db:
-        expire_leader_seat(db, str(run.id))
-    return run
+        expire_leader_seat(db, str(runs[0].id))
+    return runs
 
 
 async def retained_path(app: FastAPI, run: RunRecord) -> Path:

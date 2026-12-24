@@ -264,6 +264,9 @@ class TestMidClaimCrashResume:
             def check_and_raise(self) -> None:
                 pass
 
+            def fatal_failure(self) -> None:
+                """No heartbeat ran before this simulated process death."""
+
             def raise_fatal_failure(self) -> None:
                 """No heartbeat ran before this simulated process death."""
 

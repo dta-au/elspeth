@@ -38,7 +38,7 @@ from uuid import UUID
 import structlog
 from opentelemetry import metrics
 from pydantic import ValidationError as PydanticValidationError
-from sqlalchemy import and_, select
+from sqlalchemy import Engine, and_, select
 from sqlalchemy.exc import DBAPIError, DisconnectionError, InterfaceError, OperationalError, SQLAlchemyError
 from sqlalchemy.exc import TimeoutError as SQLAlchemyTimeoutError
 
@@ -52,16 +52,15 @@ from elspeth.contracts.call_governance import LLMCallGovernance
 from elspeth.contracts.chargeable_admission import ChargeableAdmissionDecision, ChargeableAdmissionRefused, ChargeableOperation
 from elspeth.contracts.checkpoint import ResumeRefusalCause
 from elspeth.contracts.cli import ProgressEvent
+from elspeth.contracts.coordination import StopCause, StoreUnansweredPolicy
 from elspeth.contracts.database_url import InvalidDatabaseURL
 from elspeth.contracts.enums import CallType, NodeStateStatus, RunStatus, is_llm_authored_creation_modality
 from elspeth.contracts.errors import (
-    AbandonRefusedError,
     AuditIntegrityError,
     GracefulShutdownError,
     IncompleteSourceResumeError,
     RunMembershipLostError,
     RunWorkerEvictedError,
-    WriteLockHeldError,
 )
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.hashing import canonical_json_loads, stable_hash
@@ -115,10 +114,13 @@ from elspeth.web.application_finalizers import ApplicationFinalizerCapability, A
 from elspeth.web.async_workers import (
     WORKER_ADMISSION_REFUSED,
     AsyncWorkerAdmissionTimeoutError,
+    RunPlaceWait,
+    RunWorkerCall,
     _raise_lifecycle_originals,
     _retain_cancellation,
     run_application_finalizer_in_worker,
     run_sync_in_worker,
+    run_worker_call,
 )
 from elspeth.web.auth.models import UserIdentity
 from elspeth.web.blobs.protocol import (
@@ -142,7 +144,7 @@ from elspeth.web.coordination.approval_authority import (
     runtime_val_manifest_sha256,
 )
 from elspeth.web.coordination.contracts import RecoveryRequiredReason, SessionOperationFenceLost
-from elspeth.web.coordination.lifecycle import SessionOperationLease
+from elspeth.web.coordination.lifecycle import SessionOperationLease, SessionStoreWaitEnded, release_ended_run_leases
 from elspeth.web.coordination.quota_authority import RUN_TOKEN_USAGE_PAGE, TokenUsageEntry
 from elspeth.web.deployment_contract import resolve_deployment_state_mode
 from elspeth.web.execution._semantic_helpers import semantic_affected_component_id
@@ -208,7 +210,13 @@ from elspeth.web.execution.preflight import (
 from elspeth.web.execution.progress import BroadcastResult, ProgressBroadcaster
 from elspeth.web.execution.protocol import ExecutionService, FrozenRunSettings, StateAccessError, YamlGenerator
 from elspeth.web.execution.provider_clock import RunProviderAttemptClock
-from elspeth.web.execution.retained_inputs import read_retained_input, retain_execution_inputs, retain_source_bytes
+from elspeth.web.execution.recovery_requests import EarlyRecoveryPasses
+from elspeth.web.execution.retained_inputs import (
+    RetainedInputStoreAway,
+    read_retained_input,
+    retain_execution_inputs,
+    retain_source_bytes,
+)
 from elspeth.web.execution.schemas import (
     CHECK_PROOF_DIAGNOSTICS,
     VALIDATION_CHECK_NAMES,
@@ -231,7 +239,7 @@ from elspeth.web.execution.secret_guard import (
     evaluate_execution_secret_guard,
 )
 from elspeth.web.execution.secret_sites import admit_frozen_secret_sites
-from elspeth.web.execution.settlement import select_recovery_settlement, stored_recovery_settlement
+from elspeth.web.execution.settlement import select_recovery_settlement, stored_recovery_settlement, waits_for_its_repair
 from elspeth.web.execution.validation_memo import BlobReadLog, BlobReads, ValidationMemoKey, ValidationResultMemo
 from elspeth.web.execution_lease_cleanup import ExecutionAcquisitionObligation, ExecutionLeaseReleaseRegistry
 from elspeth.web.interpretation_state import (
@@ -239,7 +247,7 @@ from elspeth.web.interpretation_state import (
     materialize_state_for_execution,
     refuse_unregistered_stored_decision_reviews,
 )
-from elspeth.web.landscape_access import open_landscape_db
+from elspeth.web.landscape_access import audit_store_did_not_answer, open_landscape_db, read_audit_run_status
 from elspeth.web.plugin_policy.coverage import node_has_capability
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot, WebPluginPolicy
 from elspeth.web.plugin_policy.profiles import OperatorProfileRegistry
@@ -261,9 +269,11 @@ from elspeth.web.sessions.protocol import (
     DamagedRunRecordError,
     IllegalRunTransitionError,
     RunAlreadyActiveError,
+    RunEventRecord,
     RunNotFoundError,
     RunRecord,
     SessionNotFoundError,
+    SessionOperationAuthority,
     SessionRunStatus,
     SessionServiceProtocol,
 )  # B1: canonical definition
@@ -320,6 +330,9 @@ _MAX_AUTHORITATIVE_PROOF_TEXT_CHARS = 1000
 _LOSS_WATCHER_POLL_SECONDS = 0.25
 _LOSS_WATCHER_MAX_BACKOFF_SECONDS = 5.0
 _LOSS_WATCHER_ESCALATE_AFTER_FAILURES = 5
+# A fault of the session store that lasts is reported at its first poll and
+# then no more often than this.
+_LOSS_WATCHER_FAULT_REPORT_SECONDS = 60.0
 # Poll failures classified by what the fault is, not by one class. Transient
 # means a later identical poll can succeed with no change to code or schema:
 # - ``OperationalError``: lock contention, a dropped connection, failover.
@@ -329,12 +342,14 @@ _LOSS_WATCHER_ESCALATE_AFTER_FAILURES = 5
 #   session engine is a bounded ``QueuePool`` (``postgres_engine_kwargs``), so
 #   contention raises this, and it is not an ``OperationalError``.
 # - ``DisconnectionError``: the pool detected a dead connection at checkout.
-# The watcher also retries any other ``DBAPIError`` whose
-# ``connection_invalidated`` flag SQLAlchemy's disconnect detection set. All
-# other database faults (``ProgrammingError``, ``IntegrityError``, an unflagged
-# ``DBAPIError``, ``PendingRollbackError``) are logged and re-raised. ``get_run``
-# opens a fresh ``engine.begin()`` per poll, so no failed transaction carries
-# over between polls and a ``PendingRollbackError`` there would be a code defect.
+# So is any other ``DBAPIError`` whose ``connection_invalidated`` flag
+# SQLAlchemy's disconnect detection set. Every other database fault
+# (``ProgrammingError``, ``IntegrityError``, an unflagged ``DBAPIError``,
+# ``PendingRollbackError``) is polled again as well, with the same intervals:
+# it is the store's fault and not the run's, and the watcher only looks. The
+# classes differ in how they are reported, since a second poll may not mend
+# the second kind. ``get_run`` opens a fresh ``engine.begin()`` per poll, so no
+# failed transaction carries over between polls.
 _LOSS_WATCHER_TRANSIENT_DB_ERRORS: tuple[type[SQLAlchemyError], ...] = (
     OperationalError,
     InterfaceError,
@@ -384,16 +399,27 @@ def _execution_pipeline_started(lease: SessionOperationLease) -> bool:
     return pipeline.running() or (pipeline.done() and not pipeline.cancelled())
 
 
-def _log_loss_watcher_poll_failed(exc: SQLAlchemyError, *, run_id: UUID) -> None:
-    """Log a non-transient loss-watcher poll failure before it propagates.
+def _log_loss_watcher_poll_failed(exc: SQLAlchemyError, *, run_id: UUID, consecutive_failures: int) -> None:
+    """Log a loss-watcher poll failure that a second poll may not mend.
 
-    Logged at once because the run may continue for a long time before
-    ``_on_pipeline_done`` observes the dead task. Class names only.
+    The caller reports the first one of a streak and then one a minute at
+    most. Class names only: the error's text carries the statement and can
+    name the database's address.
     """
     slog.error(
         "execution_loss_watcher_poll_failed",
         run_id=str(run_id),
         exc_class=type(exc).__name__,
+        consecutive_failures=consecutive_failures,
+    )
+
+
+def _log_loss_watcher_poll_answers_again(*, run_id: UUID, failed_polls: int) -> None:
+    """Log once that the watcher's read is answered again after a reported fault."""
+    slog.info(
+        "execution_loss_watcher_poll_answers_again",
+        run_id=str(run_id),
+        failed_polls=failed_polls,
     )
 
 
@@ -680,6 +706,24 @@ class _BridgedRun:
     run_id: str
     #: Set by the first call that ends unsettled. Every later call for this run is refused unsent.
     unsettled: RunBridgeUnsettledError | None = None
+    #: The audit record holds the run's own ending. What the page is told from then on is told also
+    #: while the server stops, so that the page does not wait for the next server to say the same.
+    ended: bool = False
+    #: Whether the run's session lease holds. While it does, the run's calls wait for a free worker.
+    lease_holds: Callable[[], bool] | None = None
+    #: Asked once, when the server stops: whether the run is left as it is, for the next server to continue.
+    left_as_it_is: bool | None = None
+
+
+def _lease_holds(raise_if_lost: Callable[[], None], seconds_left: Callable[[], float | None]) -> bool:
+    """By this process's own knowledge: no renewal has failed and the lease's end has not come. Never blocks."""
+    try:
+        raise_if_lost()
+    except BaseException:
+        # Whatever the renewal ended with; the call that waits is refused, and its run reads the loss itself.
+        return False
+    left = seconds_left()
+    return left is None or left > 0.0
 
 
 #: The run whose pipeline thread is making bridged calls. Other threads have none.
@@ -698,14 +742,18 @@ def _run_on_loop[R](coro: Coroutine[Any, Any, R], loop: asyncio.AbstractEventLoo
     The wait is not abandoned for being slow. It ends without a result in two
     cases only, both with ``RunBridgeUnsettledError``: the loop stopped, or the
     call outlasted the give-up bound. Either way the future is cancelled, and
-    the run is marked so that no later call for it is sent.
+    the run is marked so that no later call for it is sent. The bound does not
+    count the time the call waited for a free worker: nothing was sent then.
     """
     run = _BRIDGED_RUN.get()
     operation = _bridged_operation_name(coro)
     if run is not None and run.unsettled is not None:
         coro.close()
         raise RunBridgeUnsettledError(run.unsettled.reason, operation=operation) from run.unsettled
-    future = asyncio.run_coroutine_threadsafe(coro, loop)
+    place_wait = None if run is None or run.lease_holds is None else RunPlaceWait(lease_holds=run.lease_holds)
+    # The task made on the loop runs in a copy of this thread's context, the mark included.
+    with run_worker_call(RunWorkerCall(passes_the_drain=run is not None and run.ended, place_wait=place_wait)):
+        future = asyncio.run_coroutine_threadsafe(coro, loop)
     started = time.monotonic()
     slow_reported = False
     while True:
@@ -720,7 +768,7 @@ def _run_on_loop[R](coro: Coroutine[Any, Any, R], loop: asyncio.AbstractEventLoo
         reason: Literal["gave_up", "loop_stopped"] | None = None
         if loop.is_closed() or not loop.is_running():
             reason = "loop_stopped"
-        elif waited >= _LOOP_BRIDGE_GIVE_UP_SECONDS:
+        elif waited - (0.0 if place_wait is None else place_wait.waited_seconds) >= _LOOP_BRIDGE_GIVE_UP_SECONDS:
             reason = "gave_up"
         if reason is not None:
             if future.done():
@@ -938,19 +986,46 @@ async def run_lease_owned_in_thread[T](lease: SessionOperationLease, work: Calla
     task that raised as a failure of this server's own, which ends the server.
     A failure of the work belongs to its run, so only the caller gets it.
 
+    A lease that is lost cancels its tasks. Nobody cancelled the caller then,
+    so it gets the loss as an ordinary failure of this run, or the failure of
+    the work when there is one already. A cancellation of the caller itself, as
+    at a server stop, goes on at once. The thread goes on in both cases; a
+    failure that no caller gets any more is logged.
+
     The work has a thread of its own, outside the bounded shared worker pool:
     it waits for Sessions and blob work on that pool.
     """
     failures: list[Exception] = []
+    caller_left = threading.Event()
+
+    def log_unread(failure: Exception) -> None:
+        slog.warning(
+            "run_work_failed_after_its_caller_left", work=name, session_id=lease.context.fence.session_id, exc_class=type(failure).__name__
+        )
 
     def keep_failure() -> T | None:
         try:
             return work()
         except Exception as failure:
             failures.append(failure)
+            if caller_left.is_set():
+                log_unread(failure)
             return None
 
-    value = await asyncio.shield(lease.create_task(asyncio.to_thread(keep_failure), name=name))
+    task = lease.create_task(asyncio.to_thread(keep_failure), name=name)
+    try:
+        value = await asyncio.shield(task)
+    except asyncio.CancelledError:
+        # Set before the list is read: a failure is found here or logged by its thread, never neither.
+        caller_left.set()
+        caller = asyncio.current_task()
+        if task.cancelled() and (caller is None or caller.cancelling() == 0):
+            if failures:
+                raise failures.pop() from None
+            lease.raise_if_lost()
+        if failures:
+            log_unread(failures.pop())
+        raise
     if failures:
         raise failures.pop()
     return cast(T, value)
@@ -1590,6 +1665,10 @@ class ExecutionServiceImpl:
         self._failed_submission_cleanup_started: set[ExecutionAcquisitionObligation] = set()
         self._shutdown_events: dict[str, threading.Event] = {}
         self._shutdown_events_lock = threading.Lock()
+        # Live runs with a stored cancel of their user. Named before their stop
+        # signal is set, under ``_shutdown_events_lock``; a signal set for any
+        # other reason is the server's.
+        self._cancelled_by_their_user: set[str] = set()
         # Runs whose stored record recovery last found damaged, with the
         # failure that showed it; replaced as a whole.
         self._damaged_runs: Mapping[str, str] = {}
@@ -1597,6 +1676,16 @@ class ExecutionServiceImpl:
         # logged. Each recovery pass may start such a run again.
         self._left_open: dict[str, tuple[str, ...]] = {}
         self._lease_completion_futures: set[Future[None]] = set()
+        # Runs whose worker reached the engine and then left them to recovery,
+        # by the obligation that still holds their session lease. The worker
+        # adds under ``_shutdown_events_lock``; completion removes.
+        self._left_to_recovery: dict[ExecutionAcquisitionObligation, str] = {}
+        # Both set by the lifespan (``connect_run_recovery``). Without them a
+        # left run waits for the periodic pass, and an audit read that failed
+        # is judged by the run's own audit engine.
+        self._early_recovery_passes: EarlyRecoveryPasses | None = None
+        self._takeover_got_no_answer: Callable[[str], None] | None = None
+        self._audit_engine: Engine | None = None
         # Advisory validate_state memo: collapses the POST /validate +
         # GET /audit-readiness pair for one composition version. Execution
         # and approval binding never read it (they call the preflight
@@ -2284,6 +2373,23 @@ class ExecutionServiceImpl:
         self._openrouter_catalog_sha256 = sha256
         self._openrouter_catalog_source = cast(Literal["live", "bundled"], source)
 
+    def connect_run_recovery(
+        self, *, early_passes: EarlyRecoveryPasses, takeover_got_no_answer: Callable[[str], None], audit_engine: Engine
+    ) -> None:
+        """Connect the application's run recovery; called once, from the lifespan.
+
+        ``early_passes`` takes requests for a recovery pass ahead of the
+        periodic one. ``takeover_got_no_answer`` is told, on the event loop,
+        of a run whose worker found the audit store's write lock held when it
+        took the engine seat, or before that could not use the payload store
+        or met a damaged record of the run.
+        ``audit_engine`` is an engine of the audit store that the process
+        holds open: it names the driver for judging a failed read.
+        """
+        self._early_recovery_passes = early_passes
+        self._takeover_got_no_answer = takeover_got_no_answer
+        self._audit_engine = audit_engine
+
     def _call_async(self, coro: Coroutine[Any, Any, T]) -> T:
         """Bridge an async call from the background thread to the main event loop.
 
@@ -2334,6 +2440,19 @@ class ExecutionServiceImpl:
         """
         with self._shutdown_events_lock:
             return frozenset(self._shutdown_events)
+
+    async def release_ended_run_leases(self, authority: SessionOperationAuthority, *, owner_instance_id: str) -> int:
+        """The first step of a recovery pass: release this server's run leases that ran out and that nothing here holds.
+
+        What holds a lease here is an open obligation in this service's
+        registry, or a worker that still lives for a run of its session.
+        """
+        return await release_ended_run_leases(
+            self.execution_lease_release_registry,
+            authority,
+            owner_instance_id=owner_instance_id,
+            live_run_ids=self.get_live_run_ids(),
+        )
 
     def cleanup_session_lock(self, session_id: str) -> None:
         """Remove the per-session asyncio lock for a deleted session.
@@ -2425,14 +2544,34 @@ class ExecutionServiceImpl:
         else:
             self._registry_join_outcome = (task, None)
 
+    def stop_live_runs(self) -> None:
+        """Tell every live run that this server stops. Waits for nothing; may be called again."""
+        with self._shutdown_events_lock:
+            for event in self._shutdown_events.values():
+                event.set()
+
+    def _stop_for_its_user(self, run_id: str, shutdown_event: threading.Event) -> None:
+        """Set a live run's stop signal for the cancel that its user has stored."""
+        with self._shutdown_events_lock:
+            # A worker that ended meanwhile has taken its run out already.
+            if run_id in self._shutdown_events:
+                self._cancelled_by_their_user.add(run_id)
+            shutdown_event.set()
+
+    def _stop_cause(self, run_id: str) -> StopCause:
+        """Whose stop a run has in hand; asked only once its signal is set.
+
+        The user's only when their cancel is stored. A server that stops, a
+        lost lease and a watcher that failed end the work here, not the run.
+        """
+        with self._shutdown_events_lock:
+            return StopCause.USER if run_id in self._cancelled_by_their_user else StopCause.HOST
+
     async def shutdown(self) -> None:
         """Join independent physical owners before projecting any original fault."""
         registry = self.execution_lease_release_registry
         registry.seal()
-        with self._shutdown_events_lock:
-            events = tuple(self._shutdown_events.values())
-        for event in events:
-            event.set()
+        self.stop_live_runs()
         for watcher_owner in self._loss_watcher_owners:
             watcher_owner.close_requested.set()
         failures: list[BaseException] = []
@@ -2574,10 +2713,12 @@ class ExecutionServiceImpl:
             or not obligation.lifecycle_task.done()
             or release is None
             or not release.observed
-            or (release.original_error is not None and not obligation.release_lost)
-            or release.future is None
-            or not release.future.done()
-            or not obligation.release_settled
+            # A lease the close gave up is settled too: its release was not made,
+            # and may never have found a worker, but no owner works on it any more.
+            or (release.original_error is not None and not (obligation.release_lost or obligation.given_up))
+            or (release.future is None and not obligation.given_up)
+            or (release.future is not None and not release.future.done())
+            or not (obligation.release_settled or obligation.given_up)
             or lease is None
             or not lease.closed
             or obligation.pipeline_submission_unknown is not None
@@ -3455,11 +3596,14 @@ class ExecutionServiceImpl:
 
         A user cancel is materialized first. A run whose Landscape record has
         ended goes to the main recovery route, which projects the run's own
-        recorded outcome; only an owner's mid-read interruption settles here.
-        On a run still running, an engine cause may select a settlement; any
-        other refusal keeps the caller's own handling.
+        recorded outcome. A run that is still running, or that its owner
+        stopped in order, is decided here: a mid-read interruption or an
+        engine cause may select a settlement; any other refusal keeps the
+        caller's own handling. An audit store that gives no answer decides
+        nothing: nothing is written, and the next pass looks again.
         """
         from elspeth.contracts.enums import RunStatus
+        from elspeth.core.landscape.errors import LandscapeRecordError
         from elspeth.web.blobs.service import BlobServiceImpl
         from elspeth.web.execution.recovery import RunRecoveryCoordinator, interrupted_by_its_owner, observe_run, should_settle_mid_read
         from elspeth.web.sessions.service import SessionServiceImpl
@@ -3486,24 +3630,32 @@ class ExecutionServiceImpl:
                 )
                 return WorkerRecoveryRefusalResult.DEFER_TO_RECOVERY
             return WorkerRecoveryRefusalResult.SETTLED
-        observation = await run_sync_in_worker(
-            observe_run,
-            self._settings.get_landscape_url(),
-            str(run_id),
-            create_tables=False,
-            passphrase=self._settings.landscape_passphrase,
-        )
-        if observation.status == RunStatus.INTERRUPTED:
-            # Only an owner's mid-read interruption settles here. The main
-            # route reconciles every other interruption to its own outcome.
-            if not should_settle_mid_read(observation) or not await run_sync_in_worker(
+        try:
+            observation = await run_sync_in_worker(
+                observe_run,
+                self._settings.get_landscape_url(),
+                str(run_id),
+                create_tables=False,
+                passphrase=self._settings.landscape_passphrase,
+            )
+            stopped_by_its_owner = observation.status == RunStatus.INTERRUPTED and await run_sync_in_worker(
                 interrupted_by_its_owner,
                 self._settings.get_landscape_url(),
                 str(run_id),
                 create_tables=False,
                 passphrase=self._settings.landscape_passphrase,
-            ):
+            )
+        except (DBAPIError, LandscapeRecordError) as unread:
+            if self._audit_engine is None or not audit_store_did_not_answer(unread, self._audit_engine):
+                raise
+            slog.warning("run_audit_record_not_read", run_id=str(run_id), exc_class=type(unread).__name__, unanswered=True)
+            return WorkerRecoveryRefusalResult.DEFER_TO_RECOVERY
+        if observation.status == RunStatus.INTERRUPTED:
+            # The main route reconciles an interruption that is not its owner's.
+            if not stopped_by_its_owner:
                 return WorkerRecoveryRefusalResult.DEFER_TO_RECOVERY
+            if cause is None and not should_settle_mid_read(observation):
+                return WorkerRecoveryRefusalResult.DECLINED
         elif observation.status != RunStatus.RUNNING:
             # No Landscape record still takes base handling. An ended run
             # belongs to the main route, preserving its recorded outcome.
@@ -3734,64 +3886,6 @@ class ExecutionServiceImpl:
             return None
         return require_ready_payload_root(db, self._settings.get_payload_store_path())
 
-    def _end_audit_record_left_running(
-        self, db: LandscapeDB, run_id: str, failure: BaseException, *, may_start_again: bool, may_resume_again: bool, logged: bool
-    ) -> bool:
-        """End the audit record of a failed run that nobody leads, before the session records the failure.
-
-        The engine ends the record of a run that it leads. A restart that fails
-        before it takes the seat leaves the record running. Returns False when
-        that record could not be ended and the run has not begun any effect, so
-        it can start again; the caller then records no ending either.
-        ``may_start_again`` stands while the audit store does not answer.
-        ``may_resume_again`` says that a resume failed before the engine had the run.
-        ``logged`` says that this failure of the run is in the log already.
-
-        Damage to the run's own record, met here or shown by ``failure``, and a
-        payload store that cannot be used give no run an ending, whether or not
-        it has begun: the run waits for the repair or for its store.
-        """
-        from elspeth.contracts.enums import RunStatus
-        from elspeth.engine.orchestrator.abandon import abandon_leaderless_run
-        from elspeth.web.execution.recovery import observe_run
-
-        try:
-            run = RecorderFactory(db).run_lifecycle.get_run(run_id)
-            if run is None or run.status is not RunStatus.RUNNING:
-                return True
-            may_start_again = observe_run(
-                self._settings.get_landscape_url(), run_id, create_tables=False, passphrase=self._settings.landscape_passphrase
-            ).admission_prepared
-            if may_start_again and isinstance(failure, AuditIntegrityError):
-                raise failure
-            if may_resume_again and isinstance(failure, PayloadLedgerError):
-                # The store may be back by now, and nothing was done with the run.
-                raise failure
-            abandon_leaderless_run(db, run_id, payload_binding=self.recovery_payload_binding(db, run_id), ending=RunStatus.FAILED)
-        except (
-            AuditIntegrityError,
-            PayloadLedgerError,
-            AbandonRefusedError,
-            NonResumableRunError,
-            WriteLockHeldError,
-            SQLAlchemyError,
-            OSError,
-        ) as refused:
-            left_open = may_start_again or isinstance(refused, (AuditIntegrityError, PayloadLedgerError))
-            if not (left_open and logged):
-                slog.warning(
-                    "run_failure_audit_record_not_ended",
-                    run_id=run_id,
-                    exc_class=type(refused).__name__,
-                    run_deferred=left_open,
-                    operator_action="none; the next recovery pass looks at this run again"
-                    if left_open
-                    else "check the audit record of this run and repair it if it is damaged, then end it with `elspeth abandon <run>`; "
-                    "its session records the failure",
-                )
-            return not left_open
-        return True
-
     async def _settle_admission_refusal(self, run_id: UUID, lease: SessionOperationLease) -> None:
         """Reconcile refused work before removing its durable recovery candidacy."""
         from elspeth.contracts.coordination import DEFAULT_RUN_LIVENESS_WINDOW_SECONDS, mint_worker_id
@@ -3817,11 +3911,8 @@ class ExecutionServiceImpl:
 
         def reconcile_landscape() -> ResumeRefusalCause | None:
             # A refused takeover or reconciliation seat is a race the next
-            # recovery pass re-observes, so its cause is returned, never raised:
-            # this runs as a lease-owned task, and the lease records a raised
-            # exception as a failed child at close even when the awaiter
-            # handles it. A returned exception instance is not a supported
-            # result.
+            # recovery pass re-observes, so its cause is returned: an ordinary
+            # outcome that the caller logs, not a failure of this work.
             with open_landscape_db(self._settings) as db:
                 repositories = RecorderFactory(db)
                 existing = repositories.run_lifecycle.get_run(str(run_id))
@@ -4097,8 +4188,15 @@ class ExecutionServiceImpl:
         run_id: UUID,
         close_requested: asyncio.Event | None = None,
     ) -> None:
-        """Bridge durable cancellation and loss of the exact web owner."""
+        """Bridge durable cancellation and loss of the exact web owner.
+
+        This watcher only looks. No fault of the session store ends it or
+        stops its run: the read is tried again, and the run's own statements
+        decide what that fault means for the run.
+        """
         consecutive_poll_failures = 0
+        waited = 0.0
+        fault_reported_at: float | None = None
         while True:
             if close_requested is not None and close_requested.is_set():
                 return
@@ -4108,11 +4206,21 @@ class ExecutionServiceImpl:
                 _LOSS_WATCHER_POLL_SECONDS * (2 ** min(consecutive_poll_failures, 16)),
                 _LOSS_WATCHER_MAX_BACKOFF_SECONDS,
             )
+            # A long interval is waited in steps of the healthy one: a close
+            # ends this watcher within one step, whatever its polls met.
+            step = min(_LOSS_WATCHER_POLL_SECONDS, poll_seconds - waited)
             try:
-                await asyncio.wait_for(session_operation_lease.wait_until_lost(), timeout=poll_seconds)
+                await asyncio.wait_for(session_operation_lease.wait_until_lost(), timeout=step)
+                # The lease is lost: no user's stop.
+                shutdown_event.set()
+                return
             except TimeoutError:
                 if close_requested is not None and close_requested.is_set():
                     return
+                waited += step
+                if waited < poll_seconds:
+                    continue
+                waited = 0.0
                 try:
                     run = await self._session_service.get_run(run_id)
                 except WORKER_ADMISSION_REFUSED as exc:
@@ -4131,24 +4239,29 @@ class ExecutionServiceImpl:
                     consecutive_poll_failures += 1
                     _log_loss_watcher_poll_retry(exc, run_id=run_id, consecutive_failures=consecutive_poll_failures)
                     continue
-                except DBAPIError as exc:
-                    # Any other DBAPI error is transient only when SQLAlchemy's
-                    # disconnect detection invalidated the connection.
-                    if not exc.connection_invalidated:
-                        _log_loss_watcher_poll_failed(exc, run_id=run_id)
-                        raise
-                    consecutive_poll_failures += 1
-                    _log_loss_watcher_poll_retry(exc, run_id=run_id, consecutive_failures=consecutive_poll_failures)
-                    continue
                 except SQLAlchemyError as exc:
-                    # Non-transient database fault: retrying cannot fix it.
-                    _log_loss_watcher_poll_failed(exc, run_id=run_id)
-                    raise
-                consecutive_poll_failures = 0
-                if run.cancel_requested_at is None:
+                    # Any other fault of the session store. It is the store's
+                    # and not this run's, so it neither ends this watcher nor
+                    # stops the run. The lease's loss is still seen in every
+                    # step, and a stored cancel with the first read that is
+                    # answered again.
+                    consecutive_poll_failures += 1
+                    if isinstance(exc, DBAPIError) and exc.connection_invalidated:
+                        # SQLAlchemy's disconnect detection flagged it: transient.
+                        _log_loss_watcher_poll_retry(exc, run_id=run_id, consecutive_failures=consecutive_poll_failures)
+                        continue
+                    reported_now = time.monotonic()
+                    if fault_reported_at is None or reported_now - fault_reported_at >= _LOSS_WATCHER_FAULT_REPORT_SECONDS:
+                        fault_reported_at = reported_now
+                        _log_loss_watcher_poll_failed(exc, run_id=run_id, consecutive_failures=consecutive_poll_failures)
                     continue
-            shutdown_event.set()
-            return
+                if fault_reported_at is not None:
+                    fault_reported_at = None
+                    _log_loss_watcher_poll_answers_again(run_id=run_id, failed_polls=consecutive_poll_failures)
+                consecutive_poll_failures = 0
+                if run.cancel_requested_at is not None:
+                    self._stop_for_its_user(str(run_id), shutdown_event)
+                    return
 
     async def get_status(
         self,
@@ -4395,9 +4508,14 @@ class ExecutionServiceImpl:
         )
 
     async def cancel(self, run_id: UUID, *, user: UserIdentity) -> None:
-        """Persist authenticated intent so any replica can stop the owner."""
+        """Persist authenticated intent so any replica can stop the owner.
+
+        A run that no worker of this process holds has nobody here to carry
+        the cancel out: a recovery pass is asked to look at it now. That pass
+        leaves a run alone that another process still holds.
+        """
         run = await self._session_service.get_run(run_id)
-        await self._session_service.request_run_cancellation(
+        requested = await self._session_service.request_run_cancellation(
             run_id,
             session_id=run.session_id,
             user_id=user.user_id,
@@ -4406,7 +4524,9 @@ class ExecutionServiceImpl:
         with self._shutdown_events_lock:
             event = self._shutdown_events.get(str(run_id))
         if event is not None:
-            event.set()
+            self._stop_for_its_user(str(run_id), event)
+        elif self._early_recovery_passes is not None and requested.status not in SESSION_TERMINAL_RUN_STATUS_VALUES:
+            self._early_recovery_passes.request(str(run_id))
 
     # ── Background Thread ──────────────────────────────────────────────
 
@@ -4445,6 +4565,9 @@ class ExecutionServiceImpl:
         run_uuid = UUID(run_id)
         session_operation_context = session_operation_lease.context
         sink_effect_gate_passed = False
+        # ``resume_existing`` is cleared below for a prepared start; the run
+        # has an audit record either way.
+        continues_a_recorded_run = resume_existing
         run_start_permit: RunStartPermitBinding | None = None
         payload_context: RunPayloadContext | None = None
         prepared_start = False
@@ -4460,11 +4583,17 @@ class ExecutionServiceImpl:
         # be None or an unrelated exception handled by the caller.
         diagnosed_failure: BaseException | None = None
         transition_conflict_confirmed = False
+
         # Not reset: this thread runs pipelines only, the cleanup below still
         # bridges calls for this run, and the next run sets its own.
-        bridged_run = _BridgedRun(run_id)
+        bridged_run = _BridgedRun(
+            run_id, lease_holds=partial(_lease_holds, session_operation_lease.raise_if_lost, session_operation_lease.seconds_left)
+        )
         _BRIDGED_RUN.set(bridged_run)
         try:
+            # A worker that starts after the stop: an ending process refuses
+            # its first session call, which is not a failure of the run.
+            self._run_is_asked_to_stop(run_id, shutdown_event)
             session_operation_lease.guard_external_effect()
             approval_inputs: ApprovalGateInputs | None = None
             if durable_admission and self._settings.workflow_governance == "on":
@@ -4547,9 +4676,10 @@ class ExecutionServiceImpl:
                     prepared_start = True
                     resume_existing = False
                 latest_run = self._call_async(self._session_service.get_run(run_uuid))
-                if latest_run.cancel_requested_at is not None:
-                    shutdown_event.set()
-                if shutdown_event.is_set() and not resume_existing:
+                cancel_requested = latest_run.cancel_requested_at is not None
+                if cancel_requested:
+                    self._stop_for_its_user(run_id, shutdown_event)
+                if (cancel_requested or self._run_is_asked_to_stop(run_id, shutdown_event)) and not resume_existing:
                     self._call_async(
                         self._materialize_durable_cancellation(latest_run, session_operation_lease, effects_may_have_begun=False)
                     )
@@ -4566,7 +4696,7 @@ class ExecutionServiceImpl:
                     raise ChargeableAdmissionRefused(admission_decision)
             # Early shutdown check: if cancel()/shutdown() fired before we
             # start setup, skip the expensive LandscapeDB/plugin/graph work.
-            if shutdown_event.is_set() and not resume_existing:
+            if not resume_existing and self._run_is_asked_to_stop(run_id, shutdown_event):
                 outputs_finalized = self._finalize_output_blobs(
                     run_id,
                     success=False,
@@ -5345,7 +5475,11 @@ class ExecutionServiceImpl:
 
             session_operation_lease.guard_external_effect()
             output_admission = (
-                self._blob_service.run_output_write_admission(run_uuid, session_operation_context=session_operation_context)
+                self._blob_service.run_output_write_admission(
+                    run_uuid,
+                    session_operation_context=session_operation_context,
+                    until_answered=session_operation_lease.until_answered,
+                )
                 if self._blob_service is not None
                 else nullcontext()
             )
@@ -5373,8 +5507,14 @@ class ExecutionServiceImpl:
                         payload_policy=payload_policy,
                         settings=settings,
                         shutdown_event=shutdown_event,
-                        pre_effect_guard=session_operation_lease.guard_external_effect,
-                        check_coordination_latch=session_operation_lease.guard_external_effect,
+                        pre_effect_guard=session_operation_lease.guard_running_pipeline,
+                        check_coordination_latch=lambda: self._check_run_goes_on_here(
+                            bridged_run, session_operation_lease.guard_running_pipeline, landscape_db, shutdown_event
+                        ),
+                        stop_cause=partial(self._stop_cause, run_id),
+                        resumed_by_admitting_service=True,
+                        # This service continues its own runs: see RunRecoveryCoordinator.
+                        store_unanswered=StoreUnansweredPolicy.LEAVE,
                     )
                 else:
                     handed_to_engine = True
@@ -5404,10 +5544,16 @@ class ExecutionServiceImpl:
                             admission_decision=admission_decision,
                         ),
                         run_prompt_inputs=_run_prompt_input_evidence(prompt_snapshots),
-                        check_coordination_latch=session_operation_lease.guard_external_effect,
-                        pre_effect_guard=session_operation_lease.guard_external_effect,
+                        check_coordination_latch=lambda: self._check_run_goes_on_here(
+                            bridged_run, session_operation_lease.guard_running_pipeline, landscape_db, shutdown_event
+                        ),
+                        stop_cause=partial(self._stop_cause, run_id),
+                        pre_effect_guard=session_operation_lease.guard_running_pipeline,
                         run_start_permit=run_start_permit,
+                        store_unanswered=StoreUnansweredPolicy.LEAVE,
                     )
+
+            bridged_run.ended = True
 
             # Orchestrator.run() returns normally ONLY on completion.
             # If shutdown was requested, it raises GracefulShutdownError
@@ -5656,6 +5802,24 @@ class ExecutionServiceImpl:
             # The finally block still retires worker-local resources.
             raise
 
+        except _WorkerStopping:
+            loss = session_operation_lease.renewal_error
+            if isinstance(loss, SessionOperationFenceLost):
+                # The stop was the loss of the run's authority: it leaves as
+                # itself, as from every other step of this worker.
+                raise_keeping_own_links(loss)
+            # The engine has not begun, or the next server continues the run
+            # from what is stored. Record nothing: the run stays as it is, its
+            # lease is released, and a recovery pass starts or continues it,
+            # or settles a cancel the user asked for.
+            slog.info(
+                "run_left_to_the_next_process",
+                run_id=run_id,
+                handed_to_engine=handed_to_engine,
+                operator_action="none; a recovery pass starts or continues this run",
+            )
+            return None
+
         except ExecutionEnvelopeRefused as exc:
             _log_failure_before_recording(
                 "run_pipeline_recovery_required",
@@ -5749,6 +5913,19 @@ class ExecutionServiceImpl:
                 # the way, this thread must not record an outcome for the run:
                 # recovery settles it from the audit store.
                 raise
+            if self._stop_cause(run_id) is StopCause.HOST:
+                # The engine wrote the finished rows and ended the audit record
+                # in order. No user asked this run to stop, so its page is told
+                # nothing: a recovery pass continues the run, or says why it
+                # cannot.
+                slog.info(
+                    "run_stopped_in_order",
+                    run_id=run_id,
+                    rows_processed=gse.rows_processed,
+                    operator_action="none; a recovery pass continues this run or says why it cannot",
+                )
+                return None
+            bridged_run.ended = True
             # Orchestrator detected shutdown during processing and raised
             # after flushing in-progress work. Finalize → status → broadcast.
             _log_failure_before_recording(
@@ -5846,14 +6023,54 @@ class ExecutionServiceImpl:
                 )
                 return None
             exc_is_signal = isinstance(exc, (KeyboardInterrupt, SystemExit))
+            # A refusal that is recorded as recovery-required below is a
+            # decision about the run, not a failure of it: it keeps its record.
+            refused_for_recovery = durable_admission and isinstance(exc, (SinkEffectCapabilityError, IncompleteSourceResumeError))
+            may_have_an_audit_record = (continues_a_recorded_run or landscape_db is not None) and not refused_for_recovery
+            # A signal interrupted the run; it did not fail at a node.
             failed_node_id = None if exc_is_signal else self._lookup_failed_node_id(landscape_db, run_id=run_id).node_id
-            # Before any guarded step below. Signals skip it, as they skip the
-            # status write: the event loop is shutting down. A run that was
-            # left open fails again in each pass, and is logged once for that.
+            # Before the audit read and every guarded step below, so that none
+            # of them can cost the run its own error. A signal that finds no
+            # audit record to ask is the event loop shutting down. A run that
+            # was left open may fail again in each pass, and is logged once for that.
             class_chain = tuple(_exception_class_chain(exc))
             logged = self._left_open.get(run_id) == class_chain
-            if not exc_is_signal and exc is not diagnosed_failure and not logged:
+            if exc is not diagnosed_failure and (may_have_an_audit_record or not exc_is_signal) and not logged:
                 _log_failure_before_recording("run_pipeline_failed", run_id=run_id, exc=exc, failed_node_id=failed_node_id)
+            # Only a run that recovery started reads kept inputs, and it does so
+            # before the engine has it: there may be no audit record to ask yet.
+            kept_input_away = isinstance(exc, RetainedInputStoreAway)
+            if kept_input_away or (may_have_an_audit_record and not self._audit_record_allows_failed(run_id, landscape_db)):
+                # The audit record does not say this run failed, or could not
+                # be asked. Record nothing and finalize nothing: the recovery
+                # pass carries the audit record's own outcome across, or
+                # continues a run that has none yet.
+                if not logged:
+                    slog.warning(
+                        "run_worker_failure_left_to_recovery",
+                        run_id=run_id,
+                        exc_class=type(exc).__name__,
+                        handed_to_engine=handed_to_engine,
+                        operator_action="none; the next recovery pass settles or continues this run",
+                    )
+                self._left_open[run_id] = class_chain
+                if handed_to_engine:
+                    # A failure before the engine waits for the periodic pass:
+                    # asking at once would repeat the same setup at once.
+                    self._note_left_to_recovery(run_id, session_operation_lease.execution_obligation)
+                # A run whose payload store cannot be used, whose own record is
+                # damaged, or that a store gave no answer, waits: it does not
+                # use up its continuations. Only hand-overs that never moved the
+                # engine seat are counted, so this needs no look at how far this one came.
+                if self._takeover_got_no_answer is not None and self._waits_for_its_repair(exc):
+                    # Before the lease is released, so before a pass can take the run again.
+                    self._loop.call_soon_threadsafe(self._takeover_got_no_answer, run_id)
+                if exc_is_signal or exc is diagnosed_failure:
+                    raise
+                return None
+            # A run that failed in the engine has ended, also when the server
+            # stops; one that failed in its set-up may have met that stop.
+            bridged_run.ended = handed_to_engine and may_have_an_audit_record
             if durable_admission and isinstance(exc, (SinkEffectCapabilityError, IncompleteSourceResumeError)):
                 reason = (
                     RecoveryRequiredReason.UNSAFE_EFFECT
@@ -5882,22 +6099,6 @@ class ExecutionServiceImpl:
             # KeyboardInterrupt, SystemExit, and OOM-triggered exceptions.
             # Without this, the Run record stays in 'running' forever.
 
-            if durable_admission and landscape_db is not None and not exc_is_signal:
-                with _preserve_original_on_drain(exc, run_id=run_id, step="failure_audit_record"):
-                    session_operation_lease.guard_external_effect()
-                    ended = self._end_audit_record_left_running(
-                        landscape_db,
-                        run_id,
-                        exc,
-                        may_start_again=prepared_start,
-                        may_resume_again=resume_existing and not handed_to_engine,
-                        logged=logged,
-                    )
-                if not ended:
-                    # Nothing is written for the run: the next pass looks at it again.
-                    self._left_open[run_id] = class_chain
-                    return None
-
             # Finalize blobs first — before any terminal event surfaces.
             with _preserve_original_on_drain(exc, run_id=run_id, step="failure_finalize"):
                 outputs_finalized = self._finalize_output_blobs(
@@ -5920,12 +6121,10 @@ class ExecutionServiceImpl:
             # live-stream surface and stays sanitized; the audit row and the
             # operator log get the detail the engine already holds.
             #
-            # Signals (KeyboardInterrupt / SystemExit) are excluded from the
-            # whole block for the same reason the status update below skips
-            # them: the event loop is shutting down, so this is not the moment
-            # to open an audit read or do avoidable work.  A signal-killed run
-            # therefore reports ``node_id=None``, which is honest — the run
-            # was interrupted, not failed at a node.
+            # A signal (KeyboardInterrupt / SystemExit) reports
+            # ``node_id=None``, which is honest: the run was interrupted, it
+            # did not fail at a node. The status update below skips signals,
+            # because the event loop is shutting down.
             # elspeth-879f6de6bd: when an exception fires AFTER the success
             # path has already committed a terminal status (post-completion
             # broadcast crash, audit-write failure, telemetry exhaustion,
@@ -6163,6 +6362,7 @@ class ExecutionServiceImpl:
                 # pop-with-default would mask a broken invariant.
                 if run_id in self._shutdown_events:
                     del self._shutdown_events[run_id]
+                self._cancelled_by_their_user.discard(run_id)
             if landscape_db is not None:
                 landscape_db.close()
             if rate_limit_registry is not None:
@@ -6193,6 +6393,78 @@ class ExecutionServiceImpl:
                     )
         return None
 
+    def _waits_for_its_repair(self, error: BaseException) -> bool:
+        """Whether a worker ended for a reason that says nothing about how its run would go on."""
+        if waits_for_its_repair(error) or isinstance(error, SessionStoreWaitEnded):
+            return True
+        return self._audit_engine is not None and audit_store_did_not_answer(error, self._audit_engine)
+
+    def _audit_record_allows_failed(self, run_id: str, landscape_db: LandscapeDB | None) -> bool:
+        """Whether a worker that failed may record its run as failed in Sessions.
+
+        Only when the audit record says FAILED, or holds no record of the run,
+        so that both records end the same. Any other status belongs to the
+        recovery pass, and so do an audit store that gives no answer and
+        damage to the run's own row there: recovery sets that run aside until
+        its record is repaired. Runs on the pipeline's worker thread, on a
+        connection of its own: the run's engine may be what failed.
+
+        A read that failed for any other reason (a damaged store, a refused
+        credential) is not "no answer": the run is recorded as failed, with
+        its own diagnostic, as every other failure is.
+        """
+        try:
+            status = read_audit_run_status(self._settings, run_id)
+        except DamagedRunRecordError as damage:
+            slog.warning("run_audit_record_not_read", run_id=run_id, exc_class=damage.error_type, unanswered=False)
+            return False
+        except Exception as unread:
+            engine = self._audit_engine
+            if engine is None and landscape_db is not None:
+                engine = landscape_db.engine
+            unanswered = engine is not None and audit_store_did_not_answer(unread, engine)
+            slog.warning("run_audit_record_not_read", run_id=run_id, exc_class=type(unread).__name__, unanswered=unanswered)
+            return not unanswered
+        return status is None or status is RunStatus.FAILED
+
+    def _note_left_to_recovery(self, run_id: str, obligation: ExecutionAcquisitionObligation | None) -> None:
+        """Remember, on the worker thread, that this run needs a recovery pass once its lease is released."""
+        if obligation is None:
+            return
+        with self._shutdown_events_lock:
+            self._left_to_recovery[obligation] = run_id
+
+    def _check_run_goes_on_here(
+        self, run: _BridgedRun, check_ownership: Callable[[], None], landscape_db: LandscapeDB, shutdown_event: threading.Event
+    ) -> None:
+        """The engine's coordination check: this worker owns the run, and does not leave it to the next server.
+
+        Which run is left is recovery's answer, asked once. Any other run, and
+        one whose audit store gives no clear answer, is ended in order.
+        """
+        check_ownership()
+        if not shutdown_event.is_set() or self._stop_cause(run.run_id) is not StopCause.HOST:
+            return
+        if run.left_as_it_is is None:
+            from elspeth.core.landscape.errors import LandscapeRecordError
+            from elspeth.web.execution.recovery import leaves_it_to_the_next_server
+
+            try:
+                run.left_as_it_is = leaves_it_to_the_next_server(landscape_db, run.run_id)
+            except (SQLAlchemyError, LandscapeRecordError) as unread:
+                slog.warning("run_audit_record_not_read", run_id=run.run_id, exc_class=type(unread).__name__)
+                run.left_as_it_is = False
+        if run.left_as_it_is:
+            raise _WorkerStopping
+
+    def _run_is_asked_to_stop(self, run_id: str, shutdown_event: threading.Event) -> bool:
+        """Whether its user stops this run before the engine begins; any other stop ends only this worker."""
+        if not shutdown_event.is_set():
+            return False
+        if self._stop_cause(run_id) is StopCause.HOST:
+            raise _WorkerStopping
+        return True
+
     def _admit_run_llm_call(
         self,
         run_uuid: UUID,
@@ -6200,11 +6472,18 @@ class ExecutionServiceImpl:
         *,
         clock: RunProviderAttemptClock | None = None,
     ) -> str:
-        """Persist an admitted pending attempt before the provider can spend."""
-        session_operation_lease.guard_external_effect()
-        attempt = self._session_service.begin_run_provider_attempt_sync(
-            session_operation_context=session_operation_lease.context,
-            run_id=run_uuid,
+        """Persist an admitted pending attempt before the provider can spend.
+
+        An unanswered store is asked again while the lease lasts. The store's
+        own error means no attempt was written; an attempt whose commit is
+        unknown is an ``AuditIntegrityError`` and is never written twice.
+        """
+        session_operation_lease.guard_running_pipeline()
+        attempt = session_operation_lease.until_answered(
+            lambda: self._session_service.begin_run_provider_attempt_sync(
+                session_operation_context=session_operation_lease.context,
+                run_id=run_uuid,
+            )
         )
         if clock is not None:
             clock.bind(attempt)
@@ -6220,15 +6499,21 @@ class ExecutionServiceImpl:
         landscape_db: LandscapeDB,
         landscape_run_id: str,
     ) -> None:
-        """Settle one pending attempt using its committed Landscape outcome."""
-        session_operation_lease.guard_external_effect()
+        """Settle one pending attempt using its committed Landscape outcome.
+
+        An unanswered store is asked again while the lease lasts; a settlement
+        whose commit is unknown is an ``AuditIntegrityError`` and is not.
+        """
+        session_operation_lease.guard_running_pipeline()
         entries = _run_token_usage_entries(landscape_db, landscape_run_id=landscape_run_id, call_id=call_id)
         if len(entries) != 1 or entries[0].call_id != call_id:
             raise AuditIntegrityError(f"Run {run_uuid} provider outcome must identify exactly one durable LLM call")
-        self._session_service.settle_run_provider_attempt_sync(
-            session_operation_context=session_operation_lease.context,
-            attempt_id=attempt_id,
-            entry=entries[0],
+        session_operation_lease.until_answered(
+            lambda: self._session_service.settle_run_provider_attempt_sync(
+                session_operation_context=session_operation_lease.context,
+                attempt_id=attempt_id,
+                entry=entries[0],
+            )
         )
 
     def _record_run_token_usage(
@@ -6245,6 +6530,10 @@ class ExecutionServiceImpl:
         the run's ledger rows, whose time grows slowly and evenly with the
         number of calls. One more bridged call charges each page, so the time a
         page waits and holds the session lock does not grow with the run.
+
+        An unanswered store is asked again while the lease lasts. A page that
+        is sent twice charges its calls once: the ledger knows each by its
+        identity.
         """
         if landscape_db is None:
             return
@@ -6252,23 +6541,39 @@ class ExecutionServiceImpl:
         if not entries:
             return
         session_operation_lease.guard_external_effect()
-        unsettled = self._call_async(
-            self._session_service.unsettled_run_token_usage(
-                session_operation_context=session_operation_lease.context,
-                run_id=run_uuid,
-                entries=entries,
-            )
-        )
-        for page in batched(unsettled, RUN_TOKEN_USAGE_PAGE, strict=False):
-            session_operation_lease.guard_external_effect()
-            self._call_async(
-                self._session_service.record_token_usage(
+        unsettled = session_operation_lease.until_answered(
+            lambda: self._call_async(
+                self._session_service.unsettled_run_token_usage(
                     session_operation_context=session_operation_lease.context,
-                    source="run",
                     run_id=run_uuid,
-                    entries=page,
+                    entries=entries,
                 )
             )
+        )
+        stopping = self.execution_lease_release_registry.recovery.instance_draining
+        for page in batched(unsettled, RUN_TOKEN_USAGE_PAGE, strict=False):
+            self._charge_usage_page(run_uuid, session_operation_lease, page, stopping)
+
+    def _charge_usage_page(
+        self, run_uuid: UUID, session_operation_lease: SessionOperationLease, page: tuple[TokenUsageEntry, ...], stopping: threading.Event
+    ) -> None:
+        """Charge one page of the run's calls, and ask a store that gives no answer again while the lease lasts."""
+        session_operation_lease.guard_external_effect()
+        session_operation_lease.until_answered(lambda: self._send_usage_page(run_uuid, session_operation_lease, page, stopping))
+
+    def _send_usage_page(
+        self, run_uuid: UUID, session_operation_lease: SessionOperationLease, page: tuple[TokenUsageEntry, ...], stopping: threading.Event
+    ) -> None:
+        """Send one page to the session store, once."""
+        self._call_async(
+            self._session_service.record_token_usage(
+                session_operation_context=session_operation_lease.context,
+                source="run",
+                run_id=run_uuid,
+                entries=page,
+                stopping=stopping,
+            )
+        )
 
     def _persist_failed_run_status(
         self,
@@ -6282,7 +6587,8 @@ class ExecutionServiceImpl:
 
         Returns the transient DB/filesystem exception class when persistence
         cannot be recorded, rather than raising it and masking the original
-        pipeline exception being recovered.
+        pipeline exception being recovered. A wait for the store that ended
+        without an answer, and a lost lease, are such a class too.
         """
         session_operation_context = session_operation_lease.context
         try:
@@ -6298,9 +6604,10 @@ class ExecutionServiceImpl:
             # R14 (Task I1): the failed run's calls are spent. After the status
             # write, so a ledger failure degrades to the same transient report.
             self._record_run_token_usage(run_uuid, session_operation_lease, landscape_db=landscape_db, landscape_run_id=str(run_uuid))
-        except (SQLAlchemyError, OSError) as status_err:
+        except (SQLAlchemyError, OSError, SessionStoreWaitEnded, SessionOperationFenceLost) as status_err:
             # Narrow catch (canonical pattern, commits b8ba2214/127417cb):
-            # SQLAlchemyError family + OSError only. Programmer bugs in
+            # SQLAlchemyError family, OSError, and the two ends of a wait for
+            # the session store only. Programmer bugs in
             # update_run_status must propagate so they don't masquerade
             # as a transient status-update failure.
             return type(status_err).__name__
@@ -6412,12 +6719,29 @@ class ExecutionServiceImpl:
         *,
         session_operation_lease: SessionOperationLease,
     ) -> None:
+        """Record and show one progress event; while this process is ending it is dropped instead.
+
+        An ending process takes no more session work. That refusal says nothing
+        about the run, so it must not reach the engine, which would record the
+        run as failed: the rows go on to the engine's next coordination check,
+        and that decides whether the run is left or stopped by its user. The
+        same refusal from a process that is not ending is a failure as before.
+        """
         run_event = self._to_run_event(run_id, progress)
-        broadcast_result = self._persist_and_broadcast_run_event(
-            run_id,
-            run_event,
-            session_operation_lease=session_operation_lease,
-        )
+        try:
+            broadcast_result = self._persist_and_broadcast_run_event(
+                run_id,
+                run_event,
+                session_operation_lease=session_operation_lease,
+                waits_out_the_store=True,
+            )
+        except _DRAIN_RECORDING_REFUSALS as refusal:
+            # The process's own flag, not this run's place among the runs that
+            # are left: work is refused before ``shutdown`` names those.
+            if not self.execution_lease_release_registry.recovery.instance_draining.is_set():
+                raise
+            slog.info("run_progress_dropped_during_drain", run_id=run_id, refusal_class=type(refusal).__name__)
+            return
         if broadcast_result.dropped_count > 0:
             assert broadcast_result.drop_reason is not None, "BroadcastResult with drops must carry a drop_reason"
             self._telemetry.progress_broadcast_dropped_total.add(
@@ -6431,12 +6755,39 @@ class ExecutionServiceImpl:
         run_event: RunEvent,
         *,
         session_operation_lease: SessionOperationLease,
+        waits_out_the_store: bool = False,
     ) -> BroadcastResult:
-        session_operation_context = session_operation_lease.context
+        """Record one run event, then show it.
+
+        ``waits_out_the_store`` is for a progress event: a session store that
+        does not answer is asked again while the lease lasts, because the rows
+        go on whatever it says. A commit whose reply was lost can then leave the
+        same progress twice, each with its own sequence. A terminal event is
+        written once.
+        """
         # A live event must have durable replay identity before it is exposed.
         # Database/IO failures cannot turn an unrecorded event into success.
-        session_operation_lease.guard_external_effect()
-        record = self._call_async(
+        if waits_out_the_store:
+            session_operation_lease.guard_running_pipeline()
+            record = session_operation_lease.until_answered(
+                lambda: self._append_run_event(run_id, run_event, session_operation_lease=session_operation_lease)
+            )
+            session_operation_lease.guard_running_pipeline()
+        else:
+            session_operation_lease.guard_external_effect()
+            record = self._append_run_event(run_id, run_event, session_operation_lease=session_operation_lease)
+            session_operation_lease.guard_external_effect()
+        return self._broadcaster.broadcast(run_id, run_event.with_event_sequence(record.sequence))
+
+    def _append_run_event(
+        self,
+        run_id: str,
+        run_event: RunEvent,
+        *,
+        session_operation_lease: SessionOperationLease,
+    ) -> RunEventRecord:
+        session_operation_context = session_operation_lease.context
+        return self._call_async(
             self._session_service.append_run_event(
                 run_id=UUID(run_id),
                 timestamp=run_event.timestamp,
@@ -6445,9 +6796,6 @@ class ExecutionServiceImpl:
                 session_operation_context=session_operation_context,
             )
         )
-        run_event = run_event.with_event_sequence(record.sequence)
-        session_operation_lease.guard_external_effect()
-        return self._broadcaster.broadcast(run_id, run_event)
 
     # Exceptions that can escape finalize_run_output_blobs itself
     # (not per-blob errors, which are captured in the result).
@@ -6574,9 +6922,25 @@ class ExecutionServiceImpl:
             _raise_lifecycle_originals([], failures)
         except BaseException as original:
             obligation.record_completion_outcome(original)
+            self._take_left_to_recovery(obligation)
             raise
         else:
             obligation.record_completion_outcome(None)
+            left_run_id = self._take_left_to_recovery(obligation)
+            if left_run_id is not None and self._early_recovery_passes is not None and not obligation.given_up:
+                # On the event loop, with the session lease released: the pass
+                # can take the run at once. A lease that was given up is still
+                # held in the store; the periodic pass takes that run when it ends.
+                self._early_recovery_passes.request(left_run_id)
+
+    def _take_left_to_recovery(self, obligation: ExecutionAcquisitionObligation) -> str | None:
+        """The run this obligation's worker left to recovery, removed from the record; None when it left none."""
+        with self._shutdown_events_lock:
+            if obligation not in self._left_to_recovery:
+                return None
+            left_run_id = self._left_to_recovery[obligation]
+            del self._left_to_recovery[obligation]
+        return left_run_id
 
     async def _close_execution_authority(
         self,
@@ -6765,6 +7129,10 @@ class _RunStateProbeOutcome:
 
 type _RunPipelineOutcome = Literal["graceful_shutdown_handled"] | None
 _RUN_PIPELINE_GRACEFUL_SHUTDOWN_HANDLED: Literal["graceful_shutdown_handled"] = "graceful_shutdown_handled"
+
+
+class _WorkerStopping(Exception):
+    """A worker stops, and nobody asked its run to stop: it records nothing and lets go of the run."""
 
 
 class _RunRecoveryRequired(Exception):

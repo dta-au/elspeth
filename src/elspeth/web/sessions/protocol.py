@@ -11,6 +11,7 @@ CompositionStateData is the input DTO for saving new state versions.
 
 from __future__ import annotations
 
+import threading
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import InitVar, dataclass
 from datetime import UTC, datetime
@@ -1833,10 +1834,12 @@ class RunNotFoundError(Exception):
     """The requested run ID has no durable run row."""
 
 
+#: The way out of a damaged stored record, the same wherever a user meets one.
+_UNTIL_REPAIRED = "An administrator has to repair the record. Until then, start a new session to run a pipeline."
 #: What a user reads about a run whose stored record is damaged.
-DAMAGED_RUN_DETAIL = (
-    "This run's record is damaged, so ELSPETH cannot continue or finish the run. An administrator has to repair the record."
-)
+DAMAGED_RUN_DETAIL = f"This run's record is damaged, so ELSPETH cannot continue or finish the run. {_UNTIL_REPAIRED}"
+#: The same for a session whose own record is damaged, when nothing says which run it hits.
+DAMAGED_SESSION_DETAIL = f"This session's record is damaged. {_UNTIL_REPAIRED}"
 
 
 @dataclass(frozen=True, slots=True)
@@ -1862,6 +1865,13 @@ class DamagedRunRecordError(AuditIntegrityError):
         self.run_id = run_id
         self.error_type = error_type
         super().__init__(f"The stored record of run {run_id} is damaged ({error_type})")
+
+
+class UnnamedRunRowError(AuditIntegrityError):
+    """A stored run row whose own run or session id is malformed, so that it belongs to no run that could be set aside."""
+
+    def __init__(self) -> None:
+        super().__init__("A stored run row carries a malformed run or session id")
 
 
 class RunAlreadyActiveError(Exception):
@@ -3661,8 +3671,12 @@ class SessionServiceProtocol(Protocol):
         source: TokenUsageSource,
         run_id: UUID | None,
         entries: tuple[TokenUsageEntry, ...],
+        stopping: threading.Event | None = None,
     ) -> tuple[str, ...]:
-        """Charge auto-title (COMPOSE) or one page of a run's (EXECUTE) provider calls to the session owner's token ledger."""
+        """Charge auto-title (COMPOSE) or one page of a run's (EXECUTE) provider calls to the session owner's token ledger.
+
+        A server whose ``stopping`` signal is set does not wait for a store that gives no answer.
+        """
 
     async def begin_provider_attempt(
         self,
@@ -3712,8 +3726,8 @@ class SessionServiceProtocol(Protocol):
 
     async def get_run_execution_input(self, run_id: UUID) -> RunExecutionInput | None: ...
 
-    async def list_recoverable_run_records(self) -> tuple[RunRecord | DamagedRunRecordError, ...]:
-        """Return the runs recovery has to visit; a run whose own row cannot be read is the error that names it."""
+    async def list_recoverable_run_records(self) -> tuple[RunRecord | DamagedRunRecordError | UnnamedRunRowError, ...]:
+        """Return the runs recovery has to visit; a run whose own row cannot be read is the error that names it, or that says it has no name."""
         ...
 
     async def read_recoverable_run_record(self, run_id: UUID) -> RunRecord | None:

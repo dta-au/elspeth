@@ -1,16 +1,24 @@
 """Recovery settlement decisions use typed refusal causes, not stored reason guesses."""
 
+from dataclasses import replace
+
 import pytest
 
 from elspeth.contracts.checkpoint import ResumeRefusalCause
 from elspeth.contracts.enums import RunStatus
+from elspeth.contracts.errors import AuditIntegrityError, WriteLockHeldError
+from elspeth.contracts.payload_identity import PayloadLedgerError
+from elspeth.core.payload_ledger.files import MissingPayloadError
 from elspeth.web.coordination.contracts import RecoveryRequiredReason
 from elspeth.web.execution.envelope import EnvelopeRecoveryReason
 from elspeth.web.execution.recovery import RecoveryObservation, should_settle_mid_read
+from elspeth.web.execution.retained_inputs import RetainedInputStoreAway
 from elspeth.web.execution.settlement import (
     _RECOVERY_DECISIONS,
     BINDING_CHANGED,
+    BUILD_CHANGED_GENERATION,
     BUILD_CHANGED_IMPLEMENTATION,
+    CONTINUATIONS_USED_UP,
     ENDED_IN_AUDIT,
     ENGINE_CANNOT_CONTINUE,
     MID_READ,
@@ -20,10 +28,12 @@ from elspeth.web.execution.settlement import (
     RUNTIME_CHANGED,
     SECRET_CHANGED,
     SETTINGS_CHANGED,
+    RecoverySettlement,
     RecoverySettlementKind,
     RecoveryWait,
     select_recovery_settlement,
     stored_recovery_settlement,
+    waits_for_its_repair,
 )
 
 
@@ -117,8 +127,10 @@ _WAITS = {
     EnvelopeRecoveryReason.LITERAL_CREDENTIAL: RecoveryWait.NOT_MET_BY_RECOVERY,
     EnvelopeRecoveryReason.ENVIRONMENT_REFERENCE: RecoveryWait.NOT_MET_BY_RECOVERY,
     EnvelopeRecoveryReason.AUTOMATIC_RECOVERY_INELIGIBLE: RecoveryWait.NOT_MET_BY_RECOVERY,
+    ResumeRefusalCause.RUN_OWNED_BY_ADMITTING_SERVICE: RecoveryWait.NOT_MET_BY_RECOVERY,
     ResumeRefusalCause.NO_RECORDED_WORK: RecoveryWait.NOT_MET_BY_RECOVERY,
     ResumeRefusalCause.EXPORT_ALREADY_COMPLETED: RecoveryWait.NOT_MET_BY_RECOVERY,
+    ResumeRefusalCause.RUN_RECORD_DAMAGED: RecoveryWait.NOT_MET_BY_RECOVERY,
     ResumeRefusalCause.LEADER_LIVE: RecoveryWait.FOR_THE_RUNS_OWN_STATE,
     ResumeRefusalCause.RUN_NOT_FOUND: RecoveryWait.FOR_THE_RUNS_OWN_STATE,
     ResumeRefusalCause.RUN_TERMINAL: RecoveryWait.FOR_THE_RUNS_OWN_STATE,
@@ -152,19 +164,17 @@ def test_every_refusal_cause_has_an_ending_or_a_deliberate_wait() -> None:
 def test_the_endings_of_changed_settings_and_unusable_progress_say_what_happened_and_what_to_do() -> None:
     messages = {
         POLICY_CHANGED: "The plugins or rules of this server are not the ones that this run began with, and the run cannot "
-        "continue; run it again. What it has already written is kept.",
+        "continue; run it again.",
         BINDING_CHANGED: "The connections or credentials that are available to this run are not the same as when it began, "
-        "and the run cannot continue; run it again. What it has already written is kept.",
-        ENDED_IN_AUDIT: "This run was interrupted and then ended, and it cannot be continued here; run it again. What it has already "
-        "written is kept.",
+        "and the run cannot continue; run it again.",
+        ENDED_IN_AUDIT: "This run was interrupted and then ended, and it cannot be continued here; run it again.",
         SETTINGS_CHANGED: "The settings of this server that are recorded with a run are not the ones that this run began "
-        "with, and the run cannot continue; run it again. What it has already written is kept.",
+        "with, and the run cannot continue; run it again.",
         SECRET_CHANGED: "A secret that this run uses was changed while the run was in progress, and a run keeps to the "
-        "version it started with; run it again. What it has already written is kept.",
+        "version it started with; run it again.",
         RATE_LIMITS_CHANGED: "The rate limits for this run's external calls changed while it was in progress, and the run "
-        "cannot continue under other limits; run it again. What it has already written is kept.",
-        PROGRESS_UNUSABLE: "This run cannot continue from the progress that it saved before it was interrupted; run it "
-        "again. What it has already written is kept.",
+        "cannot continue under other limits; run it again.",
+        PROGRESS_UNUSABLE: "This run cannot continue from the progress that it saved before it was interrupted; run it again.",
     }
     for settlement, message in messages.items():
         assert settlement.message == message
@@ -199,6 +209,35 @@ def test_prepared_admission_restarts_but_executing_mid_read_settles() -> None:
     reading = RecoveryObservation(RunStatus.RUNNING, False, None, sources_complete=False, admission_prepared=False)
     assert not should_settle_mid_read(prepared)
     assert should_settle_mid_read(reading)
+
+
+@pytest.mark.parametrize(
+    "settlement",
+    [
+        MID_READ,
+        BUILD_CHANGED_IMPLEMENTATION,
+        BUILD_CHANGED_GENERATION,
+        RUNTIME_CHANGED,
+        ENGINE_CANNOT_CONTINUE,
+        CONTINUATIONS_USED_UP,
+        POLICY_CHANGED,
+        BINDING_CHANGED,
+        SECRET_CHANGED,
+        RATE_LIMITS_CHANGED,
+        SETTINGS_CHANGED,
+        PROGRESS_UNUSABLE,
+        ENDED_IN_AUDIT,
+    ],
+    ids=lambda settlement: f"{settlement.kind.value}-{settlement.reason.value}",
+)
+def test_every_text_that_asks_for_a_new_run_says_what_is_in_the_output(settlement: RecoverySettlement) -> None:
+    assert settlement.message.lower().endswith("run it again.")
+    written = settlement.told_with(rows_written=True)
+    assert written.message == (f"{settlement.message} Rows that were already written stay in the output, and a new run writes them again.")
+    assert replace(written, message=settlement.message) == settlement
+    unwritten = settlement.told_with(rows_written=False)
+    assert unwritten.message == f"{settlement.message} No rows were written to the output."
+    assert replace(unwritten, message=settlement.message) == settlement
 
 
 _BUILD_CHANGED_MESSAGE = "ELSPETH was updated while this run was in progress, and the run cannot continue on the new version; run it again."
@@ -244,3 +283,36 @@ def test_engine_refusal_causes_do_not_claim_an_update(cause: ResumeRefusalCause)
         "would now run; run it again."
     )
     assert selected.reason is RecoveryRequiredReason.COMPATIBILITY_MISMATCH
+
+
+def _all_below(error: type[Exception]) -> set[type[Exception]]:
+    return {error}.union(*(_all_below(below) for below in error.__subclasses__()))
+
+
+def _waits(error: type[Exception]) -> bool:
+    return waits_for_its_repair(error.__new__(error))
+
+
+def test_only_a_busy_an_unanswering_and_an_unusable_payload_store_wait_for_their_repair() -> None:
+    """Every other refusal of the ledger, content that is gone and a refusal added later use up the run's continuations."""
+    waits = {error.__name__ for error in _all_below(PayloadLedgerError) if _waits(error)}
+    assert waits == {
+        "PayloadBindingError",
+        "PayloadCommitUnknown",
+        "PayloadContentionError",
+        "PayloadDeadlineError",
+        "PayloadFrozenError",
+        "PayloadIdentityCorruptError",
+        "PayloadProvisioningError",
+        "PayloadRegistrationRace",
+        "PayloadRootPopulatedError",
+        "PayloadRootUnreadableError",
+        "PayloadUnavailableError",
+        "PayloadUnderRemovalError",
+    }
+    assert not _waits(MissingPayloadError)
+    others = (AuditIntegrityError, WriteLockHeldError, RetainedInputStoreAway)
+    assert all(_waits(error) for error in others)
+    # None of them by a wider class.
+    assert not any(_waits(wider) for error in others for wider in error.__mro__[1:-2] if wider not in others)
+    assert not any(_waits(error) for error in (OSError, ValueError, RuntimeError))

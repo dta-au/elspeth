@@ -64,7 +64,14 @@ class _Worker:
             return update(node_id, contract, member_token=member_token)
 
         data_flow.update_node_output_contract = recording
-        self.executor = TransformExecutor(factory.execution, _make_span_factory(), make_test_step_resolver(), data_flow=data_flow)
+        self.executor = TransformExecutor(
+            factory.execution,
+            _make_span_factory(),
+            make_test_step_resolver(),
+            data_flow=data_flow,
+            check_coordination_latch=None,
+            stop_cause=None,
+        )
 
     def row(self, index: int, field: str, value: Any, *, during: Callable[[], None] = lambda: None) -> None:
         """Run one row through the transform, which adds ``field``."""

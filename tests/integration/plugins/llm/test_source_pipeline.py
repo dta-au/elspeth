@@ -26,7 +26,7 @@ from elspeth.contracts.sink_effects import SinkEffectState
 from elspeth.contracts.types import AggregationName
 from elspeth.core.canonical import stable_hash
 from elspeth.core.checkpoint import CheckpointManager, RecoveryManager
-from elspeth.core.config import AggregationSettings, CheckpointSettings, SourceSettings, TriggerConfig
+from elspeth.core.config import AggregationSettings, CheckpointSettings, ElspethSettings, SourceSettings, TriggerConfig
 from elspeth.core.dag import ExecutionGraph
 from elspeth.core.landscape import LandscapeDB
 from elspeth.core.landscape.factory import RecorderFactory
@@ -806,3 +806,64 @@ def test_interrupted_llm_source_refuses_resume_before_exhaustion(
         )
         == persisted_ids_before_resume
     )
+
+
+class _LeaseLost(Exception):
+    """What a caller raises from its authority check once it no longer owns the run."""
+
+
+@pytest.mark.parametrize("cause", ["user", "lost authority"])
+def test_a_stop_in_the_wait_before_a_retry_is_the_users_only_with_the_callers_authority(
+    isolated_manager: PluginManager, tmp_path: Path, cause: str
+) -> None:
+    """A user's stop ends the run as interrupted; a caller that lost its authority leaves the run running."""
+    db, payload_store, _source, output_path, pipeline, graph = _build_pipeline(
+        manager=isolated_manager, provider="openrouter", tmp_path=tmp_path
+    )
+    stop = threading.Event()
+    authority_lost = threading.Event()
+
+    def stop_the_wait() -> None:
+        if cause == "lost authority":
+            authority_lost.set()
+        stop.set()
+
+    def busy(_request: httpx.Request) -> httpx.Response:
+        threading.Timer(0.2, stop_the_wait).start()
+        return httpx.Response(429, json={"error": {"message": "busy"}}, headers={"content-type": "application/json"})
+
+    def check_authority() -> None:
+        if authority_lost.is_set():
+            raise _LeaseLost
+
+    with respx.mock(assert_all_called=True) as router:
+        route = router.post("https://openrouter.ai/api/v1/chat/completions").mock(side_effect=busy)
+        with pytest.raises(_LeaseLost if cause == "lost authority" else GracefulShutdownError):
+            Orchestrator(db).run(
+                pipeline,
+                graph=graph,
+                payload_store=payload_store,
+                # The stop comes long before this wait is over.
+                settings=ElspethSettings.model_validate(
+                    {
+                        "sources": {"primary": {"plugin": "llm", "on_success": "output", "options": _provider_config("openrouter")}},
+                        "sinks": {"output": {"plugin": "json", "on_write_failure": "discard", "options": {}}},
+                        "retry": {"max_attempts": 3, "initial_delay_seconds": 60.0, "max_delay_seconds": 60.0},
+                    }
+                ),
+                shutdown_event=stop,
+                check_coordination_latch=check_authority,
+            )
+
+    assert route.call_count == 1
+    factory = RecorderFactory(db, payload_store=payload_store)
+    run_id = _single_run_id(factory)
+    run = factory.run_lifecycle.get_run(run_id)
+    assert run is not None
+    (lifecycle,) = factory.run_lifecycle.get_run_source_lifecycle_records(run_id).values()
+    assert run.status is (RunStatus.RUNNING if cause == "lost authority" else RunStatus.INTERRUPTED)
+    # The source was not read to its end, whoever stopped it.
+    assert lifecycle.lifecycle_state == "interrupted"
+    assert factory.run_coordination.seat_holder(run_id=run_id) is None
+    assert factory.query.get_rows(run_id) == []
+    assert not output_path.exists()

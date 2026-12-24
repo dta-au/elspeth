@@ -129,8 +129,11 @@ class NodeStateGuard:
     Opens a node state in ``__enter__`` and, if the caller has not explicitly
     completed it before an exception triggers ``__exit__``, auto-completes the
     state as FAILED with the exception details and the caller-supplied guarded
-    scope. A refusal of run authority, item ownership or deadline completion
-    leaves the attempt OPEN.
+    scope. The engine's own refusal of run authority, item ownership or deadline
+    completion leaves the attempt OPEN. A caller that lost its authority over
+    the run refuses with an error of its own class, and that is recorded as
+    FAILED like any other: the attempt did end. It decides nothing for the row,
+    whose work item a successor runs again as a new attempt.
 
     Usage::
 

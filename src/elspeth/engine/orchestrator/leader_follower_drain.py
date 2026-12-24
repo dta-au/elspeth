@@ -18,7 +18,7 @@ Every iteration runs lease maintenance, which takes a dead peer's rows back
 after its heartbeat ran out, and a hung peer's rows after the longest call that
 the transforms state (``engine/item_stall.py``).
 
-Per-iteration order: shutdown → latch → (drain) → reap → recheck → warn → sleep.
+Per-iteration order: latch → shutdown → (drain) → reap → recheck → warn → sleep.
 A productive drain iteration ``continue``s without sleeping.
 """
 
@@ -126,22 +126,25 @@ class LeaderFollowerDrain:
     def wait_for_peer_leases(self) -> None:
         """Wait until no peer holds an in-flight LEASED item.
 
-        Each iteration honours shutdown (SIGINT) and the coordination latch
-        (epoch deposition), and reaps a dead or hung peer's lease to READY.
+        Each iteration asks the caller's authority first (the coordination
+        latch), then reads the stop signal, and reaps a dead or hung peer's
+        lease to READY.
         The wait has no limit of its own, because a peer may work on a valid
         row for as long as its transforms state.
         """
         started = self._monotonic()
         next_warning = started + PEER_WAIT_WARNING_SECONDS
         while self._processor.has_peer_active_leases():
-            # SIGINT during the wait: surface the graceful-shutdown path
+            # Authority first. A caller that lost its authority raises the
+            # same signal as a stop, so the latch is asked before the
+            # signal is read: its error leaves the run RUNNING, and only a
+            # stop it lets through takes the graceful-shutdown path.
+            if self._check_coordination_latch is not None:
+                self._check_coordination_latch()
+            # A stop during the wait: surface the graceful-shutdown path
             # rather than spinning.
             if self._shutdown_event is not None and self._shutdown_event.is_set():
                 raise self._make_shutdown_error()
-            # Epoch deposition / seat loss: raise the correct abort instead of
-            # waiting for peers of a leadership we no longer hold.
-            if self._check_coordination_latch is not None:
-                self._check_coordination_latch()
             # Reap a dead peer's expired lease so it becomes READY within the
             # liveness window rather than blocking for the full lease TTL.
             self._processor.reap_expired_peer_leases()
@@ -219,10 +222,11 @@ class LeaderFollowerDrain:
         unheld_work_seconds = 3.0 * DEFAULT_RUN_LIVENESS_WINDOW_SECONDS
         drain_deadline = started + unheld_work_seconds
         while self._processor.has_peer_active_leases() or self._processor.has_scheduled_work():
-            if self._shutdown_event is not None and self._shutdown_event.is_set():
-                raise self._make_shutdown_error()
+            # Authority first, as in wait_for_peer_leases.
             if self._check_coordination_latch is not None:
                 self._check_coordination_latch()
+            if self._shutdown_event is not None and self._shutdown_event.is_set():
+                raise self._make_shutdown_error()
 
             if self._processor.has_scheduled_work() and drain_and_flush():
                 # Made progress this iteration; re-check immediately. The bound

@@ -66,7 +66,6 @@ from elspeth.plugins.transforms.llm.model_catalog import (
 )
 from elspeth.web.application_finalizers import ApplicationFinalizerOwner
 from elspeth.web.async_workers import (
-    WORKER_ADMISSION_REFUSED,
     AsyncWorkerAdmissionTimeoutError,
     configure_required_executor_recovery,
     required_generation_unavailable,
@@ -119,6 +118,7 @@ from elspeth.web.coordination.identity_authority import (
     local_identity_retirer,
 )
 from elspeth.web.coordination.library_authority import RepositoryLibraryAuthority
+from elspeth.web.coordination.lifecycle import store_refused
 from elspeth.web.coordination.membership_authority import (
     RepositoryWebInstanceMembershipAuthority,
     web_instance_identity_from_settings,
@@ -143,6 +143,7 @@ from elspeth.web.deployment_contract import resolve_deployment_state_mode
 from elspeth.web.deployment_profiles import deployment_startup_profile, read_platform_identity, resolve_instance_id
 from elspeth.web.execution.progress import ProgressBroadcaster
 from elspeth.web.execution.recovery import RunRecoveryCoordinator, is_retryable_recovery_failure
+from elspeth.web.execution.recovery_requests import EarlyRecoveryPasses
 from elspeth.web.execution.routes import create_execution_router
 from elspeth.web.execution.run_progress_reader import RepositoryRunProgressReader
 from elspeth.web.execution.runtime_preflight import RuntimePreflightCoordinator
@@ -190,6 +191,7 @@ from elspeth.web.secrets.service import ScopedSecretResolver, WebSecretService
 from elspeth.web.secrets.user_store import RepositoryUserSecretAuthority, UserSecretStore
 from elspeth.web.secrets.wiring_policy import runtime_secret_wiring_policy
 from elspeth.web.session_operation_handlers import register_session_operation_exception_handlers
+from elspeth.web.sessions.archive_quarantine import ArchiveQuarantineError
 from elspeth.web.sessions.audit_story_service import AuditStoryIntegrityError, AuditStoryNotRecordedError
 from elspeth.web.sessions.composer_async_worker import ComposerAsyncWorker
 from elspeth.web.sessions.composer_operation_errors import project_composer_operation_error
@@ -466,14 +468,60 @@ async def _reconcile_pending_landscape_runs(
     )
 
 
-_ORPHAN_CLEANUP_MAX_CONSECUTIVE_FAILURES = 5
-"""Consecutive transient-failure bound for the periodic orphan sweeper.
+_ORPHAN_CLEANUP_ESCALATE_AT_FAILURES = 5
+"""From which failed pass in a row the periodic task reports ``periodic_orphan_cleanup_escalating``.
 
-One or two ``OperationalError`` sweeps are DB contention and retry cleanly;
-this many in a row means the fault is standing, so the sweeper stops
-presuming transience and re-raises — terminating the task so the stored
-failure surfaces at lifespan shutdown instead of being absorbed every
-interval forever."""
+Not a limit: a store that gives no answer ends nobody, and the next pass is the
+retry. The event tells an alert that the store has been away for several passes.
+"""
+
+
+def _failed_pass_event(first: str, failures_in_a_row: int) -> str:
+    """The event for one more failed pass: its own name at first, the one an alert looks for from then on."""
+    return first if failures_in_a_row < _ORPHAN_CLEANUP_ESCALATE_AT_FAILURES else "periodic_orphan_cleanup_escalating"
+
+
+# How long after an early recovery pass a run it could not decide is looked at
+# once more. An engine seat whose holder vanished stays live for one liveness
+# window after its last heartbeat; 5 s covers the pass that finds it lapsed.
+_EARLY_PASS_RETRY_SECONDS = DEFAULT_RUN_LIVENESS_WINDOW_SECONDS + 5.0
+
+
+async def _early_recovery_passes_until(
+    due: float, coordinator: RunRecoveryCoordinator, early_passes: EarlyRecoveryPasses, *, session_engine: Engine
+) -> None:
+    """Make the recovery passes that are asked for, until the loop's clock reaches ``due``.
+
+    A run an early pass could not decide gets one more early pass, after
+    ``_EARLY_PASS_RETRY_SECONDS``, also when a periodic pass comes between;
+    after that it waits for the periodic pass. The pass at start-up is
+    followed by one more after the same time.
+    A failure the periodic task would retry is logged and left to that task,
+    and is not counted as one of its failed passes; any other failure ends the task as
+    it would in a periodic pass.
+    """
+    import structlog
+
+    slog = structlog.get_logger()
+    loop = asyncio.get_running_loop()
+    retry_at = early_passes.retry_at
+    while (now := loop.time()) < due:
+        wake = min([due, *retry_at.values()])
+        named = await early_passes.wait(max(0.0, wake - now))
+        retried = {run_id for run_id, at in retry_at.items() if at <= loop.time()}
+        if not named and not retried:
+            continue
+        for run_id in retried:
+            del retry_at[run_id]
+        try:
+            undecided = await coordinator.recover(early=True)
+        except Exception as failure:
+            if not is_retryable_recovery_failure(failure, session_engine):
+                raise
+            slog.warning("early_recovery_pass_failed", exc_class=type(failure).__name__)
+            undecided = named
+        for run_id in named & undecided:
+            retry_at[run_id] = loop.time() + _EARLY_PASS_RETRY_SECONDS
 
 
 async def _periodic_orphan_cleanup(
@@ -481,17 +529,20 @@ async def _periodic_orphan_cleanup(
     execution_service: ExecutionServiceImpl,
     telemetry: _SessionsTelemetry,
     *,
+    session_engine: Engine,
     interval_seconds: int,
     max_age_seconds: int,
     landscape_url: str | None = None,
     create_tables: bool = True,
     recovery_coordinator: RunRecoveryCoordinator | None = None,
+    early_passes: EarlyRecoveryPasses | None = None,
 ) -> None:
     """Periodically recover runs whose durable owners have expired.
 
     Production supplies the coordinator, which classifies Landscape truth
     before any terminal projection. Local worker exclusion avoids reclaiming
     a thread during its final unwind; durable fences decide replica ownership.
+    Between periodic passes it makes the passes ``early_passes`` asks for.
     """
     import structlog
 
@@ -499,26 +550,34 @@ async def _periodic_orphan_cleanup(
     consecutive_failures = 0
     archive_cleanup_failures = 0
     while True:
-        await asyncio.sleep(interval_seconds)
+        if recovery_coordinator is None or early_passes is None:
+            await asyncio.sleep(interval_seconds)
+        else:
+            await _early_recovery_passes_until(
+                asyncio.get_running_loop().time() + interval_seconds, recovery_coordinator, early_passes, session_engine=session_engine
+            )
         cancelled = 0
         live_run_ids: frozenset[str] = frozenset()
-        archive_cap_original: OSError | None = None
         try:
             try:
                 await session_service.reconcile_consumed_archives()
-            # A refused admission is an OSError, so this handler, not the outer one, takes it here.
-            except OSError as cleanup_exc:
-                archive_cleanup_failures += 1
-                if archive_cleanup_failures >= _ORPHAN_CLEANUP_MAX_CONSECUTIVE_FAILURES:
-                    archive_cap_original = cleanup_exc
+            # The folder could not be listed, no worker was free, or the session
+            # store refused the look at a leftover. The cleanup waits, however
+            # long that is, and the runs do not wait for it.
+            except Exception as cleanup_exc:
+                if not (isinstance(cleanup_exc, (OSError, ArchiveQuarantineError)) or store_refused(cleanup_exc, session_engine)):
                     raise
+                archive_cleanup_failures += 1
                 slog.error(
-                    "periodic_archive_cleanup_pending",
+                    _failed_pass_event("periodic_archive_cleanup_pending", archive_cleanup_failures),
                     exc_class=type(cleanup_exc).__name__,
-                    errno=cleanup_exc.errno,
+                    errno=cleanup_exc.errno if isinstance(cleanup_exc, OSError) else None,
                     consecutive_failures=archive_cleanup_failures,
+                    operator_action="restore the file store or the session database if this stays; each pass tries the cleanup again",
                 )
             else:
+                if archive_cleanup_failures:
+                    slog.info("periodic_archive_cleanup_resumed", failed_passes=archive_cleanup_failures)
                 archive_cleanup_failures = 0
             live_run_ids = execution_service.get_live_run_ids()
             if recovery_coordinator is not None:
@@ -541,19 +600,18 @@ async def _periodic_orphan_cleanup(
                     landscape_url,
                     create_tables=create_tables,
                 )
+            if consecutive_failures:
+                slog.info("periodic_orphan_cleanup_resumed", failed_passes=consecutive_failures)
             consecutive_failures = 0
-        except (OperationalError, WORKER_ADMISSION_REFUSED, ExceptionGroup) as cleanup_exc:
-            if cleanup_exc is archive_cap_original or not is_retryable_recovery_failure(cleanup_exc):
+        except Exception as cleanup_exc:
+            if not is_retryable_recovery_failure(cleanup_exc, session_engine):
                 raise
-            # OperationalError and refused shared-pool admissions are retried
-            # up to the same consecutive-failure bound. Other failures
-            # propagate, terminating the task so the fault surfaces at
-            # lifespan shutdown (the outer
-            # contextlib.suppress narrows to CancelledError only) —
+            # A session store that gave no answer and refused shared-pool
+            # admissions decide nothing and end nobody: the next pass is the
+            # retry, for as long as it takes. Other failures propagate,
+            # terminating the task so the fault surfaces at lifespan shutdown
+            # (the outer contextlib.suppress narrows to CancelledError only) —
             # retrying those every interval can never fix them.
-            # The retry itself is bounded: past the consecutive-failure
-            # bound contention is no longer presumed transient and the
-            # exception re-raises through the same task-death route.
             #
             # exc_info deliberately omitted: SQLAlchemyError __cause__
             # chains routinely carry the DB connection URL, schema
@@ -563,15 +621,8 @@ async def _periodic_orphan_cleanup(
             # exc_class only; operators reading logs get enough
             # correlation to triage without the traceback text.
             consecutive_failures += 1
-            if consecutive_failures >= _ORPHAN_CLEANUP_MAX_CONSECUTIVE_FAILURES:
-                slog.error(
-                    "periodic_orphan_cleanup_escalating",
-                    exc_class=type(cleanup_exc).__name__,
-                    consecutive_failures=consecutive_failures,
-                )
-                raise
             slog.error(
-                "periodic_orphan_cleanup_failed",
+                _failed_pass_event("periodic_orphan_cleanup_failed", consecutive_failures),
                 exc_class=type(cleanup_exc).__name__,
                 consecutive_failures=consecutive_failures,
             )
@@ -1228,8 +1279,21 @@ async def _service_lifespan(app: FastAPI) -> AsyncIterator[None]:
             landscape_url=landscape_url,
             create_tables=create_landscape_tables,
             landscape_passphrase=settings.landscape_passphrase,
+            # The audit database this process holds open for its lifetime:
+            # its engine names the driver for judging a failed observation.
+            audit_engine=share_grants.db.engine,
+            session_engine=app.state.session_engine,
+        )
+        early_passes = EarlyRecoveryPasses()
+        execution_service.connect_run_recovery(
+            early_passes=early_passes,
+            takeover_got_no_answer=recovery_coordinator.takeover_got_no_answer,
+            audit_engine=share_grants.db.engine,
         )
         await recovery_coordinator.recover()
+        # That pass does not see the runs of a server that vanished shortly
+        # before: until one liveness window has passed, it counts as alive.
+        early_passes.retry_at[None] = asyncio.get_running_loop().time() + _EARLY_PASS_RETRY_SECONDS
         await app.state.composer_async_worker.reap_once()
 
         # Recover expired owners throughout process uptime, with the same
@@ -1239,16 +1303,23 @@ async def _service_lifespan(app: FastAPI) -> AsyncIterator[None]:
                 session_service,
                 execution_service,
                 app.state.sessions_telemetry,
+                session_engine=app.state.session_engine,
                 interval_seconds=settings.orphan_run_check_interval_seconds,
                 max_age_seconds=settings.orphan_run_max_age_seconds,
                 landscape_url=landscape_url,
                 create_tables=create_landscape_tables,
                 recovery_coordinator=recovery_coordinator,
+                early_passes=early_passes,
             )
         )
 
         def _recover_process_on_orphan_failure(completed: asyncio.Task[None]) -> None:
-            if not completed.cancelled() and completed.exception() is not None:
+            if completed.cancelled():
+                if app.state.instance_draining.is_set():
+                    return
+                # Nobody asked for this end, and without this task no run is recovered any more.
+                slog.error("recovery_task_cancelled", operator_action="none; the server stops and has to be started again")
+            if completed.cancelled() or completed.exception() is not None:
                 app.state.execution_lease_release_registry.seal()
                 app.state.instance_draining.set()
                 app.state.process_recovery.request_shutdown()
@@ -1287,6 +1358,9 @@ async def _service_lifespan(app: FastAPI) -> AsyncIterator[None]:
                 app.state.process_recovery.begin_shutdown()
             except BaseException as failure:
                 shutdown_failures.append(failure)
+        # Session work is refused from here on, so the live runs are told before anything is waited for.
+        if execution_service is not None:
+            execution_service.stop_live_runs()
         await observe_shutdown(app.state.web_instance_membership.begin_drain)
         if orphan_task is not None:
             shutdown_failures.extend(await _join_cancelled_orphan_task(orphan_task))

@@ -19,16 +19,18 @@ or moved file is a fact, not an error.
 from __future__ import annotations
 
 import hashlib
+from collections.abc import Sequence
 from pathlib import Path
+from typing import Any
 from urllib.parse import unquote
 
-from sqlalchemy import select
+from sqlalchemy import Row, and_, select
 
 from elspeth.contracts.database_url import database_url_location
 from elspeth.contracts.results import require_recorded_database_location
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.export_mappers import artifact_producer_kind, validate_artifact_publication_projection
-from elspeth.core.landscape.schema import artifacts_table
+from elspeth.core.landscape.schema import artifacts_table, sink_effects_table
 from elspeth.web.config import WebSettings
 from elspeth.web.execution.discard_summary import _sqlite_database_file_missing
 from elspeth.web.execution.schemas import RunOutputArtifact, RunOutputArtifactStorageKind, RunOutputsResponse
@@ -176,6 +178,24 @@ def hash_and_size_of_file(path: Path) -> tuple[str, int]:
     return digest.hexdigest(), size
 
 
+def _written_again_since(rows: Sequence[Row[Any]]) -> frozenset[str]:
+    """The artifacts whose file has other content by now, because the run wrote that file again.
+
+    Which write came last is the order of the output's own stream of writes.
+    Artifacts without such an order between them are not judged here; the
+    content endpoint compares each with the file.
+    """
+    writes: dict[tuple[str, Path], list[Row[Any]]] = {}
+    for row in rows:
+        path = path_or_uri_to_filesystem_path(row.path_or_uri)
+        if path is not None and row.stream_id is not None:
+            writes.setdefault((row.stream_id, path.resolve()), []).append(row)
+    last = {of_one_file: max(written, key=lambda row: row.stream_sequence) for of_one_file, written in writes.items()}
+    return frozenset(
+        row.artifact_id for of_one_file, written in writes.items() for row in written if row.content_hash != last[of_one_file].content_hash
+    )
+
+
 def load_run_outputs_from_db(
     db: LandscapeDB,
     *,
@@ -207,13 +227,26 @@ def load_run_outputs_from_db(
             artifacts_table.c.publication_performed,
             artifacts_table.c.publication_evidence_kind,
             artifacts_table.c.created_at,
+            sink_effects_table.c.stream_id,
+            sink_effects_table.c.stream_sequence,
+        )
+        .select_from(
+            artifacts_table.outerjoin(
+                sink_effects_table,
+                and_(
+                    sink_effects_table.c.effect_id == artifacts_table.c.sink_effect_id,
+                    sink_effects_table.c.run_id == artifacts_table.c.run_id,
+                ),
+            )
         )
         .where(artifacts_table.c.run_id == landscape_run_id)
         .order_by(artifacts_table.c.created_at.asc(), artifacts_table.c.artifact_id.asc())
     )
     artifacts: list[RunOutputArtifact] = []
     with db.read_only_connection() as conn:
-        for row in conn.execute(stmt):
+        rows = conn.execute(stmt).all()
+        written_again = _written_again_since(rows)
+        for row in rows:
             producer_kind = artifact_producer_kind(
                 produced_by_state_id=row.produced_by_state_id,
                 sink_effect_id=row.sink_effect_id,
@@ -228,6 +261,7 @@ def load_run_outputs_from_db(
             exists_now = any(fs_path.exists() for fs_path in fs_paths) if fs_paths is not None else False
             downloadable = (
                 row.artifact_type == "file"
+                and row.artifact_id not in written_again
                 and exists_now
                 and data_dir is not None
                 and fs_paths is not None

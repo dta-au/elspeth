@@ -45,7 +45,8 @@ from tests.fixtures.process_watchdog import OwnedTestProcessWatchdog
 USERNAME = "damaged-record-owner"
 PASSWORD = "damaged record test password"
 DAMAGED_RUN_DETAIL = (
-    "This run's record is damaged, so ELSPETH cannot continue or finish the run. An administrator has to repair the record."
+    "This run's record is damaged, so ELSPETH cannot continue or finish the run. An administrator has to repair the record. "
+    "Until then, start a new session to run a pipeline."
 )
 _BOUND_SECONDS = 60.0
 
@@ -59,6 +60,7 @@ type DamageKind = Literal[
     "session_row",
     "fence_missing",
     "fence_expiry",
+    "fence_undecodable",
     "permit_missing",
     "permit_hash",
     "permit_decision",
@@ -68,7 +70,8 @@ type DamageKind = Literal[
 # once the record is repaired, and the error its reader raises. A leadership
 # event is read only for a run that was interrupted while it read its source.
 # ``session_row`` is the run's row in the session store and the ``fence`` kinds are its
-# session's fence there, the others are Landscape's. PostgreSQL cannot hold ``fence_expiry``.
+# session's fence there, the others are Landscape's. PostgreSQL cannot hold ``fence_expiry``
+# and ``fence_undecodable``, a text that is not UTF-8.
 # The ``permit`` kinds damage the start permit of a run that Landscape never heard of, one kind
 # for each way in which recovery comes to decide on that permit (``ADMITTED_AS``).
 ENDED_AS: Mapping[DamageKind, EndedAs] = {
@@ -78,6 +81,7 @@ ENDED_AS: Mapping[DamageKind, EndedAs] = {
     "session_row": "completed",
     "fence_missing": "completed",
     "fence_expiry": "completed",
+    "fence_undecodable": "completed",
 }
 ADMITTED_AS: Mapping[DamageKind, AdmittedAs] = {
     "permit_missing": "not_started",
@@ -91,6 +95,7 @@ STATUS_AFTER_REPAIR: Mapping[DamageKind, str] = {
     "session_row": "completed",
     "fence_missing": "completed",
     "fence_expiry": "completed",
+    "fence_undecodable": "completed",
     "permit_missing": "completed",
     "permit_hash": "cancelled",
     "permit_decision": "failed",
@@ -102,6 +107,7 @@ DAMAGE_ERROR_TYPE: Mapping[DamageKind, str] = {
     "session_row": "AuditIntegrityError",
     "fence_missing": "AuditIntegrityError",
     "fence_expiry": "ValueError",
+    "fence_undecodable": "OperationalError",
     "permit_missing": "AuditIntegrityError",
     "permit_hash": "AuditIntegrityError",
     "permit_decision": "ValidationError",
@@ -164,12 +170,12 @@ def observed_recovery_passes() -> Iterator[RecoveryPasses]:
     real_recover = RunRecoveryCoordinator.recover
     real_periodic = app_module._periodic_orphan_cleanup
 
-    async def recover(coordinator: RunRecoveryCoordinator) -> None:
+    async def recover(coordinator: RunRecoveryCoordinator, *, early: bool = False) -> frozenset[str]:
         if passes.coordinator is not None:
             await passes.wait_until_allowed()
         passes.coordinator = coordinator
         try:
-            await real_recover(coordinator)
+            return await real_recover(coordinator, early=early)
         finally:
             passes.finished += 1
 
@@ -320,8 +326,8 @@ async def seed_run(app: Any, stack: Any, owner_id: str, kind: DamageKind) -> See
     return await seed_ended_run(app, owner_id, ENDED_AS[kind])
 
 
-def _damage_fence_expiry(settings: WebSettings, run_id: str) -> Callable[[], None]:
-    """Write an expiry that is not a time to the fence of the run's session; the returned call restores the stored text."""
+def _damage_fence_expiry(settings: WebSettings, run_id: str, value: str) -> Callable[[], None]:
+    """Write ``value``, SQL that is no time, as the expiry of the fence of the run's session; the returned call restores the stored text."""
     engine = create_engine(settings.get_session_db_url())
     try:
         with engine.begin() as connection:
@@ -330,7 +336,7 @@ def _damage_fence_expiry(settings: WebSettings, run_id: str) -> Callable[[], Non
                 "SELECT lease_expires_at FROM session_operation_fences WHERE session_id = ?", (session_id,)
             ).scalar_one()
             connection.exec_driver_sql(
-                "UPDATE session_operation_fences SET lease_expires_at = 'no time' WHERE session_id = ?", (session_id,)
+                f"UPDATE session_operation_fences SET lease_expires_at = {value} WHERE session_id = ?", (session_id,)
             )
     finally:
         engine.dispose()
@@ -374,7 +380,9 @@ def damage_record(settings: WebSettings, run_id: str, kind: DamageKind) -> Calla
     runs, events = landscape_runs_table, run_coordination_events_table
     permits, fences = run_start_permits_table, session_operation_fences_table
     if kind == "fence_expiry":
-        return _damage_fence_expiry(settings, run_id)
+        return _damage_fence_expiry(settings, run_id, "'no time'")
+    if kind == "fence_undecodable":
+        return _damage_fence_expiry(settings, run_id, "CAST(x'ff' AS TEXT)")
     if kind == "fence_missing":
         session_id = select(session_runs_table.c.session_id).where(session_runs_table.c.id == run_id).scalar_subquery()
         return _remove_row(settings.get_session_db_url(), fences, fences.c.session_id == session_id)

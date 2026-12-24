@@ -765,6 +765,29 @@ class SchedulerReadModel:
             ).scalar_one()
         return int(result)
 
+    def count_work_awaiting_resume(self, *, run_id: str) -> tuple[int, int]:
+        """Count what a resume still has work for, as (work items, rows).
+
+        That is the run's non-terminal work and its FAILED work that decided
+        nothing (``undecided_failed_work_clause``): a claim that ended on an
+        exception, or one handed back because the run's host stopped. Resume
+        returns the latter to READY before it drives the run on.
+        """
+        active_statuses = (
+            TokenWorkStatus.READY.value,
+            TokenWorkStatus.LEASED.value,
+            TokenWorkStatus.BLOCKED.value,
+            TokenWorkStatus.PENDING_SINK.value,
+        )
+        with _maybe_serialize_shared_connection(self._engine), self._engine.connect() as conn:
+            items, rows = conn.execute(
+                select(func.count(), func.count(token_work_items_table.c.row_id.distinct()))
+                .select_from(token_work_items_table)
+                .where(token_work_items_table.c.run_id == run_id)
+                .where(or_(token_work_items_table.c.status.in_(active_statuses), undecided_failed_work_clause()))
+            ).one()
+        return int(items), int(rows)
+
     def remaining_work(self, *, run_id: str, caller_owner: str) -> RemainingWork:
         """Measure the work left in the journal, for a drain that checks its own progress.
 

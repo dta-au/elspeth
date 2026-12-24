@@ -38,6 +38,13 @@ or an image.
   path if each uses `append_or_create` or `auto_increment`; appending needs one
   format. The audit export always needs its own path. The message names the
   outputs, the path and the choices.
+- **End a running web run before you take it over from the command line.** A
+  web server now continues a run that a web server started, for as long as the
+  run is recorded as `running`. `elspeth resume <run_id> --execute` refuses it
+  with the reason `run_owned_by_admitting_service` and writes nothing. To take
+  the run over, first end it with `elspeth abandon <run_id> --execute`. A web
+  run that has failed or is interrupted can be resumed from the command line
+  as before. Change scripts that resume a web run after its server was killed.
 - **Check the settings of the Landscape PostgreSQL server.** A run now
   starts only if the server stores each commit durably. PostgreSQL needs
   `fsync` and `full_page_writes` on, any `synchronous_commit` level except
@@ -643,6 +650,15 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
   several hosts mount. Preflight staging, operation-scoped writes and the
   adoption of a payload that another process registered keep the two-step
   registration.
+- Ctrl-C and a termination signal pause a run on the command line and fail no
+  row. `elspeth run` and `elspeth resume` end in order with exit code 3 and
+  the status `interrupted`, as before. The row that was in work used to fail
+  as cancelled; it is now kept undecided, and `elspeth resume` runs it through
+  its steps again, so a step that had already finished for that row is called
+  once more. The report counts these rows as `Rows in work, waiting for
+  resume` and prints the resume command. A second signal still ends the
+  process at once. A follower started with `elspeth join` leaves its row to
+  the run, as before. A cancel in the Web interface stays final.
 - LLM transforms record rejected attempts by call ID and reason on recovery
   and failure. Empty or malformed replies and invalid structured output can
   be retried. A length stop is retryable only for declared structured output.
@@ -709,6 +725,13 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
 - A Dataverse output refuses only the row that cannot be sent, with a recorded reason, and the row follows the output's
   `on_write_failure`: a row whose alternate key is missing, empty or not text, a row without a mapped field, a row with
   an invalid lookup value, and each later row of one write with the same alternate key. The first row with a key is sent.
+- **A web run continues after its server was stopped.** The next server of the same build continues it, and until then the run's page
+  says that it is running. Finished rows are written to the output before the server ends, unless many are waiting: then the next server
+  writes them. A run that was still reading an input that was not kept is ended; its page says why and asks its user to run it again.
+  When the server is updated, a run that was in progress cannot continue. If many of its finished rows were still waiting, they are not
+  in its output, and a new run does all of its work again. Let long runs end before you update the server.
+- A web run that its server stopped and that cannot continue says what its output holds: rows that were already written stay there and a
+  new run writes them again, or no rows were written.
 
 ### Removed
 
@@ -772,10 +795,55 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
   other runs are recovered, and the log names the run and the error once
   (`run_recovery_candidate_failed`). A run whose payload folder is away waits
   for the folder, and a cancel that its user asked for takes effect then.
+- A web run is continued when the audit database gives no answer for a while, and
+  no longer ends as failed. It stays running, also on its page, until the server
+  continues it; at most the rows in work are processed again. This holds once its
+  whole input is recorded. A run that still reads its input ends as failed, as
+  before. A cancel that its user asked for meanwhile takes effect. After a second
+  outage within the same recovery interval (300 s by default) the run waits for
+  the next periodic pass. A run whose engine seat was taken 20 times without any
+  row getting further is still ended, also when each of them ended in an outage.
+- A web server goes on when it loses the session lease of a run that it is
+  recovering, and recovers that run in a later pass. Before, the server could
+  stop. If its recovery task ever ends by itself, the server now logs
+  `recovery_task_cancelled` and stops; before, it went on without recovery.
+- A file store that does not answer no longer stops recovery or the server
+  while it runs. A run whose kept input or output cannot be read at the moment
+  waits and continues when the store answers. Other runs go on, and the log
+  shows once when a wait begins and once when it ends. With its whole data
+  folder away, a server still does not start.
+- A web server waits for a session database whose file cannot be read or opened
+  for a moment, as it waits for a busy one. A row of one run that cannot be read
+  sets only that run aside. A run row without a valid id is counted in the log
+  (`run_recovery_rows_without_an_id`) and holds up no other run.
+- A web server no longer stops because the session database or the shared folder
+  gives no answer for several recovery passes. It logs each failed pass with the
+  count, from the fifth on as `periodic_orphan_cleanup_escalating`, and goes on
+  when the store is back. A session database that refuses writes, as with a full
+  disk, does not stop a running server either: runs that wait for recovery stay
+  as they are until it takes writes again, and the log says so once
+  (`run_recovery_list_refused`). A server that starts while such runs wait still
+  needs a database that takes writes.
+- A web server on PostgreSQL no longer stops when the connection to the session
+  database ends while it looks for Composer work. It waits and looks again.
+- Files that a deleted session left behind hold up nothing else. When one such
+  leftover is damaged or cannot be removed, the server starts and runs, cleans up
+  after the other sessions and logs that one (`session_archive_leftover_kept`).
+  Before, it stopped, and did not start again. Other sessions can be deleted too.
+  An entry of that folder that this release does not know is left alone.
+- Files of an interrupted upload that do not fit their stored record are left as
+  they are, and logged with their session (`session_upload_leftover_kept`). The
+  server starts and serves every other session. Before, it did not start.
 - An interrupted run whose recorded release or latest checkpoint fails its
   checks is now reported once as a damaged run (`run_recovery_record_damaged`).
   Only its own session waits, and the run continues by itself when the record is
   repaired. Before, every recovery pass tried it again and failed.
+- `elspeth abandon` ends a run whose recorded release or latest checkpoint is
+  damaged, so that its session can start a new run. When the run's own row is
+  damaged, it refuses and names the reason.
+- A session that waits for a damaged run says so when a new run or its deletion
+  is refused, and points to a new session. A request to stop such a run is
+  answered in the same words; it is kept, and takes effect after the repair.
 - An interrupted run that could not be resumed because its payload folder was
   away is resumed also when the folder is back before the failure is recorded.
   Before, such a run could end as failed.
@@ -906,8 +974,6 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
 - YAML export accepts an imported pipeline whose credential option is exactly
   `${NAME}`, where `NAME` is one of your secrets and may be used there. The
   exported file keeps `${NAME}`.
-- A damaged leftover of one session on disk is reported and kept for repair by hand;
-  the server starts, and the cleanup of all other sessions goes on.
 - A blob preview, a source inspection and the start of a run return or use a stored
   file only after its whole content matches the recorded hash, as a download does.
 - One stored Composer operation whose text is not valid UTF-8 no longer stops
@@ -1217,10 +1283,11 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
   refused are recorded, the resumed run records the hash of each reason instead
   of its text. This also holds when the output had not written anything yet.
 - A Web run that waits shows as "running", and its page does not say why. It
-  waits when a credential, a key or its stored files are missing, when its
-  user's account is inactive, or when a write to another system may or may not
-  have happened. The server log names the run. `run_recovery_deferred` gives the
-  `cause` of a run that the server tries again by itself.
+  waits when the audit database or the file store gives no answer, when a
+  credential, a key or its stored files are missing, when its user's account is
+  inactive, or when a write to another system may or may not have happened. The
+  server log names the run. `run_recovery_deferred` gives the `cause` of a run
+  that the server tries again by itself.
   `run_pipeline_recovery_required` names a run that stays until its user cancels
   it; the reason is in the column `recovery_required_reason` of the table `runs`
   in the session database. An inactive account can leave no log line, so check

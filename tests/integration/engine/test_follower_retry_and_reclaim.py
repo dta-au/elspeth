@@ -289,6 +289,8 @@ class _Run:
             telemetry=None,
             mode=ProcessorMode.LEADER,
             coordination_token=self.leader,
+            check_coordination_latch=None,
+            stop_cause=None,
         )
         ctx = PluginContext(
             run_id=self.run_id,
@@ -1305,4 +1307,6 @@ def test_a_leader_processor_refuses_a_follower_retry_config(tmp_path: Path) -> N
             mode=ProcessorMode.LEADER,
             coordination_token=run.leader,
             follower_retry_config=RuntimeRetryConfig.from_settings(_run_settings().retry),
+            check_coordination_latch=None,
+            stop_cause=None,
         )

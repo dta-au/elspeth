@@ -29,7 +29,14 @@ from tests.unit.plugins.llm.test_transform import _make_config, _make_row, _make
 @pytest.mark.parametrize("stage", ["admission", "provider", "shutdown"])
 def test_waiter_rechecks_an_in_progress_worker_acquire(pool_size: int, stage: str) -> None:
     factory = _make_factory()
-    executor = TransformExecutor(factory.execution, _make_span_factory(), make_test_step_resolver(), data_flow=factory.data_flow)
+    executor = TransformExecutor(
+        factory.execution,
+        _make_span_factory(),
+        make_test_step_resolver(),
+        data_flow=factory.data_flow,
+        check_coordination_latch=None,
+        stop_cause=None,
+    )
     config = _make_config(queries={"target": {"input_fields": {"text": "text"}}}, pool_size=pool_size)
     transform, provider = _make_transform_with_mock_provider(config)
     transform.node_id = "llm"
@@ -180,7 +187,14 @@ def test_a_claim_lost_during_the_limiter_wait_leaves_no_waiter() -> None:
 def test_only_the_row_that_lost_its_claim_ends_its_limiter_wait() -> None:
     """Two rows of one transform wait. One claim is lost, and the other row still gets its turn."""
     factory = _make_factory()
-    executor = TransformExecutor(factory.execution, _make_span_factory(), make_test_step_resolver(), data_flow=factory.data_flow)
+    executor = TransformExecutor(
+        factory.execution,
+        _make_span_factory(),
+        make_test_step_resolver(),
+        data_flow=factory.data_flow,
+        check_coordination_latch=None,
+        stop_cause=None,
+    )
     # One query for each row. The queries of several rows share a pool that takes one row after the other.
     transform, provider = _make_transform_with_mock_provider(_make_config(pool_size=2))
     transform.node_id = "llm"

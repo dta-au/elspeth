@@ -9,10 +9,11 @@ transaction, which also kept the lease from being renewed.
 from __future__ import annotations
 
 import asyncio
+import threading
 from collections.abc import AsyncIterator, Callable, Coroutine
 from contextlib import asynccontextmanager, suppress
 from copy import copy
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -32,11 +33,12 @@ from elspeth.web.blobs.service import BlobServiceImpl
 from elspeth.web.coordination import quota_authority
 from elspeth.web.coordination import repository as repository_module
 from elspeth.web.coordination.contracts import FenceLossReason, SessionOperationFenceLost
-from elspeth.web.coordination.lifecycle import SessionOperationLease
+from elspeth.web.coordination.lifecycle import ExecutionLeaseReleaseRegistry, SessionOperationLease
 from elspeth.web.coordination.quota_authority import TokenUsageEntry
 from elspeth.web.coordination.sqlite_authority import SQLiteLocalSessionOperationAuthority
 from elspeth.web.execution.recovery import RecoveryObservation, RunRecoveryCoordinator
 from elspeth.web.execution.service import ExecutionServiceImpl
+from elspeth.web.process_recovery import ProcessRecovery
 from elspeth.web.sessions import service as sessions_module
 from elspeth.web.sessions.engine import create_session_engine
 from elspeth.web.sessions.models import quota_provider_attempts_table, session_operation_fences_table, token_usage_ledger_table
@@ -53,13 +55,17 @@ STARTED = datetime(2026, 12, 1, 12, tzinfo=UTC)
 
 @dataclass
 class _PipelineThreadBridge:
-    """The two members of the execution service that the usage check of a pipeline thread uses."""
+    """The members of the execution service that the usage check of a pipeline thread uses."""
 
     _session_service: SessionServiceImpl
     loop: asyncio.AbstractEventLoop
+    execution_lease_release_registry: ExecutionLeaseReleaseRegistry
 
     def _call_async(self, coro: Coroutine[Any, Any, Any]) -> Any:
         return asyncio.run_coroutine_threadsafe(coro, self.loop).result()
+
+    _charge_usage_page = ExecutionServiceImpl._charge_usage_page
+    _send_usage_page = ExecutionServiceImpl._send_usage_page
 
 
 @dataclass
@@ -69,6 +75,11 @@ class _Run:
     lease: SessionOperationLease
     run_id: UUID
     blob_root: Path
+    stopping: threading.Event = field(default_factory=threading.Event)
+
+    def _registry(self) -> Mock:
+        """The registry of a server whose stop signal is ``stopping``."""
+        return Mock(spec=ExecutionLeaseReleaseRegistry, recovery=Mock(spec=ProcessRecovery, instance_draining=self.stopping))
 
     def _entry(self, call_id: str, number: int) -> TokenUsageEntry:
         return TokenUsageEntry(
@@ -96,7 +107,7 @@ class _Run:
 
     async def bring_up_to_date(self, driver: str, entries: tuple[TokenUsageEntry, ...]) -> None:
         if driver == "pipeline thread":
-            bridge = _PipelineThreadBridge(self.sessions, asyncio.get_running_loop())
+            bridge = _PipelineThreadBridge(self.sessions, asyncio.get_running_loop(), self._registry())
             with patch("elspeth.web.execution.service._run_token_usage_entries", return_value=entries):
                 await run_sync_in_worker(
                     ExecutionServiceImpl._record_run_token_usage,
@@ -109,7 +120,7 @@ class _Run:
             return
         coordinator = RunRecoveryCoordinator(
             self.sessions,
-            Mock(spec=ExecutionServiceImpl),
+            Mock(spec=ExecutionServiceImpl, execution_lease_release_registry=self._registry()),
             BlobServiceImpl(self.engine, self.blob_root),
             landscape_url="sqlite://",
             create_tables=False,
@@ -475,18 +486,83 @@ async def test_a_passing_database_error_in_a_page_renewal_does_not_end_the_check
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("seconds", "tried"), [(0.0, 5), (16.0, 2)])
+@pytest.mark.parametrize(("seconds", "tried"), [(7.0, 5), (16.0, 2)])
 async def test_a_page_renewal_that_keeps_failing_ends_the_check(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, driver: str, seconds: float, tried: int
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, seconds: float, tried: int
 ) -> None:
-    """Five errors in a row are the limit, and no attempt starts when the 30 s lease can no longer hold."""
+    """No attempt starts when the 30 s lease can no longer hold."""
     async with _open_run(tmp_path) as run:
         entries = await run_sync_in_worker(run.calls, 150, settled=False)
         attempts = _fail_renewals(run, monkeypatch, failing=100, seconds=seconds)
         with pytest.raises(OperationalError, match="database is locked"):
-            await run.bring_up_to_date(driver, entries)
+            await run.bring_up_to_date("recovery", entries)
         assert len(attempts) == tried
         assert len(run.charged()) == 100
+
+
+@pytest.mark.asyncio
+async def test_a_pipeline_thread_asks_again_for_a_page_and_charges_it_once(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The renewal gives the first page up after five errors; the run still holds its lease, so the page is sent again."""
+    async with _open_run(tmp_path) as run:
+        entries = await run_sync_in_worker(run.calls, 150, settled=False)
+        attempts = _fail_renewals(run, monkeypatch, failing=7, seconds=7.0)
+        await run.bring_up_to_date("pipeline thread", entries)
+        assert len(attempts) == 9  # Five errors, then two and a success for the same page, one success for the second.
+        assert run.charged() == list(range(150))
+        assert run.pending() == 0
+
+
+@pytest.mark.asyncio
+async def test_a_pipeline_thread_asks_again_which_calls_are_not_settled(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    async with _open_run(tmp_path) as run:
+        entries = await run_sync_in_worker(run.calls, 3, settled=False)
+        real_read = run.sessions.unsettled_run_token_usage
+        asked: list[int] = []
+
+        async def read(**kwargs):
+            asked.append(len(kwargs["entries"]))
+            if len(asked) == 1:
+                raise OperationalError("SELECT", {}, Exception("database is locked"))
+            return await real_read(**kwargs)
+
+        monkeypatch.setattr(run.sessions, "unsettled_run_token_usage", read)
+        await run.bring_up_to_date("pipeline thread", entries)
+        assert asked == [3, 3]
+        assert run.charged() == [0, 1, 2]
+
+
+@pytest.mark.asyncio
+async def test_a_stopping_server_does_not_wait_for_a_page_renewal(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The stop comes in the first pause: one more try, and what is charged stays charged. The next server charges the rest."""
+    async with _open_run(tmp_path) as run:
+        entries = await run_sync_in_worker(run.calls, 150, settled=False)
+        attempts = _fail_renewals(run, monkeypatch, failing=100, seconds=0.1)
+        monkeypatch.setattr(sessions_module, "sleep", lambda _seconds: run.stopping.set())
+        with pytest.raises(OperationalError, match="database is locked"):
+            await run.bring_up_to_date("recovery", entries)
+        assert len(attempts) == 2
+        assert (len(run.charged()), run.pending()) == (100, 50)
+        assert (await run.sessions.get_run(run.run_id)).status == "pending"
+        async with _next_server(tmp_path, run) as following:
+            await following.bring_up_to_date("recovery", entries)
+            assert following.charged() == list(range(150))
+            assert following.pending() == 0
+
+
+@pytest.mark.asyncio
+async def test_every_charge_of_a_page_knows_the_servers_stop_signal(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, driver: str) -> None:
+    async with _open_run(tmp_path) as run:
+        entries = await run_sync_in_worker(run.calls, 150, settled=False)
+        real_record = run.sessions.record_token_usage
+        handed_in: list[threading.Event] = []
+
+        async def record(**kwargs):
+            handed_in.append(kwargs["stopping"])
+            return await real_record(**kwargs)
+
+        monkeypatch.setattr(run.sessions, "record_token_usage", record)
+        await run.bring_up_to_date(driver, entries)
+        assert handed_in == [run.stopping, run.stopping]
 
 
 @pytest.mark.asyncio

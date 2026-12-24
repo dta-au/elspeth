@@ -251,15 +251,6 @@ class TestAbandonLeaderlessRun:
         assert setup.run_id in caplog.text
         assert setup.factory.run_coordination.seat_holder(run_id=setup.run_id) is None
 
-    def test_a_failed_restart_ends_the_run_as_failed(self) -> None:
-        setup, _ = _leaderless_run()
-
-        outcome = abandon_leaderless_run(setup.db, setup.run_id, ending=RunStatus.FAILED)
-
-        assert outcome.run_status is RunStatus.FAILED
-        assert _run_status(setup) is RunStatus.FAILED
-        assert setup.factory.run_coordination.seat_holder(run_id=setup.run_id) is None
-
     def test_different_canonical_version_can_be_abandoned(self) -> None:
         setup, token_ids = _leaderless_run()
         with setup.db.engine.begin() as conn:

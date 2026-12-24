@@ -1,7 +1,7 @@
 """A Web worker's pre-engine terminal failure must remain the primary failure."""
 
+import contextlib
 import threading
-from contextlib import nullcontext
 from pathlib import Path
 from typing import cast
 from unittest.mock import MagicMock, create_autospec, patch
@@ -27,11 +27,12 @@ from elspeth.core.landscape.schema import run_coordination_table as seats
 from elspeth.core.landscape.schema import runs_table as runs
 from elspeth.core.payload_ledger.durability import PayloadCommitUnknown
 from elspeth.core.payload_ledger.permit import cancellation_for_permit, stage_for_permit
+from elspeth.web.config import WebSettings
 from elspeth.web.execution.envelope import PinnedSecretResolver, RestoredExecutionEnvelope
 from elspeth.web.execution.protocol import FrozenRunSettings
 from elspeth.web.execution.service import ExecutionServiceImpl
+from elspeth.web.landscape_access import read_audit_run_status
 from elspeth.web.sessions.protocol import SessionOperationMutationTransaction, SessionOperationRunMutations
-from tests.fixtures.landscape import expire_leader_seat
 from tests.unit.web.execution.test_service import _execute_lease, _WebSettingsStub
 from tests.unit.web.execution.test_service import _live_execute_lease as _live_execute_lease
 from tests.unit.web.execution.test_service import broadcaster as broadcaster
@@ -48,7 +49,7 @@ from tests.unit.web.execution.test_service import service as service
     [
         "issued",
         "prepared",
-        "abandoned",
+        "promoted_before_the_audit_read",
         "raced",
         "late_promotion",
         "handoff",
@@ -60,6 +61,8 @@ from tests.unit.web.execution.test_service import service as service
     ],
 )
 def test_worker_disposes_only_a_confirmed_unpromoted_start(request: pytest.FixtureRequest, tmp_path: Path, case: str) -> None:
+    """A promoted start is never disposed of, whether the worker's audit read finds it (then the run is left) or comes too early."""
+    left_to_recovery = case in ("prepared", "promoted_before_the_audit_read")
     worker = cast(ExecutionServiceImpl, request.getfixturevalue("service"))
     settings = cast(_WebSettingsStub, request.getfixturevalue("mock_settings"))
     sessions = cast(MagicMock, request.getfixturevalue("mock_session_service"))
@@ -121,37 +124,35 @@ def test_worker_disposes_only_a_confirmed_unpromoted_start(request: pytest.Fixtu
             )
 
     def fail(*args: object, **kwargs: object) -> None:
+        if case == "late_promotion":
+            # Replay the exact decision that was current just before another
+            # worker promoted. The final writer must reject this stale decision.
+            with LandscapeDB.from_url(settings.landscape_url, create_tables=False) as db:
+                cancel.return_value = cancellation_for_permit(db, root=settings.payload_store_path, permit=permit)
+        if case == "promoted_before_the_audit_read":
+            promote()
         raise primary
 
-    def record_status(*args: object, **kwargs: object) -> None:
-        if case == "raced" and kwargs["status"] == "failed":
-            # Another worker promotes after the audit record was looked at.
+    def read_audit_status(web_settings: WebSettings, audited_run_id: str) -> RunStatus | None:
+        status = read_audit_run_status(web_settings, audited_run_id)
+        if case in ("raced", "late_promotion"):
+            assert status is None
             promote()
+        return status
 
-    def decide(db: LandscapeDB, **kwargs: object) -> object:
-        if case == "cleanup_unknown":
-            raise cleanup
-        decision = cancellation_for_permit(db, **kwargs)
-        if case == "late_promotion":
-            # Another worker promotes just after this decision. The final
-            # writer must reject it as stale.
-            promote()
-        return decision
-
-    if case in ("prepared", "abandoned"):
+    if case == "prepared":
         promote()
-    if case == "abandoned":
-        with LandscapeDB.from_url(settings.landscape_url, create_tables=False) as db:
-            expire_leader_seat(db, run_id)
-    sessions.update_run_status.side_effect = record_status
     if case == "status_unconfirmed":
         sessions.update_run_status.side_effect = [None, OSError("unconfirmed status")]
     injection = "Orchestrator.run" if case == "handoff" else "EventBus"
     with (
         patch(f"elspeth.web.execution.service.{injection}", side_effect=fail) as failure,
-        patch("elspeth.web.execution.service.cancellation_for_permit", side_effect=decide) as cancel,
-        nullcontext() if case == "prepared" else pytest.raises(type(primary)) as raised,
+        patch("elspeth.web.execution.service.cancellation_for_permit", wraps=cancellation_for_permit) as cancel,
+        patch("elspeth.web.execution.service.read_audit_run_status", side_effect=read_audit_status),
+        contextlib.nullcontext() if left_to_recovery else pytest.raises(type(primary)) as raised,
     ):
+        if case == "cleanup_unknown":
+            cancel.side_effect = cleanup
         worker._run_pipeline(
             run_id,
             "{}",
@@ -165,18 +166,14 @@ def test_worker_disposes_only_a_confirmed_unpromoted_start(request: pytest.Fixtu
         )
 
     failure.assert_called_once()
-    if case == "prepared":
-        # Another process leads the run: no ending is written, and recovery looks at it again.
-        assert "failed" not in [call.kwargs["status"] for call in sessions.update_run_status.await_args_list]
-        sessions.append_run_event.assert_not_called()
-        with LandscapeDB.from_url(settings.landscape_url, create_tables=False) as db:
-            run_row = RecorderFactory(db).run_lifecycle.get_run(run_id)
-            assert run_row is not None and run_row.status is RunStatus.RUNNING
-            assert RecorderFactory(db).run_coordination.live_leader(run_id=run_id) is not None
-        return
-    assert raised is not None and raised.value is primary
-    assert sessions.update_run_status.await_args.kwargs["status"] == ("running" if case == "signal" else "failed")
-    assert sessions.append_run_event.await_args.kwargs["event_type"] == "failed"
+    if left_to_recovery:
+        assert sessions.update_run_status.await_args.kwargs["status"] == "running"
+        sessions.append_run_event.assert_not_awaited()
+        transaction.runs.mark_recovery_outputs_finalized.assert_not_called()
+    else:
+        assert raised.value is primary
+        assert sessions.update_run_status.await_args.kwargs["status"] == ("running" if case == "signal" else "failed")
+        assert sessions.append_run_event.await_args.kwargs["event_type"] == "failed"
     if case in ("issued", "direct"):
         transaction.runs.mark_recovery_outputs_finalized.assert_called_once_with(run_id=UUID(run_id), finalize_failure=None)
     if case in ("raced", "late_promotion", "signal", "unknown", "status_unconfirmed", "cleanup_unknown"):
@@ -185,16 +182,15 @@ def test_worker_disposes_only_a_confirmed_unpromoted_start(request: pytest.Fixtu
         assert raised.value.__cause__ is cleanup
     if case == "late_promotion":
         assert isinstance(raised.value.__cause__, AuditIntegrityError)
-    if case in ("abandoned", "handoff", "signal", "unknown", "status_unconfirmed", "direct"):
+    if case in ("prepared", "promoted_before_the_audit_read", "handoff", "signal", "unknown", "status_unconfirmed", "direct"):
         cancel.assert_not_called()
     with LandscapeDB.from_url(settings.landscape_url, create_tables=False) as db:
         record = RunStartAdmissionRepository(db).observe(permit)
         with db.read_only_connection() as conn:
             holder = conn.execute(select(holders).where(holders.c.holder_id == run_id)).one()
             run = conn.execute(select(runs).where(runs.c.run_id == run_id)).one_or_none()
-            if case in ("abandoned", "raced", "late_promotion"):
-                status = RunStatus.FAILED if case == "abandoned" else RunStatus.RUNNING
-                assert run is not None and run.payload_mode == PayloadRunMode.RUNNABLE and run.status == status
+            if case in ("prepared", "promoted_before_the_audit_read", "raced", "late_promotion"):
+                assert run is not None and run.payload_mode == PayloadRunMode.RUNNABLE and run.status == RunStatus.RUNNING
                 assert holder.state == PayloadHolderState.ACTIVE
                 assert record is not None and record.state is RunStartAdmissionState.PREPARED
                 return

@@ -2126,6 +2126,20 @@ _TEST_FIXTURE_REVIEWED_WRITERS: tuple[ReviewedWriter, ...] = (
         purpose="PostgreSQL custody fixture: one lexical insert seeds public/private rows, including deliberately invalid private ownership.",
     ),
     ReviewedWriter(
+        path="tests/unit/web/coordination/test_ended_run_leases.py",
+        enclosing_symbol="_run",
+        table="composition_states",
+        operation="sqlalchemy_insert_call",
+        purpose="Ended run lease fixture: seeds a version-1 state as the FK parent of one running run row.",
+    ),
+    ReviewedWriter(
+        path="tests/unit/web/execution/test_run_lease_answers.py",
+        enclosing_symbol="test_the_service_keeps_from_the_pass_what_its_own_process_still_holds",
+        table="composition_states",
+        operation="sqlalchemy_insert_call",
+        purpose="Run lease fixture: seeds a version-1 state as the FK parent of the run whose worker this process still has.",
+    ),
+    ReviewedWriter(
         path="tests/unit/web/sessions/test_composer_recovery_security.py",
         enclosing_symbol="_checkpoint",
         table="composition_states",

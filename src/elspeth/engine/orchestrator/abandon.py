@@ -35,7 +35,6 @@ import logging
 from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass, replace
 from datetime import datetime
-from typing import Literal
 
 from sqlalchemy import func, select
 from sqlalchemy.exc import SQLAlchemyError
@@ -47,7 +46,7 @@ from elspeth.contracts.enums import TerminalPath
 from elspeth.contracts.errors import AbandonRefusedError
 from elspeth.contracts.freeze import freeze_fields
 from elspeth.contracts.payload_identity import PayloadBinding
-from elspeth.core.checkpoint import CheckpointManager
+from elspeth.core.checkpoint import CheckpointCorruptionError, CheckpointManager
 from elspeth.core.checkpoint.recovery import (
     check_recorded_work_resumable,
     check_run_canonical_version_resumable,
@@ -205,7 +204,13 @@ def inspect_leaderless_run(db: LandscapeDB, run_id: str) -> LeaderlessRunPreflig
 
     leader = RunCoordinationRepository(db.engine).seat_holder(run_id=run_id)
     source_gate = check_source_lifecycle_resumable(db, run_id)
-    resume_check = _resume_verdict(db, run_id, source_gate.check, source_gate.lifecycle_by_source)
+    try:
+        resume_check = _resume_verdict(db, run_id, source_gate.check, source_gate.lifecycle_by_source)
+    except CheckpointCorruptionError as damage:
+        # The recorded release and the checkpoint are needed to resume the run, not to end it.
+        resume_check = ResumeCheck(
+            can_resume=False, reason=f"its resume record is damaged ({damage})", cause=ResumeRefusalCause.RUN_RECORD_DAMAGED
+        )
 
     refusal: str | None
     refusal_cause: ResumeRefusalCause | None
@@ -265,9 +270,8 @@ def abandon_leaderless_run(
     *,
     payload_binding: PayloadBinding | None = None,
     on_seat_release_error: Callable[[SQLAlchemyError], None] | None = None,
-    ending: Literal[RunStatus.INTERRUPTED, RunStatus.FAILED] = RunStatus.INTERRUPTED,
 ) -> AbandonOutcome:
-    """Take the dead leader's seat and finalize the run as INTERRUPTED, or as FAILED when its restart failed.
+    """Take the dead leader's seat and finalize the run as INTERRUPTED.
 
     Pass the verified payload binding for a runnable generation so takeover
     can invalidate the displaced leader's pending attempts atomically.
@@ -277,7 +281,7 @@ def abandon_leaderless_run(
     1. ``acquire_run_leadership`` — the §B.4 takeover CAS (epoch+1), which
        identity-evicts the deposed leader and refuses a live seat with
        ``NonResumableRunError`` and zero mutation;
-    2. ``complete_run(ending)`` under that token — the fenced finalize
+    2. ``complete_run(INTERRUPTED)`` under that token — the fenced finalize
        arm: ADR-038 abandons every undecided token and fails open effect
        operations on structural refusal. Followers depart in either case;
     3. ``release_seat`` — seat hygiene (ADR-030 §D), after the stamp.
@@ -297,10 +301,10 @@ def abandon_leaderless_run(
 
     factory = RecorderFactory(db)
     coordination_token = _acquire_leaderless_run_seat(factory, run_id=run_id, payload_binding=payload_binding)
-    factory.run_lifecycle.complete_run(ending, coordination_token=coordination_token)
-    ended = AbandonOutcome(
+    factory.run_lifecycle.complete_run(RunStatus.INTERRUPTED, coordination_token=coordination_token)
+    interrupted = AbandonOutcome(
         run_id=run_id,
-        run_status=ending,
+        run_status=RunStatus.INTERRUPTED,
         worker_id=coordination_token.worker_id,
         leader_epoch=coordination_token.leader_epoch,
         abandoned_tokens=None,
@@ -313,9 +317,9 @@ def abandon_leaderless_run(
                 .where(token_outcomes_table.c.run_id == run_id, token_outcomes_table.c.path == TerminalPath.ABANDONED.value)
             ).scalar_one()
     except SQLAlchemyError as exc:
-        # The ending is already durable. The operator can inspect the count later.
-        logger.warning("Could not read abandoned token count for ended run %r (%s)", run_id, type(exc).__name__)
-        return ended
+        # Interruption is already durable. The operator can inspect the count later.
+        logger.warning("Could not read abandoned token count for interrupted run %r (%s)", run_id, type(exc).__name__)
+        return interrupted
     finally:
         try:
             factory.run_coordination.release_seat(token=coordination_token)
@@ -323,4 +327,4 @@ def abandon_leaderless_run(
             if on_seat_release_error is not None:
                 on_seat_release_error(exc)
             raise
-    return replace(ended, abandoned_tokens=abandoned_tokens)
+    return replace(interrupted, abandoned_tokens=abandoned_tokens)

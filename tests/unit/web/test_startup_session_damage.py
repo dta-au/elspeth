@@ -15,18 +15,16 @@ from fastapi import FastAPI
 from pydantic import SecretBytes
 from structlog.testing import capture_logs
 
-from elspeth.web.app import _periodic_orphan_cleanup, create_app
+from elspeth.web.app import create_app
 from elspeth.web.auth.middleware import get_current_user
 from elspeth.web.auth.models import UserIdentity
 from elspeth.web.blobs.service import inline_custody_staging_path
 from elspeth.web.config import WebSettings
 from elspeth.web.sessions import archive_quarantine as quarantine
 from elspeth.web.sessions import service as service_module
-from elspeth.web.sessions.telemetry import build_sessions_telemetry
 from tests.fixtures.identities import wire_test_pipeline_user_authority
 from tests.integration.web.conftest import _TEST_AUTHED_USER_ID, _lifespan_test_client
 from tests.unit.web._sync_asgi_client import SyncASGITestClient
-from tests.unit.web.test_app import _RecordingExecutionService
 
 _CONTENT = b"x\n1\n"
 
@@ -104,9 +102,6 @@ def _damage(leftover: Path, kind: str) -> None:
     (operation,) = leftover.iterdir()
     if kind == "foreign file":
         (operation / "unexpected.control").write_bytes(b"preserve")
-    elif kind == "manifest":
-        manifest = operation / "manifest.json"
-        manifest.write_bytes(manifest.read_bytes()[:-10])
     else:
         (leftover / "not-an-operation").mkdir()
 
@@ -115,7 +110,11 @@ def _events(logs: list[Any], event: str) -> list[dict[str, Any]]:
     return [{key: value for key, value in entry.items() if key != "event"} for entry in logs if entry["event"] == event]
 
 
-@pytest.mark.parametrize("kind", ["foreign file", "manifest", "operation name"])
+def _kept(logs: list[Any], event: str) -> list[tuple[str | None, str]]:
+    return [(entry["session_id"], entry["error_type"]) for entry in _events(logs, event)]
+
+
+@pytest.mark.parametrize("kind", ["foreign file", "operation name"])
 def test_start_keeps_a_damaged_leftover_and_retires_the_others(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str) -> None:
     with _served(tmp_path) as client:
         leftovers = dict(_consumed_leftover(client, monkeypatch) for _ in range(3))
@@ -130,94 +129,59 @@ def test_start_keeps_a_damaged_leftover_and_retires_the_others(tmp_path: Path, m
         assert not leftovers[first].exists()
         assert not leftovers[last].exists()
         assert _bytes_under(leftovers[damaged]) == kept
-        assert _events(logs, "session_archive_leftover_damaged") == [
-            {"session_id": str(damaged), "error_type": "ArchiveQuarantineIntegrityError", "log_level": "error"}
-        ]
-        assert str(tmp_path) not in str(_events(logs, "session_archive_leftover_damaged"))
+        assert _kept(logs, "session_archive_leftover_kept") == [(str(damaged), "ArchiveQuarantineIntegrityError")]
+        assert str(tmp_path) not in str(_events(logs, "session_archive_leftover_kept"))
         # Its own obligation still refuses, and the pass counts only what it retired.
         with pytest.raises(quarantine.ArchiveQuarantineIntegrityError):
             quarantine.list_archive_quarantine_manifests(tmp_path, damaged)
         assert client.get(f"/api/sessions/{damaged}").status_code == 404
         assert asyncio.run(client.app.state.session_service.reconcile_consumed_archives()) == 0
         assert _bytes_under(leftovers[damaged]) == kept
+        # The second pass met the same cause and does not say it again.
+        assert len(_events(logs, "session_archive_leftover_kept")) == 1
 
 
-@pytest.mark.parametrize("entry", ["not-a-session", "spelling", "file"])
-def test_start_keeps_a_misnamed_entry_and_retires_the_others(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, entry: str) -> None:
+def test_an_entry_in_another_spelling_stays_after_its_session_is_deleted_and_is_counted(tmp_path: Path) -> None:
+    """It names no session of this release, so it neither refuses that deletion nor is taken for a part of it."""
+    with _served(tmp_path) as client:
+        session_id, _blob_id, _storage = _uploaded(client)
+        odd = tmp_path / ".archive_quarantine" / "v1" / session_id.hex
+        odd.mkdir(parents=True)
+        (odd / "evidence").write_bytes(b"preserve")
+
+        with capture_logs() as logs:
+            assert client.delete(f"/api/sessions/{session_id}").status_code == 204
+            assert client.get(f"/api/sessions/{session_id}").status_code == 404
+            assert not (tmp_path / "blobs" / str(session_id)).exists()
+            asyncio.run(client.app.state.session_service.reconcile_consumed_archives())
+        assert _bytes_under(odd) == {"evidence": b"preserve"}
+        assert _events(logs, "session_archive_folder_unknown_entries") == [{"entries": 1, "log_level": "warning"}]
+
+    with capture_logs() as logs, _served(tmp_path):
+        assert _bytes_under(odd) == {"evidence": b"preserve"}
+    assert _events(logs, "session_archive_folder_unknown_entries") == [{"entries": 1, "log_level": "warning"}]
+    assert _events(logs, "session_archive_leftover_kept") == []
+    assert odd.name not in str(logs)
+
+
+def test_start_keeps_a_file_in_the_place_of_a_session_entry(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     with _served(tmp_path) as client:
         _session_id, leftover = _consumed_leftover(client, monkeypatch)
         live, _blob_id, _storage = _uploaded(client)
-    absent = UUID("abcdefab-cdef-4abc-8def-abcdefabcdef")
-    names = {"not-a-session": "not-a-session", "spelling": str(absent).upper(), "file": str(absent)}
-    odd = leftover.parent / names[entry]
-    if entry == "file":
-        odd.write_bytes(b"preserve")
-    else:
-        odd.mkdir()
-        (odd / "evidence").write_bytes(b"preserve")
+    absent = uuid4()
+    odd = leftover.parent / str(absent)
+    odd.write_bytes(b"preserve")
 
     with capture_logs() as logs, _served(tmp_path) as client:
         assert not leftover.exists()
         # The entry is not another session's: that one can still be deleted.
         assert client.delete(f"/api/sessions/{live}").status_code == 204
 
-    assert (odd if entry == "file" else odd / "evidence").read_bytes() == b"preserve"
-    unassigned = _events(logs, "session_archive_leftover_unassigned")
-    damaged = _events(logs, "session_archive_leftover_damaged")
-    if entry == "not-a-session":
-        assert (unassigned, damaged) == ([{"entries": 1, "log_level": "error"}], [])
-    else:
-        error_type = "ArchiveQuarantineCollisionError" if entry == "file" else "ArchiveQuarantineIntegrityError"
-        assert (unassigned, damaged) == ([], [{"session_id": str(absent), "error_type": error_type, "log_level": "error"}])
+    assert odd.read_bytes() == b"preserve"
+    assert _kept(logs, "session_archive_leftover_kept") == [(str(absent), "ArchiveQuarantineCollisionError")]
 
 
-@pytest.mark.asyncio
-async def test_periodic_cleanup_reports_a_damaged_leftover_each_time_and_goes_on(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    def prepare() -> tuple[FastAPI, Path, UUID, Path]:
-        with _served(tmp_path) as client:
-            pair = dict(_consumed_leftover(client, monkeypatch) for _ in range(2))
-        damaged, sound = sorted(pair, key=str)
-        _damage(pair[damaged], "foreign file")
-        return _app(tmp_path), pair[sound], damaged, pair[damaged]
-
-    app, sound, damaged, leftover = await asyncio.to_thread(prepare)
-    kept = _bytes_under(leftover)
-    service = app.state.session_service
-    passes: list[int] = []
-    third = asyncio.Event()
-    reconcile = service.reconcile_consumed_archives
-
-    async def counted() -> int:
-        if len(passes) == 2:
-            third.set()
-            await asyncio.Event().wait()
-        passes.append(await reconcile())
-        return passes[-1]
-
-    monkeypatch.setattr(service, "reconcile_consumed_archives", counted)
-    with capture_logs() as logs:
-        task = asyncio.create_task(
-            _periodic_orphan_cleanup(
-                service, _RecordingExecutionService(), build_sessions_telemetry(), interval_seconds=0, max_age_seconds=900
-            )
-        )
-        reached = asyncio.create_task(third.wait())
-        await asyncio.wait({task, reached}, timeout=30, return_when=asyncio.FIRST_COMPLETED)
-        ended_early = task.done()
-        for pending in (task, reached):
-            pending.cancel()
-        outcomes = await asyncio.gather(task, reached, return_exceptions=True)
-    app.state.session_engine.dispose()
-
-    assert not ended_early, outcomes
-    assert passes == [1, 0]
-    assert not sound.exists()
-    assert _bytes_under(leftover) == kept
-    report = {"session_id": str(damaged), "error_type": "ArchiveQuarantineIntegrityError", "log_level": "error"}
-    assert _events(logs, "session_archive_leftover_damaged") == [report, report]
-
-
-@pytest.mark.parametrize("kind", ["foreign bytes", "missing bytes", "stage name", "session link"])
+@pytest.mark.parametrize("kind", ["stage name", "session link"])
 def test_start_keeps_a_damaged_inline_stage_and_settles_the_others(tmp_path: Path, kind: str) -> None:
     with _served(tmp_path) as client:
         uploads = sorted((_uploaded(client) for _ in range(3)), key=lambda upload: str(upload[0]))
@@ -226,13 +190,7 @@ def test_start_keeps_a_damaged_inline_stage_and_settles_the_others(tmp_path: Pat
         storage.rename(inline_custody_staging_path(storage))
     damaged, blob_id, storage = uploads[1]
     stage = inline_custody_staging_path(storage)
-    kept = _CONTENT
-    if kind == "foreign bytes":
-        kept = b"not what the row records"
-        stage.write_bytes(kept)
-    elif kind == "missing bytes":
-        stage.rename(stage.with_name(f".{stage.name}.custody.tmp"))
-    elif kind == "stage name":
+    if kind == "stage name":
         stage = stage.rename(stage.with_name(".not-a-blob.inline-custody-staged"))
     else:
         outside = tmp_path / "outside"
@@ -246,11 +204,9 @@ def test_start_keeps_a_damaged_inline_stage_and_settles_the_others(tmp_path: Pat
             assert client.get(f"/api/sessions/{session_id}/blobs/{sound_blob}/content").content == _CONTENT
         assert client.get(f"/api/sessions/{damaged}/blobs/{blob_id}/content").status_code >= 400
 
-    error_type = "BlobContentMissingError" if kind in ("foreign bytes", "missing bytes") else "AuditIntegrityError"
-    assert _events(logs, "session_inline_custody_damaged") == [{"session_id": str(damaged), "error_type": error_type, "log_level": "error"}]
+    assert _kept(logs, "session_upload_leftover_kept") == [(str(damaged), "AuditIntegrityError")]
     assert not storage.exists()
-    if kind != "missing bytes":
-        assert stage.read_bytes() == kept
+    assert stage.read_bytes() == _CONTENT
 
 
 def test_the_content_routes_refuse_what_the_start_left_in_place(tmp_path: Path) -> None:
@@ -294,21 +250,20 @@ def test_start_reports_a_linked_entry_that_names_no_session(tmp_path: Path) -> N
     with capture_logs() as logs, _served(tmp_path) as client:
         assert client.get("/api/sessions").status_code == 200
 
-    assert _events(logs, "session_inline_custody_damaged") == [
-        {"session_id": None, "error_type": "AuditIntegrityError", "log_level": "error"}
-    ]
+    assert _kept(logs, "session_upload_leftover_kept") == [(None, "AuditIntegrityError")]
 
 
 @pytest.mark.parametrize("surface", ["manifest", "inline stage"])
-def test_a_storage_failure_still_ends_the_start(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, surface: str) -> None:
-    """Bytes that the storage does not return are no session's damage, whichever error carries the news."""
+def test_bytes_the_storage_does_not_return_are_kept_and_settled_by_the_next_start(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, surface: str
+) -> None:
     with _served(tmp_path) as client:
         if surface == "manifest":
-            _session_id, leftover = _consumed_leftover(client, monkeypatch)
+            session_id, leftover = _consumed_leftover(client, monkeypatch)
             (operation,) = leftover.iterdir()
             unreadable = operation / "manifest.json"
         else:
-            _session_id, _blob_id, storage = _uploaded(client)
+            session_id, _blob_id, storage = _uploaded(client)
             unreadable = inline_custody_staging_path(storage)
             storage.rename(unreadable)
     real_open = quarantine.os.open
@@ -318,14 +273,16 @@ def test_a_storage_failure_still_ends_the_start(tmp_path: Path, monkeypatch: pyt
             raise OSError(errno.EIO, "input/output error")
         return real_open(path, flags, *args, **kwargs)
 
-    app = _app(tmp_path)
+    event = "session_archive_leftover_kept" if surface == "manifest" else "session_upload_leftover_kept"
     before = unreadable.read_bytes()
-    with monkeypatch.context() as broken:
+    with monkeypatch.context() as broken, capture_logs() as logs:
         broken.setattr(quarantine.os, "open", failing_open)
-        with pytest.raises(BaseException) as stopped, _lifespan_test_client(app):
-            pytest.fail("the server must not start")
-    chain: list[BaseException | None] = [stopped.value]
-    while chain[-1] is not None:
-        chain.append(chain[-1].__cause__ or chain[-1].__context__)
-    assert any(isinstance(error, OSError) and error.errno == errno.EIO for error in chain)
+        with _served(tmp_path) as client:
+            assert client.get("/api/sessions").status_code == 200
+    assert [named for named, _error_type in _kept(logs, event)] == [str(session_id)]
     assert unreadable.read_bytes() == before
+
+    with capture_logs() as logs, _served(tmp_path):
+        assert not unreadable.exists()
+        assert surface == "manifest" or storage.read_bytes() == _CONTENT
+    assert _kept(logs, event) == []

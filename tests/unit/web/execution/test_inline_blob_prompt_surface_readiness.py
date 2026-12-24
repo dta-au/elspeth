@@ -386,8 +386,8 @@ def _run_admission(
         class ResumeBlobService(agreement._FakeBlobService):
             """The resume branch runs inside the run's output write admission."""
 
-            def run_output_write_admission(self, run_id: UUID, *, session_operation_context: Any) -> nullcontext[None]:
-                del run_id, session_operation_context
+            def run_output_write_admission(self, run_id: UUID, *, session_operation_context: Any, until_answered: Any) -> nullcontext[None]:
+                del run_id, session_operation_context, until_answered
                 return nullcontext()
 
         blob_service = ResumeBlobService(blob_record=record, content=_CONTENT)

@@ -35,9 +35,6 @@ _MANIFEST_FIELDS: Final = frozenset(
 )
 _MAX_MANIFEST_BYTES: Final = 16 * 1024
 type _JsonPairs = list[tuple[str, Any]]
-# An open refused with one of these says what the entry is. Every other error
-# number says that the storage did not answer.
-_ENTRY_SHAPE_ERRNOS: Final = frozenset({errno.ELOOP, errno.ENOTDIR, errno.EISDIR, errno.ENOENT, errno.ENXIO})
 
 
 class ArchiveQuarantineError(RuntimeError):
@@ -56,17 +53,20 @@ class ArchiveQuarantineRenameUnsupported(ArchiveQuarantineIntegrityError):
     """The filesystem cannot perform the required no-replace rename."""
 
 
-def reports_storage_failure(error: Exception) -> bool:
-    """Tell a refusal caused by the storage itself from one session's damaged entry."""
-    return any(isinstance(origin, OSError) and origin.errno not in _ENTRY_SHAPE_ERRNOS for origin in (error.__cause__, error.__context__))
-
-
 try:
     _FILE_READ_FLAGS: Final = os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW
     _FILE_CREATE_FLAGS: Final = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC | os.O_NOFOLLOW
     _DIRECTORY_READ_FLAGS: Final = os.O_RDONLY | os.O_CLOEXEC | os.O_DIRECTORY | os.O_NOFOLLOW
 except AttributeError as exc:
     raise ArchiveQuarantineIntegrityError("archive quarantine requires O_DIRECTORY and O_NOFOLLOW support for symlink-safe access") from exc
+
+
+@dataclass(frozen=True, slots=True)
+class ArchiveQuarantineEntries:
+    """What the shared folder holds: the sessions with obligations, and how many entries name no session."""
+
+    session_ids: tuple[UUID, ...]
+    unknown: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -150,14 +150,6 @@ class ArchiveQuarantineManifest:
             ),
             source_present=source_present,
         )
-
-
-@dataclass(frozen=True, slots=True)
-class ArchiveQuarantineListing:
-    """The sessions named in the quarantine, and how many entries name no session."""
-
-    session_ids: tuple[UUID, ...]
-    unassigned_entries: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -263,7 +255,11 @@ def list_archive_quarantine_manifests(
     data_dir: Path,
     session_id: UUID,
 ) -> tuple[ArchiveQuarantineManifest, ...]:
-    """Discover exact immutable manifests for one session without mutation."""
+    """Discover exact immutable manifests for one session without mutation.
+
+    Only this session's entry is judged. The caller's custody covers no other
+    session, and what a peer's entry holds decides nothing here.
+    """
     if not isinstance(data_dir, Path):
         raise TypeError("data_dir must be Path")
     if type(session_id) is not UUID:
@@ -274,18 +270,10 @@ def list_archive_quarantine_manifests(
     if root_stat is None:
         return ()
     _require_existing_directory(root, role="quarantine root")
-    root_entries = tuple(sorted(root.iterdir(), key=lambda entry: entry.name))
-    if any(entry.name != f"v{_MANIFEST_VERSION}" for entry in root_entries):
-        raise ArchiveQuarantineIntegrityError("archive quarantine root contains an unsupported version entry")
     version_dir = root / f"v{_MANIFEST_VERSION}"
     if _path_lstat(version_dir) is None:
         return ()
     _require_existing_directory(version_dir, role="quarantine version directory")
-
-    # Custody covers this session, not the peers in the shared version directory:
-    # only an entry that names this session can refuse it.
-    if any(entry.name != str(session_id) and _named_session(entry.name) == session_id for entry in version_dir.iterdir()):
-        raise ArchiveQuarantineIntegrityError("archive quarantine session directory name is not canonical")
 
     session_dir = version_dir / str(session_id)
     if _path_lstat(session_dir) is None:
@@ -1166,37 +1154,36 @@ def _rename_noreplace_at(
     raise ArchiveQuarantineIntegrityError("atomic no-replace directory rename failed") from OSError(error_number, os.strerror(error_number))
 
 
-def _named_session(entry_name: str) -> UUID | None:
-    """The session an entry of the version directory names, in any spelling."""
-    try:
-        return UUID(entry_name)
-    except ValueError:
-        return None
+def archive_quarantine_entries(data_dir: Path) -> ArchiveQuarantineEntries:
+    """Discover session identities by name alone, without inspecting any session's files.
 
-
-def archive_quarantine_session_ids(data_dir: Path) -> ArchiveQuarantineListing:
-    """Discover session identities without inspecting a live owner's files.
-
-    A damaged entry is listed under the session it names, whose own custody
-    refuses it. An entry that names no session is counted and left alone.
+    What an entry holds is for the listing of its own session to judge, so that
+    an unreadable entry says nothing about the others. An entry whose name is
+    no session id belongs to no session of this release, and neither does a
+    version folder it does not know: each is counted and left where it is.
     """
     _require_existing_directory(data_dir, role="data directory")
     root = data_dir / ".archive_quarantine"
     if _path_lstat(root) is None:
-        return ArchiveQuarantineListing((), 0)
+        return ArchiveQuarantineEntries((), 0)
     _require_existing_directory(root, role="quarantine root")
-    entries = tuple(root.iterdir())
-    if any(entry.name != f"v{_MANIFEST_VERSION}" for entry in entries):
-        raise ArchiveQuarantineIntegrityError("archive quarantine contains an unsupported version")
     version = root / f"v{_MANIFEST_VERSION}"
+    unknown = sum(entry.name != version.name for entry in root.iterdir())
     if _path_lstat(version) is None:
-        return ArchiveQuarantineListing((), 0)
+        return ArchiveQuarantineEntries((), unknown)
     _require_existing_directory(version, role="quarantine version directory")
-    # A peer can retire its empty session entry after the discovery snapshot.
-    present = sorted(entry.name for entry in version.iterdir() if _path_lstat(entry) is not None)
-    named = [_named_session(name) for name in present]
-    session_ids = tuple(dict.fromkeys(session_id for session_id in named if session_id is not None))
-    return ArchiveQuarantineListing(session_ids, named.count(None))
+    sessions: list[UUID] = []
+    for name in sorted(entry.name for entry in version.iterdir()):
+        try:
+            session_id = UUID(name)
+        except ValueError:
+            unknown += 1
+            continue
+        if str(session_id) != name:
+            unknown += 1
+            continue
+        sessions.append(session_id)
+    return ArchiveQuarantineEntries(tuple(sessions), unknown)
 
 
 def archive_quarantine_operation_ids(data_dir: Path, session_id: UUID) -> tuple[ArchiveQuarantineIdentity, ...]:

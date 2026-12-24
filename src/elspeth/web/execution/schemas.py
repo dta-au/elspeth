@@ -1014,9 +1014,9 @@ class RunOutputArtifact(_StrictResponse):
     ``downloadable`` is a server-computed convenience: true iff the
     ``/outputs/{artifact_id}/content`` endpoint would actually serve
     bytes for this row. False when the artifact is not file-backed,
-    when the file is gone, or when the path resolves outside the
-    sink-allowlist. Lets the UI suppress download buttons that would
-    otherwise 4xx on click.
+    when the file is gone, when the run has written the file again
+    since, or when the path resolves outside the sink-allowlist. Lets
+    the UI suppress download buttons that would otherwise 4xx on click.
 
     ``storage_kind`` is a structured discriminator classifying
     ``path_or_uri`` against elspeth's real filesystem storage layouts

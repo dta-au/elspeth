@@ -6,7 +6,7 @@ import ast
 import sqlite3
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from unittest.mock import create_autospec
+from unittest.mock import Mock, create_autospec
 from uuid import uuid4
 
 import pytest
@@ -17,7 +17,8 @@ from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.schema import SchemaConfig
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.schema import calls_table
-from elspeth.web.coordination.lifecycle import SessionOperationLease
+from elspeth.web.coordination.contracts import FenceLossReason, SessionOperationFenceLost
+from elspeth.web.coordination.lifecycle import SessionOperationLease, SessionStoreWaitEnded
 from elspeth.web.coordination.quota_authority import TokenUsageEntry
 from elspeth.web.execution import service as execution_service
 from elspeth.web.execution.service import ExecutionServiceImpl, _run_token_usage_entries
@@ -178,6 +179,19 @@ def test_every_terminal_run_path_charges_the_run_token_ledger() -> None:
     assert (charges("_run_pipeline"), charges("_persist_failed_run_status")) == (3, 1)
 
 
+@pytest.mark.parametrize("ended", [SessionStoreWaitEnded(), SessionOperationFenceLost(FenceLossReason.LEASE_EXPIRED)])
+def test_a_charge_that_is_not_stored_does_not_replace_the_failure_that_is_being_recorded(ended: Exception) -> None:
+    """The run is stored as failed by then. Its last event must still follow, and the next pass charges its calls."""
+    service = Mock(spec=ExecutionServiceImpl, _session_service=Mock(spec=SessionServiceImpl))
+    service._call_async.side_effect = lambda call: call.close()
+    service._record_run_token_usage.side_effect = ended
+    reported = ExecutionServiceImpl._persist_failed_run_status(
+        service, uuid4(), error="the node failed", session_operation_lease=Mock(spec=SessionOperationLease), landscape_db=None
+    )
+    assert reported == type(ended).__name__
+    service._session_service.update_run_status.assert_called_once()
+
+
 def _call_owner(db: LandscapeDB, run_id: str, parent: str) -> dict[str, str]:
     """Begin a run that has one node state or one operation; return the column that names it as a call's parent."""
     factory = make_factory(db)
@@ -223,6 +237,13 @@ def _call_owner(db: LandscapeDB, run_id: str, parent: str) -> dict[str, str]:
     return {"state_id": state.state_id}
 
 
+def _answered_lease() -> Mock:
+    """The run's lease while the session store answers: it makes each statement once."""
+    lease: Mock = create_autospec(SessionOperationLease, instance=True)
+    lease.until_answered.side_effect = lambda statement: statement()
+    return lease
+
+
 @pytest.mark.parametrize("parent", ["node state", "operation"])
 def test_settling_one_call_reads_that_call_and_not_the_earlier_ones(parent: str) -> None:
     """The database's own work for one settlement is the same after 5 and after 500 earlier calls.
@@ -265,7 +286,7 @@ def test_settling_one_call_reads_that_call_and_not_the_earlier_ones(parent: str)
         ExecutionServiceImpl._settle_run_llm_call(
             service,
             uuid4(),
-            create_autospec(SessionOperationLease, instance=True),
+            _answered_lease(),
             "the-attempt",
             f"call-{earlier}",
             landscape_db=db,
@@ -290,7 +311,7 @@ def test_settling_a_call_that_the_run_did_not_record_is_refused() -> None:
         ExecutionServiceImpl._settle_run_llm_call(
             service,
             uuid4(),
-            create_autospec(SessionOperationLease, instance=True),
+            _answered_lease(),
             "the-attempt",
             "no-such-call",
             landscape_db=db,
@@ -325,7 +346,7 @@ def test_settling_a_call_of_another_run_is_refused(parent: str) -> None:
         ExecutionServiceImpl._settle_run_llm_call(
             service,
             uuid4(),
-            create_autospec(SessionOperationLease, instance=True),
+            _answered_lease(),
             "the-attempt",
             "call-of-the-other-run",
             landscape_db=db,

@@ -123,15 +123,38 @@ def _terminal(setup: RecorderSetup, token_id: str, outcome: TerminalOutcome, pat
     )
 
 
+def _attempt(setup: RecorderSetup, token_id: str, node_id: str, *, attempt: int, completed: bool) -> None:
+    """One attempt of the token at ``node_id``, through the real writer."""
+    member = leader_coordination_token(setup.factory, setup.run_id).membership
+    step = list(_PLUGINS).index(node_id) + 1
+    state = setup.execution.begin_node_state(
+        token_id, node_id, step, {"x": 0}, member_token=member, attempt=NodeAttempt(number=attempt, claim_first=0)
+    )
+    if completed:
+        setup.execution.complete_node_state(
+            state.state_id, NodeStateStatus.COMPLETED, output_data={"x": 0}, duration_ms=1.0, member_token=member
+        )
+    else:
+        setup.execution.complete_node_state(
+            state.state_id, NodeStateStatus.FAILED, duration_ms=1.0, error={"reason": "api_error"}, member_token=member
+        )
+
+
 def _completed_state(setup: RecorderSetup, token_id: str, node_id: str) -> None:
     """A later attempt that got the token past ``node_id``."""
-    member = leader_coordination_token(setup.factory, setup.run_id).membership
-    state = setup.execution.begin_node_state(
-        token_id, node_id, 1, {"x": 0}, member_token=member, attempt=NodeAttempt(number=1, claim_first=0)
-    )
-    setup.execution.complete_node_state(
-        state.state_id, NodeStateStatus.COMPLETED, output_data={"x": 0}, duration_ms=1.0, member_token=member
-    )
+    _attempt(setup, token_id, node_id, attempt=1, completed=True)
+
+
+def _attempts_at(setup: RecorderSetup, token_id: str, node_id: str) -> list[tuple[int, str]]:
+    """Control: the token's attempts at the node as the audit trail holds them, in attempt order."""
+    with setup.db.connection() as conn:
+        rows = conn.execute(
+            select(node_states_table.c.attempt, node_states_table.c.status)
+            .where(node_states_table.c.token_id == token_id)
+            .where(node_states_table.c.node_id == node_id)
+            .order_by(node_states_table.c.attempt)
+        ).all()
+    return [(row.attempt, row.status) for row in rows]
 
 
 def _error_created_order(setup: RecorderSetup, token_id: str) -> list[str]:
@@ -503,6 +526,149 @@ def test_a_token_that_completed_the_node_did_not_fail_there() -> None:
     _terminal(setup, token, TerminalOutcome.FAILURE, TerminalPath.QUARANTINED_AT_SOURCE)
 
     assert _counts(setup) == _NOTHING_FAILED
+
+
+_PASSED, _FAILED = True, False
+
+
+@pytest.mark.parametrize(
+    ("destination", "path", "sink_name", "discarded"),
+    [
+        ("discard", TerminalPath.QUARANTINED_AT_SOURCE, None, {"xform": 1}),
+        ("quarantine", TerminalPath.ON_ERROR_ROUTED, "quarantine", {}),
+    ],
+    ids=["discard", "routed"],
+)
+def test_a_token_that_passed_the_node_and_failed_there_when_driven_again_counts(
+    destination: str, path: TerminalPath, sink_name: str | None, discarded: dict[str | None, int]
+) -> None:
+    """The row passed X, went back undecided at a stop further on, and failed at X when its stretch was driven again.
+
+    The completed state is from the attempt that was given up. The row's last
+    attempt at X failed and its error decided the row, on both on_error arms.
+    """
+    setup = _setup(f"passed-then-failed-{destination}")
+    token = _token(setup, 0)
+    _attempt(setup, token, "xform", attempt=0, completed=_PASSED)
+    _attempt(setup, token, "xform", attempt=1, completed=_FAILED)
+    _error(setup, token, "xform", reason="api_error", destination=destination)
+    _terminal(setup, token, TerminalOutcome.FAILURE, path, sink_name=sink_name)
+    assert _attempts_at(setup, token, "xform") == [(0, "completed"), (1, "failed")]
+
+    assert _counts(setup) == _Counts(
+        discarded=discarded,
+        categories=[("xform", "api_error", 1)],
+        run_summary_transform=1,
+        analysis_total=1,
+        analysis_by_plugin={"mapper": 1},
+    )
+
+
+@pytest.mark.parametrize(
+    ("attempts", "failed_there"),
+    [
+        ((_FAILED,), True),
+        ((_FAILED, _FAILED), True),
+        ((_PASSED, _FAILED), True),
+        ((_FAILED, _PASSED, _FAILED), True),
+        ((_PASSED,), False),
+        ((_FAILED, _PASSED), False),
+        ((_PASSED, _FAILED, _PASSED), False),
+    ],
+)
+@pytest.mark.parametrize("recorded_backwards", [False, True])
+def test_the_last_attempt_at_the_node_says_whether_the_token_got_past_it(
+    attempts: tuple[bool, ...], failed_there: bool, recorded_backwards: bool
+) -> None:
+    """The token's latest error row is at X and it ended quarantined: did X decide it?
+
+    Only when its last attempt at X did not complete. The attempt number says
+    which one is last, not the order in which the states were written.
+    """
+    setup = _setup(f"last-attempt-{len(attempts)}-{failed_there}-{recorded_backwards}")
+    token = _token(setup, 0)
+    _error(setup, token, "xform", reason="api_error", destination="discard")
+    numbered = list(enumerate(attempts))
+    for number, completed in reversed(numbered) if recorded_backwards else numbered:
+        _attempt(setup, token, "xform", attempt=number, completed=completed)
+    _terminal(setup, token, TerminalOutcome.FAILURE, TerminalPath.QUARANTINED_AT_SOURCE)
+
+    expected = (
+        _Counts(
+            discarded={"xform": 1},
+            categories=[("xform", "api_error", 1)],
+            run_summary_transform=1,
+            analysis_total=1,
+            analysis_by_plugin={"mapper": 1},
+        )
+        if failed_there
+        else _NOTHING_FAILED
+    )
+    assert _counts(setup) == expected
+
+
+def test_a_token_that_failed_at_two_nodes_over_three_drives_counts_once_at_the_last() -> None:
+    """Passed X and Y, went back at a stop; failed at X; driven a third time it passed X and failed at Y.
+
+    The X row is evidence of an attempt that a later one got past. Y decided
+    the row, although the row had passed Y once before.
+    """
+    setup = _setup("two-nodes-three-drives")
+    token = _token(setup, 0)
+    for node in ("xform", "yform"):
+        _attempt(setup, token, node, attempt=0, completed=_PASSED)
+    _attempt(setup, token, "xform", attempt=1, completed=_FAILED)
+    _error(setup, token, "xform", reason="api_error", destination="discard")
+    _attempt(setup, token, "xform", attempt=2, completed=_PASSED)
+    _attempt(setup, token, "yform", attempt=2, completed=_FAILED)
+    _error(setup, token, "yform", reason="validation_failed", destination="discard")
+    _terminal(setup, token, TerminalOutcome.FAILURE, TerminalPath.QUARANTINED_AT_SOURCE)
+    assert _error_created_order(setup, token) == ["xform", "yform"]
+
+    assert _counts(setup) == _Counts(
+        discarded={"yform": 1},
+        categories=[("yform", "validation_failed", 1)],
+        run_summary_transform=1,
+        analysis_total=1,
+        analysis_by_plugin={"scorer": 1},
+    )
+
+
+def test_a_token_that_was_delivered_after_a_failed_attempt_and_a_new_drive_did_not_fail() -> None:
+    """A retried row, as before: an attempt failed and was recorded, a later one passed, and the row was delivered."""
+    setup = _setup("retried-then-delivered")
+    token = _token(setup, 0)
+    _attempt(setup, token, "xform", attempt=0, completed=_FAILED)
+    _error(setup, token, "xform", reason="api_error", destination="discard")
+    _attempt(setup, token, "xform", attempt=1, completed=_PASSED)
+    _terminal(setup, token, TerminalOutcome.SUCCESS, TerminalPath.DEFAULT_FLOW, sink_name="output")
+
+    assert _counts(setup) == _NOTHING_FAILED
+
+
+@pytest.mark.parametrize("created_last", ["ix_node_states_token", "ix_node_states_node", "ix_node_states_run"])
+def test_the_last_attempt_is_looked_up_by_token_and_node_whatever_order_the_indexes_were_created_in(created_last: str) -> None:
+    """Pin the PLAN: each lookup of a token's attempts at a node reads those attempts only.
+
+    A node's id is the same in every run of a pipeline, so a lookup that went
+    by the node alone would read the node's whole history, and one that went
+    by the run would read every state of the run.
+    """
+    column = created_last.removeprefix("ix_node_states_")
+    db = LandscapeDB.in_memory()
+    try:
+        with db.write_connection() as conn:
+            conn.exec_driver_sql(f"DROP INDEX {created_last}")
+            conn.exec_driver_sql(f"CREATE INDEX {created_last} ON node_states ({column}_id)")
+        with db.read_only_connection() as conn:
+            query = deciding_transform_errors(("run-1",)).compile(dialect=sqlite.dialect(), compile_kwargs={"literal_binds": True})
+            plan = _plan(conn, str(query))
+    finally:
+        db.close()
+
+    lookups = [detail for _id, _parent, detail in plan if "node_states" in detail or "attempts_at_node" in detail]
+    assert len(lookups) == 2, plan
+    assert all(detail.startswith("SEARCH") and "(token_id=? AND node_id=?)" in detail for detail in lookups), plan
 
 
 @pytest.mark.parametrize(

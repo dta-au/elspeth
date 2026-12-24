@@ -290,7 +290,7 @@ class TestResumeEntryGuard:
             patch.object(changed, "_acquire_resume_leadership") as acquire,
             pytest.raises(NonResumableRunError, match="rate limit policy") as refused,
         ):
-            changed.resume(point, config, cast(Any, None), payload_store=MockPayloadStore())
+            changed.resume(point, config, cast(Any, None), payload_store=MockPayloadStore(), check_coordination_latch=None, stop_cause=None)
         assert refused.value.cause is ResumeRefusalCause.RATE_LIMIT_POLICY_CHANGED
         acquire.assert_not_called()
         assert _run_status_of(db, run_id) == RunStatus.FAILED
@@ -298,7 +298,9 @@ class TestResumeEntryGuard:
         # The same pipeline under an independently rebuilt matching registry reaches the checkpoint check.
         matching = Orchestrator(db, rate_limit_registry=RateLimitRegistry(original))._resume_coordinator
         with pytest.raises(OrchestrationInvariantError, match="CheckpointManager is required"):
-            matching.resume(point, config, cast(Any, None), payload_store=MockPayloadStore())
+            matching.resume(
+                point, config, cast(Any, None), payload_store=MockPayloadStore(), check_coordination_latch=None, stop_cause=None
+            )
 
     @pytest.mark.parametrize("mode", [RunMode.REPLAY, RunMode.VERIFY])
     @pytest.mark.parametrize("agree", [True, False], ids=["nonlive", "conflicting-settings"])
@@ -309,7 +311,13 @@ class TestResumeEntryGuard:
         settings = make_worker_settings(mode if agree else RunMode.LIVE)
         with pytest.raises(OrchestrationInvariantError, match="Resume requires live mode" if agree else "disagree"):
             coordinator.resume(
-                _resume_point_for("attempt"), cast(Any, config), cast(Any, None), payload_store=MockPayloadStore(), settings=settings
+                _resume_point_for("attempt"),
+                cast(Any, config),
+                cast(Any, None),
+                payload_store=MockPayloadStore(),
+                settings=settings,
+                check_coordination_latch=None,
+                stop_cause=None,
             )
         assert checkpoints.rebase_calls == []
 
@@ -324,7 +332,14 @@ class TestResumeEntryGuard:
         coordinator, checkpoints = _coordinator(db)
 
         with pytest.raises(OrchestrationInvariantError, match=f"Cannot resume {mode.value} run"):
-            coordinator.resume(_resume_point_for("attempt"), cast(Any, None), cast(Any, None), payload_store=MockPayloadStore())
+            coordinator.resume(
+                _resume_point_for("attempt"),
+                cast(Any, None),
+                cast(Any, None),
+                payload_store=MockPayloadStore(),
+                check_coordination_latch=None,
+                stop_cause=None,
+            )
 
         assert checkpoints.rebase_calls == []
 
@@ -358,6 +373,8 @@ class TestResumeEntryGuard:
                 cast(Any, SimpleNamespace(config={})),
                 cast(Any, None),
                 payload_store=MockPayloadStore(),
+                check_coordination_latch=None,
+                stop_cause=None,
             )
 
         assert exc_info.value.cause.value == "canonical_version_changed"
@@ -391,6 +408,8 @@ class TestResumeEntryGuard:
                 cast(Any, SimpleNamespace(config={})),
                 cast(Any, None),
                 payload_store=MockPayloadStore(),
+                check_coordination_latch=None,
+                stop_cause=None,
             )
 
         assert exc_info.value.run_id == "run-running"
@@ -426,6 +445,8 @@ class TestResumeEntryGuard:
                 cast(Any, SimpleNamespace(config={})),
                 cast(Any, None),
                 payload_store=MockPayloadStore(),
+                check_coordination_latch=None,
+                stop_cause=None,
             )
 
         assert leader_id in exc_info.value.reason
@@ -484,6 +505,8 @@ class TestResumeEntryGuard:
                 cast(Any, SimpleNamespace(config={})),
                 cast(Any, None),
                 payload_store=MockPayloadStore(),
+                check_coordination_latch=None,
+                stop_cause=None,
             )
 
         # Admission confirmed by exception TYPE (refusals raise
@@ -501,6 +524,8 @@ class TestResumeEntryGuard:
                 cast(Any, SimpleNamespace(config={})),
                 cast(Any, None),
                 payload_store=MockPayloadStore(),
+                check_coordination_latch=None,
+                stop_cause=None,
             )
 
         assert exc_info.value.run_id == "run-gone"
@@ -533,6 +558,8 @@ class TestResumeEntryGuard:
                 cast(Any, SimpleNamespace(config={})),
                 cast(Any, None),
                 payload_store=MockPayloadStore(),
+                check_coordination_latch=None,
+                stop_cause=None,
             )
 
         assert exc_info.value.run_id == run_id
@@ -554,6 +581,8 @@ class TestResumeEntryGuard:
                 cast(Any, SimpleNamespace(config={})),
                 cast(Any, None),
                 payload_store=MockPayloadStore(),
+                check_coordination_latch=None,
+                stop_cause=None,
             )
 
         # Admission proven by exception TYPE (refusals raise
@@ -596,6 +625,8 @@ class TestResumeCheckpointCurrencyGuard:
                 cast(Any, SimpleNamespace(config={})),
                 graph,
                 payload_store=MockPayloadStore(),
+                check_coordination_latch=None,
+                stop_cause=None,
             )
 
         assert exc_info.value.cause is ResumeRefusalCause.UNCERTAIN_REMOTE_EFFECT
@@ -612,6 +643,8 @@ class TestResumeCheckpointCurrencyGuard:
                 cast(Any, SimpleNamespace(config={})),
                 cast(Any, None),
                 payload_store=MockPayloadStore(),
+                check_coordination_latch=None,
+                stop_cause=None,
             )
 
         assert exc_info.value.run_id == "run-no-cp"
@@ -632,6 +665,8 @@ class TestResumeCheckpointCurrencyGuard:
                 cast(Any, SimpleNamespace(config={})),
                 cast(Any, None),
                 payload_store=MockPayloadStore(),
+                check_coordination_latch=None,
+                stop_cause=None,
             )
 
         assert "cp-old" in exc_info.value.reason
@@ -658,6 +693,8 @@ class TestResumeCheckpointCurrencyGuard:
                 cast(Any, SimpleNamespace(config={})),
                 cast(Any, None),
                 payload_store=MockPayloadStore(),
+                check_coordination_latch=None,
+                stop_cause=None,
             )
         assert exc_info.value.cause is ResumeRefusalCause.CHECKPOINT_NOT_LATEST
 
@@ -689,6 +726,8 @@ class TestResumeCheckpointCurrencyGuard:
                 cast(Any, config),
                 cast(Any, graph),
                 payload_store=MockPayloadStore(),
+                check_coordination_latch=None,
+                stop_cause=None,
             )
 
         assert exc_info.value.run_id == "run-topo-drift"
@@ -723,6 +762,8 @@ class TestResumeCheckpointCurrencyGuard:
                 cast(Any, config),
                 cast(Any, graph),
                 payload_store=MockPayloadStore(),
+                check_coordination_latch=None,
+                stop_cause=None,
             )
 
         assert exc_info.value.run_id == "run-stored-topo-drift"
@@ -757,6 +798,8 @@ class TestResumeCheckpointCurrencyGuard:
                 cast(Any, config),
                 cast(Any, graph),
                 payload_store=MockPayloadStore(),
+                check_coordination_latch=None,
+                stop_cause=None,
             )
 
         assert exc_info.value.cause is ResumeRefusalCause.PLUGIN_IMPLEMENTATION_CHANGED

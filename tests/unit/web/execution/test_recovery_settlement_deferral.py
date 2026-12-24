@@ -21,6 +21,10 @@ from elspeth.web.execution.settlement import BUILD_CHANGED_IMPLEMENTATION, ENGIN
 from elspeth.web.sessions.protocol import RunRecord, SessionOperationAuthority
 from elspeth.web.sessions.service import SessionServiceImpl
 
+_CHANGED = ResumeRefusalCause.PLUGIN_IMPLEMENTATION_CHANGED
+_SETTLED = WorkerRecoveryRefusalResult.SETTLED
+_DEFERRED = WorkerRecoveryRefusalResult.DEFER_TO_RECOVERY
+
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
@@ -284,24 +288,27 @@ async def test_a_refusal_without_an_engine_cause_on_a_running_run_keeps_recovery
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("by_owner", "sources_complete", "settles"),
+    ("by_owner", "sources_complete", "cause", "result", "settlement"),
     [
-        pytest.param(True, False, True, id="owner-interrupted-mid-read"),
-        pytest.param(True, True, False, id="owner-interrupted-sealed"),
-        pytest.param(False, False, False, id="interrupted-by-another"),
+        pytest.param(True, False, _CHANGED, _SETTLED, MID_READ, id="stopped-mid-read, engine-refusal"),
+        pytest.param(True, False, None, _SETTLED, MID_READ, id="stopped-mid-read, other-refusal"),
+        pytest.param(True, True, _CHANGED, _SETTLED, ENGINE_CANNOT_CONTINUE, id="stopped-after-reading, engine-refusal"),
+        pytest.param(True, True, None, WorkerRecoveryRefusalResult.DECLINED, None, id="stopped-after-reading, other-refusal"),
+        pytest.param(False, False, _CHANGED, _DEFERRED, None, id="interrupted-by-another, engine-refusal"),
+        pytest.param(False, True, None, _DEFERRED, None, id="interrupted-by-another, other-refusal"),
     ],
 )
-@pytest.mark.parametrize(
-    "cause", [ResumeRefusalCause.PLUGIN_IMPLEMENTATION_CHANGED, None], ids=["engine-refusal", "precheck-or-envelope-refusal"]
-)
-async def test_engine_refusal_on_an_interrupted_run_settles_only_its_owners_interruption(
-    monkeypatch: pytest.MonkeyPatch, by_owner: bool, sources_complete: bool, settles: bool, cause: ResumeRefusalCause | None
+async def test_a_refusal_to_continue_an_interrupted_run_is_decided_only_when_its_owner_stopped_it(
+    monkeypatch: pytest.MonkeyPatch,
+    by_owner: bool,
+    sources_complete: bool,
+    cause: ResumeRefusalCause | None,
+    result: WorkerRecoveryRefusalResult,
+    settlement: RecoverySettlement | None,
 ) -> None:
-    """The main route's rule: an interrupted run settles only when its owner interrupted it mid-read.
+    """A run stopped in order was to be continued, so its refusal is decided as a running run's is.
 
-    Other interruptions defer to the main route's own outcome. A refusal with
-    no engine cause (a precheck, envelope or late refusal) takes the same
-    decision.
+    An interruption by another defers to the main route's own outcome.
     """
     from elspeth.web.config import WebSettings
 
@@ -327,10 +334,10 @@ async def test_engine_refusal_on_an_interrupted_run_settles_only_its_owners_inte
 
     settled = await ExecutionServiceImpl._settle_worker_recovery_refusal(execution, run.id, lease, cause)
 
-    assert settled is (WorkerRecoveryRefusalResult.SETTLED if settles else WorkerRecoveryRefusalResult.DEFER_TO_RECOVERY)
-    if settles:
-        owner_check.assert_called_once()
-        assert owner_check.call_args.args[1] == str(run.id)
-        assert settle.await_args.args == (run, observation, lease, MID_READ)
+    assert settled is result
+    owner_check.assert_called_once()
+    assert owner_check.call_args.args[1] == str(run.id)
+    if settlement is not None:
+        assert settle.await_args.args == (run, observation, lease, settlement)
     else:
         settle.assert_not_awaited()

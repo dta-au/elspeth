@@ -14,9 +14,10 @@ from httpx import ReadError, Response
 
 from elspeth.web.composer.state import CompositionState, OutputSpec, PipelineMetadata, SourceSpec
 from elspeth.web.coordination import repository
-from elspeth.web.sessions.protocol import CompositionStateData
+from elspeth.web.sessions.protocol import DAMAGED_SESSION_DETAIL, CompositionStateData
 from tests.integration.web.conftest import _save_composition_state_with_compose_authority
 from tests.integration.web.test_execute_terminal_write_held import TEST_CSV, _bounded, _run_with_a_held_write
+from tests.unit.web.coordination.test_ended_run_leases import damage_the_record
 
 
 async def _route_statuses(run: Any, session_id: str, run_id: str) -> tuple[str, str]:
@@ -159,3 +160,13 @@ async def test_queued_run_routes_advance_only_after_the_single_worker_starts(tmp
         assert finished_replay.json() == {"run_id": run_id}
         attempts = await first.client.get(f"/api/sessions/{session_id}/runs", headers=first.headers)
         assert [row["id"] for row in attempts.json()] == [run_id]
+
+        # The session's lease record cannot be read. Nobody holds the session, so a request with a new key
+        # is told of the damage, and not to try again with its key.
+        damage_the_record(first.app.state.session_engine, session_id)
+        refused = await first.client.post(
+            endpoint, params={"state_id": str(revision.id)}, headers=first.headers, json={"execution_key": str(uuid4())}
+        )
+        assert (refused.status_code, refused.json()) == (409, {"detail": DAMAGED_SESSION_DETAIL})
+        # What the key already identifies is still answered: that needs no lease.
+        assert (await submit()).json() == {"run_id": run_id}

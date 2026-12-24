@@ -4,14 +4,11 @@ from __future__ import annotations
 
 import errno
 import threading
-from collections.abc import Mapping, Sequence
-from typing import Any
 from uuid import UUID
 
 import httpx
 import pytest
 from sqlalchemy import delete
-from structlog.testing import capture_logs
 
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.web.composer.progress import ComposerProgressRegistry
@@ -40,10 +37,6 @@ def deployment(tmp_path, monkeypatch):
         yield app, sessions, blobs, tmp_path
     finally:
         sessions._engine.dispose()
-
-
-def _reported_damage(logs: Sequence[Mapping[str, Any]]) -> list[tuple[str, str]]:
-    return [(entry["session_id"], entry["error_type"]) for entry in logs if entry["event"] == "session_archive_leftover_damaged"]
 
 
 async def upload(client: httpx.AsyncClient) -> tuple[UUID, UUID]:
@@ -189,9 +182,8 @@ async def test_half_present_authority_is_reported_without_touching_bytes(deploym
         conn.execute(delete(session_operation_fences_table).where(session_operation_fences_table.c.session_id == str(session_id)))
     with pytest.raises(AuditIntegrityError, match="half-present"):
         sessions.session_operation_authority.archive_cleanup_is_consumed(session_id)
-    with capture_logs() as logs:
-        assert await sessions.reconcile_consumed_archives() == 0
-    assert _reported_damage(logs) == [(str(session_id), "AuditIntegrityError")]
+    assert await sessions.reconcile_consumed_archives() == 0
+    assert sessions._archive_leftovers_kept == {session_id: "AuditIntegrityError"}
     assert next(canonical.glob(f"{blob_id}_*")).read_bytes() == b"x\n1\n"
     assert quarantine.archive_quarantine_paths(data_dir, identity).in_place.is_file()
 
@@ -215,9 +207,8 @@ async def test_consumed_scanner_rejects_unexpected_control_before_deleting_bytes
     monkeypatch.setattr(service_module, "purge_archive_quarantine", real_purge)
     with pytest.raises(quarantine.ArchiveQuarantineIntegrityError, match="invalid entry set"):
         quarantine.list_archive_quarantine_manifests(data_dir, session_id)
-    with capture_logs() as logs:
-        assert await sessions.reconcile_consumed_archives() == 0
-    assert _reported_damage(logs) == [(str(session_id), "ArchiveQuarantineIntegrityError")]
+    assert await sessions.reconcile_consumed_archives() == 0
+    assert sessions._archive_leftovers_kept == {session_id: "ArchiveQuarantineIntegrityError"}
     assert next((data_dir / "blobs" / str(session_id)).glob(f"{blob_id}_*")).read_bytes() == b"x\n1\n"
     assert paths.manifest.is_file()
     assert paths.in_place.is_file()

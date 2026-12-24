@@ -889,7 +889,8 @@ def test_a_stop_owing_only_a_parked_group_failure_is_interrupted_and_resumes(
     print(summary)
     record_property("tally", summary)
     assert statuses["failed"] == 0
-    assert len(parked_only) == 2
+    # The last lost row's error result, seen beside the stop, and the two looks of the end-of-input flush after it.
+    assert len(parked_only) == 3
     assert len(interrupted_owing_a_loss) == 13
 
 
@@ -1029,7 +1030,8 @@ def test_entry_accepts_recoverable_group_while_terminal_refuses_it(tmp_path: Pat
     monkeypatch.setattr(ValueTransform, "process", _lose(_SHAPES[shape][1], ValueTransform.process))
     env = _build(tmp_path, shape)
     with pytest.raises(_ProcessFault):
-        _run(env, _FaultAtRead(119))
+        # The first look at the stop signal after the verdict that leaves the enclosing group owed.
+        _run(env, _FaultAtRead(121))
     with env["db"].connection() as conn:
         run_id = str(conn.execute(select(runs_table.c.run_id)).scalar_one())
     assert RecoveryManager(env["db"], env["checkpoints"]).can_resume(run_id, env["graph"]).can_resume

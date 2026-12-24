@@ -1409,8 +1409,8 @@ class TestRunResumeEviction:
                 return_value=mock_resume_point,
             ),
             patch(
-                "elspeth.core.checkpoint.recovery.RecoveryManager.count_active_scheduler_work",
-                return_value=0,
+                "elspeth.core.checkpoint.recovery.RecoveryManager.count_work_awaiting_resume",
+                return_value=(0, 0),
             ),
             patch(
                 "elspeth.core.checkpoint.recovery.RecoveryManager.count_blocked_barrier_items",

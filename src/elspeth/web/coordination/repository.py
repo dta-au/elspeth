@@ -9,18 +9,20 @@ from __future__ import annotations
 
 import json
 import secrets
+import sqlite3
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import ExitStack, contextmanager
-from dataclasses import asdict, replace
+from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime, timedelta
-from threading import RLock
+from threading import Lock, RLock
 from typing import TYPE_CHECKING, Any, Literal, Protocol, cast, final, get_args
 from uuid import UUID, uuid4
 
+import structlog
 from pydantic import JsonValue
 from sqlalchemy import ColumnElement, Connection, Engine, Row, and_, case, delete, func, insert, select, update
-from sqlalchemy.engine import RowMapping
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.engine import Dialect, RowMapping
+from sqlalchemy.exc import DataError, IntegrityError, OperationalError
 
 from elspeth.contracts.auth import AuthProviderType
 from elspeth.contracts.blobs import (
@@ -69,6 +71,7 @@ from elspeth.contracts.enums import CreationModality
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.hashing import is_lower_sha256_hex, stable_hash
+from elspeth.core.landscape.database import sqlite_result_code
 from elspeth.web.coordination import mutation_connection_registry as _mutation_connection_registry
 from elspeth.web.coordination.approval_authority import (
     ApprovalGateInputs,
@@ -214,6 +217,8 @@ if TYPE_CHECKING:
     from elspeth.web.sessions.inline_blob_preflight import SessionInlineBlobSnapshot
     from elspeth.web.sessions.prompt_file_review import PromptReviewSnapshot
 
+slog = structlog.get_logger()
+
 _MAX_SESSION_ID_COLLISION_ATTEMPTS = 8
 _MUTATION_CONNECTION_REGISTRY = _mutation_connection_registry._MUTATION_CONNECTION_REGISTRY
 
@@ -319,6 +324,25 @@ def _new_lease_token(*, owner_instance_id: str) -> str:
     return token
 
 
+@final
+@dataclass(frozen=True, slots=True)
+class OperationIdentity:
+    """The operation id and lease token of one acquisition.
+
+    An acquisition that may send its statement more than once makes its
+    identity first and gives it to every try, so that a later try recognises
+    the row an earlier one wrote when that one's answer did not arrive.
+    """
+
+    operation_id: str
+    lease_token: str
+
+
+def new_operation_identity(*, owner_instance_id: str) -> OperationIdentity:
+    _validate_owner(owner_instance_id)
+    return OperationIdentity(_new_operation_id(), _new_lease_token(owner_instance_id=owner_instance_id))
+
+
 _EXECUTION_RELEASE_LOSS_ISSUER = object()
 
 
@@ -337,10 +361,135 @@ class CanonicalExecutionReleaseLoss(SessionOperationFenceLost):
 
 
 class SessionOperationConflictError(RuntimeError):
-    """A live holder, or an owner that is not provably expired, blocks claim."""
+    """A live holder, or an owner that is not provably expired, blocks claim.
 
-    def __init__(self) -> None:
+    ``session_of_ended_run_lease`` names the session when the row in the way is
+    a run's lease that has run out while the server that holds it lives: that
+    server's next recovery pass releases it.
+    """
+
+    def __init__(self, *, session_of_ended_run_lease: str | None = None) -> None:
         super().__init__("session operation is already active")
+        self.session_of_ended_run_lease = session_of_ended_run_lease
+
+
+class SessionOperationRecordDamagedError(SessionOperationConflictError):
+    """The session's stored lease record cannot be read: one of its values is not what this release writes.
+
+    A relative of the conflict: the record is in the way of every operation
+    in its session, and of that session only, until it is repaired by hand.
+    Nothing waits for that, and the session's user is told of the damage.
+    ``error_type`` names the class of the decoding error. Whatever meets the
+    record, it is reported where it is read, once in this process for each
+    session and cause.
+    """
+
+    def __init__(self, *, session_id: str, error_type: str) -> None:
+        super().__init__()
+        self.args = ("session operation record is damaged",)
+        self.session_id = session_id
+        self.error_type = error_type
+
+
+def _stored_value_is_undecodable(error: Exception, dialect: Dialect) -> BaseException | None:
+    """The decoding error of a read of lease rows, or ``None`` for any other error of that read.
+
+    SQLite's driver reports a stored text that is no UTF-8 as an
+    ``OperationalError`` without a result code of the library: that is an
+    answer about a row, and no statement that got none. A PostgreSQL driver
+    reports a stored time it cannot hand over as a data error of its own,
+    without a code of the server: the server sent the row and no error.
+    """
+    if isinstance(error, (ValueError, TypeError)):
+        return error
+    cause = error.orig if isinstance(error, (OperationalError, DataError)) else None
+    if isinstance(error, OperationalError) and isinstance(cause, sqlite3.Error) and sqlite_result_code(cause) == sqlite3.SQLITE_OK:
+        return cause
+    if (
+        isinstance(error, DataError)
+        and dialect.name == "postgresql"
+        and isinstance(cause, dialect.loaded_dbapi.DataError)
+        and cause.diag.sqlstate is None
+    ):
+        return error.orig
+    return None
+
+
+@contextmanager
+def _lease_row_read(conn: Connection, session_id: str) -> Iterator[None]:
+    """Around the read of one session's lease row: a stored value that cannot be decoded is that record's damage, and is typed here.
+
+    Nothing but that one read and the look at what it returned goes inside: a
+    statement that gets no answer and an error of this process's own code
+    keep their way.
+    """
+    try:
+        yield
+    except Exception as error:
+        damage = _stored_value_is_undecodable(error, conn.dialect)
+        if damage is None:
+            raise
+        _report_damaged_record(session_id, type(damage).__name__)
+        raise SessionOperationRecordDamagedError(session_id=session_id, error_type=type(damage).__name__) from error
+
+
+def _lease_row_as_written(row: Row[Any] | None) -> Row[Any] | None:
+    """The row as it was read, where each of its values is of the type this release writes.
+
+    A store can hand back a value of another type without an error (SQLite
+    keeps what it is given). Such a value would fail at its first use, as an
+    error of this process's own code. It is the record's damage, and is
+    refused inside the read. Nothing is converted and nothing is guessed.
+    """
+    if row is None:
+        return None
+    texts = (row.session_id, row.operation_id, row.lease_token, row.operation_kind, row.owner_instance_id)
+    times = (row.lease_expires_at,) if row.released_at is None else (row.lease_expires_at, row.released_at)
+    if (
+        any(type(text) is not str for text in texts)
+        or type(row.operation_epoch) is not int
+        or any(type(at) is not datetime for at in times)
+    ):
+        raise TypeError("a stored value of the lease record is of another type than this release writes")
+    return row
+
+
+# Damaged lease records this process has reported, by session and cause. The oldest is forgotten first.
+_DAMAGED_RECORDS_REPORTED: dict[tuple[str, str], None] = {}
+_DAMAGED_RECORDS_REMEMBERED = 10_000
+_DAMAGED_RECORDS_LOCK = Lock()
+
+
+def read_lease_row(conn: Connection, session_id: str, *, for_update: bool = False) -> Row[Any] | None:
+    """One session's lease row for a reader outside the lease's own statements, through the same typed read."""
+    statement = select(session_operation_fences_table).where(session_operation_fences_table.c.session_id == session_id)
+    with _lease_row_read(conn, session_id):
+        return _lease_row_as_written(conn.execute(statement.with_for_update() if for_update else statement).one_or_none())
+
+
+def _report_damaged_record(session_id: str, error_type: str) -> None:
+    """Say once in this process, for each session and cause, that the session's lease record cannot be read.
+
+    Nobody holds such a record, so work that is refused like work whose
+    session is busy would otherwise say nothing: a sweep passes over it, a
+    request is answered and a queued turn ends, each without a word here.
+    """
+    reported = (session_id, error_type)
+    with _DAMAGED_RECORDS_LOCK:
+        if reported in _DAMAGED_RECORDS_REPORTED:
+            return
+        _DAMAGED_RECORDS_REPORTED[reported] = None
+        while len(_DAMAGED_RECORDS_REPORTED) > _DAMAGED_RECORDS_REMEMBERED:
+            del _DAMAGED_RECORDS_REPORTED[next(iter(_DAMAGED_RECORDS_REPORTED))]
+    slog.warning(
+        "session_operation.lease_record_damaged",
+        session_id=session_id,
+        error_type=error_type,
+        operator_action=(
+            "look at this session's row in session_operation_fences: one of its stored values cannot be read; "
+            "until it is repaired no work starts in this session, all other sessions go on"
+        ),
+    )
 
 
 class SessionDerivedCustodyError(RuntimeError):
@@ -5258,9 +5407,12 @@ class _SessionOperationAuthorityRepository:
         raise NotImplementedError(f"{type(self).__name__} must provide a locked same-session transaction")
 
     def _select_fence(self, conn: Connection, *, session_id: str) -> Row[Any] | None:
-        return conn.execute(
-            select(session_operation_fences_table).where(session_operation_fences_table.c.session_id == session_id)
-        ).one_or_none()
+        with _lease_row_read(conn, session_id):
+            return _lease_row_as_written(
+                conn.execute(
+                    select(session_operation_fences_table).where(session_operation_fences_table.c.session_id == session_id)
+                ).one_or_none()
+            )
 
     def _expired_owner_allows_takeover(
         self,
@@ -5375,6 +5527,51 @@ class _SessionOperationAuthorityRepository:
         so readers coexist with each other and with one live writer. Every
         other kind is exclusive and advances the row by epoch.
         """
+        return self._acquire(
+            session_id=session_id,
+            operation_kind=operation_kind,
+            owner_instance_id=owner_instance_id,
+            lease_seconds=lease_seconds,
+            identity=None,
+        )
+
+    def acquire_identified(
+        self,
+        *,
+        session_id: UUID,
+        operation_kind: SessionOperationKind,
+        owner_instance_id: str,
+        lease_seconds: int,
+        identity: OperationIdentity,
+    ) -> SessionOperationContext:
+        """Acquire for an exclusive operation that may send this statement again.
+
+        The caller makes ``identity`` once and gives it to every try. The row
+        is written with it, and a try that finds the row live under exactly
+        this identity, owner and kind extends it and returns it, with the
+        epoch the row has: an earlier try, whose answer did not arrive, wrote
+        it.
+        """
+        if type(identity) is not OperationIdentity or operation_kind is SessionOperationKind.BLOB_READ:
+            raise ValueError("identity must be an OperationIdentity of an exclusive acquisition")
+        return self._acquire(
+            session_id=session_id,
+            operation_kind=operation_kind,
+            owner_instance_id=owner_instance_id,
+            lease_seconds=lease_seconds,
+            identity=identity,
+        )
+
+    def _acquire(
+        self,
+        *,
+        session_id: UUID,
+        operation_kind: SessionOperationKind,
+        owner_instance_id: str,
+        lease_seconds: int,
+        identity: OperationIdentity | None,
+    ) -> SessionOperationContext:
+        """The one implementation of :meth:`acquire` and :meth:`acquire_identified`."""
         if type(session_id) is not UUID:
             raise ValueError("session_id must be a UUID")
         _validate_kind(operation_kind)
@@ -5396,7 +5593,155 @@ class _SessionOperationAuthorityRepository:
                 operation_kind=operation_kind,
                 owner_instance_id=owner_instance_id,
                 lease_seconds=lease_seconds,
+                identity=identity,
             )
+
+    def release_ended_run_leases(
+        self,
+        *,
+        owner_instance_id: str,
+        held: Callable[[], frozenset[OperationIdentity]],
+        live_run_ids: frozenset[str],
+        row_is_left: Callable[[str, Exception], bool],
+        row_stays: Callable[[str], None],
+    ) -> int:
+        """Release every run's lease of this server that has run out and that nothing in this process holds any more.
+
+        The recovery pass calls this first. Such a row is left by a lease that
+        ran out before its release was answered, and by an earlier process
+        that had the same instance id. ``held`` names the leases this process
+        has an open obligation for, and ``live_run_ids`` the runs whose worker
+        still lives here: neither is released. ``held`` is asked after the
+        rows have been read: an obligation is opened before its row is
+        written, so a lease taken while this step runs is named too.
+
+        The list does not depend on one row. Where a row's operation or token
+        cannot be read, only the sessions are listed, and each row is known
+        by its own read under its session's lock.
+
+        Each release is of the exact row (operation, token and epoch) of this
+        owner and of kind ``EXECUTE``, unreleased and past its deadline in
+        database time, under the session's lock. A row that anything has
+        taken or released since it was found is left as it is; no other kind
+        and no other server's row is touched. Returns how many were released.
+
+        Each row is released by itself. An error at one row's lock, read or
+        release is given to ``row_is_left`` with the row's session: where it
+        says yes the row stays as it is and the step goes on with the next
+        row, otherwise the step ends with that error. ``row_stays`` is told
+        the session of each row that is still an unreleased run lease of this
+        server and that the step had no cause to release: one that is held,
+        whose run lives here, or that has not run out.
+        """
+        _validate_owner(owner_instance_id)
+        if type(live_run_ids) is not frozenset or any(type(run_id) is not str for run_id in live_run_ids):
+            raise TypeError("live_run_ids must be a frozenset of exact strings")
+        fences = session_operation_fences_table
+        ended = (
+            fences.c.owner_instance_id == owner_instance_id,
+            fences.c.operation_kind == SessionOperationKind.EXECUTE.value,
+            fences.c.released_at.is_(None),
+        )
+        found: list[tuple[str, OperationIdentity | None]]
+        try:
+            with self._engine.connect() as conn:
+                found = [
+                    (row.session_id, OperationIdentity(row.operation_id, row.lease_token))
+                    for row in conn.execute(select(fences.c.session_id, fences.c.operation_id, fences.c.lease_token).where(*ended)).all()
+                ]
+        except Exception as error:
+            if _stored_value_is_undecodable(error, self._engine.dialect) is None:
+                raise
+            with self._engine.connect() as conn:
+                found = [(session_id, None) for session_id in conn.execute(select(fences.c.session_id).where(*ended)).scalars()]
+
+        def held_now() -> frozenset[OperationIdentity]:
+            identities = held()
+            if type(identities) is not frozenset or any(type(identity) is not OperationIdentity for identity in identities):
+                raise TypeError("held must name a frozenset of OperationIdentity")
+            return identities
+
+        held_after_the_list = held_now()
+        released = 0
+        for session_id, listed in found:
+            if listed in held_after_the_list:
+                row_stays(session_id)
+                continue
+            try:
+                with self._locked_transaction(session_id) as conn:
+                    row = self._select_fence(conn, session_id=session_id)
+                    database_now = sessions_database_now(conn)
+                    if (
+                        row is None
+                        or row.released_at is not None
+                        or row.owner_instance_id != owner_instance_id
+                        or row.operation_kind != SessionOperationKind.EXECUTE.value
+                    ):
+                        # No run lease of this server any more.
+                        continue
+                    read = OperationIdentity(row.operation_id, row.lease_token)
+                    # A row the list could not name is known by this read, and whether it is held is asked after it.
+                    stays = (
+                        _ensure_utc(row.lease_expires_at) > database_now
+                        or ((read != listed) if listed is not None else (read in held_now()))
+                        or (
+                            bool(live_run_ids)
+                            and conn.execute(
+                                select(runs_table.c.id)
+                                .where(runs_table.c.session_id == session_id, runs_table.c.id.in_(sorted(live_run_ids)))
+                                .limit(1)
+                            ).first()
+                            is not None
+                        )
+                    )
+                    if not stays:
+                        result = conn.execute(
+                            update(fences)
+                            .where(
+                                fences.c.session_id == session_id,
+                                fences.c.operation_id == row.operation_id,
+                                fences.c.lease_token == row.lease_token,
+                                fences.c.operation_epoch == row.operation_epoch,
+                                fences.c.operation_kind == SessionOperationKind.EXECUTE.value,
+                                fences.c.owner_instance_id == owner_instance_id,
+                                fences.c.released_at.is_(None),
+                            )
+                            .values(released_at=database_now)
+                        )
+                        if result.rowcount != 1:
+                            raise AuditIntegrityError("an ended run lease changed under its session lock")
+            except Exception as error:
+                # This one row's error. The caller knows an answer of the store from none.
+                if not row_is_left(session_id, error):
+                    raise
+                continue
+            if stays:
+                row_stays(session_id)
+            else:
+                # Counted once its transaction has committed.
+                released += 1
+        return released
+
+    def unreleased_holder(self, session_id: UUID) -> OperationIdentity | None:
+        """Read which operation holds this session's lease row unreleased; ``None`` when none does.
+
+        A plain read on a connection of its own: it takes neither the session
+        lock nor a row lock, so it does not wait for a writer. It says nothing
+        about whether the lease has run out.
+        """
+        if type(session_id) is not UUID:
+            raise ValueError("session_id must be a UUID")
+        with self._engine.connect() as conn:
+            row = conn.execute(
+                select(
+                    session_operation_fences_table.c.operation_id,
+                    session_operation_fences_table.c.lease_token,
+                    session_operation_fences_table.c.released_at,
+                ).where(session_operation_fences_table.c.session_id == str(session_id))
+            ).one_or_none()
+        if row is None or row.released_at is not None:
+            return None
+        return OperationIdentity(row.operation_id, row.lease_token)
 
     def _advance_exclusive_fence_on_connection(
         self,
@@ -5406,6 +5751,7 @@ class _SessionOperationAuthorityRepository:
         operation_kind: SessionOperationKind,
         owner_instance_id: str,
         lease_seconds: int,
+        identity: OperationIdentity | None = None,
     ) -> SessionOperationContext:
         session_row = conn.execute(
             select(sessions_table.c.archived_at).where(sessions_table.c.id == session_id_text).with_for_update()
@@ -5424,16 +5770,48 @@ class _SessionOperationAuthorityRepository:
             raise SessionOperationFenceLost(FenceLossReason.OWNER_INACTIVE)
         if released_at is None:
             if lease_expires_at > database_now:
+                if (
+                    identity is not None
+                    and row.operation_id == identity.operation_id
+                    and row.lease_token == identity.lease_token
+                    and row.owner_instance_id == owner_instance_id
+                    and row.operation_kind == operation_kind.value
+                ):
+                    # An earlier try of this same acquisition wrote the row.
+                    extended = conn.execute(
+                        update(session_operation_fences_table)
+                        .where(
+                            session_operation_fences_table.c.session_id == session_id_text,
+                            session_operation_fences_table.c.operation_id == row.operation_id,
+                            session_operation_fences_table.c.lease_token == row.lease_token,
+                            session_operation_fences_table.c.operation_epoch == row.operation_epoch,
+                            session_operation_fences_table.c.released_at.is_(None),
+                        )
+                        .values(lease_expires_at=database_now + timedelta(seconds=lease_seconds))
+                    )
+                    if extended.rowcount != 1:
+                        raise SessionOperationFenceLost(FenceLossReason.STALE_EPOCH)
+                    return SessionOperationContext(
+                        fence=SessionOperationFence(
+                            session_id=session_id_text,
+                            operation_id=row.operation_id,
+                            lease_token=row.lease_token,
+                            operation_epoch=row.operation_epoch,
+                        ),
+                        operation_kind=operation_kind,
+                    )
                 raise SessionOperationConflictError
             if not self._expired_owner_allows_takeover(
                 conn,
                 owner_instance_id=row.owner_instance_id,
                 database_now=database_now,
             ):
-                raise SessionOperationConflictError
+                raise SessionOperationConflictError(
+                    session_of_ended_run_lease=session_id_text if row.operation_kind == SessionOperationKind.EXECUTE.value else None
+                )
 
-        operation_id = _new_operation_id()
-        lease_token = _new_lease_token(owner_instance_id=owner_instance_id)
+        operation_id = identity.operation_id if identity is not None else _new_operation_id()
+        lease_token = identity.lease_token if identity is not None else _new_lease_token(owner_instance_id=owner_instance_id)
         operation_epoch = row.operation_epoch + 1
         result = conn.execute(
             update(session_operation_fences_table)
@@ -6518,9 +6896,14 @@ class PostgresSessionOperationRepository(_SessionOperationAuthorityRepository):
             yield conn
 
     def _select_fence(self, conn: Connection, *, session_id: str) -> Row[Any] | None:
-        return conn.execute(
-            select(session_operation_fences_table).where(session_operation_fences_table.c.session_id == session_id).with_for_update()
-        ).one_or_none()
+        with _lease_row_read(conn, session_id):
+            return _lease_row_as_written(
+                conn.execute(
+                    select(session_operation_fences_table)
+                    .where(session_operation_fences_table.c.session_id == session_id)
+                    .with_for_update()
+                ).one_or_none()
+            )
 
     def _expired_owner_allows_takeover(
         self,

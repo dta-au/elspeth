@@ -122,7 +122,7 @@ from elspeth.web.coordination.contracts import (
     SessionOperationKind,
 )
 from elspeth.web.coordination.database_clock import database_now
-from elspeth.web.coordination.lifecycle import _RENEWAL_MAX_CONSECUTIVE_TRANSIENT_FAILURES, SessionOperationLease
+from elspeth.web.coordination.lifecycle import SessionOperationLease
 from elspeth.web.coordination.quota_authority import (
     RUN_TOKEN_USAGE_PAGE,
     ProviderAttempt,
@@ -139,6 +139,7 @@ from elspeth.web.coordination.quota_authority import (
 from elspeth.web.coordination.repository import (
     PostgresSessionOperationRepository,
     SessionDerivedCustodyError,
+    SessionOperationRecordDamagedError,
     _ForkCreationTransaction,
     _RepositoryInterpretationMutations,
     _RepositoryMutationState,
@@ -176,13 +177,12 @@ from elspeth.web.sessions._persist_payload import (
 from elspeth.web.sessions.archive_quarantine import (
     ArchiveQuarantineError,
     ArchiveQuarantineIdentity,
+    archive_quarantine_entries,
     archive_quarantine_operation_ids,
-    archive_quarantine_session_ids,
     canonical_archive_present,
     list_archive_quarantine_manifests,
     prepare_archive_quarantine,
     purge_archive_quarantine,
-    reports_storage_failure,
     restore_archive_quarantine,
     retire_archive_quarantine,
     stage_archive_quarantine,
@@ -447,6 +447,7 @@ from elspeth.web.sessions.protocol import (
     TransitionResponseSettlement,
     TrustModeAutoCommitRevokedError,
     UnavailableCompositionStateVersion,
+    UnnamedRunRowError,
     decode_stored_composition_validation_errors,
     ordinary_proposal_rejected_payload,
     serialize_composition_validation_errors,
@@ -847,6 +848,10 @@ class SessionServiceImpl:
             raise ValueError("profile-aware session validation requires the authoritative catalog")
         self._engine = engine
         self._data_dir = data_dir
+        # What the last cleanup of deleted sessions' files could not clear, by
+        # session with the type of the failure, and how many entries it did not know.
+        self._archive_leftovers_kept: dict[UUID, str] = {}
+        self._archive_entries_unknown = 0
         self._telemetry = telemetry
         self._log = log
         self._plugin_snapshot_factory = plugin_snapshot_factory
@@ -2728,24 +2733,28 @@ class SessionServiceImpl:
         blob writers and serializes replica cleanup; the DB proof releases its
         transaction before any blocking filesystem work begins.
 
-        A damaged obligation costs only its own session: it is reported, kept
-        for repair by hand, and the pass goes on. A failure of the storage or
-        the database ends the pass. Returns how many obligations were retired.
+        A session whose leftover is damaged or cannot be cleared keeps it, and
+        the others go on; it is reported once per cause and once when it is
+        settled. A folder that cannot be listed at all, and a sessions store
+        that fails, are nobody's leftover and end the pass.
         """
         if self._data_dir is None:
             return 0
         data_dir = self._data_dir
+        kept_before = self._archive_leftovers_kept
 
-        def _sync() -> int:
+        def _sync() -> tuple[int, dict[UUID, str], int]:
             retired = 0
-            listing = archive_quarantine_session_ids(data_dir)
-            if listing.unassigned_entries:
-                self._log.error("session_archive_leftover_unassigned", entries=listing.unassigned_entries)
-            for session_id in listing.session_ids:
-                with try_blob_custody_session_lock(self._engine, str(session_id)) as acquired:
-                    if not acquired:
-                        continue
-                    try:
+            kept: dict[UUID, str] = {}
+            entries = archive_quarantine_entries(data_dir)
+            for session_id in entries.session_ids:
+                try:
+                    with try_blob_custody_session_lock(self._engine, str(session_id)) as acquired:
+                        if not acquired:
+                            # Not looked at, so what was known of it stands.
+                            if session_id in kept_before:
+                                kept[session_id] = kept_before[session_id]
+                            continue
                         if not self._session_operation_authority.archive_cleanup_is_consumed(session_id):
                             continue
                         # Validate all obligations before deleting any one of them.
@@ -2757,17 +2766,32 @@ class SessionServiceImpl:
                             purge_archive_quarantine(data_dir, identity, canonical)
                             retire_archive_quarantine(data_dir, identity)
                             retired += 1
-                    except (ArchiveQuarantineError, AuditIntegrityError) as damage:
-                        if reports_storage_failure(damage):
-                            raise
-                        self._log.error(
-                            "session_archive_leftover_damaged",
-                            session_id=str(session_id),
-                            error_type=type(damage).__name__,
-                        )
-            return retired
+                except (ArchiveQuarantineError, AuditIntegrityError, SessionOperationRecordDamagedError, OSError) as failure:
+                    kept[session_id] = type(failure).__name__
+            return retired, kept, entries.unknown
 
-        return cast(int, await self._run_sync(_sync))
+        retired, kept, unknown = cast("tuple[int, dict[UUID, str], int]", await self._run_sync(_sync))
+        self._report_archive_leftovers(kept, unknown)
+        return retired
+
+    def _report_archive_leftovers(self, kept: dict[UUID, str], unknown: int) -> None:
+        """Say what changed since the last cleanup; never a path, a file's name or an error's text."""
+        before, self._archive_leftovers_kept = self._archive_leftovers_kept, kept
+        for session_id, error_type in kept.items():
+            if session_id not in before or before[session_id] != error_type:
+                self._log.error(
+                    "session_archive_leftover_kept",
+                    session_id=str(session_id),
+                    error_type=error_type,
+                    leftovers_kept=len(kept),
+                    operator_action="repair the file store or the deletion record of this session; each pass tries again",
+                )
+        for session_id in before:
+            if session_id not in kept:
+                self._log.info("session_archive_leftover_settled", session_id=str(session_id), leftovers_kept=len(kept))
+        unknown_before, self._archive_entries_unknown = self._archive_entries_unknown, unknown
+        if unknown != unknown_before:
+            self._log.warning("session_archive_folder_unknown_entries", entries=unknown)
 
     async def archive_session(self, session_id: UUID) -> None:
         """Archive through one exact DB fence and durable filesystem obligation."""
@@ -8057,6 +8081,7 @@ class SessionServiceImpl:
         source: TokenUsageSource,
         run_id: UUID | None,
         entries: tuple[TokenUsageEntry, ...],
+        stopping: threading.Event | None = None,
     ) -> tuple[str, ...]:
         """Charge provider calls whose evidence is not a Composer audit cohort (Task I1).
 
@@ -8068,7 +8093,8 @@ class SessionServiceImpl:
         each page the lease is renewed here, once the page has given the
         session lock back: the background renewal waits on that same lock and
         must not have to win it between two pages. A passing database error in
-        that renewal is tried again while the lease can still hold. A lease that
+        that renewal is tried again while the lease can still hold and
+        ``stopping``, the server's own stop signal, is not set. A lease that
         is really lost raises ``SessionOperationFenceLost`` and ends the
         caller's loop.
         """
@@ -8105,19 +8131,19 @@ class SessionServiceImpl:
                     recorded_at=database_now(conn),
                 )
             if source == "run":
-                self._renew_after_usage_page(session_operation_context, started_at=started_at)
+                self._renew_after_usage_page(session_operation_context, started_at=started_at, stopping=stopping)
             return recorded
 
         return cast("tuple[str, ...]", await self._run_sync(_sync))
 
-    def _renew_after_usage_page(self, context: SessionOperationContext, *, started_at: float) -> None:
+    def _renew_after_usage_page(self, context: SessionOperationContext, *, started_at: float, stopping: threading.Event | None) -> None:
         """Renew a run's lease after one charged page, as patiently as its background renewal.
 
         The page is committed, so an ``OperationalError`` here says nothing
-        against the run: the renewal is tried again, as often in a row as the
-        background renewal allows and only while a lease that was live at
-        ``started_at`` can still be. The database decides each attempt; an
+        against the run: the renewal is tried again while a lease that was live
+        at ``started_at`` can still be. The database decides each attempt; an
         expired or taken lease raises ``SessionOperationFenceLost`` at once.
+        A server that stops does not wait for the store: the error is raised.
         """
         failures = 0
         while True:
@@ -8127,10 +8153,9 @@ class SessionServiceImpl:
             except OperationalError as error:
                 failures += 1
                 elapsed = monotonic() - started_at
-                if (
-                    failures >= _RENEWAL_MAX_CONSECUTIVE_TRANSIENT_FAILURES
-                    or elapsed + _USAGE_PAGE_RENEWAL_PAUSE_SECONDS >= self._session_operation_lease_seconds
-                ):
+                if elapsed + _USAGE_PAGE_RENEWAL_PAUSE_SECONDS >= self._session_operation_lease_seconds:
+                    raise
+                if stopping is not None and stopping.is_set():
                     raise
                 # exc_info is omitted: SQLAlchemy cause chains carry the database URL.
                 self._log.warning(
@@ -8448,9 +8473,9 @@ class SessionServiceImpl:
             ),
         )
 
-    async def list_recoverable_run_records(self) -> tuple[RunRecord | DamagedRunRecordError, ...]:
+    async def list_recoverable_run_records(self) -> tuple[RunRecord | DamagedRunRecordError | UnnamedRunRowError, ...]:
         return cast(
-            "tuple[RunRecord | DamagedRunRecordError, ...]",
+            "tuple[RunRecord | DamagedRunRecordError | UnnamedRunRowError, ...]",
             await self._run_sync(
                 RepositoryGlobalRunRecoveryAuthority(self._engine).list_recoverable_run_records,
             ),

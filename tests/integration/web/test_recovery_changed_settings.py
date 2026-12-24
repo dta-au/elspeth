@@ -21,9 +21,19 @@ from elspeth.core.landscape.schema import runs_table
 from elspeth.core.payload_ledger.provisioning import require_ready_payload_root
 from elspeth.engine.orchestrator.abandon import abandon_leaderless_run
 from elspeth.web import operator_telemetry
-from elspeth.web.execution.recovery import observe_run
+from elspeth.web.execution.recovery import HANDOVERS_AT_ONE_EPOCH_LIMIT, observe_run
+from elspeth.web.execution.settlement import CONTINUATIONS_USED_UP, NOTHING_WRITTEN
 from elspeth.web.sessions.protocol import SESSION_TERMINAL_RUN_STATUS_VALUES, RunRecord
-from tests.helpers.recovered_run_app import admit_runs, ended, kill_before_the_first_effect, lose_workers, recovery_app, request
+from tests.helpers.recovered_run_app import (
+    admit_runs,
+    count_failed_attempts,
+    ended,
+    kill_before_the_first_effect,
+    lose_workers,
+    pass_often,
+    recovery_app,
+    request,
+)
 
 _CHANGES = pytest.mark.parametrize(
     ("before", "after", "message"),
@@ -31,15 +41,14 @@ _CHANGES = pytest.mark.parametrize(
         pytest.param(
             {"plugin_allowlist": ("transform:passthrough",)},
             {"plugin_allowlist": ()},
-            "The plugins or rules of this server are not the ones that this run began with, and the run cannot continue; run it "
-            "again. What it has already written is kept.",
+            "The plugins or rules of this server are not the ones that this run began with, and the run cannot continue; run it again.",
             id="plugins",
         ),
         pytest.param(
             {"secret_key": "the first secret key of this deployment"},
             {"secret_key": "the second secret key of this deployment"},
             "The connections or credentials that are available to this run are not the same as when it began, and the run cannot "
-            "continue; run it again. What it has already written is kept.",
+            "continue; run it again.",
             id="credentials",
         ),
     ],
@@ -49,7 +58,7 @@ _CHANGES = pytest.mark.parametrize(
 async def _left_open(app: FastAPI, run: RunRecord, logs: list[Any]) -> None:
     """Wait until a worker has failed without an ending for its run and is gone, so that it writes nothing any more."""
     async with asyncio.timeout(60):
-        while not any(entry["event"] == "run_failure_audit_record_not_ended" for entry in logs):
+        while not any(entry["event"] == "run_worker_failure_left_to_recovery" for entry in logs):
             await asyncio.sleep(0.05)
         while str(run.id) in app.state.execution_service.get_live_run_ids():
             await asyncio.sleep(0.05)
@@ -108,7 +117,7 @@ async def test_a_run_killed_before_its_first_effect_ends_after_a_settings_change
     assert {key: shown[key] for key in ("status", "settlement", "error")} == {
         "status": "cancelled",
         "settlement": "stopped_by_system",
-        "error": message,
+        "error": f"{message} {NOTHING_WRITTEN}",
     }
     assert (audit.status, audit.admission_prepared) == (RunStatus.INTERRUPTED, True)
     assert again.status_code == 202, again.text
@@ -122,14 +131,14 @@ async def test_a_run_killed_before_its_first_effect_ends_after_a_settings_change
             {"execution_rate_limit": RateLimitSettings(default_requests_per_minute=7)},
             None,
             "The rate limits for this run's external calls changed while it was in progress, and the run cannot continue under "
-            "other limits; run it again. What it has already written is kept.",
+            "other limits; run it again.",
             id="rate-limits",
         ),
         pytest.param(
             {},
             TelemetrySettings(granularity="rows"),
             "The settings of this server that are recorded with a run are not the ones that this run began with, and the run "
-            "cannot continue; run it again. What it has already written is kept.",
+            "cannot continue; run it again.",
             id="recorded-settings",
         ),
     ],
@@ -157,32 +166,41 @@ async def test_a_run_killed_before_its_first_effect_ends_when_its_audit_header_n
     assert {key: shown[key] for key in ("status", "settlement", "error")} == {
         "status": "cancelled",
         "settlement": "stopped_by_system",
-        "error": message,
+        "error": f"{message} {NOTHING_WRITTEN}",
     }
     assert (audit.status, audit.admission_prepared) == (RunStatus.INTERRUPTED, True)
     assert again.status_code == 202, again.text
 
 
 @pytest.mark.asyncio
-async def test_a_restart_that_fails_ends_the_run_in_both_stores(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """An error that nobody foresaw, before the engine leads the run, still ends its audit record."""
+async def test_a_restart_that_always_fails_ends_the_run_alike_in_both_stores(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """An error that nobody foresaw, before the engine leads the run: it is tried again, and then the run is stopped."""
     run = await kill_before_the_first_effect(monkeypatch, tmp_path)
 
     def fails(*_args: object, **_kwargs: object) -> None:
         raise RuntimeError("the restart failed")
 
     monkeypatch.setattr(RunLifecycleRepository, "_observe_header_on", fails)
+    attempts = count_failed_attempts(monkeypatch)
+    pass_often(monkeypatch)
     second = recovery_app(tmp_path)
     async with second.router.lifespan_context(second):
         await ended(second, run)
         shown = (await request(second, "GET", f"/api/runs/{run.id}")).json()
         audit = observe_run(second.state.settings.get_landscape_url(), str(run.id), create_tables=False)
-    assert (shown["status"], audit.status, audit.live_leader) == ("failed", RunStatus.FAILED, False), shown
+        again = await request(second, "POST", f"/api/sessions/{run.session_id}/execute")
+    assert (len(attempts), audit.status, audit.live_leader) == (HANDOVERS_AT_ONE_EPOCH_LIMIT, RunStatus.INTERRUPTED, False)
+    assert {key: shown[key] for key in ("status", "settlement", "error")} == {
+        "status": "cancelled",
+        "settlement": "stopped_by_system",
+        "error": CONTINUATIONS_USED_UP.told_with(rows_written=False).message,
+    }
+    assert again.status_code == 202, again.text
 
 
 @pytest.mark.asyncio
 async def test_a_damaged_run_gets_no_ending_when_it_starts_again(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Its audit header no longer fits its permit: it waits for the repair, and only its own session waits with it."""
+    """Its audit header no longer fits its permit: it waits for the repair, through more passes than failed tries may use up."""
     run = await kill_before_the_first_effect(monkeypatch, tmp_path)
     second = recovery_app(tmp_path)
     url = second.state.settings.get_landscape_url()
@@ -194,9 +212,13 @@ async def test_a_damaged_run_gets_no_ending_when_it_starts_again(tmp_path: Path,
         return cast(str, before)
 
     as_written = set_catalog("f" * 64)
-    with capture_logs() as logs:
+    with monkeypatch.context() as patched:
+        attempts = count_failed_attempts(patched)
+        pass_often(patched)
         async with second.router.lifespan_context(second):
-            await _left_open(second, run, logs)
+            async with asyncio.timeout(60):
+                while len(attempts) <= HANDOVERS_AT_ONE_EPOCH_LIMIT + 1:
+                    await asyncio.sleep(0.02)
             damaged = await second.state.session_service.get_run(run.id)
             audit = observe_run(url, str(run.id), create_tables=False)
             other = await request(second, "GET", "/api/sessions")
@@ -255,7 +277,7 @@ async def test_a_run_ended_only_in_the_audit_record_ends_with_a_message(tmp_path
     assert {key: shown[key] for key in ("status", "settlement", "error")} == {
         "status": "cancelled",
         "settlement": "stopped_by_system",
-        "error": "This run was interrupted and then ended, and it cannot be continued here; run it again. What it has already written is kept.",
+        "error": f"This run was interrupted and then ended, and it cannot be continued here; run it again. {NOTHING_WRITTEN}",
     }
 
 

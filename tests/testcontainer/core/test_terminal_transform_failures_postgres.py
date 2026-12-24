@@ -19,6 +19,8 @@ from sqlalchemy import select
 from tests.helpers.postgres_target import postgres_test_target
 from tests.unit.core.landscape.test_terminal_transform_failures import (
     _NOTHING_FAILED,
+    _attempt,
+    _attempts_at,
     _completed_state,
     _Counts,
     _counts,
@@ -34,6 +36,7 @@ from elspeth.contracts.enums import TerminalOutcome, TerminalPath
 from elspeth.core.landscape.data_flow import errors as data_flow_errors
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.schema import node_states_table, transform_errors_table
+from elspeth.core.landscape.terminal_transform_failures import deciding_transform_errors
 
 pytestmark = pytest.mark.testcontainer
 
@@ -104,6 +107,32 @@ def test_a_failed_token_counts_beside_tokens_that_completed_the_node_on_postgres
         analysis_total=1,
         analysis_by_plugin={"mapper": 1},
     )
+
+
+def test_the_last_attempt_at_the_node_decides_on_postgres(postgres_db: LandscapeDB) -> None:
+    """Passed X and then failed there when driven again: counted. Failed X and then passed it: not counted."""
+    setup = _setup("pg-passed-then-failed", db=postgres_db)
+    failed_at_last, passed_at_last = _token(setup, 0), _token(setup, 1)
+    _attempt(setup, failed_at_last, "xform", attempt=0, completed=True)
+    _attempt(setup, failed_at_last, "xform", attempt=1, completed=False)
+    _attempt(setup, passed_at_last, "xform", attempt=0, completed=False)
+    _attempt(setup, passed_at_last, "xform", attempt=1, completed=True)
+    for token in (failed_at_last, passed_at_last):
+        _error(setup, token, "xform", reason="api_error", destination="discard")
+        _terminal(setup, token, TerminalOutcome.FAILURE, TerminalPath.QUARANTINED_AT_SOURCE)
+    assert _attempts_at(setup, failed_at_last, "xform") == [(0, "completed"), (1, "failed")]
+    assert _attempts_at(setup, passed_at_last, "xform") == [(0, "failed"), (1, "completed")]
+
+    assert _counts(setup) == _Counts(
+        discarded={"xform": 1},
+        categories=[("xform", "api_error", 1)],
+        run_summary_transform=1,
+        analysis_total=1,
+        analysis_by_plugin={"mapper": 1},
+    )
+    with setup.db.connection() as conn:
+        listed = conn.execute(select(deciding_transform_errors((setup.run_id,)).subquery().c.token_id)).scalars().all()
+    assert listed == [failed_at_last]
 
 
 def test_a_created_at_tie_counts_the_token_once_on_postgres(postgres_db: LandscapeDB, monkeypatch: pytest.MonkeyPatch) -> None:

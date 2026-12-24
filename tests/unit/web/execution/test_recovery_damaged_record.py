@@ -10,7 +10,7 @@ from unittest.mock import AsyncMock, Mock
 from uuid import uuid4
 
 import pytest
-from sqlalchemy import update
+from sqlalchemy import text, update
 from sqlalchemy.exc import OperationalError
 from structlog.testing import capture_logs
 
@@ -27,11 +27,12 @@ from elspeth.web.execution import recovery as recovery_module
 from elspeth.web.execution.recovery import (
     RecoveryObservation,
     RunRecoveryCoordinator,
-    _record_of,
     _require_records_agree,
     interruption_entry_point,
     observe_run,
 )
+from elspeth.web.execution.settlement import RecoveryDeferralCause, RunRecoveryDeferred
+from elspeth.web.landscape_access import record_of_run
 from elspeth.web.sessions.protocol import (
     DamagedRunRecordError,
     RunRecord,
@@ -56,7 +57,7 @@ def _database_failure() -> OperationalError:
     ],
 )
 def test_damage_met_in_a_runs_own_rows_names_the_run(failure: Exception) -> None:
-    with pytest.raises(DamagedRunRecordError) as caught, _record_of("run-1"):
+    with pytest.raises(DamagedRunRecordError) as caught, record_of_run("run-1"):
         raise failure
     assert (caught.value.run_id, caught.value.error_type) == ("run-1", type(failure).__name__)
     assert caught.value.__cause__ is failure
@@ -65,13 +66,13 @@ def test_damage_met_in_a_runs_own_rows_names_the_run(failure: Exception) -> None
 
 @pytest.mark.parametrize("failure", [FrameworkBugError("bug"), OrchestrationInvariantError("bug"), TypeError("bug"), _database_failure()])
 def test_program_errors_and_database_errors_pass_through(failure: Exception) -> None:
-    with pytest.raises(type(failure)) as caught, _record_of("run-1"):
+    with pytest.raises(type(failure)) as caught, record_of_run("run-1"):
         raise failure
     assert caught.value is failure
 
 
 def test_a_store_that_does_not_answer_the_recorder_passes_through() -> None:
-    with pytest.raises(LandscapeRecordError) as caught, _record_of("run-1"):
+    with pytest.raises(LandscapeRecordError) as caught, record_of_run("run-1"):
         raise LandscapeRecordError("database query failed") from _database_failure()
     assert not isinstance(caught.value, DamagedRunRecordError)
 
@@ -213,7 +214,7 @@ async def test_a_damaged_run_is_counted_and_logged_once_and_the_pass_goes_on(mon
     coordinator = RunRecoveryCoordinator(sessions, execution, Mock(spec=BlobServiceImpl), landscape_url="sqlite://", create_tables=False)
     visited: list[Any] = []
 
-    async def visit(run: RunRecord) -> None:
+    async def visit(run: RunRecord, *, early: bool) -> None:
         visited.append(run.id)
         if run is damaged:
             coordinator._set_aside(DamagedRunRecordError(str(run.id), error_type="ValueError"))
@@ -276,7 +277,7 @@ async def test_a_listed_run_whose_visit_failed_is_not_looked_at_again_in_that_pa
     failure = _database_failure()
     first_visit = [True]
 
-    async def visit(_run: RunRecord) -> None:
+    async def visit(_run: RunRecord, *, early: bool) -> None:
         if not first_visit:
             raise failure
         first_visit.clear()
@@ -298,6 +299,8 @@ def _second_look_at(run: Mock, observation: RecoveryObservation, monkeypatch: py
     coordinator = RunRecoveryCoordinator(
         sessions, execution_service_double(), Mock(spec=BlobServiceImpl), landscape_url="sqlite://", create_tables=False
     )
+    # The run's resume record lies in the audit store, which these cases do not have.
+    monkeypatch.setattr(coordinator, "_require_resume_record", AsyncMock(spec=coordinator._require_resume_record))
     return coordinator, sessions
 
 
@@ -329,6 +332,7 @@ async def test_a_live_leader_takes_only_a_run_at_work_off_the_list(
     ("session_status", "sources_complete", "cancelled", "read_by_a_visit"),
     [
         ("running", False, None, True),
+        # Whether a run whose sources are complete goes on depends on it as well.
         ("running", True, None, True),
         ("running", False, "requested", False),
         ("cancelled", True, "by recovery", True),
@@ -349,8 +353,108 @@ async def test_the_second_look_reads_the_interrupter_only_where_a_visit_does(
     observation = RecoveryObservation(RunStatus.INTERRUPTED, False, None, sources_complete=sources_complete)
     coordinator, _sessions = _second_look_at(run, observation, monkeypatch)
     damage = DamagedRunRecordError(str(run.id), error_type="AuditIntegrityError")
-    monkeypatch.setattr(recovery_module, "interruption_entry_point", Mock(spec=interruption_entry_point, side_effect=damage))
+    monkeypatch.setattr(recovery_module, "_read_interruption", Mock(spec=recovery_module._read_interruption, side_effect=damage))
     assert await coordinator._still_damaged(str(run.id)) is read_by_a_visit
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("landscape_status", "interrupted_by", "handed_over"),
+    [
+        (RunStatus.RUNNING, None, True),
+        (None, None, True),
+        (RunStatus.INTERRUPTED, "run", True),
+        (RunStatus.INTERRUPTED, "abandon", False),
+        (RunStatus.FAILED, None, False),
+    ],
+)
+async def test_the_second_look_reads_the_permit_of_every_run_that_a_visit_hands_over(
+    monkeypatch: pytest.MonkeyPatch, landscape_status: RunStatus | None, interrupted_by: str | None, handed_over: bool
+) -> None:
+    run = Mock(spec=RunRecord, id=uuid4(), status="running", saga_state=RunSagaState.RUNNING, cancel_requested_at=None)
+    observation = RecoveryObservation(landscape_status, False, None, sources_complete=True)
+    coordinator, sessions = _second_look_at(run, observation, monkeypatch)
+    sessions.verify_recoverable_start_permit = AsyncMock(
+        spec=SessionServiceImpl.verify_recoverable_start_permit,
+        side_effect=DamagedRunRecordError(str(run.id), error_type="AuditIntegrityError"),
+    )
+    read = Mock(spec=recovery_module._read_interruption, return_value=(interrupted_by, landscape_status == RunStatus.INTERRUPTED))
+    monkeypatch.setattr(recovery_module, "_read_interruption", read)
+    assert await coordinator._still_damaged(str(run.id)) is handed_over
+
+
+def test_a_damaged_time_in_the_history_a_run_is_judged_by_names_the_run(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Whether a run still advances is read from its own leaderships, once it has had many."""
+    url = _landscape_with_run(tmp_path, "run-1")
+    with LandscapeDB.from_url(url, create_tables=False) as db, db.engine.begin() as connection:
+        connection.execute(text("UPDATE run_coordination_events SET recorded_at = 'no time'"))
+    assert observe_run(url, "run-1", create_tables=False).advances
+    monkeypatch.setattr(recovery_module, "RESUME_LEADER_EPOCH_CEILING", 1)
+    with pytest.raises(DamagedRunRecordError) as caught:
+        observe_run(url, "run-1", create_tables=False)
+    assert (caught.value.run_id, caught.value.error_type) == ("run-1", "ValueError")
+
+
+@pytest.mark.asyncio
+async def test_a_deferred_run_is_not_looked_at_twice_in_a_pass_and_stays_listed(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Its audit store gave the visit no answer, so a second look in the same pass would only wait for it again."""
+    run = Mock(spec=RunRecord, id=uuid4())
+    sessions = Mock(spec=SessionServiceImpl)
+    sessions.list_recoverable_run_records = AsyncMock(spec=SessionServiceImpl.list_recoverable_run_records, return_value=(run,))
+    sessions.read_recoverable_run_record = AsyncMock(spec=SessionServiceImpl.read_recoverable_run_record, return_value=None)
+    execution = execution_service_double()
+    coordinator = RunRecoveryCoordinator(sessions, execution, Mock(spec=BlobServiceImpl), landscape_url="sqlite://", create_tables=False)
+    coordinator._set_aside(DamagedRunRecordError(str(run.id), error_type="ValueError"))
+    deferral = RunRecoveryDeferred(RecoveryDeferralCause.AUDIT_STORE_UNANSWERED)
+    monkeypatch.setattr(coordinator, "_recover_candidate", AsyncMock(spec=coordinator._recover_candidate, side_effect=deferral))
+    assert await coordinator.recover() == {str(run.id)}
+    sessions.read_recoverable_run_record.assert_not_awaited()
+    execution.set_damaged_runs.assert_called_once_with({str(run.id): "ValueError"})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("record", ["sound", "damaged", "nothing left to recover"])
+async def test_the_hand_over_count_of_a_run_outside_the_candidates_follows_its_own_record(record: str) -> None:
+    """A damaged record decides nothing about the count, and it does not end the pass."""
+    run_id = str(uuid4())
+    sessions = Mock(spec=SessionServiceImpl)
+    sessions.list_recoverable_run_records = AsyncMock(spec=SessionServiceImpl.list_recoverable_run_records, return_value=())
+    sessions.read_recoverable_run_record = AsyncMock(
+        spec=SessionServiceImpl.read_recoverable_run_record,
+        return_value=Mock(spec=RunRecord) if record == "sound" else None,
+        side_effect=DamagedRunRecordError(run_id, error_type="ValueError") if record == "damaged" else None,
+    )
+    coordinator = RunRecoveryCoordinator(
+        sessions, execution_service_double(), Mock(spec=BlobServiceImpl), landscape_url="sqlite://", create_tables=False
+    )
+    coordinator._handed_over[run_id] = (4, 2)
+    assert await coordinator.recover() == frozenset()
+    assert coordinator._handed_over == ({} if record == "nothing left to recover" else {run_id: (4, 2)})
+
+
+@pytest.mark.asyncio
+async def test_a_lasting_error_at_the_row_of_a_run_outside_the_candidates_is_logged_once_and_the_pass_goes_on() -> None:
+    """An error that is no damage belongs to that run too: its count stays, and the runs beside it are visited in every pass."""
+    run_id, candidate = str(uuid4()), Mock(spec=RunRecord, id=uuid4())
+    sessions = Mock(spec=SessionServiceImpl)
+    sessions.list_recoverable_run_records = AsyncMock(spec=SessionServiceImpl.list_recoverable_run_records, return_value=(candidate,))
+    sessions.read_recoverable_run_record = AsyncMock(
+        spec=SessionServiceImpl.read_recoverable_run_record, side_effect=RuntimeError("the read failed")
+    )
+    coordinator = RunRecoveryCoordinator(
+        sessions, execution_service_double(), Mock(spec=BlobServiceImpl), landscape_url="sqlite://", create_tables=False
+    )
+    coordinator._handed_over[run_id] = (4, 2)
+    visit = AsyncMock(spec=coordinator._recover_candidate)
+    with pytest.MonkeyPatch.context() as patched, capture_logs() as logs:
+        patched.setattr(coordinator, "_recover_candidate", visit)
+        for _ in range(3):
+            assert await coordinator.recover() == frozenset()
+    assert visit.await_count == 3
+    assert coordinator._handed_over == {run_id: (4, 2)}
+    assert [(entry["event"], entry["run_id"], entry["error_type"]) for entry in logs] == [
+        ("run_recovery_candidate_failed", run_id, "RuntimeError")
+    ]
 
 
 @pytest.mark.asyncio
@@ -386,7 +490,7 @@ async def test_a_listed_run_at_work_in_this_process_is_not_visited_and_leaves_th
     coordinator = RunRecoveryCoordinator(sessions, execution, Mock(spec=BlobServiceImpl), landscape_url="sqlite://", create_tables=False)
     visit = AsyncMock(
         spec=coordinator._recover_candidate,
-        side_effect=lambda _run: coordinator._set_aside(DamagedRunRecordError(str(run.id), error_type="ValueError")),
+        side_effect=lambda _run, *, early: coordinator._set_aside(DamagedRunRecordError(str(run.id), error_type="ValueError")),
     )
     monkeypatch.setattr(coordinator, "_recover_candidate", visit)
     observation = RecoveryObservation(RunStatus.RUNNING, True, None)

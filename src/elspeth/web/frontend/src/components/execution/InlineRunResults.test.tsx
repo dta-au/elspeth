@@ -367,7 +367,7 @@ describe("InlineRunResults", () => {
   });
 
   it("shows a settled run's message after reload, when no progress is attached", async () => {
-    const message = "This run was interrupted while reading its input; run it again.";
+    const message = "This run was interrupted while reading its input. Its output is missing or incomplete. Run it again.";
     const loadRuns = vi.fn(async () => "loaded" as const);
     useExecutionStore.setState({
       loadRuns,

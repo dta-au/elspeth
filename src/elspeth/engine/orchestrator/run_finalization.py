@@ -64,6 +64,15 @@ class RunFinalization:
             self._stop_attempted = True
 
     @staticmethod
+    def heartbeat_failure(heartbeat: RunHeartbeatThread | None) -> BaseException | None:
+        """The fatal error that the beat thread stored and nobody has raised yet, if any.
+
+        It is on no error chain of the run's own thread, so an ending that
+        depends on what went wrong has to ask for it.
+        """
+        return None if heartbeat is None else heartbeat.fatal_failure()
+
+    @staticmethod
     def check_final_heartbeat(heartbeat: RunHeartbeatThread | None) -> None:
         if heartbeat is None:
             return
@@ -74,11 +83,25 @@ class RunFinalization:
         else:
             heartbeat.raise_fatal_failure()
 
-    def release(self, factory: RecorderFactory, *, coordination_token: CoordinationToken, authority_lost: bool = False) -> None:
-        """Release at most once, after heartbeat quiescence and a durable terminal status or caller refusal."""
+    def release(
+        self,
+        factory: RecorderFactory,
+        *,
+        coordination_token: CoordinationToken,
+        authority_lost: bool = False,
+        left_for_successor: bool = False,
+    ) -> None:
+        """Release at most once, after heartbeat quiescence and one of three endings.
+
+        A durable terminal status; a caller that no longer owns the run
+        (``authority_lost``); or a run that this leader leaves RUNNING for a
+        successor because the audit database gave no answer
+        (``left_for_successor``). The last two record no status: the seat is
+        vacated so that the successor need not wait for it to lapse.
+        """
         if self.release_attempted or not self._heartbeat_stopped:
             return
-        if not authority_lost and (self.status is None or self.status is RunStatus.RUNNING):
+        if not (authority_lost or left_for_successor) and (self.status is None or self.status is RunStatus.RUNNING):
             return
         with best_effort("Release run leader seat", run_id=coordination_token.run_id):
             self.release_attempted = True

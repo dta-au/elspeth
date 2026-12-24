@@ -737,6 +737,7 @@ class TestEofGating:
                 pending_tokens={},
                 coalesce_executor=None,
                 coalesce_node_map={},
+                check_coordination_latch=None,
             )
 
     def test_in_flight_row_joins_the_single_final_batch(self) -> None:

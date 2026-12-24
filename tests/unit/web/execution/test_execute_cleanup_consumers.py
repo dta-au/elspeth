@@ -716,19 +716,25 @@ async def test_actual_cancel_while_a_damaged_runs_lease_closes_leaves_alone(actu
 
 
 @pytest.mark.asyncio
-async def test_actual_store_failure_while_a_damaged_runs_lease_closes_is_logged_for_that_run(actual, monkeypatch, tmp_path):
-    failure = OperationalError("UPDATE session_operation_fences", {}, Exception("the store did not answer"))
+@pytest.mark.parametrize("answer_lost", [True, False])
+async def test_actual_failure_while_a_damaged_runs_lease_closes_is_logged_for_that_run(actual, monkeypatch, tmp_path, answer_lost):
+    """A lost answer to the release is none: the store shows the lease released when it is asked again."""
+    failure = (
+        OperationalError("UPDATE session_operation_fences", {}, Exception("the store did not answer"))
+        if answer_lost
+        else RuntimeError("a fault of this process")
+    )
 
-    def not_answered():
+    def fail():
         raise failure
 
     actual.witnessed_cleanup_errors.append(failure)
-    coordinator, run_id = await _pass_over_a_damaged_run(actual, monkeypatch, tmp_path, not_answered)
+    coordinator, run_id = await _pass_over_a_damaged_run(actual, monkeypatch, tmp_path, fail)
     with capture_logs() as logs:
         await asyncio.wait_for(coordinator.recover(), 5)
-    assert [(event["run_id"], event["error_type"]) for event in logs if event["event"] == "run_recovery_candidate_failed"] == [
-        (str(run_id), "OperationalError")
-    ]
+    assert [(event["run_id"], event["error_type"]) for event in logs if event["event"] == "run_recovery_candidate_failed"] == (
+        [] if answer_lost else [(str(run_id), "RuntimeError")]
+    )
     assert actual.service.get_damaged_run_ids() == {str(run_id)}
 
 

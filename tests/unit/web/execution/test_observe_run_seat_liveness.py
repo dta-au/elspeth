@@ -23,7 +23,7 @@ from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.errors import LandscapeRecordError
 from elspeth.core.landscape.factory import RecorderFactory
 from elspeth.core.landscape.schema import runs_table
-from elspeth.web.execution.recovery import observe_run
+from elspeth.web.execution.recovery import interrupted_by_its_owner, observe_run
 from elspeth.web.sessions.protocol import DamagedRunRecordError
 from tests.fixtures.landscape import expire_leader_seat, leader_coordination_token
 
@@ -130,3 +130,29 @@ def test_a_waiting_run_costs_one_read_of_its_release_and_one_of_its_checkpoint(t
     more = read[len([statement for statement in statements["live"] if statement.startswith("SELECT")]) :]
     assert [statement.split(" FROM ")[0].split(".")[0] for statement in more] == ["SELECT runs", "SELECT checkpoints"]
     assert more[0].startswith(_RELEASE_READ)
+
+
+@pytest.mark.parametrize(
+    ("read", "columns"),
+    [
+        (observe_run, "FROM sink_effects WHERE sink_effects.run_id = ? AND sink_effects.state IN"),
+        (interrupted_by_its_owner, "SELECT run_coordination_events.context_json FROM run_coordination_events"),
+    ],
+    ids=["rows-written", "who-interrupted"],
+)
+def test_the_database_refuses_a_write_on_the_connection_of_these_reads(tmp_path: Path, read: Callable[..., object], columns: str) -> None:
+    """Recovery only looks here. A connection that could write takes part in the store's writes."""
+    landscape_url = f"sqlite:///{tmp_path / 'audit.db'}"
+    _seed_run(landscape_url, "run-a", status=RunStatus.INTERRUPTED, seat="released")
+    refuses_writes: list[bool] = []
+
+    def before(_conn: Any, cursor: Any, statement: str, *_rest: Any) -> None:
+        if columns in " ".join(statement.split()):
+            refuses_writes.append(cursor.connection.execute("PRAGMA query_only").fetchone() == (1,))
+
+    event.listen(Engine, "before_cursor_execute", before)
+    try:
+        read(landscape_url, "run-a", create_tables=False)
+    finally:
+        event.remove(Engine, "before_cursor_execute", before)
+    assert refuses_writes == [True]

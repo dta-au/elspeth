@@ -31,7 +31,7 @@ _CREDENTIALS = [
 ]
 _CHANGED = (
     "The connections or credentials that are available to this run are not the same as when it began, and the run cannot "
-    "continue; run it again. What it has already written is kept."
+    "continue; run it again."
 )
 
 
@@ -95,10 +95,11 @@ async def test_a_running_server_continues_the_run_and_logs_its_wait_once(tmp_pat
     async def often(*args: Any, interval_seconds: float, **kwargs: Any) -> None:
         await periodic(*args, interval_seconds=0.1, **kwargs)
 
-    async def counted(coordinator: Any) -> None:
+    async def counted(coordinator: Any, *, early: bool = False) -> frozenset[str]:
         nonlocal passes
-        await one_pass(coordinator)
+        undecided = await one_pass(coordinator, early=early)
         passes += 1
+        return undecided
 
     async def several_passes() -> None:
         until = passes + 4
@@ -180,9 +181,9 @@ async def test_a_pass_that_cannot_look_at_the_waiting_run_logs_nothing(tmp_path:
     coordinators: list[Any] = []
     one_pass = app_module.RunRecoveryCoordinator.recover
 
-    async def kept(coordinator: Any) -> None:
+    async def kept(coordinator: Any, *, early: bool = False) -> frozenset[str]:
         coordinators.append(coordinator)
-        await one_pass(coordinator)
+        return await one_pass(coordinator, early=early)
 
     monkeypatch.setattr(app_module.RunRecoveryCoordinator, "recover", kept)
     monkeypatch.delenv("AZURE_CONTENT_SAFETY_KEY")

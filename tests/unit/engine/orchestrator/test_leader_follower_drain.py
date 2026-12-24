@@ -4,7 +4,7 @@
 Drives the coordinator with a fake processor and fake monotonic/sleep so the
 poll/latch/reap/warn/sleep mechanics are asserted in isolation:
 
-  - per-iteration order shutdown -> latch -> (drain) -> reap -> recheck -> warn -> sleep;
+  - per-iteration order latch -> shutdown -> (drain) -> reap -> recheck -> warn -> sleep;
   - neither loop ends while a peer holds a claim; each says so once per interval;
   - work that no peer holds ends the pending-sink drain after its bound (never raises);
   - a productive drain iteration continues WITHOUT sleeping;
@@ -27,6 +27,11 @@ from elspeth.contracts.coordination import DEFAULT_RUN_LIVENESS_WINDOW_SECONDS
 from elspeth.contracts.errors import RunWorkerEvictedError
 from elspeth.engine.orchestrator.leader_follower_drain import PEER_WAIT_WARNING_SECONDS, LeaderFollowerDrain
 
+# Every scripted wait here ends; the longest one covers 10,000 seconds of a peer's work
+# and stays below this number of questions. Both loops ask for peer leases in every
+# round, so a loop that lost its way out fails its test and does not run on.
+_MOST_QUESTIONS = 10_000
+
 
 class _FakeProcessor:
     """State-driven fake of the narrow processor surface the drain polls."""
@@ -41,8 +46,11 @@ class _FakeProcessor:
         self.taken_back = 0
         self.recovered: Callable[[_FakeProcessor], int] | None = None
         self.on_reap: Callable[[_FakeProcessor], None] | None = None
+        self.questions = 0
 
     def has_peer_active_leases(self) -> bool:
+        self.questions += 1
+        assert self.questions <= _MOST_QUESTIONS, "the loop has no way out"
         return self.peer_active
 
     def has_scheduled_work(self) -> bool:
@@ -422,6 +430,25 @@ def test_drain_bounds_standstill_and_not_the_length_of_the_work() -> None:
     _make(proc, monotonic=lambda: now, sleeps=[], sleep=sleep, poll_interval=10.0).drain_pending_sink_work(slow_write)
 
     assert now == 3_000.0 + 3.0 * DEFAULT_RUN_LIVENESS_WINDOW_SECONDS
+
+
+@pytest.mark.parametrize("loop", ["wait", "drain"])
+def test_a_lost_authority_is_reported_before_the_stop_it_raised(loop: str) -> None:
+    """A caller that lost its authority sets the stop signal too. Its refusal is what leaves the loop."""
+
+    class _LeaseLost(Exception):
+        pass
+
+    def refuse() -> None:
+        raise _LeaseLost
+
+    drain = _make(_FakeProcessor(peer_active=True), monotonic=_FakeClock([0.0]), sleeps=[], shutdown_set=True, latch=refuse)
+
+    with pytest.raises(_LeaseLost):
+        if loop == "wait":
+            drain.wait_for_peer_leases()
+        else:
+            drain.drain_pending_sink_work(lambda: False)
 
 
 def test_drain_raises_make_shutdown_error_on_shutdown() -> None:

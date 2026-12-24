@@ -1,6 +1,8 @@
 """Terminal handoff preserves engine truth and atomically commits its event."""
 
 import asyncio
+import errno
+import sqlite3
 from uuid import UUID, uuid4
 
 import pytest
@@ -12,7 +14,12 @@ from structlog.testing import capture_logs
 from elspeth.contracts.enums import RunStatus
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.session_operation import SessionOperationKind
+from elspeth.core.payload_ledger.binding import PayloadBindingError
+from elspeth.core.payload_ledger.files import PayloadUnavailableError
+from elspeth.core.payload_ledger.provisioning import PayloadProvisioningError
+from elspeth.web.coordination.contracts import FenceLossReason, SessionOperationFenceLost
 from elspeth.web.execution.recovery import RecoveryObservation, project_terminal
+from elspeth.web.execution.settlement import RecoveryDeferralCause, RunRecoveryDeferred
 from elspeth.web.sessions.engine import create_session_engine
 from elspeth.web.sessions.models import run_events_table
 from elspeth.web.sessions.schema import initialize_session_schema
@@ -21,6 +28,7 @@ from elspeth.web.sessions.telemetry import build_sessions_telemetry
 from tests.helpers import execution_custody
 from tests.helpers.execution_custody import ExecutionTestCustody
 from tests.helpers.session_fences import seed_live_operation_context
+from tests.helpers.session_store_errors import busy_store, refused, sqlite_engine, undecodable_text
 from tests.helpers.start_permits import store_issued_permit
 from tests.unit.web.blobs.test_service import _seed_active_run
 from tests.unit.web.blobs.test_service_fencing import _insert_session
@@ -544,7 +552,7 @@ async def test_recovery_restores_an_envelope_only_after_admission(monkeypatch, t
     async def restore(*args, **kwargs):
         order.append("restore")
         if route == "restore-error":
-            raise OSError("package file unreadable")
+            raise RuntimeError("package metadata damaged")
         if route in {"admitted-no-settlement", "admitted-ended-meanwhile"}:
             # Selects no settlement, so the callback returns False.
             raise ExecutionEnvelopeRefused(EnvelopeRecoveryReason.SOURCE_UNAVAILABLE)
@@ -565,7 +573,11 @@ async def test_recovery_restores_an_envelope_only_after_admission(monkeypatch, t
         side_effect=execution._settle_admission_refusal if route == "refusal-error" else None,
     )
     if route == "refusal-error":
-        monkeypatch.setattr(service_module, "open_landscape_db", Mock(spec=service_module.open_landscape_db, side_effect=OSError("away")))
+        monkeypatch.setattr(
+            service_module,
+            "open_landscape_db",
+            Mock(spec=service_module.open_landscape_db, side_effect=RuntimeError("audit record unreadable")),
+        )
     monkeypatch.setattr(execution, "_settle_admission_refusal", admission_refusal)
     original_acquire = SessionOperationLease.acquire
     acquired = []
@@ -598,7 +610,7 @@ async def test_recovery_restores_an_envelope_only_after_admission(monkeypatch, t
     try:
         with capture_logs() as logs:
             await coordinator.recover()
-        failed = [("run_recovery_candidate_failed", str(run.id), "OSError")]
+        failed = [("run_recovery_candidate_failed", str(run.id), "RuntimeError")]
         assert [event for event in _recovery_events(logs) if event[0].endswith("failed")] == (
             failed if route in {"restore-error", "refusal-error"} else []
         )
@@ -663,6 +675,9 @@ async def test_recovery_restores_an_envelope_only_after_admission(monkeypatch, t
 class _Candidates:
     """Discovery double: the recoverable runs a pass sees, in order."""
 
+    session_operation_authority = None
+    session_operation_owner_instance_id = "web-test"
+
     def __init__(self, runs):
         self._runs = tuple(runs)
 
@@ -687,6 +702,9 @@ class _LiveRuns:
     def get_live_run_ids(self):
         return self._live
 
+    async def release_ended_run_leases(self, authority, *, owner_instance_id):
+        return 0
+
 
 def _loop_coordinator(monkeypatch, runs, failures, *, live_ids=()):
     """A coordinator whose per-candidate step records each visit and raises the scripted failure."""
@@ -698,7 +716,7 @@ def _loop_coordinator(monkeypatch, runs, failures, *, live_ids=()):
     coordinator = RunRecoveryCoordinator(_Candidates(candidates), _LiveRuns(live_ids), None, landscape_url="sqlite://", create_tables=False)
     visited = []
 
-    async def recover_candidate(candidate):
+    async def recover_candidate(candidate, *, early):
         visited.append(candidate.id)
         if candidate.id in failures:
             raise failures[candidate.id]
@@ -707,16 +725,143 @@ def _loop_coordinator(monkeypatch, runs, failures, *, live_ids=()):
     return coordinator, visited
 
 
-def _operational_error():
+@pytest.mark.asyncio
+@pytest.mark.parametrize("early", [False, True])
+async def test_a_pass_first_releases_this_servers_ended_run_leases_and_then_lists_its_candidates(early):
+    """The first step of every pass, with the session store's own authority and this server's id."""
+    from elspeth.web.execution.recovery import RunRecoveryCoordinator
+
+    steps = []
+
+    class Sessions(_Candidates):
+        session_operation_authority = object()
+        session_operation_owner_instance_id = "web-this-server"
+
+        async def list_recoverable_run_records(self):
+            steps.append("candidates listed")
+            return await super().list_recoverable_run_records()
+
+    class Execution(_LiveRuns):
+        async def release_ended_run_leases(self, authority, *, owner_instance_id):
+            steps.append(("ended run leases released", authority is Sessions.session_operation_authority, owner_instance_id))
+            return 0
+
+    coordinator = RunRecoveryCoordinator(Sessions(()), Execution(), None, landscape_url="sqlite://", create_tables=False)
+    await coordinator.recover(early=early)
+
+    assert steps == [("ended run leases released", True, "web-this-server"), "candidates listed"]
+
+
+@pytest.mark.asyncio
+async def test_a_first_step_that_the_store_does_not_answer_ends_the_pass_with_that_error():
+    """As a pass ends whose list of candidates gets no answer: nothing more is done in it, and the next pass tries again."""
     from sqlalchemy.exc import OperationalError
 
-    return OperationalError("UPDATE runs", {}, Exception("database is locked"))
+    from elspeth.web.execution.recovery import RunRecoveryCoordinator, is_retryable_recovery_failure
+
+    steps = []
+
+    class Sessions(_Candidates):
+        async def list_recoverable_run_records(self):
+            steps.append("candidates listed")
+            return await super().list_recoverable_run_records()
+
+    class Execution(_LiveRuns):
+        answers = False
+
+        async def release_ended_run_leases(self, authority, *, owner_instance_id):
+            if not self.answers:
+                raise _operational_error()
+            return 0
+
+    execution = Execution()
+    coordinator = RunRecoveryCoordinator(Sessions(()), execution, None, landscape_url="sqlite://", create_tables=False)
+    with pytest.raises(OperationalError) as raised:
+        await coordinator.recover()
+    assert is_retryable_recovery_failure(raised.value, sqlite_engine()) and steps == []
+
+    execution.answers = True
+    await coordinator.recover()
+    assert steps == ["candidates listed"]
+
+
+def _operational_error():
+    return busy_store()
 
 
 def _refused_admission():
     from elspeth.web.async_workers import WORKER_ADMISSION_REFUSED
 
     return WORKER_ADMISSION_REFUSED("shared pool admission refused")
+
+
+def _stale_file():
+    return OSError(errno.ESTALE, "stale file handle")
+
+
+def _payload_binding(cause, kind=PayloadBindingError):
+    error = kind("the payload root's binding")
+    error.__cause__ = cause
+    return error
+
+
+@pytest.mark.parametrize(
+    ("make_failure", "no_answer"),
+    [
+        pytest.param(_stale_file, True, id="stale"),
+        pytest.param(lambda: TimeoutError(errno.ETIMEDOUT, "timed out"), True, id="timed-out"),
+        pytest.param(lambda: PermissionError(errno.EACCES, "refused"), True, id="permission"),
+        pytest.param(lambda: _payload_binding(_stale_file()), True, id="payload-root-record-unread"),
+        pytest.param(lambda: _payload_binding(FileNotFoundError(2, "no record")), True, id="payload-root-record-absent"),
+        pytest.param(lambda: _payload_binding(None), False, id="payload-root-differs"),
+        pytest.param(lambda: _payload_binding(_stale_file(), PayloadProvisioningError), True, id="payload-root-not-opened"),
+        pytest.param(lambda: _payload_binding(None, PayloadProvisioningError), False, id="payload-root-not-private"),
+        pytest.param(lambda: _payload_binding(_stale_file(), PayloadUnavailableError), True, id="payload-file-unread"),
+        pytest.param(lambda: ExceptionGroup("files", [_stale_file(), _stale_file()]), True, id="group"),
+        pytest.param(lambda: ExceptionGroup("mixed", [_stale_file(), _operational_error()]), False, id="group-with-the-database"),
+        pytest.param(lambda: FileNotFoundError(2, "no such file"), False, id="no-such-file"),
+        pytest.param(_refused_admission, False, id="refused-admission"),
+        pytest.param(_operational_error, False, id="database"),
+    ],
+)
+def test_only_an_error_of_the_file_store_itself_is_no_answer_of_it(make_failure, no_answer):
+    from elspeth.web.execution.recovery import file_store_did_not_answer
+
+    assert file_store_did_not_answer(make_failure()) is no_answer
+
+
+def _lost(reason=FenceLossReason.LEASE_EXPIRED):
+    return SessionOperationFenceLost(reason)
+
+
+@pytest.mark.parametrize(
+    ("make_failure", "cause"),
+    [
+        pytest.param(_lost, "session_lease_lost", id="expired"),
+        pytest.param(lambda: _lost(FenceLossReason.STALE_EPOCH), "session_lease_lost", id="taken-by-another"),
+        pytest.param(lambda: _lost(FenceLossReason.RELEASED), "session_lease_lost", id="released"),
+        pytest.param(lambda: _lost(FenceLossReason.OWNER_INACTIVE), "session_lease_lost", id="owner-inactive"),
+        pytest.param(lambda: _lost(FenceLossReason.MISSING), None, id="fence-missing"),
+        pytest.param(lambda: _lost(FenceLossReason.TOKEN_MISMATCH), None, id="fence-not-ours"),
+        pytest.param(_stale_file, "file_store_unanswered", id="file-store"),
+        pytest.param(lambda: RunRecoveryDeferred(RecoveryDeferralCause.AUDIT_STORE_UNANSWERED), "audit_store_unanswered", id="audit-store"),
+        pytest.param(lambda: ExceptionGroup("visit and close", [_lost(), _lost()]), "session_lease_lost", id="group-of-lost"),
+        pytest.param(
+            lambda: ExceptionGroup("visit and close", [_stale_file(), ExceptionGroup("close", [_lost()])]),
+            "session_lease_lost",
+            id="lost-after-the-file-store",
+        ),
+        pytest.param(lambda: ExceptionGroup("files", [_stale_file(), _stale_file()]), "file_store_unanswered", id="group-of-files"),
+        pytest.param(lambda: ExceptionGroup("mixed", [_lost(), RuntimeError("x")]), None, id="lost-with-a-failure"),
+        pytest.param(lambda: ExceptionGroup("mixed", [_lost(), _operational_error()]), None, id="lost-with-the-database"),
+        pytest.param(_operational_error, None, id="database"),
+        pytest.param(lambda: AuditIntegrityError("corrupt"), None, id="audit-integrity"),
+    ],
+)
+def test_what_puts_one_run_off_and_what_fails_the_pass(make_failure, cause):
+    from elspeth.web.execution.recovery import recovery_deferral_cause
+
+    assert recovery_deferral_cause(make_failure()) == cause
 
 
 @pytest.mark.parametrize(
@@ -726,7 +871,7 @@ def _refused_admission():
         pytest.param(_refused_admission, True, id="refused-admission"),
         pytest.param(lambda: ExceptionGroup("refusals", [_refused_admission(), _refused_admission()]), True, id="group-of-refusals"),
         pytest.param(lambda: ExceptionGroup("mixed", [_refused_admission(), RuntimeError("x")]), False, id="group-with-other"),
-        pytest.param(lambda: ExceptionGroup("operational", [_operational_error()]), False, id="group-of-operational"),
+        pytest.param(lambda: ExceptionGroup("operational", [_operational_error()]), True, id="group-of-operational"),
         pytest.param(
             lambda: ExceptionGroup("outer", [ExceptionGroup("inner", [_refused_admission()]), _refused_admission()]),
             True,
@@ -737,6 +882,14 @@ def _refused_admission():
             False,
             id="nested-mixed-group",
         ),
+        pytest.param(lambda: BaseExceptionGroup("g", [busy_store(), _refused_admission()]), True, id="group-of-no-answers"),
+        pytest.param(lambda: BaseExceptionGroup("g", [busy_store(), asyncio.CancelledError()]), False, id="group-with-a-cancel"),
+        pytest.param(lambda: refused(sqlite3.SQLITE_IOERR, "disk I/O error"), True, id="storage-away-read"),
+        pytest.param(lambda: refused(sqlite3.SQLITE_CANTOPEN, "unable to open database file"), True, id="storage-away-open"),
+        pytest.param(lambda: refused(sqlite3.SQLITE_FULL, "database or disk is full"), False, id="full"),
+        pytest.param(lambda: refused(sqlite3.SQLITE_ERROR, "no such table: runs"), False, id="no-such-table"),
+        pytest.param(undecodable_text, False, id="text-that-is-not-utf-8"),
+        pytest.param(_stale_file, False, id="file-store"),
         pytest.param(lambda: AuditIntegrityError("corrupt"), False, id="audit-integrity"),
         pytest.param(lambda: RuntimeError("restore failed"), False, id="runtime"),
     ],
@@ -744,7 +897,7 @@ def _refused_admission():
 def test_retryable_recovery_failure_is_the_periodic_sweepers_classification(make_failure, retryable):
     from elspeth.web.execution.recovery import is_retryable_recovery_failure
 
-    assert is_retryable_recovery_failure(make_failure()) is retryable
+    assert is_retryable_recovery_failure(make_failure(), sqlite_engine()) is retryable
 
 
 class _UnknownFailure(Exception):

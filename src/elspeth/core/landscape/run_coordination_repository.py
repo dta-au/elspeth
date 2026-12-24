@@ -1196,6 +1196,7 @@ class RunCoordinationRepository:
         window_seconds: float,
         entry_point: TakeoverEntryPoint,
         payload_binding: PayloadBinding | None = None,
+        resumed_by_admitting_service: bool = False,
     ) -> CoordinationToken:
         """The §B.4 seat-takeover CAS — the first durable act of every takeover (TOCTOU closure).
 
@@ -1204,6 +1205,14 @@ class RunCoordinationRepository:
         transaction opens. Only ``resume`` and ``prepared-restart`` revive an
         ended run; every other takeover finalizes a run that is still RUNNING
         and is refused on any other status (step 1).
+
+        ``resumed_by_admitting_service`` is read only by a ``resume``
+        takeover. A run that a service admitted with a start permit, and that
+        is still RUNNING, is continued by that service: its own resume passes
+        True. Any other resume of such a run is refused with
+        ``NonResumableRunError(RUN_OWNED_BY_ADMITTING_SERVICE)`` and zero
+        mutation, in this transaction and under the seat lock. The same run
+        once it has ended FAILED or INTERRUPTED is open to any resume.
 
         One ``BEGIN IMMEDIATE`` transaction:
 
@@ -1251,6 +1260,7 @@ class RunCoordinationRepository:
                     worker_id=worker_id,
                     window_seconds=window_seconds,
                     entry_point=entry_point,
+                    resumed_by_admitting_service=resumed_by_admitting_service,
                 )
                 invalidated = invalidate_displaced_on(conn, token=token, binding=payload_binding)
                 expires = self._finalize_leader_registration_on(conn, token=token, window_seconds=window_seconds)
@@ -1268,6 +1278,7 @@ class RunCoordinationRepository:
         worker_id: str,
         window_seconds: float,
         entry_point: TakeoverEntryPoint,
+        resumed_by_admitting_service: bool = False,
     ) -> CoordinationToken:
         # Acquire the seat before sampling its expiry decision. A transaction
         # start timestamp would retain the entire lock wait (ADR-047).
@@ -1330,6 +1341,23 @@ class RunCoordinationRepository:
                 f"Successful terminal runs are immutable. "
                 f"FAILED/INTERRUPTED runs can be resumed via seat takeover."
             )
+        if entry_point == "resume" and run_status == RunStatus.RUNNING.value and resumed_by_admitting_service is not True:
+            # A run with a start permit belongs to the service that admitted
+            # it for as long as it is RUNNING. The seat row and the run header
+            # are locked by the two reads above, so this answer and the seat
+            # claim below are one decision. Nothing has been written yet.
+            admitted_by_service = conn.execute(
+                select(run_start_admissions_table.c.run_id).where(run_start_admissions_table.c.run_id == run_id)
+            ).one_or_none()
+            if admitted_by_service is not None:
+                from elspeth.core.checkpoint.recovery import NonResumableRunError
+
+                raise NonResumableRunError(
+                    run_id,
+                    "this run was started by the web service and is still running there; the service continues it by itself. "
+                    "To take it over from the command line, end it first with `elspeth abandon`.",
+                    cause=ResumeRefusalCause.RUN_OWNED_BY_ADMITTING_SERVICE,
+                )
 
         cas = conn.execute(
             update(run_coordination_table)

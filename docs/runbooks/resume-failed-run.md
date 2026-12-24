@@ -304,7 +304,22 @@ elspeth abandon <RUN_ID> --settings pipeline.yaml --database ./runs/audit.db --e
 
 Undecided tokens are recorded as `abandoned` (ADR-038), followers are
 departed, and the seat is vacated. Reprocess the source with a fresh run. If
-the dry run reports `Resumable: yes`, use `elspeth resume` instead.
+the dry run reports `Resumable: yes`, use `elspeth resume` instead, unless a
+web server started the run (see the next section).
+
+### "this run was started by the web service and is still running there"
+
+The refusal has the reason `run_owned_by_admitting_service`. A web server
+continues such a run by itself, also after a restart, so there is normally
+nothing to do. To take the run over from the command line, wait until its
+leader seat has expired, end the run, then resume it:
+
+```bash
+elspeth abandon <RUN_ID> --settings pipeline.yaml --database ./runs/audit.db --execute
+elspeth resume <RUN_ID> --settings pipeline.yaml --database ./runs/audit.db --execute
+```
+
+A web run that is already `failed` or `interrupted` needs no `abandon`.
 
 ---
 

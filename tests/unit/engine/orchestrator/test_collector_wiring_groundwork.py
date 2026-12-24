@@ -18,6 +18,7 @@ import pytest
 
 from elspeth.config_loading import load_settings_from_yaml_string
 from elspeth.contracts.config import RuntimeConcurrencyConfig, RuntimeRetryConfig, RuntimeTelemetryConfig
+from elspeth.contracts.coordination import StopCause
 from elspeth.contracts.enums import NodeType, RoutingMode
 from elspeth.contracts.errors import OrchestrationInvariantError
 from elspeth.contracts.identity import TokenInfo
@@ -446,6 +447,8 @@ def _build_processor(graph: ExecutionGraph, config: PipelineConfig, settings: El
             if mode is ProcessorMode.FOLLOWER
             else None
         ),
+        check_coordination_latch=None,
+        stop_cause=None,
     )
     return processor
 
@@ -593,6 +596,8 @@ class TestFactoryWiring:
             payload_store=payload_store,
             barrier_restore=BarrierJournalRestoreContext(resume_checkpoint_id="checkpoint", barrier_scalars=None, batch_id_remap={}),
             coordination_token=token,
+            check_coordination_latch=lambda: None,
+            stop_cause=lambda: StopCause.HOST,
         )
         build_follower_processor(
             factory=setup.factory,
@@ -628,6 +633,10 @@ class TestFactoryWiring:
             "member_token": member,
             "scheduler_lease_owner": "follower-1",
             "mode": ProcessorMode.FOLLOWER,
+            # No caller holds a follower. Its stop event is set only after its
+            # run has ended, so no row in work meets a stop and asks for its cause.
+            "check_coordination_latch": None,
+            "stop_cause": None,
         }
         # A value that is empty for both would hide a difference: give the leader every new argument.
         assert [name for name in leader if not leader[name] and not follower[name]] == []

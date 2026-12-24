@@ -2168,17 +2168,25 @@ def _emit_interrupted(
     *,
     command: Literal["Pipeline", "Resume"],
 ) -> None:
-    """Report an interrupted run, with the rows whose transform failed or was cancelled by the stop.
+    """Report an interrupted run: the rows whose transform failed, and how many rows in work wait for a resume.
 
     Never raises: exit code 3 must survive a report that cannot be read, so
     the output says that instead.
     """
+    from elspeth.core.landscape.scheduler import SchedulerReadModel
+
+    # Two reads, each on its own: one that fails does not take the other's answer with it.
+    failures: TransformFailureSummary | Exception
     try:
         failures = _completion_failures(db, exc.run_id, RunStatus.INTERRUPTED)
     except Exception as read_error:  # the report must not mask the interrupted exit
-        _write_interrupted(exc, output_format, read_error, command=command)
-    else:
-        _write_interrupted(exc, output_format, failures, command=command)
+        failures = read_error
+    rows_waiting: int | None
+    try:
+        _items, rows_waiting = SchedulerReadModel(db.engine).count_work_awaiting_resume(run_id=exc.run_id)
+    except Exception:  # as above: the line is left out, the exit code stays
+        rows_waiting = None
+    _write_interrupted(exc, output_format, failures, command=command, rows_waiting=rows_waiting)
     if output_format == "console":
         _emit_interrupted_resume_guidance(db, exc.run_id)
 
@@ -2208,7 +2216,9 @@ def _write_interrupted(
     failures: TransformFailureSummary | Exception,
     *,
     command: Literal["Pipeline", "Resume"],
+    rows_waiting: int | None = None,
 ) -> None:
+    """Write the report. ``rows_waiting`` is None when the count could not be read: its line is then left out."""
     unreadable = "The failure report could not be read from the audit database."
     if output_format == "json":
         import json
@@ -2218,11 +2228,23 @@ def _write_interrupted(
             fields = {"rows_not_completed_error": {"error_type": type(failures).__name__, "message": unreadable}}
         else:
             fields = _failure_fields(failures)
+        waiting = {} if rows_waiting is None else {"rows_waiting_for_resume": rows_waiting}
         machine_document().write(
-            json.dumps({"event": "interrupted", "run_id": exc.run_id, "rows_processed": exc.rows_processed, "message": str(exc), **fields})
+            json.dumps(
+                {
+                    "event": "interrupted",
+                    "run_id": exc.run_id,
+                    "rows_processed": exc.rows_processed,
+                    **waiting,
+                    "message": str(exc),
+                    **fields,
+                }
+            )
         )
         return
     typer.echo(f"\n{command} interrupted after {exc.rows_processed} rows.")
+    if rows_waiting is not None:
+        typer.echo(f"Rows in work, waiting for resume: {rows_waiting}")
     if isinstance(failures, Exception):
         typer.echo(f"\nRows not completed: cannot be listed — {unreadable}")
     else:
@@ -4055,7 +4077,7 @@ def resume(
 
         # Resume re-drives the run's durable scheduler work; it never
         # re-derives a source row.
-        scheduler_work_items = recovery_manager.count_active_scheduler_work(run_id)
+        scheduler_work_items, rows_waiting = recovery_manager.count_work_awaiting_resume(run_id)
 
         # F1: buffered barrier tokens live in the scheduler journal, not the
         # checkpoint — "what will be restored" is the journal's BLOCKED
@@ -4072,6 +4094,7 @@ def resume(
                 "blocked_barrier_rows": blocked_barrier_rows,
             },
             "scheduler_work_items": scheduler_work_items,
+            "rows_waiting_for_resume": rows_waiting,
         }
 
         if output_format == "json" and not execute:
@@ -4091,6 +4114,7 @@ def resume(
                 typer.echo("  Has barrier scalars: No")
             typer.echo(f"  Blocked barrier rows (journal): {blocked_barrier_rows}")
             typer.echo(f"  Scheduler work items (to re-drive): {scheduler_work_items}")
+            typer.echo(f"  Rows in work, waiting for resume: {rows_waiting}")
 
         if not execute:
             if output_format != "json":
@@ -4622,7 +4646,7 @@ def abandon(
     For a replay or verify run, or a run with no checkpoint, no source
     records or an incomplete source, abandon also records undecided tokens
     as ABANDONED and marks open sink effects as failed (ADR-038).
-    An engine or canonical version mismatch alone leaves pending tokens
+    An engine or canonical version mismatch or a damaged resume record alone leaves pending tokens
     and open sink effects unchanged even though it prevents resume.
 
     The default dry run forecasts new abandonment records. Execution reports
@@ -4643,6 +4667,9 @@ def abandon(
     if output_format == "json":
         route_elspeth_logs_to_stderr()
 
+    from sqlalchemy.exc import SQLAlchemyError
+
+    from elspeth.core.landscape.errors import LandscapeRecordError
     from elspeth.core.payload_ledger.inspection import run_requires_payload_binding
     from elspeth.engine.orchestrator.abandon import abandon_leaderless_run, inspect_leaderless_run
 
@@ -4689,7 +4716,23 @@ def abandon(
         raise typer.Exit(1) from None
 
     try:
-        preflight = inspect_leaderless_run(db, run_id)
+        try:
+            preflight = inspect_leaderless_run(db, run_id)
+        except (contract_errors.AuditIntegrityError, ValueError) as damage:
+            if isinstance(damage, LandscapeRecordError) and isinstance(damage.__cause__, SQLAlchemyError):
+                raise  # The database did not answer, which says nothing about the run.
+            reason = f"its record is damaged and has to be repaired first ({damage})"
+            if output_format == "json":
+                refused = {
+                    "event": "abandon_refused",
+                    "run_id": run_id,
+                    "reason": reason,
+                    "cause": ResumeRefusalCause.RUN_RECORD_DAMAGED.value,
+                }
+                typer.echo(json.dumps(refused), err=True)
+            else:
+                typer.echo(f"\nCannot abandon run {run_id}: {reason}", err=True)
+            raise typer.Exit(1) from damage
         preflight_payload: _AbandonPreflightPayload = {
             "event": "abandon_preflight",
             "run_id": run_id,

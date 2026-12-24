@@ -18,7 +18,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import pytest
-from sqlalchemy import select, update
+from sqlalchemy import Table, select, update
 from sqlalchemy.exc import SQLAlchemyError
 from typer.testing import CliRunner
 
@@ -32,9 +32,10 @@ from elspeth.contracts.errors import EmptyResumeStateError, IncompleteSourceResu
 from elspeth.contracts.hashing import CANONICAL_VERSION
 from elspeth.core.checkpoint import CheckpointManager
 from elspeth.core.landscape.database import LandscapeDB
+from elspeth.core.landscape.errors import LandscapeRecordError
 from elspeth.core.landscape.factory import RecorderFactory
 from elspeth.core.landscape.run_coordination_repository import RunCoordinationRepository
-from elspeth.core.landscape.schema import RunSourceLifecycleState, runs_table, token_outcomes_table
+from elspeth.core.landscape.schema import RunSourceLifecycleState, checkpoints_table, runs_table, token_outcomes_table
 from elspeth.engine.orchestrator.abandon import inspect_leaderless_run
 from tests.fixtures.landscape import expire_leader_seat, leader_coordination_token, register_test_node, register_test_worker
 from tests.helpers.checkpoint import remove_recorded_engine_version
@@ -158,7 +159,7 @@ class TestAbandonDryRun:
         assert "no checkpoint" in help_text
         assert "no source records" in help_text
         assert "an incomplete source" in help_text
-        assert "version mismatch alone leaves pending tokens and open sink effects unchanged" in help_text
+        assert "version mismatch or a damaged resume record alone leaves pending tokens and open sink effects unchanged" in help_text
 
     def test_baseline_without_recorded_sources_refuses_resume(self, tmp_path: Path) -> None:
         db_path = tmp_path / "audit.db"
@@ -490,6 +491,65 @@ class TestAbandonRefusals:
 
         assert result.exit_code == 1, result.output
         assert "not found" in result.output
+
+    @pytest.mark.parametrize(
+        ("table", "column", "broken"),
+        [
+            pytest.param(runs_table, "runtime_val_manifest_json", '{"x": 1}', id="release"),
+            pytest.param(checkpoints_table, "sequence_number", -1, id="checkpoint"),
+        ],
+    )
+    def test_a_run_whose_resume_record_is_damaged_can_still_be_ended(
+        self, tmp_path: Path, table: Table, column: str, broken: str | int
+    ) -> None:
+        db_path = tmp_path / "audit.db"
+        with LandscapeDB.from_url(f"sqlite:///{db_path}") as db:
+            _seed_leaderless_run(db, lifecycle_state=RunSourceLifecycleState.EXHAUSTED)
+            with db.engine.begin() as conn:
+                conn.execute(update(table).where(table.c.run_id == RUN_ID).values({column: broken}))
+        args = ["abandon", RUN_ID, "--settings", str(_write_settings(tmp_path, db_path))]
+
+        dry_run = runner.invoke(app, args)
+
+        assert dry_run.exit_code == 0, dry_run.output
+        assert "resume record is damaged" in dry_run.output
+        assert f"elspeth resume {RUN_ID} --execute" not in dry_run.output
+        assert _run_status(db_path) == "running"
+
+        executed = runner.invoke(app, [*args, "--execute"])
+
+        assert executed.exit_code == 0, executed.output
+        assert (_run_status(db_path), _abandoned_count(db_path)) == ("interrupted", 0)
+
+    @pytest.mark.parametrize("execute", [False, True])
+    @pytest.mark.parametrize("output_format", ["console", "json"])
+    def test_a_run_whose_own_row_is_damaged_is_refused_with_the_reason(
+        self, leaderless: tuple[Path, Path, list[str]], output_format: str, execute: bool
+    ) -> None:
+        settings_file, db_path, _token_ids = leaderless
+        with LandscapeDB.from_url(f"sqlite:///{db_path}", create_tables=False) as db, db.engine.begin() as conn:
+            conn.execute(update(runs_table).where(runs_table.c.run_id == RUN_ID).values(completed_at=datetime.now(UTC)))
+        args = ["abandon", RUN_ID, "--settings", str(settings_file), "--format", output_format]
+
+        result = runner.invoke(app, [*args, "--execute"] if execute else args)
+
+        assert (result.exit_code, type(result.exception)) == (1, SystemExit), result.output
+        assert "its record is damaged and has to be repaired first" in result.stderr
+        if output_format == "json":
+            refused = json.loads(result.stderr)
+            assert (refused["event"], refused["run_id"], refused["cause"]) == ("abandon_refused", RUN_ID, "run_record_damaged")
+        assert (_run_status(db_path), _abandoned_count(db_path)) == ("running", 0)
+
+    def test_a_database_that_does_not_answer_is_not_called_damage(self, leaderless: tuple[Path, Path, list[str]]) -> None:
+        settings_file, _db_path, _token_ids = leaderless
+        failure = LandscapeRecordError("the audit database did not answer")
+        failure.__cause__ = SQLAlchemyError("locked")
+
+        with patch("elspeth.engine.orchestrator.abandon.inspect_leaderless_run", side_effect=failure):
+            result = runner.invoke(app, ["abandon", RUN_ID, "--settings", str(settings_file)])
+
+        assert result.exception is failure
+        assert "damaged" not in result.output
 
     def test_missing_settings_is_an_error(self, tmp_path: Path) -> None:
         result = runner.invoke(app, ["abandon", RUN_ID, "--settings", str(tmp_path / "absent.yaml")])

@@ -11,7 +11,7 @@ import os
 import re
 import stat
 import threading
-from collections.abc import Awaitable, Callable, Iterable, Iterator, Sequence
+from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -81,7 +81,6 @@ from elspeth.web.coordination.quota_authority import (
     refuse_unrecorded_quota_exceeded,
     session_storage_bytes_on_connection,
 )
-from elspeth.web.sessions.archive_quarantine import reports_storage_failure
 from elspeth.web.sessions.converters import pipeline_dict_from_record
 from elspeth.web.sessions.fork_custody import _fork_blob_plan_identity_from_content
 from elspeth.web.sessions.locking import _blob_custody_session_lock as _blob_custody_session_lock
@@ -107,6 +106,8 @@ from elspeth.web.sessions.protocol import (
     decode_stored_composition_validation_errors,
 )
 from elspeth.web.sessions.state_envelope import unwrap_state_column
+
+slog = structlog.get_logger()
 
 _T = TypeVar("_T")
 
@@ -693,6 +694,24 @@ def _fsync_parent_directory(directory: Path) -> None:
         os.close(descriptor)
 
 
+class OutputStoreAway(OSError):
+    """The folder of all sessions' outputs is not there, so the store gave no answer about a file in it."""
+
+
+def _require_output_store_answers(target: Path, *, store: Path) -> None:
+    """Raise when the file store gives no answer about ``target``.
+
+    Measuring the target cannot tell: it reads an absent file as no bytes, and
+    its search of the folder hides an error. ``store`` is the folder of all
+    sessions' outputs. When it is there, a missing session folder is an answer.
+    """
+    try:
+        os.scandir(target.parent).close()
+    except FileNotFoundError as absent:
+        if not store.is_dir():
+            raise OutputStoreAway("The folder of the run outputs is not there") from absent
+
+
 def _blob_temp_artifacts(storage: Path) -> tuple[Path, ...]:
     deterministic = storage.with_name(f".{storage.name}.custody.tmp")
     legacy = tuple(storage.parent.glob(f".{storage.name}.*.tmp")) if storage.parent.exists() else ()
@@ -934,9 +953,10 @@ def _regular_custody_file_exists(path: Path, *, directory_fd: int | None = None)
             return False
         observed = os.stat(path, follow_symlinks=False)
     else:
-        if path.name not in os.listdir(directory_fd):
+        try:
+            observed = os.stat(path.name, dir_fd=directory_fd, follow_symlinks=False)
+        except FileNotFoundError:
             return False
-        observed = os.stat(path.name, dir_fd=directory_fd, follow_symlinks=False)
     if not stat.S_ISREG(observed.st_mode):
         raise AuditIntegrityError(f"Blob custody candidate is not a regular file: {path}")
     return True
@@ -1983,158 +2003,150 @@ def publish_inline_custody_publication_locked(engine: Engine, publication: Inlin
         _require_stable_custody_root(publication.storage.parent.parent, custody_root_fd)
 
 
-def _report_damaged_inline_custody(session_name: str, *, error_type: str) -> None:
-    """Name the damage and, where the directory names one, its session; never the path."""
+def _session_id_of(folder: str) -> str | None:
+    """The session a folder is named after; None for any other name, which is never logged."""
     try:
-        session_id = str(UUID(session_name))
+        return folder if str(UUID(folder)) == folder else None
     except ValueError:
-        session_id = None
-    structlog.get_logger(__name__).error(
-        "session_inline_custody_damaged",
-        session_id=session_id,
-        error_type=error_type,
-    )
+        return None
 
 
-@contextmanager
-def _confine_inline_custody_damage(
-    session_name: str,
-    *,
-    held_connection: Connection | None,
-    custody_root: Path,
-    custody_root_fd: int,
-) -> Iterator[None]:
-    """Let a damaged stage or blob row cost only its own session.
+def _stored_blob_row(conn: Connection, engine: Engine, blob_id: str) -> Row[Any] | None:
+    """Read one blob's row; a value that cannot be loaded is damage, a store without an answer stays its own error."""
+    from elspeth.web.coordination.lifecycle import store_gave_no_answer
 
-    The damaged files are kept and every later read of their content refuses. A lost
-    custody connection, a replaced blob root and a failure of the storage
-    belong to no one session and still end the reconciliation.
-    """
     try:
-        yield
-    except (AuditIntegrityError, BlobContentMissingError, BlobIntegrityError) as damage:
-        if held_connection is not None and (held_connection.closed or held_connection.invalidated):
+        return conn.execute(select(blobs_table).where(blobs_table.c.id == blob_id)).one_or_none()
+    except (SQLAlchemyError, ValueError, TypeError) as failure:
+        if store_gave_no_answer(failure, engine):
             raise
-        if reports_storage_failure(damage):
-            raise
-        _require_stable_custody_root(custody_root, custody_root_fd)
-        _report_damaged_inline_custody(session_name, error_type=type(damage).__name__)
+        raise AuditIntegrityError("a stored blob row cannot be read") from failure
 
 
-def reconcile_inline_custody_publications(engine: Engine, data_dir: Path) -> None:
-    """Complete committed inline stages and purge stages whose rows rolled back."""
+def reconcile_inline_custody_publications(engine: Engine, data_dir: Path) -> Mapping[str, Exception]:
+    """Complete committed inline stages and purge stages whose rows rolled back.
+
+    Returns the folders it had to leave, each with its failure. A
+    session whose files or rows do not fit each other keeps them, and the
+    others go on; its own reads refuse it. A root that cannot be opened, a
+    sessions store that gives no answer and a custody connection that is lost
+    are no session's damage and propagate.
+    """
+    left: dict[str, Exception] = {}
     custody_root = data_dir.expanduser().resolve() / "blobs"
     custody_root_fd = _open_stable_custody_root(custody_root)
     if custody_root_fd is None:
-        return
+        return left
     try:
         for session_name in sorted(os.listdir(custody_root_fd)):
-            session_observed = os.stat(session_name, dir_fd=custody_root_fd, follow_symlinks=False)
-            session_dir = custody_root / session_name
-            if stat.S_ISLNK(session_observed.st_mode):
-                _report_damaged_inline_custody(session_name, error_type=AuditIntegrityError.__name__)
-                continue
-            if not stat.S_ISDIR(session_observed.st_mode):
-                continue
-            session_id = session_name
-            with (
-                _blob_custody_session_lock(engine, session_id) as held_connection,
-                _confine_inline_custody_damage(
-                    session_name,
-                    held_connection=held_connection,
-                    custody_root=custody_root,
-                    custody_root_fd=custody_root_fd,
-                ),
-            ):
-                _require_stable_custody_root(custody_root, custody_root_fd)
-                session_fd = _open_stable_custody_session(
-                    custody_root_fd,
-                    session_name=session_name,
-                    expected_identity=session_observed,
-                    session_dir=session_dir,
-                )
-                try:
-                    artifact_names = sorted(
-                        name
-                        for name in os.listdir(session_fd)
-                        if (name.startswith(".") and name.endswith(_INLINE_CUSTODY_STAGE_SUFFIX))
-                        or (name.startswith("..") and name.endswith(_INLINE_CUSTODY_STAGE_TEMP_SUFFIX))
-                    )
-                    artifacts_by_blob: dict[str, list[Path]] = {}
-                    for artifact_name in artifact_names:
-                        artifact = session_dir / artifact_name
-                        if not _regular_custody_file_exists(artifact, directory_fd=session_fd):
-                            continue
-                        blob_id = _inline_custody_artifact_blob_id(artifact)
-                        if blob_id not in artifacts_by_blob:
-                            artifacts_by_blob[blob_id] = []
-                        artifacts_by_blob[blob_id].append(artifact)
-
-                    for blob_id, blob_artifacts in artifacts_by_blob.items():
-                        removed_temp = False
-                        durable_stages: list[Path] = []
-                        for artifact in blob_artifacts:
-                            if artifact.name.startswith(".."):
-                                _unlink_custody_file(artifact, directory_fd=session_fd)
-                                removed_temp = True
-                            else:
-                                durable_stages.append(artifact)
-                        if removed_temp:
-                            _fsync_custody_directory(session_dir, directory_fd=session_fd)
-                        with _blob_phase_transaction(engine, held_connection) as conn:
-                            _acquire_blob_phase_lock(conn, session_id)
-                            row = conn.execute(select(blobs_table).where(blobs_table.c.id == blob_id)).one_or_none()
-                        if row is None:
-                            for staging in durable_stages:
-                                _unlink_custody_file(staging, directory_fd=session_fd)
-                            if durable_stages:
-                                _fsync_custody_directory(session_dir, directory_fd=session_fd)
-                            continue
-                        _guard_blob_row_literals(row)
-                        if type(row.storage_path) is not str or type(row.filename) is not str:
-                            raise AuditIntegrityError(f"Inline custody artifact for {blob_id} has a non-string storage path")
-                        storage = Path(row.storage_path)
-                        try:
-                            sanitized_filename = sanitize_filename(row.filename)
-                        except ValueError as exc:
-                            raise AuditIntegrityError(f"Inline custody artifact for {blob_id} has an invalid filename") from exc
-                        expected_storage = inline_custody_storage_path(
-                            data_dir,
-                            session_id=session_id,
-                            blob_id=blob_id,
-                            filename=sanitized_filename,
-                        )
-                        if row.session_id != session_id or sanitized_filename != row.filename or storage != expected_storage:
-                            raise AuditIntegrityError(f"Inline custody artifact for {blob_id} does not match its committed row")
-                        if row.status == "pending":
-                            for staging in durable_stages:
-                                _unlink_custody_file(staging, directory_fd=session_fd)
-                            if durable_stages:
-                                _fsync_custody_directory(session_dir, directory_fd=session_fd)
-                            continue
-                        if row.status != "ready" or row.content_hash is None:
-                            raise AuditIntegrityError(f"Inline custody artifact for {blob_id} has non-authoritative committed state")
-                        reconcile_blob_storage_versions(
-                            storage,
-                            expected_hash=row.content_hash,
-                            directory_fd=session_fd,
-                        )
-                        if not _regular_custody_file_exists(storage, directory_fd=session_fd):
-                            raise BlobContentMissingError(blob_id, storage_path=str(storage))
-                        actual_hash = _content_hash_from_file(storage, directory_fd=session_fd)
-                        if not hmac.compare_digest(actual_hash, row.content_hash):
-                            raise BlobIntegrityError(blob_id, expected=row.content_hash, actual=actual_hash)
-                    _require_stable_custody_session(
+            custody_lost = False
+            try:
+                session_observed = os.stat(session_name, dir_fd=custody_root_fd, follow_symlinks=False)
+                session_dir = custody_root / session_name
+                if stat.S_ISLNK(session_observed.st_mode):
+                    raise AuditIntegrityError(f"Inline custody session directory is a symbolic link: {session_dir}")
+                if not stat.S_ISDIR(session_observed.st_mode):
+                    continue
+                session_id = session_name
+                with _blob_custody_session_lock(engine, session_id) as held_connection:
+                    _require_stable_custody_root(custody_root, custody_root_fd)
+                    session_fd = _open_stable_custody_session(
                         custody_root_fd,
                         session_name=session_name,
-                        descriptor=session_fd,
+                        expected_identity=session_observed,
                         session_dir=session_dir,
                     )
-                    _require_stable_custody_root(custody_root, custody_root_fd)
-                finally:
-                    os.close(session_fd)
+                    try:
+                        artifact_names = sorted(
+                            name
+                            for name in os.listdir(session_fd)
+                            if (name.startswith(".") and name.endswith(_INLINE_CUSTODY_STAGE_SUFFIX))
+                            or (name.startswith("..") and name.endswith(_INLINE_CUSTODY_STAGE_TEMP_SUFFIX))
+                        )
+                        artifacts_by_blob: dict[str, list[Path]] = {}
+                        for artifact_name in artifact_names:
+                            artifact = session_dir / artifact_name
+                            if not _regular_custody_file_exists(artifact, directory_fd=session_fd):
+                                continue
+                            blob_id = _inline_custody_artifact_blob_id(artifact)
+                            if blob_id not in artifacts_by_blob:
+                                artifacts_by_blob[blob_id] = []
+                            artifacts_by_blob[blob_id].append(artifact)
+
+                        for blob_id, blob_artifacts in artifacts_by_blob.items():
+                            removed_temp = False
+                            durable_stages: list[Path] = []
+                            for artifact in blob_artifacts:
+                                if artifact.name.startswith(".."):
+                                    _unlink_custody_file(artifact, directory_fd=session_fd)
+                                    removed_temp = True
+                                else:
+                                    durable_stages.append(artifact)
+                            if removed_temp:
+                                _fsync_custody_directory(session_dir, directory_fd=session_fd)
+                            with _blob_phase_transaction(engine, held_connection) as conn:
+                                _acquire_blob_phase_lock(conn, session_id)
+                                row = _stored_blob_row(conn, engine, blob_id)
+                            if row is None:
+                                for staging in durable_stages:
+                                    _unlink_custody_file(staging, directory_fd=session_fd)
+                                if durable_stages:
+                                    _fsync_custody_directory(session_dir, directory_fd=session_fd)
+                                continue
+                            _guard_blob_row_literals(row)
+                            if type(row.storage_path) is not str or type(row.filename) is not str:
+                                raise AuditIntegrityError(f"Inline custody artifact for {blob_id} has a non-string storage path")
+                            storage = Path(row.storage_path)
+                            try:
+                                sanitized_filename = sanitize_filename(row.filename)
+                            except ValueError as exc:
+                                raise AuditIntegrityError(f"Inline custody artifact for {blob_id} has an invalid filename") from exc
+                            expected_storage = inline_custody_storage_path(
+                                data_dir,
+                                session_id=session_id,
+                                blob_id=blob_id,
+                                filename=sanitized_filename,
+                            )
+                            if row.session_id != session_id or sanitized_filename != row.filename or storage != expected_storage:
+                                raise AuditIntegrityError(f"Inline custody artifact for {blob_id} does not match its committed row")
+                            if row.status == "pending":
+                                for staging in durable_stages:
+                                    _unlink_custody_file(staging, directory_fd=session_fd)
+                                if durable_stages:
+                                    _fsync_custody_directory(session_dir, directory_fd=session_fd)
+                                continue
+                            if row.status != "ready" or row.content_hash is None:
+                                raise AuditIntegrityError(f"Inline custody artifact for {blob_id} has non-authoritative committed state")
+                            reconcile_blob_storage_versions(
+                                storage,
+                                expected_hash=row.content_hash,
+                                directory_fd=session_fd,
+                            )
+                            if not _regular_custody_file_exists(storage, directory_fd=session_fd):
+                                raise BlobContentMissingError(blob_id, storage_path=str(storage))
+                            actual_hash = _content_hash_from_file(storage, directory_fd=session_fd)
+                            if not hmac.compare_digest(actual_hash, row.content_hash):
+                                raise BlobIntegrityError(blob_id, expected=row.content_hash, actual=actual_hash)
+                        _require_stable_custody_session(
+                            custody_root_fd,
+                            session_name=session_name,
+                            descriptor=session_fd,
+                            session_dir=session_dir,
+                        )
+                        _require_stable_custody_root(custody_root, custody_root_fd)
+                    finally:
+                        custody_lost = held_connection is not None and (held_connection.closed or held_connection.invalidated)
+                        os.close(session_fd)
+            except (AuditIntegrityError, BlobIntegrityError, BlobContentMissingError, OSError) as failure:
+                # The custody connection went with the sessions store, which is no one session's damage.
+                if custody_lost:
+                    raise
+                # The root itself is not one session's: when it is gone or changed, nothing after it can be trusted.
+                _require_stable_custody_root(custody_root, custody_root_fd)
+                left[session_name] = failure
     finally:
         os.close(custody_root_fd)
+    return left
 
 
 def prepare_inline_custody_blob(
@@ -2576,8 +2588,16 @@ class BlobServiceImpl:
             raise BlobNotFoundError(str(blob_id)) from None
 
     async def reconcile_inline_custody_publications(self) -> None:
-        """Reconcile tracked pre-commit inline stages before serving traffic."""
-        await self._run_sync(lambda: reconcile_inline_custody_publications(self._engine, self._data_dir))
+        """Reconcile tracked pre-commit inline stages before serving traffic; say which sessions' files were left as they are."""
+        left = await self._run_sync(lambda: reconcile_inline_custody_publications(self._engine, self._data_dir))
+        for name, failure in left.items():
+            slog.error(
+                "session_upload_leftover_kept",
+                session_id=_session_id_of(name),
+                error_type=type(failure).__name__,
+                leftovers_kept=len(left),
+                operator_action="restore the file or the stored record of this upload; the next start tries again",
+            )
 
     def _now(self) -> datetime:
         return datetime.now(UTC)
@@ -3703,6 +3723,7 @@ class BlobServiceImpl:
         run_id: UUID,
         *,
         session_operation_context: SessionOperationContext,
+        until_answered: Callable[[Callable[[], None]], None],
     ) -> Iterator[None]:
         """Bind physical output writes to durable capacity under the run fence.
 
@@ -3710,6 +3731,10 @@ class BlobServiceImpl:
         implicit context propagation. Existing reservations survive process
         death; fresh-process recovery measures the retained target and staging
         files before allowing another byte.
+
+        ``until_answered`` is the run's own wait for a store that does not
+        answer. Each statement here sets a target's size and adds nothing to
+        it, so one whose reply was lost can be sent again.
         """
         from elspeth.plugins.sinks._local_file_effects import local_file_storage_admission
         from elspeth.web.paths import allowed_sink_directories
@@ -3722,22 +3747,24 @@ class BlobServiceImpl:
             canonical = target.resolve(strict=False)
             if canonical != target or not any(canonical.is_relative_to(root) for root in roots):
                 raise AuditIntegrityError("output storage target escaped session custody")
-            self._session_operation_authority.mutate(
-                context,
-                lambda transaction: transaction.blobs.reserve_run_output_storage(
-                    run_id=run_id,
-                    target_path=str(canonical),
-                    size_bytes=size_bytes,
-                    max_storage_per_session=self._max_storage_per_session,
-                ),
+            until_answered(
+                lambda: self._session_operation_authority.mutate(
+                    context,
+                    lambda transaction: transaction.blobs.reserve_run_output_storage(
+                        run_id=run_id,
+                        target_path=str(canonical),
+                        size_bytes=size_bytes,
+                        max_storage_per_session=self._max_storage_per_session,
+                    ),
+                )
             )
 
         with local_file_storage_admission(roots, _admit):
-            self._reconcile_run_output_storage(run_id, context=context)
+            until_answered(lambda: self._reconcile_run_output_storage(run_id, context=context))
             try:
                 yield
             finally:
-                self._reconcile_run_output_storage(run_id, context=context)
+                until_answered(lambda: self._reconcile_run_output_storage(run_id, context=context))
 
     def _reconcile_run_output_storage(self, run_id: UUID, *, context: SessionOperationContext) -> None:
         from elspeth.plugins.sinks._local_file_effects import local_file_storage_bytes
@@ -3760,6 +3787,7 @@ class BlobServiceImpl:
             target = Path(path)
             if target.resolve(strict=False) != target or not any(target.is_relative_to(root) for root in roots):
                 raise AuditIntegrityError("output storage reconciliation escaped session custody")
+            _require_output_store_answers(target, store=next(root for root in roots if target.is_relative_to(root)).parent)
             size_bytes = local_file_storage_bytes(target)
 
             self._session_operation_authority.mutate(context, partial(_record, target=target, size_bytes=size_bytes))

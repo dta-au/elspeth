@@ -6,7 +6,8 @@ import asyncio
 import contextlib
 import json
 import threading
-from collections.abc import Coroutine
+import time
+from collections.abc import Callable, Coroutine
 from concurrent.futures import Future
 from datetime import UTC, datetime
 from functools import partial
@@ -17,6 +18,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 from uuid import UUID, uuid4
 
 import pytest
+import structlog
 from sqlalchemy.exc import (
     DBAPIError,
     DisconnectionError,
@@ -28,15 +30,20 @@ from sqlalchemy.exc import (
 )
 from sqlalchemy.exc import TimeoutError as SQLAlchemyTimeoutError
 
+from elspeth.contracts.coordination import StopCause
 from elspeth.contracts.enums import RunStatus
 from elspeth.contracts.hashing import stable_hash
 from elspeth.contracts.plugin_policy_audit import WebPluginPolicyEvidence
 from elspeth.contracts.secrets import AdmittedSecretSites
 from elspeth.contracts.session_operation import SessionOperationContext
 from elspeth.core.config import LandscapeExportSettings, load_bounded_pipeline_yaml
+from elspeth.web import async_workers
 from elspeth.web.auth.models import UserIdentity
 from elspeth.web.composer.advisor_decision import AdvisorBlockCause, AdvisorSignoffGateFact
+from elspeth.web.coordination.contracts import FenceLossReason, SessionOperationFenceLost
+from elspeth.web.coordination.lifecycle import SessionOperationLease
 from elspeth.web.dependencies import create_catalog_service
+from elspeth.web.execution import service as service_module
 from elspeth.web.execution.envelope import RunExecutionInput, validate_run_execution_input
 from elspeth.web.execution.errors import CompletionGateIntegrityError, ExecutionReadinessError, PipelineValidationError
 from elspeth.web.execution.progress import ProgressBroadcaster
@@ -1158,6 +1165,13 @@ class TestB2ShutdownEvent:
         assert mock_orch.run.call_args.kwargs["audit_export_content_store_resolver"] is resolver
 
 
+def _cancelled_by_its_user(service: ExecutionServiceImpl, run_id: str, shutdown_event: threading.Event) -> None:
+    """Stop a live run as its user's stored cancel does."""
+    with service._shutdown_events_lock:
+        service._shutdown_events[run_id] = shutdown_event
+    service._stop_for_its_user(run_id, shutdown_event)
+
+
 @pytest.mark.usefixtures("mock_pipeline_config_assembly")
 class TestCancelMechanism:
     @pytest.mark.asyncio
@@ -1169,6 +1183,24 @@ class TestCancelMechanism:
         await service.cancel(run_id, user=UserIdentity(user_id="peer-user", username="peer-user"))
 
         assert event.is_set(), "cancel() must set the threading.Event so the Orchestrator detects it during row processing"
+        assert service._stop_cause(str(run_id)) is StopCause.USER
+
+    @pytest.mark.asyncio
+    async def test_a_servers_stop_is_the_hosts_and_a_users_cancel_beside_it_stays_the_users(self, service: ExecutionServiceImpl) -> None:
+        cancelled, live = uuid4(), uuid4()
+        events = {str(cancelled): threading.Event(), str(live): threading.Event()}
+        service._shutdown_events.update(events)
+        await service.cancel(cancelled, user=UserIdentity(user_id="peer-user", username="peer-user"))
+
+        service.stop_live_runs()
+
+        assert all(event.is_set() for event in events.values())
+        assert service._stop_cause(str(cancelled)) is StopCause.USER
+        assert service._stop_cause(str(live)) is StopCause.HOST
+
+    def test_a_cancel_for_a_run_whose_worker_has_ended_is_not_kept(self, service: ExecutionServiceImpl) -> None:
+        service._stop_for_its_user("a run that ended", threading.Event())
+        assert service._cancelled_by_their_user == set()
 
     @pytest.mark.asyncio
     async def test_get_status_reads_durable_cancel_without_local_event(
@@ -1284,8 +1316,8 @@ class TestCancelMechanism:
         )
 
         shutdown_event = threading.Event()
-        shutdown_event.set()
         run_id = str(uuid4())
+        _cancelled_by_its_user(service, run_id, shutdown_event)
 
         with patch(
             "elspeth.web.execution.service.load_run_accounting_from_db",
@@ -1293,7 +1325,7 @@ class TestCancelMechanism:
         ):
             service._run_pipeline(run_id, "source:\n  plugin: csv", shutdown_event, session_operation_lease=_execute_lease())
 
-        # The test sets shutdown_event BEFORE _run_pipeline, so the early
+        # The cancel comes BEFORE _run_pipeline, so the early
         # shutdown check (line 534) fires — no orchestrator runs, no row counts.
         # Verify status updated to "cancelled" via the early-exit path.
         status_calls = mock_session_service.update_run_status.call_args_list
@@ -1332,20 +1364,23 @@ class TestCancelMechanism:
             mock_orch_cls=mock_orch_cls,
         )
         assert mock_orch is not None
-        mock_orch.run.side_effect = GracefulShutdownError(
-            rows_processed=50,
-            run_id="test-run-gse",
-            rows_succeeded=48,
-            rows_failed=2,
-            rows_routed_success=0,
-            rows_routed_failure=0,
-            rows_quarantined=0,
-        )
-
-        # Do NOT set shutdown_event — let _run_pipeline proceed past the
-        # early check so orchestrator.run() fires and raises the GSE.
+        # The cancel arrives while the engine runs, past the early check.
         shutdown_event = threading.Event()
         run_id = str(uuid4())
+
+        def run_until_cancelled(*_args: object, **_kwargs: object) -> None:
+            _cancelled_by_its_user(service, run_id, shutdown_event)
+            raise GracefulShutdownError(
+                rows_processed=50,
+                run_id="test-run-gse",
+                rows_succeeded=48,
+                rows_failed=2,
+                rows_routed_success=0,
+                rows_routed_failure=0,
+                rows_quarantined=0,
+            )
+
+        mock_orch.run.side_effect = run_until_cancelled
 
         with patch(
             "elspeth.web.execution.service.load_run_accounting_from_db",
@@ -1363,6 +1398,79 @@ class TestCancelMechanism:
         assert gse_call.kwargs["rows_routed_success"] == 0
         assert gse_call.kwargs["rows_routed_failure"] == 0
         assert gse_call.kwargs["rows_quarantined"] == 0
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("ended", [False, True])
+    async def test_a_runs_call_to_the_loop_passes_the_servers_stop_only_when_the_run_has_ended(self, ended: bool) -> None:
+        async def the_calls_mark() -> async_workers.RunWorkerCall | None:
+            return async_workers._RUN_WORKER_CALL.get()
+
+        def on_the_pipeline_thread() -> async_workers.RunWorkerCall | None:
+            service_module._BRIDGED_RUN.set(service_module._BridgedRun("run", ended=ended))
+            return service_module._run_on_loop(the_calls_mark(), loop, MagicMock(spec=["add"]))
+
+        loop = asyncio.get_running_loop()
+        assert await asyncio.to_thread(on_the_pipeline_thread) == async_workers.RunWorkerCall(passes_the_drain=ended)
+        assert await the_calls_mark() is None
+
+    @pytest.mark.parametrize(
+        ("ends", "passes"),
+        [("completed", {True}), ("failed", {True}), ("cancelled by its user", {True}), ("stopped by the server", set())],
+    )
+    def test_only_a_run_that_has_ended_is_recorded_past_the_servers_stop(
+        self, service: ExecutionServiceImpl, ends: str, passes: set[bool]
+    ) -> None:
+        """Its progress and set-up never are. A run that the server stopped has not ended: nothing is recorded for it."""
+        from elspeth.contracts.errors import GracefulShutdownError
+
+        run_id, stop_signal = str(uuid4()), threading.Event()
+        service._shutdown_events[run_id] = stop_signal
+        orchestrator = _orchestrator_stub()
+        result = orchestrator.run.return_value
+        before: set[bool] = set()
+        after: set[bool] = set()
+        seen = before
+
+        bridge = service._call_async
+
+        def seen_by_the_bridge(coro: Coroutine[Any, Any, Any]) -> Any:
+            run = service_module._BRIDGED_RUN.get()
+            assert run is not None
+            seen.add(run.ended)
+            return bridge(coro)
+
+        cast(Any, service)._call_async = seen_by_the_bridge
+
+        def the_engine_ends(*_args: object, **_kwargs: object) -> Any:
+            nonlocal seen
+            seen = after
+            if ends == "completed":
+                return result
+            if ends == "failed":
+                raise RuntimeError("a plugin failed")
+            if ends == "cancelled by its user":
+                service._stop_for_its_user(run_id, stop_signal)
+            else:
+                service.stop_live_runs()
+            raise GracefulShutdownError(rows_processed=1, run_id=run_id, rows_succeeded=1)
+
+        orchestrator.run.side_effect = the_engine_ends
+        with (
+            _admitted_runtime_setup(),
+            patch("elspeth.web.execution.service.open_landscape_db"),
+            patch("elspeth.web.execution.service._stage_web_payloads"),
+            patch("elspeth.web.execution.service.read_audit_run_status", return_value=RunStatus.FAILED),
+            patch(
+                "elspeth.web.execution.service.load_run_accounting_from_db",
+                return_value=_run_accounting_for_status(RunStatus.COMPLETED),
+            ),
+            patch("elspeth.web.execution.service.Orchestrator", return_value=orchestrator),
+            pytest.raises(RuntimeError) if ends == "failed" else contextlib.nullcontext(),
+        ):
+            service._run_pipeline(run_id, _TEST_PIPELINE_YAML, stop_signal, session_operation_lease=_execute_lease())
+
+        assert before == {False}
+        assert after == passes
 
     def test_drain_refusal_does_not_report_a_second_illegal_transition(
         self, service: ExecutionServiceImpl, mock_session_service: MagicMock
@@ -1419,14 +1527,15 @@ class TestCancelMechanism:
         self, service: ExecutionServiceImpl, mock_session_service: MagicMock
     ) -> None:
         shutdown = threading.Event()
-        shutdown.set()
+        run_id = str(uuid4())
+        _cancelled_by_its_user(service, run_id, shutdown)
         refusal = RequiredGenerationUnavailable("generation draining")
         mock_session_service.session_operation_authority.mutate.side_effect = refusal
         try:
             raise ValueError("unrelated caller failure")
         except ValueError:
             with pytest.raises(RequiredGenerationUnavailable) as raised:
-                service._run_pipeline(str(uuid4()), _TEST_PIPELINE_YAML, shutdown, session_operation_lease=_execute_lease())
+                service._run_pipeline(run_id, _TEST_PIPELINE_YAML, shutdown, session_operation_lease=_execute_lease())
         assert raised.value is refusal
 
     @pytest.mark.parametrize("step", ["shutdown_status", "shutdown_event", "recovery_output_settlement"])
@@ -1448,7 +1557,13 @@ class TestCancelMechanism:
         cause, context = OSError("source"), ValueError("context")
         shutdown.__cause__, shutdown.__context__, shutdown.__suppress_context__ = cause, context, False
         orchestrator = _orchestrator_stub()
-        orchestrator.run.side_effect = shutdown
+        stop_signal = threading.Event()
+
+        def run_until_cancelled(*_args: object, **_kwargs: object) -> None:
+            _cancelled_by_its_user(service, run_id, stop_signal)
+            raise shutdown
+
+        orchestrator.run.side_effect = run_until_cancelled
         refusal = RequiredGenerationUnavailable("generation draining")
         if step == "shutdown_status":
             mock_session_service.update_run_status.side_effect = [None, refusal]
@@ -1465,7 +1580,7 @@ class TestCancelMechanism:
             patch("elspeth.web.execution.service.slog") as log,
             pytest.raises(GracefulShutdownError) as raised,
         ):
-            service._run_pipeline(run_id, _TEST_PIPELINE_YAML, threading.Event(), session_operation_lease=_execute_lease())
+            service._run_pipeline(run_id, _TEST_PIPELINE_YAML, stop_signal, session_operation_lease=_execute_lease())
 
         assert raised.value is shutdown
         assert shutdown.__cause__ is cause
@@ -1579,12 +1694,12 @@ class TestCancelMechanism:
         service: ExecutionServiceImpl,
         mock_session_service: MagicMock,
     ) -> None:
-        """If shutdown_event is already set when _run_pipeline starts,
+        """If its user has cancelled the run when _run_pipeline starts,
         skip all setup and immediately transition to cancelled."""
         run_id = str(uuid4())
 
         shutdown_event = threading.Event()
-        shutdown_event.set()
+        _cancelled_by_its_user(service, run_id, shutdown_event)
 
         service._run_pipeline(run_id, "source:\n  plugin: csv", shutdown_event, session_operation_lease=_execute_lease())
 
@@ -3047,6 +3162,38 @@ class TestEventBusBridge:
         assert call.kwargs["event_type"] == "progress"
         assert call.kwargs["data"]["source_rows_processed"] == 100
 
+    @pytest.mark.parametrize("process_is_ending", [True, False], ids=["the process is ending", "the worker pool was lost"])
+    def test_a_refused_progress_event_is_dropped_only_while_the_process_is_ending(
+        self, service: ExecutionServiceImpl, mock_session_service: MagicMock, process_is_ending: bool
+    ) -> None:
+        """The refusal can come before the run itself is told to stop."""
+        from elspeth.contracts.cli import ProgressEvent
+
+        mock_session_service.append_run_event.side_effect = RequiredGenerationUnavailable("generation unavailable")
+        lease = _execute_lease()
+        draining = service.execution_lease_release_registry.recovery.instance_draining
+        assert not draining.is_set()
+        if process_is_ending:
+            draining.set()
+        refused = contextlib.nullcontext() if process_is_ending else pytest.raises(RequiredGenerationUnavailable)
+        with structlog.testing.capture_logs() as logs, refused:
+            service._broadcast_progress_event(
+                "4a8ebbb1-dc97-4875-8b3d-1890ec7ead87",
+                ProgressEvent(
+                    rows_processed=1,
+                    rows_succeeded=1,
+                    rows_failed=0,
+                    rows_quarantined=0,
+                    rows_routed_success=0,
+                    rows_routed_failure=0,
+                    elapsed_seconds=0.1,
+                ),
+                session_operation_lease=lease,
+            )
+
+        mock_session_service.append_run_event.assert_awaited_once()
+        assert [entry["event"] for entry in logs] == (["run_progress_dropped_during_drain"] if process_is_ending else [])
+
     def test_progress_broadcast_closed_loop_records_drop_telemetry(self, service: ExecutionServiceImpl) -> None:
         """Loop-closed progress drops are operational telemetry, not slog-only."""
         from elspeth.contracts.cli import ProgressEvent
@@ -3464,6 +3611,16 @@ class TestSessionLockCleanup:
         assert session_b in service._session_locks
 
 
+def _store_fault_a_second_poll_may_not_mend() -> SQLAlchemyError:
+    # PostgreSQL wording: SQLite reports a missing column as an OperationalError.
+    return ProgrammingError("SELECT runs", {}, Exception("column runs.cancel_requested_at does not exist"))
+
+
+def _unflagged_driver_fault() -> SQLAlchemyError:
+    # A DBAPI error that SQLAlchemy did not flag as a disconnect.
+    return DBAPIError("SELECT runs", {}, Exception("unclassified driver error"), connection_invalidated=False)
+
+
 class TestLossWatcherPollResilience:
     """The execution loss watcher must survive transient session-DB errors.
 
@@ -3625,41 +3782,305 @@ class TestLossWatcherPollResilience:
             ),
         ],
     )
-    def test_non_transient_poll_error_is_logged_and_raised_without_cancelling(
+    def test_a_poll_error_that_a_second_poll_may_not_mend_is_logged_and_polled_again(
         self,
         service: ExecutionServiceImpl,
         mock_session_service: MagicMock,
         real_loop: asyncio.AbstractEventLoop,
+        monkeypatch: pytest.MonkeyPatch,
         non_transient_error: SQLAlchemyError,
         exc_class: str,
     ) -> None:
+        """A fault of the session store is not this run's: the watcher goes on, and a later stored cancel still arrives."""
+        monkeypatch.setattr("elspeth.web.execution.service._LOSS_WATCHER_POLL_SECONDS", 0.001)
+        monkeypatch.setattr("elspeth.web.execution.service._LOSS_WATCHER_MAX_BACKOFF_SECONDS", 0.004)
         run_id = uuid4()
         shutdown_event = threading.Event()
         polls: list[UUID] = []
 
         async def get_run(requested: UUID) -> SimpleNamespace:
             polls.append(requested)
-            if len(polls) == 1:
+            assert not shutdown_event.is_set(), "a poll failure must not stop the run"
+            if len(polls) <= 3:
                 raise non_transient_error
-            # Reached only if the watcher swallowed the error and polled again:
-            # the watcher then returns normally and pytest.raises goes red
-            # promptly instead of spinning until the hang guard.
             return _run_record_stub(id=run_id, status="running", cancel_requested_at=datetime.now(UTC))
 
         mock_session_service.get_run.side_effect = get_run
 
-        with patch("elspeth.web.execution.service.slog") as mock_slog, pytest.raises(SQLAlchemyError) as raised:
+        with patch("elspeth.web.execution.service.slog") as mock_slog:
             self._watch(service, real_loop, shutdown_event, run_id)
 
-        assert raised.value is non_transient_error
-        assert polls == [run_id]
-        assert not shutdown_event.is_set()
+        assert shutdown_event.is_set(), "the stored cancel after the store's fault must still reach the worker"
+        assert polls == [run_id] * 4
         mock_slog.warning.assert_not_called()
-        mock_slog.error.assert_called_once()
-        event_name, *_ = mock_slog.error.call_args.args
-        assert event_name == "execution_loss_watcher_poll_failed"
+        # One line for the streak, not one for each poll of it, and one when the store answers again.
         # Class names only: SQLAlchemy messages carry SQL and connection detail.
-        assert mock_slog.error.call_args.kwargs == {"run_id": str(run_id), "exc_class": exc_class}
+        assert [(call.args, call.kwargs) for call in mock_slog.error.call_args_list] == [
+            (("execution_loss_watcher_poll_failed",), {"run_id": str(run_id), "exc_class": exc_class, "consecutive_failures": 1})
+        ]
+        assert [(call.args, call.kwargs) for call in mock_slog.info.call_args_list] == [
+            (("execution_loss_watcher_poll_answers_again",), {"run_id": str(run_id), "failed_polls": 3})
+        ]
+
+    @pytest.mark.parametrize("fault", [_store_fault_a_second_poll_may_not_mend, _unflagged_driver_fault], ids=["programming", "dbapi"])
+    def test_a_stored_cancel_arrives_with_the_first_poll_after_the_store_answers_again(
+        self,
+        service: ExecutionServiceImpl,
+        mock_session_service: MagicMock,
+        real_loop: asyncio.AbstractEventLoop,
+        monkeypatch: pytest.MonkeyPatch,
+        fault: Callable[[], SQLAlchemyError],
+    ) -> None:
+        monkeypatch.setattr("elspeth.web.execution.service._LOSS_WATCHER_POLL_SECONDS", 0.01)
+        monkeypatch.setattr("elspeth.web.execution.service._LOSS_WATCHER_MAX_BACKOFF_SECONDS", 0.08)
+        run_id = uuid4()
+        shutdown_event = threading.Event()
+        failed: list[float] = []
+        answered: list[float] = []
+        answers_at: list[float] = []
+
+        async def get_run(_requested: UUID) -> SimpleNamespace:
+            now = time.monotonic()
+            if not failed or now - failed[0] < 0.4:
+                failed.append(now)
+                raise fault()
+            if not answers_at:
+                answers_at.append(now)
+            answered.append(now)
+            # The cancel was stored while the store's fault lasted.
+            return _run_record_stub(id=run_id, status="running", cancel_requested_at=datetime.now(UTC))
+
+        mock_session_service.get_run.side_effect = get_run
+
+        with patch("elspeth.web.execution.service.slog"):
+            self._watch(service, real_loop, shutdown_event, run_id)
+        returned_at = time.monotonic()
+
+        assert shutdown_event.is_set()
+        assert len(failed) >= 5, "the fault must have lasted past the cap of the interval"
+        assert len(answered) == 1, "the first poll that is answered carries the cancel"
+        # The store answered again at some time after the last failed poll: the
+        # next poll, one interval later at most, is the one that carries the cancel.
+        assert answers_at[0] - failed[-1] <= 0.08 + 2.0
+        assert returned_at - answers_at[0] <= 2.0
+
+    @pytest.mark.parametrize("fault", [_store_fault_a_second_poll_may_not_mend, _unflagged_driver_fault], ids=["programming", "dbapi"])
+    @pytest.mark.parametrize("lost", ["after the store answers again", "while the fault lasts"])
+    def test_the_leases_loss_arrives_within_one_interval_around_a_fault_of_the_store(
+        self,
+        service: ExecutionServiceImpl,
+        mock_session_service: MagicMock,
+        real_loop: asyncio.AbstractEventLoop,
+        monkeypatch: pytest.MonkeyPatch,
+        fault: Callable[[], SQLAlchemyError],
+        lost: str,
+    ) -> None:
+        monkeypatch.setattr("elspeth.web.execution.service._LOSS_WATCHER_POLL_SECONDS", 0.01)
+        monkeypatch.setattr("elspeth.web.execution.service._LOSS_WATCHER_MAX_BACKOFF_SECONDS", 30.0)
+        run_id = uuid4()
+        shutdown_event = threading.Event()
+        lease_lost = asyncio.Event()
+        lost_at: list[float] = []
+
+        async def wait_until_lost(
+            _lease: SessionOperationLease, *, cancellation_observations: list[asyncio.CancelledError] | None = None
+        ) -> BaseException:
+            await lease_lost.wait()
+            return SessionOperationFenceLost(FenceLossReason.LEASE_EXPIRED)
+
+        monkeypatch.setattr(SessionOperationLease, "wait_until_lost", wait_until_lost)
+
+        def lose_the_lease() -> None:
+            lost_at.append(time.monotonic())
+            lease_lost.set()
+
+        polls: list[str] = []
+
+        async def get_run(_requested: UUID) -> SimpleNamespace:
+            assert not shutdown_event.is_set(), "a poll failure must not stop the run"
+            if len(polls) < 6:
+                polls.append("failed")
+                if len(polls) == 6 and lost == "while the fault lasts":
+                    # Six failures in a row: the next poll is 0.64 s away.
+                    asyncio.get_running_loop().call_later(0.05, lose_the_lease)
+                raise fault()
+            polls.append("answered")
+            if polls.count("answered") == 1:
+                asyncio.get_running_loop().call_later(0.05, lose_the_lease)
+            return _run_record_stub(id=run_id, status="running", cancel_requested_at=None)
+
+        mock_session_service.get_run.side_effect = get_run
+
+        with patch("elspeth.web.execution.service.slog"):
+            self._watch(service, real_loop, shutdown_event, run_id)
+        returned_at = time.monotonic()
+
+        assert shutdown_event.is_set(), "the lease's loss must reach the worker"
+        assert polls[:6] == ["failed"] * 6
+        if lost == "while the fault lasts":
+            assert polls == ["failed"] * 6, "the loss is seen in the middle of the long interval, before the next poll"
+        else:
+            assert polls[6] == "answered"
+        # Seen in the wait itself, not at the end of an interval: a loaded host gets 2 s.
+        assert returned_at - lost_at[0] <= 2.0
+
+    def test_a_lasting_fault_is_reported_at_its_first_poll_then_once_an_interval_and_once_when_it_ends(
+        self,
+        service: ExecutionServiceImpl,
+        mock_session_service: MagicMock,
+        real_loop: asyncio.AbstractEventLoop,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        monkeypatch.setattr("elspeth.web.execution.service._LOSS_WATCHER_POLL_SECONDS", 0.001)
+        monkeypatch.setattr("elspeth.web.execution.service._LOSS_WATCHER_MAX_BACKOFF_SECONDS", 0.004)
+        monkeypatch.setattr("elspeth.web.execution.service._LOSS_WATCHER_FAULT_REPORT_SECONDS", 0.1)
+        run_id = uuid4()
+        shutdown_event = threading.Event()
+        failed: list[float] = []
+
+        async def get_run(_requested: UUID) -> SimpleNamespace:
+            now = time.monotonic()
+            if not failed or now - failed[0] < 0.35:
+                failed.append(now)
+                raise _store_fault_a_second_poll_may_not_mend()
+            return _run_record_stub(id=run_id, status="running", cancel_requested_at=datetime.now(UTC))
+
+        mock_session_service.get_run.side_effect = get_run
+
+        with patch("elspeth.web.execution.service.slog") as mock_slog:
+            self._watch(service, real_loop, shutdown_event, run_id)
+
+        assert shutdown_event.is_set()
+        assert len(failed) >= 20
+        reports = mock_slog.error.call_args_list
+        assert {call.args for call in reports} == {("execution_loss_watcher_poll_failed",)}
+        assert reports[0].kwargs == {"run_id": str(run_id), "exc_class": "ProgrammingError", "consecutive_failures": 1}
+        # 0.35 s of failed polls, a report interval of 0.1 s: the first line and three more at most.
+        assert 2 <= len(reports) <= 4, [call.kwargs for call in reports]
+        assert [(call.args, call.kwargs) for call in mock_slog.info.call_args_list] == [
+            (("execution_loss_watcher_poll_answers_again",), {"run_id": str(run_id), "failed_polls": len(failed)})
+        ]
+        mock_slog.warning.assert_not_called()
+        # Neither the statement nor the driver's text, which can name the database's address.
+        logged = repr([call.kwargs for call in (*reports, *mock_slog.info.call_args_list)])
+        assert "SELECT" not in logged and "does not exist" not in logged
+
+    def test_a_fault_that_comes_back_after_an_answer_is_reported_as_a_new_one(
+        self,
+        service: ExecutionServiceImpl,
+        mock_session_service: MagicMock,
+        real_loop: asyncio.AbstractEventLoop,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """An answered poll ends a fault for the log: one line says so, and the next fault is reported at its first poll."""
+        monkeypatch.setattr("elspeth.web.execution.service._LOSS_WATCHER_POLL_SECONDS", 0.001)
+        monkeypatch.setattr("elspeth.web.execution.service._LOSS_WATCHER_MAX_BACKOFF_SECONDS", 0.004)
+        # Far longer than the test: only an answered poll can make room for a second report.
+        monkeypatch.setattr("elspeth.web.execution.service._LOSS_WATCHER_FAULT_REPORT_SECONDS", 600.0)
+        run_id = uuid4()
+        shutdown_event = threading.Event()
+        polls = iter(["fault", "fault", "answer", "answer", "answer", "fault", "fault", "cancel"])
+
+        async def get_run(_requested: UUID) -> SimpleNamespace:
+            poll = next(polls)
+            if poll == "fault":
+                raise _store_fault_a_second_poll_may_not_mend()
+            return _run_record_stub(id=run_id, status="running", cancel_requested_at=datetime.now(UTC) if poll == "cancel" else None)
+
+        mock_session_service.get_run.side_effect = get_run
+
+        with patch("elspeth.web.execution.service.slog") as mock_slog:
+            self._watch(service, real_loop, shutdown_event, run_id)
+
+        assert shutdown_event.is_set()
+        assert next(polls, None) is None
+        first_of_a_fault = {"run_id": str(run_id), "exc_class": "ProgrammingError", "consecutive_failures": 1}
+        assert [(call.args, call.kwargs) for call in mock_slog.error.call_args_list] == [
+            (("execution_loss_watcher_poll_failed",), first_of_a_fault),
+            (("execution_loss_watcher_poll_failed",), first_of_a_fault),
+        ]
+        answered = {"run_id": str(run_id), "failed_polls": 2}
+        assert [(call.args, call.kwargs) for call in mock_slog.info.call_args_list] == [
+            (("execution_loss_watcher_poll_answers_again",), answered),
+            (("execution_loss_watcher_poll_answers_again",), answered),
+        ]
+
+    def test_a_close_ends_a_watcher_between_two_failing_polls_at_once(
+        self,
+        service: ExecutionServiceImpl,
+        mock_session_service: MagicMock,
+        real_loop: asyncio.AbstractEventLoop,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """A stopping server waits for no watcher's long interval: the close is seen within one healthy interval."""
+        monkeypatch.setattr("elspeth.web.execution.service._LOSS_WATCHER_POLL_SECONDS", 0.01)
+        monkeypatch.setattr("elspeth.web.execution.service._LOSS_WATCHER_MAX_BACKOFF_SECONDS", 60.0)
+        run_id = uuid4()
+        shutdown_event = threading.Event()
+        close_requested = asyncio.Event()
+        asked_at: list[float] = []
+        polls: list[float] = []
+
+        def ask_to_close() -> None:
+            asked_at.append(time.monotonic())
+            close_requested.set()
+
+        async def get_run(_requested: UUID) -> SimpleNamespace:
+            polls.append(time.monotonic())
+            if len(polls) == 9:
+                # Nine failures in a row: the next poll is 5.12 s away.
+                asyncio.get_running_loop().call_later(0.05, ask_to_close)
+            raise _store_fault_a_second_poll_may_not_mend()
+
+        mock_session_service.get_run.side_effect = get_run
+
+        with patch("elspeth.web.execution.service.slog"):
+            real_loop.run_until_complete(
+                asyncio.wait_for(
+                    service._signal_shutdown_on_operation_loss(
+                        _execute_lease(), shutdown_event, run_id=run_id, close_requested=close_requested
+                    ),
+                    timeout=60,
+                )
+            )
+        returned_at = time.monotonic()
+
+        assert len(polls) == 9
+        assert not shutdown_event.is_set(), "a close is no stop of the run"
+        assert returned_at - asked_at[0] <= 2.0, "the watcher waited out its long interval before it saw the close"
+
+    def test_a_close_that_comes_while_the_watcher_waits_is_followed_by_no_further_poll(
+        self,
+        service: ExecutionServiceImpl,
+        mock_session_service: MagicMock,
+        real_loop: asyncio.AbstractEventLoop,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        run_id = uuid4()
+        shutdown_event = threading.Event()
+        close_requested = asyncio.Event()
+        polls: list[UUID] = []
+        real_wait_for = asyncio.wait_for
+
+        async def wait_during_which_the_close_comes(awaitable: Any, timeout: float | None) -> Any:
+            try:
+                return await real_wait_for(awaitable, timeout)
+            finally:
+                close_requested.set()
+
+        async def get_run(requested: UUID) -> SimpleNamespace:
+            polls.append(requested)
+            return _run_record_stub(id=run_id, status="running", cancel_requested_at=None)
+
+        mock_session_service.get_run.side_effect = get_run
+        monkeypatch.setattr(asyncio, "wait_for", wait_during_which_the_close_comes)
+
+        real_loop.run_until_complete(
+            service._signal_shutdown_on_operation_loss(_execute_lease(), shutdown_event, run_id=run_id, close_requested=close_requested)
+        )
+
+        assert polls == [], "the interval was over when the close had come: the watcher must not read the store once more"
+        assert not shutdown_event.is_set()
 
     def test_done_callback_logs_a_failed_loss_watcher_instead_of_discarding_it(
         self,
