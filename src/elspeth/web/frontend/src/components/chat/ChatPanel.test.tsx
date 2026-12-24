@@ -140,7 +140,6 @@ vi.mock("./ChatInput", async (importOriginal) => ({
     onSend,
     onCancel,
     disabled,
-    maxLength,
     value,
     onChange,
     readOnly,
@@ -158,7 +157,6 @@ vi.mock("./ChatInput", async (importOriginal) => ({
     onSend?: (content: string) => void;
     onCancel?: () => void;
     disabled?: boolean;
-    maxLength?: number;
     value?: string;
     onChange?: (value: string) => void;
     readOnly?: boolean;
@@ -186,7 +184,6 @@ vi.mock("./ChatInput", async (importOriginal) => ({
         data-placeholder={placeholder ?? ""}
         data-disabled={disabled ? "true" : "false"}
         data-has-cancel={onCancel ? "true" : "false"}
-        data-max-length={maxLength ?? ""}
         data-value={value ?? ""}
         data-read-only={readOnly ? "true" : "false"}
         onClick={() => {

@@ -364,12 +364,15 @@ def _request(
         if index in trusted_message_indexes:
             continue
         parts = partitions[index]
+        content = message["content"] if "content" in message else None
+        # A plain text is one unit of its own; the message's other fields are another.
+        plain_text = content if parts is None and index != genuine_index and type(content) is str else None
         argument_entries = argument_partitions[index]
         thinking_entry = thinking_partitions[index]
         shadow = dict(message)
         if index == genuine_index:
             shadow = {key: value for key, value in shadow.items() if key not in ("role", "content")}
-        elif parts is not None:
+        elif parts is not None or plain_text is not None:
             shadow.pop("content")
         if thinking_entry is not None:
             shadow.pop("thinking_blocks")
@@ -382,29 +385,32 @@ def _request(
         if shadow:
             documents.append(json.dumps(shadow, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False))
             inspected.append(documents[-1])
+        if plain_text is not None:
+            documents.append(_labelled_unit(f"Message {index}, content part 0", plain_text, limit=pack_characters))
+            inspected.append(plain_text)
         if parts is not None and index != genuine_index:
             for part_index, part in enumerate(parts):
                 if part.trust is not None:
                     continue
                 text = part.text if part.inspection_text is None else part.inspection_text
                 require_no_credential_material(text, surface="composer_prompt_guard_request")
-                documents.append(f"Message {index}, content part {part_index}:\n{text}")
+                documents.append(_labelled_unit(f"Message {index}, content part {part_index}", text, limit=pack_characters))
                 inspected.append(text)
         if argument_entries:
             for entry in argument_entries:
                 for part_index, part in enumerate(entry.parts):
                     text = part.text if part.inspection_text is None else part.inspection_text
                     require_no_credential_material(text, surface="composer_prompt_guard_request")
-                    documents.append(f"Message {index}, tool call {entry.tool_call_index}, argument part {part_index}:\n{text}")
+                    label = f"Message {index}, tool call {entry.tool_call_index}, argument part {part_index}"
+                    documents.append(_labelled_unit(label, text, limit=pack_characters))
                     inspected.append(text)
         if thinking_entry is not None:
             for part_index, part in enumerate(thinking_entry.parts):
                 text = part.text if part.inspection_text is None else part.inspection_text
-                documents.append(f"Message {index}, provider thinking part {part_index}:\n{text}")
+                documents.append(_labelled_unit(f"Message {index}, provider thinking part {part_index}", text, limit=pack_characters))
                 inspected.append(text)
         if parts is not None or index == genuine_index:
             continue
-        content = message["content"] if "content" in message else None
         if content is not None and type(content) is not str:
             if not isinstance(content, (list, tuple)):
                 supported = False
@@ -439,6 +445,12 @@ def _request(
         and bool(user or any(packed))
     )
     return PromptGuardRequest(role, user, packed, request_hash), supported
+
+
+def _labelled_unit(label: str, text: str, *, limit: int) -> str:
+    """One text under its position label, or the text alone where only the label would pass ``limit``."""
+    labelled = f"{label}:\n{text}"
+    return labelled if len(labelled) <= limit or len(text) > limit else text
 
 
 def _pack_documents(units: Sequence[str], *, limit: int = PROMPT_GUARD_MAX_TEXT_CHARACTERS) -> tuple[str, ...]:

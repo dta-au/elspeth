@@ -587,7 +587,7 @@ async def test_adapter_timeout_ends_the_whole_check_without_another_request(invo
         )
     # One call carries the prompt with the document; the raised error ends the check with no retry.
     assert [(request.user_prompt, request.documents) for request in client.requests] == [
-        ("Compare columns.", ('{"content":"Graph evidence","role":"tool"}',))
+        ("Compare columns.", ('{"role":"tool"}\nMessage 0, content part 0:\nGraph evidence',))
     ]
     with engine.connect() as connection:
         rows = connection.execute(select(chat_messages_table)).all()

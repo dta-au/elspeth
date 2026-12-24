@@ -70,10 +70,15 @@ documents, requires every batch to pass, and never cuts a string value or
 truncates history to fit. Each packed document and the user prompt must each be
 at most 10,000 characters; ELSPETH sets no limit on how many packed documents one
 check may contain, so the number of Azure calls grows with the untrusted input
-(the credential screen before egress keeps its own size limits). An individual
-oversized user prompt or atomic value, unsupported image/audio/file input or
-invalid Unicode is refused, including in debug mode. These are explicit coverage
-limits, not clean verdicts. See
+(the credential screen before egress keeps its own size limits). A chat message
+has at most 10,000 characters in every mode, with or without a guard; a longer
+one is refused with HTTP 422 before it is stored. The guard's limit counts the
+characters of a message as its author wrote them, in its own turn and as history
+in later turns. Where a guard is mounted or the mode is `required`, any other
+text that is checked as one unit is refused over 10,000 characters too. With
+no guard mounted in `debug-when-unconfigured` mode, that size limit does not
+apply. Unsupported image, audio or file input and invalid Unicode are refused in
+every mode. These are explicit coverage limits, not clean verdicts. See
 [Azure input limits](https://learn.microsoft.com/en-us/azure/ai-services/content-safety/region-availability).
 
 Each call carrying new document units or the selected recent window also carries

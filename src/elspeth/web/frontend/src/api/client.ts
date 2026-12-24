@@ -207,7 +207,7 @@ function firstStringField(
  * `msg` the backend already allowlisted as safe was dropped and every caller
  * fell back to `response.statusText` ("Unprocessable Entity", or "" over
  * HTTP/2). Map each entry with a string `msg` into a structured error,
- * loc-prefixed so "body -> content: String should have at most 65536
+ * loc-prefixed so "body -> content: String should have at most 10000
  * characters" beats a bare status phrase.
  */
 function fastApiValidationErrors(

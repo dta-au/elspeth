@@ -73,6 +73,15 @@
   color: var(--color-info);
 }
 
+/* A suggestion whose request is too long to send says so on its own line. */
+.side-rail-suggestion-item:has(> .chat-message-length) {
+  flex-wrap: wrap;
+}
+
+.side-rail-suggestion-item > .chat-message-length {
+  flex: 1 1 100%;
+}
+
 .side-rail-suggestion-item-text {
   flex: 1;
   font-size: var(--font-size-sm);

@@ -26,6 +26,7 @@ import {
 import { useSessionStore } from "@/stores/sessionStore";
 import { useBlobStore } from "@/stores/blobStore";
 import { useInterpretationEventsStore } from "@/stores/interpretationEventsStore";
+import { MESSAGE_TOO_LONG } from "@/lib/messageLength";
 import { resetStore } from "@/test/store-helpers";
 import { PREFILL_CHAT_INPUT_EVENT } from "@/components/catalog/PluginCard";
 import type { ChatMessage, CompositionState } from "@/types";
@@ -525,7 +526,7 @@ describe("ChatInput upload identity", () => {
   });
 });
 
-describe("ChatInput max length", () => {
+describe("ChatInput message length", () => {
   beforeEach(() => {
     resetStore(useSessionStore);
     useSessionStore.setState({ compositionStateLoaded: true });
@@ -533,22 +534,43 @@ describe("ChatInput max length", () => {
     resetStore(useInterpretationEventsStore);
   });
 
-  it("passes the configured maxLength to the textarea", () => {
+  function open(onSend = vi.fn()) {
     const inputRef = { current: null } as RefObject<HTMLTextAreaElement>;
+    render(<ChatInput onSend={onSend} disabled={false} inputRef={inputRef} />);
+    const input = screen.getByLabelText<HTMLTextAreaElement>(/message input/i);
+    const write = (value: string) => fireEvent.change(input, { target: { value } });
+    return { onSend, input, write, send: screen.getByRole("button", { name: "Send message" }) };
+  }
 
-    render(
-      <ChatInput
-        onSend={vi.fn()}
-        disabled={false}
-        inputRef={inputRef}
-        maxLength={4096}
-      />,
-    );
+  it("shows no count for an ordinary message", () => {
+    const { write } = open();
+    write("x".repeat(8_999));
+    expect(screen.queryByText(/of 10,000 characters/)).toBeNull();
+  });
 
-    expect(screen.getByLabelText(/message input/i)).toHaveAttribute(
-      "maxlength",
-      "4096",
-    );
+  it("sends a message at the limit and counts an emoji as one character", () => {
+    const { onSend, input, write, send } = open();
+    const message = "\u{1F600}".repeat(10_000);
+    write(`  ${message}\n`);
+    expect(screen.getByText("10,000 of 10,000 characters")).toBeInTheDocument();
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(input).toHaveAccessibleDescription(/10,000 of 10,000 characters/);
+    fireEvent.click(send);
+    expect(onSend).toHaveBeenCalledWith(message);
+  });
+
+  it("keeps the whole of a longer text and says why it cannot be sent", () => {
+    const { onSend, input, write, send } = open();
+    const text = "x".repeat(10_001);
+    write(text);
+    expect(input).not.toHaveAttribute("maxlength");
+    expect(input.value).toBe(text);
+    expect(screen.getByText("10,001 of 10,000 characters")).toBeInTheDocument();
+    expect(screen.getByRole("alert")).toHaveTextContent(MESSAGE_TOO_LONG);
+    expect(send).toBeDisabled();
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(onSend).not.toHaveBeenCalled();
+    expect(input.value).toBe(text);
   });
 });
 

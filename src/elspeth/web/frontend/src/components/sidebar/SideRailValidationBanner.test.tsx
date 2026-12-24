@@ -4,6 +4,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { SideRailValidationBanner } from "./SideRailValidationBanner";
 import { OPEN_GRAPH_MODAL_EVENT } from "@/lib/composer-events";
+import { SUGGESTION_TOO_LONG } from "@/lib/messageLength";
 import { useExecutionStore } from "@/stores/executionStore";
 import { usePreferencesStore } from "@/stores/preferencesStore";
 import { useSessionStore } from "@/stores/sessionStore";
@@ -353,6 +354,26 @@ describe("SideRailValidationBanner", () => {
         "Please apply this suggestion to the pipeline:\n\n**csv_source:** Consider increasing batch size",
         expect.any(AbortSignal),
       );
+    });
+
+    it("keeps Apply closed where its whole request is too long to send", async () => {
+      const sendMessage = vi.fn().mockResolvedValue(undefined);
+      useSessionStore.setState({
+        activeSessionId: "session-1",
+        compositionState: makeComposition(1, {
+          validation_suggestions: [{ ...SUGGESTION, message: "m".repeat(10_000) }],
+        }),
+        sendMessage,
+        isComposing: false,
+        compositionStateLoaded: true,
+      } as never);
+
+      render(<SideRailValidationBanner />);
+      const apply = screen.getByRole("button", { name: "Apply" });
+      expect(apply).toBeDisabled();
+      expect(screen.getByRole("alert")).toHaveTextContent(SUGGESTION_TOO_LONG);
+      await userEvent.setup().click(apply);
+      expect(sendMessage).not.toHaveBeenCalled();
     });
 
     it("Apply button activates via keyboard (Enter key)", async () => {

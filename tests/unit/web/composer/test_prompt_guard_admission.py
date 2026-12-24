@@ -164,7 +164,8 @@ async def test_allow_commits_sanitized_check_under_exact_family_before_return(au
     assert checks[0]["operation_id"] == custody.context.fence.operation_id
     (document_request,) = client.requests
     assert checks[0]["request_hash"] == document_request.request_hash
-    assert (checks[0]["units_scanned"], checks[0]["units_reused"]) == (1, 0)
+    # The tool message is two units: its other fields, and its text.
+    assert (checks[0]["units_scanned"], checks[0]["units_reused"]) == (2, 0)
     serialized = json.dumps(checks)
     assert "TOOL-EVIDENCE-CANARY" not in serialized and "TRUSTED-RUBRIC-CANARY" not in serialized
     assert document_request.user_prompt == messages[-1]["content"]
@@ -432,7 +433,7 @@ async def test_guard_hash_binds_trusted_provenance_as_well_as_wire_bytes(authori
         )
         per_check.append(client.requests[mark:])
     first, second = ([document for request in requests for document in request.documents] for requests in per_check)
-    assert first == ['{"content":"Same bytes, different trust","role":"system"}'] and second == []
+    assert first == ['{"role":"system"}\nMessage 0, content part 0:\nSame bytes, different trust'] and second == []
     assert {request.request_hash for request in per_check[0]} != {request.request_hash for request in per_check[1]}
     assert _checks(engine)[0]["request_hash"] != _checks(engine)[1]["request_hash"]
     coordinator.assert_completed()

@@ -17,7 +17,7 @@ boundary instead of being silently reinterpreted by the route layer.
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Literal
+from typing import Final, Literal
 from uuid import UUID
 
 import pydantic
@@ -63,6 +63,12 @@ from elspeth.web.validation import (
     _validate_accepted_value_content,
     has_visible_content,
 )
+
+# The most characters of one chat message, on every route that takes one. The
+# page counts the same characters before it sends (lib/messageLength.ts). It
+# stays within PROMPT_GUARD_MAX_TEXT_CHARACTERS, so an admitted message is one
+# text the prompt guard can read whole.
+CHAT_MESSAGE_MAX_CHARACTERS: Final = 10_000
 
 
 class _StrictResponse(BaseModel):
@@ -170,7 +176,7 @@ def _canonical_request_uuid(value: object) -> UUID | None:
 class SendMessageRequest(_SessionOperationRequest):
     """Immutable strict body for durable message admission."""
 
-    content: str = Field(min_length=1, max_length=65536)
+    content: str = Field(min_length=1, max_length=CHAT_MESSAGE_MAX_CHARACTERS)
     state_id: UUID | None = None
 
     @field_validator("state_id", mode="before")
@@ -446,7 +452,7 @@ class ForkSessionRequest(_SessionOperationRequest):
     """Request body for POST /api/sessions/{id}/fork."""
 
     from_message_id: UUID
-    new_message_content: str = pydantic.Field(min_length=1)
+    new_message_content: str = pydantic.Field(min_length=1, max_length=CHAT_MESSAGE_MAX_CHARACTERS)
 
     @field_validator("from_message_id", mode="before")
     @classmethod

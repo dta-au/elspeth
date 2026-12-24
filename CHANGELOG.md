@@ -27,6 +27,7 @@ or an image.
 
 ### Upgrade notes
 
+- **Keep chat messages within 10,000 characters.** Longer ones are refused.
 - **Finish or cancel running runs before you change the allowed plugins, their
   credentials or the rate limits.** A run that is interrupted across such a
   change ends, also when it does not use the changed plugin or credential. Run
@@ -721,6 +722,8 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
   If one row was split into several that read the same file, and only some of
   them found it late, the run is right, but its replay ends with exit code 4
   and reports the difference.
+- With a prompt guard, a quote or line break in a chat message now counts as one character
+  in later turns too. It counted as more there, which could stop every later message.
 - A run interrupted by the loss of its server continues when the next server
   has the same installation on another host. The kernel release and the name of
   the host no longer count as a change of the runtime. Another Python version,
