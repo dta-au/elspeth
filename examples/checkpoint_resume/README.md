@@ -4,7 +4,7 @@ Demonstrates crash recovery and graceful shutdown. Finished rows are recorded wi
 
 ## What This Shows
 
-A 20-row pipeline with checkpointing every 5 rows. If interrupted (Ctrl-C or crash), the run can be resumed from the last checkpoint.
+A 20-row pipeline that writes a checkpoint every 5 finished rows. If it is interrupted (Ctrl-C or crash), a resume processes only the rows that are not finished. The checkpoint does not decide which rows those are.
 
 The source sets `snapshot_for_resume: true`. The run then seals the source's rows before it processes the first one, so a
 run that is stopped in the middle of the file can be resumed. Without that option such a run cannot be resumed; see
@@ -42,7 +42,7 @@ elspeth run --settings examples/checkpoint_resume/settings.yaml --execute
 # Look at the output files — only partially written
 ```
 
-### Step 3: Resume from checkpoint
+### Step 3: Resume the run
 
 ```bash
 # Dry-run first — see what would happen
