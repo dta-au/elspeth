@@ -191,6 +191,10 @@ these records relate to terminal outcomes and recovery.
 
 `ix_group_losses_unadopted`, partial on `(run_id, recorded_at, loss_id)` where
 `adopted_epoch IS NULL`, holds the losses that a leader still has to replay.
+`ix_group_records_empty`, partial on
+`(run_id, kind, closes_group_id, group_id)` where `member_count = 0`, holds
+the groups without members. Every intake pass of a run with a collector looks
+there for the empty groups that no verdict has closed.
 
 ### Multi-source ingestion (ADR-025)
 
