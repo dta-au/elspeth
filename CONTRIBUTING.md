@@ -206,7 +206,8 @@ for every plugin. Read `_declared_input_schema` and run a positive control.
 `src/elspeth` — `dict`/`Mapping`/`MutableMapping` with a `str` key and an
 `Any` or `object` value, in every position (all parameter kinds, returns,
 and `AnnAssign` at module, class or function scope, wrappers and unions
-included) — against `config/cicd/soft-mapping-census.yaml`. It runs inside
+included), also behind a module-level alias or with `Any`/`object` inside a
+wider value type — against `config/cicd/soft-mapping-census.yaml`. It runs inside
 `scripts/check_contracts.py`, so the pre-commit `Check Contracts` hook and
 CI's `Enforce contract alignment` step both enforce it. The exact counting
 rule is `CENSUS_METHOD` in that script and is emitted verbatim into the pin.
@@ -229,7 +230,40 @@ the soft family — converted to an owned type, or parsed at a
 counts as a removal). Rewriting `dict[str, Any]` as `Mapping[str, Any]` or
 `dict[str, object]` moves a count between columns in the same file and is
 not progress; the whitelist-rows-retired figure that credited it is not a
-score.
+score. Mappings of `JsonValue` have their own column outside `soft`: they are
+stricter than `Any` but are not a closed contract. The ratchet treats them like
+the soft forms: a new one in the `scope` folders needs a reason or an `owed` row.
+The same holds for `Any`, `object` or `JsonValue` as data in any other annotation
+(`Any | None`, `list[JsonValue]`, a field of type `Any`), for a callable that takes
+or returns one, and for a `cast` to one. An alias counts as what it stands for.
+
+A mapping whose keys ELSPETH does not own takes one of the three named types in
+`elspeth.contracts.open_mappings`: `PluginOptions`, `JsonSchemaNode` or
+`UnparsedObject`. Each has its own column and stays in `soft`. The `open_types`
+list in `config/cicd/soft-mapping-increases.yaml` records the exact number of
+uses per file and name, anywhere in `src/elspeth`: whose data it is (`data`) and
+why its shape is not ours (`reason`). One use more or one fewer fails. Two kinds
+of data under one name in a file are two entries. A swap inside one file and
+name keeps the count, so a reviewer has to read the diff for it.
+
+A record that ELSPETH writes and reads gets a closed type, also when it comes
+back from storage: the step that turns stored bytes into a record may hold an
+open object; whatever is passed on after that step is ours. If a new site of that
+kind cannot be typed in the same change, it goes to the `owed` list with whose
+record it is (`data`), what will type it (`closes_with`) and where it is held
+(`sites`). A row is a debt, not a reason: typing the site makes it stale, and it
+cannot be removed while the site is there.
+
+A holder such as `ReceivedToolArguments` says where an open object comes from, not
+which keys it has. A function in the `scope` folders that reads a fixed key out of
+`x.value` or `x.to_wire()`, directly or through one local, therefore needs an entry
+too: under `owed` (position `read`, form `key read`), or under `key_reads` with a
+reason if it is to stay. Handing the whole object on needs none. The check does not
+follow a copy (`dict(x.value)`) or a call.
+
+Reasons and owed entries are otherwise demanded only for new sites in the `scope`
+folders of that file; elsewhere a new soft site shows only in the pinned counts.
+These rules run with `--census-base`, so CI applies them and the commit hook does not.
 
 **Re-pin legitimately.** Run `--write-census` and commit the regenerated
 file with the change that moved the site. Never hand-edit a count: the
