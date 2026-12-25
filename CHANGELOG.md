@@ -1079,10 +1079,11 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
   not be written stays `running` in its record until it is resumed.
 - A cancel in the Web interface does not end that wait. The run stays at
   "cancelling" until the lock is released; then it decides the row in work,
-  writes its finished rows and ends as cancelled. If the web server stops or
-  dies before that, or the run loses its session, the next recovery pass records
-  the cancel. As before, the finished rows are then not written, and the run's
-  record keeps showing the rows it had begun as pending.
+  writes its finished rows and ends as cancelled. If the web server dies before
+  that, if the lock is still held 80 seconds after the server was stopped, or if
+  the run loses its session, the next recovery pass records the cancel. As
+  before, the finished rows are then not written, and the run's record keeps
+  showing the rows it had begun as pending.
 - The start of a run, a resume and a join wait in the same way, before the run
   has its record or this process has its place in it. A stop or Ctrl-C ends
   that wait without waiting for the lock. The command says how far the start

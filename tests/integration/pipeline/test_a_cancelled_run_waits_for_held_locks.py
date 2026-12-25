@@ -272,7 +272,7 @@ def test_a_stop_gives_a_lock_that_nobody_releases_the_time_of_one_write(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, execute: Callable[..., Any]
 ) -> None:
     """The writes that end the run ask once each, and do not wait as long again."""
-    holder = _Holder(tmp_path / "audit.db")
+    holder = _Holder(tmp_path / "audit.db", at_most=200)
     waits._shorten_requests(monkeypatch, holder)
     env = _build_resumable(tmp_path, monkeypatch, _LIFT)
     if execute is resume_pipeline:
