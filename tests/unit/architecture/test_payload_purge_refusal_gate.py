@@ -375,6 +375,7 @@ def _check_cli(entry: ast.FunctionDef) -> None:
         "from sqlalchemy.exc import SQLAlchemyError",
         "from elspeth.cli_helpers import resolve_audit_passphrase",
         "from elspeth.cli_purge import report_preview, report_purge, stop_after_disposition",
+        "from elspeth.contracts.payload_store import IntegrityError as PayloadFolderError",
         "from elspeth.core.landscape import LandscapeDB",
         "from elspeth.core.payload_store import FilesystemPayloadStore",
         _MANAGER_IMPORT,
