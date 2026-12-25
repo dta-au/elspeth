@@ -135,6 +135,8 @@ _RENEWAL_FINISHED_RETAINED = 1_024
 # this soon (or after the ordinary interval, when that is shorter), until the
 # lease's own end. Any other renewal error loses the lease at once.
 _RENEWAL_RETRY_PAUSE_SECONDS = 1.0
+# The first failed attempt in a row is logged, then every attempt that this many pauses follow: about one a minute.
+_RENEWAL_RETRIES_FOR_EACH_LINE = 60
 # SQLite stamps lease expiry with CURRENT_TIMESTAMP, which has whole-second
 # resolution, so its expiry can fall up to a second before the monotonic
 # reading plus the lease length. The lease's own end reserves that second.
@@ -461,8 +463,9 @@ CLOSE_RELEASE_AFTER_RENEWAL_FAILURE = CloseReleaseAfterRenewalFailure(
 )
 
 
-# A lease that is given up is reported loudly, but at most this often: a store
-# whose lease statements get no answer would otherwise report every start.
+# A lease that is given up is reported loudly, but at most this often for one
+# session: a store whose lease statements get no answer would otherwise report
+# every start of that session.
 _GIVEN_UP_REPORT_SECONDS = 60.0
 # What the store answers to a statement of a lease that holds its session no
 # longer: it ran out, it is released already, or a later operation has the session.
@@ -642,12 +645,13 @@ def _is_record_damage(error: BaseException) -> bool:
 def _report_given_up(
     obligation: ExecutionAcquisitionObligation, *, at: Literal["start", "close"], error: BaseException, look: _StoreLook
 ) -> None:
-    unreported = obligation.registry.take_given_up_report(time.monotonic(), every_seconds=_GIVEN_UP_REPORT_SECONDS)
+    unreported = obligation.registry.take_given_up_report(obligation.session_id, time.monotonic(), every_seconds=_GIVEN_UP_REPORT_SECONDS)
     if unreported:
         # exc_info is deliberately omitted: SQLAlchemy cause chains carry the
         # database URL.
         slog.error(
             "session_operation.execution_lease_given_up",
+            session_id=str(obligation.session_id),
             at=at,
             exc_class=type(error).__name__,
             given_up_since_last_report=unreported,
@@ -1553,6 +1557,8 @@ class SessionOperationLease:
         return expired
 
     def _log_renewal_retry(self, error: Exception, *, consecutive_failures: int) -> None:
+        if (consecutive_failures - 1) % _RENEWAL_RETRIES_FOR_EACH_LINE:
+            return
         # exc_info is deliberately omitted: SQLAlchemy cause chains carry the
         # database URL.
         slog.warning(
