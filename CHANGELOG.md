@@ -820,6 +820,8 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
   before, the pipeline was saved but could not be opened. Put a long ID in quotes.
 - While the server reads and scans a large YAML import or a pipeline copied from the library, it answers other requests.
   Before, they waited.
+- The YAML import refuses a date or time that does not exist, a number with thousands of digits and nesting beyond the
+  64 levels that a run reads, and says so. Before, it ended in a server error.
 - A web run with thousands of LLM calls could finish its work and stay
   `running`; the server then stopped and could not start again (measured at
   6,000 calls, one millisecond from the database). Such a run now ends, and can

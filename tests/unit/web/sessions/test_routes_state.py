@@ -1251,6 +1251,30 @@ transforms:
         assert await self._snapshot(service, session.id) == before
 
 
+_UNREADABLE_YAML_VALUE = (
+    "YAML parse failed: a date, time or number in the document cannot be read, for example a date that does not exist "
+    "or a number with thousands of digits. Correct it, or put it in quotes if it is text"
+)
+_TOO_DEEP = "YAML nesting depth exceeds the 64 level limit"
+
+
+def _yaml_with_note(value: str) -> str:
+    return f"""
+sources:
+  source:
+    plugin: csv
+    on_success: main
+    options:
+      on_validation_failure: discard
+      schema: {{mode: observed}}
+      note: {value}
+sinks:
+  main:
+    plugin: csv
+    on_write_failure: discard
+"""
+
+
 class TestYamlEndpoint:
     """Tests for GET /api/sessions/{id}/state/yaml."""
 
@@ -2926,6 +2950,48 @@ sinks:
         assert resp.status_code == 400
         assert resp.json()["detail"] == "sources.source.options.labels contains non-string mapping key 1"
         assert await service.get_current_state(session.id) is None
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("value", "detail"),
+        [
+            pytest.param("2024-13-45", _UNREADABLE_YAML_VALUE, id="date that does not exist"),
+            pytest.param("2024-01-31 25:00:00", _UNREADABLE_YAML_VALUE, id="time that does not exist"),
+            pytest.param("1" * 5_000, _UNREADABLE_YAML_VALUE, id="number of 5,000 digits"),
+            pytest.param("1" + ":59" * 400 + ".5", _UNREADABLE_YAML_VALUE, id="number with 400 colons"),
+            pytest.param("0x" + "f" * 5_000, _UNREADABLE_YAML_VALUE, id="hexadecimal number of 5,000 digits"),
+            pytest.param("{? 0x" + "f" * 5_000 + " : 1}", _UNREADABLE_YAML_VALUE, id="hexadecimal key"),
+            pytest.param("!!bool perhaps", _UNREADABLE_YAML_VALUE, id="truth value that is none"),
+            pytest.param("!!timestamp soon", _UNREADABLE_YAML_VALUE, id="time that is a word"),
+            pytest.param("!!int ''", _UNREADABLE_YAML_VALUE, id="number that is empty"),
+            pytest.param("2024-01-31", "sources.source.options.note must be a JSON value, got date", id="date that exists"),
+            pytest.param("[" * 60 + "1" + "]" * 60, _TOO_DEEP, id="lists nested too deeply"),
+            pytest.param("{a: " * 260 + "1" + "}" * 260, _TOO_DEEP, id="mappings nested too deeply"),
+        ],
+    )
+    async def test_post_state_yaml_refuses_a_value_it_cannot_store_or_show(self, tmp_path, value: str, detail: str) -> None:
+        app, service = _make_app(tmp_path)
+        session = await service.create_session("alice", "Replay", "local")
+
+        resp = TestClient(app).post(f"/api/sessions/{session.id}/state/yaml", json={"yaml": _yaml_with_note(value)})
+
+        assert (resp.status_code, resp.json()["detail"]) == (400, detail)
+        assert await service.get_current_state(session.id) is None
+
+    @pytest.mark.asyncio
+    async def test_the_deepest_pipeline_that_the_import_takes_can_be_opened_and_listed(self, tmp_path) -> None:
+        app, service = _make_app(tmp_path)
+        client = TestClient(app)
+        session = await service.create_session("alice", "Replay", "local")
+        yaml_text = _yaml_with_note("[" * 59 + "1" + "]" * 59)
+
+        for method, path, body in (
+            ("POST", "state/yaml", {"yaml": yaml_text}),
+            ("GET", "state", None),
+            ("GET", "state/versions", None),
+        ):
+            resp = client.request(method, f"/api/sessions/{session.id}/{path}", json=body)
+            assert resp.status_code == 200, (method, path, resp.text[:300])
 
     @pytest.mark.asyncio
     async def test_post_state_yaml_rejects_aliased_yaml(self, tmp_path) -> None:

@@ -21,6 +21,7 @@ from elspeth.contracts.blobs_inline import is_headless_blob_ref_fragment
 from elspeth.contracts.enums import OutputMode
 from elspeth.contracts.hashing import canonical_json
 from elspeth.contracts.trust_boundary import trust_boundary
+from elspeth.core.config import MAX_IN_MEMORY_PIPELINE_YAML_DEPTH
 from elspeth.web.composer.state import (
     CompositionState,
     NodeSpec,
@@ -42,6 +43,13 @@ from elspeth.web.composer.tools._common import (
 from elspeth.web.composer.tools.blobs import _structured_prompt_template_refusal
 
 MAX_RUNTIME_YAML_IMPORT_CHARS = 524_288
+# A longer whole number is refused before anything writes it: Python writes at most 4,300 digits. A shorter one
+# that a saved pipeline cannot hold is refused later, with the name of its field.
+_MAX_READABLE_INTEGER_BITS = 14_000
+_UNREADABLE_VALUE = (
+    "YAML parse failed: a date, time or number in the document cannot be read, for example a date that does not exist "
+    "or a number with thousands of digits. Correct it, or put it in quotes if it is text"
+)
 _UNSUPPORTED_COALESCE_FIELDS = frozenset(
     {
         "union_collision_policy",
@@ -368,6 +376,28 @@ def _reject_non_string_mapping_keys(value: object, path: str) -> None:
     if isinstance(value, float) and isfinite(value):
         return
     raise RuntimeYamlImportError(f"{path} must be a JSON value, got {type(value).__name__}")
+
+
+def _reject_too_deep_or_too_long(document: object) -> None:
+    """Refuse nesting that no run and no export reads, and whole numbers that Python does not write.
+
+    Level by level and without recursion, so the check itself has no depth limit.
+    """
+    level = [document]
+    for _depth in range(MAX_IN_MEMORY_PIPELINE_YAML_DEPTH):
+        below: list[object] = []
+        for value in level:
+            if isinstance(value, dict):
+                below.extend(value)
+                below.extend(value.values())
+            elif isinstance(value, (list, tuple, set)):
+                below.extend(value)
+            elif type(value) is int and value.bit_length() > _MAX_READABLE_INTEGER_BITS:
+                raise RuntimeYamlImportError(_UNREADABLE_VALUE)
+        if not below:
+            return
+        level = below
+    raise RuntimeYamlImportError(f"YAML nesting depth exceeds the {MAX_IN_MEMORY_PIPELINE_YAML_DEPTH} level limit")
 
 
 def _reject_headless_blob_marker(value: object, path: str) -> None:
@@ -1114,6 +1144,10 @@ def composition_state_from_runtime_yaml(pipeline_yaml: str, *, version: int = 1)
         # plain, catchable parser/constructor failure rather than arbitrary
         # object construction.
         raise RuntimeYamlImportError(f"YAML parse failed: {exc.__class__.__name__}") from exc
+    except (ValueError, ArithmeticError, LookupError, AttributeError) as exc:
+        # PyYAML builds dates, times, numbers and truth values with Python's own types and passes their errors on.
+        raise RuntimeYamlImportError(_UNREADABLE_VALUE) from exc
+    _reject_too_deep_or_too_long(parsed)
     doc = _require_mapping(parsed, "pipeline YAML")
     _reject_unimportable_sections(doc)
     if not _PIPELINE_SECTION_KEYS & doc.keys():
