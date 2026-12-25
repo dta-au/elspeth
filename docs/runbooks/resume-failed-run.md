@@ -427,13 +427,18 @@ other write of the run on SQLite, where the file has one write lock. The wait
 is logged as a warning at its start and once a minute:
 
 ```text
-The run is waiting for the SQLite write lock of the Landscape database, which another writer holds (0 s so far). It goes on when the lock is released. A stop request ends the wait.
+The run is waiting for the SQLite write lock of the Landscape database, which another writer holds (0 s so far). It goes on when the lock is released. Stopping this process ends the wait.
 ```
 
 If the holder does not finish, find it as in step 1. To end the wait, stop
-the run: Ctrl-C, or the cancel action of the web service. Nothing of the
-waiting write has run, and the run is recorded as interrupted when the
-database can be written.
+the process: Ctrl-C, or a stop of the web server. Nothing of the waiting
+write has run, and the run is recorded as interrupted when the database can
+be written.
+
+The cancel action of the web service does not end the wait of a run that has
+begun to read its rows. The run stays at "cancelling" until the lock is
+released. Then it decides the row in work, writes its finished rows and ends
+as cancelled.
 
 On PostgreSQL only a payload step and the start, takeover and join of a run
 report the wait and see a stop. Every other write of a run waits inside the

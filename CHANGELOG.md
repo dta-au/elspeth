@@ -1064,11 +1064,17 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
 - A run that is at work waits for a lock in the Landscape database for as long
   as another writer holds it. This applies to every write on SQLite and to
   payload ledger steps on both databases. The wait is logged as a warning at
-  its start and every minute, and a stop request ends it: the run is then
-  interrupted. The time that a payload step itself needs for its files and its
+  its start and every minute. Ctrl-C, a termination signal or a stop of the web
+  server ends it: the run is then interrupted. The time that a payload step itself needs for its files and its
   transactions is not limited either, so large payloads, slow storage and a
   slow database do not end a run. Every other cause of a delay keeps its
   limit, and so do web requests and purge.
+- A cancel in the Web interface does not end that wait. The run stays at
+  "cancelling" until the lock is released; then it decides the row in work,
+  writes its finished rows and ends as cancelled. If the web server stops or
+  dies before that, or the run loses its session, the next recovery pass records
+  the cancel. As before, the finished rows are then not written, and the run's
+  record keeps showing the rows it had begun as pending.
 - The start of a run, a resume and a join wait in the same way, before the run
   has its record or this process has its place in it. A stop or Ctrl-C ends
   that wait without waiting for the lock. The command says how far the start

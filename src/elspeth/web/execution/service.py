@@ -1698,6 +1698,8 @@ class ExecutionServiceImpl:
         # signal is set, under ``_shutdown_events_lock``; a signal set for any
         # other reason is the server's.
         self._cancelled_by_their_user: set[str] = set()
+        # Set for good, under the same lock, before this server signals its live runs.
+        self._server_stops = False
         # Runs whose stored record recovery last found damaged, with the
         # failure that showed it; replaced as a whole.
         self._damaged_runs: Mapping[str, str] = {}
@@ -2576,6 +2578,7 @@ class ExecutionServiceImpl:
     def stop_live_runs(self) -> None:
         """Tell every live run that this server stops. Waits for nothing; may be called again."""
         with self._shutdown_events_lock:
+            self._server_stops = True
             for event in self._shutdown_events.values():
                 event.set()
 
@@ -2595,6 +2598,17 @@ class ExecutionServiceImpl:
         """
         with self._shutdown_events_lock:
             return StopCause.USER if run_id in self._cancelled_by_their_user else StopCause.HOST
+
+    def _stop_ends_waits(self, run_id: str) -> bool:
+        """Whether a run with a stop in hand gives up a wait for a lock that somebody else holds.
+
+        A cancelled run waits on: it is final, so nothing would decide its
+        row in work or write its finished rows later. A server that stops
+        does not wait for the lock, whether or not the user cancelled too.
+        A lost lease is found by the run's own check in each wait.
+        """
+        with self._shutdown_events_lock:
+            return self._server_stops or run_id not in self._cancelled_by_their_user
 
     async def shutdown(self) -> None:
         """Join independent physical owners before projecting any original fault."""
@@ -5559,6 +5573,7 @@ class ExecutionServiceImpl:
                             bridged_run, session_operation_lease.guard_running_pipeline, landscape_db, shutdown_event
                         ),
                         stop_cause=partial(self._stop_cause, run_id),
+                        stop_ends_waits=partial(self._stop_ends_waits, run_id),
                         resumed_by_admitting_service=True,
                         # This service continues its own runs: see RunRecoveryCoordinator.
                         store_unanswered=StoreUnansweredPolicy.LEAVE,
@@ -5595,6 +5610,7 @@ class ExecutionServiceImpl:
                             bridged_run, session_operation_lease.guard_running_pipeline, landscape_db, shutdown_event
                         ),
                         stop_cause=partial(self._stop_cause, run_id),
+                        stop_ends_waits=partial(self._stop_ends_waits, run_id),
                         pre_effect_guard=session_operation_lease.guard_running_pipeline,
                         run_start_permit=run_start_permit,
                         store_unanswered=StoreUnansweredPolicy.LEAVE,
@@ -5967,6 +5983,19 @@ class ExecutionServiceImpl:
                 # it starts the admitted run again.
                 slog.warning(
                     "run_start_stopped", run_id=run_id, stage=gse.stage, operator_action="none; the next recovery pass settles this run"
+                )
+                return None
+            if durable_admission and isinstance(gse.__cause__, LockWaitStopped):
+                # Its user may have cancelled the run too. This server stops,
+                # and the audit database is, or was until now, held by another
+                # writer. The audit record may still say that the run is at
+                # work: a recovery pass ends both records, with the cancel if
+                # one is stored.
+                slog.warning(
+                    "run_stopped_while_waiting_for_a_lock",
+                    run_id=run_id,
+                    rows_processed=gse.rows_processed,
+                    operator_action="none; a recovery pass ends or continues this run",
                 )
                 return None
             if self._stop_cause(run_id) is StopCause.HOST:

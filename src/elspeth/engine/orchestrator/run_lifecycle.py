@@ -736,6 +736,7 @@ class RunLifecycleCoordinator:
         run_prompt_inputs: tuple[RunPromptInputEvidence, ...] = (),
         check_coordination_latch: Callable[[], None] | None,
         stop_cause: Callable[[], StopCause] | None,
+        stop_ends_waits: Callable[[], bool] | None = None,
         initialize_database_phase: InitializeDatabasePhase,
         pre_effect_guard: Callable[[], None] | None = None,
         run_start_permit: RunStartPermitBinding | None = None,
@@ -958,7 +959,10 @@ class RunLifecycleCoordinator:
                     trace_started_at=run.started_at,
                 )
             )
-            with stop_signal_context(shutdown_event, stop_cause) as (active_event, active_cause), lock_waits.stopped_by(active_event):
+            with (
+                stop_signal_context(shutdown_event, stop_cause) as (active_event, active_cause),
+                lock_waits.stopped_by(active_event, ends_waits=stop_ends_waits),
+            ):
                 result = execute_run(
                     factory,
                     run.run_id,

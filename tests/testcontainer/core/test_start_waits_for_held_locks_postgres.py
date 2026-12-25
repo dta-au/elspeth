@@ -56,8 +56,7 @@ def postgres_url() -> Iterator[str]:
         yield url
 
 
-@pytest.fixture
-def database_url(postgres_url: str) -> str:
+def new_schema(postgres_url: str) -> str:
     schema = f"start_{uuid4().hex}"
     admin = create_engine(postgres_url)
     try:
@@ -66,6 +65,11 @@ def database_url(postgres_url: str) -> str:
     finally:
         admin.dispose()
     return make_url(postgres_url).update_query_dict({"options": f"-csearch_path={schema}"}).render_as_string(hide_password=False)
+
+
+@pytest.fixture
+def database_url(postgres_url: str) -> str:
+    return new_schema(postgres_url)
 
 
 @pytest.fixture

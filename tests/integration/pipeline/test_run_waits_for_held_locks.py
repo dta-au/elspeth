@@ -305,13 +305,15 @@ transforms:
 """
 
 
-def _build_resumable(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, body: str) -> dict[str, Any]:
+def _build_resumable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, body: str, *, db: database.LandscapeDB | None = None
+) -> dict[str, Any]:
     """A run that stops before its source is read to the end can go on only from a kept input."""
     kept = "      format: jsonl\n      snapshot_for_resume: true\n"
     monkeypatch.setattr(
         barrier_hold_payload, "_SOURCE_AND_SINK", barrier_hold_payload._SOURCE_AND_SINK.replace("      format: jsonl\n", kept, 1)
     )
-    return build_pipeline(tmp_path, body, [{"id": number} for number in range(1, _ROWS + 1)])
+    return build_pipeline(tmp_path, body, [{"id": number} for number in range(1, _ROWS + 1)], db=db)
 
 
 def _claimed(env: dict[str, Any]) -> int:

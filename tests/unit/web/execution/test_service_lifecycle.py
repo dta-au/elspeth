@@ -1265,6 +1265,23 @@ class TestCancelMechanism:
         assert service._stop_cause(str(cancelled)) is StopCause.USER
         assert service._stop_cause(str(live)) is StopCause.HOST
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("first", ["the cancel", "the stop"])
+    async def test_only_a_users_cancel_leaves_a_wait_for_a_held_lock_alone_and_a_servers_stop_beside_it_ends_it(
+        self, service: ExecutionServiceImpl, first: str
+    ) -> None:
+        run_id = uuid4()
+        service._shutdown_events[str(run_id)] = threading.Event()
+        # Any other reason for the signal, a lost session for one, ends the wait.
+        assert service._stop_ends_waits(str(run_id))
+        if first == "the stop":
+            service.stop_live_runs()
+        await service.cancel(run_id, user=UserIdentity(user_id="peer-user", username="peer-user"))
+        assert service._stop_ends_waits(str(run_id)) is (first == "the stop")
+        service.stop_live_runs()
+        assert service._stop_ends_waits(str(run_id))
+        assert service._stop_cause(str(run_id)) is StopCause.USER
+
     def test_a_cancel_for_a_run_whose_worker_has_ended_is_not_kept(self, service: ExecutionServiceImpl) -> None:
         service._stop_for_its_user("a run that ended", threading.Event())
         assert service._cancelled_by_their_user == set()

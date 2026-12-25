@@ -56,6 +56,7 @@ class RunLockWaits:
     def __init__(self, engine: Engine, *, stop: threading.Event | None, check_authority: Callable[[], None] | None = None) -> None:
         self._engine = engine
         self._stop = stop
+        self._stop_ends_waits: Callable[[], bool] | None = None
         self._check_authority = check_authority
         self._limited = threading.Event()
         self._previous: RunLockWaits | None = None
@@ -89,13 +90,18 @@ class RunLockWaits:
             self.end()
 
     @contextmanager
-    def stopped_by(self, stop: threading.Event) -> Iterator[None]:
-        """Let ``stop`` end the waits inside this block."""
-        previous, self._stop = self._stop, stop
+    def stopped_by(self, stop: threading.Event, *, ends_waits: Callable[[], bool] | None = None) -> Iterator[None]:
+        """Let ``stop`` end the waits inside this block.
+
+        ``ends_waits`` is asked each time the signal is found set. While it
+        says no, the run goes on waiting, so that it ends as it would have
+        with the lock free.
+        """
+        previous, self._stop, self._stop_ends_waits = self._stop, stop, ends_waits
         try:
             yield
         finally:
-            self._stop = previous
+            self._stop, self._stop_ends_waits = previous, None
 
     @property
     def limited(self) -> bool:
@@ -103,7 +109,10 @@ class RunLockWaits:
 
     @property
     def stopping(self) -> bool:
-        return self._stop is not None and self._stop.is_set()
+        """Whether a stop that ends the waits of the run is in hand."""
+        if self._stop is None or not self._stop.is_set():
+            return False
+        return self._stop_ends_waits is None or self._stop_ends_waits()
 
     def check_authority(self) -> None:
         if self._check_authority is not None:
@@ -121,7 +130,7 @@ def run_is_registered(engine: Engine) -> bool:
 
 
 def stop_is_asked(engine: Engine) -> bool:
-    """Whether the run that uses this engine has been asked to stop."""
+    """Whether the run that uses this engine has a stop in hand that ends its waits."""
     with _REGISTERED_GUARD:
         run = _REGISTERED.get(engine)
     return run is not None and run.stopping
@@ -147,8 +156,8 @@ def bound_server_waits(conn: Connection) -> None:
 class HeldLockWait:
     """One transaction's wait for a lock. Create it before the lock is first asked for.
 
-    A transaction that starts after the stop request belongs to the orderly
-    end of the run and keeps its caller's own limit.
+    A transaction that starts after a stop that ends the waits belongs to the
+    orderly end of the run and keeps its caller's own limit.
     """
 
     def __init__(self, engine: Engine, lock: str) -> None:
@@ -184,7 +193,7 @@ class HeldLockWait:
             self._reported = waited
             logger.warning(
                 "The run is waiting for %s, which another writer holds (%d s so far). It goes on when the lock is released. "
-                "A stop request ends the wait.",
+                "Stopping this process ends the wait.",
                 self._lock,
                 waited,
             )

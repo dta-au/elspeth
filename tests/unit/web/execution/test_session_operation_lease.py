@@ -2767,9 +2767,12 @@ def _execution_reachability(owner: ast.ClassDef) -> _ExecutionReachability:
             if ast.unparse(call.func) in {"orchestrator.run", "orchestrator.resume"} and not _binding_nodes(
                 function, live_nodes, name="partial"
             ):
-                # The engine asks whose stop it has in hand.
+                # The engine asks whose stop it has in hand, and whether it ends a wait.
+                # Both only read the state of the stop: they admit no work and hold no lease.
                 for keyword in call.keywords:
-                    if keyword.arg == "stop_cause" and ast.unparse(keyword.value) == "partial(self._stop_cause, run_id)":
+                    if keyword.arg in {"stop_cause", "stop_ends_waits"} and (
+                        ast.unparse(keyword.value) == f"partial(self._{keyword.arg}, run_id)"
+                    ):
                         assert isinstance(keyword.value, ast.Call)
                         cause = keyword.value.args[0]
                         assert isinstance(cause, ast.Attribute)

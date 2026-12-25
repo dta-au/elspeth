@@ -278,6 +278,7 @@ class Orchestrator:
         run_prompt_inputs: tuple[RunPromptInputEvidence, ...] = (),
         check_coordination_latch: Callable[[], None] | None = None,
         stop_cause: Callable[[], StopCause] | None = None,
+        stop_ends_waits: Callable[[], bool] | None = None,
         pre_effect_guard: Callable[[], None] | None = None,
         run_start_permit: RunStartPermitBinding | None = None,
         payload_admission: RunPayloadAdmission | AuditOnlyAdmission | None = None,
@@ -328,6 +329,13 @@ class Orchestrator:
                 event set. Without it every stop is a user's stop. It is
                 refused without ``shutdown_event``: the process's own signals
                 name their cause themselves.
+            stop_ends_waits: Whether the stop in hand also ends a wait for a
+                lock that somebody else holds in the audit database, once rows
+                are read. It is asked at each look for a stop. A caller
+                answers no for its user's cancel, so that the row in work and
+                the finished rows are recorded and written when the lock is
+                released, and yes once its own process stops. Without it
+                every stop ends the wait.
             store_unanswered: What this leader does when the audit database
                 gives no answer. ``FAIL`` (the default) records the run as
                 failed, as any other error does. ``LEAVE`` records nothing and
@@ -378,6 +386,7 @@ class Orchestrator:
             run_prompt_inputs=run_prompt_inputs,
             check_coordination_latch=check_coordination_latch,
             stop_cause=stop_cause,
+            stop_ends_waits=stop_ends_waits,
             pre_effect_guard=pre_effect_guard,
             run_start_permit=run_start_permit,
             payload_admission=payload_admission,
@@ -457,6 +466,7 @@ class Orchestrator:
         pre_effect_guard: Callable[[], None] | None = None,
         check_coordination_latch: Callable[[], None] | None = None,
         stop_cause: Callable[[], StopCause] | None = None,
+        stop_ends_waits: Callable[[], bool] | None = None,
         resumed_by_admitting_service: bool = False,
         store_unanswered: StoreUnansweredPolicy = StoreUnansweredPolicy.FAIL,
     ) -> RunResult:
@@ -476,7 +486,8 @@ class Orchestrator:
         such a run that is still RUNNING is refused: the service continues
         that run by itself, and ``elspeth abandon`` ends it first for anyone else.
 
-        ``stop_cause`` names the cause of the stop in hand, and
+        ``stop_cause`` names the cause of the stop in hand,
+        ``stop_ends_waits`` whether it ends a wait for a held lock, and
         ``store_unanswered`` says what this leader does when the audit
         database gives no answer: see ``run``.
         """
@@ -505,6 +516,7 @@ class Orchestrator:
             pre_effect_guard=pre_effect_guard,
             check_coordination_latch=check_coordination_latch,
             stop_cause=stop_cause,
+            stop_ends_waits=stop_ends_waits,
             resumed_by_admitting_service=resumed_by_admitting_service,
             store_unanswered=store_unanswered,
         )

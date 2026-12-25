@@ -969,6 +969,7 @@ class ResumeCoordinator:
         pre_effect_guard: Callable[[], None] | None = None,
         check_coordination_latch: Callable[[], None] | None,
         stop_cause: Callable[[], StopCause] | None,
+        stop_ends_waits: Callable[[], bool] | None = None,
         resumed_by_admitting_service: bool = False,
         store_unanswered: StoreUnansweredPolicy = StoreUnansweredPolicy.FAIL,
     ) -> RunResult:
@@ -1328,7 +1329,7 @@ class ResumeCoordinator:
                     duration_seconds=0.0,
                 )
 
-            with shutdown_ctx as (active_event, active_cause), lock_waits.stopped_by(active_event):
+            with shutdown_ctx as (active_event, active_cause), lock_waits.stopped_by(active_event, ends_waits=stop_ends_waits):
                 check_combined_coordination_latch()
                 # F1: bundle the journal-restore inputs (checkpoint scalars +
                 # batch remap) for the processor's construction-time restore
