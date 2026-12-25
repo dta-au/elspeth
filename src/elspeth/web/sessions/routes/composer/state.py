@@ -63,12 +63,15 @@ from elspeth.web.execution._validation_materialization import (
     llm_prompt_surface_field,
 )
 from elspeth.web.interpretation_state import (
+    INTERPRETATION_REQUIREMENTS_KEY,
     EarlierReleaseStoredDataError,
     InterpretationReviewCapacityError,
     InterpretationReviewIntegrityError,
     InterpretationReviewSite,
+    composer_pipeline_decision_user_term_error,
     parse_interpretation_requirements,
     refuse_unregistered_stored_decision_reviews,
+    stored_decision_review_refs,
 )
 from elspeth.web.paths import (
     MAX_SESSION_RELATIVE_PATH_CHARS,
@@ -1552,6 +1555,7 @@ async def seed_state_from_runtime_yaml(
             )
             _reject_file_inject_content_not_uploaded(imported_state)
             _reject_malformed_interpretation_requirements(imported_state)
+            _reject_unusable_interpretation_requirements(imported_state)
             _reject_resolved_interpretation_requirements(imported_state)
             # Import must be atomic with respect to review recoverability. Reuse
             # the generic Composer surfacer's own pure site-to-writer mapping so a
@@ -1865,6 +1869,33 @@ def _reject_malformed_interpretation_requirements(state: CompositionState) -> No
             ) from exc
 
 
+def _reject_unusable_interpretation_requirements(state: CompositionState) -> None:
+    """Refuse well-formed review rows that no reader of the saved state accepts.
+
+    A ``pipeline_decision`` row needs a registered term: any other term can
+    never be resolved, and every later load refuses the whole session for it.
+    A sink holds no reviews: every later edit of the graph refuses a state
+    in which one does. Refusing both here keeps the saved pipeline that was
+    there. Audit hygiene: name the component, never echo row content.
+    """
+    for output in state.outputs:
+        if INTERPRETATION_REQUIREMENTS_KEY in output.options:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Sink '{output.name}' carries interpretation_requirements, which only sources and nodes hold. "
+                "Remove the block and re-import.",
+            )
+    components = [
+        *((f"Source '{source_name}'", source.options) for source_name, source in state.sources.items()),
+        *((f"Node '{node.id}'", node.options) for node in state.nodes),
+    ]
+    for component, options in components:
+        for ref in stored_decision_review_refs(options, component_id=component):
+            error = composer_pipeline_decision_user_term_error(user_term=ref.user_term, context=component)
+            if error is not None:
+                raise HTTPException(status_code=400, detail=error)
+
+
 def _reject_resolved_interpretation_requirements(state: CompositionState) -> None:
     """Refuse hand-written ``status: resolved`` review rows in pasted YAML.
 
@@ -1960,6 +1991,7 @@ async def seed_state_for_e2e(
             )
             _reject_file_inject_content_not_uploaded(seeded_state)
             _reject_malformed_interpretation_requirements(seeded_state)
+            _reject_unusable_interpretation_requirements(seeded_state)
             from elspeth.web.composer.interpretation_surfacing import prepare_pending_interpretation_event_drafts_for_state
 
             try:

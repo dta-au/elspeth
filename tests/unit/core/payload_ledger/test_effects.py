@@ -214,23 +214,19 @@ def test_wrong_or_expired_scope_preserves_temps(tmp_path: Path) -> None:
 def test_local_executor_id_binds_exact_process_and_issuance() -> None:
     def derive(
         *,
-        machine_id: str = "a" * 32,
         boot_id: str = "b" * 32,
         pid_namespace: int = 1234,
         pid: int = 987,
         start_ticks: int = 4567,
         nonce: str = "c" * 32,
     ) -> str:
-        return effects.local_executor_id(
-            machine_id=machine_id, boot_id=boot_id, pid_namespace=pid_namespace, pid=pid, start_ticks=start_ticks, nonce=nonce
-        )
+        return effects.local_executor_id(boot_id=boot_id, pid_namespace=pid_namespace, pid=pid, start_ticks=start_ticks, nonce=nonce)
 
     identity = derive()
     assert identity == derive(boot_id="bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb")
     assert identity.startswith("local-" + "c" * 32 + "-")
     assert len(identity) <= 128
-    assert "a" * 32 not in identity and "b" * 32 not in identity
-    assert identity != derive(machine_id="d" * 32)
+    assert "b" * 32 not in identity
     assert identity != derive(boot_id="d" * 32)
     assert identity != derive(pid_namespace=2222)
     assert identity != derive(pid=988)
@@ -239,7 +235,7 @@ def test_local_executor_id_binds_exact_process_and_issuance() -> None:
     with pytest.raises(PayloadLedgerError):
         derive(boot_id="bad")
     with pytest.raises(PayloadLedgerError):
-        derive(machine_id="0" * 32)
+        derive(boot_id="0" * 32)
     with pytest.raises(PayloadLedgerError):
         derive(pid_namespace=0)
     with pytest.raises(PayloadLedgerError):

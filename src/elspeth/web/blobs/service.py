@@ -343,10 +343,11 @@ def sanitize_filename(filename: str) -> str:
     """Extract a safe basename from a potentially malicious filename.
 
     Strips all directory components (path traversal protection) and
-    rejects empty results or dot-only names.
+    rejects empty results, dot-only names and a NUL, which no file system
+    takes in a name.
     """
     sanitized = Path(filename).name
-    if not sanitized or sanitized in (".", ".."):
+    if not sanitized or sanitized in (".", "..") or "\0" in sanitized:
         raise ValueError(f"Invalid filename: {filename!r}")
     # Cap length to leave room for UUID prefix in storage path
     if len(sanitized.encode("utf-8")) > 200:

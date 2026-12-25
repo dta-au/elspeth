@@ -149,6 +149,20 @@ def _pipeline_provenance_hash(
     )
 
 
+def _stored_object(value: JsonValue, column: str) -> dict[str, JsonValue]:
+    if type(value) is not dict:
+        raise AuditIntegrityError(f"Tier 1: {column} is not a JSON object")
+    return value
+
+
+def _stored_text_list(value: JsonValue, column: str) -> tuple[str, ...]:
+    if type(value) is list:
+        texts = tuple(item for item in value if type(item) is str)
+        if len(texts) == len(value):
+            return texts
+    raise AuditIntegrityError(f"Tier 1: {column} is not a JSON list of text")
+
+
 def _proposal_record_from_row(row: Any) -> CompositionProposalRecord:
     return CompositionProposalRecord(
         id=UUID(row.id),
@@ -164,9 +178,9 @@ def _proposal_record_from_row(row: Any) -> CompositionProposalRecord:
         status=row.status,
         summary=row.summary,
         rationale=row.rationale,
-        affects=tuple(row.affects),
-        arguments_json=row.arguments_json,
-        arguments_redacted_json=row.arguments_redacted_json,
+        affects=_stored_text_list(row.affects, "composition_proposals.affects"),
+        arguments_json=_stored_object(row.arguments_json, "composition_proposals.arguments_json"),
+        arguments_redacted_json=_stored_object(row.arguments_redacted_json, "composition_proposals.arguments_redacted_json"),
         base_state_id=UUID(row.base_state_id) if row.base_state_id else None,
         committed_state_id=UUID(row.committed_state_id) if row.committed_state_id else None,
         audit_event_id=UUID(row.audit_event_id) if row.audit_event_id else None,
@@ -182,7 +196,7 @@ def _proposal_event_record_from_row(row: Any) -> ProposalEventRecord:
         proposal_id=UUID(row.proposal_id) if row.proposal_id else None,
         event_type=row.event_type,
         actor=row.actor,
-        payload=row.payload,
+        payload=_stored_object(row.payload, "proposal_events.payload"),
         created_at=restore_utc(row.created_at),
     )
 

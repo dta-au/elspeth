@@ -130,20 +130,16 @@ def load_discard_summaries_from_db(
                     )
                 )
 
-        gate_error_query = (
-            select(
-                token_outcomes_table.c.run_id,
-                node_states_table.c.node_id,
-                func.count(func.distinct(token_outcomes_table.c.token_id)).label("count"),
-            )
+        # One gate per discarded token. Every attempt is a state of its own,
+        # and a row that was processed again can hold failed attempts at more
+        # than one gate. It was discarded once, by the newest of them, and is
+        # counted there. As for the sinks below, a join would count it once per
+        # gate, and a discard with no failed gate state is counted without a
+        # node.
+        gate_node_id = (
+            select(node_states_table.c.node_id)
             .select_from(
-                token_outcomes_table.join(
-                    node_states_table,
-                    and_(
-                        token_outcomes_table.c.run_id == node_states_table.c.run_id,
-                        token_outcomes_table.c.token_id == node_states_table.c.token_id,
-                    ),
-                ).join(
+                node_states_table.join(
                     nodes_table,
                     and_(
                         node_states_table.c.run_id == nodes_table.c.run_id,
@@ -151,24 +147,53 @@ def load_discard_summaries_from_db(
                     ),
                 )
             )
+            # The token alone names its states (a token belongs to one run), so
+            # the lookup reads one token's states and nothing that grows with
+            # the run.
+            .where(node_states_table.c.token_id == token_outcomes_table.c.token_id)
+            .where(node_states_table.c.status == NodeStateStatus.FAILED)
+            .where(nodes_table.c.node_type == NodeType.GATE)
+            .order_by(
+                node_states_table.c.completed_at.desc(),
+                node_states_table.c.attempt.desc(),
+                node_states_table.c.step_index.desc(),
+                node_states_table.c.node_id.asc(),
+            )
+            .limit(1)
+            .scalar_subquery()
+            .label("node_id")
+        )
+        attributed_gate_errors = (
+            select(
+                token_outcomes_table.c.run_id.label("run_id"),
+                token_outcomes_table.c.token_id.label("token_id"),
+                gate_node_id,
+            )
             .where(token_outcomes_table.c.run_id.in_(run_ids))
             .where(token_outcomes_table.c.path == TerminalPath.GATE_ERROR_DISCARDED)
             .where(token_outcomes_table.c.completed == 1)
-            .where(node_states_table.c.status == NodeStateStatus.FAILED)
-            .where(nodes_table.c.node_type == NodeType.GATE)
-            .group_by(token_outcomes_table.c.run_id, node_states_table.c.node_id)
-            .order_by(token_outcomes_table.c.run_id.asc(), node_states_table.c.node_id.asc())
+            .subquery()
         )
+        gate_error_query = select(
+            attributed_gate_errors.c.run_id,
+            attributed_gate_errors.c.node_id,
+            func.count(func.distinct(attributed_gate_errors.c.token_id)).label("count"),
+        ).group_by(attributed_gate_errors.c.run_id, attributed_gate_errors.c.node_id)
+        gate_stages: dict[str, list[DiscardStageSummary]] = {run_id: [] for run_id in run_ids}
         for run_id, node_id, count in conn.execute(gate_error_query):
             count_value = int(count)
             counts[run_id]["gate_errors"] += count_value
-            stages[run_id].append(
+            gate_stages[run_id].append(
                 DiscardStageSummary(
                     stage="gate_evaluation",
                     node_id=node_id,
                     count=count_value,
                 )
             )
+        # Ordered here, as the sink stages are: the node can be absent.
+        for run_id, run_gate_stages in gate_stages.items():
+            run_gate_stages.sort(key=lambda stage: (stage.node_id is None, stage.node_id or ""))
+            stages[run_id].extend(run_gate_stages)
 
         # Attribute each sink discard to the sink that refused the row, as every
         # other stage above does (elspeth-9595abb7b0: the only stage entry named

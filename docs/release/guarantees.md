@@ -232,7 +232,7 @@ LLM plugins include built-in rate limiting:
 **Promise:** Interrupted runs can resume.
 
 - Checkpoints created at processing boundaries
-- `elspeth resume` continues from last checkpoint
+- `elspeth resume` processes the rows that are not finished
 - A web server continues the running runs that a web server started;
   `elspeth resume` takes such a run only after it has ended
 - Already-processed rows not reprocessed

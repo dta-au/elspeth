@@ -1,4 +1,4 @@
-"""The CLI's ``.env`` discovery follows the working directory (GitHub issue #353).
+"""The CLI's ``.env`` is the one of the working directory (GitHub issue #353).
 
 The CLI is invoked in-process, so ``dotenv_free_environment`` first removes
 what pytest-dotenv loaded from the checkout's own ``.env``; every ``.env`` these
@@ -29,6 +29,11 @@ pytestmark = pytest.mark.usefixtures("dotenv_free_environment")
 _SENTINEL = "ELSPETH_TEST_ISSUE_353_DOTENV_SENTINEL"
 _ROOT = Path(__file__).resolve().parents[3]
 _PARSE_WARNING = "python-dotenv could not parse statement"
+
+
+@pytest.fixture(autouse=True)
+def _dotenv_loading_is_on(monkeypatch: pytest.MonkeyPatch, _checkout_dotenv_is_not_loaded: None) -> None:
+    monkeypatch.delenv("PYTHON_DOTENV_DISABLED")
 
 
 def _write_dotenv(directory: Path) -> tuple[Path, Path]:
@@ -129,7 +134,7 @@ def test_explicit_env_file_is_honoured_without_no_dotenv(tmp_path: Path, monkeyp
 
 
 def test_a_dotenv_beside_the_package_is_not_loaded_from_another_cwd(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """The CLI searches from cwd even when the caller's source directory has a .env."""
+    """The CLI loads the .env of cwd even when the caller's source directory has a .env."""
     fake_package = tmp_path / "elspeth"
     fake_package.mkdir()
     cli_file = fake_package / "cli.py"
@@ -157,7 +162,6 @@ def test_a_dotenv_beside_the_package_is_not_loaded_from_another_cwd(tmp_path: Pa
 
 def _run_cli(cwd: Path, *arguments: str) -> subprocess.CompletedProcess[str]:
     env = {**os.environ, "PYTHONPATH": os.pathsep.join(map(str, (_ROOT / "src", _ROOT / "elspeth-lints" / "src")))}
-    env.pop("PYTHON_DOTENV_DISABLED", None)
     env.pop("DATABASE_URL", None)
     return subprocess.run(
         [sys.executable, "-c", "from elspeth.cli import app; app()", *arguments],

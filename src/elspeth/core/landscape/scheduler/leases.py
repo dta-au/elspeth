@@ -30,6 +30,7 @@ from elspeth.contracts.scheduler import (
     TokenWorkItem,
     TokenWorkStatus,
 )
+from elspeth.core.index_use import checked_only
 from elspeth.core.landscape.bind_budget import bind_budget_chunks
 from elspeth.core.landscape.database import Tier1Engine
 from elspeth.core.landscape.database_clock import read_landscape_decision_time
@@ -708,7 +709,7 @@ class SchedulerLeaseRepository:
         # and eviction. Stable ordering also protects composed batch callers.
         conn.execute(
             select(run_workers_table.c.worker_id)
-            .where(run_workers_table.c.run_id == run_id, run_workers_table.c.worker_id.in_(owner_ids))
+            .where(checked_only(run_workers_table.c.run_id == run_id), run_workers_table.c.worker_id.in_(owner_ids))
             .order_by(run_workers_table.c.worker_id)
             .with_for_update(read=True, of=run_workers_table)
         ).fetchall()
@@ -718,7 +719,7 @@ class SchedulerLeaseRepository:
         for chunk in bind_budget_chunks(candidate_ids):
             conn.execute(
                 select(token_work_items_table.c.work_item_id)
-                .where(token_work_items_table.c.run_id == run_id, token_work_items_table.c.work_item_id.in_(chunk))
+                .where(checked_only(token_work_items_table.c.run_id == run_id), token_work_items_table.c.work_item_id.in_(chunk))
                 .order_by(token_work_items_table.c.work_item_id)
                 .with_for_update(of=token_work_items_table)
             ).fetchall()
@@ -756,7 +757,7 @@ class SchedulerLeaseRepository:
                         sink_redrive_shaped.label("_sink_redrive_shaped"),
                         complete_pending_sink_bundle.label("_pending_sink_bundle_complete"),
                     )
-                    .where(token_work_items_table.c.run_id == coordination_token.run_id)
+                    .where(checked_only(token_work_items_table.c.run_id == coordination_token.run_id))
                     .where(token_work_items_table.c.work_item_id.in_(chunk))
                     .where(or_(token_work_items_table.c.lease_owner.is_(None), token_work_items_table.c.lease_owner.in_(owner_ids)))
                     .where(token_work_items_table.c.status == TokenWorkStatus.LEASED.value)
@@ -872,7 +873,7 @@ class SchedulerLeaseRepository:
                 for chunk in bind_budget_chunks(sorted(next_ids[prior_id] for prior_id in transform_ids))
                 for work_item in conn.execute(
                     select(token_work_items_table.c.work_item_id).where(
-                        token_work_items_table.c.run_id == coordination_token.run_id,
+                        checked_only(token_work_items_table.c.run_id == coordination_token.run_id),
                         token_work_items_table.c.work_item_id.in_(chunk),
                     )
                 )
@@ -896,7 +897,7 @@ class SchedulerLeaseRepository:
                     sink_redrive_shaped.label("_sink_redrive_shaped"),
                     complete_pending_sink_bundle.label("_pending_sink_bundle_complete"),
                 ).where(
-                    token_work_items_table.c.run_id == coordination_token.run_id,
+                    checked_only(token_work_items_table.c.run_id == coordination_token.run_id),
                     token_work_items_table.c.work_item_id.in_(chunk),
                 )
             )

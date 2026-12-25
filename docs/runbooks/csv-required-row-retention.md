@@ -105,9 +105,15 @@ recorded message remains bound by a separate witness digest. The original
 `error_hash` continues to identify the originating message, not the shortened
 display. Recovery verifies both the original membership and the selected cause.
 
-Missing, ambiguous, inconsistent or credential-redacted causes stop the write
-explicitly. This mode also refuses linked sink diversions because their
-recoverable evidence may contain only hashes. It does not substitute an upstream
+When the audit credential scrub withholds a recorded message, the row is still
+written and the run continues. Its `error_reason` then holds the fixed marker
+`<redacted-secret>`, alone or in place of the withheld part of a structured
+message. The marker also stands for a message that quotes an address the URL
+parser cannot read. Find the row through its `row_id` and `error_hash`.
+
+Missing, ambiguous or inconsistent causes stop the write explicitly. This mode
+also refuses linked sink diversions because their recoverable evidence may
+contain only hashes. It does not substitute an upstream
 failure, a path classification or a hash placeholder for that sink failure's
 cause. Ordinary successful gate routes are not supported by this error-only
 mode; put business-check explanations explicitly in the carried row.

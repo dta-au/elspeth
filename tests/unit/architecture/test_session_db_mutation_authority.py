@@ -6762,12 +6762,13 @@ _REVIEWED_NON_SESSION_CONNECTIONS: tuple[WriterIdentity, ...] = (
         1,
         None,
     ),
+    # These two find their rows by work item ID and only check the run. Both stay one SELECT on a read connection.
     WriterIdentity(
         "src/elspeth/core/landscape/scheduler/read_model.py",
         "SchedulerReadModel.count_ready_in_set",
         "<non-session-write-connection>",
         "write_connection",
-        "d183782faa1d9736",
+        "90e3e23df684499e",
         1,
         None,
     ),
@@ -6776,7 +6777,7 @@ _REVIEWED_NON_SESSION_CONNECTIONS: tuple[WriterIdentity, ...] = (
         "SchedulerReadModel.count_failed_in_set",
         "<non-session-write-connection>",
         "write_connection",
-        "ef70fbfb919654ee",
+        "8751ddfa6557927c",
         1,
         None,
     ),

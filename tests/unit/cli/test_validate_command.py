@@ -249,6 +249,17 @@ class TestValidateCommand:
         # The exception may not produce output - just verify non-zero exit
         assert result.exit_code != 0 or result.exception is not None
 
+    def test_validate_says_once_how_to_supply_a_missing_variable(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.delenv("ELSPETH_TEST_ABSENT", raising=False)
+        config_file = tmp_path / "missing_variable.yaml"
+        config_file.write_text('sources: {primary: {plugin: csv, options: {path: "${ELSPETH_TEST_ABSENT}"}}}\n')
+        result = runner.invoke(app, ["validate", "--settings", str(config_file)])
+        assert result.exit_code == 1
+        assert "Missing Environment Variable" in result.output
+        # Named in the message, and in the one example with a default.
+        assert result.output.count("ELSPETH_TEST_ABSENT") == 2
+        assert "Hint:" not in result.output
+
     def test_validate_missing_datasource(self, missing_datasource_config: Path) -> None:
         """Missing source shows error."""
         result = runner.invoke(app, ["validate", "-s", str(missing_datasource_config)])

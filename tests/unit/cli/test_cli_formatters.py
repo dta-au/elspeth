@@ -167,6 +167,28 @@ class TestConsoleFormatters:
             with patch("elspeth.cli_formatters.typer.echo"):
                 summary_handler(event)  # Should not raise
 
+    @pytest.mark.parametrize(("succeeded", "note"), [(3, " | rows were split or combined: the counts are results"), (12, "")])
+    def test_the_line_says_when_the_counts_are_results_and_not_rows(self, succeeded: int, note: str) -> None:
+        """A batch of rows can give one result; the outcome counts then differ from the rows processed."""
+        event = RunSummary(
+            run_id="run-batch",
+            status=RunCompletionStatus.COMPLETED,
+            total_rows=12,
+            succeeded=succeeded,
+            failed=0,
+            quarantined=0,
+            duration_seconds=1.0,
+            exit_code=0,
+            rows_split_or_combined=True,
+        )
+
+        with patch("elspeth.cli_formatters.typer.echo") as mock_echo:
+            create_console_formatters(prefix="Run")[RunSummary](event)
+
+        assert mock_echo.call_args.args[0] == (
+            f"\n✓ Run COMPLETED: 12 rows processed | ✓{succeeded} succeeded | ✗0 failed | ⚠0 quarantined{note} | 1.00s total"
+        )
+
     def test_unknown_outcome_counts_render_as_unknown_not_zero(self) -> None:
         summary_handler = create_console_formatters(prefix="Run")[RunSummary]
         event = RunSummary(
@@ -218,6 +240,7 @@ class TestConsoleFormatters:
             rows_succeeded=20,
             rows_failed=3,
             rows_quarantined=2,
+            rows_sent_to_fallback=0,
             rows_routed_success=0,
             rows_routed_failure=0,
             elapsed_seconds=0.0,
@@ -248,6 +271,7 @@ class TestJsonFormatters:
             rows_succeeded=40,
             rows_failed=3,
             rows_quarantined=2,
+            rows_sent_to_fallback=0,
             rows_routed_success=4,
             rows_routed_failure=1,
             elapsed_seconds=0.0,
@@ -293,6 +317,8 @@ class TestJsonFormatters:
             "succeeded": 0,
             "failed": 1,
             "quarantined": 0,
+            "sent_to_fallback": 0,
+            "rows_split_or_combined": False,
             "collector_groups_failed": 0,
             "routed_success": 1,
             "routed_failure": 0,
@@ -349,6 +375,8 @@ class TestJsonFormatters:
             "succeeded": None,
             "failed": None,
             "quarantined": None,
+            "sent_to_fallback": None,
+            "rows_split_or_combined": None,
             "collector_groups_failed": None,
             "routed_success": None,
             "routed_failure": None,

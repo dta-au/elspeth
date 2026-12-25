@@ -43,6 +43,7 @@ from elspeth.contracts.node_state_context import SerializedCompletionMetadata
 from elspeth.contracts.scheduler import TokenWorkItem
 from elspeth.core.canonical import canonical_json, stable_hash
 from elspeth.core.ids import generate_id
+from elspeth.core.index_use import checked_only
 from elspeth.core.landscape._database_ops import DatabaseOps
 from elspeth.core.landscape._helpers import mismatch_diagnostic_value, now
 from elspeth.core.landscape.data_flow.serialization import canonical_or_recorded_hash, recorded_text
@@ -605,7 +606,7 @@ class NodeStateRepository:
         states = conn.execute(
             select(node_states_table).where(
                 node_states_table.c.token_id == token_id,
-                node_states_table.c.run_id == run_id,
+                checked_only(node_states_table.c.run_id == run_id),
                 or_(node_states_table.c.node_id == source_node_id, node_states_table.c.step_index == 0),
             )
         ).all()
@@ -671,7 +672,7 @@ class NodeStateRepository:
         states = conn.execute(
             select(node_states_table).where(
                 node_states_table.c.token_id == token_id,
-                node_states_table.c.run_id == run_id,
+                checked_only(node_states_table.c.run_id == run_id),
                 or_(node_states_table.c.node_id == source_node_id, node_states_table.c.step_index == 0),
             )
         ).all()
@@ -1197,7 +1198,7 @@ class NodeStateRepository:
             chunk = list(token_ids[i : i + _TOKEN_ID_CHUNK_SIZE])
             query = (
                 select(node_states_table.c.token_id, func.max(node_states_table.c.attempt).label("max_attempt"))
-                .where(node_states_table.c.run_id == run_id)
+                .where(checked_only(node_states_table.c.run_id == run_id))
                 .where(node_states_table.c.token_id.in_(chunk))
                 .group_by(node_states_table.c.token_id)
             )
@@ -1241,7 +1242,7 @@ class NodeStateRepository:
             chunk = list(token_ids[i : i + _TOKEN_ID_CHUNK_SIZE])
             query = (
                 select(node_states_table.c.token_id, node_states_table.c.state_id)
-                .where(node_states_table.c.run_id == run_id)
+                .where(checked_only(node_states_table.c.run_id == run_id))
                 .where(node_states_table.c.node_id.in_(list(node_ids)))
                 .where(node_states_table.c.token_id.in_(chunk))
                 .where(node_states_table.c.status == NodeStateStatus.OPEN.value)

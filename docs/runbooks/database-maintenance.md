@@ -175,7 +175,9 @@ storage is planned for 0.8.22.
 ### Enroll before first use
 
 Use one Linux host with persistent local ext4, XFS or Btrfs storage.
-Shared storage is excluded. Use a fresh file-backed SQLite database
+Shared storage is excluded. In a container, mount a local volume for the
+payload folder: the container's own layer (`overlay`) is refused. Purge needs
+`/proc` and no `/etc/machine-id`. Use a fresh file-backed SQLite database
 (`synchronous=FULL`) or, for CLI only, an empty PostgreSQL database that meets
 the [commit requirements](#commit-requirements) and has an empty
 `synchronous_standby_names`. Require release validation on both databases

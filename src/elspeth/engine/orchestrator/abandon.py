@@ -51,6 +51,7 @@ from elspeth.core.checkpoint.recovery import (
     check_recorded_work_resumable,
     check_run_canonical_version_resumable,
     check_run_engine_version_resumable,
+    check_run_open_to_command_line_resume,
     check_run_status_resumable,
     check_source_lifecycle_resumable,
 )
@@ -69,8 +70,8 @@ class LeaderlessRunPreflight:
     ``refusal`` is ``None`` exactly when abandon may proceed: the run exists,
     is RUNNING, and its leader seat is vacant or expired. ``resume_check`` is
     the verdict of the SAME shared gates ``elspeth resume`` consults (run
-    status, canonical and engine versions, source lifecycle, resume baseline
-    and recorded work).
+    status, canonical and engine versions, source lifecycle, resume baseline,
+    recorded work and the service that admitted the run).
     For an admissible run, ``forecast_abandoned_tokens`` counts new ADR-038
     records for a non-live mode, a missing checkpoint, no source records
     or any incomplete source. It is None when no sweep applies.
@@ -113,8 +114,10 @@ class AbandonOutcome:
 def _resume_verdict(db: LandscapeDB, run_id: str, source_check: ResumeCheck, recorded_sources: Collection[str]) -> ResumeCheck:
     """The graph-independent slice of ``RecoveryManager.can_resume``.
 
-    Check status, versions, source lifecycle, resume baseline and recorded
-    work. Graph-dependent checks (topology, contract integrity) stay with
+    Check status, versions, source lifecycle, resume baseline, recorded work
+    and, last, whether the run still belongs to the web service: only for a
+    run that can be resumed at all does ending it first open the way.
+    Graph-dependent checks (topology, contract integrity) stay with
     the resume pre-flight — evaluating them here without the rebuilt graph
     could refuse falsely, and this verdict is advisory.
     """
@@ -133,7 +136,10 @@ def _resume_verdict(db: LandscapeDB, run_id: str, source_check: ResumeCheck, rec
         return ResumeCheck(
             can_resume=False, reason="no resume baseline exists (checkpointing was disabled)", cause=ResumeRefusalCause.CHECKPOINT_MISSING
         )
-    return check_recorded_work_resumable(run_id, recorded_sources)
+    work_check = check_recorded_work_resumable(run_id, recorded_sources)
+    if not work_check.can_resume:
+        return work_check
+    return check_run_open_to_command_line_resume(db, run_id)
 
 
 @dataclass(frozen=True, slots=True)

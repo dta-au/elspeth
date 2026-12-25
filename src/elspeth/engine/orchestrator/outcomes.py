@@ -206,12 +206,15 @@ def reconcile_sink_write_diversions(
     A row its source rejected stays failed and quarantined when its output
     refused it: where it went does not change what its source found. Only the
     failure of a discarded one is taken out, because the discard counts it.
+    Every other row that a fallback took is neither succeeded nor failed and
+    is counted as sent to the fallback.
     """
-    if pending_outcome is None:
-        return
-
-    pair = (pending_outcome.outcome, pending_outcome.path)
+    pair = None if pending_outcome is None else (pending_outcome.outcome, pending_outcome.path)
     rejected_by_source = pair == (TerminalOutcome.FAILURE, TerminalPath.QUARANTINED_AT_SOURCE)
+    if not rejected_by_source:
+        counters.rows_sent_to_fallback += diversions.failsink_mode
+    if pair is None:
+        return
     diversion_count = diversions.discard_mode if rejected_by_source else diversions.total
     if diversion_count == 0:
         return

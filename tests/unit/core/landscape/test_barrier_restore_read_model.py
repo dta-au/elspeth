@@ -919,7 +919,8 @@ def test_finding_empty_groups_does_not_visit_the_rest_of_the_run() -> None:
         find = partial(setup.factory.barrier_restore.pending_empty_expansion_groups, run_id=setup.run_id, opener_node_ids=[opener])
         steps.append(sqlite_steps(setup.db.engine, find))
     few, many = steps
-    assert many == few
+    # SQLite saves one step when the opener's token is the last key of the index. The ids are random.
+    assert abs(many - few) <= 1
 
 
 def _release_ids(setup: RecorderSetup, opener: str, closed: str) -> set[str]:

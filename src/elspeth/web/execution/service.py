@@ -1449,17 +1449,31 @@ def _partial_completion_message(
 def _load_most_recent_failed_node_id(landscape_db: LandscapeDB, *, run_id: str) -> str | None:
     """Read the newest recorded failed node from Landscape.
 
+    Only a failure that stands is read: a failed attempt that a later attempt
+    of the same token at the same node replaced did not fail the run.
+
     This read-only audit query lives outside ``ExecutionServiceImpl`` so the
     class's authority-bearing ``execute`` method cannot be confused with a
     SQLAlchemy connection's method of the same name by the static execution-
     effect analysis. Session and blob mutations remain direct, inspected
     class calls carrying the exact transferred operation context.
     """
+    later_attempt = node_states_table.alias("later_attempt")
+    replaced = (
+        select(later_attempt.c.state_id)
+        .where(
+            later_attempt.c.token_id == node_states_table.c.token_id,
+            later_attempt.c.node_id == node_states_table.c.node_id,
+            later_attempt.c.attempt > node_states_table.c.attempt,
+        )
+        .exists()
+    )
     stmt = (
         select(node_states_table.c.node_id)
         .where(
             node_states_table.c.run_id == run_id,
             node_states_table.c.status == NodeStateStatus.FAILED,
+            ~replaced,
         )
         .order_by(
             # ``completed_at`` newest-first is the temporal signal; the

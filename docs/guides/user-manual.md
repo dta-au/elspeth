@@ -46,7 +46,7 @@ elspeth --help
 
 See [Environment Variables Reference](../reference/environment-variables.md) for the complete list of supported variables, including LLM provider keys, Azure service credentials, and security settings.
 
-**Quick start:** Create a `.env` file if you want local environment-based configuration, then fill in the required keys. ELSPETH automatically loads `.env` files from the current or parent directories.
+**Quick start:** Create a `.env` file if you want local environment-based configuration, then fill in the required keys. ELSPETH loads the `.env` of the folder you start it in and prints its path to stderr. To use a file elsewhere, name it with `--env-file`.
 
 ---
 
@@ -59,8 +59,8 @@ elspeth [OPTIONS] COMMAND [ARGS]
 
 Options:
   --version, -V    Show version and exit
-  --no-dotenv      Skip loading .env file
-  --env-file PATH  Path to .env file (skips automatic search)
+  --no-dotenv      Load no .env file
+  --env-file PATH  Load this file instead of the .env in the folder you start from
   --verbose, -v    Enable verbose/debug logging
   --json-logs      Output structured JSON logs (for machine processing)
   --install-completion  Install completion for the current shell
@@ -145,6 +145,29 @@ a single summary line. From
 
 The `→N routed` clause appears only when the run routed rows; the destination
 order and the elapsed times vary per run.
+
+The numbers of the summary line add up. `succeeded`, `failed` and `sent to a
+fallback output` name every row that ended once, and `quarantined` is a part of
+`failed`, as the routed rows are a part of `succeeded` or `failed`:
+
+```
+⚠ Run PARTIAL: 6 rows processed | ✓1 succeeded | ✗4 failed | ⚠3 quarantined (part of the failed) | ⤷1 sent to a fallback output | 0.52s total
+```
+
+- `⤷N sent to a fallback output` counts rows that an output refused and that
+  the output named in its `on_write_failure` took. A row that was refused and
+  discarded is a failed one.
+- Where a pipeline forks, expands or batches rows, the counts are results and
+  not rows: 12 rows in batches of 3 give 4 results. The line then ends with
+  `rows were split or combined: the counts are results`.
+- In an interrupted or failed run the rows that had not ended are missing from
+  the sum. The report of an interrupted run names how many were in work.
+- Rows that a source drops through `on_validation_failure: discard` are in none
+  of the numbers, not in the rows processed either.
+
+In JSON the `run_completed` event has the same numbers as `succeeded`, `failed`,
+`quarantined`, `sent_to_fallback` and `rows_split_or_combined`. The result of
+`elspeth resume` names `rows_quarantined` and `rows_sent_to_fallback` too.
 
 Console mode does not print the run ID. To capture it for querying the audit
 trail later, use `--format json` — the `run_completed` and `execution_result`
@@ -458,7 +481,7 @@ Resume mode:
 A run that a web server started and that is still `running` belongs to the web
 service: a web server continues it, also after a restart. `elspeth resume
 --execute` refuses it with the reason `run_owned_by_admitting_service` and
-writes nothing. The dry run does not check this. To take such a run over, end
+writes nothing; the dry run says so too. To take such a run over, end
 it first with [`elspeth abandon`](#leaderless-runs-abandon), then resume it. A
 web run that is already `failed` or `interrupted` can be resumed directly.
 
@@ -506,8 +529,9 @@ elspeth abandon run-abc123 --settings settings.yaml --database ./runs/audit.db -
 or is led by a live seat — a live-led run should be joined, not abandoned.
 When the dry run reports `Resumable: yes`, prefer `elspeth resume`; abandoning
 a resumable run finalizes it as `interrupted` without abandoning any token,
-and it stays resumable. A `running` run that a web server started is the
-exception: `elspeth resume` refuses it until it is abandoned.
+and it stays resumable. For a `running` run that a web server started, the dry
+run reports `Resumable: not while it is running`: a web server continues it by
+itself, and `elspeth resume` takes it only after `elspeth abandon --execute`.
 
 ---
 

@@ -115,6 +115,8 @@ az keyvault secret show --vault-name YOUR-VAULT-NAME --name elspeth-fingerprint-
 
 ### Step 3: Run the Pipeline
 
+Run it from the repository root: the paths in `settings.yaml` start there.
+
 ```bash
 # Execute with secret loading from Key Vault
 uv run elspeth run -s examples/azure_keyvault_secrets/settings.yaml --execute
@@ -388,7 +390,7 @@ secrets:
    Then:
    ```bash
    export ELSPETH_FINGERPRINT_KEY="dev-key-12345"
-   uv run elspeth run -s settings.yaml --execute
+   uv run elspeth run -s examples/azure_keyvault_secrets/settings.yaml --execute
    ```
 
 ## Audit Trail
@@ -397,13 +399,13 @@ The pipeline records all secret resolution events in the audit trail. Query them
 
 ```bash
 # Run the MCP server
-uv run elspeth-mcp --database examples/azure_keyvault_secrets/runs/audit.db
+uv run elspeth-mcp --database sqlite:///examples/azure_keyvault_secrets/runs/audit.db
 
 # In the MCP prompt:
 > list_operations(run_id="<run-id>", operation_type="source_load")
 
 # Or query directly for secret resolution events
-> query(sql="SELECT env_var_name, source, vault_url, latency_ms FROM secret_resolutions WHERE run_id = '<run-id>'")
+> query(sql="SELECT env_var_name, source, vault_url, resolution_latency_ms FROM secret_resolutions WHERE run_id = '<run-id>'")
 ```
 
 ## Files

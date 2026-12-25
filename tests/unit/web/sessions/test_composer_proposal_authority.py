@@ -7,7 +7,7 @@ from uuid import UUID, uuid4
 
 import pytest
 import structlog
-from sqlalchemy import func, select, update
+from sqlalchemy import Table, func, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.pool import StaticPool
 
@@ -33,6 +33,7 @@ from elspeth.web.sessions.models import (
 from elspeth.web.sessions.proposal_authority import _validated_pipeline_rejection_reason
 from elspeth.web.sessions.proposal_blob_effects import blob_row_snapshot_payload
 from elspeth.web.sessions.proposal_decoder import _pipeline_creation_reference, _tool_proposal_created_payload
+from elspeth.web.sessions.proposal_projection import project_composition_proposal
 from elspeth.web.sessions.protocol import (
     CompositionProposalRecord,
     CompositionStateData,
@@ -151,6 +152,51 @@ async def test_create_composition_proposal_accepts_live_compose_context() -> Non
         await service._run_sync(service.session_operation_authority.release, context)
 
     assert proposal.session_id == session_id
+
+
+@pytest.mark.parametrize(
+    ("table", "column", "stored"),
+    [
+        pytest.param(composition_proposals_table, "affects", "graph", id="affects-text"),
+        pytest.param(composition_proposals_table, "affects", ["graph", 1], id="affects-number"),
+        pytest.param(composition_proposals_table, "arguments_json", [], id="arguments-list"),
+        pytest.param(composition_proposals_table, "arguments_redacted_json", [], id="redacted-arguments-list"),
+        pytest.param(proposal_events_table, "payload", [], id="event-payload-list"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_a_damaged_stored_proposal_is_refused_when_it_is_read(table: Table, column: str, stored: object) -> None:
+    """The read refuses the damage as damage of the record, and another session is not touched."""
+    engine = create_session_engine("sqlite:///:memory:", connect_args={"check_same_thread": False}, poolclass=StaticPool)
+    initialize_session_schema(engine)
+    with engine.begin() as conn:
+        ensure_test_identity(conn, identity_id="alice")
+    service = FencedSessionServiceHarness(engine, telemetry=build_sessions_telemetry(), log=structlog.get_logger("test.damaged-proposal"))
+    sessions = [(await service.create_session("alice", title, "local")).id for title in ("Damaged", "Sound")]
+    for session_id in sessions:
+        await service.create_composition_proposal(
+            session_id=session_id,
+            tool_call_id="call",
+            tool_name="set_metadata",
+            summary="Rename the pipeline.",
+            rationale="Requested by the user.",
+            affects=("metadata",),
+            arguments_json={"patch": {"name": "New"}},
+            arguments_redacted_json={"patch": {"name": "New"}},
+            base_state_id=None,
+            actor="composer-web:user-alice",
+        )
+    with engine.begin() as conn:
+        assert conn.execute(update(table).where(table.c.session_id == str(sessions[0])).values({column: stored})).rowcount == 1
+
+    with pytest.raises(AuditIntegrityError, match=f"Tier 1: {table.name}.{column} is not a JSON"):
+        await service.list_composition_proposals(sessions[0])
+        await service.list_proposal_events(sessions[0])
+
+    assert [project_composition_proposal(record).affects for record in await service.list_composition_proposals(sessions[1])] == [
+        ["metadata"]
+    ]
+    assert len(await service.list_proposal_events(sessions[1])) == 1
 
 
 @pytest.mark.asyncio

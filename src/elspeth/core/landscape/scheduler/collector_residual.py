@@ -15,6 +15,7 @@ from elspeth.contracts.hashing import canonical_json_loads, is_lower_sha256_hex
 from elspeth.contracts.identity import LineageFrame
 from elspeth.contracts.scheduler import TokenWorkItem, TokenWorkStatus
 from elspeth.core.canonical import canonical_json, stable_hash
+from elspeth.core.index_use import checked_only
 from elspeth.core.landscape._database_ops import ReadSnapshot
 from elspeth.core.landscape.bind_budget import bind_budget_chunks
 from elspeth.core.landscape.collector_success import collector_flush_summary, collector_quarantine_error, collector_quarantine_hash
@@ -211,7 +212,7 @@ def _member_evidence(
     terminal_loader = TokenOutcomeLoader()
     for chunk in bind_budget_chunks(sorted(positions)):
         for row in snapshot.select_all(
-            select(node_states_table).where(states.run_id == run_id, states.node_id == node, states.token_id.in_(chunk))
+            select(node_states_table).where(checked_only(states.run_id == run_id), states.node_id == node, states.token_id.in_(chunk))
         ):
             hold = loader.load(row)
             token_id = hold.token_id

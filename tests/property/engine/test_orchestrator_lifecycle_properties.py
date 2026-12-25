@@ -80,6 +80,7 @@ def aggregation_flush_results(draw: st.DrawFn) -> AggregationFlushResult:
         rows_expanded=draw(counter_values),
         rows_buffered=draw(counter_values),
         rows_diverted=draw(counter_values),
+        rows_sent_to_fallback=draw(counter_values),
         routed_destinations=draw(routed_dests),
     )
 
@@ -108,6 +109,7 @@ def execution_counters(draw: st.DrawFn) -> ExecutionCounters:
         rows_expanded=draw(counter_values),
         rows_buffered=draw(counter_values),
         rows_diverted=draw(counter_values),
+        rows_sent_to_fallback=draw(counter_values),
         routed_destinations=Counter(draw(routed_dests)),
     )
 
@@ -527,6 +529,7 @@ class TestToRunResultProperties:
         assert result.rows_expanded == counters.rows_expanded
         assert result.rows_buffered == counters.rows_buffered
         assert result.rows_diverted == counters.rows_diverted
+        assert result.rows_sent_to_fallback == counters.rows_sent_to_fallback
 
     @given(counters=execution_counters())
     @settings(max_examples=100)
@@ -837,6 +840,7 @@ class TestRunResultFieldProperties:
             ("rows_expanded", result.rows_expanded, counters.rows_expanded),
             ("rows_buffered", result.rows_buffered, counters.rows_buffered),
             ("rows_diverted", result.rows_diverted, counters.rows_diverted),
+            ("rows_sent_to_fallback", result.rows_sent_to_fallback, counters.rows_sent_to_fallback),
         )
         # Coverage is still derived from the live dataclass: a new RunResult
         # counter field fails here until it is added to the table above.

@@ -23,6 +23,7 @@ from sqlalchemy.sql import ColumnElement, Executable
 
 from elspeth.contracts import BatchStatus
 from elspeth.contracts.errors import AuditIntegrityError
+from elspeth.core.index_use import checked_only
 from elspeth.core.landscape.schema import batch_members_table, batches_table, transform_errors_table
 
 
@@ -142,8 +143,8 @@ def recorded_failure_verdict_condition() -> ColumnElement[bool]:
         exists().where(
             batch_members_table.c.batch_id == batches_table.c.batch_id,
             batch_members_table.c.run_id == batches_table.c.run_id,
-            transform_errors_table.c.run_id == batch_members_table.c.run_id,
+            checked_only(transform_errors_table.c.run_id == batch_members_table.c.run_id),
             transform_errors_table.c.token_id == batch_members_table.c.token_id,
-            transform_errors_table.c.transform_id == batches_table.c.aggregation_node_id,
+            checked_only(transform_errors_table.c.transform_id == batches_table.c.aggregation_node_id),
         ),
     )

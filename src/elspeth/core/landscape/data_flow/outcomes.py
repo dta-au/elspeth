@@ -34,6 +34,7 @@ from elspeth.contracts.freeze import freeze_fields
 from elspeth.contracts.scheduler import BarrierTerminalOutcomeSpec, GroupLossSpec, TokenWorkItem
 from elspeth.core.canonical import canonical_json
 from elspeth.core.ids import generate_id
+from elspeth.core.index_use import checked_only
 from elspeth.core.landscape._database_ops import DatabaseOps, ReadSnapshot
 from elspeth.core.landscape._helpers import now
 from elspeth.core.landscape.bind_budget import bind_budget_chunks
@@ -223,7 +224,7 @@ class TokenOutcomeRepository:
 
         state_predicate = and_(
             node_states_table.c.token_id == ref.token_id,
-            node_states_table.c.run_id == ref.run_id,
+            checked_only(node_states_table.c.run_id == ref.run_id),
         )
         if artifact_state_id is not None:
             state_predicate = or_(state_predicate, node_states_table.c.state_id == artifact_state_id)
@@ -471,7 +472,7 @@ class TokenOutcomeRepository:
                     )
                 )
                 .where(node_states_table.c.token_id == ref.token_id)
-                .where(node_states_table.c.run_id == ref.run_id)
+                .where(checked_only(node_states_table.c.run_id == ref.run_id))
                 .where(node_states_table.c.status == NodeStateStatus.COMPLETED.value)
                 .where(nodes_table.c.node_type == NodeType.SINK.value)
             )

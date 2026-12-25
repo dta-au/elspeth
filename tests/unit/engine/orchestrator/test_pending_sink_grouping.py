@@ -24,7 +24,7 @@ import pytest
 from elspeth.contracts import PendingOutcome, TokenInfo
 from elspeth.contracts.coordination import CoordinationToken
 from elspeth.contracts.enums import TerminalOutcome, TerminalPath
-from elspeth.contracts.errors import OrchestrationInvariantError
+from elspeth.contracts.errors import GracefulShutdownError, OrchestrationInvariantError
 from elspeth.engine.admission import WorkPrevented
 from elspeth.engine.orchestrator.sink_flush import SinkFlushCoordinator
 from elspeth.engine.orchestrator.types import ExecutionCounters
@@ -533,3 +533,48 @@ def test_writes_that_a_cut_left_open_go_first_and_oldest_first() -> None:
     writes = _writes_for(pairs, open_writes=(("tok-3", "tok-1"), ("tok-0",)))
 
     assert [write.token_ids for write in writes] == [["tok-1", "tok-3"], ["tok-0"], ["tok-2", "tok-4"]]
+
+
+def test_a_stop_between_two_writes_counts_the_rows_that_the_first_one_discarded() -> None:
+    """The report of a stop names a discarded row as failed, also when a later output was still to be written."""
+    from elspeth.engine.executors.sink import DiversionCounts
+
+    # Three rows for ``first``, one of them rejected by its source, and one for ``second``.
+    counters = ExecutionCounters(rows_processed=4, rows_succeeded=3, rows_failed=1, rows_quarantined=1)
+    pending_tokens = {
+        "first": [
+            (make_token_info(token_id="rejected"), _quarantined_pending(error_hash="refused")),
+            (make_token_info(token_id="discarded"), _completed_pending()),
+            (make_token_info(token_id="written"), _completed_pending()),
+        ],
+        "second": [(make_token_info(token_id="in-work"), _completed_pending())],
+    }
+    config = _PipelineConfigFake(
+        sinks={"first": _SinkFake(), "second": _SinkFake()}, sink_effect_modes={"first": "write", "second": "write"}
+    )
+    coordinator = SinkFlushCoordinator(span_factory=SpanFactory(), checkpoints=object())
+    with patch("elspeth.engine.executors.sink.SinkExecutor", autospec=True) as sink_executor_cls:
+
+        def write(*, sink_name: str, **_kwargs: object) -> tuple[None, DiversionCounts]:
+            if sink_name == "second":
+                raise sink_executor_cls.call_args.kwargs["make_shutdown_error"]()
+            return None, DiversionCounts(discard_mode=1)
+
+        sink_executor_cls.return_value.write.side_effect = write
+        with pytest.raises(GracefulShutdownError) as stopped:
+            coordinator.write_pending_to_sinks(
+                factory=_recorder_factory_fake(),
+                run_id="test-run",
+                config=config,
+                ctx=SimpleNamespace(shutdown_event=None),
+                counters=counters,
+                pending_tokens=pending_tokens,
+                sink_id_map={"first": "node-1", "second": "node-2"},
+                edge_map={},
+                sink_step=5,
+            )
+
+    report = stopped.value
+    # The row of ``second`` counts as succeeded until its write is known, as before.
+    assert (report.rows_succeeded, report.rows_failed, report.rows_quarantined) == (2, 2, 1)
+    assert report.rows_succeeded + report.rows_failed + report.rows_sent_to_fallback == report.rows_processed

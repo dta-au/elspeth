@@ -154,7 +154,7 @@ def _artifacts_of_bad(root: Path) -> list[tuple[str, str, str, int, bool]]:
                         artifacts_table.c.publication_performed,
                     )
                     .join(nodes_table, nodes_table.c.node_id == artifacts_table.c.sink_node_id)
-                    .where(nodes_table.c.node_id.like("%bad%"))
+                    .where(nodes_table.c.node_id.startswith("sink_bad_", autoescape=True))
                     .order_by(artifacts_table.c.publication_performed.desc())
                 )
             ]

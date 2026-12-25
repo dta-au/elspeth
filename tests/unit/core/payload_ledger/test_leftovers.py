@@ -1457,11 +1457,10 @@ class LeftoverCases:
                 assert _digest(root.db, key) == ("DELETING", 1)
                 never_recorded_as_deleted()
             if way == "refused by the folder":
-                path.parent.chmod(0o500)
-                try:
+                # What the kernel answers for a folder without write permission. A mode would not stop root.
+                with patch.object(os, "unlink", side_effect=PermissionError(errno.EACCES, "refused")) as unlink:
                     first, _ = _run(root.db, root.binding, remove=True)
-                finally:
-                    path.parent.chmod(0o700)
+                assert unlink.called
                 assert first.exit_code == 1 and first.failed >= 1 and first.removed == 0
                 never_recorded_as_deleted()
             elif way == "crash, then a refused command":

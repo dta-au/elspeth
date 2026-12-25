@@ -769,6 +769,20 @@ class TestFilenameValidation:
         )
         assert resp.status_code == 422
 
+    def test_a_name_with_a_nul_is_refused_on_both_uploads(self, tmp_path) -> None:
+        app, _, _ = _make_app(tmp_path)
+        client = TestClient(app)
+        blobs = f"/api/sessions/{_create_session(client)}/blobs"
+        # The client library escapes a NUL in a form field, so the form is written out here.
+        form = b'--b\r\nContent-Disposition: form-data; name="file"; filename="a\0.csv"\r\nContent-Type: text/csv\r\n\r\na,b\r\n--b--\r\n'
+
+        multipart = client.post(blobs, content=form, headers={"content-type": "multipart/form-data; boundary=b"})
+        inline = client.post(f"{blobs}/inline", json={"filename": "a\0.csv", "content": "a,b", "mime_type": "text/csv"})
+
+        assert (multipart.status_code, inline.status_code) == (422, 422)
+        assert "invalid filename" in multipart.json()["detail"].lower()
+        assert client.get(blobs).json() == []
+
 
 # ---------------------------------------------------------------------------
 # Inline endpoint — mime_type contract (elspeth-f7daa8c016)

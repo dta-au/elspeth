@@ -27,6 +27,16 @@ or an image.
 
 ### Upgrade notes
 
+- **Start `elspeth` from the folder that holds your `.env`, or name the file
+  with `--env-file`.** The command line loads the `.env` of the folder it is
+  started in and searches no other folder. If your `.env` is in a folder
+  further up, start from there, or run
+  `elspeth --env-file /path/to/.env run ...`. A script or service that starts
+  in a subfolder needs the option too. A line on stderr gives the path of the
+  file that was loaded, and `--no-dotenv` loads none. LiteLLM's own `.env`
+  search is off, unless you export `LITELLM_MODE=DEV`. The MCP servers, and a
+  web server that you start with `uvicorn`, therefore load no `.env`: export
+  the variables they need.
 - **Keep chat messages within 10,000 characters.** Longer ones are refused.
 - **Finish or cancel running runs before you change the allowed plugins, their
   credentials or the rate limits.** A run that is interrupted across such a
@@ -614,6 +624,11 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
   request to stop at a safe boundary. Removals
   are recorded in the audit as purge removals are. See
   [Remove files that no record accounts for](docs/runbooks/database-maintenance.md#remove-files-that-no-record-accounts-for).
+- `elspeth --managed purge` and `elspeth --managed reconcile-payloads --delete`
+  also work in a container, whose image has no `/etc/machine-id`. The payload
+  folder must be on a mounted local ext4, XFS or Btrfs volume. If the kernel
+  does not show the process its own identity, the command stops before it
+  retires or reserves anything, so no run has to wait for it.
 
 ### Changed
 
@@ -659,8 +674,12 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
   the status `interrupted`, as before. The row that was in work used to fail
   as cancelled; it is now kept undecided, and `elspeth resume` runs it through
   its steps again, so a step that had already finished for that row is called
-  once more. The report counts these rows as `Rows in work, waiting for
-  resume` and prints the resume command. A second signal still ends the
+  once more. When the run can be resumed, the report counts these rows as
+  `Rows in work, waiting for resume` and prints the resume command. That is
+  the case when every source had been read to its end, or holds a snapshot
+  (`snapshot_for_resume: true`); a run that stopped in the middle of a source
+  without one cannot be resumed, and the report then says how many rows were
+  in work and why a fresh run is needed. A second signal still ends the
   process at once. A follower started with `elspeth join` leaves its row to
   the run, as before. A cancel in the Web interface stays final.
 - LLM transforms record rejected attempts by call ID and reason on recovery
@@ -689,6 +708,11 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
 - A Composer tool call runs only when its tool was in the list sent with that provider request. A call to any other name, including a name that does not exist, is answered with `error_code: "tool_not_offered"` and the tools offered in that request; it is recorded as an argument error in the new `tool_not_offered` category, changes nothing, and the turn or the planning continues within its existing limits; for the planner, identical refused calls in one answer count once towards them. Its arguments are stored as the marker `tool_not_offered`. The planner code `DISCOVERY_ONLY` is removed. Update saved filters that look for such calls under the status `failed` or that planner code: the record is `arg_error` with that category on both paths.
 - Composer plugin hints now carry the tools they depend on. Model and MCP tool results include only the hints whose tools the request offers, as plain text; the catalog API and the `elspeth plugins` commands return every hint as text.
 - Knob schemas report defaults in their field's type (a float default authored as `90` is reported as `90.0`).
+- **One `.env`, from the start folder.** A command loads only the `.env` of the
+  folder it is started in, or the file named with `--env-file`, and prints
+  `Environment loaded from <path>` to stderr. The message for a missing
+  variable says where to put it. `scripts/skill_rgr/run.py` takes
+  `--env-file` and loads no file without it.
 - **Read CLI diagnostics from stderr in JSON mode.** Standard output carries
   only the requested JSON document or event stream. Verbose messages,
   `.env` warnings and console telemetry go to stderr, even when the console
@@ -1279,12 +1303,65 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
   never by their own clock. This holds for the Azure safety, Document Intelligence and Content Understanding
   transforms, the Bedrock guardrails, `llm` with several queries and `aws_textract_document_analysis`. If the calls
   and the reason do not agree, the run stops.
+- Replay and verify stopped with exit code 4 at an `llm` row with several queries whose retry time ran out after a
+  rejected answer. They now end that row with the recorded reason.
+- Replay and verify stopped with exit code 4 at a row whose search pattern (`azure_ai_search`) or prompt template (also
+  `llm`) took too long, or whose template worker was lost, in the source run. They now repeat the recorded failure, and
+  no longer apply the time limit of the search pattern to a row that met it.
 - Replay and verify stop if the source run published the payloads of a call that it no longer records.
 - A continued run finishes a row that takes another route than it took before the interruption and reaches, behind a
   batch, a step it had already begun. Such a run ended with a database integrity error, and in the Web it stayed
   failed. From then on each later claim of a row whose work was interrupted numbers its transform and gate attempts
   above every attempt recorded for the row, so the highest attempt at such a step is the one that stands. A row that
   was never interrupted keeps its numbers and costs no further read.
+- A CSV sink with `include_error_reason` or `include_disposition_reason` writes a row whose error text the credential
+  check withholds, with `<redacted-secret>` in place of the text, and the run continues.
+- Three displays read a row correctly that was processed more than once at a step, after a retry or when an interrupted
+  run was continued. The tree of `elspeth explain` shows the row and its outcome; it was missing there, and it now
+  stands under the steps of the attempt that counts, also when that attempt took another way or ended earlier. The Web's
+  discard summary counts a row that a gate error discarded once, at that gate; it could count the row at two gates. A
+  failed run's message and event no longer name a step whose failed attempt the same row later replaced.
+- The report of an interrupted run, and `elspeth resume` without `--execute`, say that a run with an output that
+  `elspeth resume` refuses (a JSON array, a document, S3 or Azure Blob Storage) cannot be resumed. They offered the
+  resume, and `elspeth resume --execute` then refused it.
+- The dry runs of `elspeth resume` and `elspeth abandon`, and the hint that a follower prints when its leader is gone,
+  say for a running run that a web server started what `elspeth resume --execute` does: it refuses the run, because a
+  web server continues it by itself. They name the way to take it over: `elspeth abandon --execute`, then `elspeth
+  resume --execute`. They recommended the resume alone.
+- The numbers in the closing line of a run add up. Rows that an output refused and that went to its fallback output were
+  in none of them; they are now named as `sent to a fallback output`. The line says that the quarantined rows are a part
+  of the failed ones, and when a pipeline split or combined rows it says that the counts are results. `elspeth resume`
+  names the quarantined rows and those sent to a fallback at its end. JSON output has the new fields `sent_to_fallback`
+  and `rows_split_or_combined` (`run_completed`), and `rows_sent_to_fallback` (`progress`, and with `rows_quarantined`
+  the result of `resume`); the other fields are unchanged.
+- A stop signal is taken at every moment of a run. A signal that arrived in the instant in which the run itself was
+  waiting on its stop signal, or a second signal in the instant of the first, could leave the process unable to answer
+  any signal: the run stayed `running` until the process was killed. No row was lost by it.
+- An import refuses, with status 400 and the name of the component, a pipeline decision review whose term is not
+  registered, and a review block on a sink. Such a pipeline was saved, and the session then refused to load or to
+  change it.
+- An upload whose file name holds a NUL character is refused with the answer for an invalid file name. It ended as a
+  server error.
+- `elspeth-composer` names the extras it needs, `mcp` and `webui`, when one of them is not installed. The guide named
+  `mcp` alone, and the command then ended with an import error.
+- `examples/reset.sh` also clears the run folders of examples that have one folder for each variant (`runs_<variant>`).
+- The Key Vault example loads and runs from the repository root. Its settings named no schema and no rule for invalid
+  rows.
+- A CSV sink in append mode finds the header of an existing file below blank lines, as the CSV source does. It took the
+  blank line for the header. A file that holds only blank lines gets a header.
+- The speed of a long run no longer depends on the order in which its audit store happened to create its indexes.
+  That order differed from store to store. In some stores, and in others with SQLite 3.40, sealing a page of payloads,
+  releasing a group, writing a page to a sink or recovering an expired lease read the whole run, so the time grew with
+  the square of the rows. A store now creates its indexes in one fixed order, and these reads and writes find their
+  rows by the narrow index in any order.
+- `elspeth resume` says which appending output cannot be read, and why, when the existing file has another encoding,
+  has no readable CSV header or cannot be opened, or when its database gives no answer. It ended with a Python traceback.
+- When a database was reached but answered the check of an interrupted output with an error, or has no such table, the
+  message says so. It said that the database could not be reached.
+- `elspeth --managed purge` names a payload file that is a link, a folder or has a second link, and says what to repair.
+  It ended with a Python traceback.
+- The Azure OpenAI example and the pooled settings of both Azure sentiment examples load. They named no field that the
+  prompt reads, and the pooled ones no place for a row whose call failed.
 
 ### Known limits
 

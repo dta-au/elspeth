@@ -86,13 +86,21 @@ def create_console_formatters(prefix: str = "Run") -> dict[type, Callable[..., N
         if event.collector_groups_failed:
             group_label = "group" if event.collector_groups_failed == 1 else "groups"
             collector_group_summary = f" | {event.collector_groups_failed:,} collector {group_label} failed"
+        # The quarantined rows are a part of the failed ones; the rows sent to a
+        # fallback are neither succeeded nor failed.
+        quarantined_part = " (part of the failed)" if event.quarantined else ""
+        fallback_summary = f" | ⤷{event.sent_to_fallback:,} sent to a fallback output" if event.sent_to_fallback else ""
+        results = event.succeeded + event.failed + event.sent_to_fallback
+        unit_summary = ""
+        if event.rows_split_or_combined and results != event.total_rows:
+            unit_summary = " | rows were split or combined: the counts are results"
         typer.echo(
             f"\n{symbol} {prefix} {event.status.value.upper()}: "
             f"{event.total_rows:,} rows processed | "
             f"✓{event.succeeded:,} succeeded | "
             f"✗{event.failed:,} failed | "
-            f"⚠{event.quarantined:,} quarantined"
-            f"{routed_summary}{collector_group_summary} | "
+            f"⚠{event.quarantined:,} quarantined{quarantined_part}"
+            f"{fallback_summary}{routed_summary}{collector_group_summary}{unit_summary} | "
             f"{event.duration_seconds:.2f}s total"
         )
 
@@ -100,12 +108,14 @@ def create_console_formatters(prefix: str = "Run") -> dict[type, Callable[..., N
         rate = event.rows_processed / event.elapsed_seconds if event.elapsed_seconds > 0 else 0
         # elspeth-5069612f3c — show the routed split inline so the streaming
         # CLI signal mirrors the terminal RunSummary line. ``↪`` denotes
-        # gate-routed MOVE rows, ``↯`` denotes on_error DIVERT rows.
+        # gate-routed MOVE rows, ``↯`` denotes on_error DIVERT rows. ``⤷`` is
+        # shown only for rows that an output refused and its fallback took.
+        fallback = f" ⤷{event.rows_sent_to_fallback:,}" if event.rows_sent_to_fallback else ""
         typer.echo(
             f"  Processing: {event.rows_processed:,} rows | "
             f"{rate:.0f} rows/sec | "
             f"✓{event.rows_succeeded:,} ✗{event.rows_failed} ⚠{event.rows_quarantined} "
-            f"↪{event.rows_routed_success:,} ↯{event.rows_routed_failure:,}"
+            f"↪{event.rows_routed_success:,} ↯{event.rows_routed_failure:,}{fallback}"
         )
 
     return {
@@ -179,6 +189,8 @@ def create_json_formatters() -> dict[type, Callable[..., None]]:
                     "succeeded": event.succeeded if known else None,
                     "failed": event.failed if known else None,
                     "quarantined": event.quarantined if known else None,
+                    "sent_to_fallback": event.sent_to_fallback if known else None,
+                    "rows_split_or_combined": event.rows_split_or_combined if known else None,
                     "collector_groups_failed": event.collector_groups_failed if known else None,
                     "routed_success": event.routed_success if known else None,
                     "routed_failure": event.routed_failure if known else None,
@@ -203,6 +215,7 @@ def create_json_formatters() -> dict[type, Callable[..., None]]:
                     "rows_succeeded": event.rows_succeeded,
                     "rows_failed": event.rows_failed,
                     "rows_quarantined": event.rows_quarantined,
+                    "rows_sent_to_fallback": event.rows_sent_to_fallback,
                     "rows_routed_success": event.rows_routed_success,
                     "rows_routed_failure": event.rows_routed_failure,
                     "elapsed_seconds": event.elapsed_seconds,

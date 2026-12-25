@@ -838,7 +838,6 @@ def test_f10_fenced_verb_inventory_has_retained_stale_refusal_coverage() -> None
         "register_node",
         "retry_batch",
         "update_batch_status",
-        "update_grade_after_purge",
         "update_node_output_contract",
         "depart_worker",
         "release_seat",
@@ -1096,10 +1095,6 @@ def test_f10_fenced_verb_inventory_has_retained_stale_refusal_coverage() -> None
         "register_node": ("tests/unit/core/landscape/test_data_flow_fencing.py", "test_stale_epoch_refuses_without_payload_mutation"),
         "retry_batch": ("tests/unit/core/landscape/test_execution_authority.py", "test_stale_leader_cannot_mutate_batch"),
         "update_batch_status": ("tests/unit/core/landscape/test_execution_authority.py", "test_stale_leader_cannot_mutate_batch"),
-        "update_grade_after_purge": (
-            "tests/unit/core/landscape/test_reproducibility.py",
-            "test_purge_grade_requires_current_export_authority",
-        ),
         "update_node_output_contract": (
             "tests/unit/core/landscape/test_data_flow_fencing.py",
             "test_evicted_member_refuses_without_payload_mutation",

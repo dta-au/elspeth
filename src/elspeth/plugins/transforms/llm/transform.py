@@ -22,7 +22,7 @@ from dataclasses import dataclass, field
 from functools import reduce
 from operator import or_
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Annotated, Any, Protocol, cast
+from typing import TYPE_CHECKING, Annotated, Any, Protocol, cast, get_args
 
 import structlog
 from pydantic import BaseModel, TypeAdapter
@@ -39,6 +39,7 @@ from elspeth.contracts.enums import CallType
 from elspeth.contracts.errors import FrameworkBugError, LimiterWaitExceeded, RejectedAttempt, RuntimePreflightFailedError
 from elspeth.contracts.events import TelemetryEvent
 from elspeth.contracts.freeze import freeze_fields
+from elspeth.contracts.generation import GenerationReason
 from elspeth.contracts.limiter_wait import exclude_limiter_waits
 from elspeth.contracts.plugin_assistance import ComposerHint, PluginAssistance, PluginAssistanceExample
 from elspeth.contracts.plugin_capabilities import CapabilityDeclaration, ContentTrust, PluginCapability, WebConfigAuthority
@@ -55,7 +56,7 @@ from elspeth.plugins.infrastructure.batching.mixin import DEFAULT_BATCH_WAIT_TIM
 from elspeth.plugins.infrastructure.clients.base import CallTiming
 from elspeth.plugins.infrastructure.clients.llm import ContextLengthError, EmptyCompletionError, LLMClientError, MalformedGenerationError
 from elspeth.plugins.infrastructure.pooling import PooledExecutor, RowContext
-from elspeth.plugins.infrastructure.row_time_limit import RowTimeLimit
+from elspeth.plugins.infrastructure.row_time_limit import RowTimeLimit, SourceAttempt
 from elspeth.plugins.infrastructure.schema_factory import create_schema_from_config
 from elspeth.plugins.infrastructure.telemetry import make_warn_telemetry_before_start
 from elspeth.plugins.infrastructure.templates import (
@@ -386,7 +387,13 @@ class SingleQueryStrategy:
         shutdown_event = ctx.shutdown_event
 
         # 1. Render template (THEIR DATA — wrap)
+        source = SourceAttempt(
+            session=ctx.call_mode_session, state_id=state_id, call_type=CallType.LLM, added_later=frozenset({"rejected_attempts"})
+        )
+        template_failure = source.template_failure()
         try:
+            if template_failure is not None:
+                raise template_failure
             rendered = self.template.render_with_metadata(TemplateRow.project(row, self.row_projection), contract=row.contract)
         except TemplateError as e:
             error_reason: TransformErrorReason = {
@@ -396,7 +403,8 @@ class SingleQueryStrategy:
             }
             if self.template.template_source:
                 error_reason["template_file_path"] = self.template.template_source
-            return TransformResult.error(error_reason)
+            failed = TransformResult.error(error_reason)
+            return failed if template_failure is None else source.confirm(failed)
 
         # 1b. Resolve config-declared image inputs (THEIR DATA — wrap). A
         # resolve failure is a row-level error result; the provider must
@@ -711,8 +719,12 @@ class MultiQueryStrategy:
         *,
         max_attempts: int,
         binding_row: PipelineRow | None = None,
+        template_failure: TemplateError | TemplateWorkerLostError | None = None,
     ) -> _PreparedQuery | TransformResult:
-        """Bind and render once, retrying a lost worker independently of provider attempts."""
+        """Bind and render once, retrying a lost worker independently of provider attempts.
+
+        ``template_failure`` is the recorded one which replay and verify repeat.
+        """
         if _shutdown_event_is_set(shutdown_event):
             return _shutdown_requested_result(query_name=spec.name, query_index=query_idx)
 
@@ -744,6 +756,8 @@ class MultiQueryStrategy:
         while True:
             render_attempt += 1
             try:
+                if template_failure is not None:
+                    raise template_failure
                 rendered = query_template.render_with_metadata(template_ctx, contract=None)
                 break
             except TemplateWorkerLostError as e:
@@ -1037,6 +1051,7 @@ class MultiQueryStrategy:
             # Each query has one such call, whether or not its provider records what it sent too.
             call_type=CallType.LLM,
             added_later=frozenset({"rejected_attempts"}),
+            reasons=get_args(GenerationReason),
         )
 
         for query_idx, spec in enumerate(self.query_specs):
@@ -1051,6 +1066,9 @@ class MultiQueryStrategy:
             attempts = 0
             generation_failure: TransformErrorReason | None = None
             result: MultiQueryStrategy._QuerySuccess | TransformResult
+            template_failure = limit.template_failure()
+            # Whether a limit of the row or its template worker ended the query.
+            limited = template_failure is not None
             request = self._prepare_query(
                 query_idx,
                 spec,
@@ -1059,6 +1077,7 @@ class MultiQueryStrategy:
                 payload_store,
                 max_attempts=max_attempts,
                 binding_row=prior_view if self.ordered_plan is not None else None,
+                template_failure=template_failure,
             )
             while True:
                 if isinstance(request, TransformResult):
@@ -1129,8 +1148,7 @@ class MultiQueryStrategy:
                         generation_failure["failed_query_name"] = spec.name
                         generation_failure["failed_query_index"] = query_idx
                         result = TransformResult.error(generation_failure, retryable=False)
-                        if not capped:
-                            limit.confirm(result)
+                        limited = not capped
                         break
 
             # Error from template/JSON/validation/non-retryable LLM
@@ -1147,11 +1165,13 @@ class MultiQueryStrategy:
                 # mutating the original dict (which may be shared with audit records)
                 augmented_reason = cast(TransformErrorReason, dict(result.reason))
                 augmented_reason["discarded_successful_queries"] = query_idx
-                return TransformResult.error(
+                failed = TransformResult.error(
                     augmented_reason,
                     retryable=result.retryable,
                     context_after=result.context_after,
                 )
+                # A stop of this run is not the outcome of the source row.
+                return limit.confirm(failed) if limited and augmented_reason["reason"] != "shutdown_requested" else failed
 
             if self.ordered_plan is not None:
                 expected = self.ordered_plan.generated_by_query[query_idx]
@@ -1420,7 +1440,7 @@ class LLMTransform(BaseTransform, BatchTransformMixin):
     policy_capabilities = frozenset({CapabilityDeclaration(PluginCapability.LLM)})
     requires_runtime_preflight = True
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:b0399df75a11f5c3"
+    source_file_hash: str | None = "sha256:c83e0e1c2bdb2e6d"
     determinism: Determinism = Determinism.NON_DETERMINISTIC
     config_model = LLMConfig  # Base; get_config_model dispatches to provider-specific
     passes_through_input = True

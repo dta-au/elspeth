@@ -19,7 +19,7 @@ from elspeth.contracts.config.runtime import RuntimeCheckpointConfig
 from elspeth.contracts.errors import GracefulShutdownError
 from elspeth.contracts.run_start import RunStartPermitBinding
 from elspeth.core.checkpoint import CheckpointManager, RecoveryManager
-from elspeth.core.checkpoint.recovery import NonResumableRunError
+from elspeth.core.checkpoint.recovery import NonResumableRunError, check_run_open_to_command_line_resume
 from elspeth.core.config import CheckpointSettings
 from elspeth.core.landscape import LandscapeDB
 from elspeth.core.landscape.factory import RecorderFactory
@@ -128,6 +128,9 @@ def test_resume_of_a_running_service_run_is_refused_with_nothing_written(tmp_pat
 
     assert refused.value.cause is ResumeRefusalCause.RUN_OWNED_BY_ADMITTING_SERVICE
     assert "elspeth abandon" in refused.value.reason
+    # The dry runs ask this check instead of claiming the seat: the same answer in the same words.
+    announced = check_run_open_to_command_line_resume(run.db, run.run_id)
+    assert (announced.cause, announced.reason) == (refused.value.cause, refused.value.reason)
     assert run.status() == RunStatus.RUNNING
     assert run.seat() == seat_before
     assert _coordination_events(run.db, run.run_id) == events_before

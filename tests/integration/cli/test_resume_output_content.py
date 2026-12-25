@@ -396,3 +396,30 @@ def test_resume_still_refuses_an_append_target_with_other_columns(tmp_path: Path
     assert resumed.exit_code == 1, resumed.output
     assert "Output target schema mismatch" in resumed.output
     assert _outputs(root) == {"out.csv": other.encode()}
+
+
+@pytest.mark.parametrize("original_headers", [False, True], ids=["field_names", "original_headers"])
+@pytest.mark.parametrize(
+    ("left", "told"),
+    [
+        pytest.param(b"id,n\xe9\n1,a\n", "Existing CSV file is not valid utf-8", id="other_encoding"),
+        pytest.param(b"id," + b"n" * 200_000 + b"\n", "Existing CSV header cannot be read", id="no_csv_header"),
+        pytest.param(None, "cannot be read (IsADirectoryError)", id="not_a_file"),
+    ],
+)
+def test_resume_says_that_an_append_target_cannot_be_read(tmp_path: Path, left: bytes | None, told: str, original_headers: bool) -> None:
+    root = tmp_path / "cut"
+    settings = _start_directory(root, "csv", "append", "append_or_create", None, sink_schema=_FIXED, original_headers=original_headers)
+    run_id = _cut_run(root, settings, _NOTHING_PUBLISHED)
+    target = root / "out.csv"
+    if left is None:
+        target.mkdir()
+    else:
+        target.write_bytes(left)
+
+    resumed = runner.invoke(app, ["resume", run_id, "--settings", str(settings), "--execute"])
+
+    assert resumed.exit_code == 1, resumed.output
+    assert isinstance(resumed.exception, SystemExit)
+    assert "Cannot resume with sink 'out'" in resumed.stderr
+    assert told in resumed.stderr

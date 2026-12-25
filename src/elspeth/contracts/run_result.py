@@ -34,7 +34,8 @@ class RunResult:
     collector_groups_failed: int = 0  # Structural collector-group verdicts, not failed rows
     rows_expanded: int = 0  # Deaggregation parent tokens
     rows_buffered: int = 0  # Holds, not rows: one per acceptance into an aggregation, so a row held twice counts twice
-    rows_diverted: int = 0  # Rows diverted to failsink during sink write
+    rows_diverted: int = 0  # Rows an output refused: discarded (also in rows_failed) or sent to its fallback
+    rows_sent_to_fallback: int = 0  # Rows an output refused that its fallback took: neither succeeded nor failed
     routed_destinations: Mapping[str, int] = field(default_factory=lambda: MappingProxyType({}))
 
     def __post_init__(self) -> None:
@@ -55,9 +56,15 @@ class RunResult:
         require_int(self.rows_expanded, "rows_expanded", min_value=0)
         require_int(self.rows_buffered, "rows_buffered", min_value=0)
         require_int(self.rows_diverted, "rows_diverted", min_value=0)
+        require_int(self.rows_sent_to_fallback, "rows_sent_to_fallback", min_value=0)
         freeze_fields(self, "routed_destinations")
         self._check_subset_counter_invariants()
         self._check_status_invariant()
+
+    @property
+    def rows_split_or_combined(self) -> bool:
+        """Whether one row can have given several results, or several rows one."""
+        return (self.rows_forked + self.rows_expanded + self.rows_coalesced + self.rows_buffered) > 0
 
     def _check_subset_counter_invariants(self) -> None:
         """ADR-019: routed/quarantine counters are reporting subsets."""
@@ -228,6 +235,7 @@ class RunResult:
             "rows_expanded": self.rows_expanded,
             "rows_buffered": self.rows_buffered,
             "rows_diverted": self.rows_diverted,
+            "rows_sent_to_fallback": self.rows_sent_to_fallback,
             "routed_destinations": deep_thaw(self.routed_destinations),
         }
 

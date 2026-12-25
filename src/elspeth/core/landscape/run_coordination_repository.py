@@ -2114,7 +2114,7 @@ class RunCoordinationRepository:
             if not seat_live:
                 raise JoinRefusedError(
                     run_id,
-                    "no live leader — take the seat with `elspeth resume`, or finalize the run with `elspeth abandon`",
+                    f"no live leader — the dry run `elspeth resume {run_id}` says who continues the run and how to take it over",
                 )
             if run.payloads_purged_at is not None or run.completed_at is not None:
                 raise JoinRefusedError(run_id, "a marked or completed run cannot admit followers")

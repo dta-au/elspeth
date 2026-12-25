@@ -29,6 +29,7 @@ class ProgressEvent:
         rows_succeeded: Rows that completed successfully (success-sink path).
         rows_failed: Rows that failed processing.
         rows_quarantined: Rows that were quarantined for investigation.
+        rows_sent_to_fallback: Rows an output refused that its fallback took.
         rows_routed_success: Rows redirected by gate ``route_to_sink`` MOVE.
         rows_routed_failure: Rows redirected by transform/config-gate/aggregation ``on_error`` DIVERT.
         elapsed_seconds: Time elapsed since run started.
@@ -38,6 +39,7 @@ class ProgressEvent:
     rows_succeeded: int
     rows_failed: int
     rows_quarantined: int
+    rows_sent_to_fallback: int
     elapsed_seconds: float
     rows_routed_success: int
     rows_routed_failure: int

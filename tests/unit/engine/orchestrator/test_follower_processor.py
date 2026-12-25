@@ -1904,7 +1904,7 @@ class TestSeatDeadError:
 
     def test_seat_dead_error_message_contains_resume_hint(self) -> None:
         err = _SeatDeadError(WORKER_ID, RUN_ID)
-        assert "elspeth resume" in str(err)
+        assert "the dry run of `elspeth resume` says whether the run can be taken over" in str(err)
         assert err.worker_id == WORKER_ID
         assert err.run_id == RUN_ID
 

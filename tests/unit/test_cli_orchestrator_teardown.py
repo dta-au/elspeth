@@ -16,19 +16,22 @@ from __future__ import annotations
 
 import ast
 import inspect
+import json
 import textwrap
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
-from typing import ClassVar
+from typing import Any, ClassVar
 from unittest.mock import patch
 
 import pytest
 from typer.testing import CliRunner
 
 import elspeth.contracts.errors as contract_errors
-from elspeth.cli import _close_orchestrator_resources, app
+from elspeth.cli import _close_orchestrator_resources, app, bootstrap_and_run
+from elspeth.core.landscape import LandscapeDB
+from tests.unit.cli.test_signed_export_fresh_preflight import _export_settings
 
 
 class _CloseRaises:
@@ -281,3 +284,44 @@ def test_cli_db_commands_use_failure_preserving_close_helper():
                 and node.func.value.id == "db"
             ):
                 pytest.fail(f"{command.__name__} uses bare db.close() instead of _close_landscape_db()")
+
+
+@pytest.mark.parametrize("entry", ["run", "dependency"])
+@pytest.mark.parametrize("store", ["payload", "audit-export"])
+def test_store_failure_closes_the_open_landscape(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, entry: str, store: str) -> None:
+    """Both stores are built after the Landscape opens, so their failure must still close it."""
+    monkeypatch.chdir(tmp_path)
+    settings = _export_settings(tmp_path, signed=False, exporter_version="landscape-exporter-auth-v2", compartment_id="test-compartment")
+    opened: list[LandscapeDB] = []
+    open_landscape = LandscapeDB.from_url
+
+    def record_open(*args: Any, **kwargs: Any) -> LandscapeDB:
+        db = open_landscape(*args, **kwargs)
+        opened.append(db)
+        return db
+
+    monkeypatch.setattr(LandscapeDB, "from_url", record_open)
+    if store == "payload":
+
+        def refuse_payload_store(db: LandscapeDB, _config: object) -> None:
+            assert db is opened[-1] and db.engine is not None
+            raise NotADirectoryError("payload root")
+
+        monkeypatch.setattr("elspeth.cli.open_run_store", refuse_payload_store)
+    else:
+        # A file where the content store needs a directory fails its real constructor.
+        (tmp_path / ".elspeth").mkdir()
+        (tmp_path / ".elspeth" / "audit-export-content-store").touch()
+
+    if entry == "run":
+        result = CliRunner().invoke(app, ["--no-dotenv", "run", "--settings", str(settings), "--execute", "--format", "json"])
+        assert result.exit_code != 0
+        assert json.loads(result.stderr.splitlines()[-1])["error_type"] == "NotADirectoryError"
+    else:
+        with pytest.raises(NotADirectoryError):
+            bootstrap_and_run(settings)
+
+    assert opened
+    for db in opened:
+        with pytest.raises(RuntimeError):
+            _ = db.engine

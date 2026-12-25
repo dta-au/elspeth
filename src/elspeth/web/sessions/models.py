@@ -45,6 +45,7 @@ from sqlalchemy.sql.compiler import SQLCompiler
 from sqlalchemy.sql.expression import false as sa_false
 from sqlalchemy.types import JSON
 
+from elspeth.core.index_use import fix_index_order
 from elspeth.core.schema_identity import create_schema_identity_table
 from elspeth.web.sessions.composer_operations import COMPOSER_OPERATION_REQUEST_JSON_MAX_LENGTH
 
@@ -4245,3 +4246,5 @@ composer_async_operations_table.append_constraint(
 composer_async_operations_table.append_constraint(
     CheckConstraint("status = 'queued' OR status = 'running' OR result_schema IS NOT NULL", name="ck_composer_operations_terminal_schema")
 )
+
+fix_index_order(metadata)

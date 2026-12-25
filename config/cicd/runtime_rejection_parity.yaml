@@ -1938,19 +1938,17 @@ sites:
     Probed: Stage 1 is_valid=True, Stage 2 (validate_pipeline_for_trained_operator) raises ValueError
     "YAML parse failed: ComposerError". Stage 1 bounds no options nesting depth. elspeth-2ed41f0a4a census
     2026-08-17.'
-- key: 38f688705859f499
+- key: df03266db0be88a1
   path: src/elspeth/core/config.py
   qualname: _expand_env_string.replacer
   exception: ValueError
-  message: Required environment variable '{}' is not set. Either set the variable or use ${{var_name}:-default}
-    syntax for optional values.
+  message: Required environment variable '{}' is not set. Export it or, without --managed, put it in a
+    .env in the folder you start from or in a file named with --env-file
   ordinal: 0
   disposition: structural
-  note: Carried from 3df12e6a684506f7 (_expand_env_vars._expand_string.replacer) after the 2026-08-31
-    closure hoist; guard re-verified on the hoisted tree. The raise lives in _expand_env_string, reached
-    only via _expand_env_value inside the _expand_env_vars pass (config.py:2491), which load_settings_from_config_dict
-    runs only under `if expand_env_vars:` (config.py:3502-3503). The web preflight passes expand_env_vars=False
-    at both load sites (web/execution/service.py), so this pass never executes on a composer-authored
+  note: The raise lives in _expand_env_string, reached only via _expand_env_value inside the _expand_env_vars
+    pass, which load_settings_from_config_dict runs only under `if expand_env_vars:`. Every web load site
+    (web/execution/) passes expand_env_vars=False, so this pass never executes on a composer-authored
     pipeline and no authored value can reach the raise.
 - key: 39ea951af8715cb6
   path: src/elspeth/core/config.py

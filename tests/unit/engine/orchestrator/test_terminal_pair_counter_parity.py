@@ -79,6 +79,7 @@ def _governed_field_pairs(actual: ExecutionCounters, expected: ExecutionCounters
         ("rows_expanded", actual.rows_expanded, expected.rows_expanded),
         ("rows_buffered", actual.rows_buffered, expected.rows_buffered),
         ("rows_diverted", actual.rows_diverted, expected.rows_diverted),
+        ("rows_sent_to_fallback", actual.rows_sent_to_fallback, expected.rows_sent_to_fallback),
     )
     covered = {name for name, _, _ in pairs}
     governed = set(_TABLE_GOVERNED_FIELDS)
@@ -288,12 +289,13 @@ class TestReconcileMatchesTable:
         )
 
         # Where a row its source rejected went changes nothing about that end; a discard brings its own failure.
+        # Every other row that a fallback took is in no count but that one.
         kept = pair == (TerminalOutcome.FAILURE, TerminalPath.QUARANTINED_AT_SOURCE)
         diversions = DiversionCounts(discard_mode=1, failsink_mode=2)
 
         reconcile_sink_write_diversions(counters, sink_name=_SINK, pending_outcome=pending, diversions=diversions)
 
-        expected = ExecutionCounters(rows_failed=2, rows_quarantined=3) if kept else ExecutionCounters()
+        expected = ExecutionCounters(rows_failed=2, rows_quarantined=3) if kept else ExecutionCounters(rows_sent_to_fallback=2)
         _assert_governed_fields_match(counters, expected, context=f"reconcile {pair!r}")
 
     @pytest.mark.parametrize(

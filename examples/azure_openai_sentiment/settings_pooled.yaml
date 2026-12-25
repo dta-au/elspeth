@@ -15,6 +15,7 @@ transforms:
   name: sentiment_enrichment
   input: source_out
   on_success: output
+  on_error: discard
   options:
     provider: azure
     deployment_name: ${AZURE_OPENAI_DEPLOYMENT}
@@ -34,6 +35,8 @@ transforms:
       '
     temperature: 0.0
     response_field: sentiment_analysis
+    required_input_fields:
+    - text
     schema:
       mode: observed
     pool_size: 3

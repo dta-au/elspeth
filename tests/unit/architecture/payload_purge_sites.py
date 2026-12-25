@@ -1724,8 +1724,8 @@ EXPECTED_SITES: dict[str, tuple[Site, ...]] = {
     "plugins/sinks/csv_sink.py": (
         # Opened for reading only: the output file whose text gets further columns in the staging file. Nothing is removed.
         ("_widened_records", "filesystem", "target.open(encoding=encoding, newline='')"),
-        ("CSVSink.validate_output_target", "filesystem", "open(self._path, encoding=self._encoding, newline='')"),
-        ("CSVSink.prepare_effect", "filesystem", "target.open(encoding=self._encoding, newline='')"),
+        # Opened for reading only: the header of the output file. Nothing is removed.
+        ("_header_in_file", "filesystem", "target.open(encoding=encoding, newline='')"),
     ),
     "plugins/sinks/json_sink.py": (
         ("JSONSink._scan_existing_jsonl", "filesystem", "open(self._path, encoding=self._encoding, newline='')"),

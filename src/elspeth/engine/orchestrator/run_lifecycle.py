@@ -985,6 +985,8 @@ class RunLifecycleCoordinator:
                 rows_succeeded=result.rows_succeeded,
                 rows_failed=result.rows_failed,
                 rows_quarantined=result.rows_quarantined,
+                rows_sent_to_fallback=result.rows_sent_to_fallback,
+                rows_split_or_combined=result.rows_split_or_combined,
                 duration_seconds=total_duration,
                 exit_code=exit_code,
                 rows_routed_success=result.rows_routed_success,

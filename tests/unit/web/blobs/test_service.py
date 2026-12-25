@@ -335,6 +335,10 @@ class TestSanitizeFilename:
         with pytest.raises(ValueError, match="Invalid filename"):
             sanitize_filename("")
 
+    def test_nul_raises(self) -> None:
+        with pytest.raises(ValueError, match="Invalid filename"):
+            sanitize_filename("report\0.csv")
+
     def test_long_filename_truncated(self) -> None:
         long_name = "a" * 300 + ".csv"
         result = sanitize_filename(long_name)

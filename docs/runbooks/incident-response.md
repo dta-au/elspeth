@@ -65,7 +65,7 @@ Investigate and resolve production pipeline issues.
 
 1. **If process crashed:**
    ```bash
-   # Resume from last checkpoint
+   # Process the rows that are not finished
    elspeth resume <RUN_ID> --execute
    ```
 

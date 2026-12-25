@@ -12,7 +12,7 @@ from collections.abc import Callable, Collection, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal, NotRequired, Protocol, TypedDict, cast, get_args
+from typing import TYPE_CHECKING, Any, Literal, NoReturn, NotRequired, Protocol, TypedDict, cast, get_args
 
 import click
 import typer
@@ -50,7 +50,7 @@ from elspeth.contracts.sink_effects import SinkEffectTargetUnavailableError
 from elspeth.contracts.transform_failures import TransformFailureSummary
 from elspeth.contracts.types import AggregationName
 from elspeth.contracts.url import SQLiteFilenameError, require_sqlite_filename
-from elspeth.core.checkpoint.recovery import NonResumableRunError
+from elspeth.core.checkpoint.recovery import NonResumableRunError, check_run_open_to_command_line_resume
 from elspeth.core.config import ElspethSettings, resolve_config
 from elspeth.core.dag import ExecutionGraph, GraphValidationError
 from elspeth.core.ids import generate_id
@@ -486,28 +486,23 @@ def version_callback(value: bool) -> None:
 
 
 def _load_dotenv(env_file: Path | None = None) -> bool:
-    """Load environment variables from .env file.
+    """Load environment variables from one .env file and name that file on stderr.
 
     Args:
-        env_file: Explicit path to .env file. If None, searches for .env
-                 in current directory and parent directories.
+        env_file: Explicit path to .env file. If None, the .env of the working
+                 directory. No other directory is searched.
 
     Returns:
-        True if .env was found and loaded, False otherwise.
+        True if the file exists and names a variable, False otherwise.
     """
-    from dotenv import find_dotenv, load_dotenv
+    from dotenv import load_dotenv
 
-    if env_file is not None:
-        return load_dotenv(env_file, override=False)
-
-    # Search upward from the working directory. A bare ``load_dotenv()``
-    # searches upward from the *calling file* -- this module -- so an editable
-    # checkout loaded the checkout's ``.env`` from any cwd and a wheel install
-    # ignored the operator's cwd ``.env`` (GitHub issue #353).
-    discovered = find_dotenv(usecwd=True)
-    if not discovered:
-        return False
-    return load_dotenv(discovered, override=False)  # Don't override existing env vars
+    # Always pass a path: without one, python-dotenv searches upward.
+    path = (Path.cwd() / ".env" if env_file is None else env_file).absolute()
+    loaded = load_dotenv(path, override=False)  # Don't override existing env vars
+    if loaded:
+        typer.echo(f"Environment loaded from {path}", err=True)
+    return loaded
 
 
 def _emit_schema_compatibility_error(
@@ -577,7 +572,7 @@ def main(
     no_dotenv: bool = typer.Option(
         False,
         "--no-dotenv",
-        help="Skip loading .env file.",
+        help="Load no .env file.",
     ),
     managed: bool = typer.Option(
         False,
@@ -587,7 +582,7 @@ def main(
     env_file: Path | None = typer.Option(
         None,
         "--env-file",
-        help="Path to .env file (skips automatic search).",
+        help="Load this file instead of the .env in the folder you start from.",
         exists=False,  # We handle existence check ourselves for better error message
     ),
     verbose: bool = typer.Option(
@@ -1158,11 +1153,18 @@ def _preflight_execution_sinks(
     return sinks, modes, admission
 
 
+def _outputs_without_resume(execution_sinks: Mapping[str, SinkProtocol]) -> str | None:
+    """Name the outputs that keep ``elspeth resume`` from continuing a run, or None when there is none."""
+    names = [f"'{name}' ({sink.name})" for name, sink in execution_sinks.items() if not sink.supports_resume]
+    if not names:
+        return None
+    return f"output {names[0]}" if len(names) == 1 else f"outputs {', '.join(names)}"
+
+
 def _warn_of_outputs_without_resume(execution_sinks: Mapping[str, SinkProtocol], output_format: Literal["console", "json"]) -> None:
     """Say before a run starts which outputs keep ``elspeth resume`` from continuing it."""
-    names = [f"'{name}' ({sink.name})" for name, sink in execution_sinks.items() if not sink.supports_resume]
-    if names:
-        outputs = f"output {names[0]}" if len(names) == 1 else f"outputs {', '.join(names)}"
+    outputs = _outputs_without_resume(execution_sinks)
+    if outputs is not None:
         message = f"elspeth resume cannot continue a run with {outputs}. If this run is interrupted, start it again."
         if output_format == "json":
             import structlog
@@ -1508,7 +1510,9 @@ def run(
         _emit_payload_error(e, output_format)
         raise typer.Exit(1) from None
     except GracefulShutdownError as e:
-        _emit_interrupted_from_url(config.landscape.url, passphrase, e, output_format)
+        _emit_interrupted_from_url(
+            config.landscape.url, passphrase, e, output_format, outputs_without_resume=_outputs_without_resume(execution_sinks)
+        )
         raise typer.Exit(3)  # noqa: B904 -- distinct exit code: 0=success, 1=error, 3=interrupted
     except RunWorkerEvictedError as e:
         _emit_worker_evicted_event(e, output_format)
@@ -2167,8 +2171,13 @@ def _emit_interrupted(
     output_format: Literal["console", "json"],
     *,
     command: Literal["Pipeline", "Resume"],
+    outputs_without_resume: str | None = None,
 ) -> None:
     """Report an interrupted run: the rows whose transform failed, and how many rows in work wait for a resume.
+
+    ``outputs_without_resume`` names the run's outputs that ``elspeth resume``
+    refuses. A resume was refused for them before it started, so only a new
+    run has any.
 
     Never raises: exit code 3 must survive a report that cannot be read, so
     the output says that instead.
@@ -2188,11 +2197,16 @@ def _emit_interrupted(
         rows_waiting = None
     _write_interrupted(exc, output_format, failures, command=command, rows_waiting=rows_waiting)
     if output_format == "console":
-        _emit_interrupted_resume_guidance(db, exc.run_id)
+        _emit_interrupted_resume_guidance(db, exc.run_id, rows_in_work=rows_waiting, outputs_without_resume=outputs_without_resume)
 
 
 def _emit_interrupted_from_url(
-    db_url: str, passphrase: str | None, exc: GracefulShutdownError, output_format: Literal["console", "json"]
+    db_url: str,
+    passphrase: str | None,
+    exc: GracefulShutdownError,
+    output_format: Literal["console", "json"],
+    *,
+    outputs_without_resume: str | None = None,
 ) -> None:
     """Report an interrupted ``run``, whose shutdown handler has no open audit database. Never raises."""
     from elspeth.core.landscape import LandscapeDB
@@ -2205,7 +2219,7 @@ def _emit_interrupted_from_url(
             typer.echo(f"Resumability check failed ({type(open_error).__name__}: {open_error}); probe with: elspeth resume {exc.run_id}")
         return
     try:
-        _emit_interrupted(db, exc, output_format, command="Pipeline")
+        _emit_interrupted(db, exc, output_format, command="Pipeline", outputs_without_resume=outputs_without_resume)
     finally:
         _close_landscape_db(db, pending_exc=None)
 
@@ -2218,7 +2232,11 @@ def _write_interrupted(
     command: Literal["Pipeline", "Resume"],
     rows_waiting: int | None = None,
 ) -> None:
-    """Write the report. ``rows_waiting`` is None when the count could not be read: its line is then left out."""
+    """Write the report. ``rows_waiting`` is None when the count could not be read: it is then left out.
+
+    The console's line for that count belongs to the resume guidance, which
+    knows whether the rows wait for a resume or the run cannot be resumed.
+    """
     unreadable = "The failure report could not be read from the audit database."
     if output_format == "json":
         import json
@@ -2243,8 +2261,6 @@ def _write_interrupted(
         )
         return
     typer.echo(f"\n{command} interrupted after {exc.rows_processed} rows.")
-    if rows_waiting is not None:
-        typer.echo(f"Rows in work, waiting for resume: {rows_waiting}")
     if isinstance(failures, Exception):
         typer.echo(f"\nRows not completed: cannot be listed — {unreadable}")
     else:
@@ -2575,22 +2591,10 @@ def validate(
     except (ValueError, contract_errors.OrchestrationInvariantError) as e:
         # Environment variable expansion errors (must be AFTER ValidationError!)
         error_msg = str(e)
-        if "environment variable" in error_msg.lower():
-            # Extract variable name from error message if possible
-            import re
-
-            match = re.search(r"'(\w+)'", error_msg)
-            var_name = match.group(1) if match else "VARIABLE"
-            _format_validation_error(
-                title="Missing Environment Variable",
-                message=error_msg,
-                hint=f'Set the variable: export {var_name}="your-value"\n         Or use optional syntax: ${{{var_name}:-default}}',
-            )
-        else:
-            _format_validation_error(
-                title="Configuration Error",
-                message=error_msg,
-            )
+        _format_validation_error(
+            title="Missing Environment Variable" if "environment variable" in error_msg.lower() else "Configuration Error",
+            message=error_msg,
+        )
         raise typer.Exit(1) from None
 
     # NOTE: _secret_resolutions captured but not used for validation
@@ -3282,6 +3286,7 @@ def purge(
 
     from elspeth.cli_helpers import resolve_audit_passphrase
     from elspeth.cli_purge import report_preview, report_purge, stop_after_disposition
+    from elspeth.contracts.payload_store import IntegrityError as PayloadFolderError
     from elspeth.core.landscape import LandscapeDB
     from elspeth.core.payload_store import FilesystemPayloadStore
     from elspeth.core.retention.purge import PurgeManager
@@ -3337,6 +3342,11 @@ def purge(
                     report_purge(binding.root_id, result)
                     if result.exit_code:
                         raise typer.Exit(result.exit_code)
+    except PayloadFolderError as exc:
+        raise click.ClickException(
+            f"Purge stopped: {exc}. Nothing at that place was removed. Each payload file must be one regular file without "
+            "a second link, in a folder that only the service user can write to. Repair it and run the command again."
+        ) from exc
     except PayloadLedgerError as exc:
         _emit_payload_error(exc, "text")
         raise typer.Exit(1) from exc
@@ -3603,16 +3613,16 @@ def _build_resume_graph(
     return graph
 
 
-def _emit_interrupted_resume_guidance(db: LandscapeDB, run_id: str) -> None:
-    """Suggest ``elspeth resume`` after an interrupt only when it can succeed.
+def _interrupted_resume_guidance(db: LandscapeDB, run_id: str, *, outputs_without_resume: str | None = None) -> tuple[bool, str]:
+    """Whether ``elspeth resume`` can succeed after an interrupt, and the line that says so.
 
     elspeth-1f5b83cd28 (observation elspeth-obs-d8958eb450): a graceful
     shutdown that lands mid-source records an incomplete source lifecycle,
     and both the advisory gate and ``resume()`` refuse such runs — an
     unconditional "Resume with: ... --execute" here is a false promise.
     Check run status and mode, canonical version, engine release, source
-    lifecycle, resume baseline and recorded work. Print the refusal reason
-    when a check rules out resuming the run.
+    lifecycle, resume baseline, recorded work and the outputs. Print the
+    refusal reason when a check rules out resuming the run.
     Graph-dependent checks (topology, contract integrity) stay with the
     resume pre-flight: they need the rebuilt validation graph, and
     evaluating them here could refuse falsely.
@@ -3634,30 +3644,43 @@ def _emit_interrupted_resume_guidance(db: LandscapeDB, run_id: str) -> None:
         gate = check_source_lifecycle_resumable(db, run_id)
         _status, check = check_run_status_resumable(db, run_id)
         if not check.can_resume:
-            typer.echo(f"This run cannot be resumed: {check.reason}")
-            return
+            return False, f"This run cannot be resumed: {check.reason}"
         version_check = check_run_canonical_version_resumable(db, run_id)
         if not version_check.can_resume:
-            typer.echo(f"This run cannot be resumed: {version_check.reason}")
-            return
+            return False, f"This run cannot be resumed: {version_check.reason}"
         engine_check = check_run_engine_version_resumable(db, run_id)
         if not engine_check.can_resume:
-            typer.echo(f"This run cannot be resumed: {engine_check.reason}")
-            return
+            return False, f"This run cannot be resumed: {engine_check.reason}"
         if not gate.check.can_resume:
-            typer.echo(f"This run cannot be resumed: {gate.check.reason}")
-            return
+            return False, f"This run cannot be resumed: {gate.check.reason}"
         if CheckpointManager(db).get_latest_checkpoint(run_id) is None:
-            typer.echo("This run cannot be resumed: no resume baseline exists (checkpointing was disabled). Start a fresh run.")
-            return
+            return False, "This run cannot be resumed: no resume baseline exists (checkpointing was disabled). Start a fresh run."
         work_check = check_recorded_work_resumable(run_id, gate.lifecycle_by_source)
         if not work_check.can_resume:
-            typer.echo(f"This run cannot be resumed: {work_check.reason}")
-            return
+            return False, f"This run cannot be resumed: {work_check.reason}"
+        if outputs_without_resume is not None:
+            return (
+                False,
+                f"This run cannot be resumed: elspeth resume cannot continue a run with {outputs_without_resume}. Start a fresh run.",
+            )
     except Exception as exc:  # guidance must not mask the interrupted exit (see docstring)
-        typer.echo(f"Resumability check failed ({type(exc).__name__}: {exc}); probe with: elspeth resume {run_id}")
-        return
-    typer.echo(f"Resume with: elspeth resume {run_id} --execute")
+        return False, f"Resumability check failed ({type(exc).__name__}: {exc}); probe with: elspeth resume {run_id}"
+    return True, f"Resume with: elspeth resume {run_id} --execute"
+
+
+def _emit_interrupted_resume_guidance(
+    db: LandscapeDB, run_id: str, *, rows_in_work: int | None = None, outputs_without_resume: str | None = None
+) -> None:
+    """Print the resume guidance, and above it how many rows were in work when a count is given.
+
+    The rows wait for a resume only when the run can be resumed; the line
+    does not promise one that the next line refuses.
+    """
+    can_resume, guidance = _interrupted_resume_guidance(db, run_id, outputs_without_resume=outputs_without_resume)
+    if rows_in_work is not None:
+        waiting = "Rows in work, waiting for resume" if can_resume else "Rows in work when the run stopped"
+        typer.echo(f"{waiting}: {rows_in_work}")
+    typer.echo(guidance)
 
 
 def _leaderless_abandon_hint(db: LandscapeDB, run_id: str) -> str | None:
@@ -3720,6 +3743,11 @@ def _emit_leaderless_run_guidance(db: LandscapeDB, run_id: str) -> None:
         if preflight.resume_check.can_resume:
             typer.echo(f"Take over the run with: elspeth resume {run_id} --execute")
             return
+        if preflight.admissible and preflight.resume_check.cause is ResumeRefusalCause.RUN_OWNED_BY_ADMITTING_SERVICE:
+            typer.echo("The web service that started this run continues it by itself; start the web server again if none runs.")
+            typer.echo(f"To take it over here, end it first with: elspeth abandon {run_id} --execute")
+            typer.echo(f"Then resume it with: elspeth resume {run_id} --execute")
+            return
         typer.echo(f"This run cannot be resumed: {preflight.resume_check.reason}")
         if preflight.admissible:
             typer.echo(f"Finalize the leaderless run with: elspeth abandon {run_id} --execute")
@@ -3757,6 +3785,17 @@ def _emit_output_unavailable(error: SinkEffectTargetUnavailableError, run_id: st
         typer.echo(json.dumps(event), err=True)
     else:
         typer.echo(f"Run {run_id}: {error}", err=True)
+
+
+def _refuse_unreadable_output(sink_name: str, plugin_name: str, error: Exception) -> NoReturn:
+    """End a resume whose appending output gave no answer; nothing was written and the run stays resumable."""
+    # The class name only: a driver's text can hold addresses or values.
+    typer.echo(
+        f"Error: Cannot resume with sink '{sink_name}' (plugin: {plugin_name}). "
+        f"Its existing output cannot be read ({type(error).__name__}). Restore access and resume the run.",
+        err=True,
+    )
+    raise typer.Exit(1) from None
 
 
 def _emit_write_lock_held(error: WriteLockHeldError, output_format: str) -> None:
@@ -4068,9 +4107,18 @@ def resume(
         # Check if run can be resumed (with topology validation)
         check = recovery_manager.can_resume(run_id, execution_graph)
 
+        if check.can_resume:
+            # The claim of the leader seat refuses a run that still belongs to
+            # the web service. The dry run has to say the same.
+            check = check_run_open_to_command_line_resume(db, run_id)
         if not check.can_resume:
             assert check.reason is not None and check.cause is not None
             raise NonResumableRunError(run_id, check.reason, cause=check.cause)
+
+        if not execute:
+            # --execute refused these sinks above. The dry run must not report
+            # a run as resumable that --execute refuses.
+            _configure_execution_sinks_for_resume(_execution_sinks_for_graph(settings_config, plugins.sinks))
 
         # Get resume point information
         resume_point = recovery_manager.get_resume_point(run_id, execution_graph)
@@ -4132,6 +4180,8 @@ def resume(
         binding = ready_binding(db, settings_config.payload_store)
         payload_store = FilesystemPayloadStore.open_existing(binding)
 
+        from sqlalchemy.exc import SQLAlchemyError
+
         # Validate an existing output target only where the sink will keep
         # its content: a sink the user configured to append. A write-mode
         # sink rebuilds its output from the run's effect chain and never
@@ -4154,12 +4204,17 @@ def resume(
                         effect_mode=execution_sink_modes[sink_name],
                         graph=execution_graph,
                     )
+                except OSError as e:
+                    _refuse_unreadable_output(sink_name, sink.name, e)
                 except (contract_errors.AuditIntegrityError, contract_errors.PluginContractViolation, NotImplementedError, ValueError) as e:
                     typer.echo(f"Error: Cannot resume with sink '{sink_name}' (plugin: {sink.name}). {e}", err=True)
                     raise typer.Exit(1) from None
 
             elif execution_sink_modes[sink_name] == "append":
-                validation = sink.validate_output_target()
+                try:
+                    validation = sink.validate_output_target()
+                except (OSError, SQLAlchemyError) as e:
+                    _refuse_unreadable_output(sink_name, sink.name, e)
             else:
                 resume_sinks[sink_name] = sink
                 continue
@@ -4299,6 +4354,8 @@ def resume(
                             "rows_processed": result.rows_processed,
                             "rows_succeeded": result.rows_succeeded,
                             "rows_failed": result.rows_failed,
+                            "rows_quarantined": result.rows_quarantined,
+                            "rows_sent_to_fallback": result.rows_sent_to_fallback,
                             "collector_groups_failed": result.collector_groups_failed,
                             "status": result.status.value,
                             "exit_code": resume_exit_code,
@@ -4313,6 +4370,8 @@ def resume(
             typer.echo(f"  Rows processed: {result.rows_processed}")
             typer.echo(f"  Rows succeeded: {result.rows_succeeded}")
             typer.echo(f"  Rows failed: {result.rows_failed}")
+            typer.echo(f"  Rows quarantined (part of the failed): {result.rows_quarantined}")
+            typer.echo(f"  Rows sent to a fallback output: {result.rows_sent_to_fallback}")
             typer.echo(f"  Collector groups failed: {result.collector_groups_failed}")
             typer.echo(f"  Status: {result.status.value}")
             _echo_incomplete_rows(failures)
@@ -4778,6 +4837,12 @@ def abandon(
             typer.echo(f"  Undecided tokens: {preflight.undecided_tokens}")
             if preflight.resume_check.can_resume:
                 typer.echo(f"  Resumable: yes — prefer `elspeth resume {run_id} --execute`; abandon keeps its tokens pending")
+            elif preflight.resume_check.cause is ResumeRefusalCause.RUN_OWNED_BY_ADMITTING_SERVICE:
+                typer.echo(
+                    "  Resumable: not while it is running — the web service that started this run continues it by itself; "
+                    "start the web server again if none runs."
+                )
+                typer.echo(f"  To take it over here, end it with --execute, then use `elspeth resume {run_id} --execute`.")
             else:
                 typer.echo(f"  Resumable: no — this run cannot be resumed: {preflight.resume_check.reason}")
             if not execute:

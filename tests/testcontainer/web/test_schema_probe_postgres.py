@@ -1800,6 +1800,9 @@ def test_concurrent_initializers_serialize_to_one_create_all(
         original_create_all(*args, **kwargs)
 
     monkeypatch.setattr(metadata, "create_all", held_create_all)
+    # This test proves the order of the two, not how fast the first one creates the tables.
+    # test_lock_timeout_maps_to_redacted_busy_error proves the limit. In PostgreSQL 0 means no limit.
+    monkeypatch.setattr(schema_probe_module, "_LOCK_TIMEOUT", "0")
     failures: list[BaseException] = []
 
     def worker() -> None:

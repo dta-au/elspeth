@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import errno
+import gc
 import multiprocessing
 import os
 import stat
@@ -18,6 +19,7 @@ from time import monotonic, sleep, time
 from typing import Any
 from unittest.mock import patch
 from uuid import UUID, uuid4
+from weakref import ref as weak
 
 import pytest
 from sqlalchemy import Table, event, false, select
@@ -895,6 +897,37 @@ class InlineCases:
         assert _attempts(ledger_db) == attempts
         entry = store._ledger.staging.find(seal.attempt_id)
         assert entry is not None and entry.registered and entry.pending is None
+
+    @pytest.mark.parametrize("committed", [True, False])
+    def test_an_attempt_keeps_no_ended_transaction(self, ledger_db: LandscapeDB, tmp_path: Path, committed: bool) -> None:
+        store, token = _leader(ledger_db, tmp_path)
+        ref = store.store(_DATA)
+        publication = _prepare(store, ref)
+        with nullcontext() if committed else pytest.raises(RuntimeError, match="roll back"), _leading(store, token) as conn:
+            publication.publish_on(conn)
+            entry = store._ledger.staging.find(_seal(store, ref).attempt_id)
+            assert entry is not None and entry.in_flight and entry.written_in(conn.get_transaction())
+            transaction = weak(conn.get_transaction())
+            if not committed:
+                raise RuntimeError("roll back")
+        del conn
+        gc.collect()
+        assert transaction() is None
+        # The end is still known, and only the claims say how the transaction ended.
+        assert entry.undecided and not entry.in_flight and not entry.written_in(None)
+        _publish(store, token, ref, "two")
+        _publish(store, token, ref, "three")
+        assert entry.registered
+
+    def test_a_closed_store_gives_back_its_engine(self, tmp_path: Path) -> None:
+        db = LandscapeDB.from_url(f"sqlite:///{tmp_path / 'closed.db'}")
+        store, token = _leader(db, tmp_path)
+        _publish(store, token, store.store(_DATA))
+        engine = weak(db.engine)
+        db.close()
+        del db, store, token
+        gc.collect()
+        assert engine() is None
 
     def test_rows_that_a_savepoint_rolled_back_are_inserted_again_in_the_same_transaction(
         self, ledger_db: LandscapeDB, tmp_path: Path

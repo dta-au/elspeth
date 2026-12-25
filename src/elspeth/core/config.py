@@ -2544,7 +2544,8 @@ def _expand_env_string(value: str) -> str:
         # No env var and no default - fail fast with clear error
         raise ValueError(
             f"Required environment variable '{var_name}' is not set. "
-            f"Either set the variable or use ${{{{var_name}}:-default}} syntax for optional values."
+            "Export it or, without --managed, put it in a .env in the folder you start from or in a file named with --env-file. "
+            f"For an optional value write ${{{var_name}:-default}}."
         )
 
     return _ENV_VAR_PATTERN.sub(replacer, value)

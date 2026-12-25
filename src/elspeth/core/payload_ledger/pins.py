@@ -15,7 +15,7 @@ from datetime import datetime, timedelta
 from itertools import batched, zip_longest
 from typing import Any
 
-from sqlalchemy import Connection, Row, Select, and_, func, or_, select, tuple_
+from sqlalchemy import Connection, Row, Select, and_, func, or_, select
 
 from elspeth.contracts.payload_admission import SealedAttempt
 from elspeth.contracts.payload_identity import (
@@ -35,6 +35,7 @@ from elspeth.contracts.payload_identity import (
     _check_members,
     _validate_id,
 )
+from elspeth.core.index_use import rows_in
 from elspeth.core.landscape.database_clock import read_landscape_decision_time
 from elspeth.core.landscape.schema import PayloadAttemptState, PayloadClaimState, PayloadDigestState, PayloadHolderState
 from elspeth.core.landscape.schema import payload_acquisitions_table as acquisitions
@@ -349,7 +350,7 @@ def _check_protection(conn: Connection, binding: PayloadBinding, holder: HolderK
     )
     for page in batched(members, _PAGE, strict=False):
         expected = [(m.sha256, m.incarnation, m.attempt_id) for m in page]
-        observed = [tuple(row) for row in conn.execute(current.where(tuple_(c.sha256, c.incarnation, c.attempt_id).in_(expected)))]
+        observed = [tuple(row) for row in conn.execute(current.where(rows_in((c.sha256, c.incarnation, c.attempt_id), expected)))]
         if observed != expected:
             raise PayloadPinError("Incomplete live publication for pin")
         require_unfrozen_on(conn, binding, ((member.sha256, member.incarnation) for member in page))

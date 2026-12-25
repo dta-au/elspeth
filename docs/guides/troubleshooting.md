@@ -44,7 +44,8 @@ export ELSPETH_FINGERPRINT_KEY="$(openssl rand -hex 32)"
 ```
 
 Persist the generated value in your approved secret store. For local
-development, an untracked `.env` can reference the locally generated value:
+development, an untracked `.env` in the folder you start from can hold the
+locally generated value:
 ```bash
 ELSPETH_FINGERPRINT_KEY=fake_replace_with_generated_value_for_docs_only
 ```
@@ -98,7 +99,7 @@ docker run --rm \
 
 **Solution:**
 
-1. Check your `.env` file has the correct API key:
+1. Check that the `.env` file in the folder you start from has the correct API key:
    ```bash
    OPENROUTER_API_KEY=fake_openrouter_key_for_docs_only
    AZURE_OPENAI_API_KEY=fake_azure_openai_key_for_docs_only
@@ -109,12 +110,15 @@ docker run --rm \
 
 2. Verify the key is valid and not expired
 
-3. Ensure `.env` is in the current directory or a parent directory
+3. Check which file was loaded. The command prints its path to stderr:
+   ```text
+   Environment loaded from /path/to/.env
+   ```
 
-4. Debug environment loading:
+4. Without that line nothing was loaded. Start from the folder that holds the
+   `.env`, or name the file:
    ```bash
-   # Check if .env is being loaded
-   elspeth run -s settings.yaml --execute --verbose
+   elspeth --env-file /path/to/.env run -s settings.yaml --execute
    ```
 
 5. For Azure services, verify your resource endpoint is correct:

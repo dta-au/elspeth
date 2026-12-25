@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from datetime import datetime
 
-from sqlalchemy import ColumnElement, Connection, and_, select, tuple_
+from sqlalchemy import ColumnElement, Connection, and_, select
 
 from elspeth.contracts.enums import RunMode
 from elspeth.contracts.payload_identity import (
@@ -22,6 +22,7 @@ from elspeth.contracts.payload_identity import (
     PinMember,
     UsePin,
 )
+from elspeth.core.index_use import rows_in
 from elspeth.core.landscape.schema import payload_acquisitions_table as acquisitions
 from elspeth.core.landscape.schema import payload_associations_table as fields
 from elspeth.core.landscape.schema import payload_holders_table as holders
@@ -58,7 +59,7 @@ def source_roles_on(conn: Connection, pin: UsePin, page: tuple[PinMember, ...]) 
             _owner(pin.namespace, pin.holder),
             o.retirement_id.is_(None),
             f.retirement_id.is_(None),
-            tuple_(f.sha256, f.incarnation).in_(sorted(expected)),
+            rows_in((f.sha256, f.incarnation), sorted(expected)),
         )
     )
     roles: dict[tuple[str, str], PayloadAssociation] = {}
@@ -86,7 +87,7 @@ def _require_source_roles(
         .join(publications, p.publication_id == f.publication_id)
         .where(
             _owner(namespace, holder),
-            tuple_(f.sha256, f.field_name, f.incarnation).in_(sorted(expected)),
+            rows_in((f.sha256, f.field_name, f.incarnation), sorted(expected)),
             p.published_at <= issued_at,
         )
     )
@@ -155,7 +156,7 @@ def inherited_members_on(
             p.operation_id == operation_id,
             p.owner_table == "runs",
             p.owner_key == target.holder_id,
-            tuple_(f.sha256, f.field_name).in_(sorted(roles)),
+            rows_in((f.sha256, f.field_name), sorted(roles)),
             f.retirement_id.is_(None),
             a.supplied.is_(False),
             pin.pin_id == pin_id,

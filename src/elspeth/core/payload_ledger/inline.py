@@ -38,7 +38,7 @@ from threading import Lock, RLock
 from time import monotonic, sleep, time
 from typing import TYPE_CHECKING, Any, TypedDict
 from uuid import uuid4
-from weakref import WeakKeyDictionary
+from weakref import ReferenceType, WeakKeyDictionary, ref
 
 from sqlalchemy import BindParameter, Connection, DateTime, Executable, Row, bindparam, func, literal, null, select
 from sqlalchemy.engine import Engine, RootTransaction
@@ -138,25 +138,34 @@ class _Member:
 
 @dataclass(slots=True, eq=False)
 class Staged:
-    """One staged attempt. ``pending`` names the transaction that last inserted its rows."""
+    """One staged attempt. ``pending`` names the transaction that last inserted its rows.
+
+    The reference is weak: a transaction leads to its connection and engine, and ``_MAPS`` lives as long as that
+    engine. Its connection holds an open transaction, so one that is gone has ended.
+    """
 
     sealed: SealedAttempt
     members: tuple[_Member, ...]
     registered: bool = False
-    pending: RootTransaction | None = None
+    pending: ReferenceType[RootTransaction] | None = None
+
+    @property
+    def _open(self) -> RootTransaction | None:
+        transaction = None if self.pending is None else self.pending()
+        return transaction if transaction is not None and transaction.is_active else None
 
     def written_in(self, transaction: RootTransaction | None) -> bool:
-        return self.pending is not None and self.pending is transaction and self.pending.is_active
+        return transaction is not None and self._open is transaction
 
     @property
     def in_flight(self) -> bool:
         """Its rows were inserted in a transaction that has not ended."""
-        return not self.registered and self.pending is not None and self.pending.is_active
+        return not self.registered and self._open is not None
 
     @property
     def undecided(self) -> bool:
         """Its rows were inserted in a transaction that has ended. Only the claims say how."""
-        return not self.registered and self.pending is not None and not self.pending.is_active
+        return not self.registered and self.pending is not None and self._open is None
 
 
 _CAPACITY = 4096
@@ -1683,5 +1692,6 @@ def _register_on(
     ).all()
     if len(protected) != len(placed):
         raise PayloadAttemptError("Payload claim insert did not preserve exact coverage")
+    transaction = conn.get_transaction()
     for entry in entries:
-        entry.pending = conn.get_transaction()
+        entry.pending = None if transaction is None else ref(transaction)

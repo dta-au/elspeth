@@ -1021,14 +1021,13 @@ class VerifiedExecutorExit:
     epoch: PurgeEpoch
     verifier_id: str
     receipt_id: str
-    machine_id: InitVar[str]
     boot_id: InitVar[str]
     pid_namespace: InitVar[int]
     pid: InitVar[int]
     start_ticks: InitVar[int]
     nonce: InitVar[str]
 
-    def __post_init__(self, machine_id: str, boot_id: str, pid_namespace: int, pid: int, start_ticks: int, nonce: str) -> None:
+    def __post_init__(self, boot_id: str, pid_namespace: int, pid: int, start_ticks: int, nonce: str) -> None:
         from elspeth.core.payload_ledger.effects import local_executor_id
 
         if not isinstance(self.epoch, PurgeEpoch) or self.epoch.storage != "local":
@@ -1036,7 +1035,6 @@ class VerifiedExecutorExit:
         _identifier(self.verifier_id, 128)
         _identifier(self.receipt_id)
         identity = local_executor_id(
-            machine_id=machine_id,
             boot_id=boot_id,
             pid_namespace=pid_namespace,
             pid=pid,

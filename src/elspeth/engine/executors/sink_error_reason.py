@@ -8,7 +8,7 @@ from elspeth.contracts.enums import TerminalOutcome, TerminalPath
 from elspeth.contracts.errors import SinkEffectCapabilityError
 from elspeth.contracts.hashing import stable_hash
 from elspeth.contracts.scheduler import TokenWorkStatus
-from elspeth.contracts.secret_scrub import REDACTED_SECRET_TEXT, scrub_text_for_audit
+from elspeth.contracts.secret_scrub import scrub_text_for_audit
 from elspeth.contracts.sink_effects import SinkEffectErrorReason
 from elspeth.core.landscape.errors import LandscapeRecordError
 from elspeth.core.landscape.factory import RecorderFactory
@@ -49,9 +49,12 @@ def resolve_sink_error_reason(
     message = item.pending_error_message
     if message is None or not message.strip() or compute_error_hash(message) != error_hash:
         raise LandscapeRecordError("Readable CSV error retention handoff lacks its exact recorded cause")
-    if scrub_text_for_audit(message) != message or REDACTED_SECRET_TEXT in message or "credential_scrub_failure" in message:
-        raise SinkEffectCapabilityError("Readable CSV error retention cause is unavailable under credential redaction")
-    text = message if len(message) <= 2048 else message[:2036] + " [truncated]"
+    # The row's own text never refuses the write. Text the audit scrub hides is
+    # shown as its fixed marker, and the witness below still binds the recorded
+    # message. A cut can leave an address the scrub hides, so check it again.
+    text = scrub_text_for_audit(message)
+    if len(text) > 2048:
+        text = scrub_text_for_audit(text[:2036] + " [truncated]")
     witness_hash = stable_hash(
         {
             "schema": "sink-error-handoff-v1",

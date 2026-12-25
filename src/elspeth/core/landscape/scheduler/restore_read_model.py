@@ -53,6 +53,7 @@ from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.identity import LineageFrame, innermost_own_frame, pop_fork_frame
 from elspeth.contracts.scheduler import GROUP_FAILED_REASON, CollectorGroupAwaitingVerdict, TokenWorkItem, TokenWorkStatus
 from elspeth.core.canonical import stable_hash
+from elspeth.core.index_use import checked_only
 from elspeth.core.landscape._database_ops import DatabaseOps
 from elspeth.core.landscape.batch_lineage import batch_retry_lineage_ids, recorded_failure_verdict_condition
 from elspeth.core.landscape.bind_budget import bind_budget_chunks
@@ -409,7 +410,7 @@ class BarrierRestoreReadModel:
             chunk = list(token_ids[i : i + _TOKEN_ID_CHUNK_SIZE])
             query = (
                 select(node_states_table.c.token_id, func.max(node_states_table.c.attempt).label("max_attempt"))
-                .where(node_states_table.c.run_id == run_id)
+                .where(checked_only(node_states_table.c.run_id == run_id))
                 .where(node_states_table.c.token_id.in_(chunk))
                 .group_by(node_states_table.c.token_id)
             )
@@ -450,7 +451,7 @@ class BarrierRestoreReadModel:
             chunk = list(token_ids[i : i + _TOKEN_ID_CHUNK_SIZE])
             query = (
                 select(node_states_table.c.token_id, func.max(node_states_table.c.attempt).label("max_attempt"))
-                .where(node_states_table.c.run_id == run_id)
+                .where(checked_only(node_states_table.c.run_id == run_id))
                 .where(node_states_table.c.node_id == node_id)
                 .where(node_states_table.c.token_id.in_(chunk))
                 .group_by(node_states_table.c.token_id)
@@ -481,7 +482,7 @@ class BarrierRestoreReadModel:
             chunk = list(token_ids[i : i + _TOKEN_ID_CHUNK_SIZE])
             query = (
                 select(node_states_table.c.token_id, node_states_table.c.state_id)
-                .where(node_states_table.c.run_id == run_id)
+                .where(checked_only(node_states_table.c.run_id == run_id))
                 .where(node_states_table.c.node_id.in_(list(node_ids)))
                 .where(node_states_table.c.token_id.in_(chunk))
                 .where(node_states_table.c.status == NodeStateStatus.OPEN.value)
@@ -531,7 +532,7 @@ class BarrierRestoreReadModel:
                 for chunk in bind_budget_chunks(token_ids, binds_per_item=2):
                     rows = snapshot.select_all(
                         select(node_states_table.c.token_id)
-                        .where(node_states_table.c.run_id == run_id)
+                        .where(checked_only(node_states_table.c.run_id == run_id))
                         .where(node_states_table.c.node_id.in_(node_ids))
                         .where(node_states_table.c.token_id.in_(chunk))
                         .distinct()
@@ -620,7 +621,7 @@ class BarrierRestoreReadModel:
             chunk = list(token_ids[i : i + _TOKEN_ID_CHUNK_SIZE])
             query = (
                 select(node_states_table.c.token_id, node_states_table.c.node_id, node_states_table.c.error_json)
-                .where(node_states_table.c.run_id == run_id)
+                .where(checked_only(node_states_table.c.run_id == run_id))
                 .where(node_states_table.c.node_id.in_(list(node_ids)))
                 .where(node_states_table.c.token_id.in_(chunk))
                 .where(node_states_table.c.status == NodeStateStatus.FAILED.value)
@@ -912,7 +913,12 @@ class BarrierRestoreReadModel:
         query = (
             select(states.c.node_id)
             .join_from(carriers, states, _carrier_states(carriers))
-            .where(states.c.completed_at.is_not(None), states.c.node_id.in_(tuple(collector_nodes_by_opener.values())), ~child_flush)
+            .where(
+                states.c.completed_at.is_not(None),
+                # A whole run completes at a few collectors. The carriers are the narrow side.
+                checked_only(states.c.node_id.in_(tuple(collector_nodes_by_opener.values()))),
+                ~child_flush,
+            )
             .distinct()
         )
         return frozenset(str(row.node_id) for row in self._ops.execute_fetchall(query))
@@ -1055,7 +1061,7 @@ class BarrierRestoreReadModel:
                 group_records_table.join(
                     node_states_table,
                     and_(
-                        node_states_table.c.run_id == group_records_table.c.run_id,
+                        checked_only(node_states_table.c.run_id == group_records_table.c.run_id),
                         node_states_table.c.token_id == group_records_table.c.opener_token_id,
                     ),
                 )
@@ -1532,7 +1538,9 @@ class BarrierRestoreReadModel:
         node = case({name: node_id for node_id, name in collector_by_node.items()}, value=closer)
         opener = (
             select(func.min(states.node_id))
-            .where(states.run_id == run_id, states.token_id == records.opener_token_id, states.node_id.in_(scope_opener_nodes))
+            .where(
+                checked_only(states.run_id == run_id), states.token_id == records.opener_token_id, states.node_id.in_(scope_opener_nodes)
+            )
             .having(func.count(states.node_id.distinct()) == 1)
             .correlate(group_records_table)
             .scalar_subquery()
@@ -1792,7 +1800,7 @@ class BarrierRestoreReadModel:
         rows = self._ops.execute_fetchall_many(
             [
                 select(states.token_id, states.error_json).where(
-                    states.run_id == run_id,
+                    checked_only(states.run_id == run_id),
                     states.node_id == node_id,
                     states.status == NodeStateStatus.FAILED.value,
                     states.token_id.in_(chunk),
@@ -2566,8 +2574,8 @@ class BarrierRestoreReadModel:
                     transform_errors_table.c.error_details_json,
                     transform_errors_table.c.destination,
                 )
-                .where(transform_errors_table.c.run_id == run_id)
-                .where(transform_errors_table.c.transform_id == aggregation_node_id)
+                .where(checked_only(transform_errors_table.c.run_id == run_id))
+                .where(checked_only(transform_errors_table.c.transform_id == aggregation_node_id))
                 # A batch has no row cap: select its members with a subquery
                 # over the recorded membership instead of binding each id.
                 .where(
@@ -2651,7 +2659,7 @@ class BarrierRestoreReadModel:
             chunk = list(token_ids[i : i + _TOKEN_ID_CHUNK_SIZE])
             query = (
                 select(node_states_table.c.token_id)
-                .where(node_states_table.c.run_id == run_id)
+                .where(checked_only(node_states_table.c.run_id == run_id))
                 .where(node_states_table.c.node_id.in_(list(node_ids)))
                 .where(node_states_table.c.token_id.in_(chunk))
                 .where(node_states_table.c.completed_at.isnot(None))

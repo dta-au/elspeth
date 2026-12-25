@@ -1213,7 +1213,9 @@ nothing proves nothing: its failed write counts as possibly applied.
 
 A verdict needs an answer. When the target could not be asked (no connection, a
 timeout, no access, a busy or locked target), reconciliation raises
-`SinkEffectTargetUnavailableError` with the plugin name and the cause. The
+`SinkEffectTargetUnavailableError` with the plugin name and the cause. When the
+target was reached but answered with an error that says nothing about the write
+(no such table, no right to read), it adds `answer`. The
 coordinator records the attempt as `response-lost`, the run ends resumable, and
 the next resume asks again. `UNKNOWN` is for an answer that contradicts the plan;
 it is kept.

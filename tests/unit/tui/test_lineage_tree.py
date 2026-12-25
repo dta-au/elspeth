@@ -50,6 +50,8 @@ class _TokenLike:
 @dataclass(frozen=True, slots=True)
 class _NodeStateLike:
     node_id: str
+    step_index: int
+    claim_first_attempt: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -553,7 +555,7 @@ class TestLineageTreeWidget:
             _LineageResultLike,
             _LineageResultLikeStub(
                 token=_TokenLike(token_id="token-child", row_id="row-child"),
-                node_states=(_NodeStateLike(node_id="src"), _NodeStateLike(node_id="merge")),
+                node_states=(_NodeStateLike("src", 0), _NodeStateLike("merge", 1)),
                 parent_tokens=(
                     _TokenLike(token_id="token-parent-a", row_id="row-a"),
                     _TokenLike(token_id="token-parent-b", row_id="row-b"),
@@ -561,12 +563,98 @@ class TestLineageTreeWidget:
             ),
         )
 
-        token_info = ExplainScreen()._token_display_info(lineage_result, {}, {})
+        token_info = ExplainScreen()._token_display_info(lineage_result, {}, {}, {"src": NodeType.SOURCE, "merge": NodeType.COALESCE})
 
         assert token_info["parent_tokens"] == [
             {"token_id": "token-parent-a", "row_id": "row-a"},
             {"token_id": "token-parent-b", "row_id": "row-b"},
         ]
+
+    def test_explain_screen_places_a_token_once_at_a_node_it_was_processed_at_twice(self) -> None:
+        """Every attempt is a state of its own; the path through the graph names a node once.
+
+        The tree shows a token under the graph path that equals its own, so a
+        path with a node twice matched no place and hid the token.
+        """
+        from elspeth.tui.lineage_view import build_lineage_view_model
+        from elspeth.tui.screens.explain_screen import ExplainScreen, _LineageResultLike
+
+        lineage_result = cast(
+            _LineageResultLike,
+            _LineageResultLikeStub(
+                token=_TokenLike(token_id="token-again", row_id="row-again"),
+                node_states=(
+                    _NodeStateLike("src", 0),
+                    _NodeStateLike("step", 1),
+                    _NodeStateLike("step", 1),
+                    _NodeStateLike("out", 2),
+                ),
+            ),
+        )
+
+        token_info = ExplainScreen()._token_display_info(
+            lineage_result, {}, {}, {"src": NodeType.SOURCE, "step": NodeType.TRANSFORM, "out": NodeType.SINK}
+        )
+
+        assert token_info["path"] == ["src", "step", "out"]
+        view = build_lineage_view_model(
+            run_id="run-1",
+            nodes=[
+                _node("src", "csv", NodeType.SOURCE, sequence=0),
+                _node("step", "passthrough", NodeType.TRANSFORM, sequence=1),
+                _node("out", "json_sink", NodeType.SINK, sequence=2),
+            ],
+            edges=[_edge("edge-step", "src", "step", "continue"), _edge("edge-out", "step", "out", "continue")],
+            tokens=[token_info],
+        )
+        assert [item.selection["token_id"] for item in view.items if item.selection["kind"] == "token"] == ["token-again"]
+
+
+_KINDS = {
+    "src": NodeType.SOURCE,
+    "gate": NodeType.GATE,
+    "left": NodeType.TRANSFORM,
+    "right": NodeType.TRANSFORM,
+    "batch": NodeType.AGGREGATION,
+    "after": NodeType.TRANSFORM,
+    "out": NodeType.SINK,
+}
+
+
+@pytest.mark.parametrize(
+    ("states", "path"),
+    [
+        pytest.param(
+            [("src", 0, 0), ("gate", 1, 0), ("left", 2, 0), ("gate", 1, 1), ("right", 3, 1), ("out", 4, 0)],
+            ["src", "gate", "right", "out"],
+            id="another-route",
+        ),
+        pytest.param([("src", 0, 0), ("left", 1, 0), ("right", 2, 0), ("left", 1, 1)], ["src", "left"], id="ended-earlier"),
+        pytest.param(
+            [("src", 0, 0), ("left", 1, 0), ("right", 2, 0), ("right", 2, 1), ("out", 3, 0)],
+            ["src", "left", "right", "out"],
+            id="taken-up-behind-finished-steps",
+        ),
+        pytest.param(
+            [("src", 0, 0), ("left", 1, 0), ("left", 1, 1), ("batch", 2, 0), ("after", 3, 0), ("out", 4, 0)],
+            ["src", "left", "batch", "after", "out"],
+            id="work-behind-a-batch-counts-anew",
+        ),
+    ],
+)
+def test_the_path_of_a_row_that_was_taken_up_again_leaves_out_what_the_lost_attempt_did(
+    states: list[tuple[str, int, int]], path: list[str]
+) -> None:
+    """Each state is (node, step, the first attempt of its claim), in the order in which they were recorded."""
+    from elspeth.tui.screens.explain_screen import ExplainScreen, _LineageResultLike
+
+    lineage_result = _LineageResultLikeStub(
+        token=_TokenLike(token_id="token", row_id="row"), node_states=tuple(_NodeStateLike(*state) for state in states)
+    )
+
+    token_info = ExplainScreen()._token_display_info(cast(_LineageResultLike, lineage_result), {}, {}, _KINDS)
+
+    assert token_info["path"] == path
 
 
 class TestTreeNodeImmutability:

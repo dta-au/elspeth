@@ -351,6 +351,7 @@ class SourceIterationDriver:
                     rows_succeeded=counters.rows_succeeded,
                     rows_failed=counters.rows_failed,
                     rows_quarantined=counters.rows_quarantined,
+                    rows_sent_to_fallback=counters.rows_sent_to_fallback,
                     rows_routed_success=counters.rows_routed_success,
                     rows_routed_failure=counters.rows_routed_failure,
                     elapsed_seconds=elapsed,

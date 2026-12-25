@@ -141,7 +141,7 @@ Its two optional reason modes are mutually exclusive: `include_error_reason`
 requires a readable durable source/transform failure; `include_disposition_reason`
 also accepts a unique completed Boolean gate route to that sink without
 reclassifying a successful gate decision as an error. Missing, ambiguous or
-redacted disposition evidence and linked sink diversions stop preparation.
+unproven disposition evidence and linked sink diversions stop preparation.
 Inspect current CSV assistance for the full supported contract; a fallback
 route alone does not disprove required-row retention.
 

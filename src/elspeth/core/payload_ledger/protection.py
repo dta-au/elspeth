@@ -8,9 +8,10 @@ from enum import StrEnum
 from itertools import batched
 from typing import Any
 
-from sqlalchemy import ColumnElement, Connection, Select, String, and_, column, literal, or_, select, tuple_, values
+from sqlalchemy import ColumnElement, Connection, Select, String, and_, column, literal, or_, select, values
 
 from elspeth.contracts.payload_identity import HolderKey, PayloadBinding, PayloadLedgerError
+from elspeth.core.index_use import rows_in
 from elspeth.core.landscape.schema import (
     FROZEN_MEMBER_STATES,
     PayloadAttemptState,
@@ -718,7 +719,7 @@ def require_unfrozen_on(conn: Connection, binding: PayloadBinding, versions: Ite
         blocked = select(m.work_id).where(
             m.namespace == binding.namespace,
             m.state.in_(frozen),
-            tuple_(m.sha256, m.incarnation).in_(page),
+            rows_in((m.sha256, m.incarnation), page),
         )
         issued = select(p.issuance_id).where(
             p.namespace == binding.namespace,

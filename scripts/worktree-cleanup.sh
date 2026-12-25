@@ -13,7 +13,8 @@
 #        MAIN       the main checkout                         never touched
 #        MISSING    registered but the directory is gone       -> prune
 #        LOCKED     `git worktree lock` is set                 keep
-#        IN-USE     a live process has its cwd inside it       keep
+#        IN-USE     a live process works inside it or names    keep
+#                   it (cwd, command line or PYTHONPATH)
 #        DIRTY      uncommitted or untracked files             keep (never discard work)
 #        UNKNOWN    `git status` itself failed there           keep (cannot prove clean)
 #        PROTECTED  its branch is main, master, release/* or   keep, always: no flag
@@ -23,7 +24,8 @@
 #        FRESH      unlisted branch on the first-parent chain   keep (0 ahead)
 #        SUPERSEDED branch lacks a merge landing and is listed   -> remove
 #                   --superseded file: a recorded human verdict
-#                   that integration does the same or better
+#                   that integration does the same or better; a
+#                   detached worktree is listed by its full HEAD
 #        IGNORED    clean and landed, but holds gitignored     keep unless
 #                   content beyond caches (.claude/lanes/,     --discard-ignored
 #                   .elspeth/, data/, a non-empty .env ...)
@@ -76,7 +78,11 @@
 #     (one `branch<TAB>verified-by<TAB>evidence` line per branch). The tool echoes
 #     the verdict when removing a clean worktree or deleting its branch. Every
 #     other protection still applies first, including ignored content.
-#     A detached worktree is eligible when its HEAD is an ancestor of --base.
+#     A detached worktree is eligible when its HEAD is an ancestor of --base, or
+#     when a verdict line names its full HEAD in place of a branch. A verdict for a
+#     commit that is no detached worktree's HEAD refuses, and a HEAD that moved
+#     after classification is skipped. No ref keeps such a commit after the
+#     removal, so the action line prints it.
 #     A landed branch with no worktree appears as LANDED-REF unless it is
 #     protected or listed in --superseded. Delete it only by naming it with
 #     --branch and passing --delete-branches and --execute.
@@ -91,8 +97,13 @@
 #     deleted, landed, listed or not, and a worktree that has one checked out is
 #     never removed: it classifies PROTECTED ahead of the landed and ignored
 #     tests, so neither --discard-ignored nor --branch can make it REMOVABLE.
-#   - IN-USE is decided from /proc/<pid>/cwd, never from a pgrep pattern:
-#     every session invokes the same .venv python, so a pattern matches siblings.
+#   - IN-USE is decided from what each process says of itself in /proc/<pid>, its
+#     cwd, its command line and its PYTHONPATH, never from a pgrep pattern: every
+#     session invokes the same .venv python, so a pattern matches siblings. A test
+#     run often works from another directory and names the tree only as an argument
+#     or on PYTHONPATH. This script and its callers name the tree in --path, so for
+#     them only the cwd counts. A tree that a waiting script names only in its own
+#     text cannot be seen: hold it with `git worktree lock`.
 #   - --delete-branches acts on the branch of a selected REMOVABLE or SUPERSEDED
 #     worktree, and on branch-only LANDED-REF and --superseded entries named by
 #     --branch.
@@ -130,8 +141,10 @@
 #                        exists, else the branch the MAIN checkout has checked out;
 #                        required if that is detached)
 #   --superseded FILE    verdict file, one `branch<TAB>verified-by<TAB>evidence`
-#                        line per branch (# comments and blank lines allowed); a
-#                        malformed line, an unknown or protected branch refuses
+#                        line per branch (# comments and blank lines allowed); the
+#                        full HEAD commit in place of the branch names a detached
+#                        worktree. A malformed line, an unknown or protected branch,
+#                        or a commit that no detached worktree is at refuses
 #   --path GLOB          only consider worktrees whose absolute path matches GLOB
 #                        (GLOB must start with / or *; a relative one is refused)
 #   --branch NAME        select worktrees on branch NAME or a LANDED-REF or
@@ -287,9 +300,10 @@ done
 
 # ---------------------------------------------------------------------------
 # Superseded verdicts: strict input. Every line is branch<TAB>verified-by<TAB>
-# evidence; anything else refuses before a single worktree is classified.
+# evidence, or a detached worktree's full HEAD in place of the branch; anything
+# else refuses before a single worktree is acted on.
 # ---------------------------------------------------------------------------
-declare -A SUPERSEDED=()
+declare -A SUPERSEDED=() SUPERSEDED_HEAD=()
 if [ -n "$SUPERSEDED_FILE" ]; then
     [ -f "$SUPERSEDED_FILE" ] || { echo "--superseded $SUPERSEDED_FILE: no such file" >&2; exit 2; }
     lineno=0
@@ -299,6 +313,11 @@ if [ -n "$SUPERSEDED_FILE" ]; then
         IFS=$'\t' read -r sb sv se sx <<<"$line"
         if [ -z "$sb" ] || [ -z "$sv" ] || [ -z "$se" ] || [ -n "$sx" ]; then
             echo "--superseded $SUPERSEDED_FILE:$lineno: need exactly branch<TAB>verified-by<TAB>evidence" >&2; exit 2
+        fi
+        if [[ "$sb" =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ ]]; then
+            [ -z "${SUPERSEDED_HEAD[$sb]:-}" ] || { echo "--superseded $SUPERSEDED_FILE:$lineno: $sb listed twice" >&2; exit 2; }
+            SUPERSEDED_HEAD["$sb"]="verified-by $sv; evidence $se; HEAD was $sb"
+            continue
         fi
         if is_protected "$sb"; then
             echo "--superseded $SUPERSEDED_FILE:$lineno: $sb is a protected branch and is never deleted" >&2; exit 2
@@ -330,16 +349,40 @@ landed() {
 AHEAD_SHA="${PUSHED_SHA:-$BASE_SHA}"
 
 # ---------------------------------------------------------------------------
-# Snapshot the cwd of every live process ONCE. A worktree is IN-USE when some
-# process's cwd is the worktree or lies beneath it. readlink fails on processes
-# we cannot inspect; those are simply not counted.
+# Snapshot the paths of every live process ONCE. A worktree is IN-USE when some
+# process's cwd, command line or PYTHONPATH names the worktree or a path beneath
+# it. Processes we cannot inspect are simply not counted.
 # ---------------------------------------------------------------------------
-CWDS="$(for d in /proc/[0-9]*; do readlink "$d/cwd" 2>/dev/null || true; done | sort -u)"
+# An argument can hold a path beside other text (--opt=PATH, a sh -c command).
+PATH_BREAKS=$'[][:space:]:=;&|()<>,"\'`[]'
+snapshot_paths() {
+    # The process list comes first: a child forked below shows our own command line.
+    local -a procs=(/proc/[0-9]*) words=()
+    local -A own=()
+    local pid=$$ d entry
+    while [ "${pid:-0}" -gt 1 ]; do
+        own["$pid"]=1
+        pid="$(awk '/^PPid:/ {print $2}' "/proc/$pid/status" 2>/dev/null || true)"
+    done
+    PATHS="$(
+        for d in "${procs[@]}"; do
+            readlink "$d/cwd" 2>/dev/null || true
+            [ -z "${own[${d#/proc/}]:-}" ] || continue
+            words=()
+            { mapfile -d '' -t words <"$d/cmdline"; } 2>/dev/null || true
+            while IFS= read -r -d '' entry; do
+                case "$entry" in PYTHONPATH=*) words+=("${entry#PYTHONPATH=}") ;; esac
+            done 2>/dev/null <"$d/environ" || true
+            [ ${#words[@]} -eq 0 ] || printf '%s\n' "${words[@]}" "${words[@]//$PATH_BREAKS/$'\n'}"
+        done | sort -u
+    )"
+}
+snapshot_paths
 
 in_use() {
     local wt="$1"
     # exact match or prefix match with a path separator
-    grep -qxF -- "$wt" <<<"$CWDS" || grep -qF -- "$wt/" <<<"$CWDS"
+    grep -qxF -- "$wt" <<<"$PATHS" || grep -qF -- "$wt/" <<<"$PATHS"
 }
 
 # ---------------------------------------------------------------------------
@@ -354,18 +397,22 @@ in_use() {
 # ---------------------------------------------------------------------------
 declare -a ROWS=()          # "CLASS|AHEAD|VENV|BRANCH|PATH"
 declare -a MISSING=() REMOVABLE=() NOVENV=() PRESENT=()
-declare -A BRANCH_OF=() IGNORED_OF=() SUPERSEDED_WT=() CHECKED_OUT=() ROW_BRANCH=()
+declare -A BRANCH_OF=() IGNORED_OF=() SUPERSEDED_WT=() CHECKED_OUT=() ROW_BRANCH=() DETACHED_HEAD=() HEAD_OF=()
 
 PATH_MATCHED=0
 wt="" head="" branch="" locked=0 prunable=0
 reset() { wt="" head="" branch="" locked=0 prunable=0; }
 flush() {
     [ -n "$wt" ] || return 0
-    local class="" ahead="-" venv="-" shortbranch="${branch#refs/heads/}"
+    local class="" ahead="-" venv="-" verdict="" shortbranch="${branch#refs/heads/}"
     [ -n "$shortbranch" ] || shortbranch="(detached)"
     # Recorded for EVERY worktree, before any filter: "this branch has no
     # worktree" must be proved against the whole listing, not the filtered part.
-    [ -z "$branch" ] || CHECKED_OUT["$shortbranch"]=1
+    if [ -n "$branch" ]; then
+        CHECKED_OUT["$shortbranch"]=1; verdict="${SUPERSEDED[$shortbranch]:-}"
+    elif [ -n "$head" ] && [ "$wt" != "$MAIN" ]; then
+        DETACHED_HEAD["$head"]=1; verdict="${SUPERSEDED_HEAD[$head]:-}"
+    fi
     if [ -n "$PATH_GLOB" ]; then
         # shellcheck disable=SC2053  # the glob is meant to be unquoted here
         # Reset ALL parsed state on a filtered-out block: leaving `prunable`
@@ -438,7 +485,7 @@ flush() {
                 class="DIRTY"
             elif is_protected "$shortbranch"; then
                 class="PROTECTED"
-            elif ! landed "$head" "$branch" && { [ -z "$branch" ] || [ -z "${SUPERSEDED[$shortbranch]:-}" ]; }; then
+            elif ! landed "$head" "$branch" && [ -z "$verdict" ]; then
                 if [ -n "$branch" ] && [ -n "${FIRST_PARENT[$head]:-}" ]; then
                     class="FRESH"; ahead=0
                 else
@@ -449,12 +496,13 @@ flush() {
                 class="IGNORED"
                 IGNORED_OF["$wt"]="$(grep -c . <<<"$ignored") item(s): $(head -n 3 <<<"$ignored" | tr '\n' ' ')"
             elif ! landed "$head" "$branch"; then
-                # Reached only for a branch with a verdict (see FRESH and UNMERGED above).
-                class="SUPERSEDED"; REMOVABLE+=("$wt"); BRANCH_OF["$wt"]="$shortbranch"; SUPERSEDED_WT["$wt"]=1
+                # Reached only with a verdict (see FRESH and UNMERGED above).
+                class="SUPERSEDED"; REMOVABLE+=("$wt"); BRANCH_OF["$wt"]="${branch#refs/heads/}"; SUPERSEDED_WT["$wt"]="$verdict"
                 ahead="$(git -C "$MAIN" rev-list --count "$AHEAD_SHA..$head")"
             else
                 class="REMOVABLE"; REMOVABLE+=("$wt"); BRANCH_OF["$wt"]="${branch#refs/heads/}"
             fi
+            HEAD_OF["$wt"]="$head"
         fi
     fi
     ROWS+=("$class|$ahead|$venv|$shortbranch|$wt")
@@ -477,6 +525,10 @@ while IFS= read -r line; do
     esac
 done <<<"$worktrees"
 flush
+for sha in "${!SUPERSEDED_HEAD[@]}"; do
+    [ -n "${DETACHED_HEAD[$sha]:-}" ] \
+        || { echo "--superseded $SUPERSEDED_FILE: no detached worktree is at $sha" >&2; exit 2; }
+done
 
 # Keep the sorted ref list for reporting and deletion, with a map for validation.
 if ! local_refs="$(git -C "$MAIN" for-each-ref --sort=refname --format='%(refname:lstrip=2) %(objectname)' refs/heads)"; then
@@ -536,7 +588,7 @@ fi
 if [ "$FILTERED" = 1 ]; then
     echo "filter        :$([ -n "$PATH_GLOB" ] && printf ' --path %s' "$PATH_GLOB")$(for b in "${!BRANCH_FILTER[@]}"; do printf ' --branch %s' "$b"; done | sort -u)   (every action is limited to it)"
 fi
-[ -n "$SUPERSEDED_FILE" ] && echo "superseded    : ${#SUPERSEDED[@]} verdict(s) from $SUPERSEDED_FILE"
+[ -n "$SUPERSEDED_FILE" ] && echo "superseded    : $((${#SUPERSEDED[@]} + ${#SUPERSEDED_HEAD[@]})) verdict(s) from $SUPERSEDED_FILE"
 echo "mode          : $([ "$EXECUTE" = 1 ] && echo EXECUTE || echo DRY-RUN)$([ "$LINK_VENV" = 1 ] && echo ' (link-venv only: nothing is removed)')$([ "$LINK_NODE" = 1 ] && echo ' (link-node-modules only: nothing is removed)')"
 echo
 
@@ -650,11 +702,15 @@ for w in "${REMOVABLE[@]}"; do
     # Re-take the IN-USE snapshot for this path at action time: the classification
     # pass is seconds old and a process may have entered the tree since (TOCTOU).
     if [ "$EXECUTE" = 1 ]; then
-        CWDS="$(for d in /proc/[0-9]*; do readlink "$d/cwd" 2>/dev/null || true; done | sort -u)"
+        snapshot_paths
         if in_use "$w"; then echo "SKIP  git worktree remove $w   # became IN-USE since classification"; continue; fi
+        # No branch keeps a commit made in a detached worktree since then.
+        if [ -z "${BRANCH_OF[$w]}" ] && [ "$(git -C "$w" rev-parse --verify --quiet HEAD || true)" != "${HEAD_OF[$w]}" ]; then
+            echo "SKIP  git worktree remove $w   # its HEAD changed since classification"; continue
+        fi
     fi
     # No --force: git re-checks cleanliness itself, a second guard behind ours.
-    why="landed in $BASE"; [ -n "${SUPERSEDED_WT[$w]:-}" ] && why="superseded: ${SUPERSEDED[${BRANCH_OF[$w]}]}"
+    why="landed in $BASE"; [ -n "${SUPERSEDED_WT[$w]:-}" ] && why="superseded: ${SUPERSEDED_WT[$w]}"
     act "git worktree remove $w   # $why" git -C "$MAIN" worktree remove "$w"
     [ "$DELETE_BRANCHES" = 1 ] && [ "$FILTERED" = 1 ] || continue
     if is_protected "${BRANCH_OF[$w]}"; then

@@ -59,6 +59,21 @@ The PostgreSQL CI job uses `--basetemp` inside its unique checkout for the
 TLS fixtures it bind-mounts. Use the same shared-path approach for other
 host-runner jobs that supply temporary files to Docker; retain `PrivateTmp`.
 
+The container jobs that run the test suite use `--basetemp` under
+`$RUNNER_TEMP`, a host directory that is mounted into the container. A managed
+payload store refuses the container's own `overlay` layer. The runner work
+directories must therefore be on local ext4, XFS or Btrfs storage. Each job
+deletes the folder itself, because root wrote it and the runner user cannot. If
+a job is killed before that step, the next such job on the same runner clears
+the folder when it starts.
+
+Each job with a `--basetemp` first runs `scripts/cicd/prepare_test_files.py`.
+It makes the folder above `--basetemp` anew and takes any default ACL from that
+one folder. With a default ACL the kernel ignores the umask, new folders become
+group-writable, and a payload store refuses them. The script prints what it did
+and stops the job if a new folder still has the wrong mode. It changes no
+rights of the checkout or of the runner's own folders.
+
 ## 3. Audit and apply
 
 The audit is read-only and fails closed on a missing runner, custody file,

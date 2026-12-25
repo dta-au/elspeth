@@ -33,7 +33,7 @@ from elspeth.core.landscape.schema import (
     payload_work_table,
     run_workers_table,
 )
-from elspeth.core.payload_ledger import arbitration, effects, inline, removals
+from elspeth.core.payload_ledger import arbitration, effects, inline, removals, supervision
 from elspeth.core.payload_ledger.provisioning import LOCK_NAME
 from elspeth.core.payload_ledger.runtime import RunPayloadStore
 from tests.unit.core.payload_ledger import test_runtime as runtime_cases
@@ -259,6 +259,43 @@ def test_a_wait_is_counted_when_it_begins_and_when_it_ends_without_the_removal(
     assert counted == [("waits", labels), ("exhausted", labels)]
 
 
+def test_an_executor_is_identified_by_the_kernel_alone(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The process itself, whoever looks for it and the parent that watches it name one executor by the same ID.
+
+    A container image can lack every file that an installed host has, /etc/machine-id among them.
+    """
+    read = Path.read_text
+
+    def kernel_files(path: Path, *args: Any, **kwargs: Any) -> str:
+        if not path.is_relative_to("/proc"):
+            raise FileNotFoundError(path)
+        return read(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", kernel_files)
+    nonce = uuid4().hex
+    own = effects._current_local_executor(nonce)
+    assert effects.local_executor_lives(own)
+
+    program = (
+        "import sys, time; from elspeth.core.payload_ledger.effects import _current_local_executor as identify; "
+        f"print(identify({nonce!r}), flush=True); time.sleep(600)"
+    )
+    process = subprocess.Popen([sys.executable, "-c", program], stdout=subprocess.PIPE, text=True)
+    assert process.stdout is not None
+    try:
+        recorded = process.stdout.readline().strip()
+        assert recorded != own and effects.local_executor_lives(recorded)
+        child = supervision._Child.observe(process.pid)
+        os.close(child.descriptor)
+        assert recorded == effects.local_executor_id(
+            boot_id=child.boot_id, pid_namespace=child.pid_namespace, pid=child.pid, start_ticks=child.start_ticks, nonce=nonce
+        )
+    finally:
+        process.kill()
+        process.wait()
+        process.stdout.close()
+
+
 def test_an_executor_lives_until_its_process_ends(monkeypatch: pytest.MonkeyPatch) -> None:
     program = (
         "import sys, time; from elspeth.core.payload_ledger.effects import _current_local_executor as identify; "
@@ -271,8 +308,11 @@ def test_an_executor_lives_until_its_process_ends(monkeypatch: pytest.MonkeyPatc
         assert effects.local_executor_lives(executor_id)
         host = effects._host_identity()
         with monkeypatch.context() as patched:
-            # The same process number in another container or on another host is another process.
-            patched.setattr(effects, "_host_identity", lambda: (host[0], host[1], host[2] + 1))
+            # The same process number in another container of this host is another process.
+            patched.setattr(effects, "_host_identity", lambda: (host[0], host[1] + 1))
+            assert not effects.local_executor_lives(executor_id)
+            # Another host, and this host after a restart, have another boot identity.
+            patched.setattr(effects, "_host_identity", lambda: (uuid4().hex, host[1]))
             assert not effects.local_executor_lives(executor_id)
         assert not effects.local_executor_lives(executor_id[:-1] + ("0" if executor_id[-1] != "0" else "1"))
     finally:

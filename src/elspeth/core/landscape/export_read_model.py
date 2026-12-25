@@ -19,6 +19,7 @@ from elspeth.contracts.export_records import AuthEventExportRecord
 from elspeth.contracts.hashing import canonical_json_loads
 from elspeth.contracts.identity import LineageFrame
 from elspeth.contracts.plugin_policy_audit import WebPluginPolicyEvidence, decode_admission_decision
+from elspeth.core.index_use import checked_only
 from elspeth.core.landscape.lineage_frames import load_lineage_frame
 from elspeth.core.landscape.model_loaders import (
     ArtifactLoader,
@@ -335,7 +336,7 @@ class ConnectionBoundExportReadModel:
         for chunk in _chunks(row_ids):
             rows = self._connection.execute(
                 select(tokens_table)
-                .where(tokens_table.c.run_id == run_id, tokens_table.c.row_id.in_(chunk))
+                .where(checked_only(tokens_table.c.run_id == run_id), tokens_table.c.row_id.in_(chunk))
                 .order_by(tokens_table.c.row_id, tokens_table.c.created_at, tokens_table.c.token_id)
             ).fetchall()
             result.extend(self._token_loader.load(row) for row in rows)
@@ -431,7 +432,7 @@ class ConnectionBoundExportReadModel:
         for chunk in _chunks(token_ids):
             rows = self._connection.execute(
                 select(node_states_table)
-                .where(node_states_table.c.run_id == run_id, node_states_table.c.token_id.in_(chunk))
+                .where(checked_only(node_states_table.c.run_id == run_id), node_states_table.c.token_id.in_(chunk))
                 .order_by(node_states_table.c.token_id, node_states_table.c.step_index, node_states_table.c.attempt)
             ).fetchall()
             result.extend(self._node_state_loader.load(row) for row in rows)

@@ -10,7 +10,6 @@ import pytest
 
 _HARNESS_ROOT = Path(__file__).resolve().parents[3] / "scripts" / "skill_rgr"
 sys.path.insert(0, str(_HARNESS_ROOT))
-sys.path.insert(0, str(_HARNESS_ROOT / "scenarios"))
 
 from scenarios import batch3_contract_loop_insist as insist  # noqa: E402
 

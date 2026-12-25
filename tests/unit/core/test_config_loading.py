@@ -1093,10 +1093,11 @@ class TestEnvVarExpansion:
         with pytest.raises(ValueError) as exc_info:
             _expand_env_vars(config)
 
-        error_msg = str(exc_info.value)
-        assert "REQUIRED_API_KEY" in error_msg
-        assert "not set" in error_msg
-        assert ":-default" in error_msg  # Suggests the fix
+        assert str(exc_info.value) == (
+            "Required environment variable 'REQUIRED_API_KEY' is not set. "
+            "Export it or, without --managed, put it in a .env in the folder you start from or in a file named with --env-file. "
+            "For an optional value write ${REQUIRED_API_KEY:-default}."
+        )
 
     def test_expand_env_var_in_nested_dict(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """Environment variables are expanded in nested structures."""

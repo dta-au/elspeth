@@ -96,14 +96,17 @@ Results are written to Azure Blob Storage at:
 ```
 {container}/output/{run_id}/results.csv
 ```
+The pooled settings write `results_pooled.csv`. A row whose call failed is
+discarded there; the audit trail keeps it and the reason.
 
 The output includes:
 - Original `id` and `text` columns
 - `sentiment_analysis` - The LLM's JSON response
 - `sentiment_analysis_usage` - Token usage metadata
-- `sentiment_analysis_template_hash` - Hash of prompt template (for audit)
-- `sentiment_analysis_variables_hash` - Hash of the fields the template could see: its `required_input_fields` (for audit)
 - `sentiment_analysis_model` - The model that responded
+
+The hashes of the prompt template and of the fields that it could see (its
+`required_input_fields`) are in the audit trail, not in the output.
 
 ### Viewing Results
 

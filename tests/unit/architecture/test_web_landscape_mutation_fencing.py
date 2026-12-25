@@ -724,7 +724,7 @@ def _verb_authority_scope(path: str, method: str) -> str:
 # writes its prepared associations and obligations in publication._write_staged_on.
 # The members of a source pin are inserted by pins.store_drafted_pin_on, before the namespace
 # is locked; those of a share pin still by pins._issue.
-_EXPECTED_DML_COUNT = 270
+_EXPECTED_DML_COUNT = 269
 # D8.1 (P4-D8 elspeth-43ddb79074): 6ca139a7… → 504d39e2…. Count 139 and the write set
 # unchanged; twelve construction FINGERPRINTS moved because the constructions
 # themselves were rewritten to fence first / execute once: the eleven
@@ -886,7 +886,13 @@ _EXPECTED_DML_COUNT = 270
 # The three inserts of node_states also write claim_first_attempt: begin_node_state,
 # _insert_completed_on and record_failed_source_quarantine_state_on. Measured by the gate's
 # scanner on the merged tree: 270 before and after, write set unchanged.
-_EXPECTED_DML_INVENTORY_SHA256 = "2b869faf5de9135785f1788f1fd6bcd0332bba275689cef8241dc04b8c314099"
+# The page updates of seal_on (one) and end_attempt_protection_on (two) take their rows as a
+# list that SQLite 3.40 can look up: d919031632e71b8f -> 52fdb3a363ae599e, 46b9ea3c0f87f7bb ->
+# c8d95379679977c6 and b700da82cbb90b0a -> bfbb35bc6a423823. Measured by the gate's scanner
+# against the base tree: three moved, 270 remain, write set unchanged.
+# The grade update of the former purge, a4f2c3af5ca85199, is deleted: it had no caller. Measured
+# by the gate's scanner against the base tree: one gone, none new, 269 remain, write set unchanged.
+_EXPECTED_DML_INVENTORY_SHA256 = "4b3429715d79134f3a66f6b9d21afb58939945e582e8f0bcaad37c6cf775f849"
 _EXPECTED_DML_WRITE_SET: frozenset[tuple[str, str]] = frozenset(
     {
         ("aggregation_result_members", "insert"),
@@ -2482,8 +2488,6 @@ def _required_authority(path: str, symbol: str) -> str:
         return "LandscapeJournalAuthority"
     if path.endswith("write_repository.py"):
         return "SynthesisedRunMutationAuthority"
-    if path.endswith("reproducibility.py"):
-        return "ReproducibilityMutationAuthority"
     return "UNCLASSIFIED_LANDSCAPE_DML"
 
 
@@ -11143,7 +11147,8 @@ _reserve_SINK_OWNER_DIGESTS = {
     # Reviewed: published_before reads the effects before one and their artifacts, and writes nothing.
     "SinkEffectRepository": "2396ab1a2a96b95aebfbbf57ce6ba783bff1d8e251fbd0571377006707ae0d11",
     # Reviewed: origins are read, and token and state rows locked, a page at a time in ascending ID order. The checks stay.
-    "SinkEffectReservation": "a76c00a26b80e5cf1ca3865fc994016b8b99c94ec65578e30017eaeae0877fcd",
+    # The read of the open states finds them by token ID and only checks the run.
+    "SinkEffectReservation": "9221fcba6e9a6f2e904f463e57abcb04a38584c377b40a4a4e6100638c7bec65",
     # Reviewed: _check_wait_interruptions asks the caller's authority before it reads the stop, and _prepare and
     # _plan_and_execute end the lease renewal through stop_at_the_end_of_its_work. No member, receiver or reserve call
     # changed.
@@ -15924,7 +15929,7 @@ def _payload_mismatch_read(node: ast.Call, resolver: _Resolver) -> bool:
     if (
         ast.unparse(node) != "conn.execute(self.query.add_columns(*columns).limit(1))"
         or hashlib.sha256(_registry_executable_ast(unit.source).encode()).hexdigest()
-        != "99d3eb269e8f7351420a6c1d2622d2e0a8ba7a5ac89c62aa40b7bca1e300fcb8"
+        != "d85251c07c3ab33ea81a919fcf7302ef3a7bc919559c3fd0eca36af7943b450a"
         or stable_ast_dump(unit.tree) != stable_ast_dump(ast.parse(unit.source))
     ):
         return False
@@ -19465,8 +19470,8 @@ def _deadline_lock_scope_preserves_transaction(scope, resolver, proof, parameter
 # rather than assuming loops or an arbitrary callback preserve a transaction.
 _PENDING_CLAIM_READS = {
     f"{_LANDSCAPE_PREFIX}scheduler/pending_decisions.py": "58c54fd56d55ac8c1e28942d56f325efa24bf82a29f6f849920327258796aa79",
-    f"{_LANDSCAPE_PREFIX}scheduler/pending_transform.py": "fbb633789a03bc79814905940f73f8a639706f8c8cb33db83147eff5d47e8a14",
-    f"{_LANDSCAPE_PREFIX}scheduler/pending_routing.py": "8abdbe7bef63564fc21b2e9c51f47983bf12c9b83ddc36f01171700a4fb1b00c",
+    f"{_LANDSCAPE_PREFIX}scheduler/pending_transform.py": "d656ab5144958f38a347d2268a0f086577bf0048ebeba728f3935d1990d34bb4",
+    f"{_LANDSCAPE_PREFIX}scheduler/pending_routing.py": "0d5e779e1933aa426449137ec8f73a5f6e5162849deb0f8c582376c6a2ac7689",
 }
 
 
@@ -20268,7 +20273,7 @@ def admit_follower(self, *, run_id: str, worker_id: str, config_hash: str, windo
         seat = conn.execute(select(run_coordination_table.c.leader_worker_id, (run_coordination_table.c.leader_heartbeat_expires_at >= database_now).label('seat_live')).where(run_coordination_table.c.run_id == run_id)).one_or_none()
         seat_live = seat is not None and seat.leader_worker_id is not None and bool(seat.seat_live)
         if not seat_live:
-            raise JoinRefusedError(run_id, 'no live leader — take the seat with `elspeth resume`, or finalize the run with `elspeth abandon`')
+            raise JoinRefusedError(run_id, f'no live leader — the dry run `elspeth resume {run_id}` says who continues the run and how to take it over')
         if run.payloads_purged_at is not None or run.completed_at is not None:
             raise JoinRefusedError(run_id, 'a marked or completed run cannot admit followers')
         if payload_binding is None:
@@ -22308,7 +22313,7 @@ def _transition_with_ready_children(self, *, work_item_id: str, emitted_ready: S
             inserted_ids = insert_work_items_idempotent(conn, values=[values for values, _event in children], operation=f'atomic child enqueue for parent work_item_id={work_item_id!r}')
             events_by_id = {event.work_item_id: event for _values, event in children}
             self._events.record_many(conn, records=[event for identity, event in events_by_id.items() if identity in inserted_ids])
-            persisted_children = [row for chunk in bind_budget_chunks(tuple(events_by_id)) for row in conn.execute(select(token_work_items_table).where(token_work_items_table.c.run_id == member_token.run_id, token_work_items_table.c.work_item_id.in_(chunk))).mappings().all()]
+            persisted_children = [row for chunk in bind_budget_chunks(tuple(events_by_id)) for row in conn.execute(select(token_work_items_table).where(checked_only(token_work_items_table.c.run_id == member_token.run_id), token_work_items_table.c.work_item_id.in_(chunk))).mappings().all()]
             rows_by_id = {row['work_item_id']: row for row in persisted_children}
             child_rows = tuple((rows_by_id[event.work_item_id] for _values, event in children))
             for prepared, child in zip(prepared_children, child_rows, strict=True):
@@ -22509,6 +22514,7 @@ _NULL_DEADLINE_IMPORT_RECIPES = {
         "ImportFrom(module='elspeth.contracts.freeze', names=[alias(name='freeze_fields')], level=0)",
         "ImportFrom(module='elspeth.contracts.hashing', names=[alias(name='canonical_json')], level=0)",
         "ImportFrom(module='elspeth.contracts.sink_effects', names=[alias(name='SINK_EFFECT_PROTOCOL_VERSION'), alias(name='AuditExportSignedManifestInput'), alias(name='AuditExportSigningMode'), alias(name='SinkEffectInputKind'), alias(name='SinkEffectMember'), alias(name='SinkEffectReservationRequest'), alias(name='SinkEffectState')], level=0)",
+        "ImportFrom(module='elspeth.core.index_use', names=[alias(name='checked_only')], level=0)",
         "ImportFrom(module='elspeth.core.landscape.bind_budget', names=[alias(name='bind_budget_chunks')], level=0)",
         "ImportFrom(module='elspeth.core.landscape.database', names=[alias(name='LandscapeDB')], level=0)",
         "ImportFrom(module='elspeth.core.landscape.database_clock', names=[alias(name='read_landscape_transaction_time')], level=0)",
@@ -22577,6 +22583,7 @@ _NULL_DEADLINE_IMPORT_RECIPES = {
         "ImportFrom(module='elspeth.contracts.pending_decision', names=[alias(name='PendingDecisionRef'), alias(name='PendingParkContext'), alias(name='pending_decision_columns'), alias(name='pending_decision_context')], level=0)",
         "ImportFrom(module='elspeth.contracts.scheduler', names=[alias(name='BarrierEmission'), alias(name='FollowerResultFact'), alias(name='GroupLossSpec'), alias(name='SchedulerEventType'), alias(name='TokenWorkItem'), alias(name='TokenWorkStatus')], level=0)",
         "ImportFrom(module='elspeth.core.canonical', names=[alias(name='canonical_json')], level=0)",
+        "ImportFrom(module='elspeth.core.index_use', names=[alias(name='checked_only')], level=0)",
         "ImportFrom(module='elspeth.core.landscape.bind_budget', names=[alias(name='bind_budget_chunks')], level=0)",
         "ImportFrom(module='elspeth.core.landscape.database', names=[alias(name='Tier1Engine'), alias(name='_maybe_serialize_shared_connection')], level=0)",
         "ImportFrom(module='elspeth.core.landscape.database_clock', names=[alias(name='read_landscape_transaction_time')], level=0)",
@@ -30274,10 +30281,10 @@ def _retirement_writer_is_proven(units: tuple[SourceUnit, ...]) -> bool:
     The executor groups by holder, acquires the observed terminal subject,
     binds the exact scoped fence, confirms on a fresh reader and releases on
     both the success and failure paths. The qualification step reads the
-    server's settings and can only refuse. The clean-up step releases pins
-    and staged reservations that reached their end and marks no run. The
-    alternative opener takes the holder lock before the namespace and cannot
-    mark a RUN without a token.
+    server's settings and this process's own identity and can only refuse.
+    The clean-up step releases pins and staged reservations that reached
+    their end and marks no run. The alternative opener takes the holder lock
+    before the namespace and cannot mark a RUN without a token.
     """
     required = {_PAYLOAD_EXECUTOR_PATH, _PAYLOAD_RETIREMENT_PATH, _RUN_COORDINATION_PATH}
     selected = [unit for unit in units if unit.path in required]
@@ -30285,7 +30292,7 @@ def _retirement_writer_is_proven(units: tuple[SourceUnit, ...]) -> bool:
         return False
     executor = next(u for u in selected if u.path == _PAYLOAD_EXECUTOR_PATH)
     if hashlib.sha256(_registry_executable_ast(executor.source).encode()).hexdigest() != (
-        "6dab6e7fd041cfa902fe4188cf690a9f435ae469e51c2af0c8ffd9277bc16227"
+        "a34b544c01a361b1df1c0a6825f1c917ff36be94dab4fb2e68a85e6b5e6c33ec"
     ):
         return False
     if any(stable_ast_dump(u.tree) != stable_ast_dump(ast.parse(u.source)) for u in selected):

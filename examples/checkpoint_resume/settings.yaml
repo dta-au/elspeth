@@ -14,6 +14,10 @@ sources:
     on_success: validated
     options:
       path: examples/checkpoint_resume/input.csv
+      # Seals the source's rows before the first row is processed, so a run
+      # that is stopped in the middle can be resumed. Without it a resume is
+      # refused, because rows that were not read yet may exist.
+      snapshot_for_resume: true
       schema:
         mode: fixed
         fields:

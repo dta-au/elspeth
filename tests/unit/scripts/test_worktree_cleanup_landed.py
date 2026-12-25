@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -377,3 +378,116 @@ def test_line_level_with_origin_keeps_the_local_rule(repo: Path) -> None:
     assert result.returncode == 0, result.stdout + result.stderr
     assert _row(result.stdout, tree) == ["REMOVABLE", "-"]
     assert "base (pushed)" not in result.stdout
+
+
+@pytest.mark.parametrize("ending", ["same", "no-tree-there", "listed-twice", "short"])
+def test_verdict_for_a_detached_worktree_names_its_full_head(repo: Path, ending: str) -> None:
+    replaced = _worktree(repo, "replaced", detached=True)
+    other = _worktree(repo, "other", detached=True)
+    _commit(replaced, "replaced work")
+    _commit(other, "other work")
+    head = _git(replaced, "rev-parse", "HEAD")
+    verdicts = _verdict(repo, head[:12] if ending == "short" else head)
+    if ending == "listed-twice":
+        verdicts.write_text(verdicts.read_text(encoding="utf-8") * 2, encoding="utf-8")
+    if ending == "no-tree-there":
+        _commit(replaced, "more work")
+
+    result = _run(repo, "--superseded", str(verdicts), "--execute")
+
+    assert other.is_dir()
+    if ending == "same":
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert _row(result.stdout, replaced) == ["SUPERSEDED", "1"]
+        assert _row(result.stdout, other) == ["UNMERGED", "1"]
+        assert f"superseded: verified-by reviewer; evidence verified on dev; HEAD was {head}" in result.stdout
+        assert not replaced.exists() and "git branch -D" not in result.stdout
+    else:
+        assert result.returncode == 2 and replaced.is_dir()
+        assert "RUN " not in result.stdout
+
+
+@pytest.mark.parametrize("holds", ["dirty", "locked"])
+def test_verdict_for_a_detached_worktree_yields_to_the_other_protections(repo: Path, holds: str) -> None:
+    tree = _worktree(repo, "replaced", detached=True)
+    _commit(tree, "replaced work")
+    if holds == "dirty":
+        (tree / "wip.txt").write_text("unsaved", encoding="utf-8")
+    else:
+        _git(repo, "worktree", "lock", str(tree))
+
+    result = _run(repo, "--superseded", str(_verdict(repo, _git(tree, "rev-parse", "HEAD"))), "--execute")
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert _row(result.stdout, tree)[0] == holds.upper()
+    assert tree.is_dir()
+
+
+def test_detached_worktree_whose_head_moved_after_classification_is_skipped(
+    repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tree = _worktree(repo, "replaced", detached=True)
+    _commit(tree, "replaced work")
+    verdicts = _verdict(repo, _git(tree, "rev-parse", "HEAD"))
+    real_git = shutil.which("git")
+    assert real_git is not None
+    monkeypatch.setenv("CLEANUP_TEST_REAL_GIT", real_git)
+    # The refs are read once, after every worktree is classified: commit then.
+    wrapper = tmp_path / "git"
+    wrapper.write_text(
+        '#!/bin/sh\nfor arg do\n  if [ "$arg" = for-each-ref ]; then\n'
+        f'    "$CLEANUP_TEST_REAL_GIT" -C "{tree}" commit --quiet --allow-empty -m late\n  fi\ndone\n'
+        'exec "$CLEANUP_TEST_REAL_GIT" "$@"\n',
+        encoding="utf-8",
+    )
+    wrapper.chmod(0o755)
+    monkeypatch.setenv("PATH", str(tmp_path), prepend=":")
+
+    result = _run(repo, "--superseded", str(verdicts), "--execute")
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert f"SKIP  git worktree remove {tree}   # its HEAD changed since classification" in result.stdout
+    assert tree.is_dir()
+
+
+@pytest.mark.parametrize(
+    ("argument", "variable", "expected"),
+    [
+        ("{tree}/tests/unit", None, "IN-USE"),
+        ("--rootdir={tree}", None, "IN-USE"),
+        ("cd {tree}; pytest", None, "IN-USE"),
+        ("", ("PYTHONPATH", "/elsewhere:{tree}/src"), "IN-USE"),
+        ("{tree}-2/tests", None, "REMOVABLE"),
+        ("", ("PYTHONPATH", "{tree}-2/src"), "REMOVABLE"),
+        ("", ("UNRELATED", "{tree}/src"), "REMOVABLE"),
+    ],
+)
+def test_process_that_names_a_worktree_from_outside_holds_it(
+    repo: Path, tmp_path: Path, argument: str, variable: tuple[str, str] | None, expected: str
+) -> None:
+    tree = _worktree(repo, "merged")
+    _commit(tree, "merged work")
+    _git(repo, "merge", "--quiet", "--no-ff", "--no-edit", "merged")
+    env = {} if variable is None else {variable[0]: variable[1].format(tree=tree)}
+    command = [sys.executable, "-S", "-c", "import sys; sys.stdin.read()", argument.format(tree=tree)]
+    with subprocess.Popen(command, cwd=tmp_path, env=env, stdin=subprocess.PIPE) as process:
+        try:
+            result = _run(repo, "--execute")
+        finally:
+            process.communicate()
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert _row(result.stdout, tree)[0] == expected
+    assert tree.is_dir() == (expected == "IN-USE")
+
+
+def test_caller_that_names_the_worktree_does_not_hold_it(repo: Path) -> None:
+    tree = _worktree(repo, "merged")
+    _commit(tree, "merged work")
+    _git(repo, "merge", "--quiet", "--no-ff", "--no-edit", "merged")
+
+    command = f"'{SCRIPT}' --base dev --path '{tree}'; exit $?"
+    result = subprocess.run(["sh", "-c", command], cwd=repo, capture_output=True, text=True, check=False, timeout=120)
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert _row(result.stdout, tree) == ["REMOVABLE", "-"]

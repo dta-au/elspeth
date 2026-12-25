@@ -15,6 +15,7 @@ from elspeth.contracts.payload_dependencies import DependencyManifest
 from elspeth.contracts.payload_identity import PayloadRunMode
 from elspeth.contracts.payload_store import EphemeralPayloadStore
 from elspeth.contracts.scheduler import BarrierEmission, TokenWorkStatus
+from elspeth.core.index_use import checked_only
 from elspeth.core.landscape.bind_budget import bind_budget_chunks
 from elspeth.core.landscape.database_clock import read_landscape_decision_time
 from elspeth.core.landscape.scheduler.ended_leases import held_by_departed_clause, read_departed_holders
@@ -288,7 +289,9 @@ class SchedulerPayloads:
         items = token_work_items_table.c
         for chunk in bind_budget_chunks(tuple(item_ids)):
             rows = (
-                conn.execute(select(token_work_items_table).where(items.run_id == run_id, items.work_item_id.in_(chunk))).mappings().all()
+                conn.execute(select(token_work_items_table).where(checked_only(items.run_id == run_id), items.work_item_id.in_(chunk)))
+                .mappings()
+                .all()
             )
             if len(rows) != len(chunk):
                 raise AuditIntegrityError("Missing scheduler work item after publication")

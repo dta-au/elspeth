@@ -95,9 +95,11 @@ def _database(tmp_path: Path, disturbance: str) -> _Target:
         if disturbance == "folder-gone":
             with _moved(folder):
                 yield
-        elif disturbance == "folder-empty":
+        elif disturbance in ("folder-empty", "no-database"):
             with _moved(folder):
                 folder.mkdir()
+                if disturbance == "no-database":
+                    path.write_bytes(b"no database " * 100)
                 yield
                 (folder / "target.db").unlink(missing_ok=True)
                 folder.rmdir()
@@ -142,6 +144,20 @@ def _moved(folder: Path) -> Iterator[None]:
         yield
     finally:
         aside.rename(folder)
+
+
+def _require_non_root() -> None:
+    """A file mode denies nothing to uid 0, and a container job runs as root.
+
+    Skipping there is truthful only because the `host-runner-unit` job
+    (.github/workflows/ci.yaml) sets ELSPETH_CI_NON_ROOT_REQUIRED and runs
+    this file as the runner user.
+    """
+    if os.geteuid() != 0:
+        return
+    if os.environ.get("ELSPETH_CI_NON_ROOT_REQUIRED"):
+        pytest.fail("a non-root uid is required by ELSPETH_CI_NON_ROOT_REQUIRED but the process runs as root")
+    pytest.skip("running as root: a file mode cannot deny access")
 
 
 @contextmanager
@@ -350,7 +366,7 @@ _BUILD: dict[str, Callable[[Path, str], _Target]] = {
 }
 
 _NOT_ASKED = [
-    *(("database", how) for how in ("folder-gone", "folder-empty", "no-permission", "locked")),
+    *(("database", how) for how in ("folder-gone", "folder-empty", "no-database", "no-permission", "locked")),
     *((name, how) for name in ("csv", "json", "text", "document") for how in ("no-permission", "folder-gone")),
     *(("aws_s3", how) for how in _S3_ERRORS),
     *(("azure_blob", how) for how in _AZURE_ERRORS),
@@ -430,6 +446,8 @@ def _story(
 def test_a_target_that_could_not_be_asked_is_asked_again(
     setup: RecorderSetup, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, plugin: str, how: str, written: bool
 ) -> None:
+    if how == "no-permission":
+        _require_non_root()
     told = _story(setup, tmp_path, monkeypatch, plugin, how, written=written)
     assert told["during"] != "finished"
     assert told["attempt"] == "response_lost"
@@ -520,12 +538,36 @@ def test_the_error_names_the_output_and_never_the_providers_text(
     )
 
 
+@pytest.mark.parametrize(
+    ("how", "told"),
+    [
+        ("folder-gone", "could not be reached to check what it already holds (OperationalError)"),
+        ("locked", "could not be reached to check what it already holds (OperationalError)"),
+        ("folder-empty", "did not say what it already holds: it answered that it has no such table (NoSuchTableError)"),
+        ("no-database", "did not say what it already holds: it answered the check with an error (DatabaseError)"),
+    ],
+)
+def test_a_database_that_answers_the_check_with_an_error_was_reached(
+    setup: RecorderSetup, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, how: str, told: str
+) -> None:
+    monkeypatch.setenv("ELSPETH_ALLOW_RAW_SECRETS", "true")
+    target = _database(tmp_path, how)
+    request = _request(setup, target.open_sink().name, target.row)
+    with pytest.raises(SinkEffectInjectedFault):
+        _execute(setup, target, request, fault=SinkEffectExecutionSeam.AFTER_EFFECT_BEFORE_RETURN)
+    with target.disturb(), pytest.raises(SinkEffectTargetUnavailableError) as error:
+        _execute(setup, target, request)
+    assert str(error.value).startswith(f"The output (database) {told}. No row was written by this check. ")
+
+
 # --- audit export bundle ----------------------------------------------------
 
 
 @pytest.mark.parametrize("published", [True, False], ids=["written", "not-written"])
 @pytest.mark.parametrize("how", ["folder-gone", "no-permission", "tree-no-permission", "file-no-permission"])
 def test_an_audit_bundle_that_cannot_be_read_gives_no_verdict(tmp_path: Path, how: str, published: bool) -> None:
+    if how.endswith("no-permission"):
+        _require_non_root()
     folder = tmp_path / "exports"
     folder.mkdir()
     plan = bundle._prepare(folder / "audit")

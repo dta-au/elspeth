@@ -213,7 +213,7 @@ candidate outcomes, source-to-output lineage, offline replay, and live verify.
 
 ### OpenRouter (real API, costs money)
 
-These call real LLM APIs via OpenRouter. Requires `OPENROUTER_API_KEY` in `.env`.
+These call real LLM APIs via OpenRouter. Requires `OPENROUTER_API_KEY`: export it, put it in a `.env` in the folder you start from (the repository root for the commands here), or name a file with `elspeth --env-file PATH run ...`. No other folder is searched, so a worktree needs its own `.env` or `--env-file`.
 
 **Cost control:** Use `timeout 20` to cap execution time:
 ```bash

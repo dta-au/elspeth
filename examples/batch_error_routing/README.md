@@ -53,9 +53,9 @@ elspeth run --settings examples/batch_error_routing/settings_declared.yaml --exe
 Expected summary lines:
 
 ```text
-settings.yaml          ⚠ Run PARTIAL: 12 rows processed | ✓3 succeeded | ✗3 failed | ⚠0 quarantined | →3 routed (failed_batches:3)
-settings_discard.yaml  ⚠ Run PARTIAL: 12 rows processed | ✓3 succeeded | ✗3 failed | ⚠3 quarantined
-settings_declared.yaml ⚠ Run PARTIAL: 12 rows processed | ✓4 succeeded | ✗1 failed | ⚠0 quarantined | →1 routed (failed_rows:1)
+settings.yaml          ⚠ Run PARTIAL: 12 rows processed | ✓3 succeeded | ✗3 failed | ⚠0 quarantined | →3 routed (failed_batches:3) | rows were split or combined: the counts are results
+settings_discard.yaml  ⚠ Run PARTIAL: 12 rows processed | ✓3 succeeded | ✗3 failed | ⚠3 quarantined (part of the failed) | rows were split or combined: the counts are results
+settings_declared.yaml ⚠ Run PARTIAL: 12 rows processed | ✓4 succeeded | ✗1 failed | ⚠0 quarantined | →1 routed (failed_rows:1) | rows were split or combined: the counts are results
 ```
 
 `succeeded` counts the rows the aggregation **wrote** (one total per batch),
