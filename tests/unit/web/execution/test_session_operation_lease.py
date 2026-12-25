@@ -3081,7 +3081,9 @@ def _expected_recovery_refusal_handler(name: str) -> ast.ExceptHandler:
 # secret-value validation scope right after the obligation check, before
 # recover_run's own I/O. The refusal is a bare call that raises or returns
 # None, in the same place as the session-mismatch raise that follows it.
-_RECOVERY_REVIEWED_SHAPE = "ca068de549a7db84b04d39f37e949dc7afe7f3207496ecafaddd2d0d182cc77f"
+# Repinned 2026-12-26 after review: where the owner's account is not active, a
+# bare call that only logs follows the recovery-required write, before the return.
+_RECOVERY_REVIEWED_SHAPE = "6df8acca911aad0a29eb9f524b0860b9dab0ac43edc3f51c5346d9777f40710c"
 
 
 def _exact_recovery_lease_owner_edges(

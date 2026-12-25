@@ -33,7 +33,7 @@ from elspeth.web.execution import service as service_module
 from elspeth.web.execution.recovery import HANDOVERS_AT_ONE_EPOCH_LIMIT, RecoveryObservation, RunRecoveryCoordinator, observe_run
 from elspeth.web.execution.service import ExecutionServiceImpl
 from elspeth.web.execution.settlement import ENDED_IN_AUDIT
-from elspeth.web.sessions.models import run_start_permits_table, runs_table
+from elspeth.web.sessions.models import identities_table, run_start_permits_table, runs_table
 from elspeth.web.sessions.protocol import DAMAGED_RUN_DETAIL, SESSION_TERMINAL_RUN_STATUS_VALUES, RunRecord
 from tests.fixtures.landscape import expire_leader_seat
 from tests.helpers.recovered_run_app import (
@@ -371,6 +371,33 @@ async def test_an_administrator_can_end_a_run_whose_resume_record_is_damaged_and
             while (again := await request(app, "POST", f"/api/sessions/{run.session_id}/execute")).status_code == 409:
                 await asyncio.sleep(0.05)
         assert again.status_code == 202, again.text
+
+
+@pytest.mark.asyncio
+async def test_a_run_whose_owners_account_is_not_active_is_reported_once_and_its_user_can_stop_it_later(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With workflow governance; without it the run's admission is refused, and the run ends with that reason."""
+    run = await kill_during_the_step(monkeypatch, tmp_path, **_STEP_ALLOWED)
+    app = recovery_app(tmp_path, workflow_governance="on", **_STEP_ALLOWED)
+
+    def set_accounts(access_state: str) -> None:
+        with app.state.session_engine.begin() as conn:
+            conn.execute(update(identities_table).values(access_state=access_state))
+
+    passes = _count_passes(monkeypatch, lambda: set_accounts("disabled"))
+    pass_often(monkeypatch)
+    with capture_logs() as logs:
+        async with app.router.lifespan_context(app):
+            await _until(lambda: len(passes) > 2)
+            told = [(entry["event"], entry["log_level"]) for entry in logs if "run_id" in entry and entry["run_id"] == str(run.id)]
+            assert told == [("run_not_continued_for_its_owner", "warning")]
+            assert (await app.state.session_service.get_run(run.id)).status == "running"
+
+            set_accounts("active")
+            stopped = await request(app, "POST", f"/api/runs/{run.id}/cancel")
+            assert stopped.status_code == 200, stopped.text
+            assert (await ended(app, run)).status == "cancelled"
 
 
 def _audit_status(landscape_url: str, run: RunRecord) -> str:

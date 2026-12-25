@@ -1601,6 +1601,18 @@ def _log_refusal_deferred(run_id: UUID | str, *, engine_refusal: bool, refusal: 
     )
 
 
+def _log_run_not_continued_for_its_owner(run_id: UUID) -> None:
+    """The one trace of a run whose owner may not run anything now: no later pass looks at it again."""
+    slog.warning(
+        "run_not_continued_for_its_owner",
+        run_id=str(run_id),
+        operator_action=(
+            "the account of the run's owner is not active, or its session was archived; the run is not continued. "
+            "Once the account is active again, its user can stop the run and start it anew"
+        ),
+    )
+
+
 class WorkerRecoveryRefusalResult(Enum):
     """What one decision did with a refusal met while resuming an admitted run.
 
@@ -3815,6 +3827,7 @@ class ExecutionServiceImpl:
                 await self._mark_recovery_required_unless_settled(
                     run.id, session_operation_lease, RecoveryRequiredReason.COMPATIBILITY_MISMATCH
                 )
+                _log_run_not_continued_for_its_owner(run.id)
                 return False
             try:
                 restored = await self._restore_admitted_run(
@@ -3859,6 +3872,7 @@ class ExecutionServiceImpl:
                 await self._mark_recovery_required_unless_settled(
                     run.id, session_operation_lease, RecoveryRequiredReason.COMPATIBILITY_MISMATCH
                 )
+                _log_run_not_continued_for_its_owner(run.id)
                 return False
         if restored is None:
             try:
