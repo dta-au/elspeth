@@ -562,7 +562,7 @@ for line in "${CASE_LINES[@]}"; do
     "${HELPER[@]}" reset-audit --cases "$CASES" --root "$root" --case "$id" > "$case_dir/reset-audit.log"
     dir="$root"
     while :; do
-        { [ -e "$dir/.env" ] || [ -L "$dir/.env" ]; } && refuse "$dir/.env exists; the elspeth CLI loads the nearest .env above its cwd"
+        { [ -e "$dir/.env" ] || [ -L "$dir/.env" ]; } && refuse "$dir/.env exists; a case runs with no .env in or above the folder it starts in"
         [ "$dir" = "/" ] && break
         dir="$(dirname "$dir")"
     done

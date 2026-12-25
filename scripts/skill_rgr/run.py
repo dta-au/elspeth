@@ -6,7 +6,8 @@ Usage:
     python -m scripts.skill_rgr.run batch1 --skill /tmp/edited_skill.md --label green
     python -m scripts.skill_rgr.run batch1 --model claude-opus-4-7 --label green-claude
 
-Environment:
+Environment (exported, or in a file named with --env-file):
+    OPENROUTER_API_KEY — required for openrouter/* models (the default)
     OPENAI_API_KEY     — required for gpt-* models
     ANTHROPIC_API_KEY  — required for claude-* models
 """
@@ -19,6 +20,8 @@ import sys
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
+
+from dotenv import load_dotenv
 
 _HARNESS_ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(_HARNESS_ROOT))
@@ -132,7 +135,15 @@ def main() -> int:
         default="none",
         help="Predicate phase to evaluate after the run",
     )
+    parser.add_argument(
+        "--env-file",
+        type=Path,
+        default=None,
+        help="File with the provider key; an exported variable wins. No .env is loaded without this option.",
+    )
     args = parser.parse_args()
+    if args.env_file is not None and not load_dotenv(args.env_file, override=False):
+        parser.error(f"--env-file: no variable could be read from {args.env_file}")
 
     from harness import evaluate, load_skill, run_scenario  # type: ignore[import-not-found]
 

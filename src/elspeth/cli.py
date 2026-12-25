@@ -486,28 +486,23 @@ def version_callback(value: bool) -> None:
 
 
 def _load_dotenv(env_file: Path | None = None) -> bool:
-    """Load environment variables from .env file.
+    """Load environment variables from one .env file and name that file on stderr.
 
     Args:
-        env_file: Explicit path to .env file. If None, searches for .env
-                 in current directory and parent directories.
+        env_file: Explicit path to .env file. If None, the .env of the working
+                 directory. No other directory is searched.
 
     Returns:
-        True if .env was found and loaded, False otherwise.
+        True if the file exists and names a variable, False otherwise.
     """
-    from dotenv import find_dotenv, load_dotenv
+    from dotenv import load_dotenv
 
-    if env_file is not None:
-        return load_dotenv(env_file, override=False)
-
-    # Search upward from the working directory. A bare ``load_dotenv()``
-    # searches upward from the *calling file* -- this module -- so an editable
-    # checkout loaded the checkout's ``.env`` from any cwd and a wheel install
-    # ignored the operator's cwd ``.env`` (GitHub issue #353).
-    discovered = find_dotenv(usecwd=True)
-    if not discovered:
-        return False
-    return load_dotenv(discovered, override=False)  # Don't override existing env vars
+    # Always pass a path: without one, python-dotenv searches upward.
+    path = (Path.cwd() / ".env" if env_file is None else env_file).absolute()
+    loaded = load_dotenv(path, override=False)  # Don't override existing env vars
+    if loaded:
+        typer.echo(f"Environment loaded from {path}", err=True)
+    return loaded
 
 
 def _emit_schema_compatibility_error(
@@ -577,7 +572,7 @@ def main(
     no_dotenv: bool = typer.Option(
         False,
         "--no-dotenv",
-        help="Skip loading .env file.",
+        help="Load no .env file.",
     ),
     managed: bool = typer.Option(
         False,
@@ -587,7 +582,7 @@ def main(
     env_file: Path | None = typer.Option(
         None,
         "--env-file",
-        help="Path to .env file (skips automatic search).",
+        help="Load this file instead of the .env in the folder you start from.",
         exists=False,  # We handle existence check ourselves for better error message
     ),
     verbose: bool = typer.Option(

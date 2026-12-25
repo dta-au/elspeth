@@ -29,7 +29,7 @@ STORE_URL_VARIABLES = ("ELSPETH_WEB__SESSION_DB_URL", "ELSPETH_WEB__LANDSCAPE_UR
 def bootstrap_command(admin_username: str, data_dir: str) -> list[str]:
     """The product CLI call that makes ``admin_username`` the isolated store's administrator.
 
-    ``--no-dotenv`` keeps a ``.env`` found from the working directory from putting a store URL back after
+    ``--no-dotenv`` keeps the ``.env`` of the working directory from putting a store URL back after
     ``STORE_URL_VARIABLES`` are removed; the CLI would prefer it to ``--data-dir``.
     """
     return [
