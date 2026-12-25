@@ -1,0 +1,291 @@
+{
+  "case_id": "true-marker",
+  "observed_on": "528b9bf543a860d594908cc1da1cd4021959c846",
+  "schema_version": 1,
+  "tool": "get_expression_grammar",
+  "variants": [
+    {
+      "admission": "adapter",
+      "carrier": "web-turn",
+      "dialect": "none",
+      "lifecycle": "call",
+      "offer_profile": "full",
+      "path": "web",
+      "steps": [
+        {
+          "actual": {
+            "actual_type": "invalid_schema",
+            "argument": "tool arguments",
+            "category": "schema_shape",
+            "code": "schema_validation",
+            "expected": "an object conforming to the declared argument schema",
+            "kind": "raised",
+            "python_type": "elspeth.web.composer.protocol.ToolArgumentError",
+            "safe_message": "'tool arguments' must be an object conforming to the declared argument schema, got invalid_schema",
+            "schema_violations": [
+              {
+                "code": "unexpected",
+                "loc": [],
+                "remove_root_extras": true
+              }
+            ]
+          },
+          "admitted_arguments_json": null,
+          "call_id": "call_0",
+          "evidence": {
+            "admitted": {
+              "availability": "absent"
+            },
+            "prepared": {
+              "availability": "not-applicable"
+            },
+            "received": {
+              "availability": "present",
+              "call_id": "call_0",
+              "canonical": "{\"_elspeth_no_arguments\":true}",
+              "digest": "5e3c5df7ebbdb112192897d66a9c126c58b4059c21bcf18e09ab2912df4f307b",
+              "reloaded_json": "{\"actor\":\"composer-web:anonymous\",\"arguments_canonical\":\"{\\\"_elspeth_no_arguments\\\":true}\",\"arguments_hash\":\"5e3c5df7ebbdb112192897d66a9c126c58b4059c21bcf18e09ab2912df4f307b\",\"cache_hit\":false,\"error_category\":\"schema_shape\",\"error_class\":\"ToolArgumentError\",\"error_message\":\"'tool arguments' must be an object conforming to the declared argument schema, got invalid_schema\",\"finished_at\":\"2026-01-01T00:00:00+00:00\",\"latency_ms\":1,\"result_canonical\":\"{\\\"error\\\":\\\"Tool 'get_expression_grammar' arguments do not match the declared schema.\\\",\\\"error_code\\\":\\\"schema_validation\\\",\\\"repair_instruction\\\":\\\"This tool takes no arguments. Call it with {}.\\\",\\\"success\\\":false,\\\"validation_errors\\\":[{\\\"loc\\\":[],\\\"msg\\\":\\\"Unexpected value\\\",\\\"type\\\":\\\"unexpected\\\"}]}\",\"result_hash\":\"800e0aaf398f3a8d70e2786917b311e47525a787aa27967d28a4ea0b6352720c\",\"started_at\":\"2026-01-01T00:00:00+00:00\",\"status\":\"arg_error\",\"strict_sent\":null,\"tool_call_id\":\"call_0\",\"tool_name\":\"get_expression_grammar\",\"version_after\":null,\"version_before\":3,\"wire_conformant\":false}",
+              "status": "arg_error",
+              "tool": "get_expression_grammar"
+            },
+            "settled": {
+              "availability": "present",
+              "call_id": "call_0",
+              "canonical": "{\"error\":\"Tool 'get_expression_grammar' arguments do not match the declared schema.\",\"error_code\":\"schema_validation\",\"repair_instruction\":\"This tool takes no arguments. Call it with {}.\",\"success\":false,\"validation_errors\":[{\"loc\":[],\"msg\":\"Unexpected value\",\"type\":\"unexpected\"}]}",
+              "digest": "800e0aaf398f3a8d70e2786917b311e47525a787aa27967d28a4ea0b6352720c",
+              "reloaded_json": "{\"actor\":\"composer-web:anonymous\",\"arguments_canonical\":\"{\\\"_elspeth_no_arguments\\\":true}\",\"arguments_hash\":\"5e3c5df7ebbdb112192897d66a9c126c58b4059c21bcf18e09ab2912df4f307b\",\"cache_hit\":false,\"error_category\":\"schema_shape\",\"error_class\":\"ToolArgumentError\",\"error_message\":\"'tool arguments' must be an object conforming to the declared argument schema, got invalid_schema\",\"finished_at\":\"2026-01-01T00:00:00+00:00\",\"latency_ms\":1,\"result_canonical\":\"{\\\"error\\\":\\\"Tool 'get_expression_grammar' arguments do not match the declared schema.\\\",\\\"error_code\\\":\\\"schema_validation\\\",\\\"repair_instruction\\\":\\\"This tool takes no arguments. Call it with {}.\\\",\\\"success\\\":false,\\\"validation_errors\\\":[{\\\"loc\\\":[],\\\"msg\\\":\\\"Unexpected value\\\",\\\"type\\\":\\\"unexpected\\\"}]}\",\"result_hash\":\"800e0aaf398f3a8d70e2786917b311e47525a787aa27967d28a4ea0b6352720c\",\"started_at\":\"2026-01-01T00:00:00+00:00\",\"status\":\"arg_error\",\"strict_sent\":null,\"tool_call_id\":\"call_0\",\"tool_name\":\"get_expression_grammar\",\"version_after\":null,\"version_before\":3,\"wire_conformant\":false}",
+              "status": "arg_error",
+              "tool": "get_expression_grammar"
+            }
+          },
+          "meaningful_fields": [],
+          "received_arguments_json": "{\"_elspeth_no_arguments\": true}",
+          "resources": {
+            "attempt": null,
+            "blob_writes": [
+              0,
+              0
+            ],
+            "information": null,
+            "pending_proposals": [
+              0,
+              0
+            ],
+            "review_writes": [
+              0,
+              0
+            ]
+          },
+          "state": {
+            "after": {
+              "edges": [],
+              "metadata": {
+                "description": "Saved description",
+                "name": "Orders"
+              },
+              "nodes": [],
+              "outputs": [
+                {
+                  "name": "main",
+                  "on_write_failure": "discard",
+                  "options": {
+                    "path": "/data/outputs/00000000-0000-4000-8000-000000000001/out.csv",
+                    "schema": {
+                      "mode": "observed"
+                    }
+                  },
+                  "plugin": "csv"
+                }
+              ],
+              "sources": {
+                "source": {
+                  "on_success": "main",
+                  "on_validation_failure": "discard",
+                  "options": {
+                    "path": "/data/blobs/00000000-0000-4000-8000-000000000001/input.csv",
+                    "schema": {
+                      "mode": "observed"
+                    }
+                  },
+                  "plugin": "csv"
+                }
+              },
+              "version": 3
+            },
+            "before": {
+              "edges": [],
+              "metadata": {
+                "description": "Saved description",
+                "name": "Orders"
+              },
+              "nodes": [],
+              "outputs": [
+                {
+                  "name": "main",
+                  "on_write_failure": "discard",
+                  "options": {
+                    "path": "/data/outputs/00000000-0000-4000-8000-000000000001/out.csv",
+                    "schema": {
+                      "mode": "observed"
+                    }
+                  },
+                  "plugin": "csv"
+                }
+              ],
+              "sources": {
+                "source": {
+                  "on_success": "main",
+                  "on_validation_failure": "discard",
+                  "options": {
+                    "path": "/data/blobs/00000000-0000-4000-8000-000000000001/input.csv",
+                    "schema": {
+                      "mode": "observed"
+                    }
+                  },
+                  "plugin": "csv"
+                }
+              },
+              "version": 3
+            }
+          },
+          "wire": {
+            "availability": "present",
+            "blocks": [
+              {
+                "call_id": "call_0",
+                "role": "tool",
+                "text": "{\"success\": false, \"error_code\": \"schema_validation\", \"error\": \"Tool 'get_expression_grammar' arguments do not match the declared schema.\", \"validation_errors\": [{\"loc\": [], \"msg\": \"Unexpected value\", \"type\": \"unexpected\"}], \"repair_instruction\": \"This tool takes no arguments. Call it with {}.\"}"
+              }
+            ],
+            "next_provider_request_count": 1,
+            "sdk_is_error": null,
+            "strict_stamp": null,
+            "wire_conformant": false
+          }
+        }
+      ],
+      "variant_id": "web.none"
+    },
+    {
+      "admission": "adapter",
+      "carrier": "planner-turn",
+      "dialect": "none",
+      "lifecycle": "call",
+      "offer_profile": "full",
+      "path": "planner",
+      "steps": [
+        {
+          "actual": {
+            "actual_type": "invalid_schema",
+            "argument": "tool arguments",
+            "category": "schema_shape",
+            "code": "schema_validation",
+            "expected": "an object conforming to the declared argument schema",
+            "kind": "raised",
+            "python_type": "elspeth.web.composer.protocol.ToolArgumentError",
+            "safe_message": "'tool arguments' must be an object conforming to the declared argument schema, got invalid_schema",
+            "schema_violations": [
+              {
+                "code": "unexpected",
+                "loc": [],
+                "remove_root_extras": true
+              }
+            ]
+          },
+          "admitted_arguments_json": null,
+          "call_id": "call_0",
+          "evidence": {
+            "admitted": {
+              "availability": "absent"
+            },
+            "prepared": {
+              "availability": "not-applicable"
+            },
+            "received": {
+              "availability": "present",
+              "call_id": "call_0",
+              "canonical": "{\"_elspeth_no_arguments\":true}",
+              "digest": "5e3c5df7ebbdb112192897d66a9c126c58b4059c21bcf18e09ab2912df4f307b",
+              "reloaded_json": "{\"actor\":\"planner-user\",\"arguments_canonical\":\"{\\\"_elspeth_no_arguments\\\":true}\",\"arguments_hash\":\"5e3c5df7ebbdb112192897d66a9c126c58b4059c21bcf18e09ab2912df4f307b\",\"cache_hit\":false,\"error_category\":\"schema_shape\",\"error_class\":\"ToolArgumentError\",\"error_message\":\"'tool arguments' must be an object conforming to the declared argument schema, got invalid_schema\",\"finished_at\":\"2026-01-01T00:00:00+00:00\",\"latency_ms\":1,\"result_canonical\":\"{\\\"error\\\":\\\"Tool 'get_expression_grammar' arguments do not match the declared schema.\\\",\\\"error_code\\\":\\\"schema_validation\\\",\\\"repair_instruction\\\":\\\"This tool takes no arguments. Call it with {}.\\\",\\\"success\\\":false,\\\"validation_errors\\\":[{\\\"loc\\\":[],\\\"msg\\\":\\\"Unexpected value\\\",\\\"type\\\":\\\"unexpected\\\"}]}\",\"result_hash\":\"800e0aaf398f3a8d70e2786917b311e47525a787aa27967d28a4ea0b6352720c\",\"started_at\":\"2026-01-01T00:00:00+00:00\",\"status\":\"arg_error\",\"strict_sent\":null,\"tool_call_id\":\"call_0\",\"tool_name\":\"get_expression_grammar\",\"version_after\":null,\"version_before\":1,\"wire_conformant\":false}",
+              "status": "arg_error",
+              "tool": "get_expression_grammar"
+            },
+            "settled": {
+              "availability": "present",
+              "call_id": "call_0",
+              "canonical": "{\"error\":\"Tool 'get_expression_grammar' arguments do not match the declared schema.\",\"error_code\":\"schema_validation\",\"repair_instruction\":\"This tool takes no arguments. Call it with {}.\",\"success\":false,\"validation_errors\":[{\"loc\":[],\"msg\":\"Unexpected value\",\"type\":\"unexpected\"}]}",
+              "digest": "800e0aaf398f3a8d70e2786917b311e47525a787aa27967d28a4ea0b6352720c",
+              "reloaded_json": "{\"actor\":\"planner-user\",\"arguments_canonical\":\"{\\\"_elspeth_no_arguments\\\":true}\",\"arguments_hash\":\"5e3c5df7ebbdb112192897d66a9c126c58b4059c21bcf18e09ab2912df4f307b\",\"cache_hit\":false,\"error_category\":\"schema_shape\",\"error_class\":\"ToolArgumentError\",\"error_message\":\"'tool arguments' must be an object conforming to the declared argument schema, got invalid_schema\",\"finished_at\":\"2026-01-01T00:00:00+00:00\",\"latency_ms\":1,\"result_canonical\":\"{\\\"error\\\":\\\"Tool 'get_expression_grammar' arguments do not match the declared schema.\\\",\\\"error_code\\\":\\\"schema_validation\\\",\\\"repair_instruction\\\":\\\"This tool takes no arguments. Call it with {}.\\\",\\\"success\\\":false,\\\"validation_errors\\\":[{\\\"loc\\\":[],\\\"msg\\\":\\\"Unexpected value\\\",\\\"type\\\":\\\"unexpected\\\"}]}\",\"result_hash\":\"800e0aaf398f3a8d70e2786917b311e47525a787aa27967d28a4ea0b6352720c\",\"started_at\":\"2026-01-01T00:00:00+00:00\",\"status\":\"arg_error\",\"strict_sent\":null,\"tool_call_id\":\"call_0\",\"tool_name\":\"get_expression_grammar\",\"version_after\":null,\"version_before\":1,\"wire_conformant\":false}",
+              "status": "arg_error",
+              "tool": "get_expression_grammar"
+            }
+          },
+          "meaningful_fields": [],
+          "received_arguments_json": "{\"_elspeth_no_arguments\": true}",
+          "resources": {
+            "attempt": [
+              "discovery_executed"
+            ],
+            "blob_writes": [
+              0,
+              0
+            ],
+            "information": [
+              [
+                "expression.grammar"
+              ],
+              []
+            ],
+            "pending_proposals": [
+              0,
+              0
+            ],
+            "review_writes": [
+              0,
+              0
+            ]
+          },
+          "state": {
+            "after": {
+              "edges": [],
+              "metadata": {
+                "description": "",
+                "name": "Untitled Pipeline"
+              },
+              "nodes": [],
+              "outputs": [],
+              "sources": {},
+              "version": 1
+            },
+            "before": {
+              "edges": [],
+              "metadata": {
+                "description": "",
+                "name": "Untitled Pipeline"
+              },
+              "nodes": [],
+              "outputs": [],
+              "sources": {},
+              "version": 1
+            }
+          },
+          "wire": {
+            "availability": "present",
+            "blocks": [
+              {
+                "call_id": "call_0",
+                "role": "tool",
+                "text": "{\"success\": false, \"error_code\": \"schema_validation\", \"error\": \"Tool 'get_expression_grammar' arguments do not match the declared schema.\", \"validation_errors\": [{\"loc\": [], \"msg\": \"Unexpected value\", \"type\": \"unexpected\"}], \"repair_instruction\": \"This tool takes no arguments. Call it with {}.\"}"
+              }
+            ],
+            "next_provider_request_count": 1,
+            "sdk_is_error": null,
+            "strict_stamp": null,
+            "wire_conformant": false
+          }
+        }
+      ],
+      "variant_id": "planner.none"
+    }
+  ]
+}

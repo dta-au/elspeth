@@ -5,6 +5,7 @@ from __future__ import annotations
 import ast
 from dataclasses import replace
 from datetime import date
+from functools import cache
 from pathlib import Path, PurePosixPath
 
 import pytest
@@ -23,7 +24,13 @@ from elspeth.web.composer.tool_dictionary.owners import (
     mcp_session_parser_ref,
     resolve_owner,
 )
-from elspeth.web.composer.tool_dictionary.records import InventoryVerdict, SchemaDocument, evaluate_inventory, mcp_session_arguments_record
+from elspeth.web.composer.tool_dictionary.records import (
+    FloorAssessment,
+    InventoryVerdict,
+    SchemaDocument,
+    evaluate_inventory,
+    mcp_session_arguments_record,
+)
 from elspeth.web.composer.tool_dictionary.yaml_contracts import (
     Backlog,
     BacklogMember,
@@ -41,6 +48,7 @@ from elspeth.web.composer.tool_dictionary.yaml_contracts import (
     parse_shared,
 )
 from elspeth.web.composer.tools._registry import _REGISTERED_TOOLS
+from tests.unit.web.composer.tool_dictionary.binder import assess_entries
 from tests.unit.web.composer.tool_dictionary.snapshot import snapshot_live_registrars
 
 ROOT = Path(__file__).resolve().parents[5]
@@ -52,6 +60,12 @@ def _entries() -> tuple[EntryDocument, ...]:
     return tuple(parse_entry(path) for path in sorted(ENTRIES.glob("*.yaml")) if path.name != "shared.yaml")
 
 
+@cache
+def _assessments() -> tuple[FloorAssessment, ...]:
+    """The proofs that the approved files give today. Without them every reviewed claim is owed."""
+    return assess_entries(ROOT, snapshot_live_registrars(), _entries(), parse_shared(ENTRIES / "shared.yaml"))
+
+
 def test_live_universe_and_inventory() -> None:
     snapshot = snapshot_live_registrars()
     assert "set_metadata" in snapshot.universe
@@ -60,10 +74,14 @@ def test_live_universe_and_inventory() -> None:
     assert len(snapshot.planner_none) == len(snapshot.planner_strict) == 23
     entries = _entries()
     backlog = parse_backlog(BACKLOG)
-    records = check_inventory(snapshot, entries, backlog)
+    records = check_inventory(snapshot, entries, backlog, _assessments())
     assert len(records) == 55
     assert {record.tool.value for record in records} == snapshot.universe
-    assert {evaluate_inventory(record, None).verdict for record in records} == {InventoryVerdict.INVENTORY_ONLY}
+    proofs = {assessment.tool: assessment for assessment in _assessments()}
+    verdicts = {record.tool: evaluate_inventory(record, proofs.get(record.tool)).verdict for record in records}
+    # The proof decides which tools are verified. This list only makes a lost or a new one visible here.
+    assert {tool.value for tool, verdict in verdicts.items() if verdict is InventoryVerdict.VERIFIED} == {"get_expression_grammar"}
+    assert InventoryVerdict.DIVERGENT not in verdicts.values()
     audit = next(record for record in records if record.tool.value == "get_audit_info")
     assert len(audit.members) == 7
     shared = parse_shared(ENTRIES / "shared.yaml").claims
@@ -114,7 +132,7 @@ def test_g4_swap_backlog_names() -> None:
     replacement = BacklogMember(old.tool, replace(old.claim, claim_id="qualification.other"))
     changed = replace(backlog, outstanding=(replacement, *backlog.outstanding[1:]))
     with pytest.raises(BacklogMismatch) as mismatch:
-        check_inventory(snapshot_live_registrars(), _entries(), changed)
+        check_inventory(snapshot_live_registrars(), _entries(), changed, _assessments())
     assert mismatch.value.missing == frozenset({old.claim})
     assert mismatch.value.unexpected == frozenset({replacement.claim})
 
@@ -158,7 +176,7 @@ def test_g4_rejects_surface_drift_even_when_all_entries_still_exist() -> None:
     snapshot = snapshot_live_registrars()
     entries = _entries()
     backlog = parse_backlog(BACKLOG)
-    check_inventory(snapshot, entries, backlog)
+    check_inventory(snapshot, entries, backlog, _assessments())
     for field, names in {
         "web_none": snapshot.web_none,
         "web_strict": snapshot.web_strict,
@@ -197,7 +215,7 @@ def test_g4_omitted_registrar() -> None:
 def test_declared_kinds_follow_tool_identity_when_the_offer_is_reordered() -> None:
     snapshot = snapshot_live_registrars()
     reordered = replace(snapshot, declared=tuple(reversed(snapshot.declared)))
-    records = check_inventory(reordered, _entries(), parse_backlog(BACKLOG))
+    records = check_inventory(reordered, _entries(), parse_backlog(BACKLOG), _assessments())
     actual = {record.tool.value: record.kind for record in records if record.kind is not None}
     assert actual == {tool.name: tool.kind for tool in _REGISTERED_TOOLS}
 
@@ -230,8 +248,18 @@ def test_g4_unearned_retirement() -> None:
     backlog = parse_backlog(BACKLOG)
     changed = replace(backlog, outstanding=backlog.outstanding[1:])
     with pytest.raises(BacklogMismatch) as mismatch:
-        check_inventory(snapshot_live_registrars(), _entries(), changed)
+        check_inventory(snapshot_live_registrars(), _entries(), changed, _assessments())
     assert mismatch.value.missing == frozenset({backlog.outstanding[0].claim})
+    assert mismatch.value.unexpected == frozenset()
+
+
+def test_g4_a_proven_tool_without_its_proof_owes_every_claim_again() -> None:
+    """The backlog no longer names the verified tool, so that only the computed proof keeps the inventory consistent."""
+    proven = tuple(assessment for assessment in _assessments() if assessment.complete)
+    assert proven
+    with pytest.raises(BacklogMismatch) as mismatch:
+        check_inventory(snapshot_live_registrars(), _entries(), parse_backlog(BACKLOG))
+    assert mismatch.value.missing == frozenset(claim for assessment in proven for claim in assessment.claims)
     assert mismatch.value.unexpected == frozenset()
 
 

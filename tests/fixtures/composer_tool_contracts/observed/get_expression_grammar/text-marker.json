@@ -1,0 +1,278 @@
+{
+  "case_id": "text-marker",
+  "observed_on": "528b9bf543a860d594908cc1da1cd4021959c846",
+  "schema_version": 1,
+  "tool": "get_expression_grammar",
+  "variants": [
+    {
+      "admission": "adapter",
+      "carrier": "web-turn",
+      "dialect": "openai_strict",
+      "lifecycle": "call",
+      "offer_profile": "full",
+      "path": "web",
+      "steps": [
+        {
+          "actual": {
+            "actual_type": "invalid_schema",
+            "argument": "tool arguments",
+            "category": "wire_envelope",
+            "code": "invalid_wire_envelope",
+            "expected": "an object conforming to the declared argument schema. Match the tool's declared JSON types. Supply object and array fields as actual JSON objects and arrays, not strings containing JSON.",
+            "kind": "raised",
+            "python_type": "elspeth.web.composer.protocol.ToolArgumentError",
+            "safe_message": "'tool arguments' must be an object conforming to the declared argument schema. Match the tool's declared JSON types. Supply object and array fields as actual JSON objects and arrays, not strings containing JSON., got invalid_schema",
+            "schema_violations": []
+          },
+          "admitted_arguments_json": null,
+          "call_id": "call_0",
+          "evidence": {
+            "admitted": {
+              "availability": "absent"
+            },
+            "prepared": {
+              "availability": "not-applicable"
+            },
+            "received": {
+              "availability": "present",
+              "call_id": "call_0",
+              "canonical": "{\"_redaction_status\":\"invalid_tool_arguments\",\"error_class\":\"ToolArgumentError\"}",
+              "digest": "8b978a63953ad773ff168a45d5cd58328da2c8d38d4c4cab1184835f426d98be",
+              "reloaded_json": "{\"actor\":\"composer-web:anonymous\",\"arguments_canonical\":\"{\\\"_redaction_status\\\":\\\"invalid_tool_arguments\\\",\\\"error_class\\\":\\\"ToolArgumentError\\\"}\",\"arguments_hash\":\"8b978a63953ad773ff168a45d5cd58328da2c8d38d4c4cab1184835f426d98be\",\"cache_hit\":false,\"error_category\":\"wire_envelope\",\"error_class\":\"ToolArgumentError\",\"error_message\":\"Tool 'get_expression_grammar' takes no semantic arguments. Call it with {\\\"_elspeth_no_arguments\\\": true} exactly.\",\"finished_at\":\"2026-01-01T00:00:00+00:00\",\"latency_ms\":1,\"result_canonical\":\"{\\\"error\\\":\\\"Tool 'get_expression_grammar' takes no semantic arguments. Call it with {\\\\\\\"_elspeth_no_arguments\\\\\\\": true} exactly.\\\",\\\"error_code\\\":\\\"invalid_wire_envelope\\\",\\\"success\\\":false}\",\"result_hash\":\"b88657fbbfb7a83e6dc25b8deb751d4e937fff73b4f11ea3057a0b6fcf6507e7\",\"started_at\":\"2026-01-01T00:00:00+00:00\",\"status\":\"arg_error\",\"strict_sent\":true,\"tool_call_id\":\"call_0\",\"tool_name\":\"get_expression_grammar\",\"version_after\":null,\"version_before\":3,\"wire_conformant\":false}",
+              "status": "arg_error",
+              "tool": "get_expression_grammar"
+            },
+            "settled": {
+              "availability": "present",
+              "call_id": "call_0",
+              "canonical": "{\"error\":\"Tool 'get_expression_grammar' takes no semantic arguments. Call it with {\\\"_elspeth_no_arguments\\\": true} exactly.\",\"error_code\":\"invalid_wire_envelope\",\"success\":false}",
+              "digest": "b88657fbbfb7a83e6dc25b8deb751d4e937fff73b4f11ea3057a0b6fcf6507e7",
+              "reloaded_json": "{\"actor\":\"composer-web:anonymous\",\"arguments_canonical\":\"{\\\"_redaction_status\\\":\\\"invalid_tool_arguments\\\",\\\"error_class\\\":\\\"ToolArgumentError\\\"}\",\"arguments_hash\":\"8b978a63953ad773ff168a45d5cd58328da2c8d38d4c4cab1184835f426d98be\",\"cache_hit\":false,\"error_category\":\"wire_envelope\",\"error_class\":\"ToolArgumentError\",\"error_message\":\"Tool 'get_expression_grammar' takes no semantic arguments. Call it with {\\\"_elspeth_no_arguments\\\": true} exactly.\",\"finished_at\":\"2026-01-01T00:00:00+00:00\",\"latency_ms\":1,\"result_canonical\":\"{\\\"error\\\":\\\"Tool 'get_expression_grammar' takes no semantic arguments. Call it with {\\\\\\\"_elspeth_no_arguments\\\\\\\": true} exactly.\\\",\\\"error_code\\\":\\\"invalid_wire_envelope\\\",\\\"success\\\":false}\",\"result_hash\":\"b88657fbbfb7a83e6dc25b8deb751d4e937fff73b4f11ea3057a0b6fcf6507e7\",\"started_at\":\"2026-01-01T00:00:00+00:00\",\"status\":\"arg_error\",\"strict_sent\":true,\"tool_call_id\":\"call_0\",\"tool_name\":\"get_expression_grammar\",\"version_after\":null,\"version_before\":3,\"wire_conformant\":false}",
+              "status": "arg_error",
+              "tool": "get_expression_grammar"
+            }
+          },
+          "meaningful_fields": [],
+          "received_arguments_json": "{\"_elspeth_no_arguments\": \"yes\"}",
+          "resources": {
+            "attempt": null,
+            "blob_writes": [
+              0,
+              0
+            ],
+            "information": null,
+            "pending_proposals": [
+              0,
+              0
+            ],
+            "review_writes": [
+              0,
+              0
+            ]
+          },
+          "state": {
+            "after": {
+              "edges": [],
+              "metadata": {
+                "description": "Saved description",
+                "name": "Orders"
+              },
+              "nodes": [],
+              "outputs": [
+                {
+                  "name": "main",
+                  "on_write_failure": "discard",
+                  "options": {
+                    "path": "/data/outputs/00000000-0000-4000-8000-000000000001/out.csv",
+                    "schema": {
+                      "mode": "observed"
+                    }
+                  },
+                  "plugin": "csv"
+                }
+              ],
+              "sources": {
+                "source": {
+                  "on_success": "main",
+                  "on_validation_failure": "discard",
+                  "options": {
+                    "path": "/data/blobs/00000000-0000-4000-8000-000000000001/input.csv",
+                    "schema": {
+                      "mode": "observed"
+                    }
+                  },
+                  "plugin": "csv"
+                }
+              },
+              "version": 3
+            },
+            "before": {
+              "edges": [],
+              "metadata": {
+                "description": "Saved description",
+                "name": "Orders"
+              },
+              "nodes": [],
+              "outputs": [
+                {
+                  "name": "main",
+                  "on_write_failure": "discard",
+                  "options": {
+                    "path": "/data/outputs/00000000-0000-4000-8000-000000000001/out.csv",
+                    "schema": {
+                      "mode": "observed"
+                    }
+                  },
+                  "plugin": "csv"
+                }
+              ],
+              "sources": {
+                "source": {
+                  "on_success": "main",
+                  "on_validation_failure": "discard",
+                  "options": {
+                    "path": "/data/blobs/00000000-0000-4000-8000-000000000001/input.csv",
+                    "schema": {
+                      "mode": "observed"
+                    }
+                  },
+                  "plugin": "csv"
+                }
+              },
+              "version": 3
+            }
+          },
+          "wire": {
+            "availability": "present",
+            "blocks": [
+              {
+                "call_id": "call_0",
+                "role": "tool",
+                "text": "{\"success\": false, \"error_code\": \"invalid_wire_envelope\", \"error\": \"Tool 'get_expression_grammar' takes no semantic arguments. Call it with {\\\"_elspeth_no_arguments\\\": true} exactly.\"}"
+              }
+            ],
+            "next_provider_request_count": 1,
+            "sdk_is_error": null,
+            "strict_stamp": true,
+            "wire_conformant": false
+          }
+        }
+      ],
+      "variant_id": "web.openai_strict"
+    },
+    {
+      "admission": "adapter",
+      "carrier": "planner-turn",
+      "dialect": "openai_strict",
+      "lifecycle": "call",
+      "offer_profile": "full",
+      "path": "planner",
+      "steps": [
+        {
+          "actual": {
+            "actual_type": "invalid_schema",
+            "argument": "tool arguments",
+            "category": "wire_envelope",
+            "code": "invalid_wire_envelope",
+            "expected": "an object conforming to the declared argument schema. Match the tool's declared JSON types. Supply object and array fields as actual JSON objects and arrays, not strings containing JSON.",
+            "kind": "raised",
+            "python_type": "elspeth.web.composer.protocol.ToolArgumentError",
+            "safe_message": "'tool arguments' must be an object conforming to the declared argument schema. Match the tool's declared JSON types. Supply object and array fields as actual JSON objects and arrays, not strings containing JSON., got invalid_schema",
+            "schema_violations": []
+          },
+          "admitted_arguments_json": null,
+          "call_id": "call_0",
+          "evidence": {
+            "admitted": {
+              "availability": "absent"
+            },
+            "prepared": {
+              "availability": "not-applicable"
+            },
+            "received": {
+              "availability": "present",
+              "call_id": "call_0",
+              "canonical": "{\"_invalid_wire_arguments\":true,\"field_count\":1}",
+              "digest": "95a6186e75f3176a69ff43a903a77aa8e33521679312f09467648e5d391333d9",
+              "reloaded_json": "{\"actor\":\"planner-user\",\"arguments_canonical\":\"{\\\"_invalid_wire_arguments\\\":true,\\\"field_count\\\":1}\",\"arguments_hash\":\"95a6186e75f3176a69ff43a903a77aa8e33521679312f09467648e5d391333d9\",\"cache_hit\":false,\"error_category\":\"wire_envelope\",\"error_class\":\"ToolArgumentError\",\"error_message\":\"'tool arguments' must be an object conforming to the declared argument schema. Match the tool's declared JSON types. Supply object and array fields as actual JSON objects and arrays, not strings containing JSON., got invalid_schema\",\"finished_at\":\"2026-01-01T00:00:00+00:00\",\"latency_ms\":1,\"result_canonical\":\"{\\\"error\\\":\\\"Tool 'get_expression_grammar' takes no semantic arguments. Call it with {\\\\\\\"_elspeth_no_arguments\\\\\\\": true} exactly.\\\",\\\"error_code\\\":\\\"invalid_wire_envelope\\\",\\\"success\\\":false}\",\"result_hash\":\"b88657fbbfb7a83e6dc25b8deb751d4e937fff73b4f11ea3057a0b6fcf6507e7\",\"started_at\":\"2026-01-01T00:00:00+00:00\",\"status\":\"arg_error\",\"strict_sent\":true,\"tool_call_id\":\"call_0\",\"tool_name\":\"get_expression_grammar\",\"version_after\":null,\"version_before\":1,\"wire_conformant\":false}",
+              "status": "arg_error",
+              "tool": "get_expression_grammar"
+            },
+            "settled": {
+              "availability": "present",
+              "call_id": "call_0",
+              "canonical": "{\"error\":\"Tool 'get_expression_grammar' takes no semantic arguments. Call it with {\\\"_elspeth_no_arguments\\\": true} exactly.\",\"error_code\":\"invalid_wire_envelope\",\"success\":false}",
+              "digest": "b88657fbbfb7a83e6dc25b8deb751d4e937fff73b4f11ea3057a0b6fcf6507e7",
+              "reloaded_json": "{\"actor\":\"planner-user\",\"arguments_canonical\":\"{\\\"_invalid_wire_arguments\\\":true,\\\"field_count\\\":1}\",\"arguments_hash\":\"95a6186e75f3176a69ff43a903a77aa8e33521679312f09467648e5d391333d9\",\"cache_hit\":false,\"error_category\":\"wire_envelope\",\"error_class\":\"ToolArgumentError\",\"error_message\":\"'tool arguments' must be an object conforming to the declared argument schema. Match the tool's declared JSON types. Supply object and array fields as actual JSON objects and arrays, not strings containing JSON., got invalid_schema\",\"finished_at\":\"2026-01-01T00:00:00+00:00\",\"latency_ms\":1,\"result_canonical\":\"{\\\"error\\\":\\\"Tool 'get_expression_grammar' takes no semantic arguments. Call it with {\\\\\\\"_elspeth_no_arguments\\\\\\\": true} exactly.\\\",\\\"error_code\\\":\\\"invalid_wire_envelope\\\",\\\"success\\\":false}\",\"result_hash\":\"b88657fbbfb7a83e6dc25b8deb751d4e937fff73b4f11ea3057a0b6fcf6507e7\",\"started_at\":\"2026-01-01T00:00:00+00:00\",\"status\":\"arg_error\",\"strict_sent\":true,\"tool_call_id\":\"call_0\",\"tool_name\":\"get_expression_grammar\",\"version_after\":null,\"version_before\":1,\"wire_conformant\":false}",
+              "status": "arg_error",
+              "tool": "get_expression_grammar"
+            }
+          },
+          "meaningful_fields": [],
+          "received_arguments_json": "{\"_elspeth_no_arguments\": \"yes\"}",
+          "resources": {
+            "attempt": [
+              "discovery_executed",
+              "invalid_wire_envelope"
+            ],
+            "blob_writes": [
+              0,
+              0
+            ],
+            "information": [
+              [],
+              []
+            ],
+            "pending_proposals": [
+              0,
+              0
+            ],
+            "review_writes": [
+              0,
+              0
+            ]
+          },
+          "state": {
+            "after": {
+              "edges": [],
+              "metadata": {
+                "description": "",
+                "name": "Untitled Pipeline"
+              },
+              "nodes": [],
+              "outputs": [],
+              "sources": {},
+              "version": 1
+            },
+            "before": {
+              "edges": [],
+              "metadata": {
+                "description": "",
+                "name": "Untitled Pipeline"
+              },
+              "nodes": [],
+              "outputs": [],
+              "sources": {},
+              "version": 1
+            }
+          },
+          "wire": {
+            "availability": "present",
+            "blocks": [
+              {
+                "call_id": "call_0",
+                "role": "tool",
+                "text": "{\"success\": false, \"error_code\": \"invalid_wire_envelope\", \"error\": \"Tool 'get_expression_grammar' takes no semantic arguments. Call it with {\\\"_elspeth_no_arguments\\\": true} exactly.\"}"
+              }
+            ],
+            "next_provider_request_count": 1,
+            "sdk_is_error": null,
+            "strict_stamp": true,
+            "wire_conformant": false
+          }
+        }
+      ],
+      "variant_id": "planner.openai_strict"
+    }
+  ]
+}

@@ -48,10 +48,6 @@ outstanding:
     claim:
       namespace: get_blob_metadata
       claim_id: qualification.complete
-  - tool: get_expression_grammar
-    claim:
-      namespace: get_expression_grammar
-      claim_id: qualification.complete
   - tool: get_pipeline_state
     claim:
       namespace: get_pipeline_state

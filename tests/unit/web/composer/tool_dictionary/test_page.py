@@ -18,7 +18,7 @@ from elspeth.web.composer.tool_dictionary.records import (
     evaluate_inventory,
 )
 from tests.unit.web.composer.tool_dictionary.snapshot import snapshot_live_registrars
-from tests.unit.web.composer.tool_dictionary.test_step1a import ROOT, _entries
+from tests.unit.web.composer.tool_dictionary.test_step1a import ROOT, _assessments, _entries
 
 type _Inventory = tuple[tuple[InventoryRecord, ...], tuple[ComputedInventoryVerdict, ...]]
 
@@ -26,7 +26,8 @@ type _Inventory = tuple[tuple[InventoryRecord, ...], tuple[ComputedInventoryVerd
 @pytest.fixture(scope="module")
 def inventory() -> _Inventory:
     records = inventory_records(snapshot_live_registrars(), _entries())
-    return records, tuple(evaluate_inventory(record, None) for record in records)
+    proofs = {assessment.tool: assessment for assessment in _assessments()}
+    return records, tuple(evaluate_inventory(record, proofs.get(record.tool)) for record in records)
 
 
 def _row(block: str, name: str) -> str:
@@ -83,8 +84,14 @@ def test_the_page_says_what_the_proof_says(inventory: _Inventory) -> None:
     def row(verdict: ComputedInventoryVerdict) -> str:
         return _row(page.render_block(records, (*verdicts[:index], verdict, *verdicts[index + 1 :])), name)
 
-    base = verdicts[index]
-    assert "Not yet verified: its rules are not reviewed" in row(base)
+    base = evaluate_inventory(records[index], None)
+    assert "Verified: one argument contract on 7 paths, with the shared difference below" in _row(
+        page.render_block(records, verdicts), name
+    )
+    assert "1 of them has a verified contract" in page.render_block(records, verdicts)
+    none = tuple(evaluate_inventory(record, None) for record in records)
+    assert "0 of them have a verified contract" in page.render_block(records, none)
+    assert "Not yet verified: its rules are not reviewed" in _row(page.render_block(records, none), "set_metadata")
     rules = tuple(ClaimRef(base.tool, f"rule.{number}") for number in range(3))
     assert "Not yet verified: 3 rules not fully shown" in row(replace(base, outstanding=rules))
     verified = replace(base, verdict=InventoryVerdict.VERIFIED, outstanding=())
