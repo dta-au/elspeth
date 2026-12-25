@@ -160,6 +160,13 @@ def test_a_resume_that_loses_its_database_leaves_the_run_resumable(tmp_path: Pat
     assert "The output (database) could not be reached to check what it already holds (OperationalError)." in stopped.stderr
     assert "Traceback" not in stopped.output
 
+    # The next resume finds no database before it asks what the output already holds.
+    stopped = runner.invoke(app, ["resume", run_id, "--settings", str(settings), "--execute"])
+    assert (stopped.exit_code, _recorded(tmp_path)[1]) == (1, "failed"), stopped.output
+    assert "Its existing output cannot be read (OperationalError)." in stopped.stderr
+    assert "Traceback" not in stopped.output
+    assert isinstance(stopped.exception, SystemExit)
+
     (tmp_path / "away").rename(folder)
     resumed = runner.invoke(app, ["resume", run_id, "--settings", str(settings), "--execute"])
 

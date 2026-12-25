@@ -304,7 +304,7 @@ class CSVSink(BaseSink, SinkEffectAuditContextCapability, ReplanningSinkEffectCa
     name = "csv"
     determinism = Determinism.IO_WRITE
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:83d8ec2aa4915c0b"
+    source_file_hash: str | None = "sha256:bbed5c7676f21224"
     config_model = CSVSinkConfig
     effect_protocol_version = SINK_EFFECT_PROTOCOL_VERSION
     effect_call_type = CallType.FILESYSTEM
@@ -437,7 +437,12 @@ class CSVSink(BaseSink, SinkEffectAuditContextCapability, ReplanningSinkEffectCa
         if not self._path.exists():
             return OutputValidationResult.success()
 
-        existing = _header_in_file(self._path, encoding=self._encoding, delimiter=self._delimiter)
+        try:
+            existing = _header_in_file(self._path, encoding=self._encoding, delimiter=self._delimiter)
+        except UnicodeError:
+            return OutputValidationResult.failure(message=f"Existing CSV file is not valid {self._encoding}")
+        except csv.Error as exc:
+            return OutputValidationResult.failure(message=f"Existing CSV header cannot be read: {exc}")
 
         # File without a record = valid (will write headers on first write)
         if not existing:

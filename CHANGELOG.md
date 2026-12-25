@@ -1354,6 +1354,8 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
   releasing a group, writing a page to a sink or recovering an expired lease read the whole run, so the time grew with
   the square of the rows. A store now creates its indexes in one fixed order, and these reads and writes find their
   rows by the narrow index in any order.
+- `elspeth resume` says which appending output cannot be read, and why, when the existing file has another encoding,
+  has no readable CSV header or cannot be opened, or when its database gives no answer. It ended with a Python traceback.
 
 ### Known limits
 

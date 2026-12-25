@@ -12,7 +12,7 @@ from collections.abc import Callable, Collection, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal, NotRequired, Protocol, TypedDict, cast, get_args
+from typing import TYPE_CHECKING, Any, Literal, NoReturn, NotRequired, Protocol, TypedDict, cast, get_args
 
 import click
 import typer
@@ -3781,6 +3781,17 @@ def _emit_output_unavailable(error: SinkEffectTargetUnavailableError, run_id: st
         typer.echo(f"Run {run_id}: {error}", err=True)
 
 
+def _refuse_unreadable_output(sink_name: str, plugin_name: str, error: Exception) -> NoReturn:
+    """End a resume whose appending output gave no answer; nothing was written and the run stays resumable."""
+    # The class name only: a driver's text can hold addresses or values.
+    typer.echo(
+        f"Error: Cannot resume with sink '{sink_name}' (plugin: {plugin_name}). "
+        f"Its existing output cannot be read ({type(error).__name__}). Restore access and resume the run.",
+        err=True,
+    )
+    raise typer.Exit(1) from None
+
+
 def _emit_write_lock_held(error: WriteLockHeldError, output_format: str) -> None:
     """Present registration candidates to the authorized local CLI operator.
 
@@ -4163,6 +4174,8 @@ def resume(
         binding = ready_binding(db, settings_config.payload_store)
         payload_store = FilesystemPayloadStore.open_existing(binding)
 
+        from sqlalchemy.exc import SQLAlchemyError
+
         # Validate an existing output target only where the sink will keep
         # its content: a sink the user configured to append. A write-mode
         # sink rebuilds its output from the run's effect chain and never
@@ -4185,12 +4198,17 @@ def resume(
                         effect_mode=execution_sink_modes[sink_name],
                         graph=execution_graph,
                     )
+                except OSError as e:
+                    _refuse_unreadable_output(sink_name, sink.name, e)
                 except (contract_errors.AuditIntegrityError, contract_errors.PluginContractViolation, NotImplementedError, ValueError) as e:
                     typer.echo(f"Error: Cannot resume with sink '{sink_name}' (plugin: {sink.name}). {e}", err=True)
                     raise typer.Exit(1) from None
 
             elif execution_sink_modes[sink_name] == "append":
-                validation = sink.validate_output_target()
+                try:
+                    validation = sink.validate_output_target()
+                except (OSError, SQLAlchemyError) as e:
+                    _refuse_unreadable_output(sink_name, sink.name, e)
             else:
                 resume_sinks[sink_name] = sink
                 continue
