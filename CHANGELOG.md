@@ -27,6 +27,16 @@ or an image.
 
 ### Upgrade notes
 
+- **Start `elspeth` from the folder that holds your `.env`, or name the file
+  with `--env-file`.** The command line loads the `.env` of the folder it is
+  started in and searches no other folder. If your `.env` is in a folder
+  further up, start from there, or run
+  `elspeth --env-file /path/to/.env run ...`. A script or service that starts
+  in a subfolder needs the option too. A line on stderr gives the path of the
+  file that was loaded, and `--no-dotenv` loads none. LiteLLM's own `.env`
+  search is off, unless you export `LITELLM_MODE=DEV`. The MCP servers, and a
+  web server that you start with `uvicorn`, therefore load no `.env`: export
+  the variables they need.
 - **Keep chat messages within 10,000 characters.** Longer ones are refused.
 - **Finish or cancel running runs before you change the allowed plugins, their
   credentials or the rate limits.** A run that is interrupted across such a
@@ -698,6 +708,11 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
 - A Composer tool call runs only when its tool was in the list sent with that provider request. A call to any other name, including a name that does not exist, is answered with `error_code: "tool_not_offered"` and the tools offered in that request; it is recorded as an argument error in the new `tool_not_offered` category, changes nothing, and the turn or the planning continues within its existing limits; for the planner, identical refused calls in one answer count once towards them. Its arguments are stored as the marker `tool_not_offered`. The planner code `DISCOVERY_ONLY` is removed. Update saved filters that look for such calls under the status `failed` or that planner code: the record is `arg_error` with that category on both paths.
 - Composer plugin hints now carry the tools they depend on. Model and MCP tool results include only the hints whose tools the request offers, as plain text; the catalog API and the `elspeth plugins` commands return every hint as text.
 - Knob schemas report defaults in their field's type (a float default authored as `90` is reported as `90.0`).
+- **One `.env`, from the start folder.** A command loads only the `.env` of the
+  folder it is started in, or the file named with `--env-file`, and prints
+  `Environment loaded from <path>` to stderr. The message for a missing
+  variable says where to put it. `scripts/skill_rgr/run.py` takes
+  `--env-file` and loads no file without it.
 - **Read CLI diagnostics from stderr in JSON mode.** Standard output carries
   only the requested JSON document or event stream. Verbose messages,
   `.env` warnings and console telemetry go to stderr, even when the console

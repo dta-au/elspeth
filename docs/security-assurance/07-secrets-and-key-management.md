@@ -174,8 +174,10 @@ A pipeline's `secrets:` block (`SecretsConfig` in `src/elspeth/core/config.py`)
 selects one source:
 
 - **`env` (default).** Values come from the process environment. The CLI
-  loads a `.env` file first unless `--no-dotenv` is given, and never
-  overrides a variable that is already set. `${VAR}` references in plugin
+  first loads the `.env` of the folder it is started in, or the file named
+  with `--env-file`, unless `--no-dotenv` or `--managed` is given. It prints
+  the path of the loaded file and never overrides a variable that is
+  already set. `${VAR}` references in plugin
   options are then expanded.
 - **`keyvault`.** Each entry in `mapping` names an environment variable and
   the Azure Key Vault secret that fills it

@@ -710,7 +710,7 @@ secrets:
 
 | Source | Behavior |
 |--------|----------|
-| `env` | Secrets come from environment variables / .env file (default) |
+| `env` | Secrets come from environment variables, including those loaded from [a `.env` file](environment-variables.md#automatic-env-loading) (default) |
 | `keyvault` | Secrets loaded from Azure Key Vault using explicit mapping |
 
 **Important:** `vault_url` must be a **literal URL** like `https://my-vault.vault.azure.net`. Environment variable references like `${AZURE_KEYVAULT_URL}` are **not supported** because secrets must be loaded before environment variable resolution occurs.

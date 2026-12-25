@@ -745,9 +745,10 @@ for output naming and typed response details.
 
 ### Keep secrets outside version-controlled YAML
 
-`${OPENROUTER_API_KEY}` expands from the environment. The CLI can load an
-explicit environment file with `elspeth --env-file .env validate --settings
-settings.yaml`; global options go before the subcommand. Existing exported
+`${OPENROUTER_API_KEY}` expands from the environment. The CLI loads the `.env`
+of the folder you start it in. To load another file, name it with `elspeth
+--env-file /path/to/keys.env validate --settings settings.yaml`; global options
+go before the subcommand. Existing exported
 values take precedence. Keep `.env` out of version control. `${VAR:-default}`
 is available for optional non-secret values; missing required variables fail
 configuration loading.

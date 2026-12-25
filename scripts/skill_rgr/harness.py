@@ -36,7 +36,6 @@ verification before any skill edit lands.
 from __future__ import annotations
 
 import json
-import os
 import sys
 import time
 from collections.abc import Callable
@@ -47,34 +46,6 @@ from typing import Any
 # Repo-root import without packaging — matches scripts/cicd convention.
 _REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 sys.path.insert(0, str(_REPO_ROOT / "src"))
-
-
-def _load_dotenv() -> None:
-    """Load OPENROUTER_API_KEY (and friends) from the project .env.
-
-    The composer service uses the same key; loading it here means the
-    harness routes through OpenRouter exactly as production does.  We
-    avoid a hard dep on python-dotenv — a 20-line parser is enough for
-    KEY=value lines and matches what scripts/deploy-vm.sh expects.
-    """
-
-    env_path = _REPO_ROOT / ".env"
-    if not env_path.exists():
-        return
-    for raw in env_path.read_text(encoding="utf-8").splitlines():
-        line = raw.strip()
-        if not line or line.startswith("#") or "=" not in line:
-            continue
-        key, _, value = line.partition("=")
-        key = key.strip()
-        value = value.strip().strip('"').strip("'")
-        if key and key not in os.environ:
-            os.environ[key] = value
-
-
-_load_dotenv()
-
-import litellm  # noqa: E402
 
 from elspeth.contracts.composer_state import CompositionMetadataPayload  # noqa: E402
 from elspeth.web.composer import skills as composer_skills  # noqa: E402
@@ -340,6 +311,8 @@ def run_scenario(
         The transcript as an ordered list of message + tool-result
         dicts.  Persisted to disk under ``transcripts/<scenario>/``.
     """
+
+    import litellm
 
     tools = _tools_for_litellm(get_tool_definitions())
     messages: list[dict[str, Any]] = [

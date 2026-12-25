@@ -26,14 +26,18 @@ Reference for ELSPETH environment variables and `.env` configuration.
 
 ## Automatic .env Loading
 
-ELSPETH automatically loads environment variables from a `.env` file when you run any command. This eliminates the need to manually `source .env` before running pipelines.
+An `elspeth` command loads the `.env` file of the folder you start it in. This eliminates the need to manually `source .env` before running pipelines.
 
 **How it works:**
 
-1. When any `elspeth` command runs, it looks for `.env` in the current directory
-2. If not found, it searches parent directories
-3. Variables from `.env` are loaded into the environment
+1. The command looks for `.env` in the folder you start it in, and in no other folder
+2. `--env-file PATH` before the command loads that file instead
+3. A line on stderr gives the path of the file whose variables were loaded: `Environment loaded from /path/to/.env`
 4. Existing environment variables are **not** overwritten
+
+Commands run with `--managed` load no `.env` file. The LiteLLM library has a
+`.env` search of its own, which ELSPETH keeps off by setting
+`LITELLM_MODE=PRODUCTION` unless you export another value.
 
 ---
 
@@ -1160,7 +1164,7 @@ Fields matching these patterns in your configuration will be HMAC-hashed using `
 
 ## Example .env File
 
-Create a `.env` file in your project root:
+Create a `.env` file in the folder you start `elspeth` from:
 
 ```bash
 # .env - ELSPETH environment configuration

@@ -46,7 +46,7 @@ elspeth --help
 
 See [Environment Variables Reference](../reference/environment-variables.md) for the complete list of supported variables, including LLM provider keys, Azure service credentials, and security settings.
 
-**Quick start:** Create a `.env` file if you want local environment-based configuration, then fill in the required keys. ELSPETH automatically loads `.env` files from the current or parent directories.
+**Quick start:** Create a `.env` file if you want local environment-based configuration, then fill in the required keys. ELSPETH loads the `.env` of the folder you start it in and prints its path to stderr. To use a file elsewhere, name it with `--env-file`.
 
 ---
 
@@ -59,8 +59,8 @@ elspeth [OPTIONS] COMMAND [ARGS]
 
 Options:
   --version, -V    Show version and exit
-  --no-dotenv      Skip loading .env file
-  --env-file PATH  Path to .env file (skips automatic search)
+  --no-dotenv      Load no .env file
+  --env-file PATH  Load this file instead of the .env in the folder you start from
   --verbose, -v    Enable verbose/debug logging
   --json-logs      Output structured JSON logs (for machine processing)
   --install-completion  Install completion for the current shell
