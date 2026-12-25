@@ -85,6 +85,7 @@ from elspeth.plugins.transforms.json_explode import JSONExplode
 from elspeth.plugins.transforms.value_transform import ValueTransform
 from tests.fixtures.passthrough_batch_plugins import passthrough_batch_plugins
 from tests.helpers.postgres_target import postgres_test_target
+from tests.helpers.stop_reads import asked_by_a_write
 from tests.integration.pipeline.test_stop_probe_sweep import (
     Loses,
     _lose,
@@ -1019,6 +1020,8 @@ class _FaultAtRead(threading.Event):
         self._fault_at = fault_at
 
     def is_set(self) -> bool:
+        if asked_by_a_write():
+            return super().is_set()
         self.reads += 1
         if self.reads == self._fault_at:
             raise _ProcessFault(f"fault at stop-signal read {self.reads}")

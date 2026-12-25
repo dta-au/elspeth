@@ -19,6 +19,7 @@ from elspeth.engine.coalesce_executor import CoalesceExecutor, CoalesceOutcome
 from elspeth.engine.orchestrator import Orchestrator, resume
 from elspeth.engine.orchestrator.outcomes import flush_coalesce_pending
 from elspeth.plugins.transforms.value_transform import ValueTransform
+from tests.helpers.stop_reads import asked_by_a_write
 from tests.integration.pipeline import test_nested_loss_stop_and_crash as nested
 from tests.integration.pipeline.test_stop_probe_sweep import _lose, _resume, _run, _status, _undecided_tokens, _writes
 
@@ -96,6 +97,8 @@ class _AfterLoss(threading.Event):
         self.env = env
 
     def is_set(self) -> bool:
+        if asked_by_a_write():
+            return super().is_set()
         with self.env["db"].connection() as conn:
             loss = group_losses_table.c
             if conn.execute(select(loss.token_id).where(loss.member_key == "inner_a2")).first():

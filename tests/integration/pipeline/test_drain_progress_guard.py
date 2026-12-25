@@ -22,6 +22,7 @@ from elspeth.core.landscape.scheduler_repository import TokenSchedulerRepository
 from elspeth.core.landscape.schema import token_work_items_table
 from elspeth.plugins.transforms.value_transform import ValueTransform
 from tests.helpers.postgres_target import postgres_test_target
+from tests.helpers.stop_reads import asked_by_a_write
 from tests.integration.pipeline.test_nested_loss_stop_and_crash import _HEAD, _SHAPES, _build, _mark, _ProcessFault, _record
 from tests.integration.pipeline.test_stop_probe_sweep import _lose, _resume, _run, _status
 
@@ -93,6 +94,8 @@ class _DieWhenWaiting(threading.Event):
         self._waiting: Callable[[], bool] = lambda: _count(env, status) >= at_least
 
     def is_set(self) -> bool:
+        if asked_by_a_write():
+            return super().is_set()
         if self._waiting():
             raise _ProcessFault("fault with work waiting")
         return super().is_set()
