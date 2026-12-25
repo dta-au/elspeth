@@ -21,6 +21,7 @@ from elspeth.contracts.hashing import canonical_json_loads
 from elspeth.contracts.results import require_recorded_database_location
 from elspeth.contracts.secret_scrub import REDACTED_SECRET_TEXT
 from elspeth.contracts.trust_boundary import trust_boundary
+from elspeth.core.index_use import checked_only
 from elspeth.core.landscape.data_flow.serialization import InvalidRecordedSyntaxError, read_node_error
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.export_mappers import artifact_producer_kind, validate_artifact_publication_projection
@@ -551,7 +552,7 @@ def load_run_diagnostics_from_db(
                 )
                 .where(
                     and_(
-                        node_states_table.c.run_id == landscape_run_id,
+                        checked_only(node_states_table.c.run_id == landscape_run_id),
                         node_states_table.c.token_id.in_(token_ids),
                     )
                 )

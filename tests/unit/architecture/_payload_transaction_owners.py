@@ -226,9 +226,9 @@ _PAGED = {
     "attempts._link_quarantines": "b5778bafa35b738092731f6a",
     "attempts.abort_on": "3ce277821e9dfc9d4d744656",
     "attempts.claim_on": "f256e891f6c7ca90ea0244b5",
-    "attempts.end_attempt_protection_on": "12784606c4d1ee56c4c92cc2",
+    "attempts.end_attempt_protection_on": "7bc81efe38e5c21c82bd2247",
     "attempts.retire_holder_attempts_on": "8b117a913a4adb10063548bd",
-    "attempts.seal_on": "b9dc517b119460059aa7fab6",
+    "attempts.seal_on": "45bc5e1efc4c9dfbb5aa6ca9",
     "authority.reserve_holder_on": "00940f424a2016352763084f",
     "closure._discover": "ed98a65f629b50ea84b5b050",
     "inline._register_on": "6bc85e087e452388e0819501",
@@ -277,8 +277,7 @@ _CALLBACKS = {
     # Seal pages use the digest and incarnation of each locked acquisition.
     "attempts._coverage_on": "b7e45f2e29d61ba9851ef8cc",
     "attempts._member_evidence_on": "d7a2ce94a06d6b0933ecd40e",
-    # 370aa6bc… -> the value below: one named member is asked for with two equalities, a page still with its pairs.
-    "attempts._attempts_evidence_on": "96943a89055255ea8875125b",
+    "attempts._attempts_evidence_on": "5d4cce7cfc96a6e75277767b",
     "attempts.require_seals_on": "11b8410f9a454f6b5bd19da4",
     # The rows of a pin and of a run header, packed outside the transaction. The owner of each table inserts and counts them.
     "bulk_rows.pack_rows": "7d20d7a987d14f9f0e2ff142",

@@ -30,6 +30,7 @@ from elspeth.contracts.payload_identity import (
     _check_id,
     _check_text,
 )
+from elspeth.core.index_use import checked_only, rows_in
 from elspeth.core.landscape.schema import (
     SQLITE_SCHEMA_EPOCH,
     PayloadAttemptState,
@@ -480,10 +481,7 @@ def _attempts_evidence_on(
 
     def in_page(attempt_id: ColumnElement[str], sha256: ColumnElement[str]) -> ColumnElement[bool]:
         if named is not None:
-            if len(named) == 1:
-                ((one_attempt, one_digest),) = named
-                return and_(attempt_id == one_attempt, sha256 == one_digest)
-            return tuple_(attempt_id, sha256).in_(sorted(named))
+            return rows_in((attempt_id, sha256), sorted(named))
         return attempt_id == handles[0].attempt_id if len(handles) == 1 else attempt_id.in_(tuple(by_attempt))
 
     attempt = attempts.c
@@ -522,13 +520,18 @@ def _attempts_evidence_on(
             attempt.seat_epoch == authority.seat_epoch,
             attempt.state == (PayloadAttemptState.PENDING if pending else PayloadAttemptState.SEALED),
             attempt.member_count == expected_count,
-            acquired.namespace == attempt.namespace,
+            # The whole store shares the namespace, and the whole run the owner of its claims.
+            checked_only(acquired.namespace == attempt.namespace),
             acquired.supplied == expected.supplied,
             acquired.protection_ended_by.is_(None),
-            claim.kind == attempt.kind,
-            claim.holder_id == attempt.holder_id,
-            claim.generation == attempt.generation,
-            claim.namespace == attempt.namespace,
+            checked_only(
+                and_(
+                    claim.kind == attempt.kind,
+                    claim.holder_id == attempt.holder_id,
+                    claim.generation == attempt.generation,
+                    claim.namespace == attempt.namespace,
+                )
+            ),
             claim.incarnation == acquired.incarnation,
             claim.protection_ended_by.is_(None),
             claim.retirement_id.is_(None),
@@ -695,9 +698,9 @@ def seal_on(
             updated = conn.execute(
                 claims.update()
                 .where(
-                    claims.c.namespace == binding.namespace,
+                    checked_only(claims.c.namespace == binding.namespace),
                     claims.c.attempt_id == pending.attempt_id,
-                    tuple_(claims.c.sha256, claims.c.incarnation).in_(claim_page),
+                    rows_in((claims.c.sha256, claims.c.incarnation), claim_page),
                     claims.c.retirement_id.is_(None),
                     claims.c.protection_ended_by.is_(None),
                     claims.c.state == PayloadClaimState.PENDING,
@@ -921,7 +924,7 @@ def end_attempt_protection_on(
                 c.generation == holder.generation,
                 c.retirement_id.is_(None),
                 c.protection_ended_by.is_(None),
-                tuple_(c.attempt_id, c.sha256, c.incarnation).in_(keys),
+                rows_in((c.attempt_id, c.sha256, c.incarnation), keys),
             )
             .values(protection_ended_by=disposition_id)
         )
@@ -933,7 +936,7 @@ def end_attempt_protection_on(
             .where(
                 a.namespace == binding.namespace,
                 a.protection_ended_by.is_(None),
-                tuple_(a.attempt_id, a.sha256, a.incarnation).in_(keys),
+                rows_in((a.attempt_id, a.sha256, a.incarnation), keys),
                 matched,
             )
             .values(protection_ended_by=disposition_id)

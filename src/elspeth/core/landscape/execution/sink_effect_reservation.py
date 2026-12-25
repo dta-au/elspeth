@@ -30,6 +30,7 @@ from elspeth.contracts.sink_effects import (
     SinkEffectReservationRequest,
     SinkEffectState,
 )
+from elspeth.core.index_use import checked_only
 from elspeth.core.landscape.bind_budget import bind_budget_chunks
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.database_clock import read_landscape_transaction_time
@@ -454,7 +455,7 @@ class SinkEffectReservation:
                         node_states_table.c.status,
                     )
                     .where(
-                        node_states_table.c.run_id == request.run_id,
+                        checked_only(node_states_table.c.run_id == request.run_id),
                         node_states_table.c.node_id == request.sink_node_id,
                         node_states_table.c.token_id.in_(chunk),
                     )

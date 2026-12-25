@@ -14,6 +14,7 @@ from elspeth.contracts.payload_identity import PayloadRunMode
 from elspeth.contracts.pending_decision import PendingDecisionKind
 from elspeth.contracts.scheduler import TokenWorkItem
 from elspeth.core.canonical import stable_hash
+from elspeth.core.index_use import checked_only
 from elspeth.core.landscape.batch_lineage import recorded_failure_verdict_condition
 from elspeth.core.landscape.data_flow.serialization import read_node_error, read_transform_verdict
 from elspeth.core.landscape.execution.node_states import NodeStateRepository
@@ -66,7 +67,7 @@ def _row_producers(conn: Connection, run_id: str, rows: dict[str, TokenWorkItem]
         )
         .select_from(transform_errors_table)
         .join(tokens_table, and_(tokens.token_id == errors.token_id, tokens.run_id == errors.run_id))
-        .where(errors.run_id == run_id, errors.error_id.in_(tuple(rows)))
+        .where(checked_only(errors.run_id == run_id), errors.error_id.in_(tuple(rows)))
     )
     for row in conn.execute(query):
         item = rows.pop(row.error_id)
@@ -89,7 +90,7 @@ def _batch_producers(conn: Connection, run_id: str, batches: dict[str, dict[str,
     b = batches_table.c
     failed = (
         select(b.batch_id, b.run_id, b.aggregation_node_id, b.aggregation_state_id)
-        .where(b.run_id == run_id, b.batch_id.in_(tuple(batches)), recorded_failure_verdict_condition())
+        .where(checked_only(b.run_id == run_id), b.batch_id.in_(tuple(batches)), recorded_failure_verdict_condition())
         .subquery()
     )
     m, e, t = batch_members_table.c, transform_errors_table.c, tokens_table.c
@@ -106,10 +107,14 @@ def _batch_producers(conn: Connection, run_id: str, batches: dict[str, dict[str,
         )
         .select_from(failed)
         .join(batch_members_table, and_(m.run_id == failed.c.run_id, m.batch_id == failed.c.batch_id))
-        .join(tokens_table, and_(t.run_id == m.run_id, t.token_id == m.token_id))
+        .join(tokens_table, and_(checked_only(t.run_id == m.run_id), t.token_id == m.token_id))
         .outerjoin(
             transform_errors_table,
-            and_(e.run_id == m.run_id, e.token_id == m.token_id, e.transform_id == failed.c.aggregation_node_id),
+            and_(
+                checked_only(e.run_id == m.run_id),
+                e.token_id == m.token_id,
+                checked_only(e.transform_id == failed.c.aggregation_node_id),
+            ),
         )
         .order_by(failed.c.batch_id, m.ordinal)
     )

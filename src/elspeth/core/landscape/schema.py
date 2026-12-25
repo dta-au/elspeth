@@ -45,6 +45,7 @@ from elspeth.contracts.payload_identity import PayloadHolderKind, PayloadRunMode
 from elspeth.contracts.pending_decision import PendingDecisionKind
 from elspeth.contracts.scheduler import CHILDREN_OWED_PAIRS, SchedulerEventType, TokenWorkStatus
 from elspeth.contracts.types import NODE_ID_MAX_LENGTH
+from elspeth.core.index_use import fix_index_order
 from elspeth.core.schema_identity import create_schema_identity_table
 
 # Shared metadata for all tables
@@ -4944,3 +4945,5 @@ preflight_results_table = Table(
 )
 
 Index("ix_preflight_results_run", preflight_results_table.c.run_id)
+
+fix_index_order(metadata)

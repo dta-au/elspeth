@@ -14,6 +14,7 @@ from elspeth.contracts.engine import CollectorSuccessVerdict, validated_quaranti
 from elspeth.contracts.enums import FrameKind, NodeStateStatus, NodeType, TerminalOutcome, TerminalPath
 from elspeth.contracts.errors import AuditIntegrityError, ExecutionError
 from elspeth.core.canonical import canonical_json, stable_hash
+from elspeth.core.index_use import checked_only
 from elspeth.core.landscape.bind_budget import bind_budget_chunks
 from elspeth.core.landscape.model_loaders import TokenOutcomeLoader
 from elspeth.core.landscape.schema import (
@@ -61,7 +62,7 @@ def open_collector_holds(conn: Connection, *, run_id: str, node_id: str, group_i
     return set(
         conn.scalars(
             select(states.state_id).where(
-                states.run_id == run_id,
+                checked_only(states.run_id == run_id),
                 at_node,
                 states.status == NodeStateStatus.OPEN,
                 states.token_id.in_(carriers),
@@ -190,7 +191,12 @@ def validate_collector_on(
     for chunk in bind_budget_chunks(sorted([*holds, verdict.flush_state_id])):
         rows = conn.execute(
             select(node_states_table)
-            .where(states.run_id == run_id, states.node_id == node_id, states.step_index == step, states.state_id.in_(chunk))
+            .where(
+                states.state_id.in_(chunk),
+                checked_only(states.run_id == run_id),
+                checked_only(states.node_id == node_id),
+                states.step_index == step,
+            )
             .order_by(states.state_id)
             .with_for_update()
         ).all()

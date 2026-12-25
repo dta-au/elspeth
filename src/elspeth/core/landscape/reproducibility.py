@@ -20,6 +20,7 @@ from sqlalchemy import ColumnElement, CompoundSelect, literal, select, union
 from elspeth.contracts import Determinism, ReproducibilityGrade
 from elspeth.contracts.coordination import DEFAULT_RUN_LIVENESS_WINDOW_SECONDS, CoordinationToken
 from elspeth.contracts.errors import AuditIntegrityError
+from elspeth.core.index_use import checked_only
 from elspeth.core.landscape.run_coordination_repository import fenced_leader_transaction
 from elspeth.core.landscape.schema import (
     calls_table,
@@ -143,7 +144,7 @@ def _replay_critical_response_selects(
                 (node_states_table.c.node_id == nodes_table.c.node_id) & (node_states_table.c.run_id == nodes_table.c.run_id),
             )
         )
-        .where(node_states_table.c.run_id == run_id)
+        .where(checked_only(node_states_table.c.run_id == run_id))
         .where(nodes_table.c.determinism.in_(determinism_values))
         .where(calls_table.c.response_hash.isnot(None))
         .where(response_ref_condition)
@@ -161,7 +162,7 @@ def _replay_critical_response_selects(
                 (operations_table.c.node_id == nodes_table.c.node_id) & (operations_table.c.run_id == nodes_table.c.run_id),
             )
         )
-        .where(operations_table.c.run_id == run_id)
+        .where(checked_only(operations_table.c.run_id == run_id))
         .where(nodes_table.c.determinism.in_(determinism_values))
         .where(calls_table.c.response_hash.isnot(None))
         .where(response_ref_condition)
