@@ -824,6 +824,10 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
   Before, they waited.
 - The YAML import refuses a date or time that does not exist, a number with thousands of digits and nesting beyond the
   64 levels that a run reads, and says so. Before, it ended in a server error.
+- Loading an open chat again jumps to its newest message. Before, "Jump to latest" showed for about a second meanwhile.
+- With workflow governance, the log says `run_not_continued_for_its_owner` when a run waits because its owner's account is
+  not active or its session was archived. Before, nothing said why the run stood still.
+- A failed Web run no longer names a step that its row did not take when it was processed again.
 - A web run with thousands of LLM calls could finish its work and stay
   `running`; the server then stopped and could not start again (measured at
   6,000 calls, one millisecond from the database). Such a run now ends, and can

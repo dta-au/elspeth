@@ -3827,6 +3827,17 @@ describe("ChatPanel jump-to-latest pill (elspeth-4ad68a3769)", () => {
     expect(scrollTo).toHaveBeenNthCalledWith(1, { top: scroll.scrollHeight, behavior: "auto" });
   });
 
+  it("follows instantly when the same session's transcript is loaded again", () => {
+    const { scroll } = renderScrolledUpPanel();
+    const loaded = useSessionStore.getState().messages;
+    act(() => useSessionStore.setState({ messages: [] }));
+    const scrollTo = vi.spyOn(scroll, "scrollTo");
+
+    act(() => useSessionStore.setState({ messages: loaded }));
+
+    expect(scrollTo).toHaveBeenNthCalledWith(1, { top: scroll.scrollHeight, behavior: "auto" });
+  });
+
   it("follows a later message smoothly while at the end of the same transcript", () => {
     const { scroll } = renderScrolledUpPanel();
     act(() => {
