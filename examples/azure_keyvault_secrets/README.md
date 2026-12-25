@@ -399,13 +399,13 @@ The pipeline records all secret resolution events in the audit trail. Query them
 
 ```bash
 # Run the MCP server
-uv run elspeth-mcp --database examples/azure_keyvault_secrets/runs/audit.db
+uv run elspeth-mcp --database sqlite:///examples/azure_keyvault_secrets/runs/audit.db
 
 # In the MCP prompt:
 > list_operations(run_id="<run-id>", operation_type="source_load")
 
 # Or query directly for secret resolution events
-> query(sql="SELECT env_var_name, source, vault_url, latency_ms FROM secret_resolutions WHERE run_id = '<run-id>'")
+> query(sql="SELECT env_var_name, source, vault_url, resolution_latency_ms FROM secret_resolutions WHERE run_id = '<run-id>'")
 ```
 
 ## Files

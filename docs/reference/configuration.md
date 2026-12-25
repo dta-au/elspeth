@@ -3811,7 +3811,7 @@ Telemetry events include `run_id` and `token_id` fields that correlate directly 
    ```
 4. **Or use the Landscape MCP server** for programmatic access:
    ```bash
-   elspeth-mcp --database ./runs/audit.db
+   elspeth-mcp --database sqlite:///./runs/audit.db
    # Then: get_failure_context(run_id)
    ```
 
