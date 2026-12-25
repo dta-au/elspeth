@@ -1358,6 +1358,8 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
   has no readable CSV header or cannot be opened, or when its database gives no answer. It ended with a Python traceback.
 - When a database was reached but answered the check of an interrupted output with an error, or has no such table, the
   message says so. It said that the database could not be reached.
+- `elspeth --managed purge` names a payload file that is a link, a folder or has a second link, and says what to repair.
+  It ended with a Python traceback.
 
 ### Known limits
 

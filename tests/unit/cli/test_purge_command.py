@@ -347,6 +347,27 @@ def test_cold_managed_purge_does_not_create_sidecars(tmp_path: Path, preview: bo
     assert tree_listing(tmp_path) == before
 
 
+def test_purge_names_a_payload_that_is_not_one_file_and_finishes_after_its_repair(tmp_path: Path) -> None:
+    with enrolled_deployment(f"sqlite:///{tmp_path / 'landscape.db'}", tmp_path) as case:
+        case.published_run("expired", b"old", grade=ReproducibilityGrade.REPLAY_REPRODUCIBLE, critical=True, age_days=90)
+        digest = hashlib.sha256(b"old").hexdigest()
+        (payload,) = tmp_path.rglob(digest)
+        second = tmp_path / "second-link"
+        second.hardlink_to(payload)
+        args = ["--managed", "purge", "--settings", str(case.settings), "--yes"]
+
+        stopped = runner.invoke(app, args, env=case.env)
+
+        assert stopped.exit_code == 1 and isinstance(stopped.exception, SystemExit), (stopped.output, stopped.exception)
+        assert "Purge stopped: Expected a single regular payload file at" in stopped.output
+        assert digest in stopped.output
+        assert payload.read_bytes() == b"old"
+        second.unlink()
+        finished = runner.invoke(app, args, env=case.env)
+        assert finished.exit_code == 0, (finished.output, finished.exception)
+        assert not payload.exists()
+
+
 @pytest.mark.parametrize("mode", ["--yes", "--dry-run"])
 def test_missing_target_is_never_provisioned(tmp_path: Path, mode: str) -> None:
     control = tmp_path / "control"

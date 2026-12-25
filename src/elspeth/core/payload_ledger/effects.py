@@ -207,7 +207,7 @@ def _target_size(shard_fd: int, name: str) -> int | None:
     except FileNotFoundError:
         return None
     if not _regular(info):
-        raise IntegrityError("Expected a single regular payload file")
+        raise IntegrityError(f"Expected a single regular payload file at {name}")
     return info.st_size
 
 
@@ -297,7 +297,7 @@ def _temp_stat(shard_fd: int, name: str) -> os.stat_result | None:
     except FileNotFoundError:
         return None
     if not _regular(info):
-        raise IntegrityError("Expected a single regular payload file")
+        raise IntegrityError(f"Expected a single regular payload file at {name}")
     return info
 
 

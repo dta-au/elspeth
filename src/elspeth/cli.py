@@ -3286,6 +3286,7 @@ def purge(
 
     from elspeth.cli_helpers import resolve_audit_passphrase
     from elspeth.cli_purge import report_preview, report_purge, stop_after_disposition
+    from elspeth.contracts.payload_store import IntegrityError as PayloadFolderError
     from elspeth.core.landscape import LandscapeDB
     from elspeth.core.payload_store import FilesystemPayloadStore
     from elspeth.core.retention.purge import PurgeManager
@@ -3341,6 +3342,11 @@ def purge(
                     report_purge(binding.root_id, result)
                     if result.exit_code:
                         raise typer.Exit(result.exit_code)
+    except PayloadFolderError as exc:
+        raise click.ClickException(
+            f"Purge stopped: {exc}. Nothing at that place was removed. Each payload file must be one regular file without "
+            "a second link, in a folder that only the service user can write to. Repair it and run the command again."
+        ) from exc
     except PayloadLedgerError as exc:
         _emit_payload_error(exc, "text")
         raise typer.Exit(1) from exc
