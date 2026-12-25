@@ -2600,11 +2600,11 @@ class ExecutionServiceImpl:
             return StopCause.USER if run_id in self._cancelled_by_their_user else StopCause.HOST
 
     def _stop_ends_waits(self, run_id: str) -> bool:
-        """Whether a run with a stop in hand gives up a wait for a lock that somebody else holds.
+        """Whether the stop that a run has in hand limits its wait for a lock that somebody else holds.
 
         A cancelled run waits on: it is final, so nothing would decide its
-        row in work or write its finished rows later. A server that stops
-        does not wait for the lock, whether or not the user cancelled too.
+        row in work or write its finished rows later. When the server stops,
+        the lock gets some time and no more, also after a user's cancel.
         A lost lease is found by the run's own check in each wait.
         """
         with self._shutdown_events_lock:

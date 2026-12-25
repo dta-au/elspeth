@@ -16,17 +16,20 @@ from typing import Any
 import pytest
 import yaml
 from sqlalchemy import Connection, event, select
+from sqlalchemy.exc import OperationalError
 from typer.testing import CliRunner
 
 from elspeth.cli import app
 from elspeth.contracts import RunStatus
 from elspeth.contracts.coordination import StopCause
+from elspeth.contracts.enums import NodeStateStatus
 from elspeth.contracts.errors import GracefulShutdownError
 from elspeth.contracts.payload_policy import RunPayloadPolicy
 from elspeth.contracts.scheduler import TokenWorkStatus
-from elspeth.core.landscape import database
+from elspeth.core.landscape import database, held_locks
 from elspeth.core.landscape.execution import sink_effect_lifecycle
-from elspeth.core.landscape.held_locks import LockWaitStopped
+from elspeth.core.landscape.execution.node_states import NodeStateRepository
+from elspeth.core.landscape.held_locks import LockWaitStopped, RunLockWaits
 from elspeth.core.landscape.scheduler_repository import TokenSchedulerRepository
 from elspeth.core.landscape.schema import node_states_table, runs_table
 from elspeth.core.landscape.schema import token_work_items_table as work_items
@@ -209,7 +212,7 @@ def test_a_run_outlives_a_lock_that_is_held_longer_than_its_budgets(
 
 
 @pytest.mark.parametrize("step", ["content", "record"])
-def test_a_stop_ends_the_wait_and_leaves_an_interrupted_run(
+def test_a_stop_ends_the_wait_after_some_time_and_leaves_an_interrupted_run(
     settings: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, step: str
 ) -> None:
     holder = _Holder(tmp_path / "landscape.db")
@@ -225,16 +228,17 @@ def test_a_stop_ends_the_wait_and_leaves_an_interrupted_run(
 
     def take_and_stop_later() -> None:
         holder.take(None)
+        threading.Timer(_HOLD_SECONDS, stop.set).start()
 
-        def stopped() -> None:
-            stop.set()
-            # The lock is given back only after the stop has had time to end the wait.
-            threading.Timer(1.0, holder.release.set).start()
+    give_up = RunLockWaits.give_up
 
-        threading.Timer(_HOLD_SECONDS, stopped).start()
+    def given_back_right_after(waits: RunLockWaits) -> None:
+        # So that the writes at the end of the run find the lock free.
+        give_up(waits)
+        holder.end()
 
-    # Long enough that the record of the stop still meets the released lock.
-    monkeypatch.setattr(database, "DEFAULT_RUN_LIVENESS_WINDOW_SECONDS", 1.6)
+    monkeypatch.setattr(RunLockWaits, "give_up", given_back_right_after)
+    monkeypatch.setattr(held_locks, "_AFTER_A_STOP_SECONDS", 0.5)
     _before_the_first(monkeypatch, step, take_and_stop_later)
     try:
         result = CliRunner().invoke(app, ["run", "--settings", str(settings), "--execute", "--format", "json"])
@@ -367,6 +371,18 @@ def test_a_stopped_wait_inside_the_row_loop_leaves_the_loop_only_as_an_interrupt
     assert sorted(json.loads(line)["n"] for line in env["output_path"].read_text().splitlines()) == [10, 20, 30]
 
 
+def _stopped_attempts(env: dict[str, Any]) -> list[tuple[str, tuple[str, str, str] | None]]:
+    """Every attempt that did not complete, with what its record says of it."""
+    states = node_states_table.c
+    with env["db"].connection() as conn:
+        rows = conn.execute(select(states.status, states.error_json).where(states.status != NodeStateStatus.COMPLETED)).all()
+    errors = [None if error is None else json.loads(error) for _, error in rows]
+    return [
+        (status, None if error is None else (error["type"], error["phase"], error["exception"]))
+        for (status, _), error in zip(rows, errors, strict=True)
+    ]
+
+
 def _step(name: str, source: str, target: str) -> str:
     return f"""
   - name: {name}
@@ -385,46 +401,67 @@ def _step(name: str, source: str, target: str) -> str:
 _THREE_STEPS = "\ntransforms:" + _step("first", "buffered", "one") + _step("second", "one", "two") + _step("third", "two", "out")
 
 
-@pytest.mark.parametrize("held", [False, True], ids=["lock-given-back", "lock-still-held"])
-def test_a_row_whose_lock_wait_was_stopped_goes_back_at_once(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, held: bool) -> None:
-    """The stop comes in the second of three steps of the second row. A resume does not wait for the claim's lease to end."""
+@pytest.mark.parametrize("found", ["lock given back", "lock still held", "disk full"], ids=lambda found: found.replace(" ", "-"))
+def test_a_row_whose_lock_wait_was_stopped_goes_back_at_once(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, found: str) -> None:
+    """The stop comes in the second of three steps of the second row. A resume does not wait for the claim's lease to end.
+
+    The attempt ends as one that a host's stop handed back. When that cannot
+    be written it stays open, and only a held lock is called one.
+    """
     env = _build_resumable(tmp_path, monkeypatch, _THREE_STEPS)
-    process, mark_failed = ValueTransform.process, TokenSchedulerRepository.mark_failed
+    process = ValueTransform.process
+    writes = {"attempt": (NodeStateRepository, "complete_node_state"), "claim": (TokenSchedulerRepository, "mark_failed")}
     holder = _Holder(tmp_path / "audit.db")
     ran: list[tuple[str, int]] = []
-    returned: list[float] = []
+    returned: dict[str, float] = {}
 
     def stopped_once(self: ValueTransform, row: Any, ctx: Any) -> Any:
         step = (self.name if self.node_id is None else str(self.node_id), row["id"])
         ran.append(step)
         if len(ran) == 5:
-            if held:
+            if found == "lock still held":
                 monkeypatch.setattr(database, "_SQLITE_STANDING_BUSY_MS", _STANDING_MS)
                 holder.take(None)
-            raise LockWaitStopped("a stop ended the wait")
+            for name, (repository, verb) in writes.items():
+                monkeypatch.setattr(repository, verb, timed(name, getattr(repository, verb)))
+            raise LockWaitStopped("a stop ended the wait.")
         return process(self, row, ctx)
 
-    def handing_back(self: TokenSchedulerRepository, **request: Any) -> Any:
-        started = time.monotonic()
-        try:
-            return mark_failed(self, **request)
-        finally:
-            returned.append(time.monotonic() - started)
-            holder.end()
+    def timed(name: str, write: Callable[..., Any]) -> Callable[..., Any]:
+        def writing(*args: Any, **request: Any) -> Any:
+            started = time.monotonic()
+            try:
+                if found == "disk full" and name not in returned:
+                    raise OperationalError("UPDATE", {}, sqlite3.OperationalError("database or disk is full"))
+                return write(*args, **request)
+            finally:
+                returned.setdefault(name, time.monotonic() - started)
+                holder.end()
+
+        return writing
 
     monkeypatch.setattr(ValueTransform, "process", stopped_once)
-    monkeypatch.setattr(TokenSchedulerRepository, "mark_failed", handing_back)
-    with pytest.raises(GracefulShutdownError):
+    with pytest.raises(GracefulShutdownError) as ended_by:
         run_pipeline(env)
     with env["db"].connection() as conn:
         assert conn.scalars(select(runs_table.c.status)).all() == [RunStatus.INTERRUPTED.value]
-    assert len(returned) == 1
-    if held:
-        # One request, and not the caller's own limit of 80 s. The claim ends with its lease.
-        assert returned[0] < 10
+    if found != "lock given back":
+        # One request for both writes, and not the caller's own limit of 80 s. The claim ends with its lease.
+        assert list(returned) == (["attempt"] if found == "lock still held" else ["attempt", "claim"])
+        assert max(returned.values()) < 10
+        said = " ".join(vars(ended_by.value.__cause__)["__notes__"])
+        assert ("the lock is still held" in said) is (found == "lock still held")
+        assert said.count("OperationalError") == (2 if found == "disk full" else 0)
         assert _claimed(env) == 1
+        assert _stopped_attempts(env) == [(NodeStateStatus.OPEN, None)]
         return
+    assert list(returned) == ["attempt", "claim"]
     assert _claimed(env) == 0
+    ended = (
+        NodeStateStatus.FAILED,
+        ("StartedWorkHandedBack", "transform_execution", "a stop ended the wait. The row goes back undecided."),
+    )
+    assert _stopped_attempts(env) == [ended]
 
     started = time.monotonic()
     assert resume_pipeline(env).status is RunStatus.COMPLETED
@@ -450,3 +487,4 @@ def test_a_row_whose_lock_wait_was_stopped_goes_back_at_once(tmp_path: Path, mon
     first, second, third = (sorted(by_step[step]) for step in sorted(by_step))
     # Every attempt of the new claim is above all that the stopped one recorded.
     assert (first, second, third) == ([0, 1], [0, 1], [1])
+    assert _stopped_attempts(env) == [ended]

@@ -335,6 +335,14 @@ class PhaseWaits:
             self._reason,
         )
 
+    def _sleep(self, seconds: float) -> None:
+        try:
+            sleep(seconds)
+        except KeyboardInterrupt:
+            # As in a write: the second signal of a stop ends the wait only.
+            if not self._held.interrupted():
+                raise
+
     def absorb(self, exc: PayloadDeadlineError | PayloadContentionError | DBAPIError) -> None:
         """Return after a pause when another attempt may start. Otherwise raise the error that ends the phase.
 
@@ -366,7 +374,7 @@ class PhaseWaits:
         if isinstance(self.deadline, OperationDeadline) and (
             self._work_was_cut_off(self.deadline) or self._lock_is_held() or self._is_a_free_loss()
         ):
-            sleep(wait)
+            self._sleep(wait)
             now = monotonic()
             self.deadline.extend(now - self._attempt_since)
             self._attempt_since = now
@@ -381,7 +389,7 @@ class PhaseWaits:
             # connect may take as long as this one, and must still fit.
             needed = max(needed, now - self._attempt_since)
         if remaining > 0:
-            sleep(wait if remaining - wait >= needed else remaining)
+            self._sleep(wait if remaining - wait >= needed else remaining)
         self._attempt_since = monotonic()
         if deadline_end(self.deadline) - self._attempt_since < needed:
             self._exhausted(exc)

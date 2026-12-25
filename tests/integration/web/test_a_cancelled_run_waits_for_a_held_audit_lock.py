@@ -1,8 +1,9 @@
-"""A cancel that finds a run waiting for the audit database's write lock ends the run as any other cancel does.
+"""A cancel or a server stop that finds a run waiting for the audit database's write lock ends the run as with the lock free.
 
-The run waits on until the lock is released. Then it decides the row in work,
-writes the finished rows and ends as cancelled. A server that stops, a lost
-session and a dead process still end that wait.
+After a cancel the run waits until the lock is released. Then it decides the
+row in work, writes the finished rows and ends as cancelled. A server that
+stops leaves the lock some time, so that the finished rows are written if it is
+released by then. A lost session and a dead process end the wait at once.
 """
 
 from __future__ import annotations
@@ -13,7 +14,7 @@ import multiprocessing
 import os
 import sqlite3
 import threading
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from multiprocessing.connection import Connection as Pipe
 from pathlib import Path
@@ -22,7 +23,7 @@ from typing import Any
 import pytest
 from httpx import ASGITransport, AsyncClient
 
-from elspeth.core.landscape import LandscapeDB, database
+from elspeth.core.landscape import LandscapeDB, database, held_locks
 from elspeth.core.payload_ledger.activation import ActivationTarget
 from elspeth.plugins.transforms.passthrough import PassThrough
 from elspeth.web.coordination.contracts import FenceLossReason, SessionOperationFenceLost
@@ -49,10 +50,10 @@ def deployment(tmp_path: Path) -> ActivationTarget:
 
 
 @asynccontextmanager
-async def _cancelled_run_that_waits(
-    data: Path, monkeypatch: pytest.MonkeyPatch, deployment: ActivationTarget
+async def _run_that_waits(
+    data: Path, monkeypatch: pytest.MonkeyPatch, deployment: ActivationTarget, *, input_kept: bool = True
 ) -> AsyncIterator[tuple[_HeldRun, _Holder]]:
-    """The first row is finished and not yet written, and the second one waits in its step's write when the user cancels."""
+    """The first row is finished and not yet written, and the second one waits in its step's write."""
     holder = _Holder(data / "runs" / "audit.db", at_most=100)
     _shorten_requests(monkeypatch, holder)
     # In place of the shipped 80 s, so that a hold of some seconds outlasts it.
@@ -69,17 +70,25 @@ async def _cancelled_run_that_waits(
     monkeypatch.setattr(PassThrough, "process", locked_at_the_second)
     try:
         async with _run_with_a_held_write(
-            data, monkeypatch, hold="progress event", deployment=deployment, snapshot_for_resume=True, through_a_transform=True
+            data, monkeypatch, hold="progress event", deployment=deployment, snapshot_for_resume=input_kept, through_a_transform=True
         ) as run:
             run.release.set()
             await run.until(holder.taken.is_set)
             # The write waits by now.
             await asyncio.sleep(0.5)
-            cancelled = await run.client.post(f"/api/runs/{run.run_id}/cancel", headers=run.headers)
-            assert cancelled.status_code == 200, cancelled.text
             yield run, holder
     finally:
         holder.end()
+
+
+@asynccontextmanager
+async def _cancelled_run_that_waits(
+    data: Path, monkeypatch: pytest.MonkeyPatch, deployment: ActivationTarget
+) -> AsyncIterator[tuple[_HeldRun, _Holder]]:
+    async with _run_that_waits(data, monkeypatch, deployment) as (run, holder):
+        cancelled = await run.client.post(f"/api/runs/{run.run_id}/cancel", headers=run.headers)
+        assert cancelled.status_code == 200, cancelled.text
+        yield run, holder
 
 
 def _audit(data: Path, query: str) -> list[tuple[Any, ...]]:
@@ -125,20 +134,24 @@ def _written(output_file: Path) -> list[str]:
         return [row["id"] for row in csv.DictReader(handle)]
 
 
-async def _shown(app: Any, run_id: str) -> tuple[int, str]:
-    """How many rows the page of the run says are pending, and whether their record is closed."""
+async def _accounting(app: Any, run_id: str) -> Any:
+    """What the page of the run says of its rows."""
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
         login = await client.post("/api/auth/login", json={"username": "testuser", "password": "testpass123"})
         headers = {"Authorization": f"Bearer {login.json()['access_token']}"}
         answer = await client.get(f"/api/runs/{run_id}", headers=headers)
     assert answer.status_code == 200, answer.text
-    accounting = answer.json()["accounting"]
-    return accounting["tokens"]["pending"], accounting["integrity"]["closure"]
+    return answer.json()["accounting"]
 
 
 async def _left(data: Path, app: Any, run_id: str, output_file: Path) -> dict[str, Any]:
-    pending, closure = await _shown(app, run_id)
-    return {**_undecided(data), "pending": pending, "closure": closure, "written": _written(output_file)}
+    accounting = await _accounting(app, run_id)
+    return {
+        **_undecided(data),
+        "pending": accounting["tokens"]["pending"],
+        "closure": accounting["integrity"]["closure"],
+        "written": _written(output_file),
+    }
 
 
 @pytest.mark.integration
@@ -188,6 +201,7 @@ async def test_a_server_stop_ends_the_wait_of_a_cancelled_run_and_the_next_serve
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, deployment: ActivationTarget
 ) -> None:
     data = tmp_path / "data"
+    monkeypatch.setattr(held_locks, "_AFTER_A_STOP_SECONDS", 1.0)
     async with _cancelled_run_that_waits(data, monkeypatch, deployment) as (run, holder):
         await asyncio.sleep(_WELL_AFTER_THE_CANCEL)
         assert not run.thread_has_left_the_run()
@@ -249,30 +263,41 @@ def _cancel_a_waiting_run_and_die(root: Path, report: Pipe) -> None:
     asyncio.run(serve())
 
 
+async def _report_of_a_death(serve: Callable[..., None], *args: Any) -> Any:
+    """Run ``serve`` in a process of its own until it kills itself, and return what it reported before."""
+    context = multiprocessing.get_context("spawn")
+    receiver, sender = context.Pipe(duplex=False)
+    server = context.Process(target=serve, args=(*args, sender))
+    server.start()
+    sender.close()
+    try:
+        report = await asyncio.to_thread(receiver.recv)
+        await asyncio.to_thread(server.join, 30)
+        assert server.exitcode == _DIED
+        return report
+    finally:
+        if server.is_alive():
+            server.kill()
+            server.join(10)
+
+
+async def _until_an_end_is_stored(engine: Any, audit: LandscapeDB, run_id: str) -> None:
+    deadline = asyncio.get_running_loop().time() + 60
+    while _stored(engine, run_id)[1] == []:
+        assert asyncio.get_running_loop().time() < deadline, f"no pass ended the run: {_recorded(engine, audit.engine, run_id)}"
+        await asyncio.sleep(0.05)
+
+
 @pytest.mark.integration
 @_bounded
 async def test_a_cancelled_run_whose_process_died_while_it_waited_is_recorded_as_cancelled(
     tmp_path: Path, deployment: ActivationTarget
 ) -> None:
-    context = multiprocessing.get_context("spawn")
-    receiver, sender = context.Pipe(duplex=False)
-    server = context.Process(target=_cancel_a_waiting_run_and_die, args=(tmp_path, sender))
-    server.start()
-    sender.close()
-    try:
-        run_id, settings, output_file, had_left = await asyncio.to_thread(receiver.recv)
-        await asyncio.to_thread(server.join, 30)
-        assert (server.exitcode, had_left) == (_DIED, False)
-    finally:
-        if server.is_alive():
-            server.kill()
-            server.join(10)
+    run_id, settings, output_file, had_left = await _report_of_a_death(_cancel_a_waiting_run_and_die, tmp_path)
+    assert not had_left
     async with _next_server_after_a_death(settings, deployment) as (app, audit):
         engine = app.state.session_engine
-        deadline = asyncio.get_running_loop().time() + 60
-        while _stored(engine, run_id)[1] == []:
-            assert asyncio.get_running_loop().time() < deadline, f"no pass ended the run: {_recorded(engine, audit.engine, run_id)}"
-            await asyncio.sleep(0.05)
+        await _until_an_end_is_stored(engine, audit, run_id)
         recorded = _recorded(engine, audit.engine, run_id)
         assert (recorded["page"], recorded["last events"], recorded["audit"]) == ("cancelled", ["cancelled"], "interrupted")
         assert await _left(tmp_path / "data", app, run_id, output_file) == _LEFT_BY_AN_EARLY_END
@@ -286,3 +311,78 @@ async def _next_server_after_a_death(settings: Any, deployment: ActivationTarget
         sessions.dispose()
         async with _next_server(settings, deployment) as app:
             yield app, audit
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("input_kept", [True, False], ids=["input-kept", "input-not-kept"])
+@_bounded
+async def test_a_stopping_server_writes_the_finished_rows_when_the_lock_is_released_in_time(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, deployment: ActivationTarget, input_kept: bool
+) -> None:
+    """The next server cannot go on with a run whose input was not kept, so its finished rows are written now or never."""
+    data = tmp_path / "data"
+    async with _run_that_waits(data, monkeypatch, deployment, input_kept=input_kept) as (run, holder):
+        service = run.app.state.execution_service
+
+        async def release_after_the_stop() -> None:
+            while not service._shutdown_join_declared:
+                await asyncio.sleep(0.01)
+            await asyncio.sleep(1.0)
+            assert not run.thread_has_left_the_run()
+            holder.release.set()
+
+        releasing = asyncio.create_task(release_after_the_stop())
+        await run.app_lifetime.aclose()
+        await releasing
+        assert (run.stored_status(), run.audit_status()) == ("running", "interrupted")
+        assert _written(run.output_file) == ["1", "2"]
+        async with _next_server(run.settings, deployment) as app:
+            engine = app.state.session_engine
+            await run.until(lambda: _stored(engine, run.run_id)[1] != [])
+            if input_kept:
+                assert _stored(engine, run.run_id) == ("completed", ["completed"])
+                assert _written(run.output_file) == ["1", "2", "3"]
+            else:
+                assert _stored(engine, run.run_id) == ("cancelled", ["cancelled"])
+                assert _written(run.output_file) == ["1", "2"]
+            assert _undecided(data) == _NOTHING
+
+
+def _stop_beside_a_held_lock_and_be_killed(root: Path, input_kept: bool, report: Pipe) -> None:
+    async def serve() -> None:
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            deployment = ActivationTarget(root / "control" / "record", "web", 1)
+            async with _run_that_waits(root / "data", monkeypatch, deployment, input_kept=input_kept) as (run, _holder):
+                stopping = asyncio.create_task(run.app_lifetime.aclose())
+                while not run.app.state.execution_service._shutdown_join_declared:
+                    await asyncio.sleep(0.01)
+                await asyncio.sleep(1.0)
+                report.send((run.run_id, run.settings, run.output_file, run.thread_has_left_the_run() or stopping.done()))
+                report.close()
+                os._exit(_DIED)
+
+    asyncio.run(serve())
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("input_kept", [True, False], ids=["input-kept", "input-not-kept"])
+@_bounded
+async def test_a_server_killed_while_its_stop_waits_for_the_lock_leaves_a_run_that_the_next_one_goes_on_with(
+    tmp_path: Path, deployment: ActivationTarget, input_kept: bool
+) -> None:
+    """A platform may end the process sooner than the lock gets its time."""
+    run_id, settings, output_file, had_ended = await _report_of_a_death(_stop_beside_a_held_lock_and_be_killed, tmp_path, input_kept)
+    assert not had_ended
+    async with _next_server_after_a_death(settings, deployment) as (app, audit):
+        engine = app.state.session_engine
+        await _until_an_end_is_stored(engine, audit, run_id)
+        recorded = _recorded(engine, audit.engine, run_id)
+        # Nothing was written before the kill, and nothing is counted as written that is not.
+        accounting = await _accounting(app, run_id)
+        written = _written(output_file)
+        assert accounting["tokens"]["succeeded"] == len(written)
+        if input_kept:
+            assert (recorded["page"], recorded["audit"], written) == ("completed", "completed", ["1", "2", "3"])
+            assert _undecided(tmp_path / "data")["rows"] == 0
+        else:
+            assert (recorded["page"], recorded["audit"], written) == ("cancelled", "interrupted", [])

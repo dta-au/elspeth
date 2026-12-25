@@ -363,6 +363,7 @@ class ExecutionRepository:
         error: ExecutionError | TransformErrorReason | CoalesceFailureReason | RowUnionFailureReason | None = None,
         context_after: NodeStateContext | None = None,
         recorded_reason: RecordedReason | None = None,
+        one_try: bool = False,
     ) -> NodeStateFailed: ...
 
     def complete_node_state(
@@ -378,8 +379,9 @@ class ExecutionRepository:
         context_after: NodeStateContext | None = None,
         serialized_metadata: SerializedCompletionMetadata | None = None,
         recorded_reason: RecordedReason | None = None,
+        one_try: bool = False,
     ) -> NodeStatePending | NodeStateCompleted | NodeStateFailed:
-        """Complete a node state (PENDING, COMPLETED, or FAILED)."""
+        """Complete a node state (PENDING, COMPLETED, or FAILED). ``one_try`` asks once for a held lock."""
         return self.node_states.complete_node_state(
             state_id,
             status,
@@ -391,6 +393,7 @@ class ExecutionRepository:
             context_after=context_after,
             serialized_metadata=serialized_metadata,
             recorded_reason=recorded_reason,
+            one_try=one_try,
         )
 
     def get_node_state(self, state_id: str) -> NodeState | None:

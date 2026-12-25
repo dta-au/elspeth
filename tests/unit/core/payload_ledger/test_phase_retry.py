@@ -332,6 +332,39 @@ class PhaseRetryCases:
                     store.acquire(_DATA, deadline=OperationDeadline(start + 0.5))
                 assert monotonic() - start < 4
 
+    @pytest.mark.parametrize("signals", [1, 2, 3])
+    def test_an_interrupt_in_the_pause_ends_the_wait_and_the_next_one_the_process(
+        self, ledger_db: LandscapeDB, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, signals: int
+    ) -> None:
+        """The first signal is the stop and raises nothing. Without a stop an interrupt goes on as it came."""
+        store = _store(ledger_db, tmp_path)
+        stop = Event()
+        waits = RunLockWaits(ledger_db.engine, stop=None)
+
+        def interrupted(_seconds: float) -> None:
+            raise KeyboardInterrupt
+
+        monkeypatch.setattr(arbitration, "sleep", interrupted)
+        start = monotonic()
+        with waits.at_work(), waits.stopped_by(stop), hold_database(ledger_db, Event()):
+            if signals == 1:
+                # No stop is in hand, so this is the first signal of all.
+                with pytest.raises(KeyboardInterrupt):
+                    store.acquire(_DATA, deadline=OperationDeadline(start + 0.5))
+                assert not waits.gave_up
+                return
+            pause = arbitration.PhaseWaits(ledger_db, OperationDeadline(start + 0.5), "claim")
+            stop.set()
+            # This wait began before the stop and has its 80 s from here.
+            pause.absorb(PayloadContentionError("held"))
+            assert waits.gave_up
+            with pytest.raises(LockWaitStopped if signals == 2 else KeyboardInterrupt):
+                if signals == 3:
+                    # It comes in the pause of a write that ends the run.
+                    arbitration.PhaseWaits(ledger_db, OperationDeadline(start + 9), "claim").absorb(PayloadContentionError("held"))
+                pause.absorb(PayloadContentionError("held"))
+        assert monotonic() - start < 20
+
     @pytest.mark.parametrize("asked", [True, False], ids=["stopped", "no-stop"])
     def test_a_step_of_the_start_that_begins_after_the_stop_ends_as_stopped(self, ledger_db: LandscapeDB, asked: bool) -> None:
         """It has its own limit only. Without a stop the same failure keeps its own error."""

@@ -145,7 +145,7 @@ def wait_for_removal(store: LedgerStore, keys: tuple[str, ...], *, period: float
     sign = monotonic()
     wait = HeldLockWait(store.db.engine, "the removal of content that this run stores")
     while True:
-        # Nothing is held here, so a stop request ends the wait at once.
+        # Nothing is held here, so a stop request ends the wait as it ends one for a lock.
         wait.may_repeat()
         found = _look(store, keys, OperationDeadline(monotonic() + period))
         if found is None:

@@ -1,16 +1,26 @@
-"""A caller can say that its user's cancel does not end the wait for a held lock: the run then ends as with the lock free."""
+"""A stop that finds a run waiting for a held lock ends it as with the lock free, once the lock is released.
+
+After its user's cancel the run waits for as long as the lock is held. After
+any other stop it waits for as long as an ordinary write does.
+"""
 
 from __future__ import annotations
 
 import json
+import os
+import signal
+import subprocess
+import sys
 import threading
 import time
 from collections.abc import Callable
+from contextlib import suppress
 from dataclasses import replace
 from pathlib import Path
 from typing import Any, Protocol
 
 import pytest
+import yaml
 from sqlalchemy import func, select
 
 from elspeth.contracts import RunStatus
@@ -18,7 +28,7 @@ from elspeth.contracts.coordination import StopCause
 from elspeth.contracts.enums import NodeStateStatus
 from elspeth.contracts.errors import GracefulShutdownError
 from elspeth.contracts.payload_policy import RunPayloadPolicy
-from elspeth.core.landscape import database
+from elspeth.core.landscape import database, held_locks
 from elspeth.core.landscape.held_locks import LockWaitStopped
 from elspeth.core.landscape.schema import node_states_table, runs_table, token_outcomes_table, tokens_table
 from elspeth.core.landscape.schema import token_work_items_table as work_items
@@ -35,6 +45,9 @@ from tests.integration.pipeline.test_run_waits_for_held_locks import (
     _build_resumable,
     _Holder,
 )
+
+#: In place of the 80 s that a stop leaves a held lock.
+_AFTER_THE_STOP = 2.0
 
 
 class Holder(Protocol):
@@ -59,7 +72,14 @@ def shorten_payload_steps(monkeypatch: pytest.MonkeyPatch) -> None:
 class Stopped:
     """What a stop during the wait left: how the run ended, and how long after the stop and with the lock held or not."""
 
-    def __init__(self, execute: Callable[..., Any], env: dict[str, Any], monkeypatch: pytest.MonkeyPatch, holder: Holder | None) -> None:
+    def __init__(
+        self,
+        execute: Callable[..., Any],
+        env: dict[str, Any],
+        monkeypatch: pytest.MonkeyPatch,
+        holder: Holder | None,
+        cause: StopCause = StopCause.USER,
+    ) -> None:
         self._env, self._holder = env, holder
         self.stop, self.process_stops = threading.Event(), threading.Event()
         self.asked = 0
@@ -70,7 +90,13 @@ class Stopped:
         entry = orchestrator.run if execute is run_pipeline else orchestrator.resume
 
         def entered(*args: Any, **kwargs: Any) -> Any:
-            return entry(*args, **kwargs, shutdown_event=self.stop, stop_cause=lambda: StopCause.USER, stop_ends_waits=self._ends_waits)
+            return entry(
+                *args,
+                **kwargs,
+                shutdown_event=self.stop,
+                stop_cause=lambda: cause,
+                stop_ends_waits=self._ends_waits if cause is StopCause.USER else None,
+            )
 
         self._execute = execute
         self._patch = monkeypatch
@@ -137,22 +163,23 @@ def _left(env: dict[str, Any]) -> tuple[list[str], tuple[int, int, int], list[in
     return statuses, undecided(env), delivered(env)
 
 
-def cancel_ends_as_with_the_lock_free(
+def stop_ends_as_with_the_lock_free(
     held: dict[str, Any],
     free: dict[str, Any],
     holder: Holder,
     monkeypatch: pytest.MonkeyPatch,
     execute: Callable[..., Any],
     step: str,
+    cause: StopCause,
 ) -> None:
-    """Cancel at the same point of two runs. One of them has to wait for the lock there."""
-    control = Stopped(execute, free, monkeypatch, None)
+    """Stop at the same point of two runs. One of them has to wait for the lock there."""
+    control = Stopped(execute, free, monkeypatch, None, cause)
     control(step, control.stop.set)
 
-    run = Stopped(execute, held, monkeypatch, holder)
+    run = Stopped(execute, held, monkeypatch, holder, cause)
     released: list[bool] = []
 
-    def cancelled_then_released() -> None:
+    def stopped_then_released() -> None:
         def release() -> None:
             released.append(True)
             holder.release.set()
@@ -161,12 +188,12 @@ def cancel_ends_as_with_the_lock_free(
         threading.Timer(0.5 + _HOLD_SECONDS, release).start()
 
     try:
-        ended = run(step, cancelled_then_released)
+        ended = run(step, stopped_then_released)
         assert released
         assert not isinstance(ended.__cause__, LockWaitStopped)
     finally:
         holder.end()
-    assert run.asked > 0
+    assert (run.asked > 0) == (cause is StopCause.USER)
     left = _left(held)
     assert left == _left(free)
     statuses, (attempts, claims, _never_begun), written = left
@@ -176,8 +203,9 @@ def cancel_ends_as_with_the_lock_free(
 
 @pytest.mark.parametrize("step", ["content", "record"])
 @pytest.mark.parametrize("execute", [run_pipeline, resume_pipeline], ids=["run", "resume"])
-def test_a_cancel_waits_for_the_release_and_then_decides_and_writes(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, execute: Callable[..., Any], step: str
+@pytest.mark.parametrize("cause", [StopCause.USER, StopCause.HOST])
+def test_a_stopped_run_waits_for_the_release_and_then_decides_and_writes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, execute: Callable[..., Any], step: str, cause: StopCause
 ) -> None:
     (tmp_path / "held").mkdir()
     (tmp_path / "free").mkdir()
@@ -191,7 +219,7 @@ def test_a_cancel_waits_for_the_release_and_then_decides_and_writes(
         _stop_before_the_second_row(held, monkeypatch)
         assert (delivered(held), delivered(free)) == ([10], [10])
     monkeypatch.setattr(database, "DEFAULT_RUN_LIVENESS_WINDOW_SECONDS", _WINDOW)
-    cancel_ends_as_with_the_lock_free(held, free, holder, monkeypatch, execute, step)
+    stop_ends_as_with_the_lock_free(held, free, holder, monkeypatch, execute, step, cause)
 
 
 def _stop_before_the_second_row(env: dict[str, Any], monkeypatch: pytest.MonkeyPatch) -> None:
@@ -218,6 +246,7 @@ def test_a_stop_of_the_process_ends_the_wait_of_a_cancelled_run(
     if execute is resume_pipeline:
         _stop_before_the_second_row(env, monkeypatch)
     monkeypatch.setattr(database, "DEFAULT_RUN_LIVENESS_WINDOW_SECONDS", _WINDOW)
+    monkeypatch.setattr(held_locks, "_AFTER_A_STOP_SECONDS", 1.0)
     run = Stopped(execute, env, monkeypatch, holder)
     stopped_at: list[float] = []
 
@@ -236,3 +265,104 @@ def test_a_stop_of_the_process_ends_the_wait_of_a_cancelled_run(
         assert time.monotonic() - stopped_at[0] < 20
     finally:
         holder.end()
+
+
+@pytest.mark.parametrize("execute", [run_pipeline, resume_pipeline], ids=["run", "resume"])
+def test_a_stop_gives_a_lock_that_nobody_releases_the_time_of_one_write(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, execute: Callable[..., Any]
+) -> None:
+    """The writes that end the run ask once each, and do not wait as long again."""
+    holder = _Holder(tmp_path / "audit.db")
+    waits._shorten_requests(monkeypatch, holder)
+    env = _build_resumable(tmp_path, monkeypatch, _LIFT)
+    if execute is resume_pipeline:
+        _stop_before_the_second_row(env, monkeypatch)
+    monkeypatch.setattr(held_locks, "_AFTER_A_STOP_SECONDS", _AFTER_THE_STOP)
+    run = Stopped(execute, env, monkeypatch, holder, StopCause.HOST)
+    stopped_at: list[float] = []
+
+    def stopped() -> None:
+        stopped_at.append(time.monotonic())
+        run.stop.set()
+
+    try:
+        ended = run("record", threading.Timer(0.5, stopped).start)
+        took = time.monotonic() - stopped_at[0]
+        assert not holder.release.is_set()
+    finally:
+        holder.end()
+    assert isinstance(ended.__cause__, LockWaitStopped)
+    # A write that asks for as long as it may has 80 s.
+    assert _AFTER_THE_STOP <= took < 30
+    assert undecided(env)[0] == 1
+
+
+_STOPPED_AT_THE_SECOND_ROW = """
+import sys, time
+from pathlib import Path
+
+from elspeth.cli import app
+from elspeth.plugins.transforms.value_transform import ValueTransform
+
+folder, process, begun = Path(sys.argv[1]), ValueTransform.process, 0
+
+
+def second(self, row, ctx):
+    global begun
+    begun += 1
+    if begun == 2:
+        (folder / "reached").touch()
+        while not (folder / "go").exists():
+            time.sleep(0.01)
+    return process(self, row, ctx)
+
+
+ValueTransform.process = second
+sys.argv = ["elspeth", "run", "--settings", str(folder / "settings.yaml"), "--execute"]
+app()
+"""
+
+
+@pytest.mark.parametrize(("at_most", "ends"), [(2, {3}), (60, {130, -signal.SIGINT})], ids=["twice", "every-second"])
+def test_a_second_ctrl_c_ends_the_wait_of_a_command_and_a_further_one_the_command(tmp_path: Path, at_most: int, ends: set[int]) -> None:
+    """In a real process, with the shipped limits and a lock that nobody releases. No signal records the run as failed."""
+    config = yaml.safe_load(waits.write_settings(tmp_path).read_text())
+    config["sources"]["rows"]["on_success"] = "buffered"
+    config["transforms"] = yaml.safe_load(_LIFT.replace("{{", "{").replace("}}", "}"))["transforms"]
+    (tmp_path / "settings.yaml").write_text(yaml.dump(config))
+    said = tmp_path / "said.txt"
+    holder = _Holder(tmp_path / "landscape.db", at_most=200)
+
+    def until(reached: Callable[[], bool], seconds: float) -> None:
+        deadline = time.monotonic() + seconds
+        while not reached():
+            assert command.poll() is None and time.monotonic() < deadline, said.read_text()
+            time.sleep(0.05)
+
+    with said.open("w") as output:
+        command = subprocess.Popen(
+            [sys.executable, "-c", _STOPPED_AT_THE_SECOND_ROW, str(tmp_path)],
+            stdout=output,
+            stderr=output,
+            env={**os.environ, "PYTHONPATH": os.pathsep.join(sys.path)},
+        )
+    try:
+        until((tmp_path / "reached").exists, 60)
+        holder.take(None)
+        (tmp_path / "go").touch()
+        until(lambda: "The run is waiting for the SQLite write lock" in said.read_text(), 60)
+        # Alone, the first one waits for 80 s.
+        deadline = time.monotonic() + 60
+        for _ in range(at_most):
+            command.send_signal(signal.SIGINT)
+            with suppress(subprocess.TimeoutExpired):
+                command.wait(2 if at_most == 2 else 1)
+                break
+        assert command.wait(max(1.0, deadline - time.monotonic())) in ends, said.read_text()
+        assert not holder.release.is_set()
+    finally:
+        if command.poll() is None:
+            command.kill()
+            command.wait(10)
+        holder.end()
+    assert waits._status(tmp_path) == [RunStatus.RUNNING.value]

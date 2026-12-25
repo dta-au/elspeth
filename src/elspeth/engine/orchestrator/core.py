@@ -329,13 +329,13 @@ class Orchestrator:
                 event set. Without it every stop is a user's stop. It is
                 refused without ``shutdown_event``: the process's own signals
                 name their cause themselves.
-            stop_ends_waits: Whether the stop in hand also ends a wait for a
+            stop_ends_waits: Whether the stop in hand limits a wait for a
                 lock that somebody else holds in the audit database, once rows
-                are read. It is asked at each look for a stop. A caller
-                answers no for its user's cancel, so that the row in work and
-                the finished rows are recorded and written when the lock is
-                released, and yes once its own process stops. Without it
-                every stop ends the wait.
+                are read, to the time that a write waits at most. It is asked
+                at each look for a stop. A caller answers no for its user's
+                cancel, so that the row in work and the finished rows are
+                recorded and written when the lock is released, and yes once
+                its own process stops. Without it every stop limits the wait.
             store_unanswered: What this leader does when the audit database
                 gives no answer. ``FAIL`` (the default) records the run as
                 failed, as any other error does. ``LEAVE`` records nothing and
@@ -487,7 +487,7 @@ class Orchestrator:
         that run by itself, and ``elspeth abandon`` ends it first for anyone else.
 
         ``stop_cause`` names the cause of the stop in hand,
-        ``stop_ends_waits`` whether it ends a wait for a held lock, and
+        ``stop_ends_waits`` whether it limits a wait for a held lock, and
         ``store_unanswered`` says what this leader does when the audit
         database gives no answer: see ``run``.
         """

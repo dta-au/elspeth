@@ -843,8 +843,9 @@ class NodeStateRepository:
         context_after: NodeStateContext | None = None,
         serialized_metadata: SerializedCompletionMetadata | None = None,
         recorded_reason: RecordedReason | None = None,
+        one_try: bool = False,
     ) -> NodeStatePending | NodeStateCompleted | NodeStateFailed:
-        """Complete one state under the writer's current membership."""
+        """Complete one state under the writer's current membership. ``one_try`` asks once for a held lock."""
         completion = _StateCompletion.prepare(
             status,
             output_hash=stable_hash(output_data) if output_data is not None else None,
@@ -856,7 +857,7 @@ class NodeStateRepository:
             recorded_reason=recorded_reason,
         )
         publication = self._prepare_fetch(state_id=state_id, member_token=member_token, reason_json=completion.metadata.success_reason_json)
-        with fenced_member_transaction(self._db.engine, member_token=member_token, verb="complete_node_state") as conn:
+        with fenced_member_transaction(self._db.engine, member_token=member_token, verb="complete_node_state", one_try=one_try) as conn:
             return self._complete_on(state_id, completion, conn=conn, run_id=member_token.run_id, publication=publication)
 
     def complete_node_state_on(

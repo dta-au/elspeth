@@ -10,6 +10,9 @@ NodeStateGuard encodes the invariant structurally: an unhandled exception within
 the ``with`` block automatically completes the state as FAILED before propagating,
 unless run authority, scheduler ownership or lease completion was refused.
 The OPEN attempt records work whose terminal audit the worker could not authorize.
+A stop that ended the wait for a held lock leaves its attempt OPEN only when its
+end cannot be written, as a rule because the lock is still held. The worker has
+its authority then.
 """
 
 from __future__ import annotations
@@ -20,6 +23,8 @@ import time
 from collections.abc import Mapping
 from types import TracebackType
 from typing import TYPE_CHECKING, Any, Literal
+
+from sqlalchemy.exc import InterfaceError, OperationalError
 
 from elspeth.contracts import ExecutionError, NodeStateOpen
 from elspeth.contracts.audit import FIRST_NODE_ATTEMPT, NodeAttempt
@@ -39,9 +44,10 @@ from elspeth.contracts.types import NodeID
 from elspeth.core.canonical import canonical_json
 from elspeth.core.landscape.errors import LandscapePostCommitError, LandscapeRecordError
 from elspeth.core.landscape.execution_repository import ExecutionRepository
-from elspeth.core.landscape.held_locks import LockWaitStopped
+from elspeth.core.landscape.held_locks import LockStillHeld, LockWaitStopped
 from elspeth.core.landscape.lease_deadlines import LeaseDeadlineExpiredError
 from elspeth.core.operations import _render_exception
+from elspeth.engine.admission import StartedWorkHandedBack
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -131,11 +137,12 @@ class NodeStateGuard:
     completed it before an exception triggers ``__exit__``, auto-completes the
     state as FAILED with the exception details and the caller-supplied guarded
     scope. The engine's own refusal of run authority, item ownership or deadline
-    completion leaves the attempt OPEN, and so does a stop that ended a lock
-    wait. A caller that lost its authority over the run refuses with an error of
-    its own class, and that is recorded as FAILED like any other: the attempt
-    did end. It decides nothing for the row, whose work item a successor runs
-    again as a new attempt.
+    completion leaves the attempt OPEN. A stop that ended a lock wait closes it
+    as a host's stop does, with one request for the lock, and leaves it OPEN if
+    that cannot be written. A caller that lost its authority over the run
+    refuses with an error of its own class, and that is recorded as FAILED like
+    any other: the attempt did end. It decides nothing for the row, whose work
+    item a successor runs again as a new attempt.
 
     Usage::
 
@@ -237,13 +244,10 @@ class NodeStateGuard:
                 SchedulerLeaseLostError,
                 RunWorkerEvictedError,
                 LeaseDeadlineExpiredError,
-                LockWaitStopped,
             ),
         ):
             # The repository refused before mutation. Preserve that verdict;
             # a second write would use lost authority or mask the first refusal.
-            # A stopped lock wait says nothing about the row, and a second
-            # write would ask for the lock that was just not given.
             return
 
         if self._completed:
@@ -256,6 +260,10 @@ class NodeStateGuard:
             return
 
         duration_ms = (time.perf_counter() - self._enter_time) * 1000
+
+        if isinstance(exc_val, LockWaitStopped):
+            self._close_after_a_stopped_wait(exc_val, duration_ms=duration_ms)
+            return
 
         if exc_type is None:
             # Clean exit without calling complete() — programming error.
@@ -298,6 +306,35 @@ class NodeStateGuard:
         if exc_val is None:
             raise OrchestrationInvariantError("NodeStateGuard received an exception type without an exception value.")
         self.complete_failed_exception(exc_val, duration_ms=duration_ms, phase=self._auto_fail_phase)
+
+    def _close_after_a_stopped_wait(self, stopped: LockWaitStopped, *, duration_ms: float) -> None:
+        """End the attempt as one that a host's stop handed back, if the lock is free by now.
+
+        The row stays undecided, and whoever resumes the run begins a new attempt.
+        """
+        try:
+            self._execution.complete_node_state(
+                member_token=self._member_token,
+                state_id=self.state_id,
+                status=NodeStateStatus.FAILED,
+                duration_ms=duration_ms,
+                error=ExecutionError(
+                    exception=f"{stopped} The row goes back undecided.",
+                    exception_type=StartedWorkHandedBack.__name__,
+                    phase=self._auto_fail_phase,
+                ),
+                one_try=True,
+            )
+        except LockStillHeld:
+            stopped.lock_still_held = True
+        except (OperationalError, InterfaceError, LandscapeRecordError) as failed:
+            fault = failed.__cause__ if isinstance(failed, LandscapeRecordError) else failed
+            if not isinstance(fault, (OperationalError, InterfaceError)):
+                raise
+            # The database's own fault, not the lock. The stop goes on with it named.
+            stopped.add_note(f"The attempt {self.state_id} stays open: its end could not be written ({type(fault.orig).__name__}).")
+        else:
+            self._terminal_persisted = True
 
     def complete_failed_exception(
         self,

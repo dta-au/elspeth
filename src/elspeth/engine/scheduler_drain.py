@@ -37,7 +37,7 @@ import logging
 from dataclasses import replace
 from typing import TYPE_CHECKING, Protocol
 
-from sqlalchemy.exc import OperationalError
+from sqlalchemy.exc import InterfaceError, OperationalError
 
 from elspeth.contracts import RowResult, TokenInfo
 from elspeth.contracts.coordination import CoordinationToken
@@ -62,8 +62,7 @@ from elspeth.contracts.scheduler import (
     TokenWorkStatus,
 )
 from elspeth.core.landscape.data_flow.serialization import restore_recorded_reason
-from elspeth.core.landscape.database import SQLiteBeginBusy
-from elspeth.core.landscape.held_locks import LockWaitStopped
+from elspeth.core.landscape.held_locks import LockStillHeld, LockWaitStopped
 from elspeth.core.landscape.lease_deadlines import LeaseDeadlineExpiredError
 from elspeth.core.landscape.scheduler.work_items import work_item_id
 from elspeth.engine._error_hash import compute_error_hash
@@ -830,11 +829,17 @@ class SchedulerDrainCoordinator:
                         return results
                     except LockWaitStopped as stopped_exc:
                         # The same for a stop that ended a wait for a lock. The
-                        # lock may still be held, so this write asks for it once.
+                        # lock may still be held, so it is asked for once: here,
+                        # or before by the write that ended the attempt.
                         self._discard_claim_state(claimed)
                         try:
-                            self._return_claim_undecided(claimed, one_try=True)
-                        except (OperationalError, SQLiteBeginBusy):
+                            if not stopped_exc.lock_still_held:
+                                self._return_claim_undecided(claimed, one_try=True)
+                        except LockStillHeld:
+                            stopped_exc.lock_still_held = True
+                        except (OperationalError, InterfaceError) as failed:
+                            stopped_exc.add_note(f"the claim of this row ends with its lease: {type(failed.orig).__name__}")
+                        if stopped_exc.lock_still_held:
                             stopped_exc.add_note("the lock is still held; the claim of this row ends with its lease")
                         raise
                     except Exception as processing_exc:

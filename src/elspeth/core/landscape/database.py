@@ -432,10 +432,11 @@ def begin_write(engine: Engine, *, sqlite_busy_timeout_ms: Callable[[], int] | N
     held = HeldLockWait(engine, "the SQLite write lock of the Landscape database")
     request_ms: Callable[[], int] | None = None
     while True:
-        with _maybe_serialize_shared_connection(engine), engine.connect() as conn:
+        with held.asking(), _maybe_serialize_shared_connection(engine), engine.connect() as conn:
             conn.execution_options(**{WRITE_INTENT_OPTION: True})
             if sqlite_busy_timeout_ms is not None:
                 with _begin_sqlite_write(conn, sqlite_busy_timeout_ms):
+                    held.granted()
                     yield conn
                 return
             refusals = _sqlite_begin_refusals(conn)
@@ -449,7 +450,7 @@ def begin_write(engine: Engine, *, sqlite_busy_timeout_ms: Callable[[], int] | N
                     request_ms = _held_lock_request_ms
                     continue
                 waited = monotonic() - started
-                if waited < DEFAULT_RUN_LIVENESS_WINDOW_SECONDS:
+                if waited < DEFAULT_RUN_LIVENESS_WINDOW_SECONDS and not held.asks_once:
                     # Nothing of the caller's unit has run. Ask again on a
                     # new checkout; each request waits the standing timeout.
                     if not told:
@@ -459,13 +460,15 @@ def begin_write(engine: Engine, *, sqlite_busy_timeout_ms: Callable[[], int] | N
                             DEFAULT_RUN_LIVENESS_WINDOW_SECONDS,
                         )
                     continue
+                held.give_up()
                 exc.add_note(
-                    f"Waited {waited:.0f} s for the SQLite write lock of the Landscape database, the run liveness window. "
+                    f"Waited {waited:.0f} s for the SQLite write lock of the Landscape database. "
                     "Nothing was written. Check for another process that holds a write transaction open, "
                     "or for storage that is slow to complete a commit, then resume the run."
                 )
                 raise
             with transaction:
+                held.granted()
                 yield conn
             return
 

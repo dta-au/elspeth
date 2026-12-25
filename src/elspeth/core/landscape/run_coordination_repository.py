@@ -104,8 +104,9 @@ from elspeth.core.landscape.database import (
     verify_sqlite_tier1_pragmas,
 )
 from elspeth.core.landscape.database_clock import read_landscape_decision_time
+from elspeth.core.landscape.errors import LandscapeRecordError
 from elspeth.core.landscape.fenced_proofs import open_fenced_proofs, proofs_on
-from elspeth.core.landscape.held_locks import bound_server_waits
+from elspeth.core.landscape.held_locks import LockStillHeld, bound_server_waits
 from elspeth.core.landscape.lease_deadlines import (
     DeadlineKey,
     DeadlineKind,
@@ -881,15 +882,16 @@ def fenced_member_transaction(
     keep their item-lease CAS (``expected_lease_owner``) as the payload's own
     WHERE — D4's third fence.
 
-    ``one_try`` asks once for a held lock, for some seconds. It is for a write
-    at a stop, which the stop does not depend on.
+    ``one_try`` asks once for a held lock, for some seconds, and then raises
+    :class:`LockStillHeld`. It is for a write at a stop, which the stop does
+    not depend on.
     """
     if not isinstance(member_token, WorkerMembershipToken):
         raise TypeError("membership fencing requires a WorkerMembershipToken")
     try:
         with begin_write(engine, sqlite_busy_timeout_ms=sqlite_standing_wait(engine) if one_try else None) as conn:
             if one_try:
-                bound_server_waits(conn)
+                bound_server_waits(conn, one_try=True)
             verify_membership_fence(conn, member_token=member_token, verb=verb)
             yield conn
     except RunMembershipLostError:
@@ -904,6 +906,13 @@ def fenced_member_transaction(
             recorded_at=datetime.now(UTC),
             context={"verb": verb, "fence": "membership"},
         )
+        raise
+    except (DBAPIError, SQLiteBeginBusy, LandscapeRecordError) as exc:
+        # A repository names the statement's error as the cause of its own.
+        failed = exc.__cause__ if isinstance(exc, LandscapeRecordError) else exc
+        held = isinstance(failed, SQLiteBeginBusy) or (isinstance(failed, DBAPIError) and transient_reason(failed, engine) == "lock")
+        if one_try and held:
+            raise LockStillHeld(f"Another session still holds a lock that {verb} needs. Nothing was written.") from exc
         raise
 
 

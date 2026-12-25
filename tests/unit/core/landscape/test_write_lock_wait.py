@@ -26,6 +26,7 @@ from elspeth.core.landscape import database
 from elspeth.core.landscape.auth_audit_repository import AuthAuditRepository
 from elspeth.core.landscape.database import LandscapeDB, Tier1Engine, begin_write
 from elspeth.core.landscape.errors import LandscapeRecordError
+from elspeth.core.landscape.held_locks import LockStillHeld, RunLockWaits
 from elspeth.core.landscape.run_coordination_repository import (
     BestEffortEventOutcome,
     RunCoordinationRepository,
@@ -178,6 +179,45 @@ def test_a_writer_with_its_own_budget_asks_once(engine: Tier1Engine) -> None:
             pytest.fail("entered without the lock")
         waited = time.monotonic() - started
     assert waited < _HOLD_SECONDS / 2
+
+
+def test_a_write_that_asks_once_says_that_the_lock_is_still_held(engine: Tier1Engine, leader: CoordinationToken) -> None:
+    with (
+        write_lock_held(engine, _HOLD_SECONDS),
+        pytest.raises(LockStillHeld),
+        fenced_member_transaction(engine, member_token=leader.membership, verb="probe", one_try=True),
+    ):
+        pytest.fail("entered")
+
+
+@pytest.mark.parametrize("one_try", [False, True])
+@pytest.mark.parametrize("wrapped", [False, True], ids=["as it is", "inside a record error"])
+@pytest.mark.parametrize("code", [sqlite3.SQLITE_BUSY, sqlite3.SQLITE_FULL, sqlite3.SQLITE_IOERR], ids=["busy", "disk full", "disk error"])
+def test_only_a_held_lock_is_called_one(engine: Tier1Engine, leader: CoordinationToken, code: int, wrapped: bool, one_try: bool) -> None:
+    failed = _refusal("UPDATE node_states", code)
+    with (
+        pytest.raises((LockStillHeld, LandscapeRecordError, OperationalError)) as ended,
+        fenced_member_transaction(engine, member_token=leader.membership, verb="probe", one_try=one_try),
+    ):
+        if wrapped:
+            raise LandscapeRecordError("refused") from failed
+        raise failed
+    if one_try and code == sqlite3.SQLITE_BUSY:
+        assert type(ended.value) is LockStillHeld
+    else:
+        assert type(ended.value) is (LandscapeRecordError if wrapped else OperationalError)
+
+
+@pytest.mark.parametrize("stopped", [False, True], ids=["no-stop", "stopped"])
+def test_an_interrupt_in_the_work_of_a_write_is_not_one_of_its_wait(engine: Tier1Engine, stopped: bool) -> None:
+    stop = threading.Event()
+    waits = RunLockWaits(engine, stop=None)
+    with waits.at_work(), waits.stopped_by(stop):
+        if stopped:
+            stop.set()
+        with pytest.raises(KeyboardInterrupt), begin_write(engine):
+            raise KeyboardInterrupt
+    assert not waits.gave_up
 
 
 def test_the_standing_wait_of_a_connection_is_unchanged(engine: Tier1Engine, leader: CoordinationToken) -> None:
