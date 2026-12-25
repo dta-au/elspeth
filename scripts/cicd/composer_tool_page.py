@@ -145,7 +145,8 @@ def render_block(records: tuple[InventoryRecord, ...], verdicts: tuple[ComputedI
     lines = [
         BEGIN,
         "",
-        f"The Composer has {len(names)} tools. {verified} of them have a verified contract: every rule of the tool is shown by an",
+        f"The Composer has {len(names)} tools. {verified} of them {'has' if verified == 1 else 'have'} a verified contract: "
+        "every rule of the tool is shown by an",
         "executed test on every path that can call it. That covers its arguments, refusals, effects, teaching and own results.",
         "The shape of the result envelope that the tools share is proven once for each path, not for each tool. Where a contract",
         "says that something always or never happens, every recorded run of the tool agrees with it, and no run outside them",

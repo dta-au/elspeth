@@ -13,7 +13,7 @@ from typing import Any
 from uuid import UUID
 
 import pytest
-from sqlalchemy import func, select
+from sqlalchemy import Connection, Table, func, select
 
 from elspeth.contracts.composer_audit import (
     ComposerToolInvocation,
@@ -36,7 +36,7 @@ from elspeth.web.composer.tool_dictionary.owners import ToolId
 from elspeth.web.composer.tool_dictionary.records import InventoryRecord, ObservationRef
 from elspeth.web.composer.tools._common import ToolResult
 from elspeth.web.composer.tools.binding import BoundToolCall, ToolArgumentBinding
-from elspeth.web.sessions.models import composition_proposals_table
+from elspeth.web.sessions.models import blobs_table, composition_proposals_table, interpretation_events_table
 from tests.fixtures.identities import grant_test_pipeline_user
 from tests.helpers.session_fences import acquire_compose_context, seed_session_operation_fence
 from tests.unit.web.composer._helpers import (
@@ -164,6 +164,20 @@ def _arguments(name: str, case: str, strict: bool) -> Any:
     return arguments
 
 
+def held(connection: Connection, session_id: str) -> tuple[int, int, int]:
+    """How many proposals, files and reviews the session holds now."""
+
+    def rows(table: Table) -> int:
+        return int(connection.execute(select(func.count()).select_from(table).where(table.c.session_id == session_id)).scalar_one())
+
+    return rows(composition_proposals_table), rows(blobs_table), rows(interpretation_events_table)
+
+
+def counted(before: tuple[int, int, int], after: tuple[int, int, int], **attempt: Any) -> ResourceObservation:
+    proposals, files, reviews = zip(before, after, strict=True)
+    return ResourceObservation(proposals, files, reviews, **attempt)
+
+
 def _feedback(messages: list[dict[str, Any]], call_id: str) -> tuple[WireBlock, ...]:
     (start,) = [i for i, message in enumerate(messages) if message["role"] == "tool" and message["tool_call_id"] == call_id]
     return tuple(WireBlock(m["role"], m.get("tool_call_id"), m["content"]) for m in messages[start:])
@@ -282,14 +296,13 @@ async def _execute(ref: ObservationRef, surface: SurfaceKey) -> WebExecution:
     outcomes: list[ToolResult | ToolArgumentError | RefusedFrameObservation] = []
     admissions: dict[int, str] = {}
     ids = tuple(f"call_{index}" for index in range(len(cases)))
-    pending: list[int] = []
+    holdings: list[tuple[int, int, int]] = []
 
     async def completion(**kwargs: Any) -> Any:
         index = len(requests)
         requests.append(deepcopy({"messages": kwargs["messages"], "tools": kwargs["tools"]}))
         with sessions._engine.connect() as connection:
-            proposals = composition_proposals_table
-            pending.append(connection.scalar(select(func.count()).select_from(proposals).where(proposals.c.session_id == sid)))
+            holdings.append(held(connection, sid))
         if index >= len(cases):
             assert index <= len(cases) + 2, kwargs["messages"][-1]
             return _make_llm_response(content="Done.")
@@ -402,7 +415,7 @@ async def _execute(ref: ObservationRef, surface: SurfaceKey) -> WebExecution:
                 invocation,
                 stored[index],
                 wire,
-                ResourceObservation((pending[index], pending[index + 1]), None, None),
+                counted(holdings[index], holdings[index + 1]),
             )
         )
     if name == "set_metadata" and cases[-1] in _EDITS:

@@ -39,7 +39,7 @@ def test_dictionary_command_checks_the_index_and_approved_cases(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     root = Path(__file__).resolve().parents[5]
-    repo, base = _repo(tmp_path, baseline=None, checker=None)
+    repo, _ = _repo(tmp_path, baseline=None)
     config = Path("config/cicd")
     shutil.copytree(root / config / "composer-tool-contracts", repo / config / "composer-tool-contracts")
     shutil.copyfile(root / config / "composer-tool-contract-backlog.yaml", repo / config / "composer-tool-contract-backlog.yaml")
@@ -48,15 +48,20 @@ def test_dictionary_command_checks_the_index_and_approved_cases(
     # The claims cite Composer modules and tests, and the check reads both in the same checkout.
     composer = Path("src/elspeth/web/composer")
     shutil.copytree(root / composer, repo / composer, ignore=shutil.ignore_patterns("__pycache__"))
-    entries = (root / config / "composer-tool-contracts").rglob("*.yaml")
-    for cited in sorted({path for entry in entries for path in re.findall(r"tests/[\w/]+\.py", entry.read_text(encoding="utf-8"))}):
+    texts = [entry.read_text(encoding="utf-8") for entry in (root / config / "composer-tool-contracts").rglob("*.yaml")]
+    tests = {path for text in texts for path in re.findall(r"tests/[\w/]+\.py", text)}
+    modules = {f"src/{name.replace('.', '/')}.py" for text in texts for name in re.findall(r"module: (elspeth\.[\w.]+)", text)}
+    for cited in sorted(tests | modules):
         (repo / cited).parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(root / cited, repo / cited)
     public = repo / PAGE_PATH
     public.parent.mkdir(parents=True)
     shutil.copyfile(root / PAGE_PATH, public)
     monkeypatch.setattr(sys, "path", sys.path.copy())
-    args = ["--root", str(repo), "--dictionary-base", base]
+    # Reviewed claims name the placeholder that they replaced, so that the base has to hold the dictionary.
+    _git(repo, "add", "--", str(config))
+    _git(repo, "commit", "-qm", "reviewed claims")
+    args = ["--root", str(repo), "--dictionary-base", _git(repo, "rev-parse", "HEAD")]
     assert main(args) == 0
     capsys.readouterr()
     reviewed = public.read_text(encoding="utf-8")
@@ -76,14 +81,11 @@ def test_dictionary_command_checks_the_index_and_approved_cases(
     assert main(args) == 1
     assert "orphan" in capsys.readouterr().err
     orphan.unlink()
-    _git(repo, "add", "--", str(config))
-    _git(repo, "commit", "-qm", "shared claims")
-    against_shared = ["--root", str(repo), "--dictionary-base", _git(repo, "rev-parse", "HEAD")]
-    assert main(against_shared) == 0
+    assert main(args) == 0
     shared = repo / config / "composer-tool-contracts/shared.yaml"
     shared.write_text(shared.read_text(encoding="utf-8").replace("Web sends feedback.", "Web sends no feedback."), encoding="utf-8")
     capsys.readouterr()
-    assert main(against_shared) == 1
+    assert main(args) == 1
     assert "shared claim meaning changed" in capsys.readouterr().err
 
 

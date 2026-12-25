@@ -229,6 +229,10 @@ def argument_refusal(
 # Effects --------------------------------------------------------------------------------------------------------------
 
 
+# These paths keep a session store with proposals, files and reviews. The other paths have none that a call could change.
+_WITH_STORE = frozenset({EntryPath.WEB, EntryPath.PLANNER})
+
+
 def reads_only(run: Run, cell: ProofCell, ground: Ground) -> Facet | None:
     """Neither a successful nor a refused call changes the draft, a proposal, a file or a review."""
     if cell.scenario not in (Scenario.SUCCESS, Scenario.REFUSAL) or cell.kind is not RequirementKind.EFFECTS:
@@ -239,6 +243,7 @@ def reads_only(run: Run, cell: ProofCell, ground: Ground) -> Facet | None:
         assert step.before == step.after
         for name in ("pending_proposals", "blob_writes", "review_writes"):
             pair = step.resources[name]
+            assert pair is not None or run.surface.member.path not in _WITH_STORE, f"nobody counted {name}"
             assert pair is None or pair[0] == pair[1], name
         if step.executed:
             assert step.actual["members"]["updated_state"] == step.before

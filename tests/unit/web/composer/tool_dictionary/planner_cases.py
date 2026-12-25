@@ -13,6 +13,7 @@ from typing import Any
 from uuid import UUID
 
 import pytest
+from sqlalchemy import Engine
 
 from elspeth.contracts.composer_audit import ComposerToolInvocation, ComposerToolStatus, ToolArgumentErrorCategory
 from elspeth.contracts.composer_llm_audit import ToolContractDialect
@@ -59,14 +60,13 @@ from tests.unit.web.composer.tool_dictionary.observations import (
     Missing,
     Receipt,
     RefusedFrameObservation,
-    ResourceObservation,
     StepObservation,
     VariantObservation,
     WireObservation,
     capture_step,
 )
 from tests.unit.web.composer.tool_dictionary.snapshot import _provider_names
-from tests.unit.web.composer.tool_dictionary.web_cases import _MARKERS, _feedback, _instruction
+from tests.unit.web.composer.tool_dictionary.web_cases import _MARKERS, _feedback, _instruction, counted, held
 
 _STRICT = ToolContractDialect.OPENAI_STRICT
 _GRAMMAR = "get_expression_grammar"
@@ -81,6 +81,8 @@ class PlannerStep:
     received: str
     invocation: ComposerToolInvocation
     wire: WireObservation
+    held: tuple[int, int, int]
+    held_after: tuple[int, int, int]
 
     def observation(self, attempt: ComposerPlannerAttempt) -> StepObservation:
         inv = self.invocation
@@ -94,7 +96,7 @@ class PlannerStep:
             admitted_arguments_json=self.admitted,
             meaningful_fields=(),
             wire=self.wire,
-            resources=ResourceObservation(None, None, None, _information(attempt), _ended(attempt)),
+            resources=counted(self.held, self.held_after, information=_information(attempt), attempt=_ended(attempt)),
             evidence=EvidenceObservation(
                 Receipt(inv.arguments_canonical, inv.arguments_hash, inv),
                 Missing.ABSENT,
@@ -120,6 +122,8 @@ class PlannerFrame:
     before: CompositionState
     received: str
     notice: dict[str, Any]
+    held: tuple[int, int, int]
+    held_after: tuple[int, int, int]
 
     def observation(self, attempt: ComposerPlannerAttempt) -> StepObservation:
         assert attempt.planner_code is not None
@@ -132,7 +136,7 @@ class PlannerFrame:
             admitted_arguments_json=None,
             meaningful_fields=(),
             wire=None,
-            resources=ResourceObservation(None, None, None, _information(attempt), _ended(attempt)),
+            resources=counted(self.held, self.held_after, information=_information(attempt), attempt=_ended(attempt)),
             evidence=EvidenceObservation(Missing.ABSENT, Missing.ABSENT, Missing.NOT_APPLICABLE, Missing.ABSENT),
         )
 
@@ -231,11 +235,26 @@ def _shown(selected: str) -> str:
     return json.dumps({**result, "post_call_hints": [hint["text"] for hint in result["post_call_hints"]]}, ensure_ascii=False)
 
 
-class _Obedient(_ScriptedCompletion):
+class _Counting(_ScriptedCompletion):
+    """Counts what the session holds whenever the planner sends a request."""
+
+    def __init__(self, engine: Engine, session_id: str, *responses: Any) -> None:
+        super().__init__(*responses)
+        self._engine = engine
+        self._session_id = session_id
+        self.holdings: list[tuple[int, int, int]] = []
+
+    async def __call__(self, **kwargs: Any) -> Any:
+        with self._engine.connect() as connection:
+            self.holdings.append(held(connection, self._session_id))
+        return await super().__call__(**kwargs)
+
+
+class _Obedient(_Counting):
     """Answers the refusal of its first call with the call that the refusal asks for."""
 
-    def __init__(self, sent: Any, *responses: Any) -> None:
-        super().__init__(*responses)
+    def __init__(self, sent: Any, engine: Engine, session_id: str, *responses: Any) -> None:
+        super().__init__(engine, session_id, *responses)
         self._sent = sent
 
     async def __call__(self, **kwargs: Any) -> Any:
@@ -257,7 +276,6 @@ async def _execute(snapshot: RegistrarSnapshot, tmp_path: Path, ref: Observation
         *(_response_with_call_id(f"call_{i}", name, arguments) for i, arguments in enumerate(inputs)),
         _text_response("I cannot propose a change."),
     )
-    completion = _Obedient(inputs[0], *replies) if case == "root-repair" else _ScriptedCompletion(*replies)
     recorder = audit.BufferingRecorder()
     state = _empty_state()
     frame = case == "array"
@@ -304,6 +322,8 @@ async def _execute(snapshot: RegistrarSnapshot, tmp_path: Path, ref: Observation
         return replace(policy, discovery_tool_names=tuple(tool for tool in policy.discovery_tool_names if tool != name))
 
     engine, origin = await _session_context(content="Explain the expression syntax.")
+    counting = (engine, origin.session_id, *replies)
+    completion = _Obedient(inputs[0], *counting) if case == "root-repair" else _Counting(*counting)
     try:
         sessions = build_test_sessions_service(engine=engine, data_dir=tmp_path)
         with fenced_operation_context(engine, origin.session_id) as context:
@@ -369,12 +389,14 @@ async def _execute(snapshot: RegistrarSnapshot, tmp_path: Path, ref: Observation
         first, second = (request["messages"] for request in completion.requests)
         # The refused reply leaves no trace in the conversation. The next request only adds the notice.
         assert second[:-1] == first
-        return PlannerExecution(ref, surface, recorder.planner_attempts, (PlannerFrame(state, json.dumps(inputs[0]), second[-1]),))
+        return PlannerExecution(
+            ref, surface, recorder.planner_attempts, (PlannerFrame(state, json.dumps(inputs[0]), second[-1], *completion.holdings),)
+        )
     steps = []
     for i, (actual, inv, raw) in enumerate(zip(outcomes, recorder.invocations, received, strict=True)):
         blocks = _feedback(completion.requests[i + 1]["messages"], inv.tool_call_id)
         wire = WireObservation(blocks, inv.strict_sent, inv.wire_conformant, None, 1)
-        steps.append(PlannerStep(state, actual, admissions.get(i), raw, inv, wire))
+        steps.append(PlannerStep(state, actual, admissions.get(i), raw, inv, wire, completion.holdings[i], completion.holdings[i + 1]))
     return PlannerExecution(ref, surface, recorder.planner_attempts, tuple(steps))
 
 

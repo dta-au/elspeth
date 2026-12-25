@@ -326,6 +326,20 @@ async def test_the_attempt_record_says_that_a_call_could_not_be_read(live: Regis
 
 
 @pytest.mark.asyncio
+async def test_a_path_with_a_session_store_has_to_count_what_it_holds(live: RegistrarSnapshot, tmp_path: Path) -> None:
+    observed = tuple(run.observation() for run in await run_planner_case(live, tmp_path, _TOOL, "read"))
+    planner = decode_runs(case_bytes(_TOOL, "read", "test", observed), _TOOL, "read")
+    entry = _entry(planner, {"reads_only": ("read",)})
+    _assess(live, planner, entry)
+    for name in ("pending_proposals", "blob_writes", "review_writes"):
+        assert [step.resources[name] for run in planner for step in run.steps] == [[0, 0], [0, 0]]
+        for pair, says in ((None, f"nobody counted {name}"), ([0, 1], name)):
+            changed = altered(planner, "read", "planner.none", lambda step, name=name, pair=pair: step["resources"].update({name: pair}))
+            with pytest.raises(ValueError, match=rf"contradicts effects\.reads_only: .*{says}"):
+                _assess(live, changed, entry)
+
+
+@pytest.mark.asyncio
 async def test_a_planner_reply_that_starts_to_answer_makes_the_shared_exception_stale(live: RegistrarSnapshot, tmp_path: Path) -> None:
     observed = tuple(run.observation() for run in await run_planner_case(live, tmp_path, _TOOL, "array"))
     discarded = decode_runs(case_bytes(_TOOL, "array", "test", observed), _TOOL, "array")

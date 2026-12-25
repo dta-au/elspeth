@@ -106,3 +106,11 @@ async def test_wrong_tool_case_fails_before_dispatch(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="unknown reference case"):
         await observe_case(snapshot_live_registrars(), tmp_path, ToolId("inspect_prompt_targets"), "approval-accept")
     assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.asyncio
+async def test_every_named_variant_of_a_case_is_run(tmp_path: Path) -> None:
+    """A case may name one dialect of a path alone."""
+    tool = ToolId("get_expression_grammar")
+    variants = await observe_case(snapshot_live_registrars(), tmp_path, tool, "true-marker")
+    assert tuple(item.ref.variant_id for item in variants) == ("web.none", "planner.none")

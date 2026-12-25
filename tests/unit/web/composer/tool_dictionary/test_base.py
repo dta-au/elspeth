@@ -174,17 +174,21 @@ def test_g4_checker_without_backlog_refuses_bootstrap(tmp_path: Path) -> None:
 
 
 def test_g4_proven_bootstrap(tmp_path: Path) -> None:
+    """A first inventory holds only placeholders. A reviewed claim that replaces one needs a base that holds it."""
     repo, base = _repo(tmp_path, baseline=None, checker=None)
-    root = Path(__file__).resolve().parents[5]
-    entries_dir = root / "config/cicd/composer-tool-contracts"
-    current = tuple(parse_entry(path) for path in sorted(entries_dir.glob("*.yaml")) if path.name != "shared.yaml")
-    current_bytes = (root / "config/cicd/composer-tool-contract-backlog.yaml").read_bytes()
-    backlog = parse_backlog_text(current_bytes.decode("utf-8"))
-    records = check_inventory(snapshot_live_registrars(), current, backlog)
-    comparison = compare_named_base(repo, base, current_bytes, current_entries=current)
+    snapshot = snapshot_live_registrars()
+    placeholder = InventoryClaim("qualification.complete", "reviewed")
+    first = tuple(EntryDocument(ToolId(name), (placeholder,)) for name in sorted(snapshot.universe))
+    rows = "".join(
+        f"  - tool: {name}\n    claim:\n      namespace: {name}\n      claim_id: qualification.complete\n"
+        for name in sorted(snapshot.universe)
+    )
+    raw = f"schema_version: 1\noutstanding:\n{rows}additions: []\n".encode()
+    records = check_inventory(snapshot, first, parse_backlog_text(raw.decode("utf-8")))
+    comparison = compare_named_base(repo, base, raw, current_entries=first)
     assert comparison.bootstrap is True
-    assert len(records) == len(current)
-    assert comparison.added == frozenset(f"{member.tool.value}/{member.claim.claim_id}" for member in backlog.outstanding)
+    assert len(records) == len(first) == 55
+    assert comparison.added == frozenset(f"{name}/qualification.complete" for name in snapshot.universe)
 
 
 def test_g4_checker_absence_is_the_only_bootstrap_condition(tmp_path: Path) -> None:

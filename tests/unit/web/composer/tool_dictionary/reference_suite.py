@@ -73,7 +73,7 @@ async def observe_case(snapshot: RegistrarSnapshot, root: Path, tool: ToolId, ca
             assert run.ref == ObservationRef(tool, "excluded", f"planner.{dialect.value}")
             assert run.surface.member.dialect is dialect
             assert_planner_meaning(run)
-    if "planner.openai_strict" in expected:
+    if any(name.startswith("planner.") for name in expected):
         for planner in await run_planner_case(snapshot, scratch("planner"), tool, case_id):
             # A call outside a narrowed offer is refused undecoded, so it has no strict stamp.
             assert_planner_meaning(planner)
