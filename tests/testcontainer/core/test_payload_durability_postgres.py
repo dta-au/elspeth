@@ -59,8 +59,8 @@ def test_fresh_read_only_confirmation_has_a_budget_of_its_own(ledger_db: Landsca
         assert writer.closed and reader is not writer and reader.in_transaction()
         assert reader.exec_driver_sql("SHOW transaction_read_only").scalar_one() == "on"
         assert reader.exec_driver_sql("SHOW lock_timeout").scalar_one() == "80ms"
-        # The writer has 500 ms left. The read is given the confirmation limit instead.
-        assert reader.exec_driver_sql("SHOW statement_timeout").scalar_one() == "1s"
+        # The confirmation budget of 1 s limits the waiting. The statement itself keeps its whole limit.
+        assert reader.exec_driver_sql("SHOW statement_timeout").scalar_one() == "2s"
         assert reader.exec_driver_sql("SHOW idle_in_transaction_session_timeout").scalar_one() == "3s"
         return exact_readback(reader)
 
@@ -71,7 +71,8 @@ def test_fresh_read_only_confirmation_has_a_budget_of_its_own(ledger_db: Landsca
     ):
         assert writer.exec_driver_sql("SHOW statement_timeout").scalar_one() == "2s"
         writer.exec_driver_sql(_INSERT)
-        clock.return_value = 19.5
+        # Nothing is left of the writer's budget when its commit is confirmed.
+        clock.return_value = 20.5
     with ledger_db.connection() as check:
         assert check.exec_driver_sql("SHOW statement_timeout").scalar_one() == "12s"
         assert exact_readback(check)
