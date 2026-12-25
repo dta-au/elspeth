@@ -388,10 +388,10 @@ def _reject_too_deep_or_too_long(document: object) -> None:
     for _depth in range(MAX_IN_MEMORY_PIPELINE_YAML_DEPTH):
         below: list[object] = []
         for value in level:
-            if isinstance(value, dict):
+            if type(value) is dict:
                 below.extend(value)
                 below.extend(value.values())
-            elif isinstance(value, (list, tuple, set)):
+            elif type(value) is list or type(value) is tuple or type(value) is set:
                 below.extend(value)
             elif type(value) is int and value.bit_length() > _MAX_READABLE_INTEGER_BITS:
                 raise RuntimeYamlImportError(_UNREADABLE_VALUE)

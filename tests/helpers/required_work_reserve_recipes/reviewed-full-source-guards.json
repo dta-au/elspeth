@@ -13,7 +13,7 @@
   },
   "src/elspeth/web/execution_lease_cleanup.py": {
     "protected_exports": [],
-    "sha256": "3e66f31d34e046af208cffd9525d77cf2a208d40501c9a6a9ac4aa943c8d87c0"
+    "sha256": "44dfd75848678d08c7a4177774c83077ae930c31835450f4c90f4ea65b707620"
   },
   "src/elspeth/web/required_executor.py": {
     "protected_exports": [],

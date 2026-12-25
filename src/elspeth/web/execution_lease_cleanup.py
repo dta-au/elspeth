@@ -1025,7 +1025,7 @@ class ExecutionLeaseReleaseRegistry:
     def take_given_up_report(self, session_id: UUID, now: float, *, every_seconds: float) -> int:
         """Count one given-up lease; return how many of its session are to be reported now, or 0 when its last report is too recent."""
         with self._lock:
-            reported_at, followed = self._given_up_reports.get(session_id, (now - every_seconds, 0))
+            reported_at, followed = self._given_up_reports[session_id] if session_id in self._given_up_reports else (now - every_seconds, 0)
             if now - reported_at < every_seconds:
                 self._given_up_reports[session_id] = (reported_at, followed + 1)
                 return 0
