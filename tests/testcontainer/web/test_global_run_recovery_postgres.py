@@ -384,7 +384,7 @@ async def test_a_lease_time_the_driver_cannot_read_is_that_records_damage_and_no
 def test_a_data_error_the_server_answers_with_is_no_damage_of_a_record(deployment) -> None:
     """The server refused the statement and sent no row: that keeps its own class, and nothing is said about a record."""
     engine, _, _, _ = deployment
-    with capture_logs() as logs, engine.connect() as conn, pytest.raises(DataError) as raised, _lease_row_read(conn, str(uuid4())):
+    with capture_logs() as logs, engine.connect() as conn, pytest.raises(DataError) as raised, _lease_row_read(conn.dialect, str(uuid4())):
         conn.exec_driver_sql("SELECT 'no time'::timestamptz")
     assert raised.value.orig.diag.sqlstate == "22007"
     assert _damage_lines(logs) == []
