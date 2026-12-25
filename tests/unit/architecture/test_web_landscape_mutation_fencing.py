@@ -20273,7 +20273,7 @@ def admit_follower(self, *, run_id: str, worker_id: str, config_hash: str, windo
         seat = conn.execute(select(run_coordination_table.c.leader_worker_id, (run_coordination_table.c.leader_heartbeat_expires_at >= database_now).label('seat_live')).where(run_coordination_table.c.run_id == run_id)).one_or_none()
         seat_live = seat is not None and seat.leader_worker_id is not None and bool(seat.seat_live)
         if not seat_live:
-            raise JoinRefusedError(run_id, 'no live leader — take the seat with `elspeth resume`, or finalize the run with `elspeth abandon`')
+            raise JoinRefusedError(run_id, f'no live leader — the dry run `elspeth resume {run_id}` says who continues the run and how to take it over')
         if run.payloads_purged_at is not None or run.completed_at is not None:
             raise JoinRefusedError(run_id, 'a marked or completed run cannot admit followers')
         if payload_binding is None:

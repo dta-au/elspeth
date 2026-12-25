@@ -99,6 +99,19 @@ def test_the_dry_run_of_abandon_names_the_way_and_the_way_finishes_the_run(pipel
     assert (sorted(finished.written), finished.row_errors, finished.outcomes) == ([1, 2, 3], 0, 3)
 
 
+def test_a_refused_join_leaves_the_way_to_the_dry_run_of_resume(pipeline: Pipeline) -> None:
+    """The dry run knows who continues the run; a join that names the takeover itself is wrong for a Web run."""
+    _started_by_the_web_service(pipeline)
+    run_id = pipeline.run_id()
+
+    exit_code, output = _said(pipeline, "join", run_id)
+
+    assert exit_code == 1, output
+    assert "take the seat" not in output
+    assert f"no live leader — the dry run `elspeth resume {run_id}` says who continues the run and how to take it over" in output
+    assert _OWNED in _said(pipeline, "resume", run_id)[1]
+
+
 def test_a_running_run_of_the_command_line_is_still_offered_a_resume(pipeline: Pipeline, capsys: pytest.CaptureFixture[str]) -> None:
     """Control: the start permit decides, not the status."""
     run_id = pipeline.run_id()
