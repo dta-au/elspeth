@@ -514,6 +514,24 @@ async def test_an_answer_that_is_damage_beside_a_look_nobody_answers_is_recorded
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("damage", ["a text that is no time", "a token that is no UTF-8"])
+async def test_a_look_that_finds_only_this_sessions_record_damaged_gives_up_only_this_lease(
+    store: _Store, execution_fixture: ExecutionTestCustody, damage: str
+) -> None:
+    async with _registry(execution_fixture) as registry:
+        lease = await _start(execution_fixture, registry, store, lease_seconds=3)
+        store.refused["release"] = 10**6
+        ended_run_leases.damage_the_record(store.engine, str(store.session_id), damage)
+        with capture_logs() as logs:
+            await lease.close()
+        await _the_loop_has_run()
+        assert str(lease.disposition) == "given_up"
+        assert registry._failures == [] and not _recovery_requested(registry)
+        assert _reports_of_the_store(logs) == [("session_operation.execution_lease_given_up", "error", "close", "answered")]
+        assert not registry.has_pending_physical_owners()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("statement", ["start", "close"])
 async def test_a_look_that_is_answered_with_damage_is_recorded_as_before(
     store: _Store, execution_fixture: ExecutionTestCustody, monkeypatch: pytest.MonkeyPatch, statement: str

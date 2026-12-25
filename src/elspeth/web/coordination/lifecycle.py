@@ -602,6 +602,9 @@ async def _look_at_the_store(obligation: ExecutionAcquisitionObligation, cancell
         )
         return _LOOK_DECIDES_NOTHING
     except Exception as own_fault:
+        if _is_record_damage(own_fault):
+            # The row was read: the store works, and only this session's record is damaged.
+            return _LOOK_ANSWERED
         # Not the store's answer: a fault of this process, recorded like any other.
         registry.record_failure(own_fault)
         return _LOOK_DECIDES_NOTHING
