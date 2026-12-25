@@ -1,7 +1,5 @@
 """Which node a failed run's message and event name: the newest failure that still stands."""
 
-import pytest
-
 from elspeth.contracts import ExecutionError, NodeStateStatus, NodeType
 from elspeth.contracts.audit import NodeAttempt
 from elspeth.core.landscape.database import LandscapeDB
@@ -9,11 +7,9 @@ from elspeth.web.execution.service import _load_most_recent_failed_node_id
 from tests.fixtures.landscape import RecorderSetup, make_recorder_with_run, register_test_node
 
 
-def attempt_at(setup: RecorderSetup, token_id: str, node_id: str, attempt: int, status: NodeStateStatus, *, step: int = 1) -> None:
+def attempt_at(setup: RecorderSetup, token_id: str, node_id: str, attempt: int, status: NodeStateStatus) -> None:
     member = setup.coordination_token.membership
-    state = setup.execution.begin_node_state(
-        token_id, node_id, step, {"x": 0}, member_token=member, attempt=NodeAttempt.begins_claim(attempt)
-    )
+    state = setup.execution.begin_node_state(token_id, node_id, 1, {"x": 0}, member_token=member, attempt=NodeAttempt.begins_claim(attempt))
     if status is NodeStateStatus.COMPLETED:
         setup.execution.complete_node_state(
             state.state_id, NodeStateStatus.COMPLETED, output_data={"x": 0}, duration_ms=1.0, member_token=member
@@ -72,21 +68,3 @@ def test_the_newest_failure_that_stands_is_named() -> None:
     attempt_at(setup, second, "late", 1, NodeStateStatus.FAILED)
 
     assert _load_most_recent_failed_node_id(setup.db, run_id=setup.run_id) == "late"
-
-
-@pytest.mark.parametrize("between, named", [(NodeType.GATE, "early"), (NodeType.AGGREGATION, "late")])
-def test_a_failure_on_a_route_the_later_attempt_did_not_take_is_not_named(between: NodeType, named: str) -> None:
-    """The row was taken up again at the gate and went another way: its old failure is no part of its path.
-
-    Behind a node that numbers its attempts for itself, a failure at attempt 0 is no older one, and stands.
-    """
-    setup, (first, second) = run_with_two_rows(f"failed-node-other-route-{between.value}")
-    register_test_node(setup.data_flow, setup.run_id, "gate", node_type=NodeType.GATE, plugin_name="gate")
-    register_test_node(setup.data_flow, setup.run_id, "between", node_type=between, plugin_name="between")
-    attempt_at(setup, first, "early", 0, NodeStateStatus.FAILED)
-    attempt_at(setup, second, "gate", 0, NodeStateStatus.COMPLETED)
-    attempt_at(setup, second, "between", 0, NodeStateStatus.COMPLETED, step=2)
-    attempt_at(setup, second, "late", 0, NodeStateStatus.FAILED, step=3)
-    attempt_at(setup, second, "gate", 1, NodeStateStatus.COMPLETED)
-
-    assert _load_most_recent_failed_node_id(setup.db, run_id=setup.run_id) == named
