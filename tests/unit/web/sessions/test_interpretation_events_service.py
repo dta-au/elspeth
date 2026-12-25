@@ -35,6 +35,7 @@ from uuid import UUID, uuid4
 import pytest
 import structlog
 from sqlalchemy import Connection, insert, select, update
+from sqlalchemy import event as engine_event
 from sqlalchemy.pool import StaticPool
 
 from elspeth.contracts.blobs import BlobRecord
@@ -2641,9 +2642,8 @@ def _prompt_cards_and_snapshots(service: SessionServiceImpl, session_id: UUID) -
     return [(row.id, row.choice) for row in cards], sorted((row.event_id, row.anchor) for row in snapshots)
 
 
-@pytest.mark.asyncio
-async def test_a_new_review_reads_only_the_newest_replaced_one_of_its_term(service, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Every edit of a step leaves a replaced review with its whole draft; a new one needs the newest of its own term at most."""
+async def _a_card_with_replaced_ones(service: SessionServiceImpl, terms: Sequence[str | None]) -> UUID:
+    """A session with one pending prompt card and one replaced review for each of ``terms``, newest first; None is the card's own term."""
     session_id = uuid4()
     await _seed_state_with_llm_node(
         service, session_id=session_id, node=_vague_term_and_prompt_template_node(vague_draft="Innovative and creative")
@@ -2651,7 +2651,7 @@ async def test_a_new_review_reads_only_the_newest_replaced_one_of_its_term(servi
     await _surface_prompt_cards(service, session_id)
     with service._engine.begin() as conn:
         card = conn.execute(select(interpretation_events_table)).mappings().one()
-        for age in range(1, 6):
+        for age, term in enumerate(terms, start=1):
             replaced_at = card["created_at"] - timedelta(minutes=age)
             conn.execute(
                 insert(interpretation_events_table).values(
@@ -2659,23 +2659,61 @@ async def test_a_new_review_reads_only_the_newest_replaced_one_of_its_term(servi
                         **card,
                         "id": str(UUID(int=age)),
                         "tool_call_id": f"call_{age}",
-                        "user_term": "another term" if age == 1 else card["user_term"],
+                        "user_term": card["user_term"] if term is None else term,
                         "choice": "superseded",
                         "created_at": replaced_at,
                         "resolved_at": replaced_at,
                     }
                 )
             )
+    return session_id
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("terms", "read"),
+    [(["another term", None, None, None], [UUID(int=2)]), (["another term", "a third term"], [])],
+    ids=["replaced ones of this term", "only of other terms"],
+)
+async def test_a_new_review_reads_only_the_newest_replaced_one_of_its_term(
+    service, monkeypatch: pytest.MonkeyPatch, terms: list[str | None], read: list[UUID]
+) -> None:
+    """Every edit of a step leaves a replaced review with its whole draft; a new one reads one of them at most."""
+    session_id = await _a_card_with_replaced_ones(service, terms)
     real_plan = _SessionPendingInterpretationPlanner.plan
-    seen: list[tuple[UUID, ...]] = []
+    planned: list[UUID] = []
+    reads_by_id: list[str] = []
 
     def note_what_was_read(command: Any, snapshot: Any, *args: Any, **kwargs: Any) -> Any:
-        seen.append(tuple(event.id for event in snapshot.superseded_events))
+        planned.extend(found.id for found in snapshot.superseded_events)
         return real_plan(command, snapshot, *args, **kwargs)
 
+    def note_statement(_conn: Any, _cursor: Any, statement: str, *_rest: Any) -> None:
+        if "FROM interpretation_events" in statement and "WHERE interpretation_events.id " in statement and " AND " not in statement:
+            reads_by_id.append(statement)
+
     monkeypatch.setattr(_SessionPendingInterpretationPlanner, "plan", staticmethod(note_what_was_read))
-    await _surface_prompt_cards(service, session_id)
-    assert seen == [(UUID(int=2),)]
+    engine_event.listen(service._engine, "before_cursor_execute", note_statement)
+    try:
+        await _surface_prompt_cards(service, session_id)
+    finally:
+        engine_event.remove(service._engine, "before_cursor_execute", note_statement)
+    assert planned == read
+    assert len(reads_by_id) == len(read)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stored", ["NULL", "X'ff'"])
+async def test_a_replaced_review_whose_term_is_no_text_is_damage(service, stored: str) -> None:
+    """The schema refuses such a row, so it is damaged; also behind a sound one of the same term."""
+    session_id = await _a_card_with_replaced_ones(service, [None, None])
+    with service._engine.connect() as conn:
+        conn.exec_driver_sql("PRAGMA ignore_check_constraints=ON")
+        conn.exec_driver_sql(f"UPDATE interpretation_events SET user_term = {stored} WHERE id = '{UUID(int=2)}'")
+        conn.commit()
+        conn.exec_driver_sql("PRAGMA ignore_check_constraints=OFF")
+    with pytest.raises(AuditIntegrityError, match="superseded review has malformed user_term"):
+        await _surface_prompt_cards(service, session_id)
 
 
 @pytest.mark.asyncio

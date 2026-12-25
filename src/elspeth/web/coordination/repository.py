@@ -1439,12 +1439,15 @@ class _RepositoryInterpretationMutations:
             )
             .order_by(interpretation_events_table.c.created_at.desc(), interpretation_events_table.c.id.desc())
         ).all()
-        superseded_id = next(
-            (row.id for row in superseded_terms if type(row.user_term) is str and row.user_term.strip() == command_term), None
+        # A user-approved review always has its term: the schema refuses NULL for it.
+        if any(type(row.user_term) is not str for row in superseded_terms):
+            raise AuditIntegrityError("create_pending_interpretation_event: superseded review has malformed user_term")
+        superseded_id = next((row.id for row in superseded_terms if row.user_term.strip() == command_term), None)
+        superseded_rows = (
+            connection.execute(select(interpretation_events_table).where(interpretation_events_table.c.id == superseded_id)).all()
+            if superseded_id is not None
+            else []
         )
-        superseded_rows = connection.execute(
-            select(interpretation_events_table).where(interpretation_events_table.c.id == superseded_id)
-        ).all()
         review_disabled = bool(
             connection.execute(
                 select(sessions_table.c.interpretation_review_disabled).where(sessions_table.c.id == state._session_id)
