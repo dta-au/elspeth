@@ -3505,6 +3505,23 @@ class InterpretationRateCapHit:
     request_number: int
 
 
+async def rate_capped_reviews(
+    list_events_fn: Callable[..., Awaitable[list[InterpretationEventRecord]]],
+    session_id: UUID,
+    *,
+    composition_state_id: UUID,
+    now: datetime,
+) -> list[InterpretationEventRecord]:
+    """Read the reviews the two caps can count: ``vague_term`` ones of this state, or of today."""
+    return await list_events_fn(
+        session_id,
+        status="all",
+        composition_state_id=composition_state_id,
+        kind=InterpretationKind.VAGUE_TERM,
+        or_created_since=_utc_day_start(now),
+    )
+
+
 def interpretation_rate_cap_hit(
     events: Sequence[InterpretationEventRecord],
     *,
@@ -3519,8 +3536,8 @@ def interpretation_rate_cap_hit(
     The single counting rule for both caps (F-30/F-31), shared by the tool
     handler's refusal (:func:`_check_interpretation_rate_limits`) and the
     compose loop's repair gate, which must not ask the planner to request a
-    review this rule refuses. ``events`` is the session's full event list
-    (``status="all"``). Per-term is checked first, then per-session-day.
+    review this rule refuses. ``events`` is what :func:`rate_capped_reviews`
+    read. Per-term is checked first, then per-session-day.
     """
     # Count only what the caps govern (elspeth-558fa5a321): LLM surfacing
     # invocations of the capped kind. The handler only calls this check for
@@ -3695,7 +3712,7 @@ async def _check_interpretation_rate_limits(
     in.
     """
     cap_hit = interpretation_rate_cap_hit(
-        await list_events_fn(session_id, status="all"),
+        await rate_capped_reviews(list_events_fn, session_id, composition_state_id=composition_state_id, now=now),
         user_term=user_term,
         composition_state_id=composition_state_id,
         per_term_cap=per_term_cap,

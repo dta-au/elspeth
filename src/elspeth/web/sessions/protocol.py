@@ -3159,6 +3159,8 @@ class SessionServiceProtocol(Protocol):
         status: Literal["pending", "all"] = "all",
         composition_state_id: UUID | None = None,
         sources: Sequence[InterpretationSource] | None = None,
+        kind: InterpretationKind | None = None,
+        or_created_since: datetime | None = None,
     ) -> list[InterpretationEventRecord]:
         """Read-back of interpretation events for the session.
 
@@ -3172,6 +3174,9 @@ class SessionServiceProtocol(Protocol):
         (``GET /interpretations/opt_out_summary``) to retrieve only
         ``auto_interpreted_opt_out`` and ``auto_interpreted_no_surfaces``
         rows. ``None`` (default) imposes no source filter.
+
+        ``or_created_since``: with ``composition_state_id``, rows of the
+        session's other states are returned too when they are not older.
         """
         ...
 

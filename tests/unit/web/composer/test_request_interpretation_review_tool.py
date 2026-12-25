@@ -2905,17 +2905,37 @@ async def test_15_per_session_day_rate_cap_resets_at_utc_midnight(service: Sessi
             now=late_night,
         )
 
+    # A review of another kind from the new day: no cap counts it.
+    choice_state, choice_node_id, choice_term = _event_liveness_state(InterpretationKind.LLM_MODEL_CHOICE, draft="openai/gpt-4o-mini")
+    await service.create_pending_interpretation_event(
+        session_id=session_id,
+        composition_state_id=await _persist_state(service, session_id, choice_state),
+        affected_node_id=choice_node_id,
+        tool_call_id="call_model_choice",
+        user_term=choice_term,
+        kind=InterpretationKind.LLM_MODEL_CHOICE,
+        llm_draft="openai/gpt-4o-mini",
+        created_at=next_day,
+        **_provenance_kwargs(),
+    )
+    read: list[InterpretationEventRecord] = []
+
+    async def list_and_note(*args: Any, **kwargs: Any) -> list[InterpretationEventRecord]:
+        read.extend(rows := await service.list_interpretation_events(*args, **kwargs))
+        return rows
+
     # Advance one second past UTC midnight — the previous-day rows must no
     # longer count, so the same call now passes.
     await _check_interpretation_rate_limits(
         session_id=session_id,
         user_term="term_new",
         composition_state_id=state_id,
-        list_events_fn=service.list_interpretation_events,
+        list_events_fn=list_and_note,
         per_term_cap=3,
         per_session_day_cap=10,
         now=next_day,
     )
+    assert read == [], "a request reads only the reviews that a cap counts"
 
 
 def test_15b_utc_day_start_helper() -> None:

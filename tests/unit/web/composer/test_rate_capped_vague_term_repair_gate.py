@@ -14,14 +14,19 @@ fails closed.
 from __future__ import annotations
 
 from dataclasses import replace
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Any
+from uuid import UUID
 
 import pytest
 import structlog
 from sqlalchemy import Engine
 
+from elspeth.contracts.composer_interpretation import InterpretationKind
 from elspeth.web.composer.advisor_checkpoint import AdvisorCheckpointOwner
 from elspeth.web.composer.state import CompositionState, PipelineMetadata
+from elspeth.web.sessions.protocol import CompositionStateData, InterpretationEventRecord
 from elspeth.web.sessions.service import SessionServiceImpl
 from elspeth.web.sessions.telemetry import build_sessions_telemetry
 from tests.unit.web.composer._helpers import _clean_advisor_checkpoint
@@ -65,6 +70,7 @@ def _composer_system_messages(llm: _ScriptedLLM) -> list[str]:
 async def test_repair_gate_gives_the_fallback_instead_of_re_asking_a_rate_capped_site(
     tmp_path: Path,
     sessions_service: SessionServiceImpl,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     composer = _build_composer(tmp_path, sessions_service)
     state = CompositionState(
@@ -75,7 +81,27 @@ async def test_repair_gate_gives_the_fallback_instead_of_re_asking_a_rate_capped
         metadata=PipelineMetadata(),
         version=1,
     )
-    session_id, state_id = await _seed_session_and_state(sessions_service, state=state)
+    # A review of another day at an older state: no cap counts it, and the turn does not read it.
+    older = replace(state, nodes=(_llm_node_spec_with_id("rate_node_of_then", term="cool"),))
+    session_id, older_state_id = await _seed_session_and_state(sessions_service, state=older)
+    old = await sessions_service.create_pending_interpretation_event(
+        session_id=session_id,
+        composition_state_id=older_state_id,
+        affected_node_id="rate_node_of_then",
+        tool_call_id="call_of_another_day",
+        user_term="cool",
+        kind=InterpretationKind.VAGUE_TERM,
+        llm_draft="Visually appealing.",
+        created_at=datetime.now(UTC) - timedelta(days=2),
+        model_identifier="m",
+        model_version="1",
+        provider="p",
+        composer_skill_hash="a" * 64,
+    )
+    current = await sessions_service.save_composition_state(
+        session_id, CompositionStateData(nodes=state.to_dict()["nodes"], is_valid=True), provenance="tool_call"
+    )
+    state_id = current.id
 
     # Positive control for the instrument, before any cap is touched: a planner
     # that stops with uncapped missing sites IS asked for them with the
@@ -116,6 +142,16 @@ async def test_repair_gate_gives_the_fallback_instead_of_re_asking_a_rate_capped
             initial_state=state,
         )
 
+    read: list[UUID] = []
+    list_events = sessions_service.list_interpretation_events
+
+    async def list_and_note(*args: Any, **kwargs: Any) -> list[InterpretationEventRecord]:
+        rows = await list_events(*args, **kwargs)
+        read.extend(row.id for row in rows)
+        return rows
+
+    monkeypatch.setattr(sessions_service, "list_interpretation_events", list_and_note)
+
     # The fourth site is refused by the per-term cap, then the planner stops.
     llm = _ScriptedLLM(
         [
@@ -138,6 +174,8 @@ async def test_repair_gate_gives_the_fallback_instead_of_re_asking_a_rate_capped
         current_state_id=str(state_id),
         initial_state=state,
     )
+
+    assert read and old.id not in read
 
     repair_messages = _composer_system_messages(llm)
     assert repair_messages, "the capped site is still unresolved, so the repair gate must fire"
