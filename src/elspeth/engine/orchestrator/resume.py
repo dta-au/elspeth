@@ -694,7 +694,6 @@ class ResumeCoordinator:
         except BaseException as caught:
             limit_waits(self._db.engine)
             stopped = interrupted_run(snapshot.run_id) if isinstance(caught, START_STOPS) else None
-            pending = caught if stopped is None else stopped
             # resume() cannot own this cleanup: no ResumeState has returned to
             # it yet. Direct reconstruction callers have the same obligation.
             # No heartbeat or trace scope has started during reconstruction.
@@ -706,10 +705,10 @@ class ResumeCoordinator:
                     # The same two questions as in resume()'s own handler,
                     # before anything is recorded: does the caller still own
                     # the run, and did the audit database give no answer.
-                    caller_authority.ask_before_stamp(pending)
+                    caller_authority.ask_before_stamp(caught)
                     left_for_successor = leaves_run_for_successor(
                         store_unanswered,
-                        pending,
+                        caught,
                         snapshot.source_lifecycle_by_source,
                         run_id=snapshot.run_id,
                         heartbeat_failure=None,

@@ -262,6 +262,8 @@ def test_a_stop_ends_the_wait_of_a_resume_and_changes_nothing(
         holder.end()
     assert result.exit_code == 3, (result.output, result.exception)
     assert "Stopped before the run was taken over; nothing was changed" in result.stdout
+    # What could be done with this run before the command still holds, so no advice follows.
+    assert "Resume with" not in result.stdout
     assert _runs(tmp_path) == {run_id: "interrupted"}
     monkeypatch.undo()
     assert _invoke("resume", run_id, settings=settings).exit_code == 0

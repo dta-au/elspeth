@@ -12008,7 +12008,7 @@ def _reserve_sink_effect_disjoint_receipts(units):
         (
             "src/elspeth/engine/orchestrator/resume.py",
             "ResumeCoordinator.reconstruct_resume_state",
-            "c552a8fe2b7d9ddef16c9464609a663d68272df00f72c3613548c2d98c76c031",
+            "22cf411f0cfb16bc78a0a8849dbd2ffd8da878fe963d93570977627f8ffdee98",
         ),
         (
             "src/elspeth/engine/orchestrator/resume.py",

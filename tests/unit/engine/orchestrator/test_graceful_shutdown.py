@@ -11,7 +11,9 @@ from __future__ import annotations
 
 import signal
 import threading
+from collections import Counter
 from dataclasses import dataclass, field
+from operator import attrgetter
 from types import SimpleNamespace
 from unittest.mock import create_autospec, patch
 
@@ -24,6 +26,8 @@ from elspeth.contracts.coordination import StopCause
 from elspeth.contracts.errors import GracefulShutdownError
 from elspeth.contracts.events import RunCompletionStatus
 from elspeth.core.checkpoint import CheckpointManager
+from elspeth.engine.orchestrator.run_state import interrupted_run
+from elspeth.engine.orchestrator.types import ExecutionCounters
 
 
 @dataclass(slots=True)
@@ -117,6 +121,24 @@ class TestGracefulShutdownError:
         assert err.rows_routed_success == 0
         assert err.rows_routed_failure == 0
         assert err.routed_destinations == {}
+
+
+def test_a_stopped_run_reports_every_count_of_its_loop() -> None:
+    counts = ExecutionCounters(
+        rows_processed=21,
+        rows_succeeded=8,
+        rows_failed=1,
+        rows_routed_success=2,
+        rows_routed_failure=3,
+        rows_quarantined=4,
+        rows_sent_to_fallback=5,
+        rows_forked=1,
+        routed_destinations=Counter({"review": 2}),
+    )
+    stopped = interrupted_run("run", counts)
+    reported = {name: value for name, value in vars(stopped).items() if name != "run_id"}
+    assert reported == {name: attrgetter(name)(counts) for name in reported}
+    assert (stopped.run_id, stopped.rows_split_or_combined) == ("run", True)
 
 
 class TestRunStatusInterrupted:

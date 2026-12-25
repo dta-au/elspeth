@@ -47,6 +47,7 @@ from elspeth.core.dag.group_bindings import GroupBindingRegistry
 from elspeth.core.landscape.data_flow_repository import DataFlowRepository
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.factory import RecorderFactory
+from elspeth.core.landscape.held_locks import run_is_registered
 from elspeth.core.landscape.rejected_rows import RefusedRejectedRows
 from elspeth.core.landscape.run_lifecycle_repository import RunLifecycleRepository
 from elspeth.core.rate_limit.registry import RateLimitRegistry, RunRateLimitRegistry
@@ -337,6 +338,8 @@ def test_post_acquisition_resume_failure_finalizes_and_releases(failure_stage: s
     assert seat.leader_worker_id is None
     assert worker.status == "departed"
     flush.assert_called_once_with()
+    # Later work on this engine is not taken for a run that waits for a lock as long as it is held.
+    assert not run_is_registered(db.engine)
 
 
 @pytest.mark.parametrize(
