@@ -2591,22 +2591,10 @@ def validate(
     except (ValueError, contract_errors.OrchestrationInvariantError) as e:
         # Environment variable expansion errors (must be AFTER ValidationError!)
         error_msg = str(e)
-        if "environment variable" in error_msg.lower():
-            # Extract variable name from error message if possible
-            import re
-
-            match = re.search(r"'(\w+)'", error_msg)
-            var_name = match.group(1) if match else "VARIABLE"
-            _format_validation_error(
-                title="Missing Environment Variable",
-                message=error_msg,
-                hint=f'Set the variable: export {var_name}="your-value"\n         Or use optional syntax: ${{{var_name}:-default}}',
-            )
-        else:
-            _format_validation_error(
-                title="Configuration Error",
-                message=error_msg,
-            )
+        _format_validation_error(
+            title="Missing Environment Variable" if "environment variable" in error_msg.lower() else "Configuration Error",
+            message=error_msg,
+        )
         raise typer.Exit(1) from None
 
     # NOTE: _secret_resolutions captured but not used for validation
