@@ -262,9 +262,11 @@ async def test_a_worker_that_cannot_read_the_audit_record_records_nothing_and_lo
             } == {"page": "running", "audit record": "running", "terminal writes": [], "terminal events": [], "output finalisations": []}
     told = [entry["event"] for entry in logs if "run_id" in entry and entry["run_id"] == run.run_id]
     assert [
-        event for event in told if event in {"run_pipeline_failed", "run_audit_record_not_read", "run_worker_failure_left_to_recovery"}
+        event
+        for event in told
+        if event in {"run_worker_ended_early", "run_pipeline_failed", "run_audit_record_not_read", "run_worker_failure_left_to_recovery"}
     ] == [
-        "run_pipeline_failed",
+        "run_worker_ended_early",
         "run_audit_record_not_read",
         "run_worker_failure_left_to_recovery",
     ]
@@ -299,7 +301,7 @@ async def test_a_worker_that_finds_its_runs_own_record_damaged_records_nothing_a
             monkeypatch.setattr(run.app.state.execution_service._early_recovery_passes, "request", lambda _run_id: None)
             monkeypatch.setattr(service_module, "read_audit_run_status", read_after_the_damage)
             with _audit_store_held(run):
-                held_until = asyncio.create_task(run.until(lambda: "run_pipeline_failed" in {entry["event"] for entry in logs}))
+                held_until = asyncio.create_task(run.until(lambda: "run_worker_ended_early" in {entry["event"] for entry in logs}))
                 run.release.set()
                 await held_until
             await run.until(run.thread_has_left_the_run)
@@ -331,7 +333,7 @@ async def test_a_worker_that_finds_its_runs_own_record_damaged_records_nothing_a
     unread = [(entry["exc_class"], entry["unanswered"]) for entry in logs if entry["event"] == "run_audit_record_not_read"]
     assert unread == [("ValueError", False)]
     told_of_the_run = [entry["event"] for entry in logs if "run_id" in entry and entry["run_id"] == run.run_id]
-    assert told_of_the_run.count("run_pipeline_failed") == 1
+    assert (told_of_the_run.count("run_worker_ended_early"), told_of_the_run.count("run_pipeline_failed")) == (1, 0)
 
 
 @pytest.mark.integration
@@ -351,14 +353,14 @@ async def test_a_worker_that_finds_the_audit_store_itself_damaged_records_its_ru
 
             monkeypatch.setattr(service_module, "read_audit_run_status", read_a_damaged_store)
             with _audit_store_held(run):
-                held_until = asyncio.create_task(run.until(lambda: "run_pipeline_failed" in {entry["event"] for entry in logs}))
+                held_until = asyncio.create_task(run.until(lambda: "run_worker_ended_early" in {entry["event"] for entry in logs}))
                 run.release.set()
                 await held_until
             await run.until(lambda: run.stored_status() != "running")
             assert (run.stored_status(), run.output_finalisations) == ("failed", [False])
     told = [entry["event"] for entry in logs if "run_id" in entry and entry["run_id"] == run.run_id]
-    assert told.count("run_pipeline_failed") == 1
-    assert told.index("run_pipeline_failed") < told.index("run_audit_record_not_read")
+    assert (told.count("run_worker_ended_early"), told.count("run_pipeline_failed")) == (1, 1)
+    assert told.index("run_worker_ended_early") < told.index("run_audit_record_not_read") < told.index("run_pipeline_failed")
     assert [entry["unanswered"] for entry in logs if entry["event"] == "run_audit_record_not_read"] == [False]
 
 

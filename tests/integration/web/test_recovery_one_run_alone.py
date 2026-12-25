@@ -403,7 +403,7 @@ async def test_a_begun_run_is_resumed_once_its_payload_folder_can_be_used_again(
             waiting = await app.state.session_service.get_run(run.id)
             reports = Counter(entry["event"] for entry in logs if entry["log_level"] in {"warning", "error"} and "run_id" in entry)
             assert (waiting.status, len(calls)) == ("running", 0)
-            assert reports == {"run_pipeline_failed": 1, "run_worker_failure_left_to_recovery": 1}
+            assert reports == {"run_worker_ended_early": 1, "run_worker_failure_left_to_recovery": 1}
             assert app.state.execution_service.get_damaged_run_ids() == frozenset()
             assert not app.state.instance_draining.is_set()
 
