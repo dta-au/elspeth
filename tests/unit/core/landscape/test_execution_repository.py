@@ -948,8 +948,8 @@ class TestRecordRoutingEventsRowcount:
         from contextlib import contextmanager
 
         @contextmanager
-        def mock_connection(engine):
-            with original_connection(engine) as conn:
+        def mock_connection(engine, **options: Any):
+            with original_connection(engine, **options) as conn:
                 original_execute = conn.execute
 
                 def patched_execute(stmt, *args: Any, **kwargs: Any):

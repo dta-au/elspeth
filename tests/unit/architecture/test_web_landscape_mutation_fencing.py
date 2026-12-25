@@ -12091,7 +12091,7 @@ def _reserve_sink_effect_disjoint_receipts(units):
             "    binding = require_ready_payload_root(landscape_db, root)\n"
             "    payload_store = FilesystemPayloadStore.open_existing(binding)\n"
             "else:\n"
-            "    with _waits_of_a_start(landscape_db, run_id, stop=shutdown_event, lease=session_operation_lease, prepared=prepared_start):\n"
+            "    with _waits_of_a_start(landscape_db, run_id, stop=shutdown_event, check_authority=session_operation_lease.guard_external_effect, prepared=prepared_start):\n"
             "        payload_context = repeat_while_held(landscape_db, lambda: _stage_web_payloads(landscape_db, root=root, run_id=run_id, "
             "permit=run_start_permit, expected_blobs=blob_roles, policy=payload_policy), policy=payload_policy)\n"
             "    payload_store = payload_context.store"

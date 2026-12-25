@@ -410,16 +410,17 @@ class RuntimeCases:
 
         with patch.object(LedgerStore, "acquire_many", slow):
             copy = target.inherit(pin)
-            assert pages == [4, 4, 2]
+            # Each page here is slow for its budget, so the next one is half as large.
+            assert pages == [4, 2, 1, 1, 1, 1]
             assert pause * len(pages) > budget
             assert [copy.store.retrieve(member.sha256) for member in members] == sorted(contents, key=lambda c: sha256(c).hexdigest())
             # The leader takes each of them again, and so does a publication of all of them by a new leader.
             active = copy.activate(token=promoted(copy))
             # In the order of the seals, which have random names.
-            assert sorted(pages[3:]) == [2, 4, 4]
+            assert sorted(pages[6:]) == [1, 1, 1, 1, 2, 4]
             fresh = replace(active, _receipts=type(active._receipts)())
             assert len(fresh._prepare_seals({member.sha256 for member in members})) == 3
-            assert pages[6:] == [4, 4, 2]
+            assert pages[12:] == [4, 4, 2]
 
     def test_lost_ack_and_deadline_never_confer_permission(self, ledger_db: LandscapeDB, tmp_path: Path) -> None:
         request = RunPayloadRequest.create(ledger_db, run_id=_RUN)
@@ -552,7 +553,7 @@ class RuntimeCases:
                 record_rejection(ledger, DependencyManifest(rejections=(rejection,)), **owner)
             else:
                 hold()
-                record_refused_references(ledger, row_id="row", unregistered={_ABSENT: (rejection,)}, **owner)
+                record_refused_references(ledger, row_id="row", unreadable={_ABSENT: (rejection,)}, **owner)
             assert release.is_set()
         with ledger_db.connection() as conn:
             assert len(conn.scalars(select(kinds)).all()) == len(before) + 1

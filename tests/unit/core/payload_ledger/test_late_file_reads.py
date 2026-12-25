@@ -7,6 +7,7 @@ import os
 from collections.abc import Callable
 from hashlib import sha256
 from pathlib import Path
+from time import monotonic
 from typing import Any
 
 import pytest
@@ -36,7 +37,7 @@ def _shared(run: _Run) -> RunPayloadStore:
 
 def _registered(store: RunPayloadStore) -> None:
     """Commit the claims of this process, as another server's are when its file is late here."""
-    inline.settle_naming(store._ledger, [_DIGEST], deadline=files.monotonic() + 10)
+    inline.settle_naming(store._ledger, [_DIGEST], deadline=monotonic() + 10)
 
 
 def _file(root: Path, digest: str) -> Path:
@@ -128,7 +129,7 @@ def test_a_file_that_goes_away_after_a_stale_read_is_late_and_not_missing_on_loc
     with _run(f"sqlite:///{tmp_path / 'run.db'}", tmp_path, journal=False) as run:
         run.store.store(_CONTENT)
         store = _shared(run)
-        (member,) = store._ledger.adopt(_DIGEST, deadline=files.monotonic() + 10).members
+        (member,) = store._ledger.adopt(_DIGEST, deadline=monotonic() + 10).members
         path = _file(tmp_path, _DIGEST)
         target = path.stat()
         read = os.read
@@ -151,7 +152,7 @@ def test_a_handle_that_stays_stale_ends_as_not_shown_yet_inside_the_budget(tmp_p
     with _run(f"sqlite:///{tmp_path / 'run.db'}", tmp_path, journal=False) as run:
         run.store.store(_CONTENT)
         store = _shared(run)
-        (member,) = store._ledger.adopt(_DIGEST, deadline=files.monotonic() + 10).members
+        (member,) = store._ledger.adopt(_DIGEST, deadline=monotonic() + 10).members
         target = _file(tmp_path, _DIGEST).stat()
         read = os.read
         attempts: list[int] = []

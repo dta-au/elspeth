@@ -152,14 +152,14 @@ class LateFileCases:
         """Each reader has its own record, and the lock on the run's holder puts the two decisions in order."""
         store = _shared(_writer(ledger_db, tmp_path, "run"))
         both_looked = Barrier(2, timeout=30)
-        begin: Callable[..., Any] = rejections.durable_transaction
+        save: Callable[..., None] = rejections._save_refused
 
-        def together(*args: Any, **options: Any) -> Any:
-            # Neither worker has found a record when it opens its transaction.
+        def together(*args: Any) -> None:
+            # Neither worker has found a record when it saves its own.
             both_looked.wait()
-            return begin(*args, **options)
+            save(*args)
 
-        monkeypatch.setattr(rejections, "durable_transaction", together)
+        monkeypatch.setattr(rejections, "_save_refused", together)
 
         def name(worker: int) -> None:
             reader = DependencyRejection(steps[worker], "blob_ref", DependencyKind.SCALAR, DependencyFailure.NOT_YET_VISIBLE)

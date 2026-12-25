@@ -806,11 +806,11 @@ def _web_payload_policy(settings: WebSettings) -> RunPayloadPolicy:
 
 @contextmanager
 def _waits_of_a_start(
-    db: LandscapeDB, run_id: str, *, stop: threading.Event, lease: SessionOperationLease, prepared: bool
+    db: LandscapeDB, run_id: str, *, stop: threading.Event, check_authority: Callable[[], None], prepared: bool
 ) -> Iterator[None]:
     """Wait for a lock that is held as long as the start is wanted. The orchestrator does the same from its first step on."""
     try:
-        with RunLockWaits(db.engine, stop=stop, check_authority=lease.guard_external_effect).at_work():
+        with RunLockWaits(db.engine, stop=stop, check_authority=check_authority).at_work():
             yield
     except LockWaitStopped as stopped:
         raise RunStartStoppedError(run_id, stage="activation" if prepared else "start") from stopped
@@ -5373,7 +5373,13 @@ class ExecutionServiceImpl:
                 binding = require_ready_payload_root(landscape_db, root)
                 payload_store = FilesystemPayloadStore.open_existing(binding)
             else:
-                with _waits_of_a_start(landscape_db, run_id, stop=shutdown_event, lease=session_operation_lease, prepared=prepared_start):
+                with _waits_of_a_start(
+                    landscape_db,
+                    run_id,
+                    stop=shutdown_event,
+                    check_authority=session_operation_lease.guard_external_effect,
+                    prepared=prepared_start,
+                ):
                     payload_context = repeat_while_held(
                         landscape_db,
                         lambda: _stage_web_payloads(
@@ -5407,7 +5413,11 @@ class ExecutionServiceImpl:
                         )
                     session_operation_lease.guard_external_effect()
                     with _waits_of_a_start(
-                        landscape_db, run_id, stop=shutdown_event, lease=session_operation_lease, prepared=prepared_start
+                        landscape_db,
+                        run_id,
+                        stop=shutdown_event,
+                        check_authority=session_operation_lease.guard_external_effect,
+                        prepared=prepared_start,
                     ):
                         stored_ref = payload_context.store.store_as(staged_content, field_name=role.field_name, critical=role.critical)
                     if stored_ref != expected_ref:

@@ -1162,8 +1162,8 @@ def _fail_the_fenced_commit(monkeypatch: pytest.MonkeyPatch, failure: BaseExcept
     """Every fenced transaction runs its body, then fails to commit (by default, an ordinary database fault)."""
 
     @contextmanager
-    def body_then_commit_failure(engine: Engine) -> Iterator[Connection]:
-        with begin_write(engine) as conn:
+    def body_then_commit_failure(engine: Engine, **options: Any) -> Iterator[Connection]:
+        with begin_write(engine, **options) as conn:
             yield conn
             raise OperationalError("COMMIT", {}, Exception("disk I/O error")) if failure is None else failure
 
