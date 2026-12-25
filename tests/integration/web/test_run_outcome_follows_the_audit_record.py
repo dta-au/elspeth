@@ -2,11 +2,11 @@
 
 Through the real routes, execution service, engine, session store, audit store
 and the recovery task the application starts. The run is made to need the
-audit store while another connection holds that store's write lock, or its
-worker meets an error at a place where such an error can arise; nothing else
-is replaced. Time is not waited for: where an engine seat has to lapse, its
-stored deadline is moved into the past, and an audit write gives up on the
-held store after one busy limit.
+audit store while its worker gets no free connection to it, or its worker
+meets an error at a place where such an error can arise; nothing else is
+replaced. A write lock that another connection holds does not end a run: its
+worker waits. Time is not waited for: where an engine seat has to lapse, its
+stored deadline is moved into the past.
 """
 
 from __future__ import annotations
@@ -23,7 +23,8 @@ from uuid import UUID
 
 import pytest
 import structlog
-from sqlalchemy import select
+from sqlalchemy import Engine, event, select
+from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 
 from elspeth.contracts.coordination import DEFAULT_RUN_LIVENESS_WINDOW_SECONDS, mint_worker_id
 from elspeth.contracts.errors import AuditIntegrityError
@@ -52,11 +53,45 @@ _PASSES = 7
 
 @pytest.fixture(autouse=True)
 def _wait_out_the_store(monkeypatch: pytest.MonkeyPatch) -> None:
-    # A write to the held audit store is asked again for the run liveness window (80 s) before it gives up, and a
-    # worker makes more than one. One busy limit shows the same refusal, so that length alone is shortened here.
+    # The time that a write to a held audit store may take without a run that waits for it (80 s), shortened.
     monkeypatch.setattr(landscape_database, "DEFAULT_RUN_LIVENESS_WINDOW_SECONDS", 1.0)
     monkeypatch.setattr(held, "_BOUND_SECONDS", 100.0)
     monkeypatch.setattr(held, "_SCENARIO_BOUND_SECONDS", 240.0)
+    _record_worker_databases(monkeypatch)
+
+
+#: The engine of every audit database that the application's workers opened in this test. Some are closed again.
+_WORKER_ENGINES: list[Engine] = []
+
+
+def _record_worker_databases(monkeypatch: pytest.MonkeyPatch) -> None:
+    opened = service_module.open_landscape_db
+    _WORKER_ENGINES.clear()
+
+    def record(*args: Any, **kwargs: Any) -> landscape_database.LandscapeDB:
+        database = opened(*args, **kwargs)
+        _WORKER_ENGINES.append(database.engine)
+        return database
+
+    monkeypatch.setattr(service_module, "open_landscape_db", record)
+
+
+@contextmanager
+def _worker_without_a_connection(refused: Callable[[], bool] = lambda: True) -> Iterator[None]:
+    """The connections of the run's worker are all in use, so what it asks of the audit store gets no answer in time."""
+
+    def refuse(*_: Any) -> None:
+        if refused():
+            raise PoolTimeoutError("QueuePool limit reached, connection timed out")
+
+    engines = tuple(_WORKER_ENGINES)
+    for engine in engines:
+        event.listen(engine, "checkout", refuse)
+    try:
+        yield
+    finally:
+        for engine in engines:
+            event.remove(engine, "checkout", refuse)
 
 
 def _audit_path(run: _HeldRun) -> Path:
@@ -65,7 +100,7 @@ def _audit_path(run: _HeldRun) -> Path:
 
 @contextmanager
 def _audit_store_held(run: _HeldRun) -> Iterator[None]:
-    """Another connection holds the audit store's write lock: every audit write gets no answer."""
+    """Another connection holds the audit store's write lock: every audit write waits."""
     holder = sqlite3.connect(_audit_path(run), isolation_level=None, check_same_thread=False, timeout=30)
     try:
         holder.execute("BEGIN IMMEDIATE")
@@ -182,7 +217,7 @@ async def _started_run_whose_input_is_read(tmp_path: Path, monkeypatch: pytest.M
 
 async def _leave_the_run_running(run: _HeldRun) -> None:
     """The audit store gives no answer while the run needs it, so the run's failure is never recorded there."""
-    with _audit_store_held(run):
+    with _worker_without_a_connection():
         run.release.set()
         await run.until(run.thread_has_left_the_run)
     assert run.audit_status() == "running"
@@ -241,13 +276,13 @@ async def test_a_worker_that_cannot_read_the_audit_record_records_nothing_and_lo
         async with _started_run_whose_input_is_read(tmp_path, monkeypatch) as run:
             read, reached, go_on = service_module.read_audit_run_status, threading.Event(), threading.Event()
 
-            def read_once_the_store_is_held(*args: Any) -> Any:
+            def read_once_the_store_is_away(*args: Any) -> Any:
                 reached.set()
                 assert go_on.wait(60)
                 return read(*args)
 
-            monkeypatch.setattr(service_module, "read_audit_run_status", read_once_the_store_is_held)
-            with _audit_store_held(run):
+            monkeypatch.setattr(service_module, "read_audit_run_status", read_once_the_store_is_away)
+            with _worker_without_a_connection():
                 run.release.set()
                 await run.until(reached.is_set)
             with _audit_store_not_openable(run):
@@ -298,7 +333,7 @@ async def test_a_worker_that_finds_its_runs_own_record_damaged_records_nothing_a
             # Every pass is the test's own: two coordinators would each tell the service which runs are damaged.
             monkeypatch.setattr(run.app.state.execution_service._early_recovery_passes, "request", lambda _run_id: None)
             monkeypatch.setattr(service_module, "read_audit_run_status", read_after_the_damage)
-            with _audit_store_held(run):
+            with _worker_without_a_connection():
                 held_until = asyncio.create_task(run.until(lambda: "run_pipeline_failed" in {entry["event"] for entry in logs}))
                 run.release.set()
                 await held_until
@@ -350,7 +385,7 @@ async def test_a_worker_that_finds_the_audit_store_itself_damaged_records_its_ru
                 return read(settings.model_copy(update={"landscape_url": f"sqlite:///{no_database}"}), run_id)
 
             monkeypatch.setattr(service_module, "read_audit_run_status", read_a_damaged_store)
-            with _audit_store_held(run):
+            with _worker_without_a_connection():
                 held_until = asyncio.create_task(run.until(lambda: "run_pipeline_failed" in {entry["event"] for entry in logs}))
                 run.release.set()
                 await held_until
@@ -530,10 +565,10 @@ async def test_a_continuation_whose_setup_always_fails_is_settled_once_after_the
 
 @pytest.mark.integration
 @_bounded
-async def test_an_audit_store_held_for_more_passes_than_the_limit_does_not_use_up_a_run(
+async def test_a_takeover_waits_for_a_held_audit_store_and_later_passes_leave_it_alone(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A held write lock still lets a pass read the run and hand it over; only the takeover finds the lock."""
+    """A held write lock still lets a pass read the run and hand it over; the takeover then waits for the lock."""
     async with _started_run_whose_input_is_read(tmp_path, monkeypatch) as run:
         await _leave_the_run_to_driven_passes(run, monkeypatch)
         execution = run.app.state.execution_service
@@ -547,17 +582,17 @@ async def test_an_audit_store_held_for_more_passes_than_the_limit_does_not_use_u
         monkeypatch.setattr(execution, "_takeover_got_no_answer", refused_takeover)
         passes = recovery.HANDOVERS_AT_ONE_EPOCH_LIMIT + 1
         with _audit_store_held(run):
-            for made in range(1, passes + 1):
+            for _ in range(passes):
                 await coordinator.recover()
-                await run.until(lambda made=made: len(refused) == made)
-                await run.until(run.thread_has_left_the_run)
-                await run.until(lambda: not _lease_is_held(run))
+                # Longer than the shortened time of a write that nobody waits for.
+                await asyncio.sleep(1.5)
+                assert not run.thread_has_left_the_run()
+                assert _lease_is_held(run)
                 assert (run.audit_status(), run.stored_status()) == ("running", "running")
-        await coordinator.recover()
         await run.until(lambda: run.stored_terminal_events() != [])
 
         assert (run.audit_status(), run.stored_status(), run.stored_terminal_events()) == ("completed", "completed", ["completed"])
-        assert refused == [run.run_id] * passes
+        assert refused == []
         assert sorted(_output_ids(run)) == ["1", "2", "3"]
 
 

@@ -1,6 +1,8 @@
-"""The audit store is away while the web works on a run: the run is left and continued, not ended as failed.
+"""The audit store is away while the web works on a run: the run waits, or is left and continued, and does not end as failed.
 
-This holds from the moment the run's whole input is in the audit record, which
+A write lock that another connection holds is waited for. When the run's
+worker gets no answer for another reason, the run is left to a recovery pass.
+That holds from the moment the run's whole input is in the audit record, which
 is where a kept input is before its first row is processed. A run without a
 kept input reads while it works, so nothing could continue it: it ends as
 failed.
@@ -12,6 +14,7 @@ import asyncio
 import sqlite3
 import threading
 from collections.abc import Callable, Iterator
+from contextlib import ExitStack
 from pathlib import Path
 from typing import Any
 
@@ -42,20 +45,23 @@ from tests.integration.web.test_run_outcome_follows_the_audit_record import (
     _leave_the_run_to_driven_passes,
     _let_the_seat_lapse,
     _output_ids,
+    _record_worker_databases,
     _started_run_whose_input_is_read,
+    _worker_without_a_connection,
 )
 from tests.unit.plugins.clients.test_audited_llm_client import FakeOpenAIClient, provider_response
 
-#: Longer than one busy limit, so one statement fails, and shorter than two, so the next one is answered.
+#: Longer than one busy limit, so a statement fails and is asked again.
 _AWAY_SECONDS = 7.0
 
 
 @pytest.fixture(autouse=True)
 def _wait_out_the_store(monkeypatch: pytest.MonkeyPatch) -> None:
-    # A write is asked again for the run liveness window (80 s) before it gives up; only that length is shortened.
+    # The time that a write may take without a run that waits for it (80 s), shortened.
     monkeypatch.setattr(landscape_database, "DEFAULT_RUN_LIVENESS_WINDOW_SECONDS", 1.0)
     monkeypatch.setattr(held, "_BOUND_SECONDS", 120.0)
     monkeypatch.setattr(held, "_SCENARIO_BOUND_SECONDS", 240.0)
+    _record_worker_databases(monkeypatch)
 
 
 @pytest.fixture
@@ -122,21 +128,75 @@ def _ending(run: _HeldRun) -> tuple[object, ...]:
     ids=["in the run", "in the run and in its continuation", "in the run and in more continuations than the limit"],
 )
 @_bounded
-async def test_an_audit_store_away_for_seven_seconds_in_the_middle_of_a_run_costs_it_only_time(
+async def test_a_worker_without_an_answer_from_the_audit_store_leaves_its_run_to_a_continuation(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, deployment: ActivationTarget, outages: int
 ) -> None:
     """Each later outage comes at the first row of a continuation, so none of those gets the run any further."""
     if outages > 1:
         # An early pass continues a run once between two periodic passes; the next outage in that time waits for the periodic one.
         pass_often(monkeypatch)
-    away_again: list[int] = []
+    requests: list[str] = []
+    away: list[int] = []
+    refused_thread: list[int] = []
+    released = threading.Event()
+
+    def refused_once() -> bool:
+        # The next request of this worker. Its heartbeat goes on, and so does the end of its leadership.
+        if refused_thread != [threading.get_ident()]:
+            return False
+        refused_thread.clear()
+        return True
+
+    with ExitStack() as outage:
+
+        def before_a_row() -> None:
+            if released.is_set() and len(requests) == len(away) < outages:
+                away.append(len(requests))
+                outage.enter_context(_worker_without_a_connection(refused_once))
+                refused_thread.append(threading.get_ident())
+
+        paid = _calls_a_model_for_each_row(monkeypatch, before_a_row)
+        with structlog.testing.capture_logs() as logs:
+            async with _run_with_a_held_write(
+                tmp_path / "data",
+                monkeypatch,
+                hold="progress event",
+                deployment=deployment,
+                snapshot_for_resume=True,
+                through_a_transform=True,
+            ) as run:
+                requests = _early_requests(run, monkeypatch)  # read by before_a_row
+                released.set()
+                run.release.set()
+                # No pass is driven from here: the application's recovery task continues the run.
+                await run.until(lambda: run.stored_terminal_events() != [])
+                ended, written = _ending(run), sorted(_output_ids(run))
+                attempts = _attempts(run)
+    assert ended == ("completed", "completed", ["completed"])
+    assert written == ["1", "2", "3"]
+    assert (len(away), refused_thread) == (outages, [])
+    left = [entry for entry in logs if entry["event"] == "run_worker_failure_left_to_recovery"]
+    # Left once for each outage, and said once: the same cause is not logged again.
+    assert requests == [run.run_id] * outages
+    assert [(entry["run_id"], entry["handed_to_engine"]) for entry in left] == [(run.run_id, True)]
+    # Every call that was paid for is admitted and settled, and an outage repeats at most the call of the row in work.
+    assert attempts == (len(paid), len(paid))
+    assert set(paid) == {1, 2, 3} and len(paid) <= 3 + outages
+
+
+@pytest.mark.integration
+@_bounded
+async def test_an_audit_store_held_in_the_middle_of_a_run_costs_it_only_time(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, deployment: ActivationTarget
+) -> None:
+    """The worker waits: no pass is asked for, and no call is paid for twice."""
+    held_at: list[int] = []
 
     def before_a_row() -> None:
-        if len(requests) > len(away_again) and len(requests) < outages:
-            away_again.append(len(requests))
+        held_at.append(len(held_at))
+        if len(held_at) == 2:
             _hold_for_a_while(tmp_path / "data" / "runs" / "audit.db")
 
-    requests: list[str] = []
     paid = _calls_a_model_for_each_row(monkeypatch, before_a_row)
     with structlog.testing.capture_logs() as logs:
         async with _run_with_a_held_write(
@@ -147,25 +207,16 @@ async def test_an_audit_store_away_for_seven_seconds_in_the_middle_of_a_run_cost
             snapshot_for_resume=True,
             through_a_transform=True,
         ) as run:
-            requests = _early_requests(run, monkeypatch)  # read by before_a_row
-            with _audit_store_held(run):
-                run.release.set()
-                await asyncio.sleep(_AWAY_SECONDS)
-            await run.until(run.thread_has_left_the_run)
-            # No pass is driven from here: the application's recovery task continues the run.
+            requests = _early_requests(run, monkeypatch)
+            run.release.set()
             await run.until(lambda: run.stored_terminal_events() != [])
             ended, written = _ending(run), sorted(_output_ids(run))
             attempts = _attempts(run)
     assert ended == ("completed", "completed", ["completed"])
     assert written == ["1", "2", "3"]
-    assert len(away_again) == outages - 1
-    left = [entry for entry in logs if entry["event"] == "run_worker_failure_left_to_recovery"]
-    # Left once for each outage, and said once: the same cause is not logged again.
-    assert requests == [run.run_id] * outages
-    assert [(entry["run_id"], entry["handed_to_engine"]) for entry in left] == [(run.run_id, True)]
-    # Every call that was paid for is admitted and settled, and an outage repeats at most the call of the row in work.
-    assert attempts == (len(paid), len(paid))
-    assert set(paid) == {1, 2, 3} and len(paid) <= 3 + outages
+    assert (paid, attempts) == ([1, 2, 3], (3, 3))
+    assert requests == []
+    assert [entry for entry in logs if entry["event"] == "run_worker_failure_left_to_recovery"] == []
 
 
 @pytest.mark.integration
@@ -186,31 +237,44 @@ async def test_a_cancel_during_a_short_outage_of_the_audit_store_ends_the_run_as
 
 
 @pytest.mark.integration
+@pytest.mark.parametrize("lock", [False, True], ids=["no answer", "held"])
 @_bounded
-async def test_an_audit_store_away_while_a_run_still_reads_its_input_ends_the_run_as_failed(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, deployment: ActivationTarget
+async def test_an_audit_store_away_while_a_run_still_reads_its_input(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, deployment: ActivationTarget, lock: bool
 ) -> None:
-    """Nobody can read the rest of the input for the run, so it is not left."""
+    """Nobody can read the rest of the input for the run, so without an answer it ends as failed and is not left. A held lock it waits for."""
     away = threading.Event()
+    reader: list[int] = []
+    outage = ExitStack()
     real_load = CSVSource.load
 
     def load(source: CSVSource, ctx: Any) -> Iterator[Any]:
         for number, row in enumerate(real_load(source, ctx), start=1):
             if number == 2:
-                _hold_for_a_while(tmp_path / "data" / "runs" / "audit.db")
+                if lock:
+                    _hold_for_a_while(tmp_path / "data" / "runs" / "audit.db")
+                else:
+                    reader.append(threading.get_ident())
+                    outage.enter_context(_worker_without_a_connection(lambda: reader == [threading.get_ident()] and reader.clear() is None))
                 away.set()
             yield row
 
     monkeypatch.setattr(CSVSource, "load", load)
     # Held at the write of its end, so the run must have ended itself to get here.
-    async with _run_with_a_held_write(
-        tmp_path / "data", monkeypatch, hold="terminal status", deployment=deployment, snapshot_for_resume=False
-    ) as run:
-        run.release.set()
-        await run.until(lambda: run.stored_terminal_events() != [])
-        ended = _ending(run)
+    with outage:
+        async with _run_with_a_held_write(
+            tmp_path / "data", monkeypatch, hold="terminal status", deployment=deployment, snapshot_for_resume=False
+        ) as run:
+            run.release.set()
+            await run.until(lambda: run.stored_terminal_events() != [])
+            ended = _ending(run)
+            written = sorted(_output_ids(run)) if run.output_file.exists() else []
     assert away.is_set()
-    assert ended == ("failed", "failed", ["failed"])
+    assert reader == []
+    if lock:
+        assert (ended, written) == (("completed", "completed", ["completed"]), ["1", "2", "3"])
+    else:
+        assert ended == ("failed", "failed", ["failed"])
 
 
 @pytest.mark.integration
@@ -224,7 +288,7 @@ async def test_an_audit_store_away_past_the_end_of_the_runs_seat_leaves_the_run_
         # The passes are made by hand below, so that the order of things is the test's own.
         requests: list[str] = []
         monkeypatch.setattr(run.app.state.execution_service._early_recovery_passes, "request", requests.append)
-        with _audit_store_held(run):
+        with _worker_without_a_connection():
             run.release.set()
             await run.until(run.thread_has_left_the_run)
             await run.until(lambda: not _lease_is_held(run))
