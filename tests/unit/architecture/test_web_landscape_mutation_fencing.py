@@ -11992,7 +11992,7 @@ def _reserve_sink_effect_disjoint_receipts(units):
             "src/elspeth/web/execution/service.py",
             # Reviewed: the wait policy around the staging above. It hands on no store and no callback but the lease's guard.
             "_waits_of_a_start",
-            "2c18477c9c5b5f6ab037870c7e123ad82aa27b8a545e1a2c84fb2f830536d40d",
+            "66dc72942cd5d9fe4d636cfda672f7e39c7ad59cedb06048d8dcfefeacac07cd",
         ),
         (
             "src/elspeth/core/landscape/execution/result_payloads.py",
