@@ -12,6 +12,8 @@ from typing import Any
 import pytest
 
 from elspeth.core.landscape import database
+from elspeth.web.coordination.contracts import FenceLossReason, SessionOperationFenceLost
+from elspeth.web.coordination.lifecycle import SessionOperationLease
 from elspeth.web.execution import service as service_module
 from tests.integration.pipeline.test_run_waits_for_held_locks import _Holder, _shorten_requests
 from tests.integration.web.test_execute_terminal_write_held import _bounded, _HeldRun, _recover_until_settled, _run_with_a_held_write
@@ -97,3 +99,24 @@ async def test_a_start_that_was_stopped_without_a_cancel_is_started_again_by_rec
         holder.end()
         await _recover_until_settled(run)
         assert (run.stored_status(), run.audit_status()) == ("completed", "completed")
+
+
+@pytest.mark.integration
+@_bounded
+async def test_a_start_that_lost_its_session_does_not_go_on_waiting(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The session may have another owner by then, so nothing is started when the lock is released."""
+    guard = SessionOperationLease.guard_external_effect
+    lost = threading.Event()
+
+    def check(lease: SessionOperationLease) -> None:
+        if lost.is_set():
+            raise SessionOperationFenceLost(FenceLossReason.STALE_EPOCH)
+        guard(lease)
+
+    monkeypatch.setattr(SessionOperationLease, "guard_external_effect", check)
+    async with _run_that_waits_to_start(tmp_path, monkeypatch) as (run, holder):
+        lost.set()
+        await asyncio.wait_for(run.until(run.thread_has_left_the_run), 10)
+        assert not holder.release.is_set()
+        assert (run.stored_status(), run.audit_status()) == ("running", None)
+        lost.clear()
