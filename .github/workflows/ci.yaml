@@ -622,7 +622,7 @@ jobs:
 
       - name: Prepare the folder for test files
         working-directory: ${{ env.CI_CHECKOUT_PATH }}
-        run: python3 scripts/cicd/prepare_test_files.py "$RUNNER_TEMP/test-files"
+        run: python3 scripts/ci_prepare_test_files.py "$RUNNER_TEMP/test-files"
 
       - name: Run tests with coverage
         if: matrix.coverage
@@ -785,7 +785,7 @@ jobs:
 
       - name: Prepare the folder for test files
         working-directory: ${{ env.CI_CHECKOUT_PATH }}
-        run: python3 scripts/cicd/prepare_test_files.py "$RUNNER_TEMP/test-files"
+        run: python3 scripts/ci_prepare_test_files.py "$RUNNER_TEMP/test-files"
 
       - name: Run timing-sensitive tests with coverage
         if: matrix.coverage
@@ -1013,7 +1013,7 @@ jobs:
 
       - name: Prepare the folder for test files
         working-directory: ${{ env.CI_CHECKOUT_PATH }}
-        run: python3 scripts/cicd/prepare_test_files.py "$RUNNER_TEMP/test-files"
+        run: python3 scripts/ci_prepare_test_files.py "$RUNNER_TEMP/test-files"
 
       - name: Run integration tests
         working-directory: ${{ env.CI_CHECKOUT_PATH }}
@@ -1087,7 +1087,7 @@ jobs:
         run: uv sync --frozen --all-extras
 
       - name: Prepare the folder for test files
-        run: python3 scripts/cicd/prepare_test_files.py "$GITHUB_WORKSPACE/$CI_CHECKOUT_PATH/test-files"
+        run: python3 scripts/ci_prepare_test_files.py "$GITHUB_WORKSPACE/$CI_CHECKOUT_PATH/test-files"
 
       - name: Run testcontainer suite
         # The whole tree, not tests/testcontainer/: four files under

@@ -53,5 +53,5 @@ def prepare(folder: Path) -> str:
 
 if __name__ == "__main__":
     if len(sys.argv) != 2:
-        raise SystemExit("usage: prepare_test_files.py FOLDER")
+        raise SystemExit("usage: ci_prepare_test_files.py FOLDER")
     print(prepare(Path(sys.argv[1])))
