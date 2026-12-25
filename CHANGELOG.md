@@ -818,6 +818,8 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
   `on_error`. Before, its reply was lost as soon as it read the pipeline.
 - The YAML import refuses a whole number beyond ±9007199254740991 and text that is not valid Unicode, and names the field;
   before, the pipeline was saved but could not be opened. Put a long ID in quotes.
+- While the server reads and scans a large YAML import or a pipeline copied from the library, it answers other requests.
+  Before, they waited.
 - A web run with thousands of LLM calls could finish its work and stay
   `running`; the server then stopped and could not start again (measured at
   6,000 calls, one millisecond from the database). Such a run now ends, and can
