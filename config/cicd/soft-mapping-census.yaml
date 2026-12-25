@@ -40,10 +40,6 @@ files:
     dict[str, Any]: 7
   src/elspeth/contracts/coalesce_metadata.py:
     dict[str, Any]: 3
-  src/elspeth/contracts/composer_audit.py:
-    dict[str, Any]: 1
-  src/elspeth/contracts/composer_llm_audit.py:
-    dict[str, Any]: 2
   src/elspeth/contracts/composer_messages.py:
     dict[str, object]: 2
   src/elspeth/contracts/config/protocols.py:
@@ -973,7 +969,7 @@ files:
   src/elspeth/web/plugin_policy/profiles.py:
     Mapping[str, object]: 2
     dict[str, Any]: 16
-    dict[str, object]: 11
+    dict[str, object]: 10
   src/elspeth/web/plugin_policy/validation.py:
     Mapping[str, object]: 1
     dict[str, object]: 3
@@ -1029,7 +1025,6 @@ files:
   src/elspeth/web/sessions/routes/_helpers.py:
     Mapping[str, Any]: 3
     dict[str, Any]: 1
-    dict[str, object]: 12
   src/elspeth/web/sessions/routes/composer/pipeline_settlement.py:
     Mapping[str, object]: 3
   src/elspeth/web/sessions/routes/composer/proposals.py:
@@ -1054,6 +1049,6 @@ totals:
   Mapping[str, object]: 320
   MutableMapping[str, Any]: 9
   boundary: 66
-  dict[str, Any]: 814
-  dict[str, object]: 378
-  soft: 2198
+  dict[str, Any]: 811
+  dict[str, object]: 365
+  soft: 2182

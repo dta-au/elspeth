@@ -1626,7 +1626,7 @@ class OperatorProfileRegistry:
     ) -> PluginSummary:
         """Project list discovery through the same profile contract as schema discovery."""
         from elspeth.web.catalog.schema_parse import SchemaObject
-        from elspeth.web.catalog.schemas import ConfigFieldSummary
+        from elspeth.web.catalog.schemas import ConfigFieldSummary, PluginSummaryUpdate
 
         if plugin_id not in self._resolvers:
             return full_summary
@@ -1648,7 +1648,7 @@ class OperatorProfileRegistry:
                     default=field_schema.default,
                 )
             )
-        updates: dict[str, object] = {
+        updates: PluginSummaryUpdate = {
             "config_fields": config_fields,
             "composer_hints": public_schema.composer_hints,
             "secret_requirements": public_schema.secret_requirements,

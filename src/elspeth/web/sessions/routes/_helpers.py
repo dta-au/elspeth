@@ -19,7 +19,7 @@ from dataclasses import replace as _replace
 from datetime import UTC, datetime
 from enum import StrEnum
 from types import MappingProxyType
-from typing import Any, Final, Literal, cast, overload
+from typing import Any, Final, Literal, NotRequired, TypedDict, cast, overload
 from uuid import UUID, uuid4
 from weakref import WeakValueDictionary
 
@@ -27,6 +27,7 @@ import structlog
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from opentelemetry import metrics
 from pydantic import ValidationError as PydanticValidationError
+from pydantic_core import ErrorDetails
 from sqlalchemy import insert
 from sqlalchemy.exc import OperationalError, SQLAlchemyError
 from sqlalchemy.exc import TimeoutError as SQLAlchemyPoolTimeoutError
@@ -49,6 +50,7 @@ from elspeth.contracts.composer_progress import (
     ComposerProgressEvent,
     ComposerProgressReason,
     ComposerProgressSink,
+    ConvergenceBudget,
     context_budget_provider_refusal_detail,
 )
 from elspeth.contracts.errors import AuditIntegrityError, FailedTurnMetadata
@@ -716,21 +718,35 @@ def _message_response(
     )
 
 
+class RunIntegrityErrorDetail(TypedDict):
+    """The 500 detail for a run whose accounting contract does not hold.
+
+    ``detail`` (not ``message``): parseResponse (frontend/src/api/client.ts)
+    reads nestedDetail.detail as the human-readable string, with no
+    ``message`` fallback, for any non-2xx response (not just 400s).
+    """
+
+    code: Literal["run_integrity_error"]
+    detail: str
+    run_id: NotRequired[str]
+    landscape_run_id: NotRequired[str]
+    landscape_run_ids: NotRequired[list[str]]
+    validation_errors: NotRequired[list[ErrorDetails]]
+    error: NotRequired[str]
+
+
 def _run_accounting_integrity_http(
     message: str,
     *,
     run_id: UUID | None = None,
     landscape_run_id: str | None = None,
     landscape_run_ids: Sequence[str] | None = None,
-    validation_errors: Sequence[Any] | None = None,
+    validation_errors: Sequence[ErrorDetails] | None = None,
     error: str | None = None,
 ) -> HTTPException:
     """Return the structured 500 used for public run-accounting contract failures."""
-    detail: dict[str, object] = {
+    detail: RunIntegrityErrorDetail = {
         "code": "run_integrity_error",
-        # "detail" (not "message"): parseResponse (frontend/src/api/client.ts)
-        # reads nestedDetail.detail as the human-readable string, with no
-        # "message" fallback, for ANY non-2xx response (not just 400s).
         "detail": message,
     }
     if run_id is not None:
@@ -767,12 +783,27 @@ def _validate_run_status_accounting_for_list(run: RunRecord, accounting: RunAcco
         ) from exc
 
 
+class ProviderErrorDetail(TypedDict):
+    """The error detail of a failed model provider request.
+
+    The provider keys are present only when the operator exposes provider
+    errors; the callers add the guidance keys.
+    """
+
+    error_type: str
+    detail: str
+    provider_detail: NotRequired[str]
+    provider_status_code: NotRequired[int]
+    sent_over_estimate: NotRequired[Literal[True]]
+    guidance: NotRequired[str]
+
+
 def _litellm_error_detail(
     error_type: str,
     exc: Exception,
     *,
     expose_provider_error: bool,
-) -> dict[str, object]:
+) -> ProviderErrorDetail:
     """Build the HTTP error payload for LiteLLM failures.
 
     ``detail`` remains class-name-only for the stable redaction contract. When
@@ -785,7 +816,7 @@ def _litellm_error_detail(
     only the redacted wrap message. For LiteLLM-native exceptions the raw
     message and ``.status_code`` attribute are the right surface.
     """
-    detail: dict[str, object] = {
+    detail: ProviderErrorDetail = {
         "error_type": error_type,
         "detail": public_provider_error_class(exc),
     }
@@ -3004,11 +3035,73 @@ async def _verify_session_ownership(
     return session
 
 
+class FailedTurnDetail(TypedDict):
+    """What an error response says of the compose turn that failed."""
+
+    assistant_message_id: str | None
+    tool_calls_attempted: int
+    tool_responses_persisted: int
+    transcript_url: None
+
+
+class _RecoveryFailureDetail(TypedDict):
+    """What every failed compose turn reports, whatever stopped it.
+
+    ``partial_state`` is the saved revision; the two save keys take its place
+    when it could not be saved.
+    """
+
+    detail: str
+    failed_turn: NotRequired[FailedTurnDetail]
+    partial_state: NotRequired[CompositionObject]
+    partial_state_save_failed: NotRequired[Literal[True]]
+    partial_state_save_error: NotRequired[str]
+
+
+class ConvergenceFailureDetail(_RecoveryFailureDetail):
+    """The 422 body of a compose turn that ran out of a budget."""
+
+    error_type: Literal["convergence"]
+    turns_used: int
+    budget_exhausted: ConvergenceBudget
+    reason: ComposerProgressReason | None
+    recovery_text: str | None
+    failure_code: NotRequired[str]
+    detail_codes: NotRequired[list[str]]
+    timeout_seconds: NotRequired[float]
+
+
+class PluginFailureDetail(_RecoveryFailureDetail):
+    """The 500 body of a compose turn stopped by a plugin, in a tool call or in the runtime preflight."""
+
+    error_type: Literal["composer_plugin_error"]
+
+
+class PlannerFailureDetail(TypedDict):
+    """The error body of a freeform planner failure."""
+
+    error_type: Literal["composer_planner_failure"]
+    failure_code: str
+    planner_code: str
+    detail: str
+    detail_codes: NotRequired[list[str]]
+
+
+class PlannerFailureDisposition(TypedDict):
+    """The audit row that records how a planner failure was reported."""
+
+    _kind: Literal["planner_failure_disposition"]
+    surface: Literal["freeform"]
+    failure_code: str
+    planner_code: str
+    rejection_codes: NotRequired[list[str]]
+
+
 async def _failed_turn_response_body(
     service: SessionServiceProtocol,
     session_id: UUID,
     failed_turn: FailedTurnMetadata,
-) -> dict[str, object]:
+) -> FailedTurnDetail:
     """Return the stable response fragment for a persisted failed compose turn."""
 
     tool_responses_persisted = failed_turn.tool_responses_persisted
@@ -3187,7 +3280,7 @@ async def _handle_planner_failure(
     session_operation_context: SessionOperationContext,
     required_audit: bool = False,
     required_work: RequiredWorkCoordinator | None = None,
-) -> tuple[int, dict[str, object]]:
+) -> tuple[int, PlannerFailureDetail]:
     """Translate a freeform ``PipelinePlannerError`` into a safe HTTP outcome.
 
     Persists one durable, redacted terminal failure-disposition audit
@@ -3209,7 +3302,7 @@ async def _handle_planner_failure(
         # reported as the gateway's, not as ELSPETH's budget, chosen by its typed
         # reason: the compose loop's sentence for the same ceiling (ComposerConvergenceError).
         detail = context_budget_provider_refusal_detail(exc.provider_size_reason)
-    envelope: dict[str, object] = {
+    envelope: PlannerFailureDisposition = {
         "_kind": "planner_failure_disposition",
         "surface": "freeform",
         "failure_code": failure_code,
@@ -3237,7 +3330,7 @@ async def _handle_planner_failure(
         writer_principal="compose_loop",
         session_operation_context=session_operation_context,
     )
-    return status_code, {
+    body: PlannerFailureDetail = {
         "error_type": "composer_planner_failure",
         "failure_code": failure_code,
         # The closed planner code reaches the CLIENT, not only the durable audit row above.
@@ -3249,11 +3342,13 @@ async def _handle_planner_failure(
         # with no provider content, usage, or model metadata.
         "planner_code": exc.code,
         "detail": detail,
+    }
+    if failure_code == CONTEXT_BUDGET_FAILURE_CODE:
         # A refusal before dispatch leaves no call record (a gateway rejection
         # leaves one): the operation record, which seals this body, is where
         # the ceiling it hit and the largest component are kept.
-        **({"detail_codes": sorted(set(exc.detail_codes))} if failure_code == CONTEXT_BUDGET_FAILURE_CODE else {}),
-    }
+        body["detail_codes"] = sorted(set(exc.detail_codes))
+    return status_code, body
 
 
 async def _handle_convergence_error(
@@ -3274,7 +3369,7 @@ async def _handle_convergence_error(
     required_audit: bool = False,
     required_work: RequiredWorkCoordinator | None = None,
     budget_seconds: float | None = None,
-) -> dict[str, object]:
+) -> ConvergenceFailureDetail:
     """Build 422 response body and persist partial state for convergence errors.
 
     Shared by send_message and recompose — only the structlog event prefix
@@ -3314,7 +3409,7 @@ async def _handle_convergence_error(
     # could drift from the polling-side reason — exactly the failure mode
     # elspeth-5030f7373d called out, but at a different layer.
     progress = convergence_progress_event(budget_exhausted=exc.budget_exhausted, reason=exc.reason)
-    response_body: dict[str, object] = {
+    response_body: ConvergenceFailureDetail = {
         "error_type": "convergence",
         "detail": str(exc),
         "turns_used": exc.max_turns,
@@ -3484,7 +3579,7 @@ async def _handle_plugin_crash(
     chat_ingress_inputs: list[ChatIngressInput] | None = None,
     required_audit: bool = False,
     required_work: RequiredWorkCoordinator | None = None,
-) -> dict[str, object]:
+) -> PluginFailureDetail:
     """Build 500 response body and persist partial state for plugin crashes.
 
     Symmetric with :func:`_handle_convergence_error` — same validation
@@ -3507,7 +3602,7 @@ async def _handle_plugin_crash(
     """
     if required_work is not None and type(required_work) is not RequiredWorkCoordinator:
         raise AuditIntegrityError("Composer recovery requires an owned required-work coordinator")
-    response_body: dict[str, object] = {
+    response_body: PluginFailureDetail = {
         "error_type": "composer_plugin_error",
         # Honest detail (elspeth-2c3d63037c): the prior wording promised
         # "see server logs for the traceback" but the slog event below
@@ -3680,7 +3775,7 @@ async def _handle_runtime_preflight_failure(
     chat_ingress_inputs: list[ChatIngressInput] | None = None,
     required_audit: bool = False,
     required_work: RequiredWorkCoordinator | None = None,
-) -> dict[str, object]:
+) -> PluginFailureDetail:
     """Build 500 response body and persist partial state for runtime-preflight failures.
 
     Symmetric with :func:`_handle_plugin_crash` — same partial-state
@@ -3791,7 +3886,7 @@ async def _handle_runtime_preflight_failure(
     """
     if required_work is not None and type(required_work) is not RequiredWorkCoordinator:
         raise AuditIntegrityError("Composer recovery requires an owned required-work coordinator")
-    response_body: dict[str, object] = {
+    response_body: PluginFailureDetail = {
         "error_type": "composer_plugin_error",
         # Honest detail (elspeth-2c3d63037c): the prior wording promised
         # "see server logs for the traceback" but this helper deliberately

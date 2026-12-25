@@ -1561,7 +1561,7 @@ async def _run_composer_turn(
                 event=convergence_progress_event(budget_exhausted=exc.budget_exhausted, reason=exc.reason),
             )
             observation.pending_exception_tool_invocations = exc.tool_invocations if exc.failed_turn is None else ()
-            response_body = await _required_audit(
+            convergence_body = await _required_audit(
                 observation,
                 _handle_convergence_error(
                     exc,
@@ -1584,7 +1584,7 @@ async def _run_composer_turn(
                 ),
             )
             observation.audit_cohort_durable = True
-            raise HTTPException(status_code=422, detail=response_body) from exc
+            raise HTTPException(status_code=422, detail=convergence_body) from exc
         except (OpenAIError, *PROVIDER_REQUEST_FAILURES) as exc:
             observation.pending_exception_llm_calls = _llm_calls_from_exception(exc)
             provider_failure = await _required_audit(

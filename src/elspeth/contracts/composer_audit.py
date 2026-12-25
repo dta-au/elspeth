@@ -33,11 +33,11 @@ not from this module — that keeps the leaf clean.
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import asdict, dataclass, field
+from dataclasses import dataclass, field
 from datetime import datetime
 from enum import StrEnum
 from types import MappingProxyType
-from typing import Any, Final, Literal, NotRequired, Protocol, TypedDict, final
+from typing import Final, Literal, NotRequired, Protocol, TypedDict, final
 from uuid import UUID
 
 from pydantic import JsonValue
@@ -334,6 +334,37 @@ class PrivateToolAuthoring:
             raise TypeError("private authoring canonical payloads must be exact strings or absent")
 
 
+class ToolInvocationRecord(TypedDict):
+    """One tool call as its recorder holds it, before storage adds its own fields.
+
+    The two authority fields are absent when the call had no separate authority
+    arguments. Private evidence and the sent field count are never part of it.
+    """
+
+    tool_call_id: str
+    tool_name: str
+    arguments_canonical: str
+    arguments_hash: str
+    result_canonical: str | None
+    result_hash: str | None
+    status: str
+    error_class: str | None
+    error_message: str | None
+    version_before: int
+    version_after: int | None
+    started_at: str
+    finished_at: str
+    latency_ms: int
+    actor: str
+    cache_hit: bool
+    authority_arguments_canonical: NotRequired[str | None]
+    authority_arguments_hash: NotRequired[str | None]
+    error_category: str | None
+    strict_sent: bool | None
+    wire_conformant: bool | None
+    staged_proposal_id: NotRequired[str]
+
+
 @dataclass(frozen=True, slots=True)
 class ComposerToolInvocation:
     """One composer tool dispatch as recorded for audit.
@@ -511,7 +542,7 @@ class ComposerToolInvocation:
         if self.status is not ComposerToolStatus.ARG_ERROR and self.error_category is not None:
             raise ValueError(f"ComposerToolInvocation with status {self.status.value} must not carry an error_category")
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self) -> ToolInvocationRecord:
         """JSON-friendly public fields before storage-specific attribution.
 
         ``started_at``/``finished_at`` are emitted as ISO-8601 strings so
@@ -522,21 +553,35 @@ class ComposerToolInvocation:
         Compose-loop P4 response rows use a separate projection and do not
         serialize this complete record.
         """
-        raw = asdict(self)
-        del raw["private_authoring"]
-        del raw["sent_field_count"]
-        del raw["private_failure"]
-        del raw["admission"]
-        raw["status"] = self.status.value
-        raw["error_category"] = self.error_category.value if self.error_category is not None else None
-        raw["started_at"] = self.started_at.isoformat()
-        raw["finished_at"] = self.finished_at.isoformat()
+        record: ToolInvocationRecord = {
+            "tool_call_id": self.tool_call_id,
+            "tool_name": self.tool_name,
+            "arguments_canonical": self.arguments_canonical,
+            "arguments_hash": self.arguments_hash,
+            "result_canonical": self.result_canonical,
+            "result_hash": self.result_hash,
+            "status": self.status.value,
+            "error_class": self.error_class,
+            "error_message": self.error_message,
+            "version_before": self.version_before,
+            "version_after": self.version_after,
+            "started_at": self.started_at.isoformat(),
+            "finished_at": self.finished_at.isoformat(),
+            "latency_ms": self.latency_ms,
+            "actor": self.actor,
+            "cache_hit": self.cache_hit,
+            "authority_arguments_canonical": self.authority_arguments_canonical,
+            "authority_arguments_hash": self.authority_arguments_hash,
+            "error_category": self.error_category.value if self.error_category is not None else None,
+            "strict_sent": self.strict_sent,
+            "wire_conformant": self.wire_conformant,
+        }
         if self.authority_arguments_canonical is None and self.authority_arguments_hash is None:
-            del raw["authority_arguments_canonical"]
-            del raw["authority_arguments_hash"]
-        if self.staged_proposal_id is None:
-            del raw["staged_proposal_id"]
-        return raw
+            del record["authority_arguments_canonical"]
+            del record["authority_arguments_hash"]
+        if self.staged_proposal_id is not None:
+            record["staged_proposal_id"] = self.staged_proposal_id
+        return record
 
 
 class ComposerToolRecorder(Protocol):

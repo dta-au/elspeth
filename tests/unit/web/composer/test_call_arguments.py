@@ -43,6 +43,7 @@ from elspeth.web.composer.redaction_telemetry import NoopRedactionTelemetry
 from elspeth.web.composer.tool_batch import _BatchAssistant, _replace_llm_tool_call_arguments, _undispatched_field_count
 from elspeth.web.composer.tools.wire_projection import ToolContractDialect
 from elspeth.web.composer.turn_audit import persist_turn_audit
+from elspeth_lints.core.ast_walker import iter_python_files
 
 _MARKER = "[redacted inline content held for custody]"
 _PIPELINE = {
@@ -73,7 +74,7 @@ def test_the_seal_and_the_special_constructors_stay_where_they_belong() -> None:
     package = Path(elspeth.__file__).parent
     seal_users: set[str] = set()
     calls: Counter[tuple[str, str]] = Counter()
-    for path in package.rglob("*.py"):
+    for path in iter_python_files(package):
         text = path.read_text(encoding="utf-8")
         if "call_arguments" not in text and path.name != "call_arguments.py":
             continue
