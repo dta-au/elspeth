@@ -37,6 +37,8 @@ transforms:
     # requiring omission, set null; check the model's sampling documentation.
     temperature: 0.0
     response_field: sentiment_analysis
+    required_input_fields:
+    - text
     schema:
       mode: observed
 sinks:

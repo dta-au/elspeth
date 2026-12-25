@@ -7,7 +7,7 @@ This example demonstrates using ELSPETH with the Azure OpenAI LLM transform to p
 1. Reads customer feedback text from `input.csv`
 2. Sends each text through Azure OpenAI (using your deployed model)
 3. Gets sentiment classification (positive/negative/neutral) with confidence scores
-4. Writes enriched results to `output/results.csv`
+4. Writes enriched results to `output/results.json` (JSON Lines), and rows whose call failed to `output/quarantine.json`
 
 ## Prerequisites
 
@@ -17,6 +17,7 @@ This example demonstrates using ELSPETH with the Azure OpenAI LLM transform to p
    export AZURE_OPENAI_ENDPOINT="https://your-resource.openai.azure.com"
    export AZURE_OPENAI_KEY="your-api-key-here"
    export AZURE_OPENAI_DEPLOYMENT="your-gpt-deployment-name"
+   export AZURE_OPENAI_API_VERSION="2024-10-21"
    ```
 
 ## Running the example
@@ -39,6 +40,7 @@ uv run elspeth run -s examples/azure_openai_sentiment/settings_pooled.yaml --exe
 - **AIMD throttling** - Automatically backs off on rate limits (HTTP 429), then gradually increases concurrency
 - **Order preservation** - Results maintain submission order despite concurrent processing
 - Separate output: `output/results_pooled.csv` and audit: `runs/audit_pooled.db`
+- A row whose call failed is discarded; the audit trail keeps it and the reason
 
 **When to use pooled execution:**
 - Large datasets (100+ rows) where sequential processing is slow
@@ -54,12 +56,13 @@ max_capacity_retry_seconds: 60    # Timeout for rate limit retries (optional)
 
 ## Output
 
-The output CSV will contain the original columns plus:
+Each output record contains the original columns plus:
 - `sentiment_analysis` - The LLM's JSON response
 - `sentiment_analysis_usage` - Token usage metadata
-- `sentiment_analysis_template_hash` - Hash of the prompt template (for audit)
-- `sentiment_analysis_variables_hash` - Hash of the fields the template could see: its `required_input_fields` (for audit)
 - `sentiment_analysis_model` - The deployment/model that responded
+
+The hashes of the prompt template and of the fields that it could see (its
+`required_input_fields`) are in the audit trail, not in the output.
 
 ## Azure OpenAI Setup
 
@@ -79,10 +82,8 @@ Your endpoint URL is in the Azure Portal:
 
 ### API versions
 
-The default API version is `2024-10-21`. You can override this in the config:
-```yaml
-api_version: "2024-10-21"
-```
+Both settings files read the version from `AZURE_OPENAI_API_VERSION`. Without
+`api_version` in the settings, the plugin uses `2024-10-21`.
 
 See [Azure OpenAI API versions](https://learn.microsoft.com/en-us/azure/ai-services/openai/reference) for available versions.
 
