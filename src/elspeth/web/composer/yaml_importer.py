@@ -239,7 +239,8 @@ class RuntimeYamlImportError(ValueError):
     """Raised when runtime YAML cannot be represented as composer state."""
 
     def __init__(self, message: str, *, error_code: str | None = None) -> None:
-        super().__init__(message)
+        # The start says where and the end says why; names and keys between them have no length limit.
+        super().__init__(message if len(message) <= 2_000 else f"{message[:1_000]} ... {message[-900:]}")
         self.error_code = error_code
 
 
