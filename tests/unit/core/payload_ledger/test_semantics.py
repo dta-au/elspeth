@@ -31,6 +31,7 @@ from elspeth.core.landscape.run_coordination_repository import RunCoordinationRe
 from elspeth.core.landscape.schema import calls_table as calls
 from elspeth.core.landscape.schema import metadata
 from elspeth.core.landscape.schema import node_states_table as states
+from elspeth.core.landscape.schema import nodes_table as nodes
 from elspeth.core.landscape.schema import operations_table as operations
 from elspeth.core.landscape.schema import payload_audit_events_table as events
 from elspeth.core.landscape.schema import payload_digests_table as digests
@@ -562,6 +563,23 @@ class SemanticCases:
         assert rejected.value.diagnostic.witness.kind == (
             MismatchKind.CRITICAL if mutant in {"wrong-flag", "deterministic"} else MismatchKind.MISSING_ASSOCIATION
         )
+        with ledger_db.read_only_connection() as conn:
+            assert conn.scalar(select(receipts.c.retirement_id)) is None
+            assert conn.scalar(select(runs.c.payloads_purged_at)) is None
+
+    def test_retirement_refuses_a_damaged_node_determinism(self, ledger_db: LandscapeDB, tmp_path: Path) -> None:
+        writer = _writer(ledger_db, tmp_path)
+        _source(writer, Determinism.IO_READ)
+        seal = writer.seal(X)
+        with writer.transaction() as conn:
+            _row(conn, "run", "source-row", X)
+            writer.publish(conn, (seal,), (PayloadAssociation("source_data_ref", X, True),), operation="source-row")
+        cutoff = _finish(writer)
+        with ledger_db.write_connection() as conn:
+            (candidate,) = retirement_page_on(conn, writer.binding, cutoff=cutoff)
+            assert conn.execute(nodes.update().where(nodes.c.run_id == "run").values(determinism="tampered")).rowcount == 1
+        with pytest.raises(AuditIntegrityError, match="Invalid determinism value 'tampered'"):
+            _retire(writer, candidate)
         with ledger_db.read_only_connection() as conn:
             assert conn.scalar(select(receipts.c.retirement_id)) is None
             assert conn.scalar(select(runs.c.payloads_purged_at)) is None
