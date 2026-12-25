@@ -19,7 +19,15 @@ from typing import TYPE_CHECKING, Any, ClassVar, Literal, NamedTuple, cast
 from pydantic import BaseModel, Field, field_validator, model_validator
 from sqlalchemy import Boolean, Column, Integer, MetaData, String, Table, Text, create_engine, insert, inspect, select, text
 from sqlalchemy.engine import URL, Connection
-from sqlalchemy.exc import DataError, DBAPIError, IntegrityError, MultipleResultsFound, NoSuchTableError
+from sqlalchemy.exc import (
+    DataError,
+    DBAPIError,
+    IntegrityError,
+    InterfaceError,
+    MultipleResultsFound,
+    NoSuchTableError,
+    OperationalError,
+)
 from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 
 if TYPE_CHECKING:
@@ -299,7 +307,7 @@ class DatabaseSink(BaseSink, RestagingSinkEffectCapability):
     name = "database"
     determinism = Determinism.IO_WRITE
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:cc458a5956200b22"
+    source_file_hash: str | None = "sha256:4765503cbb104530"
     config_model = DatabaseSinkConfig
     effect_protocol_version = SINK_EFFECT_PROTOCOL_VERSION
     effect_call_type = CallType.SQL
@@ -1079,8 +1087,13 @@ class DatabaseSink(BaseSink, RestagingSinkEffectCapability):
                 return SinkEffectReconcileResult.unknown(
                     evidence={"ledger_table": self._require_effect_ledger_config().table, "reason": "ledger_missing"}
                 )
-        except (NoSuchTableError, DBAPIError, PoolTimeoutError) as exc:
+        except (OperationalError, InterfaceError, PoolTimeoutError) as exc:
             raise SinkEffectTargetUnavailableError(self.name, exc) from exc
+        except NoSuchTableError as exc:
+            raise SinkEffectTargetUnavailableError(self.name, exc, answer="that it has no such table") from exc
+        except DBAPIError as exc:
+            # The database was reached and refused the check: no right to read, or a statement it cannot run.
+            raise SinkEffectTargetUnavailableError(self.name, exc, answer="the check with an error") from exc
         except (DatabaseEffectLedgerError, MultipleResultsFound):
             return SinkEffectReconcileResult.unknown(
                 evidence={"ledger_table": self._require_effect_ledger_config().table, "reason": "marker_divergent_or_unreadable"}

@@ -348,12 +348,12 @@ def test_postgres_that_gives_no_answer_about_a_write_is_asked_again(postgres_url
 
     with engine.begin() as conn:
         conn.execute(text(f"REVOKE SELECT ON {ledger.name} FROM asked_again_writer"))
-    with pytest.raises(SinkEffectTargetUnavailableError, match="ProgrammingError"):
+    with pytest.raises(SinkEffectTargetUnavailableError, match=r"it answered the check with an error \(ProgrammingError\)"):
         sink.reconcile_effect(plan, _CTX)
     with engine.begin() as conn:
         conn.execute(text(f"GRANT SELECT ON {ledger.name} TO asked_again_writer"))
         conn.execute(text("ALTER ROLE asked_again_writer NOLOGIN"))
-    with pytest.raises(SinkEffectTargetUnavailableError, match="OperationalError"):
+    with pytest.raises(SinkEffectTargetUnavailableError, match=r"could not be reached .* \(OperationalError\)"):
         inject_write_failure(DatabaseSink(config)).reconcile_effect(plan, _CTX)
     with engine.begin() as conn:
         conn.execute(text("ALTER ROLE asked_again_writer LOGIN"))
@@ -362,6 +362,6 @@ def test_postgres_that_gives_no_answer_about_a_write_is_asked_again(postgres_url
     ledger.drop(engine)
     assert sink.reconcile_effect(plan, _CTX).kind is SinkEffectReconcileKind.UNKNOWN
     target.drop(engine)
-    with pytest.raises(SinkEffectTargetUnavailableError, match="NoSuchTableError"):
+    with pytest.raises(SinkEffectTargetUnavailableError, match=r"it answered that it has no such table \(NoSuchTableError\)"):
         sink.reconcile_effect(plan, _CTX)
     engine.dispose()
