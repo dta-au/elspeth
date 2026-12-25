@@ -200,7 +200,7 @@ _AUTHORITY_SCOPE_PREFIXES = (
 # SinkEffectLifecycle.reopen_plan opens one fenced_leader_transaction, +1 identity.
 # RunCoordinationRepository.leader_gone reads its own decision time under the seat lock.
 # Re-derived by RUNNING the gate.
-_CLOCK_BOUNDARY_DIGEST = "39e8b3d36583fd8c6fbcdec6770bb120ae1932211e5724ebfcc9862481ab52b1"
+_CLOCK_BOUNDARY_DIGEST = "d346a7f987aa270bc12daafc06a8da0819b155d46d5fea94392eeef1bc18b4ac"
 
 
 def _name_has_clock_marker(name: str) -> bool:
