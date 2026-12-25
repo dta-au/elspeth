@@ -26,6 +26,7 @@ from elspeth.web.composer.tool_dictionary.records import (
     evaluate_inventory,
 )
 from elspeth.web.composer.tool_dictionary.yaml_contracts import (
+    WITNESS_ROOT,
     CaseInputs,
     ClaimOwner,
     EntryDocument,
@@ -149,6 +150,21 @@ def test_an_approved_run_that_contradicts_a_claim_is_an_error(live: RegistrarSna
     case, variant, change = _ALTERATIONS[name]
     with pytest.raises(ValueError, match=rf"contradicts [a-z_.]+: get_expression_grammar/{case}/{variant}: "):
         _assess(live, altered(runs, case, variant, change))
+
+
+def test_a_tool_that_loses_its_cache_contradicts_the_claim_that_names_the_cache(
+    live: RegistrarSnapshot, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    approved = (_REPO / WITNESS_ROOT / _TOOL.value / "repeat.json").read_bytes()
+    repeats = tuple(run for run in decode_runs(approved, _TOOL, "repeat") if run.ref.variant_id.startswith("web."))
+    entry = _entry(repeats, {"repeated_read": ("repeat",)})
+    _assess(live, repeats, entry)
+    for variant in ("web.none", "web.openai_strict"):
+        repeats = altered(repeats, "repeat", variant, lambda step: _reloaded(step, cache_hit=False), call=1)
+    # The declaration and the runs agree with each other here. Only the claim still names the cache.
+    monkeypatch.setattr(facts, "is_cacheable_discovery_tool", lambda name: False)
+    with pytest.raises(ValueError, match=r"contradicts .*the claim promises \('cache', 'no-credit'\)"):
+        _assess(live, repeats, entry)
 
 
 def test_leaving_a_contradicting_run_out_of_the_claim_does_not_hide_it(live: RegistrarSnapshot, runs: tuple[Run, ...]) -> None:

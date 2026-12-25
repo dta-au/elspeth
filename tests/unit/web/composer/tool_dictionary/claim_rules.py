@@ -478,7 +478,11 @@ def recorded(run: Run, cell: ProofCell, ground: Ground) -> Facet | None:
 
 
 def repeated_read(run: Run, cell: ProofCell, ground: Ground) -> Facet | None:
-    """The same read twice in one turn: which paths answer from the cache, and which credit new information once."""
+    """The same read twice in one turn: the Web answers from the cache, and the planner credits new information once.
+
+    The floor takes the subject from the live declaration, so it would follow a tool that lost its cache. This assertion
+    does not. A tool that answers a second read in another way needs an assertion of its own.
+    """
     if cell.scenario is not Scenario.IDENTITY:
         return None
     reads = [step for step in run.steps if step.succeeded]
@@ -486,6 +490,9 @@ def repeated_read(run: Run, cell: ProofCell, ground: Ground) -> Facet | None:
         return None
     first, second = reads
     cache, credit = cell.subject
+    path = run.surface.member.path
+    promised = ("cache" if path is EntryPath.WEB else "no-cache", "credit" if path is EntryPath.PLANNER else "no-credit")
+    assert cell.subject == promised, f"the claim promises {promised}, the tool declares {cell.subject}"
     assert first.received == second.received
     assert first.actual["members"]["data"] == second.actual["members"]["data"]
     hits = [None if step.receipt("settled") is None else _cache_hit(step) for step in reads]
