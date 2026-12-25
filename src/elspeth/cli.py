@@ -12,7 +12,7 @@ from collections.abc import Callable, Collection, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal, NotRequired, Protocol, TypedDict, cast, get_args
+from typing import TYPE_CHECKING, Any, Literal, NoReturn, NotRequired, Protocol, TypedDict, cast, get_args
 
 import click
 import typer
@@ -2598,22 +2598,10 @@ def validate(
     except (ValueError, contract_errors.OrchestrationInvariantError) as e:
         # Environment variable expansion errors (must be AFTER ValidationError!)
         error_msg = str(e)
-        if "environment variable" in error_msg.lower():
-            # Extract variable name from error message if possible
-            import re
-
-            match = re.search(r"'(\w+)'", error_msg)
-            var_name = match.group(1) if match else "VARIABLE"
-            _format_validation_error(
-                title="Missing Environment Variable",
-                message=error_msg,
-                hint=f'Set the variable: export {var_name}="your-value"\n         Or use optional syntax: ${{{var_name}:-default}}',
-            )
-        else:
-            _format_validation_error(
-                title="Configuration Error",
-                message=error_msg,
-            )
+        _format_validation_error(
+            title="Missing Environment Variable" if "environment variable" in error_msg.lower() else "Configuration Error",
+            message=error_msg,
+        )
         raise typer.Exit(1) from None
 
     # NOTE: _secret_resolutions captured but not used for validation
@@ -3305,6 +3293,7 @@ def purge(
 
     from elspeth.cli_helpers import resolve_audit_passphrase
     from elspeth.cli_purge import report_preview, report_purge, stop_after_disposition
+    from elspeth.contracts.payload_store import IntegrityError as PayloadFolderError
     from elspeth.core.landscape import LandscapeDB
     from elspeth.core.payload_store import FilesystemPayloadStore
     from elspeth.core.retention.purge import PurgeManager
@@ -3360,6 +3349,11 @@ def purge(
                     report_purge(binding.root_id, result)
                     if result.exit_code:
                         raise typer.Exit(result.exit_code)
+    except PayloadFolderError as exc:
+        raise click.ClickException(
+            f"Purge stopped: {exc}. Nothing at that place was removed. Each payload file must be one regular file without "
+            "a second link, in a folder that only the service user can write to. Repair it and run the command again."
+        ) from exc
     except PayloadLedgerError as exc:
         _emit_payload_error(exc, "text")
         raise typer.Exit(1) from exc
@@ -3800,6 +3794,17 @@ def _emit_output_unavailable(error: SinkEffectTargetUnavailableError, run_id: st
         typer.echo(f"Run {run_id}: {error}", err=True)
 
 
+def _refuse_unreadable_output(sink_name: str, plugin_name: str, error: Exception) -> NoReturn:
+    """End a resume whose appending output gave no answer; nothing was written and the run stays resumable."""
+    # The class name only: a driver's text can hold addresses or values.
+    typer.echo(
+        f"Error: Cannot resume with sink '{sink_name}' (plugin: {plugin_name}). "
+        f"Its existing output cannot be read ({type(error).__name__}). Restore access and resume the run.",
+        err=True,
+    )
+    raise typer.Exit(1) from None
+
+
 def _emit_write_lock_held(error: WriteLockHeldError, output_format: str) -> None:
     """Present registration candidates to the authorized local CLI operator.
 
@@ -4182,6 +4187,8 @@ def resume(
         binding = ready_binding(db, settings_config.payload_store)
         payload_store = FilesystemPayloadStore.open_existing(binding)
 
+        from sqlalchemy.exc import SQLAlchemyError
+
         # Validate an existing output target only where the sink will keep
         # its content: a sink the user configured to append. A write-mode
         # sink rebuilds its output from the run's effect chain and never
@@ -4204,12 +4211,17 @@ def resume(
                         effect_mode=execution_sink_modes[sink_name],
                         graph=execution_graph,
                     )
+                except OSError as e:
+                    _refuse_unreadable_output(sink_name, sink.name, e)
                 except (contract_errors.AuditIntegrityError, contract_errors.PluginContractViolation, NotImplementedError, ValueError) as e:
                     typer.echo(f"Error: Cannot resume with sink '{sink_name}' (plugin: {sink.name}). {e}", err=True)
                     raise typer.Exit(1) from None
 
             elif execution_sink_modes[sink_name] == "append":
-                validation = sink.validate_output_target()
+                try:
+                    validation = sink.validate_output_target()
+                except (OSError, SQLAlchemyError) as e:
+                    _refuse_unreadable_output(sink_name, sink.name, e)
             else:
                 resume_sinks[sink_name] = sink
                 continue

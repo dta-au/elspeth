@@ -95,9 +95,11 @@ def _database(tmp_path: Path, disturbance: str) -> _Target:
         if disturbance == "folder-gone":
             with _moved(folder):
                 yield
-        elif disturbance == "folder-empty":
+        elif disturbance in ("folder-empty", "no-database"):
             with _moved(folder):
                 folder.mkdir()
+                if disturbance == "no-database":
+                    path.write_bytes(b"no database " * 100)
                 yield
                 (folder / "target.db").unlink(missing_ok=True)
                 folder.rmdir()
@@ -364,7 +366,7 @@ _BUILD: dict[str, Callable[[Path, str], _Target]] = {
 }
 
 _NOT_ASKED = [
-    *(("database", how) for how in ("folder-gone", "folder-empty", "no-permission", "locked")),
+    *(("database", how) for how in ("folder-gone", "folder-empty", "no-database", "no-permission", "locked")),
     *((name, how) for name in ("csv", "json", "text", "document") for how in ("no-permission", "folder-gone")),
     *(("aws_s3", how) for how in _S3_ERRORS),
     *(("azure_blob", how) for how in _AZURE_ERRORS),
@@ -534,6 +536,28 @@ def test_the_error_names_the_output_and_never_the_providers_text(
         "No row was written by this check. Restore access and resume the run. "
         "A resume right after this can wait, without a message, up to about five minutes for the ended command's lease."
     )
+
+
+@pytest.mark.parametrize(
+    ("how", "told"),
+    [
+        ("folder-gone", "could not be reached to check what it already holds (OperationalError)"),
+        ("locked", "could not be reached to check what it already holds (OperationalError)"),
+        ("folder-empty", "did not say what it already holds: it answered that it has no such table (NoSuchTableError)"),
+        ("no-database", "did not say what it already holds: it answered the check with an error (DatabaseError)"),
+    ],
+)
+def test_a_database_that_answers_the_check_with_an_error_was_reached(
+    setup: RecorderSetup, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, how: str, told: str
+) -> None:
+    monkeypatch.setenv("ELSPETH_ALLOW_RAW_SECRETS", "true")
+    target = _database(tmp_path, how)
+    request = _request(setup, target.open_sink().name, target.row)
+    with pytest.raises(SinkEffectInjectedFault):
+        _execute(setup, target, request, fault=SinkEffectExecutionSeam.AFTER_EFFECT_BEFORE_RETURN)
+    with target.disturb(), pytest.raises(SinkEffectTargetUnavailableError) as error:
+        _execute(setup, target, request)
+    assert str(error.value).startswith(f"The output (database) {told}. No row was written by this check. ")
 
 
 # --- audit export bundle ----------------------------------------------------

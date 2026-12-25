@@ -1,10 +1,15 @@
 """Contracts for the user-facing Composer tool reference."""
 
+import itertools
 import re
 from pathlib import Path
 from typing import Any
 
+import pytest
+
+from elspeth.contracts.composer_llm_audit import ToolContractDialect
 from elspeth.web.composer.intercepted_tools import INTERCEPTED_TOOLS
+from elspeth.web.composer.pipeline_planner import planner_terminal_tool_definition
 from elspeth.web.composer.tools._dispatch import get_tool_definitions
 from elspeth.web.composer.tools._registry import _DECLARATIONS_BY_NAME
 
@@ -37,6 +42,50 @@ def test_reference_has_one_heading_for_each_tool() -> None:
     documented = re.findall(r"^### `([a-z_]+)`$", _reference(), flags=re.MULTILINE)
 
     assert sorted(documented) == sorted({*_DECLARATIONS_BY_NAME, *INTERCEPTED_TOOLS})
+
+
+def _live_schemas() -> dict[str, dict[str, Any]]:
+    declared = {definition["name"]: definition["parameters"] for definition in get_tool_definitions()}
+    intercepted = {name: tool.model.model_json_schema() for name, tool in INTERCEPTED_TOOLS.items()}
+    terminal = planner_terminal_tool_definition(dialect=ToolContractDialect.NONE)["function"]
+    return {**intercepted, terminal["name"]: terminal["parameters"], **declared}
+
+
+def _documented_parameters(section: str) -> dict[str, str]:
+    """Parameter name to its "Required" cell, from the tool's parameter table."""
+    lines = section.splitlines()
+    if "| Parameter | Type | Required | Description |" not in lines:
+        return {}
+    start = lines.index("| Parameter | Type | Required | Description |") + 2
+    rows = itertools.takewhile(lambda line: line.startswith("|"), lines[start:])
+    cells = [[cell.strip() for cell in row.split("|")] for row in rows]
+    return {cell[1].strip("`"): cell[3] for cell in cells}
+
+
+@pytest.mark.parametrize(("tool", "schema"), sorted(_live_schemas().items()))
+def test_reference_lists_the_parameters_of_the_live_schema(tool: str, schema: dict[str, Any]) -> None:
+    section = _reference().split(f"\n### `{tool}`\n", maxsplit=1)[1].split("\n---\n", maxsplit=1)[0]
+    documented = _documented_parameters(section)
+
+    assert set(documented) == set(schema.get("properties", {}))
+    assert {name for name, required in documented.items() if required == "**Yes**"} == set(schema.get("required", []))
+    assert ("**Parameters:** None" in section) == (not documented)
+
+
+def test_set_pipeline_reference_lists_the_fields_of_each_component() -> None:
+    properties = _tool_schema("set_pipeline")["properties"]
+    section = _reference().split("\n### `set_pipeline`\n", maxsplit=1)[1].split("\n---\n", maxsplit=1)[0]
+    schemas = {
+        "source": properties["source"],
+        "sources": properties["sources"]["additionalProperties"],
+        **{name: properties[name]["items"] for name in ("nodes", "edges", "outputs")},
+    }
+
+    for name, schema in schemas.items():
+        fields = re.findall(r"\{([a-z_?, ]+)\}", _table_row(section, name))
+        assert len(fields) == 1, name
+        documented = [field.strip() for field in fields[0].split(",")]
+        assert {field.rstrip("?") for field in documented} == set(schema["properties"]), name
 
 
 def test_plugin_inventories_direct_readers_to_single_plugin_hints() -> None:

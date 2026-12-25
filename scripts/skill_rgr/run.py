@@ -25,9 +25,6 @@ from dotenv import load_dotenv
 
 _HARNESS_ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(_HARNESS_ROOT))
-# Also make sibling scenario modules importable from each other
-# (e.g. batch1_refactor_insist imports batch1_pressured).
-sys.path.insert(0, str(_HARNESS_ROOT / "scenarios"))
 
 
 def _load_batch1() -> Any:

@@ -18,10 +18,8 @@ from typing import TYPE_CHECKING, Any
 from sqlalchemy import ColumnElement, CompoundSelect, literal, select, union
 
 from elspeth.contracts import Determinism, ReproducibilityGrade
-from elspeth.contracts.coordination import DEFAULT_RUN_LIVENESS_WINDOW_SECONDS, CoordinationToken
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.core.index_use import checked_only
-from elspeth.core.landscape.run_coordination_repository import fenced_leader_transaction
 from elspeth.core.landscape.schema import (
     calls_table,
     node_states_table,
@@ -35,7 +33,6 @@ from elspeth.core.landscape.schema import (
 __all__ = [
     "ReproducibilityGrade",
     "compute_grade",
-    "update_grade_after_purge",
 ]
 
 if TYPE_CHECKING:
@@ -118,9 +115,6 @@ def compute_grade(db: "LandscapeDB", run_id: str) -> ReproducibilityGrade:
         return ReproducibilityGrade.REPLAY_REPRODUCIBLE
     else:
         return ReproducibilityGrade.FULL_REPRODUCIBLE
-
-
-_PURGE_REF_CHUNK_SIZE = 100
 
 
 def _replay_critical_response_selects(
@@ -274,105 +268,3 @@ def _replay_critical_deleted_ref_query(
         operation_input_query,
         operation_output_query,
     )
-
-
-def update_grade_after_purge(
-    db: "LandscapeDB", *, coordination_token: CoordinationToken, deleted_refs: Sequence[str] | None = None
-) -> None:
-    """Degrade reproducibility grade after payload purge.
-
-    After payloads are purged, replay-only runs can no longer be replayed IF
-    replay-critical payloads have been purged. The grade degrades:
-    - REPLAY_REPRODUCIBLE -> ATTRIBUTABLE_ONLY (only if replay-critical payloads purged)
-    - FULL_REPRODUCIBLE -> unchanged (doesn't depend on payloads)
-    - ATTRIBUTABLE_ONLY -> unchanged (already at lowest grade)
-
-    A payload is replay-critical when it belongs to replay-only evidence:
-    call responses, source row payloads, operation inputs/outputs, and token
-    payload refs attached to replay-only determinism.
-
-    When ``deleted_refs`` is omitted, this keeps the legacy fallback check for
-    rows where ``response_ref`` has already been nulled.
-
-    Args:
-        db: LandscapeDB instance
-        coordination_token: Current authority for the run to potentially degrade.
-        deleted_refs: Payload refs confirmed absent by the purge operation,
-            including refs already removed by an earlier attempt.
-    """
-    run_id = coordination_token.run_id
-    with fenced_leader_transaction(
-        db.engine,
-        token=coordination_token,
-        window_seconds=DEFAULT_RUN_LIVENESS_WINDOW_SECONDS,
-        verb="update_grade_after_purge",
-    ) as conn:
-        # Tier 1 validation: verify audit data integrity before mutation
-        query = select(runs_table.c.reproducibility_grade).where(runs_table.c.run_id == run_id)
-        result = conn.execute(query)
-        row = result.fetchone()
-
-        if row is None:
-            raise AuditIntegrityError(f"Cannot update reproducibility grade after purge: run '{run_id}' does not exist")
-
-        current_grade = row[0]
-
-        # Per docs/guides/data-trust-and-error-handling.md §The Three-Tier Trust
-        # Model, bad data in the audit trail crashes immediately.
-        if current_grade is None:
-            raise AuditIntegrityError(f"NULL reproducibility_grade for run {run_id} — audit data corruption")
-
-        try:
-            grade = ReproducibilityGrade(current_grade)
-        except ValueError as exc:
-            raise AuditIntegrityError(
-                f"Invalid reproducibility_grade '{current_grade}' for run {run_id} — "
-                f"expected one of {[g.value for g in ReproducibilityGrade]}"
-            ) from exc
-
-        query_all_determinism = select(nodes_table.c.determinism).where(nodes_table.c.run_id == run_id).distinct()
-        raw_determinism_values = [determinism_row[0] for determinism_row in conn.execute(query_all_determinism).fetchall()]
-        _validate_node_determinism_values(raw_determinism_values, run_id=run_id)
-
-        # Only REPLAY_REPRODUCIBLE can be downgraded (other grades are unaffected)
-        if grade != ReproducibilityGrade.REPLAY_REPRODUCIBLE:
-            return
-
-        # In the real purge path, refs are intentionally retained and the
-        # payload-store blobs are deleted. The deleted_refs argument is the
-        # authoritative evidence of absence, including an idempotent retry
-        # after unlink succeeded but the grade update failed. The response_ref IS NULL
-        # fallback preserves compatibility with older callers/tests that mark
-        # purged call responses by nulling refs.
-
-        purged_critical = None
-        if deleted_refs is None:
-            purged_critical = conn.execute(
-                _replay_critical_response_query(
-                    run_id=run_id,
-                    non_reproducible_values=_REPLAY_ONLY_DETERMINISM,
-                    response_ref_condition=calls_table.c.response_ref.is_(None),
-                ).limit(1)
-            ).fetchone()
-        else:
-            unique_deleted_refs = tuple(dict.fromkeys(deleted_refs))
-            for offset in range(0, len(unique_deleted_refs), _PURGE_REF_CHUNK_SIZE):
-                chunk = unique_deleted_refs[offset : offset + _PURGE_REF_CHUNK_SIZE]
-                purged_critical = conn.execute(
-                    _replay_critical_deleted_ref_query(
-                        run_id=run_id,
-                        non_reproducible_values=_REPLAY_ONLY_DETERMINISM,
-                        deleted_refs=chunk,
-                    ).limit(1)
-                ).fetchone()
-                if purged_critical is not None:
-                    break
-
-        if purged_critical is not None:
-            # Atomic conditional update (same compare-and-swap pattern)
-            conn.execute(
-                runs_table.update()
-                .where(runs_table.c.run_id == run_id)
-                .where(runs_table.c.reproducibility_grade == ReproducibilityGrade.REPLAY_REPRODUCIBLE)
-                .values(reproducibility_grade=ReproducibilityGrade.ATTRIBUTABLE_ONLY)
-            )

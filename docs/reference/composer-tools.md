@@ -75,6 +75,14 @@ and is answered with
 
 ### `get_pipeline_state`
 
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `component` | string | No | `"source"`, a node ID or an output name; omit it for the whole graph. `"set_pipeline_arguments"` returns the authoring document |
+| `field_path` | string | No | JSON pointer to one exact value, at most 512 characters |
+| `offset_chars` | integer | No | Start of the page; default 0 |
+| `expected_sha256` | string | With an offset above 0 | `sha256` of the previous page |
+| `since_start` | boolean | No | Changes since the start of this turn; default `false` |
+
 Read the current graph, or set `since_start=true` to receive net field changes
 from the graph at the start of this turn. Changes use component identities as
 keys and report component ordering separately. `since_start` cannot be combined
@@ -177,6 +185,7 @@ List available LLM model identifiers for use in LLM transform nodes.
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
 | `provider` | string | No | Optional provider prefix filter (e.g. `"openrouter/"`, `"azure/"`) |
+| `limit` | integer | No | Most models to return, at least 1; default 50 |
 
 **Returns:** Array of model identifiers.
 
@@ -318,8 +327,10 @@ Set or replace the pipeline source.
 | `on_success` | string | **Yes** | Connection name for downstream nodes (e.g. `"source_out"`) |
 | `options` | object | **Yes** | Plugin-specific configuration (check schema first) |
 | `on_validation_failure` | string | For new sources | Explicit `"discard"` or an eligible named route. Omission preserves the same existing source's choice; null/empty is invalid. |
+| `source_name` | string | No | Name of the source to set; default `"source"` |
+| `description` | string | No | One short sentence about the step, shown to reviewers; it does not affect validation or execution |
 
-**Behaviour:** Replaces the current source entirely. A pipeline must have exactly one source.
+**Behaviour:** Replaces the source of that name entirely; other named sources stay. A pipeline must have at least one source.
 
 **Connection model:** The `on_success` value becomes the connection name that downstream nodes reference in their `input` field. Choose a descriptive name like `"raw_data"` or `"source_out"`.
 
@@ -347,9 +358,13 @@ row unions, queues, or collectors.
 | `policy` | string | No | Coalesce policy: `"require_all"`, `"quorum"`, `"best_effort"`, `"first"` |
 | `merge` | string | No | Coalesce merge strategy: `"union"`, `"nested"`, `"select"` |
 | `timeout_seconds` | number | No | Optional finite positive structural-barrier timeout for `coalesce` or `row_union`; this is a top-level node field, not `trigger.timeout_seconds`. |
+| `trigger` | object | No | Early batch trigger: `count`, `timeout_seconds`, `condition` (aggregations only). Omit it to flush at the end of the source only. |
+| `output_mode` | string | No | `"transform"` (default) or `"passthrough"` (aggregations only) |
+| `expected_output_count` | integer | No | Expected number of output rows with `output_mode` `"transform"` (aggregations only) |
 | `scope_name` | string | No | Scope identifier for the EXPAND group this collector closes (collectors only) |
 | `scope_opener` | string | No | Node id of the multi-row transform that opens the collector's EXPAND group (collectors only) |
 | `scope_policy` | string | No | Group arrival policy, `"require_all"` or `"best_effort"` (collectors only) — **required for collectors**, there is no default |
+| `description` | string | No | One short sentence about the step, shown to reviewers; it does not affect validation or execution |
 
 **Behaviour:** If a node with the given `id` already exists, it is replaced. The `id` must be unique across all node types.
 
@@ -446,6 +461,7 @@ Add or replace a pipeline output (sink).
 | `plugin` | string | **Yes** | Sink plugin name (e.g. `"csv"`, `"json"`, `"database"`) |
 | `options` | object | **Yes** | Plugin-specific configuration (check schema first) |
 | `on_write_failure` | string | For new sinks | Explicit `"discard"` or an eligible named route. Omission preserves the same existing sink's choice; null/empty is invalid. |
+| `description` | string | No | One short sentence about the step, shown to reviewers; it does not affect validation or execution |
 
 **Behaviour:** If a sink with the given name exists, it is replaced. A pipeline must have at least one sink.
 
@@ -482,6 +498,7 @@ Apply a shallow merge-patch to the current source options.
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
 | `patch` | object | **Yes** | Keys in the patch overwrite existing keys. Keys set to `null` are deleted. Missing keys are unchanged. |
+| `source_name` | string | No | Name of the source to patch; default `"source"` |
 
 **When to use:** To modify specific source options without replacing the entire source. More surgical than `set_source`.
 
@@ -517,10 +534,11 @@ Atomically replace the entire pipeline in one call.
 
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
-| `source` | object | **Yes** | `{plugin, options, on_success, on_validation_failure}`; full replacement requires an explicit nonempty failure choice. |
-| `nodes` | array | **Yes** | Array of `transform`, `gate`, `aggregation`, `coalesce`, `row_union`, `queue`, or `collector` node specs: `[{id, input, plugin?, node_type, options?, on_success?, on_error?, condition?, routes?, fork_to?, branches?, policy?, merge?, timeout_seconds?, scope_name?, scope_opener?, scope_policy?}]` |
-| `edges` | array | **Yes** | Array of edge specs: `[{id, from_node, to_node, edge_type}]` |
-| `outputs` | array | **Yes** | Array of output specs with required explicit `on_write_failure`: `[{name, plugin, options, on_write_failure}]`. |
+| `source` | object | One of `source`, `sources` | `{plugin, on_success, on_validation_failure, options?, description?, blob_id?, inline_blob?}`; full replacement requires an explicit nonempty failure choice. |
+| `sources` | object | One of `source`, `sources` | Named sources, `{name: {plugin, on_success, on_validation_failure, options?, description?}}`, for a pipeline with more than one source. `blob_id` and `inline_blob` are not accepted here. |
+| `nodes` | array | **Yes** | Array of `transform`, `gate`, `aggregation`, `coalesce`, `row_union`, `queue`, or `collector` node specs: `[{id, input, plugin?, node_type, options?, on_success?, on_error?, condition?, routes?, fork_to?, branches?, policy?, merge?, timeout_seconds?, trigger?, output_mode?, expected_output_count?, scope_name?, scope_opener?, scope_policy?, description?}]` |
+| `edges` | array | **Yes** | Array of edge specs: `[{id, from_node, to_node, edge_type, label?}]` |
+| `outputs` | array | **Yes** | Array of output specs with required explicit `on_write_failure`: `[{sink_name, plugin, on_write_failure, options?, description?}]`. |
 | `metadata` | object | No | `{name?, description?}` |
 
 **When to use:** When the user describes a complete pipeline and you can construct the whole thing at once. More efficient than sequential `set_source` + `upsert_node` + `upsert_edge` + `set_output` calls. Also useful for major restructuring where most components change.
@@ -533,7 +551,9 @@ Generated `csv` and `json` outputs must include `options.collision_policy`; the 
 
 Remove the source from the pipeline composition state.
 
-**Parameters:** None
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `source_name` | string | No | Name of the source to remove; default `"source"` |
 
 **When to use:** When the user wants to start over with a different data source, or when replacing a blob-based source with a file-path source.
 
@@ -582,7 +602,9 @@ These tools work with files uploaded through the web UI.
 
 List uploaded/created files (blobs) in this session with metadata.
 
-**Parameters:** None
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `offset` | integer | No | Number of newer files to skip; default 0 |
 
 **Returns:** Array of blob records with ID, filename, MIME type, size, and creation time. At most the 50 newest files are listed. When the session holds more, the result carries a `post_call_hints` entry that starts `Incomplete list:` and gives the number of older files not listed. An unlisted file still works by its ID.
 
@@ -592,7 +614,9 @@ List uploaded/created files (blobs) in this session with metadata.
 
 List ready blobs using the inline-content authoring visibility shape.
 
-**Parameters:** None
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `offset` | integer | No | Number of newer files to skip; default 0 |
 
 **Returns:** `{blobs: [...]}` descriptors with `blob_id`, `mime_type`, `size_bytes`, `content_hash`, and `filename`. Content bytes, previews, storage paths, and source descriptions are not returned. At most the 50 newest ready files are listed. When the session holds more, the result carries a `post_call_hints` entry that starts `Incomplete list:` and gives the number of older ready files not listed. An unlisted file still works by its ID.
 
@@ -646,6 +670,7 @@ Wire a blob as the pipeline source. Resolves the blob's storage path internally 
 | `plugin` | string | No | Source plugin override. Inferred from MIME type if omitted. |
 | `on_success` | string | **Yes** | Connection name for downstream nodes |
 | `on_validation_failure` | string | For new sources | Explicit `"discard"` or an eligible named route. Omission preserves the same existing source's choice; null/empty is invalid. |
+| `source_name` | string | No | Name of the source to bind; default `"source"` |
 | `options` | object | No | Plugin options. When rebinding an existing source of the same plugin, omission keeps its configured options and the result names them; supplied options replace all of them. When the new file differs, the kept options are checked against its first 8 KiB: settings that do not fit refuse the call with `source_options_file_mismatch`, which names them and changes nothing. When that part of the file does not show whether they fit, the options stay and a note says they were not checked. When the change needs approval, the proposal's summary carries the note. This is always so for a headerless file (`columns`). The result also says when a column promise given for the earlier file was dropped. The file binding, its reviews and values derived from the earlier file always follow the new file. `set_source_from_blobs` keeps and replaces options in the same way; it reads no file content, so it checks none. |
 
 **When to use:** When the user has uploaded a file through the web UI and wants to use it as the pipeline input. Prefer this over `set_source` for uploaded files — it handles path resolution and plugin inference.

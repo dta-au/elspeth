@@ -808,8 +808,9 @@ the authoritative preconditions and registers the follower only when all hold:
    `elspeth resume`);
 2. the joiner's resolved settings hash equals `runs.config_hash` (else
    refused);
-3. the leader seat is **live** (else "no live leader — take the seat with
-   `elspeth resume`, or finalize the run with `elspeth abandon`"). A follower
+3. the leader seat is **live** (else "no live leader"; the dry run
+   `elspeth resume <run-id>` says who continues the run and how to take it
+   over: a running Web run is continued by its service). A follower
    must never be the first process on an abandoned run — barrier and ingest
    state need a leader. **Join and takeover are disjoint verbs.**
 

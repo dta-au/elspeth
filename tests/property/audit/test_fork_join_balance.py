@@ -104,6 +104,7 @@ def counter_reconciliation_pairs(uninterrupted: RunResult, resumed: RunResult) -
         ("rows_expanded", uninterrupted.rows_expanded, resumed.rows_expanded),
         ("rows_buffered", uninterrupted.rows_buffered, resumed.rows_buffered),
         ("rows_diverted", uninterrupted.rows_diverted, resumed.rows_diverted),
+        ("rows_sent_to_fallback", uninterrupted.rows_sent_to_fallback, resumed.rows_sent_to_fallback),
     )
     covered = {name for name, _, _ in pairs}
     expected = {field.name for field in dataclass_fields(RunResult)} - {"run_id", "status", "routed_destinations"}

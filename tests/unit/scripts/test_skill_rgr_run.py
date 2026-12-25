@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 import sys
@@ -36,6 +37,22 @@ def test_closed_scenario_registry_loads_every_supported_scenario(name: str, expe
 def test_closed_scenario_registry_rejects_unknown_before_import() -> None:
     with pytest.raises(ValueError, match="Unknown scenario"):
         run._load_scenario("unknown")
+
+
+def test_scenarios_take_no_top_level_module_name() -> None:
+    """A scenario file must not hide a module of the same name elsewhere, such as the battery's ``calibration``."""
+    names = [name for name, _ in _SCENARIOS]
+    probe = (
+        "import importlib.util, json, sys\n"
+        "from scripts.skill_rgr import run\n"
+        f"names = {names!r}\n"
+        "loaded = [run._load_scenario(name).name for name in names]\n"
+        "taken = [name for name in names if name in sys.modules or importlib.util.find_spec(name)]\n"
+        "print(json.dumps([len(loaded), taken]))\n"
+    )
+    result = subprocess.run([sys.executable, "-c", probe], cwd=REPO_ROOT, text=True, capture_output=True, check=True)
+
+    assert json.loads(result.stdout) == [len(names), []]
 
 
 def test_help_does_not_import_harness_before_argument_parsing(tmp_path: Path) -> None:

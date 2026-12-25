@@ -198,8 +198,8 @@ _AUTHORITY_SCOPE_PREFIXES = (
 # transaction callbacks that consume that readback.
 # Scheduler discovery and rotation preparation use their own decision clocks.
 # SinkEffectLifecycle.reopen_plan opens one fenced_leader_transaction, +1 identity.
-# RunCoordinationRepository.leader_gone reads its own decision time under the seat lock:
-# 173c8f24… → the value below. Re-derived by RUNNING the gate.
+# RunCoordinationRepository.leader_gone reads its own decision time under the seat lock.
+# Re-derived by RUNNING the gate.
 _CLOCK_BOUNDARY_DIGEST = "39e8b3d36583fd8c6fbcdec6770bb120ae1932211e5724ebfcc9862481ab52b1"
 
 
@@ -324,7 +324,6 @@ _REVIEWED_CLOCK_BOUNDARY_IDENTITIES = frozenset(
         ("src/elspeth/core/landscape/execution_repository.py", "ExecutionRepository.complete_aggregation_result"),
         ("src/elspeth/core/landscape/execution_repository.py", "ExecutionRepository.complete_coalesce_failure"),
         ("src/elspeth/core/landscape/execution_repository.py", "ExecutionRepository.complete_collector_failure"),
-        ("src/elspeth/core/landscape/reproducibility.py", "update_grade_after_purge"),
         ("src/elspeth/core/landscape/run_coordination_repository.py", "RunCoordinationRepository._acquire_terminal_leadership_on"),
         ("src/elspeth/core/landscape/run_coordination_repository.py", "RunCoordinationRepository._acquire_run_leadership_on"),
         ("src/elspeth/core/landscape/run_coordination_repository.py", "RunCoordinationRepository._finalize_follower_admission_on"),

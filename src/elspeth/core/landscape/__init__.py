@@ -68,7 +68,6 @@ from elspeth.core.landscape.lineage_text import LineageTextFormatter
 from elspeth.core.landscape.query_repository import QueryRepository
 from elspeth.core.landscape.reproducibility import (
     compute_grade,
-    update_grade_after_purge,
 )
 from elspeth.core.landscape.run_lifecycle_repository import RunLifecycleRepository
 from elspeth.core.landscape.run_status_projection import AuditRunStatusProjection
@@ -125,5 +124,4 @@ __all__ = [
     "dataclass_to_dict",
     "explain",
     "serialize_datetime",
-    "update_grade_after_purge",
 ]
