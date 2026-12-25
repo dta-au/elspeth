@@ -724,7 +724,7 @@ def _verb_authority_scope(path: str, method: str) -> str:
 # writes its prepared associations and obligations in publication._write_staged_on.
 # The members of a source pin are inserted by pins.store_drafted_pin_on, before the namespace
 # is locked; those of a share pin still by pins._issue.
-_EXPECTED_DML_COUNT = 270
+_EXPECTED_DML_COUNT = 269
 # D8.1 (P4-D8 elspeth-43ddb79074): 6ca139a7… → 504d39e2…. Count 139 and the write set
 # unchanged; twelve construction FINGERPRINTS moved because the constructions
 # themselves were rewritten to fence first / execute once: the eleven
@@ -890,7 +890,9 @@ _EXPECTED_DML_COUNT = 270
 # list that SQLite 3.40 can look up: d919031632e71b8f -> 52fdb3a363ae599e, 46b9ea3c0f87f7bb ->
 # c8d95379679977c6 and b700da82cbb90b0a -> bfbb35bc6a423823. Measured by the gate's scanner
 # against the base tree: three moved, 270 remain, write set unchanged.
-_EXPECTED_DML_INVENTORY_SHA256 = "283ff0cd7815a644d1215bcad44d23dc8dc8dc7ac0ec8b7f465cdabc3572126f"
+# The grade update of the former purge, a4f2c3af5ca85199, is deleted: it had no caller. Measured
+# by the gate's scanner against the base tree: one gone, none new, 269 remain, write set unchanged.
+_EXPECTED_DML_INVENTORY_SHA256 = "4b3429715d79134f3a66f6b9d21afb58939945e582e8f0bcaad37c6cf775f849"
 _EXPECTED_DML_WRITE_SET: frozenset[tuple[str, str]] = frozenset(
     {
         ("aggregation_result_members", "insert"),
@@ -2486,8 +2488,6 @@ def _required_authority(path: str, symbol: str) -> str:
         return "LandscapeJournalAuthority"
     if path.endswith("write_repository.py"):
         return "SynthesisedRunMutationAuthority"
-    if path.endswith("reproducibility.py"):
-        return "ReproducibilityMutationAuthority"
     return "UNCLASSIFIED_LANDSCAPE_DML"
 
 
