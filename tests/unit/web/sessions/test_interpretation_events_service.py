@@ -26,7 +26,7 @@ import hashlib
 from collections.abc import AsyncIterator, Mapping, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock
@@ -2639,6 +2639,43 @@ def _prompt_cards_and_snapshots(service: SessionServiceImpl, session_id: UUID) -
             )
         ).all()
     return [(row.id, row.choice) for row in cards], sorted((row.event_id, row.anchor) for row in snapshots)
+
+
+@pytest.mark.asyncio
+async def test_a_new_review_reads_only_the_newest_replaced_one_of_its_term(service, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Every edit of a step leaves a replaced review with its whole draft; a new one needs the newest of its own term at most."""
+    session_id = uuid4()
+    await _seed_state_with_llm_node(
+        service, session_id=session_id, node=_vague_term_and_prompt_template_node(vague_draft="Innovative and creative")
+    )
+    await _surface_prompt_cards(service, session_id)
+    with service._engine.begin() as conn:
+        card = conn.execute(select(interpretation_events_table)).mappings().one()
+        for age in range(1, 6):
+            replaced_at = card["created_at"] - timedelta(minutes=age)
+            conn.execute(
+                insert(interpretation_events_table).values(
+                    {
+                        **card,
+                        "id": str(UUID(int=age)),
+                        "tool_call_id": f"call_{age}",
+                        "user_term": "another term" if age == 1 else card["user_term"],
+                        "choice": "superseded",
+                        "created_at": replaced_at,
+                        "resolved_at": replaced_at,
+                    }
+                )
+            )
+    real_plan = _SessionPendingInterpretationPlanner.plan
+    seen: list[tuple[UUID, ...]] = []
+
+    def note_what_was_read(command: Any, snapshot: Any, *args: Any, **kwargs: Any) -> Any:
+        seen.append(tuple(event.id for event in snapshot.superseded_events))
+        return real_plan(command, snapshot, *args, **kwargs)
+
+    monkeypatch.setattr(_SessionPendingInterpretationPlanner, "plan", staticmethod(note_what_was_read))
+    await _surface_prompt_cards(service, session_id)
+    assert seen == [(UUID(int=2),)]
 
 
 @pytest.mark.asyncio

@@ -1290,7 +1290,7 @@ class SessionPendingInterpretationSnapshot:
     pending_sites: tuple[SessionPendingInterpretationSiteSnapshot, ...]
     review_disabled: bool
     opt_out_marker_exists: bool
-    #: Already-SUPERSEDED user-approved rows for the same site, newest first.
+    #: The newest already-SUPERSEDED user-approved row for the same site and term, if any.
     #: The state-commit sweep (``dead_site_supersession``) can retire this
     #: site's card in the commit that extinguished it, and a delayed surfacer
     #: still owns reconciliation of that historical site: it must return the

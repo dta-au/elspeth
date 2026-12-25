@@ -1426,8 +1426,10 @@ class _RepositoryInterpretationMutations:
                     ),
                 )
             )
-        superseded_rows = connection.execute(
-            select(interpretation_events_table)
+        # Every edit of a step can leave one replaced review here, each with its
+        # whole draft: only the newest one of this term is ever read in full.
+        superseded_terms = connection.execute(
+            select(interpretation_events_table.c.id, interpretation_events_table.c.user_term)
             .where(
                 interpretation_events_table.c.session_id == state._session_id,
                 interpretation_events_table.c.affected_node_id == command.affected_node_id,
@@ -1436,6 +1438,12 @@ class _RepositoryInterpretationMutations:
                 interpretation_events_table.c.interpretation_source == InterpretationSource.USER_APPROVED.value,
             )
             .order_by(interpretation_events_table.c.created_at.desc(), interpretation_events_table.c.id.desc())
+        ).all()
+        superseded_id = next(
+            (row.id for row in superseded_terms if type(row.user_term) is str and row.user_term.strip() == command_term), None
+        )
+        superseded_rows = connection.execute(
+            select(interpretation_events_table).where(interpretation_events_table.c.id == superseded_id)
         ).all()
         review_disabled = bool(
             connection.execute(
