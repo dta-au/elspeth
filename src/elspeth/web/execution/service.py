@@ -54,7 +54,7 @@ from elspeth.contracts.checkpoint import ResumeRefusalCause
 from elspeth.contracts.cli import ProgressEvent
 from elspeth.contracts.coordination import StopCause, StoreUnansweredPolicy
 from elspeth.contracts.database_url import InvalidDatabaseURL
-from elspeth.contracts.enums import CallType, NodeStateStatus, RunStatus, is_llm_authored_creation_modality
+from elspeth.contracts.enums import CallType, NodeStateStatus, NodeType, RunStatus, is_llm_authored_creation_modality
 from elspeth.contracts.errors import (
     AuditIntegrityError,
     GracefulShutdownError,
@@ -1467,7 +1467,11 @@ def _load_most_recent_failed_node_id(landscape_db: LandscapeDB, *, run_id: str) 
     """Read the newest recorded failed node from Landscape.
 
     Only a failure that stands is read: a failed attempt that a later attempt
-    of the same token at the same node replaced did not fail the run.
+    of the same token at the same node replaced did not fail the run. Nor did
+    one on a route the row did not take again: a later claim of the token at an
+    earlier step replaces what the claims before it did behind that step. That
+    holds up to a node that numbers its attempts for itself, where work can
+    start at attempt 0 again.
 
     This read-only audit query lives outside ``ExecutionServiceImpl`` so the
     class's authority-bearing ``execute`` method cannot be confused with a
@@ -1485,12 +1489,34 @@ def _load_most_recent_failed_node_id(landscape_db: LandscapeDB, *, run_id: str) 
         )
         .exists()
     )
+    between = node_states_table.alias("between")
+    between_node = nodes_table.alias("between_node")
+    taken_up_again_before = (
+        select(later_attempt.c.state_id)
+        .where(
+            later_attempt.c.token_id == node_states_table.c.token_id,
+            later_attempt.c.claim_first_attempt > node_states_table.c.claim_first_attempt,
+            later_attempt.c.step_index <= node_states_table.c.step_index,
+            ~select(between.c.state_id)
+            .join(between_node, and_(between_node.c.node_id == between.c.node_id, between_node.c.run_id == between.c.run_id))
+            .where(
+                between.c.token_id == node_states_table.c.token_id,
+                between.c.step_index.between(later_attempt.c.step_index, node_states_table.c.step_index),
+                between_node.c.node_type.not_in((NodeType.TRANSFORM.value, NodeType.GATE.value)),
+            )
+            .correlate(node_states_table, later_attempt)
+            .exists(),
+        )
+        .correlate(node_states_table)
+        .exists()
+    )
     stmt = (
         select(node_states_table.c.node_id)
         .where(
             node_states_table.c.run_id == run_id,
             node_states_table.c.status == NodeStateStatus.FAILED,
             ~replaced,
+            ~taken_up_again_before,
         )
         .order_by(
             # ``completed_at`` newest-first is the temporal signal; the
