@@ -69,6 +69,19 @@ def test_to_dict_roundtrip_through_canonical_json_is_deterministic() -> None:
     canonical_json(d1)
 
 
+def test_to_dict_records_every_public_field_in_field_order() -> None:
+    private = {"private_authoring", "sent_field_count", "private_failure", "admission"}
+    names = [field.name for field in dataclasses.fields(ComposerToolInvocation)]
+    call = _make_invocation(
+        authority_arguments_canonical="{}",
+        authority_arguments_hash=stable_hash({}),
+        staged_proposal_id="00000000-0000-0000-0000-000000000007",
+    )
+
+    assert private < set(names)
+    assert list(call.to_dict()) == [name for name in names if name not in private]
+
+
 def test_cache_hit_defaults_false() -> None:
     inv = _make_invocation()
     assert inv.cache_hit is False

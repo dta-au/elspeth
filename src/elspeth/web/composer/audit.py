@@ -568,7 +568,7 @@ _LLM_CALL_PUBLIC_AUDIT_FIELDS: Final[tuple[str, ...]] = (
 
 
 def _public_llm_call_audit_payload(call: ComposerLLMCall) -> dict[str, Any]:
-    raw = call.to_dict()
+    raw = dict(call.to_dict().items())
     return {field: raw[field] for field in _LLM_CALL_PUBLIC_AUDIT_FIELDS}
 
 

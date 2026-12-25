@@ -121,6 +121,9 @@ NON_TERMINAL_PROGRESS_PHASES: frozenset[ComposerProgressPhase] = frozenset(
 )
 
 
+type ConvergenceBudget = Literal["composition", "discovery", "timeout"]
+"""The budget a compose turn ran out of."""
+
 # Stable machine-readable reason codes for composer progress events.
 #
 # Public taxonomy distinct from ComposerConvergenceError.budget_exhausted —

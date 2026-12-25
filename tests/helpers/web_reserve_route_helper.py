@@ -89,10 +89,10 @@ def code_for(tree, owners):
 
 
 GRAMMARS = {
-    "_handle_convergence_error": "9e12f23964ad54ac563864d41e85be57c01af20dd130bcce3e1464f73e15a07d",
-    "_handle_plugin_crash": "40972d10e55958ef46a399227acce4b7051a2ada2d002ca9c470c64092e920c4",
-    "_handle_runtime_preflight_failure": "05d407fe6c105ba54eaafe2fa12dc501ccfc8215746902d3180c4a9c6653c79d",
-    "_run_composer_turn": "f6cd1bba1285bba6088ef9ff4ef7a5890ed4bd52c135f754005651e9f13f12a6",
+    "_handle_convergence_error": "089af65c3f0a804dfe6b6a1b1be2c343210c5d6adcc294b6819a39fb3ed3cc7a",
+    "_handle_plugin_crash": "e13c7a5de21fca16b7da29fcc2494640a237743894fd2bdb945fe6f53831f081",
+    "_handle_runtime_preflight_failure": "083b4c3a1f2fc1cbbd5a82bd1401613e30ccb1f18fea2013d53dd09b39d4b900",
+    "_run_composer_turn": "9425c5a269836e2af72e5dc67cf3db3307a4cac2932b9332d33c8c033f937b25",
 }
 IMPORT_GRAMMARS = {
     "src/elspeth/web/sessions/routes/_helpers.py|elspeth.web.required_work": "24c410aedf7d87072b30e0483a70191b9729d6d67166d1ef15b55ff0013b5199",
