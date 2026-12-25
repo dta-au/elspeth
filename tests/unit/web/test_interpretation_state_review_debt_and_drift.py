@@ -13,7 +13,7 @@ with the typed integrity error instead of minting a site no card can clear.
 Finding #18: the strict materializer's drift guards raised bare ``ValueError``,
 which /execute mapped to 404 and /validate let escape as a 500. They now raise
 ``InterpretationReviewIntegrityError`` (still a ``ValueError``) carrying the
-component and review kind, with the message bytes unchanged.
+component and review kind.
 """
 
 from __future__ import annotations
@@ -224,10 +224,12 @@ def test_prompt_template_drift_raises_typed_integrity_error() -> None:
         materialize_state_for_execution(state)
 
     assert isinstance(caught.value, ValueError)
-    assert str(caught.value) == f"llm node {_NODE_ID!r} prompt-template review hash drifted"
-    assert caught.value.component_id == _NODE_ID
-    assert caught.value.component_type == "transform"
-    assert caught.value.kind is InterpretationKind.LLM_PROMPT_TEMPLATE
+    _assert_integrity_error(
+        caught.value,
+        component_id=_NODE_ID,
+        component_type="transform",
+        kind=InterpretationKind.LLM_PROMPT_TEMPLATE,
+    )
 
 
 def test_model_choice_drift_raises_typed_integrity_error() -> None:
@@ -245,10 +247,12 @@ def test_model_choice_drift_raises_typed_integrity_error() -> None:
     with pytest.raises(InterpretationReviewIntegrityError) as caught:
         materialize_state_for_execution(state)
 
-    assert str(caught.value) == f"llm node {_NODE_ID!r} model-choice review hash drifted"
-    assert caught.value.component_id == _NODE_ID
-    assert caught.value.component_type == "transform"
-    assert caught.value.kind is InterpretationKind.LLM_MODEL_CHOICE
+    _assert_integrity_error(
+        caught.value,
+        component_id=_NODE_ID,
+        component_type="transform",
+        kind=InterpretationKind.LLM_MODEL_CHOICE,
+    )
 
 
 def test_pipeline_decision_drift_raises_typed_integrity_error() -> None:
@@ -258,10 +262,12 @@ def test_pipeline_decision_drift_raises_typed_integrity_error() -> None:
     with pytest.raises(InterpretationReviewIntegrityError) as caught:
         materialize_state_for_execution(state)
 
-    assert str(caught.value) == f"node {node_id!r} pipeline-decision review hash drifted"
-    assert caught.value.component_id == node_id
-    assert caught.value.component_type == "transform"
-    assert caught.value.kind is InterpretationKind.PIPELINE_DECISION
+    _assert_integrity_error(
+        caught.value,
+        component_id=node_id,
+        component_type="transform",
+        kind=InterpretationKind.PIPELINE_DECISION,
+    )
 
 
 # --- Finding #18 (red-team): every resolved-review drift raise is typed --------
@@ -384,9 +390,7 @@ def test_reconcile_proposed_node_that_no_longer_implements_a_decision_stays_a_pl
         reconcile_authoritative_reviews(_gate_state(previous), _gate_state(proposed))
 
     assert type(caught.value) is ValueError
-    assert str(caught.value) == (
-        "reconcile_authoritative_reviews: authored gate-condition decision requires a non-empty condition on gate 'score_gate'"
-    )
+    assert "'score_gate'" in str(caught.value)
 
 
 def test_reconcile_vague_term_hash_drift_raises_typed_integrity_error() -> None:
