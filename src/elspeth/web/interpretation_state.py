@@ -27,7 +27,7 @@ from elspeth.contracts.composer_interpretation import InterpretationKind
 from elspeth.contracts.enums import CreationModality
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.freeze import deep_thaw, freeze_fields
-from elspeth.contracts.hashing import stable_hash
+from elspeth.contracts.hashing import is_lower_sha256_hex, stable_hash
 from elspeth.contracts.plugin_capabilities import ControlRole, PluginCapability
 from elspeth.contracts.trust_boundary import observation_boundary, trust_boundary
 from elspeth.core.prompt_artifact import approved_prompt_artifact_hash
@@ -1543,8 +1543,12 @@ def interpretation_sites(
     model was supplied by lowering an operator-owned profile alias.  Those
     model choices are operator policy, not composer-authored decisions, so
     they do not require a user ``llm_model_choice`` review.
+
+    An approval of other content than the step holds now is unresolved too
+    (:func:`with_unfit_reviews_open`).
     """
 
+    state = open_unfit_reviews(state)
     sites: list[InterpretationReviewSite] = []
     for source_name, source in state.sources.items():
         sites.extend(_pending_source_sites(source, component_id=source_component_id(source_name)))
@@ -2095,17 +2099,16 @@ def _missing_prompt_template_review_sites(node: NodeSpec) -> tuple[Interpretatio
     """Enumerate prompt-template review debt on an LLM node as pending sites.
 
     A node with no ``llm_prompt_template`` requirement, or with a pending one,
-    is a site. A RESOLVED review is not: a stored anchor that no longer
-    matches :func:`prompt_review_anchor_hash_from_options` is drift, refused
-    by the materializer (:func:`_validate_prompt_template_review`).
+    is a site. A RESOLVED review is not. :func:`interpretation_sites` hands
+    over a node whose unfit approvals are open already, and the materializer
+    (:func:`_validate_prompt_template_review`) refuses any that is left.
 
     A present NON-TEXT ``prompt_template`` (an ``inline_content`` blob marker)
     enumerates no site: the card surfacer, event writer and resolver all read
     the option as text, so such a site could never become a card. LLM-authored
     blobs are refused in this field at wire time and at run admission, so a
     marker with no resolved review is user-verbatim content (ADR-034). A marker
-    under a RESOLVED review is drift, refused by the materializer
-    (:func:`_refuse_resolved_review_over_non_text`).
+    under an approval of another text is open like any other unfit approval.
     """
     if node.plugin != "llm":
         return ()
@@ -2440,6 +2443,7 @@ def pipeline_decision_artifact_hash(
     all_nodes: Sequence[NodeSpec],
     *,
     user_term: str,
+    graph: _OutputStreamGraph | None = None,
 ) -> str:
     """Canonical artifact hash for a pipeline-decision review.
 
@@ -2457,11 +2461,14 @@ def pipeline_decision_artifact_hash(
     Adding a new pipeline-decision kind requires a registered helper —
     unknown user_terms raise rather than fall through to a permissive
     default.
+
+    ``graph`` is the stream graph of ``all_nodes``, for a caller that judges
+    many steps of one draft; without it the graph is built here.
     """
 
     normalized = user_term.strip()
     if normalized == PROMPT_SHIELD_USER_TERM:
-        return _prompt_shield_artifact_hash(node, all_nodes)
+        return _prompt_shield_artifact_hash(node, all_nodes, graph=graph)
     if normalized == RAW_HTML_CLEANUP_USER_TERM:
         return _raw_html_cleanup_artifact_hash(node, all_nodes)
     if normalized == WEB_SCRAPE_HTTP_IDENTITY_USER_TERM:
@@ -2563,10 +2570,9 @@ def _web_scrape_http_identity_artifact_hash(node: NodeSpec) -> str:
     return stable_hash(_web_scrape_http_identity_matter(node))
 
 
-def _prompt_shield_matter(node: NodeSpec, all_nodes: Sequence[NodeSpec]) -> _PromptShieldMatter:
+def _prompt_shield_matter(node: NodeSpec, all_nodes: Sequence[NodeSpec], *, graph: _OutputStreamGraph | None = None) -> _PromptShieldMatter:
     """What the prompt-shield review is about; see :func:`_prompt_shield_artifact_hash`."""
-    graph = _output_stream_graph(all_nodes)
-    paths = _prompt_shield_upstream_paths(node.input, graph, frozenset())
+    paths = _prompt_shield_upstream_paths(node.input, _output_stream_graph(all_nodes) if graph is None else graph, frozenset())
     sorted_paths = sorted(paths, key=lambda path: tuple((pid, plugin or "") for pid, plugin in path))
     return {
         "review_kind": "prompt_shield_recommendation",
@@ -2575,7 +2581,7 @@ def _prompt_shield_matter(node: NodeSpec, all_nodes: Sequence[NodeSpec]) -> _Pro
     }
 
 
-def _prompt_shield_artifact_hash(node: NodeSpec, all_nodes: Sequence[NodeSpec]) -> str:
+def _prompt_shield_artifact_hash(node: NodeSpec, all_nodes: Sequence[NodeSpec], *, graph: _OutputStreamGraph | None = None) -> str:
     """Material-scoped hash for the prompt-shield recommendation review.
 
     The review accepts the recommendation that an authorized prompt-injection
@@ -2595,7 +2601,7 @@ def _prompt_shield_artifact_hash(node: NodeSpec, all_nodes: Sequence[NodeSpec]) 
     review intact.
     """
 
-    return stable_hash(_prompt_shield_matter(node, all_nodes))
+    return stable_hash(_prompt_shield_matter(node, all_nodes, graph=graph))
 
 
 DecisionFactName = Literal[
@@ -3820,6 +3826,7 @@ def _node_review_artifact(
     *,
     kind: InterpretationKind,
     user_term: str,
+    graph: _OutputStreamGraph | None = None,
 ) -> str:
     if kind is InterpretationKind.LLM_PROMPT_TEMPLATE:
         anchor_hash = prompt_review_anchor_hash_from_options(node.options)
@@ -3842,7 +3849,7 @@ def _node_review_artifact(
             draft=None,
             context="reconcile_authoritative_reviews",
         )
-        return pipeline_decision_artifact_hash(node, all_nodes, user_term=user_term)
+        return pipeline_decision_artifact_hash(node, all_nodes, user_term=user_term, graph=graph)
     raise ValueError(f"review kind {kind.value!r} does not have a node artifact hash")
 
 
@@ -4106,6 +4113,12 @@ def _decisions_left_out(
     return owed
 
 
+def _profile_supplies_the_model(node: NodeSpec) -> bool:
+    """Whether the operator's profile names the model and the step names none, so no model review is due."""
+    model = node.options["model"] if "model" in node.options else None
+    return node.plugin == "llm" and model is None and _node_str_option(node, "profile") is not None
+
+
 def _reconcile_node_options(
     previous: NodeSpec | None,
     proposed: NodeSpec,
@@ -4138,6 +4151,8 @@ def _reconcile_node_options(
             and node_has_capability(proposed, PluginCapability.LLM)
             and _llm_has_authorized_shield_upstream(proposed, proposed_graph)
         ):
+            continue
+        if kind is InterpretationKind.LLM_MODEL_CHOICE and _profile_supplies_the_model(proposed):
             continue
         previous_requirement = previous_index[identity] if identity in previous_index else None
         if previous is None or previous_requirement is None or previous_requirement["status"] != "resolved":
@@ -4408,6 +4423,138 @@ def _kept_unless_reconciled_differently[SpecT: (NodeSpec, SourceSpec)](spec: Spe
     return replace(spec, options=reconciled)
 
 
+# The approvals that say "this is what the step holds": each stores the hash of what the user was shown.
+_CONTENT_BOUND_NODE_REVIEWS: Final[frozenset[InterpretationKind]] = frozenset(
+    {
+        InterpretationKind.LLM_PROMPT_TEMPLATE,
+        InterpretationKind.LLM_MODEL_CHOICE,
+        InterpretationKind.PIPELINE_DECISION,
+    }
+)
+
+_ReviewIdentity = tuple[str, InterpretationKind, str]
+
+
+def _open_row_for_present_content(
+    node: NodeSpec, row: InterpretationRequirement, kind: InterpretationKind
+) -> InterpretationRequirement | None:
+    """The pending form of ``row`` with what the step holds now, or ``None`` when there is nothing to show."""
+    pending = _pending_authoring_shell(row)
+    if kind is InterpretationKind.LLM_PROMPT_TEMPLATE:
+        draft = prompt_review_draft_from_options(node.options)
+    elif kind is InterpretationKind.LLM_MODEL_CHOICE:
+        draft = _node_str_option(node, "model")
+    elif row["user_term"].strip() in STANDING_PIPELINE_DECISION_USER_TERMS:
+        # The card reads the values from the step. What the LLM wrote was about other values.
+        draft = NO_LLM_TEXT_DRAFT
+    else:
+        return pending
+    if not draft:
+        return None
+    pending["draft"] = draft
+    return pending
+
+
+def _unfit_review_rows(
+    node: NodeSpec, state: CompositionState, *, graph: _OutputStreamGraph | None = None
+) -> dict[_ReviewIdentity, InterpretationRequirement]:
+    """The approvals on ``node`` that are not about what it holds now, each in its open form.
+
+    Only a well-formed approval is judged. A damaged row, and a row whose
+    present content cannot be named, are left to the readers that refuse them.
+    ``graph`` is the stream graph of ``state``, for a caller that judges every step.
+    """
+    if INTERPRETATION_REQUIREMENTS_KEY not in node.options:
+        return {}
+    try:
+        rows = _requirements(node.options) or ()
+    except (KeyError, TypeError, ValueError):
+        return {}
+    unfit: dict[_ReviewIdentity, InterpretationRequirement] = {}
+    for row in rows:
+        kind = InterpretationKind(row["kind"])
+        if kind not in _CONTENT_BOUND_NODE_REVIEWS or not resolved_review_evidence_is_coherent(row, kind):
+            continue
+        if kind is not InterpretationKind.PIPELINE_DECISION and node.plugin != "llm":
+            continue
+        if kind is InterpretationKind.LLM_MODEL_CHOICE and _node_str_option(node, "profile") is not None:
+            continue  # the operator's profile chose the model
+        approved = row[resolved_review_evidence_field(kind)]
+        if not is_lower_sha256_hex(approved):
+            continue
+        try:
+            present = _node_review_artifact(node, state.nodes, kind=kind, user_term=row["user_term"], graph=graph)
+            pending = None if approved == present else _open_row_for_present_content(node, row, kind)
+        except (KeyError, TypeError, ValueError):
+            continue
+        if pending is not None:
+            unfit[_review_identity(row)] = pending
+    return unfit
+
+
+def _with_rows(node: NodeSpec, replacements: Mapping[_ReviewIdentity, InterpretationRequirement]) -> NodeSpec:
+    if not replacements:
+        return node
+    stored = node.options[INTERPRETATION_REQUIREMENTS_KEY]
+    rows = [
+        replacements[identity] if (identity := _review_identity(row)) in replacements else kept
+        for kept, row in zip(stored, _requirements(node.options) or (), strict=True)
+    ]
+    return replace(node, options={**node.options, INTERPRETATION_REQUIREMENTS_KEY: rows})
+
+
+def with_unfit_reviews_open(node: NodeSpec, state: CompositionState) -> NodeSpec:
+    """``node`` of ``state`` as its reviews stand: an approval of other content counts as not given.
+
+    The user approved what the card showed. When the step holds something
+    else, the approval is not about it, so the decision is open again with the
+    present content as its draft. Nothing is approved here and nothing is
+    stored: the answer follows from the draft each time it is read. The same
+    object comes back when every approval fits.
+    """
+    return _with_rows(node, _unfit_review_rows(node, state))
+
+
+_UnfitReviews = dict[str, dict[_ReviewIdentity, InterpretationRequirement]]
+
+
+def _unfit_reviews_by_step(state: CompositionState) -> _UnfitReviews:
+    """:func:`_unfit_review_rows` of every step that has any."""
+    if not any(INTERPRETATION_REQUIREMENTS_KEY in node.options for node in state.nodes):
+        return {}
+    graph = _output_stream_graph(state.nodes)
+    found = {node.id: _unfit_review_rows(node, state, graph=graph) for node in state.nodes}
+    return {node_id: rows for node_id, rows in found.items() if rows}
+
+
+def _with_reviews_open(state: CompositionState, unfit: _UnfitReviews) -> CompositionState:
+    if not unfit:
+        return state
+    return replace(state, nodes=tuple(_with_rows(node, unfit[node.id]) if node.id in unfit else node for node in state.nodes))
+
+
+def open_unfit_reviews(state: CompositionState) -> CompositionState:
+    """``state`` with :func:`with_unfit_reviews_open` applied to every step; the same object when nothing changes."""
+    return _with_reviews_open(state, _unfit_reviews_by_step(state))
+
+
+def _with_earlier_unfit_reviews_open(proposed: CompositionState, earlier: _UnfitReviews) -> CompositionState:
+    """Open in ``proposed`` the approvals that already did not fit before this write, and no others.
+
+    An approval that stops fitting with this write is judged by the
+    reconciliation itself.
+    """
+    if not earlier:
+        return proposed
+    graph = _output_stream_graph(proposed.nodes)
+    still_unfit: _UnfitReviews = {}
+    for node in proposed.nodes:
+        if node.id in earlier:
+            rows = _unfit_review_rows(node, proposed, graph=graph)
+            still_unfit[node.id] = {identity: row for identity, row in rows.items() if identity in earlier[node.id]}
+    return _with_reviews_open(proposed, {node_id: rows for node_id, rows in still_unfit.items() if rows})
+
+
 def reconcile_authoritative_reviews(
     previous: CompositionState,
     proposed: CompositionState,
@@ -4432,12 +4579,19 @@ def reconcile_authoritative_reviews(
     re-hashed, so it is refused with
     :class:`UnregisteredStoredDecisionReviewError` before any component is
     reconciled, never left behind.
+
+    An approval that already did not fit in ``previous`` is an open decision
+    (:func:`open_unfit_reviews`): the write goes through and carries it open.
     """
     refuse_unregistered_stored_decision_reviews(previous)
-    earlier_states = [previous]
+    unfit = _unfit_reviews_by_step(previous)
+    proposed = _with_earlier_unfit_reviews_open(proposed, unfit)
+    opened_previous = _with_reviews_open(previous, unfit)
+    earlier_states = [opened_previous]
     if turn_start is not None and turn_start is not previous:
         refuse_unregistered_stored_decision_reviews(turn_start)
-        earlier_states.append(turn_start)
+        earlier_states.append(open_unfit_reviews(turn_start))
+    previous = opened_previous
     _refuse_unfit_decision_rows(previous, proposed)
     previous_sources = previous.sources
     reconciled_sources: dict[str, SourceSpec] = {}

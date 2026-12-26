@@ -42,6 +42,7 @@ from elspeth.web.interpretation_state import (
     source_name_from_component_id,
     vague_term_wiring_count,
     validate_pipeline_decision_node_semantics,
+    with_unfit_reviews_open,
 )
 
 if TYPE_CHECKING:
@@ -359,6 +360,7 @@ def _backend_surface_args_for_site(
     node = next((candidate for candidate in state.nodes if candidate.id == site.component_id), None)
     if node is None:
         return None
+    node = with_unfit_reviews_open(node, state)
     options = node.options
     # Prompt/model/vague cards share the event writer's LLM-transform
     # discriminator.  Checking only the requirement draft is insufficient:

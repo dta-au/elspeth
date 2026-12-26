@@ -666,6 +666,8 @@ _STATE_MATERIALIZATION_DISPOSITIONS = {
     "src/elspeth/web/sessions/mutation_capabilities.py:_SessionComposerMutations.create_pipeline_composition_proposal.state_from_committed_record": "proposal_internal",
     "src/elspeth/web/sessions/pending_interpretation.py:_SessionPendingInterpretationPlanner.plan.state_from_committed_record": "interpretation_internal",
     "src/elspeth/web/sessions/pending_interpretation.py:_SessionPendingInterpretationValidator.__call__.state_from_record": "interpretation_internal",
+    # The draft a review is judged against; it is compared and dropped, never returned, sent or written.
+    "src/elspeth/web/sessions/pending_interpretation.py:StoredDraft.restored_draft.state_from_committed_record": "interpretation_internal",
     "src/elspeth/web/sessions/pending_interpretation.py:_source_data_contract_demand_from_state_record.state_from_committed_record": "interpretation_internal",
     "src/elspeth/web/sessions/proposal_authority.py:_verify_committed_pipeline_authority.state_from_committed_record": "proposal_internal",
     "src/elspeth/web/sessions/routes/_helpers.py:_open_decision_matters._state_from_record": "authenticated_state_response",
@@ -679,7 +681,6 @@ _STATE_MATERIALIZATION_DISPOSITIONS = {
     "src/elspeth/web/sessions/routes/workflow/library.py:create_library_router.fork_entry.composition_state_from_runtime_yaml": "direct_state_guard",
     # Another user's copy is scanned where it arrives: the fork (fork_entry) and its seed.
     "src/elspeth/web/sessions/routes/workflow/library.py:create_library_router.publish_entry.state_from_committed_record": "consumer_scanned_at_fork",
-    "src/elspeth/web/sessions/service.py:SessionServiceImpl.resolve_interpretation_event._sync.state_from_committed_record": "interpretation_internal",
     "src/elspeth/web/sessions/service.py:SessionServiceImpl.resolve_interpretation_event._sync.state_from_record": "interpretation_internal",
     "src/elspeth/web/sessions/service.py:SessionServiceImpl._settle_pipeline_composition_proposal._sync.state_from_committed_record": "proposal_internal",
     "src/elspeth/web/sessions/service.py:SessionServiceImpl._settle_pipeline_composition_proposal._sync.state_from_record": "proposal_internal",

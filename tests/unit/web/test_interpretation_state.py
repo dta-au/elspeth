@@ -1408,8 +1408,8 @@ def test_resolved_cleanup_paraphrase_remains_bound_to_reviewed_mapping(drift: bo
     state = _state_with_web_scrape_cleanup_node(options)
 
     if drift:
-        with pytest.raises(ValueError, match="pipeline-decision review hash drifted"):
-            materialize_state_for_execution(state)
+        assert [site.kind for site in interpretation_sites(state)] == [InterpretationKind.PIPELINE_DECISION]
+        assert isinstance(materialize_state_for_execution(state), InterpretationReviewPending)
     else:
         assert isinstance(materialize_state_for_execution(state), CompositionState)
 
@@ -1428,11 +1428,10 @@ def test_display_title_does_not_change_approved_pipeline_decision_artifact() -> 
     assert strip_authoring_options(materialized.nodes[0].options) == strip_authoring_options(reviewed.nodes[0].options)
 
 
-def test_resolved_pipeline_decision_hash_drift_fails_closed() -> None:
+def test_resolved_pipeline_decision_about_another_step_shape_blocks_execution() -> None:
     state = _state_with_cleanup_node(_pipeline_decision_options(status="resolved", artifact_hash=stable_hash("old node shape")))
 
-    with pytest.raises(ValueError, match="pipeline-decision review hash drifted"):
-        materialize_state_for_execution(state)
+    assert isinstance(materialize_state_for_execution(state), InterpretationReviewPending)
 
 
 def test_resolved_raw_html_cleanup_decision_rejects_mapping_that_preserves_raw_fields() -> None:
@@ -1510,8 +1509,10 @@ def test_resolved_llm_prompt_template_requires_matching_hash() -> None:
         }
     )
 
-    with pytest.raises(ValueError, match="prompt-template review hash drifted"):
-        materialize_state_for_execution(state)
+    result = materialize_state_for_execution(state)
+
+    assert isinstance(result, InterpretationReviewPending)
+    assert [(site.user_term, site.kind) for site in result.sites] == [("rating prompt", InterpretationKind.LLM_PROMPT_TEMPLATE)]
 
 
 def test_plain_llm_prompt_template_without_review_metadata_blocks_execution() -> None:
@@ -2694,10 +2695,10 @@ def test_resolved_gate_pipeline_decision_round_trips_through_materialization() -
     # so this asserts only that the resolved review clears the execution gate.
     assert not isinstance(materialize_state_for_execution(_gate_state(resolved)), InterpretationReviewPending)
 
-    # Re-cutting the threshold after acceptance must NOT silently execute.
-    drifted = _gate_state(replace(resolved, condition="row.score >= 70"))
-    with pytest.raises(ValueError, match="drifted"):
-        materialize_state_for_execution(drifted)
+    # Re-cutting the threshold after acceptance must NOT silently execute: the decision is open again.
+    drifted = materialize_state_for_execution(_gate_state(replace(resolved, condition="row.score >= 70")))
+    assert isinstance(drifted, InterpretationReviewPending)
+    assert [(site.component_id, site.user_term) for site in drifted.sites] == [("score_gate", GATE_CONDITION_AUTHORED_USER_TERM)]
 
 
 def test_gate_condition_authored_artifact_hash_survives_the_persistence_bridge() -> None:
@@ -3476,15 +3477,14 @@ def _node_template_anchored_multi_query_options(anchor_kind: str) -> dict[str, o
 
 
 @pytest.mark.parametrize("anchor_kind", ["text_hash", "skeleton_hash"])
-def test_multi_query_review_anchored_to_the_node_level_template_is_drift(anchor_kind: str) -> None:
+def test_multi_query_review_anchored_to_the_node_level_template_is_an_open_review(anchor_kind: str) -> None:
     """The node-level template's hash is not a multi-query node's anchor (the surface
     anchor is), so a review carrying it takes the path every other anchor mismatch
-    takes: no review site, and the execution gate refuses it as drift."""
+    takes: it is a review site, and the execution gate waits for it."""
     state = _state_with_llm(_node_template_anchored_multi_query_options(anchor_kind))
 
-    assert interpretation_sites(state) == ()
-    with pytest.raises(ValueError, match="prompt-template review hash drifted"):
-        materialize_state_for_execution(state)
+    assert [site.kind for site in interpretation_sites(state)] == [InterpretationKind.LLM_PROMPT_TEMPLATE]
+    assert isinstance(materialize_state_for_execution(state), InterpretationReviewPending)
 
 
 def test_resolved_surface_anchored_multi_query_review_is_not_a_site() -> None:
@@ -3509,12 +3509,11 @@ def test_resolved_single_prompt_review_with_its_text_hash_anchor_is_not_a_site()
     assert interpretation_sites(_state_with_llm(options)) == ()
 
 
-def test_multi_query_execution_guard_still_reports_a_genuine_drift() -> None:
+def test_multi_query_execution_waits_for_a_review_approved_for_other_content() -> None:
     options = _multi_query_options()
     options[INTERPRETATION_REQUIREMENTS_KEY] = [_resolved_prompt_review("0" * 64, "whatever")]
 
-    with pytest.raises(ValueError, match="prompt-template review hash drifted"):
-        materialize_state_for_execution(_state_with_llm(options))
+    assert isinstance(materialize_state_for_execution(_state_with_llm(options)), InterpretationReviewPending)
 
 
 def _reconcile_multi_query(previous_options: dict[str, object], proposed_options: dict[str, object]) -> dict[str, object]:
@@ -3589,9 +3588,11 @@ def test_reconcile_reopens_a_multi_query_review_when_only_the_node_level_prompt_
     assert reopened["resolved_prompt_template_hash"] is None
 
 
-def test_reconcile_raises_on_a_multi_query_review_anchored_to_the_node_level_text_hash() -> None:
+def test_reconcile_opens_a_multi_query_review_anchored_to_the_node_level_text_hash() -> None:
     """The node-level text hash is not a multi-query node's anchor, so reconcile treats
     a review carrying it exactly like any other mismatched anchor."""
+    from elspeth.web.interpretation_state import prompt_review_draft_from_options
+
     previous = _multi_query_options()
     text_hash_anchor = stable_hash(previous["prompt_template"])
     review = _resolved_prompt_review(text_hash_anchor, str(previous["prompt_template"]))
@@ -3599,13 +3600,16 @@ def test_reconcile_raises_on_a_multi_query_review_anchored_to_the_node_level_tex
     proposed = _multi_query_options()
     proposed[INTERPRETATION_REQUIREMENTS_KEY] = [dict(review)]
 
-    with pytest.raises(ValueError, match="hash drifted"):
-        _reconcile_multi_query(previous, proposed)
+    opened = _prompt_review_of(_reconcile_multi_query(previous, proposed))
+
+    assert opened["status"] == "pending"
+    assert opened["event_id"] is None
+    assert opened["draft"] == prompt_review_draft_from_options(proposed)
 
 
-def test_reconcile_still_raises_on_a_genuinely_drifted_multi_query_review() -> None:
+def test_reconcile_still_raises_on_a_multi_query_review_without_a_hash() -> None:
     previous = _multi_query_options()
-    review = _resolved_prompt_review("0" * 64, "whatever")
+    review = _resolved_prompt_review("no hash", "whatever")
     previous[INTERPRETATION_REQUIREMENTS_KEY] = [review]
     proposed = _multi_query_options()
     proposed[INTERPRETATION_REQUIREMENTS_KEY] = [dict(review)]

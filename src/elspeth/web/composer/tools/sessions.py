@@ -199,6 +199,7 @@ from elspeth.web.interpretation_state import (
     current_source_data_contract_demand,
     interpretation_sites,
     is_registered_decision_term,
+    open_unfit_reviews,
     parse_interpretation_requirements,
     prompt_review_draft_from_options,
     reconcile_authoritative_reviews,
@@ -3824,7 +3825,9 @@ async def _handle_request_interpretation_review(
     # the LLM must never need to re-emit staged draft bytes through
     # tool-call JSON, where escape-sequence round-trips made byte-identical
     # re-emission deterministically fail).
-    resolved_draft = _assert_affected_component(state, parsed.affected_node_id, parsed.kind, parsed.user_term, parsed.llm_draft)
+    resolved_draft = _assert_affected_component(
+        open_unfit_reviews(state), parsed.affected_node_id, parsed.kind, parsed.user_term, parsed.llm_draft
+    )
     if resolved_draft is None:
         raise ToolArgumentError(
             code="semantic_rule",

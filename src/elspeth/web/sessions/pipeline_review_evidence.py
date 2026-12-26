@@ -15,6 +15,7 @@ from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.hashing import stable_hash
 from elspeth.web.sessions.pending_interpretation import (
+    StoredDraft,
     _interpretation_hash_domain_v2,
     _resolve_invented_source,
     _resolve_model_choice_review,
@@ -157,11 +158,12 @@ def verify_opt_out_transformation(
     accepted = member.initial_resolution.accepted_value
     if accepted is None:
         raise AuditIntegrityError("opt-out replay has no initial accepted material")
+    stored = StoredDraft(previous)
     nodes: Sequence[Mapping[str, Any]] | None
     if kind is InterpretationKind.VAGUE_TERM:
         sources, nodes, resolved_hash = _resolve_vague_term(
-            previous,
-            surfacing_state_record=previous,
+            stored,
+            surfacing=stored,
             event_id=event_id,
             affected_node_id=node,
             user_term=term,
@@ -170,7 +172,7 @@ def verify_opt_out_transformation(
         )
     elif kind is InterpretationKind.LLM_PROMPT_TEMPLATE:
         sources, nodes, resolved_hash = _resolve_prompt_template_review(
-            previous,
+            stored,
             event_id=event_id,
             affected_node_id=node,
             user_term=term,
@@ -187,11 +189,11 @@ def verify_opt_out_transformation(
         )
     elif kind is InterpretationKind.PIPELINE_DECISION:
         sources, nodes, resolved_hash = _resolve_pipeline_decision_review(
-            previous, event_id=event_id, affected_node_id=node, user_term=term, llm_draft=draft, accepted_value=accepted
+            stored, event_id=event_id, affected_node_id=node, user_term=term, llm_draft=draft, accepted_value=accepted
         )
     elif kind is InterpretationKind.LLM_MODEL_CHOICE:
         sources, nodes, resolved_hash = _resolve_model_choice_review(
-            previous, event_id=event_id, affected_node_id=node, user_term=term, llm_draft=draft, accepted_value=accepted
+            stored, event_id=event_id, affected_node_id=node, user_term=term, llm_draft=draft, accepted_value=accepted
         )
     else:
         raise AuditIntegrityError("unsupported opt-out replay transformation")

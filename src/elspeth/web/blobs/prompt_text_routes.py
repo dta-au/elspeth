@@ -38,6 +38,7 @@ from elspeth.web.sessions.converters import require_copyable_state
 from elspeth.web.sessions.http_group_reduction import http_route_template, preserve_http_exception_context, reduce_for_http
 from elspeth.web.sessions.models import composition_states_table, interpretation_events_table
 from elspeth.web.sessions.pending_interpretation import (
+    StoredDraft,
     _refresh_resolved_prompt_template_review,
     _resolve_prompt_template_review,
     _surfacing_prompt_structure_hash,
@@ -99,8 +100,8 @@ _STALE_NOT_APPROVED = (
     "Otherwise upload the file again, ask the assistant to attach it to this step, and approve the review card that opens."
 )
 _STALE_REVIEW_DRIFTED = (
-    "This step's approved prompt review no longer matches its prompt, so the file cannot be saved here. "
-    "An administrator needs to look at this session."
+    "This step's prompt is not the one that was approved. "
+    "Reload the page so the step's review card appears, approve it, then edit the file."
 )
 
 
@@ -254,8 +255,8 @@ def create_prompt_text_router() -> APIRouter:
             except PromptFileReviewCardOwed as exc:
                 raise _prompt_save_refusal(409, "prompt_file_stale", _STALE_CARD_OWED) from exc
             except PromptFileApprovalStale as exc:
-                # A resolved review that drifted from its prompt is not reopened by
-                # any edit to the step: the message offers no recovery.
+                # An approval of another prompt counts as not given: its card
+                # opens on the next page load. A save never approves it.
                 drifted = not all(resolved_prompt_review_matches_anchor(state, affected_node_id=binding.node_id) for binding in bindings)
                 raise _prompt_save_refusal(409, "prompt_file_stale", _STALE_REVIEW_DRIFTED if drifted else _STALE_NOT_APPROVED) from exc
             if new_bytes == old_bytes:
@@ -403,7 +404,7 @@ def create_prompt_text_router() -> APIRouter:
                         if accepted_value is None:
                             raise PromptFileApprovalStale()
                         sources, nodes, _ = _resolve_prompt_template_review(
-                            latest_state,
+                            StoredDraft(latest_state),
                             event_id=pending_event.id,
                             affected_node_id=node_id,
                             user_term=pending_event.user_term,

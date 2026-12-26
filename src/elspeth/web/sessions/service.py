@@ -273,6 +273,7 @@ from elspeth.web.sessions.operation_receipts import (
 )
 from elspeth.web.sessions.pending_interpretation import (
     SessionRuntimePreflight,
+    StoredDraft,
     _interpretation_hash_domain_v2,
     _PreparedPendingInterpretation,
     _resolve_invented_source,
@@ -5696,6 +5697,8 @@ class SessionServiceImpl:
                         surfacing_state_record = self._effective_state_record_on_connection(conn, surfacing_state_row)
                 if surfacing_state_record is None:
                     raise AuditIntegrityError(f"resolve_interpretation_event: event {eid!r} has no same-session surfacing state")
+                live = StoredDraft(state_record)
+                surfacing = live.of(surfacing_state_record)
                 if inline_blob_snapshot is not None:
                     if state_record != expected_live or surfacing_state_record != expected_anchor:
                         raise AuditIntegrityError("interpretation state changed after inline blob snapshot")
@@ -5726,17 +5729,18 @@ class SessionServiceImpl:
                         )
                 else:
                     # Source contracts restore both checkpoints above. For other
-                    # reviews verify the stored graph separately from the new patch.
-                    state_from_committed_record(state_record)
+                    # reviews verify the stored graph separately from the new
+                    # patch, also when no review on it needs the draft.
+                    live.restored_draft()
                     surfacing_review_identity = _reviewed_content_identity(
-                        surfacing_state_record,
+                        surfacing,
                         kind=kind,
                         affected_node_id=event_row.affected_node_id,
                         user_term=event_row.user_term,
                         context="resolve_interpretation_event",
                     )
                     live_review_identity = _reviewed_content_identity(
-                        state_record,
+                        live,
                         kind=kind,
                         affected_node_id=event_row.affected_node_id,
                         user_term=event_row.user_term,
@@ -5756,8 +5760,8 @@ class SessionServiceImpl:
                 approved_prompt_artifact_hash: str | None
                 if kind is InterpretationKind.VAGUE_TERM:
                     final_sources, final_nodes, approved_prompt_artifact_hash = _resolve_vague_term(
-                        state_record,
-                        surfacing_state_record=surfacing_state_record,
+                        live,
+                        surfacing=surfacing,
                         event_id=eid,
                         affected_node_id=event_row.affected_node_id,
                         user_term=event_row.user_term,
@@ -5814,7 +5818,7 @@ class SessionServiceImpl:
                         affected_node_id=event_row.affected_node_id,
                     )
                     final_sources, final_nodes, approved_prompt_artifact_hash = _resolve_prompt_template_review(
-                        state_record,
+                        live,
                         event_id=eid,
                         affected_node_id=event_row.affected_node_id,
                         user_term=event_row.user_term,
@@ -5842,7 +5846,7 @@ class SessionServiceImpl:
                     )
                 elif kind is InterpretationKind.PIPELINE_DECISION:
                     final_sources, final_nodes, approved_prompt_artifact_hash = _resolve_pipeline_decision_review(
-                        state_record,
+                        live,
                         event_id=eid,
                         affected_node_id=event_row.affected_node_id,
                         user_term=event_row.user_term,
@@ -5851,7 +5855,7 @@ class SessionServiceImpl:
                     )
                 elif kind is InterpretationKind.LLM_MODEL_CHOICE:
                     final_sources, final_nodes, approved_prompt_artifact_hash = _resolve_model_choice_review(
-                        state_record,
+                        live,
                         event_id=eid,
                         affected_node_id=event_row.affected_node_id,
                         user_term=event_row.user_term,

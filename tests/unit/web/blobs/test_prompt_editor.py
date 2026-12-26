@@ -24,7 +24,6 @@ from elspeth.web.composer.tools._common import _options_with_default_model_choic
 from elspeth.web.credential_guard import CredentialMaterialRefused
 from elspeth.web.execution.service import ExecutionServiceImpl, _run_prompt_input_evidence
 from elspeth.web.interpretation_state import (
-    InterpretationReviewIntegrityError,
     InterpretationReviewPending,
     materialize_state_for_execution,
     prompt_review_anchor_hash_from_options,
@@ -784,8 +783,8 @@ def test_agent_patch_of_prompt_text_on_approved_file_node_requires_review(tmp_pa
     assert refusal.value.error_code == "prompt_file_review_stale"
 
 
-def test_save_refuses_to_reanchor_a_drifted_resolved_review(tmp_path: Path) -> None:
-    """An editor save never turns drifted, unreviewed prompt text into approved text."""
+def test_save_refuses_to_reanchor_an_approval_of_another_prompt(tmp_path: Path) -> None:
+    """An editor save never turns unreviewed prompt text into approved text."""
     client, service, blob_service, session_id, first, _second, events = _live_prompt_setup(
         tmp_path, field_path="prompt_template", inline_slot="system_prompt"
     )
@@ -815,8 +814,7 @@ def test_save_refuses_to_reanchor_a_drifted_resolved_review(tmp_path: Path) -> N
         )
     drifted_head = asyncio.run(service.get_current_state(UUID(session_id)))
     assert drifted_head is not None
-    with pytest.raises(InterpretationReviewIntegrityError, match="prompt-template review hash drifted"):
-        materialize_state_for_execution(state_from_record(drifted_head))
+    assert isinstance(materialize_state_for_execution(state_from_record(drifted_head)), InterpretationReviewPending)
     with blob_service._engine.connect() as conn:
         approvals_before = conn.execute(select(prompt_file_approvals_table.c.id)).all()
 
@@ -831,7 +829,7 @@ def test_save_refuses_to_reanchor_a_drifted_resolved_review(tmp_path: Path) -> N
         assert conn.execute(select(prompt_file_approvals_table.c.id)).all() == approvals_before
         stored_hash = conn.execute(select(blobs_table.c.content_hash).where(blobs_table.c.id == first["id"])).scalar_one()
     assert stored_hash == first["content_hash"]
-    with pytest.raises(InterpretationReviewIntegrityError, match="prompt-template review hash drifted"):
+    with pytest.raises(PromptFileReviewStale):
         _admit(service, blob_service, session_id)
 
 

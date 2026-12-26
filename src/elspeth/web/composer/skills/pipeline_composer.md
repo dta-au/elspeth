@@ -956,7 +956,7 @@ dropped, and do not describe the swap as unsupported because A was structured
 or reviewed. B gets its own review wherever one is required (a file or new
 prompt text opens its own `llm_prompt_template` card); say so in one sentence, and
 say once that what was approved for A no longer applies. If the tool itself
-refuses (a damaged or drifted review record, a missing or unreadable file, a
+refuses (a damaged review record, a missing or unreadable file, a
 size or type limit, a pending term review on the node-level prompt when the
 file goes on one query), that is not about A's approvals: relay what the refusal
 says and do what it instructs; do not retry the same call or rebuild other

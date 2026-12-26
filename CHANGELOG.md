@@ -539,6 +539,10 @@ or an image.
 - A CSV source whose header cannot be encoded as UTF-8 is refused when the source starts, before any row is read. JSON and JSONL rows with such a key are quarantined individually.
 - Source schemas quarantine an otherwise valid row that contains text that is not valid UTF-8.
 - The Composer no longer adds a required prompt-shield or content-safety control for you. An edit that would leave an LLM step without a control this deployment requires is refused and changes nothing, both when it is proposed and when the proposal is accepted, unless that step already lacked the control before the edit and the edit does not widen that gap. The refusal lists each control the edit leaves missing, its role and plugin, and how many LLM steps are uncovered where the edit opens or widens a gap. Accepting such a proposal returns HTTP 422 (`proposal_required_controls_changed`), rejects it and applies nothing; ask the Composer to propose the change again with the control. A step that already lacked the control does not block other edits, and neither does a required control that has no plugin available in this deployment; in both cases the run is refused before it starts. Earlier releases inserted the missing control steps into the edit. A single change staged before the session had a saved state is now refused as stale (HTTP 409 `proposal_base_state_changed`, the proposal stays pending) once a state exists, before it runs, instead of failing later at commit.
+- **Accepted prompt reviews can open again after the upgrade.** The review of an LLM step now also covers what the step
+  sends beside its prompt text. An earlier acceptance no longer counts for a step with several queries, or with lookup
+  data, image columns, answer fields or a prompt that reads the whole row. The run waits until the user has answered
+  the new card.
 - If a pipeline in an admitted Sessions store contains a review of a control that an earlier Composer version added automatically, operations on that pipeline return HTTP 409 (`session_conversation_earlier_release`). This affects messages, review decisions, proposal acceptance, validation, execution, approval requests, prompt file saves, YAML export, library publication, marking the session ready for review and the audit-readiness view. Forking, reverting and attesting a review return HTTP 409 when the selected version holds such a review. Sending a message and reverting are also refused while such a review awaits a decision. Start a new session to continue. This release does not migrate those reviews.
 - SQLite databases ELSPETH writes now use full synchronous commits, so SQLite writes may be slower on slow disks. A sessions database that cannot be set to full sync refuses to start, naming the setting. The Azure Container Apps acceptance checks accept PostgreSQL database URLs only. Full sync changes no stored data.
 - This release does not migrate or clean up records stored by earlier releases. These upgrade notes list the stored records it refuses.
@@ -858,6 +862,9 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
   options it says only that they change. The proposal of one node shows its routes and trigger as a whole pipeline does.
 - The prompt review of an LLM step with several queries shows which row field stands behind each variable of a query. It
   comes up again when that or `query_input_mode` changes.
+- When a step no longer holds what was approved, its review card opens with the present content. Other steps can still be
+  edited; the run waits for the answer.
+- An LLM step whose model was accepted can take an operator profile in one edit. The model review goes with it.
 - In a session where you chose "stop asking", a Composer message goes on from
   the reviews the server decides during that message. The message ends with its
   reply, and a proposal it makes can be accepted. If another tab saves the

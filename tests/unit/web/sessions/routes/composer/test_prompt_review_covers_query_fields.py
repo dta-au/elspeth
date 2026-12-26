@@ -35,10 +35,21 @@ FIRST = {"name": "first", "input_fields": {"text": "text"}, "template": "Is this
 SECOND = {"name": "second", "input_fields": {"text": "text"}, "template": "Is this clear? {{ row.text }}"}
 
 
+# A step with several queries states how long it may wait for a busy provider.
+QUERIES = {"queries": [FIRST, SECOND], "max_capacity_retry_seconds": 30}
+
+
+def _with_declared_fields(state: CompositionState) -> CompositionState:
+    """The source states its fields, so no question about them stands beside the prompt review."""
+    source = state.sources["source"]
+    fields = {"mode": "flexible", "fields": ["text: str", "note: str", "photo: str"]}
+    return state.with_source(replace(source, options={**deep_thaw(source.options), "schema": fields}))
+
+
 def _two_approved_queries(state: CompositionState) -> CompositionState:
+    state = _with_declared_fields(state)
     node = state.nodes[0]
-    options = deep_thaw(node.options)
-    options["queries"] = [FIRST, SECOND]
+    options = {**deep_thaw(node.options), **QUERIES}
     review = next(row for row in options["interpretation_requirements"] if row["kind"] == "llm_prompt_template")
     review["draft"] = review["accepted_value"] = prompt_review_draft_from_options(options)
     review["resolved_prompt_template_hash"] = prompt_review_anchor_hash_from_options(options)

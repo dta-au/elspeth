@@ -19,7 +19,6 @@ from elspeth.web.interpretation_state import (
     PROMPT_SHIELD_USER_TERM,
     WEB_SCRAPE_HTTP_IDENTITY_USER_TERM,
     DecisionValuesMissingError,
-    InterpretationReviewIntegrityError,
     InterpretationReviewPending,
     interpretation_sites,
     materialize_state_for_execution,
@@ -509,12 +508,13 @@ def test_new_gate_without_an_error_route_is_no_decision() -> None:
     assert _owed(after) == set()
 
 
-def test_accepted_row_that_does_not_fit_its_own_step_is_not_carried_on() -> None:
+def test_accepted_row_that_does_not_fit_its_own_step_is_carried_on_open() -> None:
     before = _decided(_state(_gate()), "g", GATE_CONDITION_AUTHORED_USER_TERM, accepted=True)
-    drifted = _state(replace(before.nodes[0], condition=LOWER))
+    other = _state(replace(before.nodes[0], condition=LOWER))
 
-    with pytest.raises(InterpretationReviewIntegrityError, match="hash drifted"):
-        reconcile_authoritative_reviews(drifted, _state(_gate()), turn_start=None)
+    after = reconcile_authoritative_reviews(other, _state(_gate()), turn_start=None)
+
+    assert _owed(after) == {("g", GATE_CONDITION_AUTHORED_USER_TERM)}
 
 
 def _scraping(node_id: str, http: Mapping[str, Any], *, input_name: str = "rows", output: str = "main") -> NodeSpec:

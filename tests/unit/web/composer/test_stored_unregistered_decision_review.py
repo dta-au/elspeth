@@ -35,7 +35,7 @@ from elspeth.web.interpretation_state import (
     source_component_id,
 )
 from elspeth.web.sessions.converters import require_copyable_state
-from elspeth.web.sessions.pending_interpretation import _resolve_pipeline_decision_review
+from elspeth.web.sessions.pending_interpretation import StoredDraft, _resolve_pipeline_decision_review
 from elspeth.web.sessions.protocol import CompositionStateRecord, InterpretationResolveError
 from tests.helpers.earlier_release_reviews import (
     EARLIER_RELEASE_NODE_ID,
@@ -121,7 +121,7 @@ def test_resolving_a_stored_earlier_release_review_refuses_before_any_semantic_c
     row = earlier_release_row()
     with pytest.raises(UnregisteredStoredDecisionReviewError) as raised:
         _resolve_pipeline_decision_review(
-            _make_record(nodes=[earlier_release_node()]),
+            StoredDraft(_make_record(nodes=[earlier_release_node()])),
             event_id=str(uuid4()),
             affected_node_id=EARLIER_RELEASE_NODE_ID,
             user_term=row["user_term"],

@@ -1546,12 +1546,10 @@ def test_reconcile_output_matches_the_pre_fix14_implementation() -> None:
     assert _digest(carried) == _digest(replace(previous, metadata=proposed.metadata))
 
 
-def test_reconcile_still_validates_review_evidence_when_nothing_changes() -> None:
+def test_reconcile_still_judges_review_evidence_when_nothing_changes() -> None:
     """The identity fast path compares the reconciled content; it never skips reconciliation."""
-    from elspeth.web.interpretation_state import InterpretationReviewIntegrityError
-
     model = "bedrock/example.model"
-    drifted = _requirement(
+    unfit = _requirement(
         requirement_id="model_choice_review:model",
         kind=InterpretationKind.LLM_MODEL_CHOICE,
         user_term="llm_model_choice:model",
@@ -1560,10 +1558,11 @@ def test_reconcile_still_validates_review_evidence_when_nothing_changes() -> Non
         accepted_value=model,
         resolved_prompt_template_hash=model_choice_artifact_hash("bedrock/other.model"),
     )
-    state = _state(nodes=(_node(options={"model": model, INTERPRETATION_REQUIREMENTS_KEY: [drifted]}),))
+    state = _state(nodes=(_node(options={"model": model, INTERPRETATION_REQUIREMENTS_KEY: [unfit]}),))
 
-    with pytest.raises(InterpretationReviewIntegrityError, match="hash drifted"):
-        reconcile_authoritative_reviews(state, state, turn_start=None)
+    [row] = reconcile_authoritative_reviews(state, state, turn_start=None).nodes[0].options[INTERPRETATION_REQUIREMENTS_KEY]
+
+    assert (row["status"], row["draft"], row["event_id"]) == ("pending", model, None)
 
 
 @pytest.mark.parametrize(

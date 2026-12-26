@@ -55,6 +55,7 @@ from elspeth.web.interpretation_state import (
     refuse_unregistered_stored_decision_review,
     source_name_from_component_id,
     validate_pipeline_decision_node_semantics,
+    with_unfit_reviews_open,
 )
 from elspeth.web.sessions.converters import state_from_committed_record, state_from_record
 from elspeth.web.sessions.inline_blob_preflight import InlinePreflightState, SessionInlineBlobSnapshot
@@ -169,17 +170,57 @@ def _require_mapping(value: object, *, message: str) -> Mapping[str, Any]:
     return value
 
 
+@final
+class StoredDraft:
+    """One stored record, and the draft it restores to.
+
+    A reader that judges a review needs both: the stored step, and the whole
+    draft the approval is measured against. It takes this one object, so the
+    two always belong together. The draft is restored when it is first asked
+    for and at most once; a record that cannot be restored is refused each
+    time it is asked for.
+
+    The object lives for one action. A write makes a new record, and the new
+    record needs an object of its own.
+    """
+
+    __slots__ = ("__draft", "__record")
+
+    def __init__(self, record: CompositionStateRecord) -> None:
+        if type(record) is not CompositionStateRecord:
+            raise TypeError("a stored draft is read from an exact CompositionStateRecord")
+        self.__record = record
+        self.__draft: CompositionState | None = None
+
+    @property
+    def record(self) -> CompositionStateRecord:
+        return self.__record
+
+    def restored_draft(self) -> CompositionState:
+        if self.__draft is None:
+            self.__draft = state_from_committed_record(self.__record)
+        return self.__draft
+
+    def of(self, record: CompositionStateRecord) -> StoredDraft:
+        """This object when ``record`` is the same stored version read again, else a new one for ``record``."""
+        return self if record.id == self.__record.id and record == self.__record else StoredDraft(record)
+
+
 def _find_llm_transform_node(
-    state: CompositionStateRecord,
+    stored: StoredDraft,
     *,
     affected_node_id: str,
     context: str,
 ) -> Mapping[str, Any]:
+    state = stored.record
     if state.nodes is None:
         raise InterpretationNodeMissingError(f"{context}: composition state has no nodes; node {affected_node_id!r} is not present")
     for node in state.nodes:
         if node["id"] != affected_node_id:
             continue
+        opened_rows = _rows_with_unfit_reviews_open(stored, node_id=affected_node_id)
+        if opened_rows is not None:
+            node = {**node, "options": {**node["options"], INTERPRETATION_REQUIREMENTS_KEY: opened_rows}}
         node_type = node["node_type"] if "node_type" in node else None
         if node_type != "transform" or "plugin" not in node:
             raise InterpretationNodePluginMutatedError(
@@ -210,17 +251,43 @@ def _find_llm_transform_node(
 
 
 def _find_interpretation_review_node(
-    state: CompositionStateRecord,
+    stored: StoredDraft,
     *,
     affected_node_id: str,
     context: str,
 ) -> Mapping[str, Any]:
+    state = stored.record
     if state.nodes is None:
         raise InterpretationNodeMissingError(f"{context}: composition state has no nodes; node {affected_node_id!r} is not present")
     for node in state.nodes:
         if node["id"] == affected_node_id:
-            return node
+            opened_rows = _rows_with_unfit_reviews_open(stored, node_id=affected_node_id)
+            if opened_rows is None:
+                return node
+            return {**node, "options": {**node["options"], INTERPRETATION_REQUIREMENTS_KEY: opened_rows}}
     raise InterpretationNodeMissingError(f"{context}: node {affected_node_id!r} is not present in the composition state's nodes")
+
+
+def _rows_with_unfit_reviews_open(stored: StoredDraft, *, node_id: str) -> list[InterpretationRequirement] | None:
+    """The review rows of a stored step as :func:`with_unfit_reviews_open` reads them, or ``None`` when they stay as stored.
+
+    A card and its answer both find the open row through it.
+    """
+    options = next((node["options"] for node in stored.record.nodes or () if node["id"] == node_id and "options" in node), None)
+    if options is None or type(options) not in (dict, MappingProxyType) or INTERPRETATION_REQUIREMENTS_KEY not in options:
+        return None
+    try:
+        rows = parse_interpretation_requirements(options) or ()
+    except (KeyError, TypeError, ValueError):
+        return None  # a damaged row is refused by the reader that needs it
+    if not any(row["status"] == "resolved" for row in rows):
+        return None
+    draft = stored.restored_draft()
+    spec = next(candidate for candidate in draft.nodes if candidate.id == node_id)
+    opened = with_unfit_reviews_open(spec, draft)
+    if opened is spec:
+        return None
+    return list(parse_interpretation_requirements(opened.options) or ())
 
 
 def _node_specs_from_state_record(state_record: CompositionStateRecord) -> tuple[Any, ...]:
@@ -446,7 +513,7 @@ def _vague_term_placeholders(prompt_template: str, *, user_term: str) -> list[re
 
 
 def _reviewed_content_identity(
-    state_record: CompositionStateRecord,
+    stored: StoredDraft,
     *,
     kind: InterpretationKind,
     affected_node_id: str,
@@ -462,6 +529,7 @@ def _reviewed_content_identity(
     unchanged.
     """
 
+    state_record = stored.record
     domain: dict[str, Any] = {
         "version": 1,
         "kind": kind.value,
@@ -521,13 +589,13 @@ def _reviewed_content_identity(
 
     if kind is InterpretationKind.PIPELINE_DECISION:
         node = _find_interpretation_review_node(
-            state_record,
+            stored,
             affected_node_id=affected_node_id,
             context=context,
         )
     else:
         node = _find_llm_transform_node(
-            state_record,
+            stored,
             affected_node_id=affected_node_id,
             context=context,
         )
@@ -1040,17 +1108,18 @@ def _repended_file_prompt_requirements(
 
 
 def _resolve_vague_term(
-    state_record: CompositionStateRecord,
+    stored: StoredDraft,
     *,
-    surfacing_state_record: CompositionStateRecord | None,
+    surfacing: StoredDraft | None,
     event_id: str,
     affected_node_id: str,
     user_term: str,
     llm_draft: str,
     accepted_value: str,
 ) -> tuple[CompositionSourcesColumn | None, list[Mapping[str, Any]], str | None]:
+    state_record = stored.record
     live_node = _find_llm_transform_node(
-        state_record,
+        stored,
         affected_node_id=affected_node_id,
         context="resolve_interpretation_event",
     )
@@ -1066,10 +1135,10 @@ def _resolve_vague_term(
         require_pending=True,
     )
     if not has_structured_site:
-        if surfacing_state_record is None:
+        if surfacing is None:
             raise InterpretationPlaceholderConsumedError("resolve_interpretation_event: legacy vague-term review has no surfacing state")
         surfacing_node = _find_llm_transform_node(
-            surfacing_state_record,
+            surfacing,
             affected_node_id=affected_node_id,
             context="resolve_interpretation_event",
         )
@@ -1195,7 +1264,7 @@ def _surfacing_prompt_structure_hash(
 
 
 def _resolve_prompt_template_review(
-    state_record: CompositionStateRecord,
+    stored: StoredDraft,
     *,
     event_id: str,
     affected_node_id: str,
@@ -1204,8 +1273,9 @@ def _resolve_prompt_template_review(
     surfacing_structure_hash: str | None,
     file_snapshot: PromptReviewSnapshot | None = None,
 ) -> tuple[CompositionSourcesColumn | None, list[Mapping[str, Any]], str | None]:
+    state_record = stored.record
     node = _find_llm_transform_node(
-        state_record,
+        stored,
         affected_node_id=affected_node_id,
         context="resolve_interpretation_event",
     )
@@ -1404,7 +1474,7 @@ def _resolve_invented_source(
 
 
 def _resolve_pipeline_decision_review(
-    state_record: CompositionStateRecord,
+    stored: StoredDraft,
     *,
     event_id: str,
     affected_node_id: str,
@@ -1418,8 +1488,9 @@ def _resolve_pipeline_decision_review(
     refuse_unregistered_stored_decision_review(
         kind=InterpretationKind.PIPELINE_DECISION, user_term=user_term, component_id=affected_node_id
     )
+    state_record = stored.record
     node = _find_interpretation_review_node(
-        state_record,
+        stored,
         affected_node_id=affected_node_id,
         context="resolve_interpretation_event",
     )
@@ -1474,7 +1545,7 @@ def _resolve_pipeline_decision_review(
 
 
 def _resolve_model_choice_review(
-    state_record: CompositionStateRecord,
+    stored: StoredDraft,
     *,
     event_id: str,
     affected_node_id: str,
@@ -1501,8 +1572,9 @@ def _resolve_model_choice_review(
     No prompt-template patch occurs (model choice is a different field than
     the prompt), so the resolved-prompt-template hash is ``None``.
     """
+    state_record = stored.record
     node = _find_interpretation_review_node(
-        state_record,
+        stored,
         affected_node_id=affected_node_id,
         context="resolve_interpretation_event",
     )
@@ -1865,6 +1937,8 @@ class _SessionPendingInterpretationPlanner:
         now = command.created_at
         sid = str(snapshot.anchor_state.session_id)
         state_record = snapshot.anchor_state
+        anchor = StoredDraft(state_record)
+        live = anchor.of(snapshot.live_state)
         nodes = state_record.nodes
         sources = state_record.sources
         if kind is InterpretationKind.INVENTED_SOURCE:
@@ -1917,7 +1991,7 @@ class _SessionPendingInterpretationPlanner:
                     f"affected_node_id {affected_node_id!r} is not present"
                 )
             node = _find_interpretation_review_node(
-                state_record,
+                anchor,
                 affected_node_id=affected_node_id,
                 context="create_pending_interpretation_event",
             )
@@ -1978,7 +2052,7 @@ class _SessionPendingInterpretationPlanner:
                     f"affected_node_id {affected_node_id!r} is not present"
                 )
             node = _find_llm_transform_node(
-                state_record,
+                anchor,
                 affected_node_id=affected_node_id,
                 context="create_pending_interpretation_event",
             )
@@ -2041,7 +2115,7 @@ class _SessionPendingInterpretationPlanner:
                     ) from exc
 
         surfacing_identity = _reviewed_content_identity(
-            state_record,
+            anchor,
             kind=kind,
             affected_node_id=affected_node_id,
             user_term=user_term,
@@ -2050,7 +2124,7 @@ class _SessionPendingInterpretationPlanner:
         live_state = snapshot.live_state
         try:
             current_identity = _reviewed_content_identity(
-                live_state,
+                live,
                 kind=kind,
                 affected_node_id=affected_node_id,
                 user_term=user_term,
@@ -2099,7 +2173,7 @@ class _SessionPendingInterpretationPlanner:
             if site.surfacing_state is None:
                 raise AuditIntegrityError("create_pending_interpretation_event: pending review has no same-session surfacing state")
             pending_identity = _reviewed_content_identity(
-                site.surfacing_state,
+                live.of(site.surfacing_state),
                 kind=kind,
                 affected_node_id=affected_node_id,
                 user_term=pending_user_term,
@@ -2171,8 +2245,8 @@ class _SessionPendingInterpretationPlanner:
         final_nodes: Sequence[Mapping[str, Any]] | None
         if kind is InterpretationKind.VAGUE_TERM:
             final_sources, final_nodes, resolved_hash = _resolve_vague_term(
-                live_state,
-                surfacing_state_record=live_state,
+                live,
+                surfacing=live,
                 event_id=str(event_id),
                 affected_node_id=affected_node_id,
                 user_term=user_term,
@@ -2181,7 +2255,7 @@ class _SessionPendingInterpretationPlanner:
             )
         elif kind is InterpretationKind.LLM_PROMPT_TEMPLATE:
             final_sources, final_nodes, resolved_hash = _resolve_prompt_template_review(
-                live_state,
+                live,
                 event_id=str(event_id),
                 affected_node_id=affected_node_id,
                 user_term=user_term,
@@ -2211,7 +2285,7 @@ class _SessionPendingInterpretationPlanner:
             )
         elif kind is InterpretationKind.PIPELINE_DECISION:
             final_sources, final_nodes, resolved_hash = _resolve_pipeline_decision_review(
-                live_state,
+                live,
                 event_id=str(event_id),
                 affected_node_id=affected_node_id,
                 user_term=user_term,
@@ -2220,7 +2294,7 @@ class _SessionPendingInterpretationPlanner:
             )
         elif kind is InterpretationKind.LLM_MODEL_CHOICE:
             final_sources, final_nodes, resolved_hash = _resolve_model_choice_review(
-                live_state,
+                live,
                 event_id=str(event_id),
                 affected_node_id=affected_node_id,
                 user_term=user_term,
