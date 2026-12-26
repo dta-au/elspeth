@@ -19,6 +19,7 @@ from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.plugin_context import PluginContext
 from elspeth.plugins.infrastructure.config_base import PluginConfigError
 from tests.fixtures.factories import make_operation_context
+from tests.helpers.source_rows import rows_until_cut_short
 
 # Shared constants
 FAKE_CONN_STRING = "DefaultEndpointsProtocol=https;AccountName=fake;AccountKey=ZmFrZQ==;EndpointSuffix=core.windows.net"
@@ -347,12 +348,13 @@ class TestAzureBlobSourceCSV:
         source = _make_source(_base_config())
 
         with patch(PATCH_AUTH, return_value=_fake_blob_service(csv_bytes)):
-            rows = list(source.load(ctx))
+            rows = rows_until_cut_short(source.load(ctx))
 
         assert len(rows) == 1
         assert rows[0].is_quarantined is True
-        assert rows[0].quarantine_error is not None
-        assert "collision" in rows[0].quarantine_error.lower()
+        # The reason is shown to the user, so it holds no column name; the evidence does.
+        assert rows[0].quarantine_error == "the CSV header at line 1 gives two columns the same name, or a column no usable name"
+        assert "collision" in rows[0].row["__header_error__"].lower()
 
     def test_custom_delimiter(self, ctx: PluginContext) -> None:
         """CSV with semicolon delimiter."""
@@ -439,7 +441,7 @@ class TestAzureBlobSourceCSV:
         source = _make_source(_base_config())
 
         with patch(PATCH_AUTH, return_value=_fake_blob_service(csv_bytes)):
-            rows = list(source.load(ctx))
+            rows = rows_until_cut_short(source.load(ctx))
 
         valid = [r for r in rows if not r.is_quarantined]
         quarantined = [r for r in rows if r.is_quarantined]
@@ -470,7 +472,7 @@ class TestAzureBlobSourceCSV:
         source = _make_source(_base_config())
 
         with patch(PATCH_AUTH, return_value=_fake_blob_service(bad_bytes)):
-            rows = list(source.load(ctx))
+            rows = rows_until_cut_short(source.load(ctx))
 
         assert len(rows) == 1
         assert rows[0].is_quarantined is True
@@ -582,7 +584,7 @@ class TestAzureBlobSourceJSON:
         )
 
         with patch(PATCH_AUTH, return_value=_fake_blob_service(blob_bytes)):
-            rows = list(source.load(ctx))
+            rows = rows_until_cut_short(source.load(ctx))
 
         assert len(rows) == 1
         assert rows[0].is_quarantined is True
@@ -599,7 +601,7 @@ class TestAzureBlobSourceJSON:
         )
 
         with patch(PATCH_AUTH, return_value=_fake_blob_service(blob_bytes)):
-            rows = list(source.load(ctx))
+            rows = rows_until_cut_short(source.load(ctx))
 
         assert len(rows) == 1
         assert rows[0].is_quarantined is True
@@ -611,7 +613,7 @@ class TestAzureBlobSourceJSON:
         source = _make_source(_base_config(format="json"))
 
         with patch(PATCH_AUTH, return_value=_fake_blob_service(blob_bytes)):
-            rows = list(source.load(ctx))
+            rows = rows_until_cut_short(source.load(ctx))
 
         assert len(rows) == 1
         assert rows[0].is_quarantined is True
@@ -622,7 +624,7 @@ class TestAzureBlobSourceJSON:
         source = _make_source(_base_config(format="json"))
 
         with patch(PATCH_AUTH, return_value=_fake_blob_service(b"{invalid json")):
-            rows = list(source.load(ctx))
+            rows = rows_until_cut_short(source.load(ctx))
 
         assert len(rows) == 1
         assert rows[0].is_quarantined is True
@@ -634,7 +636,7 @@ class TestAzureBlobSourceJSON:
         source = _make_source(_base_config(format="json"))
 
         with patch(PATCH_AUTH, return_value=_fake_blob_service(blob_bytes)):
-            rows = list(source.load(ctx))
+            rows = rows_until_cut_short(source.load(ctx))
 
         assert len(rows) == 1
         assert rows[0].is_quarantined is True
@@ -645,7 +647,7 @@ class TestAzureBlobSourceJSON:
         source = _make_source(_base_config(format="json"))
 
         with patch(PATCH_AUTH, return_value=_fake_blob_service(bad_bytes)):
-            rows = list(source.load(ctx))
+            rows = rows_until_cut_short(source.load(ctx))
 
         assert len(rows) == 1
         assert rows[0].is_quarantined is True
@@ -940,7 +942,7 @@ class TestAzureBlobSourceSchemaValidation:
         source = _make_source(_base_config(format="json", schema=DYNAMIC_SCHEMA))
 
         with patch(PATCH_AUTH, return_value=_fake_blob_service(blob_bytes)):
-            list(source.load(ctx))
+            rows_until_cut_short(source.load(ctx))
 
         # Contract should be locked even with no valid rows
         contract = source.get_schema_contract()

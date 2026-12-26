@@ -7,6 +7,7 @@ import io
 import itertools
 import json
 import keyword
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -15,6 +16,7 @@ from hypothesis import strategies as st
 
 from elspeth.contracts.enums import RunMode
 from elspeth.plugins.sources.field_normalization import normalize_field_name
+from tests.helpers.source_rows import rows_until_cut_short
 from tests.strategies.settings import SLOW_SETTINGS
 
 safe_column_name = st.from_regex(r"[a-z][a-z0-9]{0,9}", fullmatch=True).filter(lambda value: not keyword.iskeyword(value))
@@ -77,7 +79,9 @@ class _Context:
         self.validation_errors.append(kwargs)
 
 
-def _load(data: bytes, *, source_format: str, split_points: tuple[int, ...] = ()) -> tuple[list[Any], Any, _Client, _Context]:
+def _load(
+    data: bytes, *, source_format: str, split_points: tuple[int, ...] = (), read: Callable[..., list[Any]] = list
+) -> tuple[list[Any], Any, _Client, _Context]:
     from elspeth.plugins.sources.aws_s3_source import AWSS3Source
 
     source = AWSS3Source(
@@ -92,7 +96,7 @@ def _load(data: bytes, *, source_format: str, split_points: tuple[int, ...] = ()
     client = _Client(data, split_points)
     source._s3_client = client
     context = _Context()
-    return list(source.load(context)), source, client, context
+    return read(source.load(context)), source, client, context
 
 
 @given(
@@ -124,7 +128,7 @@ def test_json_generated_objects_round_trip(row: dict[str, Any]) -> None:
 @given(value=st.one_of(st.integers(), st.text(), st.booleans(), st.none()))
 @SLOW_SETTINGS
 def test_json_non_array_roots_never_silently_disappear(value: Any) -> None:
-    rows, _, client, context = _load(json.dumps(value).encode(), source_format="json")
+    rows, _, client, context = _load(json.dumps(value).encode(), source_format="json", read=rows_until_cut_short)
     assert rows and rows[0].is_quarantined
     assert context.validation_errors
     assert client.bodies[0].closed

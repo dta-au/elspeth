@@ -7,6 +7,7 @@ set of cases holds for all three.
 from __future__ import annotations
 
 import codecs
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
@@ -18,28 +19,35 @@ from elspeth.plugins.infrastructure.text_decoding import contains_escaped_bytes
 from elspeth.plugins.sources._csv_records import CSVRecordReader, CSVSizeError
 from elspeth.plugins.sources.csv_source import CSVSource
 from tests.fixtures.factories import make_operation_context, make_source_context
+from tests.helpers.source_rows import rows_and_reason
 from tests.unit.plugins.sources.test_aws_s3_source import _source_for
 from tests.unit.plugins.sources.test_azure_blob_source import PATCH_AUTH, _base_config, _fake_blob_service, _make_source
 
 PLUGINS = ["csv", "azure_blob", "aws_s3"]
 
 
-def _load(
+def _load(tmp_path: Path, plugin: str, data: bytes, **options: Any) -> list[SourceRow]:
+    return list(_stream(tmp_path, plugin, data, **options))
+
+
+def _stream(
     tmp_path: Path, plugin: str, data: bytes, *, encoding: str = "utf-8", destination: str = "quarantine", **options: Any
-) -> list[SourceRow]:
+) -> Iterator[SourceRow]:
     if plugin == "aws_s3":
         s3, _, ctx = _source_for(data, csv_options={"encoding": encoding}, on_validation_failure=destination, **options)
-        return list(s3.load(ctx))
+        yield from s3.load(ctx)
+        return
     if plugin == "azure_blob":
         blob = _make_source({**_base_config(), "csv_options": {"encoding": encoding}, "on_validation_failure": destination, **options})
         with patch(PATCH_AUTH, return_value=_fake_blob_service(data)):
-            return list(blob.load(make_operation_context(plugin_name=plugin)))
+            yield from blob.load(make_operation_context(plugin_name=plugin))
+        return
     path = tmp_path / "in.csv"
     path.write_bytes(data)
     source = CSVSource(
         {"path": str(path), "schema": {"mode": "observed"}, "on_validation_failure": destination, "encoding": encoding, **options}
     )
-    return list(source.load(make_source_context(plugin_name="csv")))
+    yield from source.load(make_source_context(plugin_name="csv"))
 
 
 def _file(encoding: str, bad_record: bytes, *, bom: bytes = b"") -> bytes:
@@ -143,10 +151,10 @@ def test_discard_loses_only_the_records_with_bad_bytes(tmp_path: Path, plugin: s
 
 @pytest.mark.parametrize("plugin", PLUGINS)
 def test_a_bad_byte_in_the_header_gives_no_rows_and_one_refusal(tmp_path: Path, plugin: str) -> None:
-    rows = _load(tmp_path, plugin, b"id,na\xffme\n1,a\n2,b\n")
+    rows, reason = rows_and_reason(_stream(tmp_path, plugin, b"id,na\xffme\n1,a\n2,b\n"))
 
     assert [row.is_quarantined for row in rows] == [True]
-    assert rows[0].quarantine_error == "CSV decode error at line 1: the header holds bytes that are not valid utf-8"
+    assert rows[0].quarantine_error == reason == "CSV decode error at line 1: the header holds bytes that are not valid utf-8"
 
 
 @pytest.mark.parametrize("record", ["1," + "x" * 1_000, '1,"' + "x" * 1_000_001 + '"'], ids=["record limit", "field limit"])

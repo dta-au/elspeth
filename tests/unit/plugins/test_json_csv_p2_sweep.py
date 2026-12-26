@@ -25,6 +25,7 @@ from elspeth.plugins.sources.csv_source import CSVSource
 from elspeth.plugins.sources.json_source import JSONSource
 from tests.fixtures.factories import make_source_context
 from tests.fixtures.landscape import make_recorder_with_run
+from tests.helpers.source_rows import rows_until_cut_short
 from tests.unit.plugins.sinks.test_local_file_sink_effects import _CTX as _SINK_CTX
 from tests.unit.plugins.sinks.test_local_file_sink_effects import _prepare
 
@@ -62,7 +63,7 @@ def test_json_structural_quarantine_links_to_recorded_validation_error(tmp_path:
         config["data_key"] = data_key
     ctx = _landscape_ctx()
 
-    rows = list(JSONSource(config).load(ctx))
+    rows = rows_until_cut_short(JSONSource(config).load(ctx))
 
     assert len(rows) == 1
     quarantined = rows[0]

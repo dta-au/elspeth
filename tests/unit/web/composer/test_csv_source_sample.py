@@ -9,6 +9,7 @@ only when the blob was actually cut.
 
 from __future__ import annotations
 
+from contextlib import suppress
 from encodings.aliases import aliases
 from pathlib import Path
 from typing import Any
@@ -16,6 +17,7 @@ from typing import Any
 import pytest
 
 from elspeth.contracts.schema_contract import PipelineRow
+from elspeth.contracts.source_end import SourceNotReadToEndError
 from elspeth.plugins.sources.csv_source import CSVSource
 from elspeth.web.composer.csv_source_sample import sample_csv_source
 from elspeth.web.composer.state import SourceSpec
@@ -243,7 +245,11 @@ def test_the_sample_of_a_whole_file_is_what_the_source_loads(tmp_path: Path, con
     source = CSVSource({"path": str(path), "schema": {"mode": "observed"}, "on_validation_failure": "discard", **options})
     context = make_context(node_id="source")
 
-    loaded = [row.to_pipeline_row() for row in source.load(context) if not row.is_quarantined]
+    loaded: list[PipelineRow] = []
+    with suppress(SourceNotReadToEndError):
+        for row in source.load(context):
+            if not row.is_quarantined:
+                loaded.append(row.to_pipeline_row())
 
     sample = _read(content, options=options)
     assert [(row.to_dict(), row.contract) for row in sample] == [(row.to_dict(), row.contract) for row in loaded]

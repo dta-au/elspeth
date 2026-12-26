@@ -118,6 +118,27 @@ def escaped_line_to_bytes(value: str, line_codec: LineByteCodec, *, line_number:
     return bytes(raw)
 
 
+_CODE_UNIT_BYTES = {"utf-16": 2, "utf-16-le": 2, "utf-16-be": 2, "utf-32": 4, "utf-32-le": 4, "utf-32-be": 4}
+
+
+def code_unit_bytes(codec: str) -> int:
+    """How many bytes one code unit of ``codec`` has."""
+    return _CODE_UNIT_BYTES.get(codecs.lookup(codec).name, 1)
+
+
+def is_misread_to_the_end(last_record: bytes, codec: str) -> bool:
+    """Whether text before the half character at the end of a file is misread as well.
+
+    A UTF-16 or UTF-32 decoder reads whole code units, so only the last record
+    of a file can hold half a one. If that record holds more than the half, a
+    byte is missing or one too many somewhere in it: every character after that
+    place is misread, line ends included, and the record has swallowed the rest
+    of the file. The half alone is one bad character after the last line.
+    """
+    unit = code_unit_bytes(codec)
+    return len(last_record) > unit and len(last_record) % unit != 0
+
+
 DECODE_CHUNK_BYTES = 64 * 1024
 
 
@@ -140,7 +161,13 @@ class EscapedTextPieces(Iterator[str]):
         self._decoder = _escaping_decoder(self._read_encoding)
         self._started = False
         self._finished = False
+        self._size = 0
         self.line_codec = LineByteCodec(codec=self._read_encoding, first_line_prefix=b"")
+
+    @property
+    def ends_in_half_a_character(self) -> bool:
+        """Whether the stream was read to its end, and the end is half a code unit."""
+        return self._finished and self._size % code_unit_bytes(self.line_codec.codec) != 0
 
     def __next__(self) -> str:
         if self._finished:
@@ -149,6 +176,7 @@ class EscapedTextPieces(Iterator[str]):
         if not self._started:
             self._started = True
             self.line_codec = line_byte_codec_from_head(chunk, self._read_encoding)
+        self._size += len(chunk)
         self._finished = chunk == b""
         return self._decoder.decode(chunk, final=self._finished)
 

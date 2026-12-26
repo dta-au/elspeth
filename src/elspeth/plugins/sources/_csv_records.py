@@ -21,6 +21,10 @@ class CSVSizeError(csv.Error):
     """The entire record was drained to a known boundary and may be skipped."""
 
 
+class CSVOpenQuoteError(csv.Error):
+    """A quoted field runs to the end of the input, so no later record can be told from it."""
+
+
 class _InputWatch:
     """Whether the input has held an undecodable byte so far."""
 
@@ -57,6 +61,8 @@ class CSVRecordReader(Iterator[list[str]]):
         self._skip_lf = False
         self.line_num = 0
         self.start_line = 1
+        # Whether the record just read ended with the input, not with a line end.
+        self.at_end = False
         # The tokens of the record just read. They are joined only on demand:
         # writing them to a second buffer cost a fifth of a wide file's load.
         self._raw: list[str] = []
@@ -117,6 +123,7 @@ class CSVRecordReader(Iterator[list[str]]):
 
     def _read_record(self, *, skip: bool) -> list[str] | None:
         self.start_line = self.line_num + 1
+        self.at_end = False
         raw = self._raw = []
         fields: list[str] = []
         field = io.StringIO()
@@ -174,8 +181,9 @@ class CSVRecordReader(Iterator[list[str]]):
                 else:
                     field.write(token)
         else:
+            self.at_end = True
             if state == "quoted":
-                raise csv.Error("unexpected end of data")
+                raise CSVOpenQuoteError(f"the quoted field in the record that starts at line {self.start_line} is never closed")
             if not size and state != "after_cr":
                 return None
 

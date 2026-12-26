@@ -1185,7 +1185,10 @@ _EXPECTED_DML_WRITE_SET: frozenset[tuple[str, str]] = frozenset(
 # record and the data record that hold undecodable bytes). Measured with
 # scripts/fencing_inventory.py's caller scan against a git archive of f64bcfb19,
 # which reproduces 274.
-_EXPECTED_CALL_COUNT = 276
+# One function records why a source stopped: 276 -> 265. Arrived 1: end_early ->
+# ctx.record_validation_error. Departed 12: the copies of that write in the CSV,
+# S3 and Azure sources, which now call it. Same measurement.
+_EXPECTED_CALL_COUNT = 265
 # Release integration retains the ACA callers and the Dataverse lifecycle
 # wrapper: six validation writes move from load() to _load_rows().
 # AGG-ERROR-EDGE: 0b7a9382… -> d82c45a5…, the one caller added above.
@@ -1240,7 +1243,7 @@ _EXPECTED_CALL_COUNT = 276
 # NodeStateGuard._close_after_a_stopped_wait -> complete_node_state: one arrival, 273 -> 274.
 # update_node_output_contract moves within SinkExecutor from _run_sink_boundary_checks to
 # _bind_original_headers with the same member token. Still 274.
-_EXPECTED_PRODUCTION_CALLER_SHA256 = "b6c53aa61a3d6a5141d2a35035377de48dd6b679c86009f92144761d98183c35"
+_EXPECTED_PRODUCTION_CALLER_SHA256 = "e778e6f9229250503f8b03348f1b829f8db822af0cd12024f609017fa2372ac6"
 # C4 (recorded FAILED verdict): 138 -> 143, d3b83b4c… -> the value below. Arrived:
 # ExecutionRepository.complete_aggregation_failure -> insert_batch_transform_errors_on,
 # -> NodeStateRepository.record_routing_event_on, -> NodeStateRepository.complete_node_state_on,

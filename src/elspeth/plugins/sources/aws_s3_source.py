@@ -37,6 +37,7 @@ from elspeth.contracts.plugin_assistance import ComposerHint, PluginAssistance
 from elspeth.contracts.plugin_capabilities import WebConfigAuthority
 from elspeth.contracts.safe_validation_errors import safe_validation_error_text
 from elspeth.contracts.schema_contract_factory import create_contract_from_config
+from elspeth.contracts.source_end import SourceNotReadToEndError
 from elspeth.contracts.wire_visible_identity import reject_operator_required_placeholder_value
 from elspeth.plugins.aws_s3_common import build_s3_client
 from elspeth.plugins.infrastructure.base import BaseSource
@@ -54,12 +55,15 @@ from elspeth.plugins.infrastructure.schema_factory import create_schema_from_con
 from elspeth.plugins.infrastructure.text_decoding import (
     BYTE_ESCAPE_ERRORS,
     EscapedTextPieces,
+    code_unit_bytes,
     contains_escaped_bytes,
     decoding_codec,
     escaped_line_to_bytes,
+    is_misread_to_the_end,
     line_byte_codec_from_head,
 )
 from elspeth.plugins.sources._csv_records import CSVRecordReader, CSVSizeError
+from elspeth.plugins.sources._early_end import LoadedRows, StopEvidence, csv_header_names_reason, csv_stop_reason, end_early, misread_reason
 from elspeth.plugins.sources._schema_admission import admit_source_row
 from elspeth.plugins.sources.field_normalization import (
     ExternalHeaderError,
@@ -618,8 +622,8 @@ class _BoundedDecodedLineIterator:
         self._logical_chars = 0
         self._pending_terminator_chars = 0
 
-    def skip_rest_of_line(self) -> None:
-        """Discard the unread remainder of an oversized physical line.
+    def skip_rest_of_line(self) -> bool:
+        """Discard the unread remainder of an oversized physical line; say whether the text ended with it.
 
         Reads in chunks bounded by the record limit so an oversized line is
         never held in memory whole, then resets the record budget so the next
@@ -631,8 +635,10 @@ class _BoundedDecodedLineIterator:
             if chunk == "":
                 break
             self._last_read_ended_line = chunk.endswith(("\n", "\r"))
+        text_ended = not self._last_read_ended_line
         self._last_read_ended_line = True
         self.finish_record()
+        return text_ended
 
 
 class _BoundedJSONTokenReader:
@@ -942,7 +948,7 @@ class AWSS3Source(BaseSource):
     name = "aws_s3"
     determinism = Determinism.IO_READ
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:e189a19ae347693d"
+    source_file_hash: str | None = "sha256:765a186990d43f90"
     config_model = AWSS3SourceConfig
     web_config_authority = WebConfigAuthority.OPERATOR_PROFILED
 
@@ -1154,7 +1160,8 @@ class AWSS3Source(BaseSource):
 
         latency_ms = (time.perf_counter() - started) * 1000
         self._active_download = download
-        parser: Generator[SourceRow, None, None] | None = None
+        parser: LoadedRows | None = None
+        stop: SourceNotReadToEndError | None = None
         try:
             _record_download_call(
                 ctx,
@@ -1172,8 +1179,10 @@ class AWSS3Source(BaseSource):
                 parser = self._load_jsonl(download.handle, ctx)
 
             while not self._is_closed():
-                row = next(parser, _ROW_EXHAUSTED)
-                if row is _ROW_EXHAUSTED:
+                try:
+                    row = next(parser)
+                except StopIteration as end:
+                    stop = end.value
                     break
                 if self._is_closed():
                     break
@@ -1184,6 +1193,8 @@ class AWSS3Source(BaseSource):
                     self.set_schema_contract(self._contract_builder.contract.with_locked())
                 elif self.get_schema_contract() is None:
                     self.set_schema_contract(create_contract_from_config(self._schema_config).with_locked())
+            if stop is not None:
+                raise stop
         finally:
             if parser is not None:
                 parser.close()
@@ -1191,36 +1202,30 @@ class AWSS3Source(BaseSource):
                 self._active_download = None
             download.close()
 
-    def _file_error(
+    def _end_early(
         self,
         ctx: SourceContext,
-        message: str,
+        reason: str,
+        evidence: StopEvidence | None = None,
         *,
         source_row_index: int = 0,
-    ) -> Generator[SourceRow, None, None]:
-        """Record a file-level parse failure as one quarantined row.
+    ) -> Generator[SourceRow, None, SourceNotReadToEndError]:
+        """Record why the rest of the object cannot be read.
 
         ``source_row_index`` must be the next index this load has not yet
         used: a streaming parser can fail after earlier records were already
         yielded, and reusing index 0 would collide with the first emitted row
         (landscape rows are unique per run, source node and source row index).
         """
-        raw_row = {**self._audit_object_identity(), "error": message}
-        ctx.record_validation_error(
-            row=raw_row,
-            error=message,
-            schema_mode="parse",
+        return end_early(
+            ctx,
+            row={**self._audit_object_identity(), "error": reason, **(evidence or {})},
+            reason=reason,
             destination=self._on_validation_failure,
+            source_row_index=source_row_index,
         )
-        if self._on_validation_failure != "discard":
-            yield SourceRow.quarantined(
-                row=raw_row,
-                error=message,
-                destination=self._on_validation_failure,
-                source_row_index=source_row_index,
-            )
 
-    def _load_csv(self, handle: BinaryIO, ctx: SourceContext) -> Generator[SourceRow, None, None]:
+    def _load_csv(self, handle: BinaryIO, ctx: SourceContext) -> LoadedRows:
         encoding = self._csv_options.encoding
         pieces = EscapedTextPieces(handle, encoding)
         reader = CSVRecordReader(pieces, delimiter=self._csv_options.delimiter, max_record_chars=self._max_record_chars)
@@ -1235,17 +1240,21 @@ class AWSS3Source(BaseSource):
                     raw_headers = next(reader, _ROW_EXHAUSTED)
                     if raw_headers != []:
                         break
-            except (csv.Error, UnicodeDecodeError):
-                yield from self._file_error(ctx, "CSV header could not be parsed safely")
-                return
+            except csv.Error as exc:
+                return (yield from self._end_early(ctx, csv_stop_reason(reader, exc)))
+            except UnicodeDecodeError:
+                return (yield from self._end_early(ctx, f"CSV decode error: the codec refuses the object as {encoding}"))
             if raw_headers is _ROW_EXHAUSTED:
-                yield from self._file_error(ctx, "CSV parse error: empty file contains no header row")
-                return
+                # Read to its end: there is nothing in it.
+                message = "CSV parse error: empty file contains no header row"
+                yield from self._quarantine_parse_row(ctx, {**self._audit_object_identity(), "error": message}, message, 0)
+                return None
             if reader.record_is_undecodable:
-                yield from self._file_error(
-                    ctx, f"CSV decode error at {reader.record_lines}: the header holds bytes that are not valid {encoding}"
+                return (
+                    yield from self._end_early(
+                        ctx, f"CSV decode error at {reader.record_lines}: the header holds bytes that are not valid {encoding}"
+                    )
                 )
-                return
             try:
                 self._field_resolution = resolve_field_names(
                     raw_headers=raw_headers,
@@ -1253,8 +1262,7 @@ class AWSS3Source(BaseSource):
                     columns=None,
                 )
             except ExternalHeaderError:
-                yield from self._file_error(ctx, "CSV header could not be resolved safely")
-                return
+                return (yield from self._end_early(ctx, csv_header_names_reason(reader)))
             headers = self._field_resolution.final_headers
         elif self._columns is not None:
             self._field_resolution = resolve_field_names(
@@ -1292,34 +1300,41 @@ class AWSS3Source(BaseSource):
                 # The reader read this record to its verified end in
                 # bounded pieces and kept nothing of it.
                 row_count += 1
-                yield from self._quarantine_parse_row(ctx, {"__row_number__": str(row_count)}, str(exc), row_count - 1)
+                evidence = {"__row_number__": str(row_count)}
+                if reader.at_end and pieces.ends_in_half_a_character:
+                    reason = misread_reason(encoding, reader.start_line)
+                    return (yield from self._end_early(ctx, reason, evidence, source_row_index=row_count - 1))
+                yield from self._quarantine_parse_row(ctx, evidence, str(exc), row_count - 1)
                 continue
             # A CSV record may span physical lines and a csv.Error or
             # decode failure leaves the reader state untrustworthy, so the
-            # loader cannot resync: it stops and says so in the record.
-            except (csv.Error, UnicodeDecodeError):
+            # loader cannot resync: it stops and says so.
+            except (csv.Error, UnicodeDecodeError) as exc:
                 row_count += 1
-                yield from self._quarantine_parse_row(
-                    ctx,
-                    {"__row_number__": str(row_count)},
-                    f"CSV record could not be parsed safely; processing stopped at row {row_count} and later records were not read",
-                    row_count - 1,
+                reason = (
+                    csv_stop_reason(reader, exc)
+                    if isinstance(exc, csv.Error)
+                    else f"CSV decode error at line {reader.line_num + 1}: the codec refuses the text as {encoding}"
                 )
-                return
+                return (yield from self._end_early(ctx, reason, {"__row_number__": str(row_count)}, source_row_index=row_count - 1))
             if values is _ROW_EXHAUSTED:
-                return
+                return None
             if not values:
                 continue
             row_count += 1
             if reader.record_is_undecodable:
                 raw_bytes = escaped_line_to_bytes(reader.raw_record, pieces.line_codec, line_number=reader.start_line)
+                evidence = {
+                    "__raw_bytes_hex__": raw_bytes.hex(),
+                    "__line_number__": str(reader.line_num),
+                    "__row_number__": str(row_count),
+                }
+                if is_misread_to_the_end(raw_bytes, pieces.line_codec.codec):
+                    reason = misread_reason(encoding, reader.start_line)
+                    return (yield from self._end_early(ctx, reason, evidence, source_row_index=row_count - 1))
                 yield from self._quarantine_parse_row(
                     ctx,
-                    {
-                        "__raw_bytes_hex__": raw_bytes.hex(),
-                        "__line_number__": str(reader.line_num),
-                        "__row_number__": str(row_count),
-                    },
+                    evidence,
                     f"CSV decode error at {reader.record_lines}: the record holds bytes that are not valid {encoding}",
                     row_count - 1,
                 )
@@ -1335,13 +1350,15 @@ class AWSS3Source(BaseSource):
             row = dict(zip(headers, values, strict=True))
             yield from self._validate_and_yield(row, ctx, source_row_index=row_count - 1)
 
-    def _load_jsonl(self, handle: BinaryIO, ctx: SourceContext) -> Generator[SourceRow, None, None]:
+    def _load_jsonl(self, handle: BinaryIO, ctx: SourceContext) -> LoadedRows:
         # BYTE_ESCAPE_ERRORS keeps an undecodable code unit on its own line for
         # every codec; surrogateescape cannot for UTF-16/UTF-32, where the
         # decode error aborted the whole read-ahead chunk.
+        encoding = self._json_options.encoding
         head = handle.read(4)
+        line_codec = line_byte_codec_from_head(head, decoding_codec(encoding))
+        ends_in_half_a_character = handle.seek(0, io.SEEK_END) % code_unit_bytes(line_codec.codec) != 0
         handle.seek(0)
-        line_codec = line_byte_codec_from_head(head, decoding_codec(self._json_options.encoding))
         stream = io.TextIOWrapper(
             handle,
             encoding=decoding_codec(self._json_options.encoding),
@@ -1359,8 +1376,17 @@ class AWSS3Source(BaseSource):
                     # JSONL is newline-framed: drop the rest of this line and
                     # carry on with the next one rather than abandoning the
                     # remainder of the object.
-                    lines.skip_rest_of_line()
+                    text_ended = lines.skip_rest_of_line()
                     line_number += 1
+                    if text_ended and ends_in_half_a_character:
+                        return (
+                            yield from self._end_early(
+                                ctx,
+                                misread_reason(encoding, line_number),
+                                {"__line_number__": line_number},
+                                source_row_index=line_number - 1,
+                            )
+                        )
                     yield from self._quarantine_parse_row(
                         ctx,
                         {"__line_number__": line_number},
@@ -1370,25 +1396,30 @@ class AWSS3Source(BaseSource):
                     continue
                 except UnicodeDecodeError:
                     line_number += 1
-                    yield from self._quarantine_parse_row(
-                        ctx,
-                        {**self._audit_object_identity(), "__line_number__": line_number},
-                        f"JSONL record has invalid encoded text; processing stopped at line {line_number} and later records were not read",
-                        line_number - 1,
+                    return (
+                        yield from self._end_early(
+                            ctx,
+                            f"JSONL decode error at line {line_number}: the codec refuses the text as {encoding}",
+                            {"__line_number__": line_number},
+                            source_row_index=line_number - 1,
+                        )
                     )
-                    return
                 if raw_line is _ROW_EXHAUSTED:
-                    return
+                    return None
                 line_number += 1
                 line = raw_line.strip()
                 if not line:
                     continue
                 if contains_escaped_bytes(raw_line):
                     raw_bytes = escaped_line_to_bytes(raw_line.rstrip("\r\n"), line_codec, line_number=line_number)
+                    evidence: dict[str, str | int] = {"__raw_bytes_hex__": raw_bytes.hex(), "__line_number__": line_number}
+                    if is_misread_to_the_end(raw_bytes, line_codec.codec):
+                        reason = misread_reason(encoding, line_number)
+                        return (yield from self._end_early(ctx, reason, evidence, source_row_index=line_number - 1))
                     yield from self._quarantine_parse_row(
                         ctx,
-                        {"__raw_bytes_hex__": raw_bytes.hex(), "__line_number__": line_number},
-                        f"JSON parse error at line {line_number}: invalid {self._json_options.encoding} encoding",
+                        evidence,
+                        f"JSON parse error at line {line_number}: invalid {encoding} encoding",
                         line_number - 1,
                     )
                     continue
@@ -1407,7 +1438,7 @@ class AWSS3Source(BaseSource):
             if not stream.closed:
                 stream.detach()
 
-    def _load_json_array(self, handle: BinaryIO, ctx: SourceContext) -> Generator[SourceRow, None, None]:
+    def _load_json_array(self, handle: BinaryIO, ctx: SourceContext) -> LoadedRows:
         try:
             import ijson
         except ImportError as exc:
@@ -1434,10 +1465,9 @@ class AWSS3Source(BaseSource):
                     message = "JSON object could not be parsed within configured bounds"
                     if source_row_index:
                         message = f"{message}; {source_row_index} rows were already emitted from this document before it proved invalid"
-                    yield from self._file_error(ctx, message, source_row_index=source_row_index)
-                    return
+                    return (yield from self._end_early(ctx, message, source_row_index=source_row_index))
                 if row is _ROW_EXHAUSTED:
-                    return
+                    return None
                 yield from self._validate_and_yield(row, ctx, source_row_index=source_row_index)
                 source_row_index += 1
         finally:

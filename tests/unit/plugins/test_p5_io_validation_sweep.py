@@ -13,7 +13,7 @@ import csv
 import importlib.util
 import io
 import typing
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from typing import Any, Literal
 
 import pytest
@@ -23,6 +23,7 @@ from pydantic.fields import FieldInfo
 from elspeth.plugins.infrastructure import config_base
 from elspeth.plugins.infrastructure.discovery import discover_all_plugins
 from tests.fixtures.factories import make_source_context
+from tests.helpers.source_rows import rows_until_cut_short
 
 _OBSERVED: dict[str, Any] = {"mode": "observed"}
 _NON_TEXT_CODECS = ("base64", "rot13", "hex", "zlib")
@@ -276,11 +277,11 @@ def test_text_source_strips_a_leading_utf8_bom_only(tmp_path: Any) -> None:
     assert [row.row["line"] for row in rows] == ["hello", "\ufeffworld"]
 
 
-def _s3(payload: bytes, **overrides: Any) -> list[Any]:
+def _s3(payload: bytes, read: Callable[..., list[Any]] = list, **overrides: Any) -> list[Any]:
     from tests.unit.plugins.sources.test_aws_s3_source import _source_for
 
     source, _, ctx = _source_for(payload, **overrides)
-    return list(source.load(ctx))
+    return read(source.load(ctx))
 
 
 @pytest.mark.parametrize("terminator", [b"\n", b"\r", b"\r\n"], ids=["lf", "cr", "crlf"])
@@ -487,8 +488,10 @@ def test_s3_jsonl_utf16_oversized_line_with_undecodable_remainder_is_quarantined
         payload = head + oversized + b"\x41"
         expected = [(False, 0), (True, 1)]
 
+    # Half a character at the end of the file: the last line may be misread, line ends included.
+    read = rows_until_cut_short if tail == "odd-byte-at-eof" else list
     try:
-        rows = _s3(payload, format="jsonl", json_options={"encoding": "utf-16"}, max_record_chars=20)
+        rows = _s3(payload, read, format="jsonl", json_options={"encoding": "utf-16"}, max_record_chars=20)
     except UnicodeDecodeError as exc:
         pytest.fail(f"run aborted while skipping the oversized line instead of quarantining it: {exc}")
 

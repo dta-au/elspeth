@@ -10,7 +10,7 @@ at parse time per canonical JSON policy. Use null for missing values.
 """
 
 import json
-from collections.abc import Iterator, Mapping
+from collections.abc import Generator, Iterator, Mapping
 from typing import Any, Literal
 
 from pydantic import Field, JsonValue, ValidationError, model_validator
@@ -22,6 +22,7 @@ from elspeth.contracts.json_parser import check_json_depth
 from elspeth.contracts.plugin_assistance import ComposerHint, PluginAssistance
 from elspeth.contracts.safe_validation_errors import safe_validation_error_text
 from elspeth.contracts.schema_contract_factory import create_contract_from_config
+from elspeth.contracts.source_end import SourceNotReadToEndError
 from elspeth.contracts.source_read_verification import MAX_JSON_DEPTH
 from elspeth.plugins.infrastructure.base import BaseSource
 from elspeth.plugins.infrastructure.config_base import (
@@ -37,8 +38,10 @@ from elspeth.plugins.infrastructure.text_decoding import (
     contains_escaped_bytes,
     decoding_codec,
     escaped_line_to_bytes,
+    is_misread_to_the_end,
     line_byte_codec,
 )
+from elspeth.plugins.sources._early_end import LoadedRows, StopEvidence, end_early, misread_reason
 from elspeth.plugins.sources._schema_admission import admit_source_row
 from elspeth.plugins.sources.field_normalization import (
     ExternalHeaderError,
@@ -149,7 +152,7 @@ class JSONSource(BaseSource):
     name = "json"
     determinism = Determinism.IO_READ
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:1c14b61f59ee53f4"
+    source_file_hash: str | None = "sha256:a12903fba7062334"
     config_model = JSONSourceConfig
     # Override parent type - SourceDataConfig requires this to be set
     _on_validation_failure: str
@@ -245,7 +248,8 @@ class JSONSource(BaseSource):
 
         Raises:
             FileNotFoundError: If file does not exist.
-            ValueError: If JSON is invalid or not an array.
+            SourceNotReadToEndError: After the last row, if the rest of the
+                file cannot be read, or none of it.
         """
         if not self._path.exists():
             raise FileNotFoundError(f"JSON file not found: {self._path}")
@@ -254,9 +258,9 @@ class JSONSource(BaseSource):
         self._first_valid_row_processed = False
 
         if self._format == "jsonl":
-            yield from self._load_jsonl(ctx)
+            stop = yield from self._load_jsonl(ctx)
         else:
-            yield from self._load_json_array(ctx)
+            stop = yield from self._load_json_array(ctx)
 
         # CRITICAL: keep contract state consistent when no valid rows were seen.
         # Mirrors CSVSource behavior for all-invalid/empty inputs.
@@ -264,8 +268,21 @@ class JSONSource(BaseSource):
             self.set_schema_contract(self._contract_builder.contract.with_locked())
         elif self.get_schema_contract() is None:
             self.set_schema_contract(create_contract_from_config(self._schema_config).with_locked())
+        if stop is not None:
+            raise stop
 
-    def _load_jsonl(self, ctx: SourceContext) -> Iterator[SourceRow]:
+    def _end_early(
+        self, ctx: SourceContext, evidence: StopEvidence, reason: str, *, source_row_index: int = 0
+    ) -> Generator[SourceRow, None, SourceNotReadToEndError]:
+        return end_early(
+            ctx,
+            row={"file_path": str(self._path), **evidence},
+            reason=reason,
+            destination=self._on_validation_failure,
+            source_row_index=source_row_index,
+        )
+
+    def _load_jsonl(self, ctx: SourceContext) -> LoadedRows:
         """Load from JSONL format (one JSON object per line).
 
         Per the three-tier trust model (docs/guides/data-trust-and-error-handling.md
@@ -284,7 +301,13 @@ class JSONSource(BaseSource):
                 for line_num, raw_line in enumerate(f, start=1):
                     if contains_escaped_bytes(raw_line):
                         raw_bytes = escaped_line_to_bytes(raw_line, line_codec, line_number=line_num)
-                        raw_row = {"__raw_bytes_hex__": raw_bytes.hex(), "__line_number__": line_num}
+                        raw_row: dict[str, str | int] = {"__raw_bytes_hex__": raw_bytes.hex(), "__line_number__": line_num}
+                        if is_misread_to_the_end(raw_bytes, line_codec.codec):
+                            return (
+                                yield from self._end_early(
+                                    ctx, raw_row, misread_reason(self._encoding, line_num), source_row_index=line_num - 1
+                                )
+                            )
                         error_msg = f"JSON parse error at line {line_num}: invalid {self._encoding} encoding"
                         quarantined = self._record_parse_error(
                             ctx=ctx,
@@ -329,23 +352,23 @@ class JSONSource(BaseSource):
             # handler (utf-16/utf-32 without a BOM raise at the start of the
             # stream). Treat as an external parse failure.
             error_line = line_num + 1
-            raw_row = {"file_path": str(self._path), "__line_number__": error_line}
-            error_msg = f"JSON parse error at line {error_line}: invalid {self._encoding} encoding ({e})"
-            quarantined = self._record_parse_error(
-                ctx=ctx,
-                row=raw_row,
-                error_msg=error_msg,
-                source_row_index=error_line - 1,
+            return (
+                yield from self._end_early(
+                    ctx,
+                    {"__line_number__": error_line},
+                    f"JSON parse error at line {error_line}: invalid {self._encoding} encoding ({e})",
+                    source_row_index=error_line - 1,
+                )
             )
-            if quarantined is not None:
-                yield quarantined
+        return None
 
-    def _load_json_array(self, ctx: SourceContext) -> Iterator[SourceRow]:
+    def _load_json_array(self, ctx: SourceContext) -> LoadedRows:
         """Load from JSON array format.
 
         Per the three-tier trust model (docs/guides/data-trust-and-error-handling.md
         §The Three-Tier Trust Model), external data (Tier 3) that fails to parse or
-        decode is quarantined, not crash the pipeline.
+        decode never crashes the pipeline. The document is one whole: if it cannot
+        be read, none of its rows can, and the source says so.
         """
         try:
             with open(self._path, encoding=self._read_encoding) as f:
@@ -363,33 +386,14 @@ class JSONSource(BaseSource):
                     else:
                         # ValueError from reject_nonfinite_constant (NaN/Infinity)
                         error_msg = f"JSON parse error: {e}"
-                    quarantined = self._record_parse_error(
-                        ctx=ctx,
-                        row={"file_path": str(self._path), "error": error_msg},
-                        error_msg=error_msg,
-                        source_row_index=0,
-                    )
-                    if quarantined is not None:
-                        yield quarantined
-                    return  # Stop processing this file
+                    return (yield from self._end_early(ctx, {"error": error_msg}, error_msg))
         except UnicodeDecodeError as e:
-            # Invalid byte sequences in external file - quarantine, don't crash.
-            # Matches JSONL mode's outer UnicodeDecodeError handler.
-            error_msg = f"JSON parse error: invalid {self._encoding} encoding ({e})"
-            quarantined = self._record_parse_error(
-                ctx=ctx,
-                row={"file_path": str(self._path)},
-                error_msg=error_msg,
-                source_row_index=0,
-            )
-            if quarantined is not None:
-                yield quarantined
-            return
+            return (yield from self._end_early(ctx, {}, f"JSON parse error: invalid {self._encoding} encoding ({e})"))
 
         # Extract from nested key if specified
         # Per the three-tier trust model (docs/guides/data-trust-and-error-handling.md
         # §The Three-Tier Trust Model), structural mismatches in external data are
-        # quarantined, not exceptions. This handles:
+        # recorded, not exceptions. This handles:
         # 1. data_key configured but JSON root is a list (not dict)
         # 2. data_key configured but key doesn't exist in JSON object
         # 3. data_key extraction results in non-list
@@ -397,46 +401,25 @@ class JSONSource(BaseSource):
             # Check 1: Root must be a dict to use data_key
             if not isinstance(data, dict):
                 error_msg = f"Cannot extract data_key '{self._data_key}': expected JSON object, got {type(data).__name__}"
-                quarantined = self._record_parse_error(
-                    ctx=ctx,
-                    row={"file_path": str(self._path), "structure_error": error_msg},
-                    error_msg=error_msg,
-                    source_row_index=0,
-                )
-                if quarantined is not None:
-                    yield quarantined
-                return
+                return (yield from self._end_early(ctx, {"structure_error": error_msg}, error_msg))
 
             # Check 2: Key must exist in the dict
             if self._data_key not in data:
-                error_msg = f"data_key '{self._data_key}' not found in JSON object. Available keys: {list(data.keys())}"
-                quarantined = self._record_parse_error(
-                    ctx=ctx,
-                    row={"file_path": str(self._path), "structure_error": error_msg},
-                    error_msg=error_msg,
-                    source_row_index=0,
-                )
-                if quarantined is not None:
-                    yield quarantined
-                return
+                # The keys the document has are evidence, not a reason to print.
+                error_msg = f"data_key '{self._data_key}' not found in JSON object"
+                structure_error = f"{error_msg}. Available keys: {list(data.keys())}"
+                return (yield from self._end_early(ctx, {"structure_error": structure_error}, error_msg))
 
             data = data[self._data_key]
 
         # Check 3: Data must be a list (either root or extracted via data_key)
         if not isinstance(data, list):
             error_msg = f"Expected JSON array, got {type(data).__name__}"
-            quarantined = self._record_parse_error(
-                ctx=ctx,
-                row={"file_path": str(self._path), "structure_error": error_msg},
-                error_msg=error_msg,
-                source_row_index=0,
-            )
-            if quarantined is not None:
-                yield quarantined
-            return
+            return (yield from self._end_early(ctx, {"structure_error": error_msg}, error_msg))
 
         for source_row_index, row in enumerate(data):
             yield from self._validate_and_yield(row, ctx, source_row_index=source_row_index)
+        return None
 
     def _prepare_normalized_row_keys(self, row: Any) -> tuple[dict[str, JsonValue], FieldResolution]:
         """Normalize JSON keys to valid Python identifiers.

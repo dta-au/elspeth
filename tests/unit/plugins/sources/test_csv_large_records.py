@@ -2,6 +2,7 @@
 
 import csv
 import weakref
+from collections.abc import Iterator
 from pathlib import Path
 from unittest.mock import patch
 
@@ -11,22 +12,29 @@ from elspeth.contracts import SourceRow
 from elspeth.plugins.sources._csv_records import CSVRecordReader
 from elspeth.plugins.sources.csv_source import CSVSource
 from tests.fixtures.factories import make_operation_context, make_source_context
+from tests.helpers.source_rows import rows_until_cut_short
 from tests.unit.plugins.sources.test_aws_s3_source import _source_for
 from tests.unit.plugins.sources.test_azure_blob_source import PATCH_AUTH, _base_config, _fake_blob_service, _make_source
 
 
 def _load(tmp_path: Path, plugin: str, text: str) -> list[SourceRow]:
+    return list(_stream(tmp_path, plugin, text))
+
+
+def _stream(tmp_path: Path, plugin: str, text: str) -> Iterator[SourceRow]:
     if plugin == "aws_s3":
         s3, _, ctx = _source_for(text.encode("utf-8"))
-        return list(s3.load(ctx))
+        yield from s3.load(ctx)
+        return
     if plugin == "azure_blob":
         blob = _make_source(_base_config())
         with patch(PATCH_AUTH, return_value=_fake_blob_service(text.encode("utf-8"))):
-            return list(blob.load(make_operation_context(plugin_name=plugin)))
+            yield from blob.load(make_operation_context(plugin_name=plugin))
+        return
     path = tmp_path / "large.csv"
     path.write_bytes(text.encode("utf-8"))
     source = CSVSource({"path": str(path), "schema": {"mode": "observed"}, "on_validation_failure": "quarantine"})
-    return list(source.load(make_source_context(plugin_name=plugin)))
+    yield from source.load(make_source_context(plugin_name=plugin))
 
 
 @pytest.mark.parametrize("plugin", ["csv", "azure_blob", "aws_s3"])
@@ -74,14 +82,14 @@ def test_skipped_oversized_preamble_keeps_the_header_and_first_index(tmp_path: P
 
 
 def test_oversized_header_never_reinterprets_the_first_data_row_as_a_header(tmp_path: Path) -> None:
-    rows = _load(tmp_path, "csv", "x" * 1_000_001 + ",body\n1,after\n2,last\n")
+    rows = rows_until_cut_short(_stream(tmp_path, "csv", "x" * 1_000_001 + ",body\n1,after\n2,last\n"))
     assert len(rows) == 1
     assert rows[0].is_quarantined
 
 
 @pytest.mark.parametrize("plugin", ["csv", "azure_blob"])
 def test_bad_quotes_after_overflow_forbid_continuation(tmp_path: Path, plugin: str) -> None:
-    rows = _load(tmp_path, plugin, 'id,body\n1,"' + "x" * 1_000_001 + '"invalid\n2,after\n')
+    rows = rows_until_cut_short(_stream(tmp_path, plugin, 'id,body\n1,"' + "x" * 1_000_001 + '"invalid\n2,after\n'))
     assert len(rows) == 1
     assert rows[0].is_quarantined
     assert rows[0].quarantine_error is not None
@@ -142,11 +150,13 @@ def test_record_budget_rejects_only_the_oversized_row(tmp_path: Path, plugin: st
 @pytest.mark.parametrize("plugin", ["csv", "azure_blob", "aws_s3"])
 def test_large_unterminated_quoted_field_stops_at_one_parse_error(tmp_path: Path, plugin: str) -> None:
     text = 'id,body\n0,earlier\n1,"' + "x" * 200_000 + "\n2,inside\n3,still inside\n"
-    rows = _load(tmp_path, plugin, text)
+    rows = rows_until_cut_short(_stream(tmp_path, plugin, text))
     assert [(row.source_row_index, row.is_quarantined) for row in rows] == [(0, False), (1, True)]
     assert rows[0].row == {"id": "0", "body": "earlier"}
+    assert rows[1].quarantine_error == "CSV parse error: the quoted field in the record that starts at line 3 is never closed"
     if plugin != "aws_s3":
-        assert int(rows[1].row["__line_number__"]) == 5
+        # The line to look at is where the quote was opened, not the last line of the file.
+        assert int(rows[1].row["__line_number__"]) == 3
 
 
 def test_early_stop_releases_unread_chunks_without_cyclic_collection() -> None:
