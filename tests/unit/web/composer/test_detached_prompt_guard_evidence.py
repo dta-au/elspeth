@@ -5,7 +5,15 @@ import json
 import pytest
 
 from elspeth.contracts.composer_llm_audit import ToolContractDialect
-from elspeth.contracts.composer_messages import ToolCallRecord, ToolResultMessage, lower_for_provider
+from elspeth.contracts.composer_messages import (
+    AssistantMessage,
+    ComposerMessage,
+    SystemMessage,
+    ToolCallRecord,
+    ToolResultMessage,
+    UserMessage,
+    lower_for_provider,
+)
 from elspeth.contracts.composer_result_origin import ToolResultOrigin, ToolResultVariant
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.prompt_guard import PromptGuardContentPart
@@ -56,6 +64,24 @@ def test_transport_refuses_changes_to_aliased_tool_rows(edit: str) -> None:
 
     with pytest.raises(AuditIntegrityError, match="Tool result changed before physical dispatch"):
         projection.evidence.for_transport(wire_messages)
+
+
+@pytest.mark.parametrize(
+    "message", [SystemMessage("rules"), UserMessage("question"), AssistantMessage(("one", "two"))], ids=lambda message: message.role
+)
+def test_transport_hands_over_the_rows_it_compared(message: ComposerMessage) -> None:
+    projection = lower_for_provider([message])
+    (row,) = json.loads(canonical_json(projection.messages))
+    marked = {**row, "cache_control": {"type": "ephemeral"}}
+    (sent,) = projection.evidence.for_transport([marked])
+    assert sent is marked
+    assert sent == {**row, "cache_control": {"type": "ephemeral"}}
+
+    # The added marker excuses no other change, and only the exact marker is excused.
+    for change in ({"content": "changed"}, {"name": "added"}, {"cache_control": {"type": "ephemeral", "ttl": "5m"}}):
+        for changed in ({**row, **change}, {**marked, **change}):
+            with pytest.raises(AuditIntegrityError, match="Message changed before physical dispatch"):
+                projection.evidence.for_transport([changed])
 
 
 def test_planner_replay_content_is_preserved_until_canonical_serialization() -> None:

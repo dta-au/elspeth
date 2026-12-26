@@ -1,4 +1,4 @@
-"""The tool definitions that the Composer sends to a model provider.
+"""The messages and tool definitions that the Composer sends to a model provider.
 
 ELSPETH writes every key here, so each record is closed. Only ``parameters`` stays
 open: it is a JSON Schema document, whose keys the JSON Schema standard decides.
@@ -37,6 +37,82 @@ class FunctionTool(TypedDict):
     type: Literal["function"]
     function: SentToolFunction
     cache_control: NotRequired[CacheControl]
+
+
+class ProviderToolCallFunction(TypedDict):
+    """The tool a call names, and its arguments as JSON text."""
+
+    name: str
+    arguments: str
+
+
+class ProviderToolCall(TypedDict):
+    """One tool call of an assistant message, as it is sent back to the provider."""
+
+    id: str
+    type: Literal["function"]
+    function: ProviderToolCallFunction
+
+
+class ReplayCacheControl(CacheControl):
+    """The cache marker of a replayed assistant block, which may carry a lifetime."""
+
+    ttl: NotRequired[Literal["5m", "1h"]]
+
+
+class ProviderTextBlock(TypedDict):
+    """One text block of a system message or of a replayed assistant message."""
+
+    type: Literal["text"]
+    text: str
+    cache_control: NotRequired[ReplayCacheControl | None]
+
+
+class ProviderThinkingBlock(TypedDict):
+    type: Literal["thinking"]
+    thinking: str
+    signature: str
+
+
+class ProviderRedactedThinkingBlock(TypedDict):
+    type: Literal["redacted_thinking"]
+    data: str
+
+
+class ProviderSystemMessage(TypedDict):
+    role: Literal["system"]
+    content: str | list[ProviderTextBlock]
+    cache_control: NotRequired[CacheControl]
+
+
+class ProviderUserMessage(TypedDict):
+    role: Literal["user"]
+    content: str
+    cache_control: NotRequired[CacheControl]
+
+
+class ProviderAssistantMessage(TypedDict):
+    """``content`` is absent, null, text, several texts or text blocks, as the provider wrote it.
+
+    Several texts are a tuple when lowered and a list after a JSON round trip.
+    """
+
+    role: Literal["assistant"]
+    content: NotRequired[str | tuple[str, ...] | list[str] | list[ProviderTextBlock] | None]
+    tool_calls: NotRequired[list[ProviderToolCall]]
+    thinking_blocks: NotRequired[list[ProviderThinkingBlock | ProviderRedactedThinkingBlock]]
+    cache_control: NotRequired[CacheControl]
+
+
+class ProviderToolMessage(TypedDict):
+    role: Literal["tool"]
+    tool_call_id: str
+    content: str
+    cache_control: NotRequired[CacheControl]
+
+
+type ProviderMessage = ProviderSystemMessage | ProviderUserMessage | ProviderAssistantMessage | ProviderToolMessage
+"""One entry of a request's ``messages`` list."""
 
 
 @dataclass(frozen=True, slots=True)
