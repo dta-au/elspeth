@@ -114,9 +114,9 @@ class CSVRecordReader(Iterator[list[str]]):
         return self.at_end and self._skipped_no_text
 
     @property
-    def last_record_hides_line_end(self) -> bool:
-        """Whether the record just read is the last one and holds the byte of a line end not read as one."""
-        return self.at_end and (self._dropped_line_end or hides_line_end(self.raw_record))
+    def record_hides_line_end(self) -> bool:
+        """Whether the record just read holds the byte of a line end that was not read as one."""
+        return self._dropped_line_end or hides_line_end(self.raw_record)
 
     @property
     def record_lines(self) -> str:

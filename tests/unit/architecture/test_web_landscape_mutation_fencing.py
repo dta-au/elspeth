@@ -1243,7 +1243,9 @@ _EXPECTED_CALL_COUNT = 265
 # NodeStateGuard._close_after_a_stopped_wait -> complete_node_state: one arrival, 273 -> 274.
 # update_node_output_contract moves within SinkExecutor from _run_sink_boundary_checks to
 # _bind_original_headers with the same member token. Still 274.
-_EXPECTED_PRODUCTION_CALLER_SHA256 = "e778e6f9229250503f8b03348f1b829f8db822af0cd12024f609017fa2372ac6"
+# record_run_source moves within SourceLifecycleRecorder from record_run_source_lifecycle to _record,
+# which the new record_source_end shares, with the same coordination token. 265 with the row above.
+_EXPECTED_PRODUCTION_CALLER_SHA256 = "ab21712b6f007b1f1392ac171e091744968262fd2a38205063c190708559fafb"
 # C4 (recorded FAILED verdict): 138 -> 143, d3b83b4c… -> the value below. Arrived:
 # ExecutionRepository.complete_aggregation_failure -> insert_batch_transform_errors_on,
 # -> NodeStateRepository.record_routing_event_on, -> NodeStateRepository.complete_node_state_on,

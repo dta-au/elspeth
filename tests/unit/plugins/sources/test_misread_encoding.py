@@ -68,6 +68,13 @@ def test_a_file_with_only_a_header_has_no_rows(tmp_path: Path, plugin: str, enco
     assert source.errors == []
 
 
+@pytest.mark.parametrize("plugin", PLUGINS)
+def test_a_strange_name_in_a_header_with_a_line_end_is_no_stop(tmp_path: Path, plugin: str) -> None:
+    rows = list(_read(tmp_path, plugin, "id,na\u2028me\n1,a\n2,b\n".encode()).rows())
+
+    assert [row.is_quarantined for row in rows] == [False, False]
+
+
 @pytest.mark.parametrize("case", list(_MISREAD_HEADERS))
 @pytest.mark.parametrize("skip_rows", [1, 3])
 def test_a_skipped_line_that_took_in_the_file_is_a_stop(tmp_path: Path, case: str, skip_rows: int) -> None:
@@ -77,6 +84,12 @@ def test_a_skipped_line_that_took_in_the_file_is_a_stop(tmp_path: Path, case: st
 
     assert [row.is_quarantined for row in rows] == [True]
     assert reason.startswith(_NO_LINE_END.format(line=1))
+
+
+def test_a_strange_title_with_a_line_end_is_skipped(tmp_path: Path) -> None:
+    rows = list(_read(tmp_path, "local", "ti\u2028tle\nid,name\n1,a\n".encode(), skip_rows=1).rows())
+
+    assert [row.row for row in rows] == [{"id": "1", "name": "a"}]
 
 
 @pytest.mark.parametrize("content", ["Report\tof May", 'title\n"two\r\nlines"', "one\ntwo\nthree\n", "one\ntwo\nthree"])

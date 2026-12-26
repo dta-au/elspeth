@@ -6154,7 +6154,7 @@ _REVIEWED_NON_SESSION_CONNECTIONS: tuple[WriterIdentity, ...] = (
         "write_connection",
         # The snapshot now also says how the source ended, compared with the
         # recorded state between the two reads. Both are the same SELECTs.
-        "6fac7c69a21ee9f9",
+        "bff0dbc5d22834e0",
         1,
         None,
     ),
@@ -6163,7 +6163,7 @@ _REVIEWED_NON_SESSION_CONNECTIONS: tuple[WriterIdentity, ...] = (
         "pending_source_snapshot_rows",
         "<non-session-write-connection>",
         "write_connection",
-        "54f0c31465d0bc97",
+        "465bd6836488a920",
         1,
         None,
     ),

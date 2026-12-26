@@ -1151,7 +1151,12 @@ EXPECTED_EVIDENCE_REGISTRY_SHA256 = "ce864e47072455449fc0498e7f0d5e39bf7f0fe25dd
 # 1aa8f764..., measured by the production harness). With the former digest put
 # back, the manifest differs in that history pin only. Previous registry pin
 # 083880a0...
-EXPECTED_CASE_REGISTRY_SHA256 = "fee1f86b4ee5c27aa593df6bd95eb0c13e391a250b7ab27163f005b09389bd10"
+# The CSV and JSON sources say where they stopped reading: the CSV digest moves
+# in fifteen node records, the JSON digest in one, and both in the reopen-resume
+# full history (1aa8f764... -> 693824f2..., measured by the production harness;
+# with both former digests put back the former history holds). Nothing else in
+# the registry changes. Previous registry pin fee1f86b...
+EXPECTED_CASE_REGISTRY_SHA256 = "4a533d79b44bb9264ef4e7f09e796c98d3ce6bcd7420bf41730ff702ec1cf25c"
 B2_COALESCE_POSITIVE_CASE_IDS = (
     "require-all-union",
     "require-all-nested",

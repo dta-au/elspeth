@@ -66,7 +66,7 @@ def rest_in_last_record(reader: CSVRecordReader, *, codec: str, encoding: str) -
     refused last record without a line end is reported as an unread rest. That
     alarm is false, and loud.
     """
-    if reader.at_end and code_unit_bytes(codec) > 1 and reader.last_record_hides_line_end:
+    if reader.at_end and code_unit_bytes(codec) > 1 and reader.record_hides_line_end:
         return no_line_end_reason(encoding, reader.start_line)
     return None
 

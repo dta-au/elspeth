@@ -60,7 +60,7 @@ class _StopAfterTwo(PassTransform):
 
 
 class _Pipeline:
-    def __init__(self, root: Path, file_format: str, on_validation_failure: str) -> None:
+    def __init__(self, root: Path, file_format: str, on_validation_failure: str, db: LandscapeDB | None = None) -> None:
         root.mkdir()
         self.source_type, content, options, self.named = _FILES[file_format]
         self.path = root / f"in.{file_format}"
@@ -75,7 +75,7 @@ class _Pipeline:
         self.sinks = {"output": CollectSink("output"), "quarantine": CollectSink("quarantine")}
         if on_validation_failure == "discard":
             del self.sinks["quarantine"]
-        self.db = LandscapeDB(f"sqlite:///{root / 'audit.db'}")
+        self.db = LandscapeDB(f"sqlite:///{root / 'audit.db'}") if db is None else db
         self.payloads = FilesystemPayloadStore(root / "payloads")
         self.checkpoints = CheckpointManager(self.db)
         settings = CheckpointSettings(enabled=True, frequency="every_row")
