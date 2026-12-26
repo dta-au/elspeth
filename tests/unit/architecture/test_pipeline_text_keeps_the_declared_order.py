@@ -22,6 +22,8 @@ from pathlib import Path
 
 import pytest
 
+from tests.helpers.tree_gate import iter_gate_sources
+
 _ROOT = Path(__file__).resolve().parents[3] / "src" / "elspeth"
 _YAML_WRITERS = frozenset({"dump", "dump_all", "safe_dump", "safe_dump_all", "serialize", "serialize_all", "emit"})
 _WAY_TO_THE_ENGINE = ("config_loading.py", "core/config.py", "web/composer/yaml_generator.py", "web/execution/")
@@ -105,8 +107,8 @@ def _sorted_json(path: str, tree: ast.Module) -> set[_Site]:
 def _over_the_product(rule: object) -> set[_Site]:
     assert callable(rule)
     found: set[_Site] = set()
-    for file in sorted(_ROOT.rglob("*.py")):
-        found |= rule(file.relative_to(_ROOT).as_posix(), ast.parse(file.read_text(encoding="utf-8")))
+    for parsed in iter_gate_sources(_ROOT):
+        found |= rule(parsed.path.relative_to(_ROOT).as_posix(), parsed.tree)
     return found
 
 
