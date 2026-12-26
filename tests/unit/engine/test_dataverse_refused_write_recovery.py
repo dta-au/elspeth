@@ -269,6 +269,9 @@ _UNHELPFUL = [
     pytest.param(302, b"", "HTTP 302", id="302"),
     pytest.param(400, b"{}", "HTTP 400; check the key and column names", id="400"),
     pytest.param(200, b"<html>", "HTTP 200 without a readable record", id="no_json"),
+    pytest.param(200, b"", "HTTP 200 without a readable record", id="200_empty"),
+    pytest.param(204, b"", "HTTP 204", id="204_empty"),
+    pytest.param(205, b"", "HTTP 205", id="205_empty"),
 ]
 
 

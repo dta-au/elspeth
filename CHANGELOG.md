@@ -853,6 +853,7 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
 
 ### Fixed
 
+- A Dataverse read without a response body now fails instead of silently dropping rows or treating a record as missing.
 - A relative `--settings` path reads the file under the directory where you start the command. If a file of the same
   relative path lay beside the installed command or in a folder above it, that file's values were used without a message.
 - A run started from the Web keeps the order in which its pipeline declares sources and branches, also after another
