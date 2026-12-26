@@ -265,6 +265,28 @@ def test_a_row_that_lost_a_promised_field_on_its_way_ends_the_run(
     assert "missing ['n']" in str(message)
 
 
+def test_a_row_that_does_not_fit_has_an_end_too_if_a_later_row_lost_a_promised_field(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The run ends at the last row. The one refused before it must not be left without an end."""
+    original: Callable[..., Any] = SinkExecutor.write
+
+    def _lose_n(self: SinkExecutor, sink: Any, tokens: list[TokenInfo], *args: Any, **kwargs: Any) -> Any:
+        return original(self, sink, [_without_n(token) if token.row_data["id"] == 3 else token for token in tokens], *args, **kwargs)
+
+    monkeypatch.setattr(SinkExecutor, "write", _lose_n)
+    root = tmp_path / "run"
+    rows: list[dict[str, object]] = [{"id": 1, "n": 5, "m": None}, {"id": 2, "n": 6, "m": _VALUE}, {"id": 3, "n": 7, "m": 1}]
+    source: dict[str, object] = {"mode": "flexible", "fields": list(_NUMBERS)}
+    settings = _settings(root, rows, {"mode": "flexible", "fields": [*_NUMBERS, "m: int?"]}, source=source)
+
+    result = _run(settings)
+
+    assert (result.exit_code, _status(root)) == (4, "failed"), result.output
+    assert "SinkRequiredFieldsViolation" in result.output
+    assert _paths(root) == {"unrouted": 3}
+
+
 @pytest.mark.parametrize("fallback", [None, _OBSERVED], ids=["discard", "fallback"])
 def test_a_rejected_row_costs_only_itself_beside_accepted_rows_with_a_promise(tmp_path: Path, fallback: dict[str, object] | None) -> None:
     """``out`` takes both. The source guarantees ``n`` for the rows it accepts, and nothing for the one it rejects."""
@@ -301,9 +323,11 @@ def test_a_failed_row_costs_only_itself_beside_rows_with_the_new_field(tmp_path:
     assert _paths(root) == {"default_flow": 2, "sink_discarded" if fallback is None else "sink_fallback_to_failsink": 1}
 
 
-def test_a_setting_in_header_spelling_still_ends_the_run(tmp_path: Path) -> None:
+@pytest.mark.parametrize("first", [{"id": 1, "N": 5}, {"id": 1}], ids=["first_row_shows_it", "a_later_row_shows_it"])
+def test_a_setting_in_header_spelling_still_ends_the_run(tmp_path: Path, first: dict[str, object]) -> None:
+    """A row without the field shows nothing about the setting. It lacks a required field, and still gets the end of all."""
     root = tmp_path / "run"
-    rows = [{"id": 1, "N": 5}, {"id": 2, "N": None}]
+    rows = [first, {"id": 2, "N": None}]
 
     result = _run(_settings(root, rows, {"mode": "flexible", "fields": ["id: int", "N: int"]}))
 

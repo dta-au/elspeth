@@ -227,7 +227,7 @@ def test_a_json_fallback_holds_every_row(tmp_path: Path) -> None:
     assert held == [name for name in _MIXED if not name.startswith(_PLAIN)]
 
 
-def _die(root: Path, settings: Path, *, point: str, nth: int) -> str:
+def _die(root: Path, settings: Path, *, point: str, nth: int, db_url: str | None = None) -> str:
     """Run until ``point``, die there, and lapse what the dead worker held; return the run."""
     child = root / "child.py"
     child.write_text(_CHILD)
@@ -243,7 +243,7 @@ def _die(root: Path, settings: Path, *, point: str, nth: int) -> str:
         check=False,
     )
     assert died.returncode == 137, f"the child did not reach {point} #{nth}:\n{died.stdout}\n{died.stderr}"
-    db = LandscapeDB.from_url(f"sqlite:///{root / 'audit.db'}", create_tables=False)
+    db = LandscapeDB.from_url(db_url or f"sqlite:///{root / 'audit.db'}", create_tables=False)
     try:
         with db.connection() as conn:
             run_id = conn.execute(select(runs_table.c.run_id)).scalar_one()
