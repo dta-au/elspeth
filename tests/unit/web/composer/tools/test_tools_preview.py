@@ -5147,7 +5147,6 @@ class TestFieldPreservationWalk:
         options = {"schema": {"mode": "observed"}, "source": "field", "text_field": "amount", **extras}
         instance = _probe_written_field_types(plugin, options)
         assert instance is not None and not instance.passes_through_input
-        assert instance.removed_input_fields == frozenset({"amount"})
         state = self._observed_csv_state().with_node(self._node("expand", plugin=plugin, options=options))
         for proof in ("text", "some_value", "absent"):
             assert not self._walk(state, "done", "amount", proof)

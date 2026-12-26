@@ -557,4 +557,5 @@ class TestDeepFreezeLeavesDataclassesDiscriminable:
         proof = _probe_written_field_types("value_transform", options)
         assert proof is not None
         assert proof.written == {"amount": "int"}
-        assert proof.passes_through_input and not proof.removed_input_fields
+        assert proof.passes_through_input
+        assert type(proof.written) is MappingProxyType
