@@ -11,6 +11,7 @@ from __future__ import annotations
 import codecs
 import csv
 import io
+import re
 import threading
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
@@ -65,6 +66,7 @@ from elspeth.plugins.infrastructure.output_paths import (
 )
 from elspeth.plugins.infrastructure.preflight import plugin_preflight_mode_enabled
 from elspeth.plugins.infrastructure.schema_factory import create_schema_from_config
+from elspeth.plugins.infrastructure.text_decoding import decoding_codec
 from elspeth.plugins.sinks._audit_export_bundle_effects import (
     commit_audit_export_bundle,
     inspect_audit_export_bundle,
@@ -124,8 +126,61 @@ def _unmapped_column_name(field: str, display_map: Mapping[str, str]) -> str:
 
 def _header_in_file(target: Path, *, encoding: str, delimiter: str) -> list[str]:
     """Return the first record that is not blank, as the CSV source finds its header; empty if the file has none."""
-    with target.open(encoding=encoding, newline="") as stream:
+    with target.open(encoding=decoding_codec(encoding), newline="") as stream:
         return next((record for record in csv.reader(stream, delimiter=delimiter) if record), [])
+
+
+def _scan_csv_end(chunks: Iterable[str], delimiter: str) -> tuple[bool, str]:
+    """Return whether CSV ends inside a quoted cell and the last character, given non-empty chunks."""
+    opening = re.compile(f'[{re.escape(delimiter)}\r\n]"')
+    separators = {delimiter, "\r", "\n"}
+    state: Literal["start", "quoted", "closing", "plain"] = "start"
+    last = ""
+    for chunk in chunks:
+        index = 0
+        last = chunk[-1]
+        while index < len(chunk):
+            if state == "quoted":
+                quote = chunk.find('"', index)
+                if quote < 0:
+                    break
+                state = "closing"
+                index = quote + 1
+            elif state == "closing":
+                char = chunk[index]
+                index += 1
+                if char == '"':
+                    state = "quoted"
+                elif char in separators:
+                    state = "start"
+                else:
+                    state = "plain"
+            elif state == "start" and chunk[index] == '"':
+                state = "quoted"
+                index += 1
+            else:
+                # In plain text only a separator followed by a quote opens a quoted cell.
+                match = opening.search(chunk, index)
+                if match is None:
+                    state = "start" if last in separators else "plain"
+                    break
+                state = "quoted"
+                index = match.end()
+                del match  # The match holds the entire chunk.
+        del chunk
+    return state == "quoted", last
+
+
+def _append_needs_ending(target: Path, *, encoding: str, delimiter: str, widening: bool) -> bool:
+    """Inspect record boundaries only. The byte copy preserves even undecodable cells."""
+    with target.open(encoding=decoding_codec(encoding), errors="replace", newline="") as stream:
+        quoted, last = _scan_csv_end(iter(lambda: stream.read(64 * 1024), ""), delimiter)
+    if quoted:
+        message = "Existing CSV output is incompatible: the file ends inside a quoted cell and no row can follow it"
+        if widening:
+            message += ". It cannot get further columns"
+        raise ValueError(message)
+    return bool(last) and last not in ("\r", "\n")
 
 
 def _widened_records(target: Path, *, encoding: str, delimiter: str, added: Sequence[str]) -> Iterator[str]:
@@ -147,7 +202,7 @@ def _widened_records(target: Path, *, encoding: str, delimiter: str, added: Sequ
             yield line
         ended = True
 
-    with target.open(encoding=encoding, newline="") as stream:
+    with target.open(encoding=decoding_codec(encoding), newline="") as stream:
         reader = csv.reader(lines(stream), delimiter=delimiter)
         header_width: int | None = None
         while True:
@@ -304,7 +359,7 @@ class CSVSink(BaseSink, SinkEffectAuditContextCapability, ReplanningSinkEffectCa
     name = "csv"
     determinism = Determinism.IO_WRITE
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:56288e3f1d9a3cb7"
+    source_file_hash: str | None = "sha256:d5cc06b1e819cb69"
     config_model = CSVSinkConfig
     effect_protocol_version = SINK_EFFECT_PROTOCOL_VERSION
     effect_call_type = CallType.FILESYSTEM
@@ -599,7 +654,8 @@ class CSVSink(BaseSink, SinkEffectAuditContextCapability, ReplanningSinkEffectCa
             target_snapshot_members=target_snapshot_members,
         )
         existing_headers: list[str] = []
-        if include_baseline and target.exists():
+        has_baseline = include_baseline and target.exists()
+        if has_baseline:
             existing_headers = _header_in_file(target, encoding=self._encoding, delimiter=self._delimiter)
         # A file that holds blank lines only has no record to keep: it gets a header, like an empty file.
         baseline_nonempty = bool(existing_headers)
@@ -652,6 +708,13 @@ class CSVSink(BaseSink, SinkEffectAuditContextCapability, ReplanningSinkEffectCa
             columns = self._new_file_columns(emitted_members)
         data_fields = columns.data_fields
         display_fields = columns.display_fields
+        widening = len(display_fields) != len(existing_headers)
+        # A declared predecessor pins a file whose last row this sink terminated.
+        needs_ending = (
+            baseline_nonempty
+            and not predecessor_declared
+            and _append_needs_ending(target, encoding=self._encoding, delimiter=self._delimiter, widening=widening)
+        )
 
         accepted: list[int] = []
         diverted: list[int] = []
@@ -663,10 +726,19 @@ class CSVSink(BaseSink, SinkEffectAuditContextCapability, ReplanningSinkEffectCa
             return buffer.getvalue()
 
         def chunks() -> Iterator[bytes]:
-            encoder = codecs.getincrementalencoder(self._encoding)()
-            if baseline_nonempty and len(display_fields) == len(existing_headers):
+            copy_baseline = baseline_nonempty and not widening
+            encoding = self._encoding
+            if has_baseline and not copy_baseline and codecs.lookup(encoding).name == "utf-8":
+                # A rewrite must restore the mark consumed by the decoder, even for a mark-only file.
+                with target.open("rb") as raw:
+                    if raw.read(len(codecs.BOM_UTF8)) == codecs.BOM_UTF8:
+                        encoding = decoding_codec(encoding)
+            encoder = codecs.getincrementalencoder(encoding)()
+            if copy_baseline:
                 yield from iter_path_chunks(target)
                 encoder.setstate(0)
+                if needs_ending:
+                    yield encoder.encode("\r\n")
             elif baseline_nonempty:
                 for text in _widened_records(
                     target, encoding=self._encoding, delimiter=self._delimiter, added=display_fields[len(existing_headers) :]

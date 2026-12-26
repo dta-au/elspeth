@@ -27,6 +27,7 @@ or an image.
 
 ### Upgrade notes
 
+- Make a one-time check of CSV files you appended to. Without a final line ending, the first appended row could have joined the last record.
 - **Add `on_error` to every gate.** ELSPETH refuses a pipeline without it
   before anything runs. Search for `^gates:` across settings files, then run
   `elspeth validate --settings <file>` to name each gate missing the field.
@@ -853,6 +854,8 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
 
 ### Fixed
 
+- CSV output starts the first appended row on a new line even if the file lacks a final line ending.
+  If the file ends inside a quoted cell, the run refuses to append and leaves the file unchanged.
 - A relative `--settings` path reads the file under the directory where you start the command. If a file of the same
   relative path lay beside the installed command or in a folder above it, that file's values were used without a message.
 - A run started from the Web keeps the order in which its pipeline declares sources and branches, also after another
