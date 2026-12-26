@@ -34,7 +34,7 @@ from __future__ import annotations
 import os
 from collections.abc import Mapping
 from dataclasses import dataclass, field
-from typing import Final, Literal
+from typing import Any, Final, Literal
 
 from elspeth.contracts.composer_llm_audit import ToolContractDialect
 from elspeth.contracts.composer_messages import ComposerMessage, UserMessage, lower_for_provider
@@ -87,7 +87,8 @@ class ComposerProbeRequest:
     surface: ComposerProbeSurface
     role: ComposerProbeRole
     model: str
-    kwargs: ProviderRequestKwargs = field(repr=False)
+    # Frozen on construction: read-only mappings and tuples, not the dicts and lists ProviderRequestKwargs names.
+    kwargs: Mapping[str, Any] = field(repr=False)
 
     def __post_init__(self) -> None:
         freeze_fields(self, "kwargs")

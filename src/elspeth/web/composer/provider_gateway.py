@@ -9,7 +9,7 @@ from collections.abc import Callable, Sequence
 from copy import deepcopy
 from dataclasses import replace
 from datetime import UTC, datetime
-from typing import Any, Final, Unpack
+from typing import Any, Final, Literal, Unpack
 
 import httpcore
 import httpx
@@ -598,10 +598,10 @@ async def _litellm_acompletion(
         )
         if "api_key" in kwargs and kwargs["api_key"] is not None:
             require_bearer_token(kwargs["api_key"])
-        if "headers" in kwargs:
-            require_provider_headers(kwargs["headers"])
-        if "extra_headers" in kwargs:
-            require_provider_headers(kwargs["extra_headers"])
+        header_field: Literal["headers", "extra_headers"]
+        for header_field in ("headers", "extra_headers"):
+            if header_field in kwargs:
+                require_provider_headers(kwargs[header_field])
     except (ProviderRouteMismatch, ProviderCredentialConflict) as refusal:
         await _cancel_before_dispatch(provider_custody, kwargs["model"], refusal)
         raise
