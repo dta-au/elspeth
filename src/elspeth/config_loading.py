@@ -32,7 +32,7 @@ from elspeth.core.config import (
     _reject_file_backed_template_options_for_in_memory_loader,
     load_bounded_pipeline_yaml,
 )
-from elspeth.core.dynaconf_normalization import USER_DATA_KEYS, DynaconfKeyNormalizer
+from elspeth.core.dynaconf_normalization import USER_DATA_KEYS, refuse_names_dynaconf_joins
 
 _EXACT_ENV_SECRET = re.compile(r"\$\{[A-Za-z_][A-Za-z0-9_]*\}\Z")
 
@@ -111,8 +111,7 @@ def _refuse_two_variables_for_one_setting(dynaconf_settings: Settings) -> None:
             value = value.value
         for part in reversed(parts):
             value = {part: value}
-        # Dynaconf joins any two spellings of an output's name, so they are compared like all others.
-        DynaconfKeyNormalizer(sink_name_collection_keys=frozenset()).normalize(value)
+        refuse_names_dynaconf_joins(value)
 
 
 def load_nonlive_settings_from_config_dict(

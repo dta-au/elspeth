@@ -170,3 +170,12 @@ class DynaconfKeyNormalizer:
 
 def lowercase_schema_keys(obj: Any) -> Any:
     return DynaconfKeyNormalizer().normalize(obj)
+
+
+def refuse_names_dynaconf_joins(obj: Any) -> None:
+    """Refuse two spellings of one name in a mapping that Dynaconf has yet to merge into the settings.
+
+    A run keeps the output names ``Main`` and ``main`` apart, but Dynaconf joins
+    them while it merges, so here output names are compared like all others.
+    """
+    DynaconfKeyNormalizer(sink_name_collection_keys=frozenset()).normalize(obj)
