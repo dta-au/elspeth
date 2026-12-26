@@ -1174,7 +1174,9 @@ _EXPECTED_DML_WRITE_SET: frozenset[tuple[str, str]] = frozenset(
 # A confirmed Web failure before engine handoff now consumes the matching
 # unstarted permit through a freshly constructed recorder.
 # The collector guard delegates one atomic release in place of separate flush, hold and quarantine writes.
-_EXPECTED_CALL_COUNT = 273
+# An attempt that a stop cut off in a lock wait is closed in a method of its own:
+# NodeStateGuard._close_after_a_stopped_wait -> complete_node_state, with the guard's member token.
+_EXPECTED_CALL_COUNT = 274
 # Release integration retains the ACA callers and the Dataverse lifecycle
 # wrapper: six validation writes move from load() to _load_rows().
 # AGG-ERROR-EDGE: 0b7a9382… -> d82c45a5…, the one caller added above.
@@ -1226,7 +1228,8 @@ _EXPECTED_CALL_COUNT = 273
 # _record_output_contract with the same member token. record_routing_event and complete_node_state move
 # within SinkExecutor from _handle_failsink_effect_diversions to _close_refusing_states with the same
 # member token. Still 273 with all three.
-_EXPECTED_PRODUCTION_CALLER_SHA256 = "41fdb14a05c62795eafb0ea1b377a79495d760dcd08a0654cf949b6bf7ccf216"
+# NodeStateGuard._close_after_a_stopped_wait -> complete_node_state: one arrival, 273 -> 274.
+_EXPECTED_PRODUCTION_CALLER_SHA256 = "23d97958cbda38798af68d816947e5869c940e0ff2bc6b6a341aa066159e8350"
 # C4 (recorded FAILED verdict): 138 -> 143, d3b83b4c… -> the value below. Arrived:
 # ExecutionRepository.complete_aggregation_failure -> insert_batch_transform_errors_on,
 # -> NodeStateRepository.record_routing_event_on, -> NodeStateRepository.complete_node_state_on,
@@ -11219,7 +11222,7 @@ _reserve_SINK_OWNER_DIGESTS = {
     # which complete_aggregation_result and _probe_existing_aggregation_receipt both call. No sink effect use changed.
     # A node state takes its attempt with the place where its claim began, and superseded_call_ids reads the calls that a
     # later claim made again. No sink effect use changed.
-    "ExecutionRepository": "7b2946c2650cf13d20970f1d6d69e2b97f2703d6edf39bdf3c7aab72b71b74f6",
+    "ExecutionRepository": "4b7df44c11ee9f6b4c3f5fb905616a003f84a05553cc2779810aeae0583183f8",
     # Reviewed: published_before reads the effects before one and their artifacts, and writes nothing.
     "SinkEffectRepository": "2396ab1a2a96b95aebfbbf57ce6ba783bff1d8e251fbd0571377006707ae0d11",
     # Reviewed: origins are read, and token and state rows locked, a page at a time in ascending ID order. The checks stay.
