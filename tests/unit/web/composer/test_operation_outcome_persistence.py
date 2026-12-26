@@ -640,6 +640,72 @@ async def test_failed_pipeline_dispatch_has_no_recovery_or_terminal_authority() 
         _pipeline_dispatch_recovery_from_envelope(json.loads(json.dumps(envelope)), expected_tool_call_id="call-1")
 
 
+@pytest.mark.parametrize(
+    ("status", "payload", "expected_failure", "expected_result"),
+    [
+        (
+            ComposerToolStatus.FAILED,
+            {"success": False, "validation": {"errors": [{"message": "invalid source"}]}, "error": "fallback"},
+            "set_pipeline returned success=false: invalid source",
+            "set_pipeline returned success=false: invalid source",
+        ),
+        (
+            ComposerToolStatus.FAILED,
+            {"success": False, "error": "missing output"},
+            "set_pipeline returned success=false: missing output",
+            "set_pipeline returned success=false: missing output",
+        ),
+        (ComposerToolStatus.FAILED, {"success": False}, "set_pipeline returned success=false.", "set_pipeline returned success=false."),
+        (ComposerToolStatus.FAILED, {}, None, None),
+        (ComposerToolStatus.FAILED, {"success": 0}, None, None),
+        (ComposerToolStatus.FAILED, {"success": None}, None, None),
+        (ComposerToolStatus.FAILED, {"success": True, "data": {"status": "APPROVAL_REQUIRED"}}, None, None),
+        (ComposerToolStatus.FAILED, [], None, None),
+        (ComposerToolStatus.SUCCESS, [], None, "the model ended the turn without calling any build/edit tool."),
+        (
+            ComposerToolStatus.SUCCESS,
+            {"success": True},
+            None,
+            "set_pipeline succeeded without mutating CompositionState (version stayed 1).",
+        ),
+        (ComposerToolStatus.SUCCESS, {"success": 1}, None, "the model ended the turn without calling any build/edit tool."),
+        (
+            ComposerToolStatus.SUCCESS,
+            {"success": True, "data": {"status": "APPROVAL_REQUIRED"}},
+            "set_source returned success=false: earlier refusal",
+            "set_pipeline succeeded without mutating CompositionState (version stayed 1).",
+        ),
+    ],
+)
+def test_completed_invocation_blockers(
+    status: ComposerToolStatus, payload: object, expected_failure: str | None, expected_result: str | None
+) -> None:
+    invocation = finish_success(
+        begin_dispatch("edit", "set_pipeline", {}, version_before=1, actor="test"),
+        result_payload={"success": status is ComposerToolStatus.SUCCESS},
+        version_after=1,
+    )
+    text = canonical_json(payload)
+    invocations: tuple[ComposerToolInvocation, ...] = (
+        replace(invocation, result_canonical=text, result_hash=hashlib.sha256(text.encode()).hexdigest()),
+    )
+    if status is ComposerToolStatus.SUCCESS and expected_failure is not None:
+        earlier = finish_success(
+            begin_dispatch("source", "set_source", {}, version_before=1, actor="test"),
+            result_payload={"success": False, "error": "earlier refusal"},
+            version_after=1,
+        )
+        invocations = (earlier, *invocations)
+    if expected_result is None:
+        for reader in (failed_composition_blocker, blocking_result_from_tool_invocations):
+            with pytest.raises(AuditIntegrityError) as exc:
+                reader(invocations)
+            assert str(exc.value) == "Failed composer invocation is missing its refusal payload"
+        return
+    assert failed_composition_blocker(invocations) == expected_failure
+    assert blocking_result_from_tool_invocations(invocations) == expected_result
+
+
 @pytest.mark.asyncio
 async def test_failed_edit_keeps_its_leading_validation_reason_and_is_not_pending_approval() -> None:
     result, invocation = await _web_dispatch("set_pipeline")

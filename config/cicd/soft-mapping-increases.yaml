@@ -79,6 +79,11 @@ open_types:
     count: 1
     data: The config schema of a plugin, as one field of the plugin schema answer.
     reason: The JSON Schema standard decides the keys of a schema.
+  - file: src/elspeth/web/composer/control_messages.py
+    type: UnparsedObject
+    count: 1
+    data: The envelopes of a stored audit row, before they are read as a control message.
+    reason: Most rows hold another kind of envelope. The reader looks for its own kind and checks every field of it.
 owed:
   - data: The arguments of a create_blob call that its model refused.
     closes_with: The typing of the reads of received arguments.
@@ -167,8 +172,6 @@ owed:
     sites:
       - {file: src/elspeth/web/composer/audit_storage.py, context: 'RecordedObject.executor_content_hash', position: 'read', form: 'key read', boundary: false, count: 6}
       - {file: src/elspeth/web/composer/audit_storage.py, context: 'RecordedObject.is_refusal', position: 'read', form: 'key read', boundary: false, count: 2}
-      - {file: src/elspeth/web/composer/no_tool_policy.py, context: '_completed_invocation_payload', position: 'return', form: 'erasure:object', boundary: false, count: 1}
-      - {file: src/elspeth/web/composer/no_tool_policy.py, context: '_failed_invocation_blocker', position: 'param:payload', form: 'erasure:object', boundary: false, count: 1}
   - data: The shape summary of plugin options, a closed record.
     closes_with: The typing of the audit records.
     sites:
@@ -296,10 +299,6 @@ owed:
       - {file: src/elspeth/web/composer/tools/_common.py, context: '_discovery_result', position: 'param:data', form: 'erasure:Any', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/tools/_common.py, context: '_merged_component_rejection_result', position: 'annassign:merged_data', form: 'erasure:Any', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/tools/_common.py, context: '_mutation_result', position: 'param:data', form: 'erasure:Any', boundary: false, count: 1}
-  - data: The arguments of a composer tool, already admitted.
-    closes_with: The typing of the pipeline candidate.
-    sites:
-      - {file: src/elspeth/web/composer/tools/admitted_arguments.py, context: 'AdmittedArguments.to_dict', position: 'return', form: 'mapping[str, JsonValue]', boundary: false, count: 1}
   - data: The component name and data of the pipeline state tool.
     closes_with: The typing of the pipeline candidate.
     sites:
@@ -545,7 +544,6 @@ owed:
     sites:
       - {file: src/elspeth/web/composer/advisor_transcript.py, context: '_json_object', position: 'return', form: 'dict[str, Any]', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/context_budget_history.py, context: '_budgeted_call', position: 'param:call', form: 'Mapping[str, Any]', boundary: false, count: 1}
-      - {file: src/elspeth/web/composer/control_messages.py, context: 'replay_composer_control_message', position: 'param:tool_calls', form: 'Mapping[str, Any]', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/pipeline_commit.py, context: 'PipelineDispatchAuditBinding.from_persisted_envelope', position: 'param:envelope', form: 'Mapping[str, Any]', boundary: true, count: 1}
       - {file: src/elspeth/web/composer/provider_telemetry.py, context: 'record_settled_composer_audit_message', position: 'param:tool_calls', form: 'Mapping[str, object]', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/stored_tool_invocation.py, context: 'read_recorded_variant', position: 'param:fields', form: 'mapping[str, JsonValue]', boundary: false, count: 1}
@@ -748,6 +746,7 @@ owed:
     closes_with: 'The tool contracts: each tool gets its own argument and result model.'
     sites:
       - {file: src/elspeth/web/composer/tools/admitted_arguments.py, context: 'AdmittedArguments', position: 'annassign:values', form: 'erasure:JsonValue', boundary: false, count: 1}
+      - {file: src/elspeth/web/composer/tools/admitted_arguments.py, context: 'AdmittedArgumentsWire', position: 'annassign:values', form: 'mapping[str, JsonValue]', boundary: false, count: 1}
   - data: The arguments of a set_pipeline proposal, or their redacted form.
     closes_with: The typing of the session, preference and review records.
     sites:
@@ -887,11 +886,6 @@ owed:
     closes_with: A parameter for the route.
     sites:
       - {file: src/elspeth/web/composer/tools/_common.py, context: '_prevalidate_plugin_options', position: 'param:injected_fields', form: 'dict[str, Any]', boundary: false, count: 1}
-  - data: The runtime check of a pipeline, called with some of its arguments set beforehand.
-    closes_with: A protocol that names the arguments.
-    sites:
-      - {file: src/elspeth/web/composer/composer_preflight.py, context: 'ComposerPreflight.cached_runtime_preflight.worker', position: 'annassign:preflight', form: 'erasure:open callable', boundary: false, count: 1}
-      - {file: src/elspeth/web/composer/composer_preflight.py, context: 'ComposerPreflight.cached_runtime_preflight.worker', position: 'cast', form: 'erasure:open callable', boundary: false, count: 2}
   - data: The two walks that look for a field that stays unchanged, passed on as functions.
     closes_with: A protocol that names the arguments.
     sites:

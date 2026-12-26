@@ -837,7 +837,7 @@ files:
   src/elspeth/web/composer/context_budget_history.py:
     Mapping[str, Any]: 1
   src/elspeth/web/composer/control_messages.py:
-    Mapping[str, Any]: 1
+    UnparsedObject: 1
   src/elspeth/web/composer/diagnostic_evidence.py:
     mapping[str, JsonValue]: 7
   src/elspeth/web/composer/hint_projection.py:
@@ -1164,11 +1164,11 @@ files:
     mapping[str, JsonValue]: 1
 totals:
   JsonSchemaNode: 5
-  Mapping[str, Any]: 639
+  Mapping[str, Any]: 638
   Mapping[str, object]: 346
   MutableMapping[str, Any]: 9
   PluginOptions: 1
-  UnparsedObject: 6
+  UnparsedObject: 7
   boundary: 69
   dict[str, Any]: 798
   dict[str, object]: 375
