@@ -171,6 +171,7 @@ from elspeth.web.sessions.protocol import (
     InterpretationSourceDataContractDriftError,
     InterpretationUnsupportedChoiceError,
     InvalidForkTargetError,
+    PlannerFailureDisposition,
     PromptReviewAnchorRequiredError,
     PromptReviewAnchorUnexpectedError,
     PromptReviewSnapshotMissingError,
@@ -3102,16 +3103,6 @@ class PlannerFailureDetail(TypedDict):
     planner_code: str
     detail: str
     detail_codes: NotRequired[list[str]]
-
-
-class PlannerFailureDisposition(TypedDict):
-    """The audit row that records how a planner failure was reported."""
-
-    _kind: Literal["planner_failure_disposition"]
-    surface: Literal["freeform"]
-    failure_code: str
-    planner_code: str
-    rejection_codes: NotRequired[list[str]]
 
 
 async def _failed_turn_response_body(

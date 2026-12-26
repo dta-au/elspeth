@@ -19,7 +19,7 @@ from __future__ import annotations
 
 import hashlib
 from dataclasses import dataclass
-from typing import Final, Literal
+from typing import Final, Literal, TypedDict
 
 COMPOSER_WITHHELD_REPLY_KIND: Final = "composer_withheld_reply"
 COMPOSER_WITHHELD_REPLY_SCHEMA: Final = "composer.withheld-reply.v1"
@@ -32,6 +32,15 @@ WithheldReplyOrigin = Literal[
     "compose_deadline_expired",
     "planner_prose_unadmitted",
 ]
+
+
+class WithheldReplyEnvelope(TypedDict):
+    """The stored ``tool_calls`` envelope of one unpublished reply."""
+
+    _kind: Literal["composer_withheld_reply"]
+    schema: Literal["composer.withheld-reply.v1"]
+    origin: WithheldReplyOrigin
+    content_hash: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -52,7 +61,7 @@ class WithheldReply:
             raise ValueError(f"{self.origin} withheld reply content must be a non-blank string")
 
 
-def withheld_reply_envelope(origin: WithheldReplyOrigin, content: str) -> dict[str, str]:
+def withheld_reply_envelope(origin: WithheldReplyOrigin, content: str) -> WithheldReplyEnvelope:
     """Return bounded provenance for one unpublished model reply."""
 
     if type(content) is not str or not content:

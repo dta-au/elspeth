@@ -17,7 +17,7 @@ from dataclasses import InitVar, dataclass
 from datetime import UTC, datetime
 from enum import StrEnum
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, Literal, Protocol, TypedDict, final, get_args, runtime_checkable
+from typing import TYPE_CHECKING, Any, Literal, NotRequired, Protocol, TypedDict, final, get_args, runtime_checkable
 from uuid import UUID
 
 from sqlalchemy import Connection
@@ -51,7 +51,7 @@ from elspeth.contracts.composer_interpretation import (
     InterpretationSurfaceOrigin,
     validate_surface_provenance,
 )
-from elspeth.contracts.composer_llm_audit import ComposerLLMCall
+from elspeth.contracts.composer_llm_audit import ComposerLLMCall, LLMCallAuditEnvelope
 from elspeth.contracts.composer_state import CompositionSourcesColumn
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.freeze import freeze_fields, require_int
@@ -80,14 +80,18 @@ from elspeth.web.sessions.shared_imports import ImportRecord
 from elspeth.web.sessions.state_envelope import require_empty_source_column
 
 if TYPE_CHECKING:
-    from elspeth.web.composer.advisor_audit import AdvisorGraphReviewFact
+    from elspeth.web.composer._compose_loop_carriers import StoredAssistantToolCall
+    from elspeth.web.composer.advisor_audit import AdvisorAuditEnvelope, AdvisorGraphReviewFact
     from elspeth.web.composer.audit_storage import ComposerOperationFailureFacts
+    from elspeth.web.composer.control_messages import ComposerControlEnvelope
     from elspeth.web.composer.diagnostic_evidence import ComposerDiagnosticEvidence
     from elspeth.web.composer.graph_recovery import GraphRecoveryContext, GraphRecoveryIntent
     from elspeth.web.composer.pipeline_commit import PipelineDispatchAuditBinding
     from elspeth.web.composer.pipeline_planner import PipelinePlanResult
     from elspeth.web.composer.pipeline_proposal import PipelineProposal
+    from elspeth.web.composer.reply_stage_refusal import ReplyStageRefusalEnvelope
     from elspeth.web.composer.state import CompositionState
+    from elspeth.web.composer.withheld_replies import WithheldReplyEnvelope
     from elspeth.web.coordination.quota_authority import ProviderAttempt, TokenUsageEntry, TokenUsageSource
     from elspeth.web.execution.envelope import RunExecutionInput
     from elspeth.web.required_work import RequiredWorkCoordinator, RequiredWorkTicket
@@ -111,6 +115,29 @@ if TYPE_CHECKING:
     from elspeth.web.sessions.schemas import MessageWithStateResponse
 
 ChatMessageRole = Literal["user", "assistant", "system", "tool", "audit"]
+
+
+class PlannerFailureDisposition(TypedDict):
+    """The audit row that records how a planner failure was reported."""
+
+    _kind: Literal["planner_failure_disposition"]
+    surface: Literal["freeform"]
+    failure_code: str
+    planner_code: str
+    rejection_codes: NotRequired[list[str]]
+
+
+class RunDiagnosticsCall(LLMCallAuditEnvelope):
+    """A model-call envelope that also names the run its diagnostics explain."""
+
+    run_id: str
+
+
+# What a writer may hand to ``add_message`` as ``tool_calls``. Each record has
+# its own ``_kind``.
+type DirectChatEnvelope = (
+    AdvisorAuditEnvelope | ComposerControlEnvelope | WithheldReplyEnvelope | ReplyStageRefusalEnvelope | PlannerFailureDisposition
+)
 
 
 @dataclass(slots=True)
@@ -3275,7 +3302,7 @@ class SessionServiceProtocol(Protocol):
         content: str,
         *,
         writer_principal: ChatMessageWriterPrincipal,
-        tool_calls: Sequence[Mapping[str, Any]] | None = None,
+        tool_calls: Sequence[DirectChatEnvelope] | None = None,
         composition_state_id: UUID | None = None,
         raw_content: str | None = None,
         tool_call_id: str | None = None,
@@ -3366,7 +3393,7 @@ class SessionServiceProtocol(Protocol):
         authority: RunDiagnosticsAuditAuthority,
         content: str,
         *,
-        tool_calls: Sequence[Mapping[str, Any]] | None = None,
+        tool_calls: Sequence[RunDiagnosticsCall] | None = None,
     ) -> ChatMessageRecord:
         """Append one ``role=audit`` row under run-diagnostics authority.
 
@@ -3425,7 +3452,6 @@ class SessionServiceProtocol(Protocol):
         operation_id: UUID,
         requested_state_id: UUID | None,
         writer_principal: ChatMessageWriterPrincipal,
-        tool_calls: Sequence[Mapping[str, Any]] | None = None,
         composition_state_id: UUID | None = None,
         raw_content: str | None = None,
         tool_call_id: str | None = None,
@@ -3891,7 +3917,7 @@ class SessionServiceProtocol(Protocol):
         session_id: str,
         assistant_content: str,
         raw_content: str | None = None,
-        redacted_assistant_tool_calls: tuple[Mapping[str, Any], ...],
+        redacted_assistant_tool_calls: tuple[StoredAssistantToolCall, ...],
         redacted_tool_rows: tuple[Any, ...],
         private_tool_evidence: tuple[ComposerDiagnosticEvidence, ...],
         private_tool_failures: tuple[ComposerDiagnosticEvidence, ...] = (),
