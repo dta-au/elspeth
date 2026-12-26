@@ -660,6 +660,7 @@ class TestNumericGateScenario:
                             {
                                 "id": "threshold_gate",
                                 "node_type": "gate",
+                                "on_error": "discard",
                                 "input": "numeric_rows",
                                 "condition": "row['price'] >= 100.0",
                                 "routes": {"true": "high", "false": "low"},
@@ -776,6 +777,7 @@ class TestNumericGateScenario:
                             {
                                 "id": "threshold_gate",
                                 "node_type": "gate",
+                                "on_error": "discard",
                                 "input": "rows",
                                 "condition": "row['price'] >= 100",
                                 "routes": {"true": "high", "false": "low"},
@@ -846,6 +848,7 @@ class TestNumericGateScenario:
                             {
                                 "id": "threshold_gate",
                                 "node_type": "gate",
+                                "on_error": "discard",
                                 "input": "numeric_rows",
                                 "condition": "row['price'] >= 100.0",
                                 "routes": {"true": "high", "false": "low"},

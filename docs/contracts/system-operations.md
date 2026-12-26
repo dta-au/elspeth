@@ -157,18 +157,20 @@ Gates make **routing decisions**. They evaluate a condition on a token's row dat
 ```yaml
 gates:
   - name: quality_check
+    input: rows
     condition: "row['confidence'] >= 0.85"
     routes:
-      "true": continue          # Continue to next node
+      "true": qualified
       "false": review_sink      # Route to named sink
     on_error: gate_errors        # Required sink name or "discard"
 
   - name: tier_router
+    input: qualified
     condition: "row['amount'] > 2500 and 'premium' or (row['amount'] > 1000 and 'high' or 'normal')"
     routes:
       premium: premium_sink
       high: high_value_sink
-      normal: continue
+      normal: normal_sink
     on_error: gate_errors
 ```
 

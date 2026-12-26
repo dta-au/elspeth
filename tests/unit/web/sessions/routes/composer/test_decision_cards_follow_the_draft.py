@@ -105,6 +105,25 @@ async def _gate_session(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: s
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("choice", ["main", "discard"], ids=["changed", "same"])
+async def test_gate_review_follows_the_failure_choice(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, choice: str) -> None:
+    harness = await _gate_session(tmp_path, monkeypatch, "auto_commit", decided=True)
+    await _turn(harness, ("upsert_node", {**GATE, "on_error": choice}))
+    head = state_from_record(await harness.service.get_current_state(harness.session_id))
+    gate = next(node for node in head.nodes if node.id == "g")
+    assert gate.on_error == choice
+    [row] = gate.options["interpretation_requirements"]
+    cards = await _open_cards(harness)
+    if choice == "main":
+        assert row["status"] == "pending"
+        assert len(cards) == 1
+        assert type(materialize_state_for_execution(head)) is InterpretationReviewPending
+    else:
+        assert row["status"] == "resolved"
+        assert cards == []
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("mode", ["auto_commit", "explicit_approve"])
 @pytest.mark.parametrize("decided", [True, False], ids=["accepted", "open"])
 async def test_changed_gate_written_without_its_row_has_an_open_card(

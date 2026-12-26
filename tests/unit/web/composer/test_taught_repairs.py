@@ -34,7 +34,7 @@ from elspeth.plugins.infrastructure.config_base import OutputCollisionPolicy
 from elspeth.plugins.transforms.llm.base import LLMConfig
 from elspeth.web.composer.error_codes import REGISTERED_ERROR_CODES
 from elspeth.web.composer.pipeline_planner import _PLANNER_DECLARED_TOOL_NAMES, _allowlisted_candidate_feedback
-from elspeth.web.composer.state import COMPOSER_NODE_TYPES
+from elspeth.web.composer.state import COMPOSER_NODE_TYPES, CompositionState
 from elspeth.web.composer.tools import build_set_pipeline_candidate, generation, get_tool_definitions
 from elspeth.web.composer.tools._common import ToolResult
 from elspeth.web.composer.tools.generation import explain_validation_code, validation_guidance_items
@@ -62,6 +62,7 @@ from tests.unit.web.composer.repair_cases import (
     _union,
 )
 from tests.unit.web.composer.test_set_pipeline_candidate import _empty_state, _trained_context
+from tests.unit.web.composer.test_tools import _mock_catalog, execute_tool
 
 
 def _propose(args: Args, tmp_path: Path) -> SetPipelineCandidate:
@@ -77,8 +78,21 @@ def _outcome(case: RepairCase, args: Args, accepted: Args, tmp_path: Path) -> To
     saved = candidate.result.updated_state
     (node,) = saved.nodes
     (authored,) = args["nodes"]
-    prompt = {name: authored["options"].get(name) for name in ("prompt_template", "queries")}
-    state = replace(saved, nodes=(replace(node, options={**node.options, **prompt}),))
+    if case.code == "gate_missing_on_error":
+        draft = replace(saved, nodes=(replace(node, on_error=authored["on_error"]),))
+        state = CompositionState.from_dict(draft.to_dict())
+        assert state.to_dict() == draft.to_dict()
+        assert state.nodes[0].on_error is None
+        omitted = {key: value for key, value in authored.items() if key != "on_error"}
+        refused = execute_tool("upsert_node", omitted, state, _mock_catalog())
+        assert not refused.success and refused.updated_state == state
+        assert refused.validation.errors[0].error_code == "failure_route_required"
+        repaired = execute_tool("upsert_node", accepted["nodes"][0], state, _mock_catalog())
+        assert repaired.success and repaired.validation.is_valid, repaired.validation.errors
+        assert repaired.updated_state.nodes[0].on_error == accepted["nodes"][0]["on_error"]
+    else:
+        prompt = {name: authored["options"].get(name) for name in ("prompt_template", "queries")}
+        state = replace(saved, nodes=(replace(node, options={**node.options, **prompt}),))
     validation = state.validate()
     return ToolResult(success=validation.is_valid, updated_state=state, validation=validation, affected_nodes=())
 

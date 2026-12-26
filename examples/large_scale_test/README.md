@@ -171,17 +171,19 @@ transforms:
 ```yaml
 gates:
   - name: value_threshold
+    input: rows
     condition: "row['value'] >= 5000"
     routes:
       "true": high_value
-      "false": continue
+      "false": remaining
     on_error: discard
 
   - name: category_filter
+    input: remaining
     condition: "row['category'] in ['A', 'B']"
     routes:
       "true": priority_categories
-      "false": continue
+      "false": other
     on_error: discard
 ```
 

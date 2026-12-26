@@ -30,9 +30,8 @@ type Build = Callable[[Path], Args]
 class RepairCase:
     """``rejected`` emits ``code``; ``repaired`` changes only what ``taught`` says.
 
-    ``stored`` marks a code that a proposal reaches only when the plugin's own
-    option check cannot run (a prompt held in a file). Those cases validate the
-    same options as saved state instead.
+    A ``stored`` case validates saved state when proposal admission would
+    refuse the input before the validator sees it.
     """
 
     id: str
@@ -378,6 +377,20 @@ CASES: tuple[RepairCase, ...] = (
         _graph(_step("copy", "rows", None)),
         _LINEAR,
         "Set the transform's on_success to the next connection or sink name",
+    ),
+    *(
+        _case(
+            "gate_missing_on_error",
+            _graph(_route(on_error=None)),
+            _graph(_route(on_error=choice)),
+            "Keep the gate's id, input, condition, routes and any fork_to, and add on_error",
+            "a declared sink name when these rows matter",
+            "'discard' to send them to no output",
+            "Ask the user",
+            name=choice,
+            stored=True,
+        )
+        for choice in ("discard", "main")
     ),
     _case("gate_missing_condition", _graph(_route(condition=None)), _GATED, "Set condition to a row expression"),
     _case(

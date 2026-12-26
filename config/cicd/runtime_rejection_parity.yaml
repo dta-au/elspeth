@@ -1002,6 +1002,17 @@ sites:
   disposition: mirrored
   counterpart:
   - pipeline_collection_cap_exceeded
+- key: 22fc5c56f4004955
+  path: src/elspeth/core/config.py
+  qualname: GateSettings.require_on_error
+  exception: ValueError
+  message: Gate '{}' is missing required field 'on_error'. Set on_error to a sink name that receives the
+    rows the gate cannot route, or to 'discard' to drop them.
+  ordinal: 0
+  disposition: mirrored
+  counterpart:
+  - gate_missing_on_error
+  note: Stage 1 refuses a gate whose on_error is None, empty or blank; probed with all three in tests/unit/web/composer/test_state_gate_options.py.
 - key: e7e2835d6b561a51
   path: src/elspeth/core/config.py
   qualname: GateSettings.validate_boolean_routes
@@ -1126,17 +1137,16 @@ sites:
   - node_id_invalid
   note: state.py:157 emits "Gate name must not be empty" for an empty gate node id. Counterpart is WORKING-TREE-ONLY,
     absent from HEAD — see header.
-- key: 7e5386771717fe80
+- key: 9850a596195299d4
   path: src/elspeth/core/config.py
   qualname: GateSettings.validate_on_error
   exception: ValueError
-  message: on_error must be a sink name, 'discard', or omitted
+  message: on_error must be a sink name or 'discard'
   ordinal: 0
   disposition: mirrored
   counterpart:
-  - gate_on_error_unknown_sink
-  note: 'Probed on_error="  ": Stage 1 red with gate_on_error_unknown_sink (state.py:1593). The tool layer
-    additionally pins min_length=1 on the argument (transforms.py:82).'
+  - gate_missing_on_error
+  note: 'Probed on_error="   ": Stage 1 red with gate_missing_on_error.'
 - key: 10328c324c64bd13
   path: src/elspeth/core/config.py
   qualname: GateSettings.validate_routes

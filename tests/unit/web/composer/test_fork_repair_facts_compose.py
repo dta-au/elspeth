@@ -148,6 +148,7 @@ def _taught_calls() -> list[dict[str, Any]]:
     gate = {
         "id": "fan_out",
         "node_type": "gate",
+        "on_error": "discard",
         "input": SHARED,
         "condition": "True",
         "routes": {"true": "fork", "false": "fork"},
@@ -341,6 +342,7 @@ def _chain_calls(state: CompositionState, scenario: str) -> list[dict[str, Any]]
     gate = {
         "id": "fan_out",
         "node_type": "gate",
+        "on_error": "discard",
         "input": SHARED,
         "condition": "True",
         "routes": {"true": "fork", "false": "fork"},

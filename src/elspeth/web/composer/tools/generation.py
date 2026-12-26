@@ -1118,7 +1118,7 @@ _VALIDATION_ERROR_PATTERNS: Final[tuple[tuple[str, str, str], ...]] = (
         'A boolean gate condition routes on exactly the labels "true" and "false" — both must be present even when they share a destination. A number can never match a route label.',
         "If the condition returns a number, compare it with the intended value (for example len(row['items']) > 3) or return a "
         "string label. For a boolean condition, "
-        'use routes={"true": <destination>, "false": <destination>}. For a pure fan-out gate: condition=\'True\', routes={"true": "fork", "false": "fork"}, fork_to=[<branch connections>]. Only string-returning conditions may use custom route labels.',
+        'use routes={"true": <destination>, "false": <destination>}. For a pure fan-out gate: condition=\'True\', routes={"true": "fork", "false": "fork"}, fork_to=[<branch connections>], on_error=\'discard\'. Only string-returning conditions may use custom route labels.',
     ),
     (
         r"gate_condition_ignores_stated_threshold",
@@ -1677,6 +1677,13 @@ _DIRECT_VALIDATION_GUIDANCE: Final = (
         "and the candidate's sink names as 'declared_sinks'.",
         "Set the aggregation's on_error='discard', or copy one of the connectivity facts' declared_sinks exactly. It "
         "cannot name a coalesce, row_union or collector: an aggregation never sits inside a bound region.",
+    ),
+    DirectValidationGuidance(
+        "gate_missing_on_error",
+        "Every gate must say where a row goes if its condition cannot be evaluated or its result is not one of the routes.",
+        "Keep the gate's id, input, condition, routes and any fork_to, and add on_error: a declared sink name when these "
+        "rows matter, or 'discard' to send them to no output. Send the whole gate with upsert_node (where offered), or the "
+        "whole graph with set_pipeline. Ask the user if the choice is unclear.",
     ),
     DirectValidationGuidance(
         "failure_route_required",

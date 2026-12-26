@@ -1142,7 +1142,7 @@ def test_composition_state_from_runtime_yaml_reimports_generate_public_yaml_outp
                 plugin=None,
                 input="main",
                 on_success=None,
-                on_error=None,
+                on_error="discard",
                 options={},
                 condition="text != ''",
                 routes={"true": "accepted", "false": "rejected"},

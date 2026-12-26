@@ -533,7 +533,7 @@ Apply a shallow merge-patch to an output's options.
 
 Atomically replace the entire pipeline in one call. Supply `on_error` for every transform, aggregation and gate, even when replacing a node with the same ID.
 
-To repair a saved draft with no gate error choice, call `upsert_node` with the gate's existing ID, node type, input, condition, routes and any fork targets. Add `on_error` with a declared sink name to keep failed rows or `discard` to drop them. Ask the user if the choice is unclear.
+To repair a saved draft with no gate error choice, call `upsert_node` with the gate's existing ID, node type, input, condition, routes and any fork targets. Add `on_error` with a declared sink name to keep failed rows or `discard` to send them to no output. Ask the user if the choice is unclear.
 
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|

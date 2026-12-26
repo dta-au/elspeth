@@ -169,7 +169,7 @@ component; `row_union` requires an explicit `on_success` connection.
   returns neither a boolean nor text (null, a number, or a list).
   Name a declared sink when those rows matter. Inside a valid bound region,
   you may also name an eligible enclosing closer as described above.
-  Choose `discard` to drop their content and keep the audit record.
+  Choose `discard` to send those rows to no output.
   Ask the user if the choice is unclear. Use `discard` for a gate that only copies rows.
   Gate semantics are the user's, never invented: use the user's stated
   thresholds and comparison values VERBATIM in `condition`; never invent a

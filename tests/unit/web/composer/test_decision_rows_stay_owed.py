@@ -171,6 +171,8 @@ def _whole_pipeline(*nodes: dict[str, Any]) -> Write:
     [
         pytest.param(("upsert_node", {**GATE, "condition": LOWER}), id="upsert_condition"),
         pytest.param(("upsert_node", {**GATE, "routes": TURNED}), id="upsert_routes"),
+        pytest.param(("upsert_node", {**GATE, "on_error": "main"}), id="upsert_on_error"),
+        pytest.param(_whole_pipeline({**GATE, "on_error": "main"}), id="set_pipeline_on_error"),
         pytest.param(
             ("upsert_node", {**GATE, "condition": LOWER, "options": {INTERPRETATION_REQUIREMENTS_KEY: []}}), id="upsert_empty_rows"
         ),
@@ -200,6 +202,7 @@ def test_row_taken_over_for_a_changed_gate_holds_no_text_of_the_llm() -> None:
     [
         pytest.param(("upsert_node", {**GATE, "description": "Check the score."}), id="upsert_node"),
         pytest.param(("patch_node_options", {"node_id": "g", "patch": {INTERPRETATION_REQUIREMENTS_KEY: []}}), id="patch_node_options"),
+        pytest.param(("upsert_node", GATE), id="same_on_error"),
         pytest.param(_whole_pipeline(GATE), id="set_pipeline"),
     ],
 )

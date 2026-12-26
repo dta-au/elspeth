@@ -4068,6 +4068,7 @@ class TestUpsertNodeRowUnion:
             {
                 "id": "gate_node",
                 "node_type": "gate",
+                "on_error": "discard",
                 "plugin": None,
                 "input": "rows",
                 "condition": "True",
@@ -4251,7 +4252,7 @@ class TestRowUnionTopologyCodesDoNotBlockUnrelatedMutations:
                     plugin=None,
                     input="fork_in",
                     on_success=None,
-                    on_error=None,
+                    on_error="discard",
                     options={},
                     condition="True",
                     routes={"true": "fork", "false": "fork"},

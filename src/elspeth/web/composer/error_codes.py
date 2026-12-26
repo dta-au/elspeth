@@ -138,6 +138,7 @@ _EMITTED_VALIDATION_ERROR_CODES: Final[frozenset[str]] = frozenset(
         "gate_fork_to_empty",
         "gate_fork_to_without_fork_route",
         "gate_missing_condition",
+        "gate_missing_on_error",
         "gate_missing_routes",
         "gate_on_error_unknown_sink",
         "gate_route_labels_mismatch",

@@ -31,7 +31,7 @@ or an image.
   before anything runs. Search for `^gates:` across settings files, then run
   `elspeth validate --settings <file>` to name each gate missing the field.
   Name a sink to keep the row's original values, or choose `discard` to
-  lose the content and keep the outcome and reason in the audit trail.
+  send it to no output. The audit trail keeps the outcome and reason.
 
   ```yaml
   gates:
@@ -42,9 +42,8 @@ or an image.
       on_error: gate_errors  # Added here. Define gate_errors under sinks.
   ```
 
-  A saved Web draft with a missing choice opens and shows the problem.
-  Nothing changes automatically. Name the sink or choose `discard` in the
-  draft before running it.
+  Web import refuses a YAML file with a missing gate choice. The message
+  names `gates.item.on_error` and gives both choices.
 
 - **Only the settings file you name is read.** A `<name>.local.yaml` and a `dynaconf_hooks.py` beside it were used without
   a message, and so were `DYNACONF_*` variables. A file named in a `*_FOR_DYNACONF` variable was merged or took its

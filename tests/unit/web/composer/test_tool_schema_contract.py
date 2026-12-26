@@ -372,7 +372,8 @@ def test_provider_schemas_advertise_gate_error_policy_as_node_level_authoring() 
         assert "node-level" in lowered
         assert "discard" in lowered
         assert "sink" in lowered
-        assert "fail-fast" in lowered
+        assert "gates require an explicit choice" in lowered
+        assert "fail-fast" not in lowered
 
     edge_description = upsert_edge["description"]
     assert "transform/aggregation" in edge_description

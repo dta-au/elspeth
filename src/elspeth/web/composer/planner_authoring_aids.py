@@ -893,7 +893,7 @@ _REVIEW_REGISTRY_RULES: Final[tuple[str, ...]] = (
     "it does not, the staged requirement rides in that gate node's own options "
     "inside the terminal proposal and its review card is surfaced from the "
     "sealed proposal. The row is valid only on a gate node; the review pins "
-    "the gate's condition and every route destination.",
+    "the gate's condition, route destinations, fork targets and on_error.",
 )
 
 

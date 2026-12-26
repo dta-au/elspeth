@@ -307,9 +307,7 @@ gates:
   `judge_score: float?`, so a `null` score is admitted and reaches the batch.
 - `output_prefix` names the four added fields (`score_rank`, …). The default is
   `rank`.
-- The gate condition must test `score_rank` for `None` first. An unranked row
-  carries `None`, and `None <= 2` is not a comparison the expression evaluator
-  can make. With the plain condition `row['score_rank'] <= 2`, the run stops
-  at `P-102-b` with exit 4 and `ExpressionEvaluationError: type error in
-  comparison (LtE): cannot compare NoneType and int` (measured), because this
-  gate has no `on_error`.
+- The null guard sends unranked row `P-102-b` along the false route to
+  `remaining`. With just `row['score_rank'] <= 2`, the comparison with
+  `None` fails. The gate sends that row to no output (`gate_error_discarded`),
+  the other 11 rows continue, and the run exits with code 1.

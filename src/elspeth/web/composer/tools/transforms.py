@@ -378,10 +378,10 @@ _UPSERT_NODE_DECLARATION_JSON_SCHEMA: dict[str, Any] = {
             "minLength": 1,
             "description": (
                 "Node-level error policy (transform/aggregation/gate): 'discard' or an eligible named sink. "
-                "New transforms/aggregations require an explicit non-empty choice; omission on an update preserves "
-                "the same node kind's existing choice. Null/empty is invalid for transforms/aggregations. "
-                "For a gate it covers row expression-evaluation errors and is authored here, never as an "
-                "edge; omit it to preserve fail-fast behavior. A failed aggregation batch applies this policy to every buffered row; discard records quarantine outcomes."
+                "Transforms, aggregations and gates require an explicit choice. Omit it only to keep the same node kind's "
+                "existing choice. Set it on the gate, never as an edge, for evaluation failures, unknown routes or results "
+                "other than booleans or text. A failed aggregation batch applies this policy to every buffered row. "
+                "Discard records quarantine outcomes."
             ),
         },
         "options": {
@@ -543,7 +543,7 @@ _UPSERT_NODE_DECLARATION = ToolDeclaration(
         "re-opens when the rewire changes that fact; each one must be approved again before a run. "
         "Fields are node_type-dependent: "
         "transform/aggregation use plugin+options; "
-        "gate uses condition+routes (or fork_to) and optional node-level on_error; "
+        "gate uses condition+routes (or fork_to) and required node-level on_error; "
         "coalesce uses branches+policy+merge; "
         "row_union is a plugin-free require_all N-to-N barrier: provide at least "
         "two ordered branches, set input to the first branch connection, set "
@@ -835,7 +835,7 @@ def _execute_upsert_node(
         )
     prior_node = existing_node if existing_node is not None and existing_node.node_type == node_type else None
     on_error = validated.on_error
-    if node_type in ("transform", "aggregation"):
+    if node_type in ("transform", "aggregation", "gate"):
         try:
             on_error = resolve_failure_route_choice(
                 supplied_failure_route(on_error)
@@ -845,8 +845,6 @@ def _execute_upsert_node(
             ).value
         except FailureRouteChoiceError as exc:
             return _saved_graph_rejection_result(state, str(exc), error_code="failure_route_required", rejected_component=node_ref)
-    elif node_type == "gate" and "on_error" not in validated.model_fields_set and prior_node is not None:
-        on_error = prior_node.on_error
     # Echo tolerance (elspeth-c67fbbbd83): requirement rows echoed verbatim
     # from the stored node reduce to author shells; the reconciliation pass
     # below restores the server rows. Non-matching values still reject.
@@ -1490,7 +1488,7 @@ def _clear_removed_sink_edge_route(state: CompositionState, edge: EdgeSpec) -> C
             return state.with_node(replace(node, on_success=None))
         return state
     if edge.edge_type == "on_error":
-        if node.on_error == edge.to_node:
+        if node.node_type != "gate" and node.on_error == edge.to_node:
             return state.with_node(replace(node, on_error=None))
         return state
     if edge.edge_type in ("route_true", "route_false"):

@@ -422,7 +422,7 @@ def test_explicit_route_survives_yaml_runtime_source_validation_and_reimport(rou
     assert [output.on_write_failure for output in imported.outputs] == [output.on_write_failure for output in state.outputs]
 
 
-def test_gate_omission_preserves_choice_and_null_clears_to_fail_fast():
+def test_gate_omission_preserves_choice_and_null_is_refused():
     node = NodeSpec(
         id="gate",
         node_type="gate",
@@ -444,8 +444,9 @@ def test_gate_omission_preserves_choice_and_null_clears_to_fail_fast():
     assert preserved.success
     assert preserved.updated_state.nodes[0].on_error == "quarantine"
     cleared = execute_tool("upsert_node", {**arguments, "on_error": None}, state, _mock_catalog(), validate_arguments=True)
-    assert cleared.success
-    assert cleared.updated_state.nodes[0].on_error is None
+    assert not cleared.success
+    assert cleared.updated_state == state
+    assert cleared.validation.errors[0].error_code == "failure_route_required"
 
 
 def test_full_replacement_missing_choices_cannot_be_borrowed():

@@ -95,7 +95,7 @@ def _node(index: int, kind: str, entries: int, repeats: int) -> dict[str, Any]:
             "node_type": "gate",
             "plugin": None,
             "on_success": None,
-            "on_error": None,
+            "on_error": "discard",
             "options": {},
             "condition": f"row['field_{index:03d}_000'] is not None",
             "routes": {"true": f"conn_{index + 1:03d}", "false": "review"},

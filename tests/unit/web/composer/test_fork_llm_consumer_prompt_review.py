@@ -76,6 +76,7 @@ def test_re_pointing_an_llm_step_into_a_fork_branch_keeps_its_prompt_review(stru
         {
             "id": "fan_out",
             "node_type": "gate",
+            "on_error": "discard",
             "input": "source_out",
             "condition": "True",
             "routes": {"true": "fork", "false": "fork"},

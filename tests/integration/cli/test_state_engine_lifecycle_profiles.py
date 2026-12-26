@@ -247,7 +247,7 @@ payload_store:
                 "plugin": None,
                 "input": "processing",
                 "on_success": None,
-                "on_error": None,
+                "on_error": "discard",
                 "options": {},
                 "condition": "True",
                 "routes": {"true": "fork", "false": "discard"},

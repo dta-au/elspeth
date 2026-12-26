@@ -2555,7 +2555,7 @@ Other rows continue. If some rows succeed, the run ends
 - Prefer a named sink when the rows matter. It keeps the values the gate
   received. The audit records a failed gate state, a `DIVERT` event, and
   `(failure, on_error_routed)` with `sink_name` and `error_hash`.
-- `on_error: discard` deliberately loses the row's content. The audit keeps
+- `on_error: discard` sends the row to no output. The audit keeps
   the reason and `(failure, gate_error_discarded)` with `error_hash`. There is
   no sink or routing event. A route **target** of `discard` is a successful
   decision recorded as `(success, gate_discarded)`.
@@ -2597,9 +2597,11 @@ Split rows to multiple parallel paths:
 ```yaml
 gates:
   - name: parallel_analysis
+    input: rows
     condition: "True"
     routes:
       "true": fork
+      "false": fork
     fork_to:
       - sentiment_path
       - entity_path

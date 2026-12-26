@@ -351,7 +351,7 @@ def _web_composition_state(*, session_id: UUID, state_id: UUID) -> CompositionSt
                 "plugin": None,
                 "input": "processing",
                 "on_success": None,
-                "on_error": None,
+                "on_error": "discard",
                 "options": {},
                 "condition": "True",
                 "routes": {"true": "fork", "false": "discard"},
