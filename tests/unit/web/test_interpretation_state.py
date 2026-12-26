@@ -33,6 +33,7 @@ from elspeth.web.interpretation_state import (
     strip_authoring_options,
     vague_term_wiring_count,
 )
+from tests.helpers.composer_graphs import state_of
 
 
 def _state_with_llm(options: dict[str, object]) -> CompositionState:
@@ -1191,11 +1192,11 @@ def test_row_union_artifact_hash_covers_every_branch_path() -> None:
 
     assert pipeline_decision_artifact_hash(
         baseline_llm,
-        baseline.nodes,
+        baseline,
         user_term=PROMPT_SHIELD_USER_TERM,
     ) != pipeline_decision_artifact_hash(
         changed_llm,
-        changed.nodes,
+        changed,
         user_term=PROMPT_SHIELD_USER_TERM,
     )
 
@@ -1241,7 +1242,7 @@ def test_queue_fan_in_artifact_hash_covers_all_sorted_predecessor_paths() -> Non
 
     def _hash(state: CompositionState) -> str:
         llm = next(node for node in state.nodes if node.plugin == "llm")
-        return pipeline_decision_artifact_hash(llm, state.nodes, user_term=PROMPT_SHIELD_USER_TERM)
+        return pipeline_decision_artifact_hash(llm, state, user_term=PROMPT_SHIELD_USER_TERM)
 
     baseline_hash = _hash(baseline)
 
@@ -1379,7 +1380,7 @@ def test_resolved_pipeline_decision_requires_matching_node_hash() -> None:
     reviewed = _state_with_cleanup_node(_pipeline_decision_options())
     artifact_hash = pipeline_decision_artifact_hash(
         reviewed.nodes[0],
-        reviewed.nodes,
+        reviewed,
         user_term=RAW_HTML_CLEANUP_USER_TERM,
     )
     state = _state_with_cleanup_node(_pipeline_decision_options(status="resolved", artifact_hash=artifact_hash))
@@ -1401,7 +1402,7 @@ def test_resolved_cleanup_paraphrase_remains_bound_to_reviewed_mapping(drift: bo
     options[INTERPRETATION_REQUIREMENTS_KEY] = [requirement]
     reviewed = _state_with_web_scrape_cleanup_node(options)
     requirement["accepted_artifact_hash"] = pipeline_decision_artifact_hash(
-        reviewed.nodes[1], reviewed.nodes, user_term=RAW_HTML_CLEANUP_USER_TERM
+        reviewed.nodes[1], reviewed, user_term=RAW_HTML_CLEANUP_USER_TERM
     )
     if drift:
         options["mapping"] = {"url": "renamed_url"}
@@ -1416,13 +1417,13 @@ def test_resolved_cleanup_paraphrase_remains_bound_to_reviewed_mapping(drift: bo
 
 def test_display_title_does_not_change_approved_pipeline_decision_artifact() -> None:
     reviewed = _state_with_cleanup_node(_pipeline_decision_options())
-    artifact_hash = pipeline_decision_artifact_hash(reviewed.nodes[0], reviewed.nodes, user_term=RAW_HTML_CLEANUP_USER_TERM)
+    artifact_hash = pipeline_decision_artifact_hash(reviewed.nodes[0], reviewed, user_term=RAW_HTML_CLEANUP_USER_TERM)
     options = _pipeline_decision_options(status="resolved", artifact_hash=artifact_hash)
     requirements = options[INTERPRETATION_REQUIREMENTS_KEY]
     assert isinstance(requirements, list)
     requirements[0]["display_title"] = "Remove raw page content"
     titled = _state_with_cleanup_node(options)
-    assert pipeline_decision_artifact_hash(titled.nodes[0], titled.nodes, user_term=RAW_HTML_CLEANUP_USER_TERM) == artifact_hash
+    assert pipeline_decision_artifact_hash(titled.nodes[0], titled, user_term=RAW_HTML_CLEANUP_USER_TERM) == artifact_hash
     materialized = materialize_state_for_execution(titled)
     assert isinstance(materialized, CompositionState)
     assert strip_authoring_options(materialized.nodes[0].options) == strip_authoring_options(reviewed.nodes[0].options)
@@ -1444,7 +1445,7 @@ def test_resolved_raw_html_cleanup_decision_rejects_mapping_that_preserves_raw_f
         "primary_colours": "primary_colours",
     }
     reviewed = _state_with_web_scrape_cleanup_node(bad_options)
-    artifact_hash = pipeline_decision_artifact_hash(reviewed.nodes[1], reviewed.nodes, user_term=RAW_HTML_CLEANUP_USER_TERM)
+    artifact_hash = pipeline_decision_artifact_hash(reviewed.nodes[1], reviewed, user_term=RAW_HTML_CLEANUP_USER_TERM)
     requirement = dict(reviewed.nodes[1].options[INTERPRETATION_REQUIREMENTS_KEY][0])
     requirement["accepted_artifact_hash"] = artifact_hash
     patched_options = dict(bad_options)
@@ -1476,7 +1477,7 @@ def test_resolved_raw_html_cleanup_decision_rejects_custom_raw_field_preservatio
     state_without_hash = replace(base, nodes=(scrape, mapper))
     artifact_hash = pipeline_decision_artifact_hash(
         state_without_hash.nodes[1],
-        state_without_hash.nodes,
+        state_without_hash,
         user_term=RAW_HTML_CLEANUP_USER_TERM,
     )
     requirement = dict(options[INTERPRETATION_REQUIREMENTS_KEY][0])  # type: ignore[index]
@@ -1971,8 +1972,8 @@ def test_prompt_shield_hash_is_stable_across_model_swap() -> None:
         _shield_review_llm_options(model="anthropic/claude-3.5-sonnet", prompt_template="Identify colours: {{ row.url }} {{ row.content }}")
     )
 
-    hash_v37 = pipeline_decision_artifact_hash(state_v37.nodes[1], state_v37.nodes, user_term=PROMPT_SHIELD_USER_TERM)
-    hash_v35 = pipeline_decision_artifact_hash(state_v35.nodes[1], state_v35.nodes, user_term=PROMPT_SHIELD_USER_TERM)
+    hash_v37 = pipeline_decision_artifact_hash(state_v37.nodes[1], state_v37, user_term=PROMPT_SHIELD_USER_TERM)
+    hash_v35 = pipeline_decision_artifact_hash(state_v35.nodes[1], state_v35, user_term=PROMPT_SHIELD_USER_TERM)
 
     assert hash_v37 == hash_v35
 
@@ -1989,8 +1990,8 @@ def test_prompt_shield_hash_is_stable_across_prompt_template_edit() -> None:
         )
     )
 
-    hash_a = pipeline_decision_artifact_hash(state_a.nodes[1], state_a.nodes, user_term=PROMPT_SHIELD_USER_TERM)
-    hash_b = pipeline_decision_artifact_hash(state_b.nodes[1], state_b.nodes, user_term=PROMPT_SHIELD_USER_TERM)
+    hash_a = pipeline_decision_artifact_hash(state_a.nodes[1], state_a, user_term=PROMPT_SHIELD_USER_TERM)
+    hash_b = pipeline_decision_artifact_hash(state_b.nodes[1], state_b, user_term=PROMPT_SHIELD_USER_TERM)
 
     assert hash_a == hash_b
 
@@ -2010,8 +2011,8 @@ def test_prompt_shield_hash_changes_when_authorized_shield_inserted() -> None:
         _shield_review_llm_options(model="anthropic/claude-3.7-sonnet", prompt_template="Identify: {{ row.content }}")
     )
 
-    hash_unshielded = pipeline_decision_artifact_hash(unshielded.nodes[1], unshielded.nodes, user_term=PROMPT_SHIELD_USER_TERM)
-    hash_shielded = pipeline_decision_artifact_hash(shielded.nodes[2], shielded.nodes, user_term=PROMPT_SHIELD_USER_TERM)
+    hash_unshielded = pipeline_decision_artifact_hash(unshielded.nodes[1], unshielded, user_term=PROMPT_SHIELD_USER_TERM)
+    hash_shielded = pipeline_decision_artifact_hash(shielded.nodes[2], shielded, user_term=PROMPT_SHIELD_USER_TERM)
 
     assert hash_unshielded != hash_shielded
 
@@ -2039,10 +2040,10 @@ def test_prompt_shield_hash_survives_model_swap() -> None:
     prompt = "Identify: {{ row.url }} {{ row.content }}"
 
     pre_swap = _state_with_web_scrape_llm_pair(_shield_review_llm_options(model="anthropic/claude-3.7-sonnet", prompt_template=prompt))
-    pre_swap_hash = pipeline_decision_artifact_hash(pre_swap.nodes[1], pre_swap.nodes, user_term=PROMPT_SHIELD_USER_TERM)
+    pre_swap_hash = pipeline_decision_artifact_hash(pre_swap.nodes[1], pre_swap, user_term=PROMPT_SHIELD_USER_TERM)
 
     post_swap = _state_with_web_scrape_llm_pair(_shield_review_llm_options(model="anthropic/claude-3.5-sonnet", prompt_template=prompt))
-    post_swap_hash = pipeline_decision_artifact_hash(post_swap.nodes[1], post_swap.nodes, user_term=PROMPT_SHIELD_USER_TERM)
+    post_swap_hash = pipeline_decision_artifact_hash(post_swap.nodes[1], post_swap, user_term=PROMPT_SHIELD_USER_TERM)
 
     assert pre_swap_hash == post_swap_hash
 
@@ -2052,7 +2053,7 @@ def test_web_scrape_http_identity_hash_binds_wire_visible_defaults() -> None:
 
     artifact_hash = pipeline_decision_artifact_hash(
         state.nodes[0],
-        state.nodes,
+        state,
         user_term="web_scrape_http_identity",
     )
 
@@ -2071,8 +2072,8 @@ def test_web_scrape_http_identity_hash_changes_when_identity_changes() -> None:
     state_a = _state_with_web_scrape_identity_node()
     state_b = _state_with_web_scrape_identity_node(abuse_contact="ops@agency.gov.au")
 
-    hash_a = pipeline_decision_artifact_hash(state_a.nodes[0], state_a.nodes, user_term="web_scrape_http_identity")
-    hash_b = pipeline_decision_artifact_hash(state_b.nodes[0], state_b.nodes, user_term="web_scrape_http_identity")
+    hash_a = pipeline_decision_artifact_hash(state_a.nodes[0], state_a, user_term="web_scrape_http_identity")
+    hash_b = pipeline_decision_artifact_hash(state_b.nodes[0], state_b, user_term="web_scrape_http_identity")
 
     assert hash_a != hash_b
 
@@ -2083,12 +2084,12 @@ def test_web_scrape_http_identity_hash_treats_omitted_allowed_hosts_as_public_on
 
     hash_explicit = pipeline_decision_artifact_hash(
         state_explicit.nodes[0],
-        state_explicit.nodes,
+        state_explicit,
         user_term="web_scrape_http_identity",
     )
     hash_omitted = pipeline_decision_artifact_hash(
         state_omitted.nodes[0],
-        state_omitted.nodes,
+        state_omitted,
         user_term="web_scrape_http_identity",
     )
 
@@ -2099,8 +2100,8 @@ def test_web_scrape_http_identity_hash_changes_when_fetch_boundary_changes() -> 
     state_a = _state_with_web_scrape_identity_node()
     state_b = _state_with_web_scrape_identity_node(allowed_hosts=["10.0.0.0/8"])
 
-    hash_a = pipeline_decision_artifact_hash(state_a.nodes[0], state_a.nodes, user_term="web_scrape_http_identity")
-    hash_b = pipeline_decision_artifact_hash(state_b.nodes[0], state_b.nodes, user_term="web_scrape_http_identity")
+    hash_a = pipeline_decision_artifact_hash(state_a.nodes[0], state_a, user_term="web_scrape_http_identity")
+    hash_b = pipeline_decision_artifact_hash(state_b.nodes[0], state_b, user_term="web_scrape_http_identity")
 
     assert hash_a != hash_b
 
@@ -2136,7 +2137,7 @@ def test_raw_html_cleanup_hash_includes_upstream_raw_field_set() -> None:
     """
 
     base = _state_with_web_scrape_cleanup_node({"mapping": {"url": "url", "primary_colours": "primary_colours"}, "select_only": True})
-    hash_a = pipeline_decision_artifact_hash(base.nodes[1], base.nodes, user_term=RAW_HTML_CLEANUP_USER_TERM)
+    hash_a = pipeline_decision_artifact_hash(base.nodes[1], base, user_term=RAW_HTML_CLEANUP_USER_TERM)
 
     # Upstream web_scrape now also exports a "fingerprint" field via fingerprint_field.
     extended_nodes = list(base.nodes)
@@ -2166,7 +2167,7 @@ def test_raw_html_cleanup_hash_includes_upstream_raw_field_set() -> None:
         metadata=PipelineMetadata(),
         version=1,
     )
-    hash_b = pipeline_decision_artifact_hash(extended_state.nodes[1], extended_state.nodes, user_term=RAW_HTML_CLEANUP_USER_TERM)
+    hash_b = pipeline_decision_artifact_hash(extended_state.nodes[1], extended_state, user_term=RAW_HTML_CLEANUP_USER_TERM)
 
     assert hash_a != hash_b
 
@@ -2181,7 +2182,7 @@ def test_pipeline_decision_artifact_hash_rejects_unknown_user_term() -> None:
     state = _state_with_cleanup_node({"mapping": {"url": "url"}, "select_only": True})
 
     with pytest.raises(ValueError, match="unknown pipeline_decision user_term"):
-        pipeline_decision_artifact_hash(state.nodes[0], state.nodes, user_term="some_new_review_we_havent_implemented")
+        pipeline_decision_artifact_hash(state.nodes[0], state, user_term="some_new_review_we_havent_implemented")
 
 
 # --------------------------------------------------------------------------- #
@@ -2282,8 +2283,8 @@ def test_prompt_shield_state_for_node_returns_A_when_shielded() -> None:
 
     state = _state_with_web_scrape_gate_shield_to_llm()
     llm = next(n for n in state.nodes if n.plugin == "llm")
-    assert prompt_shield_state_for_node(llm, state.nodes, shield_available=True) == "A"
-    assert prompt_shield_state_for_node(llm, state.nodes, shield_available=False) == "A"
+    assert prompt_shield_state_for_node(llm, state, shield_available=True) == "A"
+    assert prompt_shield_state_for_node(llm, state, shield_available=False) == "A"
 
 
 def test_prompt_shield_state_for_node_B_vs_C() -> None:
@@ -2291,8 +2292,8 @@ def test_prompt_shield_state_for_node_B_vs_C() -> None:
 
     state = _state_with_plain_llm_only()
     llm = next(n for n in state.nodes if n.plugin == "llm")
-    assert prompt_shield_state_for_node(llm, state.nodes, shield_available=True) == "B"
-    assert prompt_shield_state_for_node(llm, state.nodes, shield_available=False) == "C"
+    assert prompt_shield_state_for_node(llm, state, shield_available=True) == "B"
+    assert prompt_shield_state_for_node(llm, state, shield_available=False) == "C"
 
 
 # refine_prompt_shield_warnings_for_availability — B-vs-C post-processor
@@ -2539,9 +2540,9 @@ def test_gate_condition_authored_artifact_hash_is_deterministic() -> None:
 
     gate = _gate()
     twin = _gate()
-    assert pipeline_decision_artifact_hash(gate, (gate,), user_term=GATE_CONDITION_AUTHORED_USER_TERM) == pipeline_decision_artifact_hash(
-        twin, (twin,), user_term=GATE_CONDITION_AUTHORED_USER_TERM
-    )
+    assert pipeline_decision_artifact_hash(
+        gate, state_of(gate), user_term=GATE_CONDITION_AUTHORED_USER_TERM
+    ) == pipeline_decision_artifact_hash(twin, state_of(twin), user_term=GATE_CONDITION_AUTHORED_USER_TERM)
 
 
 def test_gate_condition_authored_artifact_hash_is_route_order_insensitive() -> None:
@@ -2552,8 +2553,8 @@ def test_gate_condition_authored_artifact_hash_is_route_order_insensitive() -> N
     forward = _gate(routes={"true": "accepted", "false": "rejected"})
     reversed_order = _gate(routes={"false": "rejected", "true": "accepted"})
     assert pipeline_decision_artifact_hash(
-        forward, (forward,), user_term=GATE_CONDITION_AUTHORED_USER_TERM
-    ) == pipeline_decision_artifact_hash(reversed_order, (reversed_order,), user_term=GATE_CONDITION_AUTHORED_USER_TERM)
+        forward, state_of(forward), user_term=GATE_CONDITION_AUTHORED_USER_TERM
+    ) == pipeline_decision_artifact_hash(reversed_order, state_of(reversed_order), user_term=GATE_CONDITION_AUTHORED_USER_TERM)
 
 
 def test_gate_condition_authored_artifact_hash_tracks_the_condition() -> None:
@@ -2566,9 +2567,9 @@ def test_gate_condition_authored_artifact_hash_tracks_the_condition() -> None:
 
     at_80 = _gate(condition="row.score >= 80")
     at_70 = _gate(condition="row.score >= 70")
-    assert pipeline_decision_artifact_hash(at_80, (at_80,), user_term=GATE_CONDITION_AUTHORED_USER_TERM) != pipeline_decision_artifact_hash(
-        at_70, (at_70,), user_term=GATE_CONDITION_AUTHORED_USER_TERM
-    )
+    assert pipeline_decision_artifact_hash(
+        at_80, state_of(at_80), user_term=GATE_CONDITION_AUTHORED_USER_TERM
+    ) != pipeline_decision_artifact_hash(at_70, state_of(at_70), user_term=GATE_CONDITION_AUTHORED_USER_TERM)
 
 
 @pytest.mark.parametrize(
@@ -2592,8 +2593,8 @@ def test_gate_condition_authored_artifact_hash_tracks_each_route_destination(mut
     baseline = _gate(routes={"true": "accepted", "false": "rejected"})
     mutated = _gate(routes=mutated_routes)
     assert pipeline_decision_artifact_hash(
-        baseline, (baseline,), user_term=GATE_CONDITION_AUTHORED_USER_TERM
-    ) != pipeline_decision_artifact_hash(mutated, (mutated,), user_term=GATE_CONDITION_AUTHORED_USER_TERM)
+        baseline, state_of(baseline), user_term=GATE_CONDITION_AUTHORED_USER_TERM
+    ) != pipeline_decision_artifact_hash(mutated, state_of(mutated), user_term=GATE_CONDITION_AUTHORED_USER_TERM)
 
 
 def test_gate_condition_authored_artifact_hash_tracks_fork_destinations() -> None:
@@ -2604,8 +2605,8 @@ def test_gate_condition_authored_artifact_hash_tracks_fork_destinations() -> Non
     forked = _gate(fork_to=("fast_path", "slow_path"))
     reforked = _gate(fork_to=("fast_path", "manual_path"))
     assert pipeline_decision_artifact_hash(
-        forked, (forked,), user_term=GATE_CONDITION_AUTHORED_USER_TERM
-    ) != pipeline_decision_artifact_hash(reforked, (reforked,), user_term=GATE_CONDITION_AUTHORED_USER_TERM)
+        forked, state_of(forked), user_term=GATE_CONDITION_AUTHORED_USER_TERM
+    ) != pipeline_decision_artifact_hash(reforked, state_of(reforked), user_term=GATE_CONDITION_AUTHORED_USER_TERM)
 
 
 def test_gate_condition_authored_artifact_hash_ignores_unrelated_option_edits() -> None:
@@ -2615,9 +2616,9 @@ def test_gate_condition_authored_artifact_hash_ignores_unrelated_option_edits() 
 
     plain = _gate(options={})
     annotated = _gate(options={"description": "score cutoff gate"})
-    assert pipeline_decision_artifact_hash(plain, (plain,), user_term=GATE_CONDITION_AUTHORED_USER_TERM) == pipeline_decision_artifact_hash(
-        annotated, (annotated,), user_term=GATE_CONDITION_AUTHORED_USER_TERM
-    )
+    assert pipeline_decision_artifact_hash(
+        plain, state_of(plain), user_term=GATE_CONDITION_AUTHORED_USER_TERM
+    ) == pipeline_decision_artifact_hash(annotated, state_of(annotated), user_term=GATE_CONDITION_AUTHORED_USER_TERM)
 
 
 def test_staged_gate_pipeline_decision_survives_the_non_llm_kind_filter() -> None:
@@ -2669,7 +2670,7 @@ def test_resolved_gate_pipeline_decision_round_trips_through_materialization() -
     from elspeth.web.interpretation_state import GATE_CONDITION_AUTHORED_USER_TERM
 
     bare = _gate()
-    accepted_hash = pipeline_decision_artifact_hash(bare, (bare,), user_term=GATE_CONDITION_AUTHORED_USER_TERM)
+    accepted_hash = pipeline_decision_artifact_hash(bare, state_of(bare), user_term=GATE_CONDITION_AUTHORED_USER_TERM)
     resolved = _gate(
         options={
             INTERPRETATION_REQUIREMENTS_KEY: [
@@ -2718,11 +2719,11 @@ def test_gate_condition_authored_artifact_hash_survives_the_persistence_bridge()
     from elspeth.web.interpretation_state import GATE_CONDITION_AUTHORED_USER_TERM
 
     gate = _gate(routes={"true": "accepted", "false": "rejected"}, fork_to=("fast_path", "slow_path"))
-    in_memory = pipeline_decision_artifact_hash(gate, (gate,), user_term=GATE_CONDITION_AUTHORED_USER_TERM)
+    in_memory = pipeline_decision_artifact_hash(gate, state_of(gate), user_term=GATE_CONDITION_AUTHORED_USER_TERM)
 
     # Exactly the bridge sessions/service uses: state.to_dict() -> NodeSpec.from_dict.
     round_tripped = NodeSpec.from_dict(dict(_gate_state(gate).to_dict()["nodes"][0]))
-    reloaded = pipeline_decision_artifact_hash(round_tripped, (round_tripped,), user_term=GATE_CONDITION_AUTHORED_USER_TERM)
+    reloaded = pipeline_decision_artifact_hash(round_tripped, state_of(round_tripped), user_term=GATE_CONDITION_AUTHORED_USER_TERM)
 
     assert reloaded == in_memory
 

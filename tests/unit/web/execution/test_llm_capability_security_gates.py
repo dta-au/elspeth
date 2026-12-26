@@ -32,6 +32,7 @@ from elspeth.web.interpretation_state import (
     reconcile_authoritative_reviews,
 )
 from elspeth.web.plugin_policy.coverage import node_has_capability, source_has_capability
+from tests.helpers.composer_graphs import state_of
 
 _ALTERNATE_LLM_PLUGIN = "alternate_llm"
 _ALTERNATE_LLM_SOURCE = "alternate_llm_source"
@@ -254,7 +255,7 @@ def test_prompt_shield_advisory_credits_shield_for_alternate_llm_name(
     node = replace(_llm_node(options={"prompt_template": "Summarise {{ row.content }}"}), input="shielded_rows")
     state = _state(node, upstream_nodes=(shield,))
 
-    assert _llm_has_authorized_shield_upstream(node, _output_stream_graph(state.nodes))
+    assert _llm_has_authorized_shield_upstream(node, _output_stream_graph(state.nodes, state.sources))
     assert prompt_shield_recommendation_warning_pairs(state) == ()
 
 
@@ -263,7 +264,7 @@ def test_prompt_shield_state_is_fail_safe_for_unshielded_alternate_llm_name(
 ) -> None:
     node = _llm_node(options={"prompt_template": "Summarise {{ row.content }}"})
 
-    assert prompt_shield_state_for_node(node, (node,), shield_available=False) == "C"
+    assert prompt_shield_state_for_node(node, state_of(node), shield_available=False) == "C"
 
 
 def test_reconciliation_retires_moot_shield_review_for_alternate_llm_name(

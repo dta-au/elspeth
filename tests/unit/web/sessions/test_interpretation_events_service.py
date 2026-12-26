@@ -3632,7 +3632,9 @@ async def test_create_pending_pipeline_decision_is_idempotent_across_state_versi
         CompositionStateData(
             source=None,
             nodes=[_pipeline_decision_review_node(node_id="drop_raw_html")],
-            outputs=[{"name": "clean_rows", "plugin": "json", "options": {"schema": {"mode": "observed"}}}],
+            outputs=[
+                {"name": "clean_rows", "plugin": "json", "options": {"schema": {"mode": "observed"}}, "on_write_failure": "discard"},
+            ],
             metadata_={"name": "Phase 5b Test", "description": "second version"},
             is_valid=True,
         ),

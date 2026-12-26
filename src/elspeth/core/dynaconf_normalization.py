@@ -10,6 +10,11 @@ USER_DATA_KEYS = frozenset({"options", "routes", "branches"})
 SINK_NAME_COLLECTION_KEYS = frozenset({"sinks"})
 
 
+def output_name_in_a_run(written: str) -> str:
+    """The name a run gives an output: one written all in capitals becomes lower case, any other stays as it is."""
+    return written.lower() if written.isupper() else written
+
+
 def merge_dicts_preserving_env_override(base: dict[Any, Any], override: dict[Any, Any]) -> dict[Any, Any]:
     """Merge normalized duplicate dict keys, with override values winning."""
     merged = dict(base)
@@ -69,7 +74,7 @@ class DynaconfKeyNormalizer:
             elif preserve_nested:
                 new_key = key
             elif in_sink_names:
-                new_key = key.lower() if key.isupper() else key
+                new_key = output_name_in_a_run(key)
             else:
                 new_key = key.lower()
 

@@ -1197,7 +1197,7 @@ def _open_decision_matter(event: InterpretationEventRecord, state: CompositionSt
     if node is None or event.user_term is None:
         raise AuditIntegrityError(f"Open decision event {event.id} names no step of its own composition state")
     try:
-        facts = pipeline_decision_facts(node, state.nodes, user_term=event.user_term)
+        facts = pipeline_decision_facts(node, state, user_term=event.user_term)
     except DecisionValuesMissingError:
         facts = ()
     return DecisionMatterResponse(

@@ -597,6 +597,12 @@ _LOAD_SITES: dict[str, tuple[frozenset[str], Disposition]] = {
         frozenset({"state_from_record"}),
         Behind((_EVENT_WRITER,), "validates a candidate inside the event writer's transaction, refused before commit"),
     ),
+    "web/sessions/pending_interpretation.py:_find_node_spec_from_state_record": (
+        frozenset({"state_from_committed_record"}),
+        Behind(
+            (_EVENT_WRITER, _RESOLVE), "reads the workflow of a decision inside the event writer or the resolve, each refused before commit"
+        ),
+    ),
     "web/sessions/pending_interpretation.py:_source_data_contract_demand_from_state_record": (
         frozenset({"state_from_committed_record"}),
         Behind(
