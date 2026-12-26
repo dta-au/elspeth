@@ -96,6 +96,8 @@ def audit_store_did_not_answer(failure: BaseException, engine: Engine) -> bool:
     credential and a schema that does not fit are answers, and stay the errors
     they are. The worker that leaves a run and the recovery pass that defers
     it both ask here, so a run is never left that every pass then fails on.
+    Each read of the recovery pass opens a pool of its own, so its callers do
+    not need to catch a pool timeout.
 
     ``engine`` is an engine of the audit store: it names the driver whose
     errors are judged. The failure is judged as raised, or one hop down when a

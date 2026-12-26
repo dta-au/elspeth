@@ -81,11 +81,17 @@ def _record_worker_databases(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @contextmanager
-def _worker_without_a_connection(refused: Callable[[], bool] = lambda: True) -> Iterator[None]:
-    """The connections of the run's worker are all in use, so what it asks of the audit store gets no answer in time."""
+def _worker_without_a_connection(refused: Callable[[], bool] = lambda: True, *, storage_away: Path | None = None) -> Iterator[None]:
+    """The connections of the run's worker are all in use, so what it asks of the audit store gets no answer in time.
+
+    With ``storage_away``, a file in a folder that does not exist, the worker
+    gets the driver's own error for a store that cannot be opened instead.
+    """
 
     def refuse(*_: Any) -> None:
         if refused():
+            if storage_away is not None:
+                sqlite3.connect(storage_away).close()
             raise PoolTimeoutError("QueuePool limit reached, connection timed out")
 
     for engine in tuple(_WORKER_ENGINES):
@@ -425,6 +431,30 @@ async def test_a_worker_that_finds_the_audit_store_itself_damaged_records_its_ru
     assert failed["exc_class_chain"] == ended_early["exc_class_chain"]
     assert told.index("run_worker_ended_early") < told.index("run_audit_record_not_read") < told.index("run_pipeline_failed")
     assert [entry["unanswered"] for entry in logs if entry["event"] == "run_audit_record_not_read"] == [False]
+
+
+@pytest.mark.integration
+@_bounded
+async def test_each_new_reason_that_ends_a_worker_of_one_run_early_is_told_once(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Three workers leave the run, the last two for the same reason. The fourth completes it, so nothing says that it failed."""
+    with structlog.testing.capture_logs() as logs:
+        async with _started_run_whose_input_is_read(tmp_path, monkeypatch) as run:
+            await _leave_the_run_to_driven_passes(run, monkeypatch)
+            left: list[str] = []
+            monkeypatch.setattr(run.app.state.execution_service, "_takeover_got_no_answer", left.append)
+            coordinator = _coordinator(run)
+            with _worker_without_a_connection(storage_away=tmp_path / "no such folder" / "audit.db"):
+                for takeovers in (1, 2):
+                    await coordinator.recover()
+                    await run.until(lambda takeovers=takeovers: len(left) == takeovers)
+                    await run.until(run.thread_has_left_the_run)
+                    await run.until(lambda: not _lease_is_held(run))
+            assert (run.audit_status(), run.stored_status()) == ("running", "running")
+            await coordinator.recover()
+            await run.until(lambda: run.stored_terminal_events() != [])
+            assert (run.audit_status(), run.stored_status()) == ("completed", "completed")
+    assert [entry["exc_class"] for entry in _told(logs, run, "run_worker_ended_early")] == ["TimeoutError", "OperationalError"]
+    assert _told(logs, run, "run_pipeline_failed") == []
 
 
 @pytest.mark.integration
