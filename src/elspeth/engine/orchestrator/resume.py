@@ -884,10 +884,10 @@ class ResumeCoordinator:
         # failure ceremony like sweep_deferred_invariants_or_crash.
         assert_bound_groups_settled_from_audit(self._db, run_id, graph)
         terminal_status, audit_counters = derive_resume_terminal_status_from_audit(factory, run_id)
+        rows_discarded_by_source = factory.run_status_projection.count_rows_discarded_by_source(run_id)
         heartbeat.check_and_raise()
         finalization.finalize(factory, terminal_status, coordination_token=coordination_token)
         result = audit_counters.to_run_result(run_id, terminal_status)
-        rows_discarded_by_source = factory.run_status_projection.count_rows_discarded_by_source(run_id)
 
         # Delete checkpoints on successful completion. LEADER WORK: the
         # delete is epoch-fenced (ADR-030 §C.4 row 5) and must run BEFORE
