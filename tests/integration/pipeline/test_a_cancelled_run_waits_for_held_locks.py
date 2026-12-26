@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Any, Protocol
 
 import pytest
+import structlog.testing
 import yaml
 from sqlalchemy import func, select
 
@@ -554,6 +555,82 @@ def test_a_second_ctrl_c_in_a_step_says_how_many_rows_the_run_took(tmp_path: Pat
         assert command.process.wait(SOON) in {130, -signal.SIGINT}, command.said
         assert "Run FAILED: 2 rows processed | " in command.said
     assert waits._status(tmp_path) == [RunStatus.FAILED.value]
+
+
+_RESUMED_BEFORE_THE_WRITE = """
+import signal, sqlite3, sys, time
+from contextlib import closing
+from pathlib import Path
+from unittest.mock import patch
+
+import yaml
+
+from elspeth.cli import app
+from elspeth.engine.orchestrator import source_iteration
+from elspeth.engine.orchestrator.sink_flush import SinkFlushCoordinator
+
+folder = Path(sys.argv[1])
+settings = folder / "settings.yaml"
+config = yaml.safe_load(settings.read_text())
+config["sources"]["rows"]["options"]["snapshot_for_resume"] = True
+settings.write_text(yaml.dump(config))
+options = ["--settings", str(settings), "--execute"]
+decode = source_iteration.decode_source_snapshot
+
+
+def stop_before_the_first_row(*args, **kwargs):
+    signal.raise_signal(signal.SIGINT)
+    return decode(*args, **kwargs)
+
+
+def before_the_write(*args, **kwargs):
+    (folder / "reached").touch()
+    while True:
+        time.sleep(0.01)
+
+
+with patch.object(source_iteration, "decode_source_snapshot", stop_before_the_first_row):
+    assert app(args=["--no-dotenv", "run", *options], standalone_mode=False) == 3
+with closing(sqlite3.connect(folder / "landscape.db")) as db:
+    (run_id,) = db.execute("SELECT run_id FROM runs").fetchone()
+with patch.object(SinkFlushCoordinator, "flush_and_write_sinks", before_the_write):
+    app(args=["--no-dotenv", "resume", run_id, *options])
+"""
+
+
+def test_a_second_ctrl_c_says_how_many_rows_the_resume_took(tmp_path: Path) -> None:
+    """Only the resume took rows. None has a sink outcome to count in the audit yet."""
+    with CommandThatWaits(tmp_path, _Holder(tmp_path / "landscape.db"), script=_RESUMED_BEFORE_THE_WRITE) as command:
+        command.until((tmp_path / "reached").exists, 60)
+        assert "Run INTERRUPTED: 0 rows processed | " in command.said
+        command.press(2, apart=0.5)
+        assert command.process.wait(SOON) in {130, -signal.SIGINT}, command.said
+        assert "Resume FAILED: 3 rows processed | " in command.said
+    assert waits._status(tmp_path) == [RunStatus.FAILED.value]
+
+
+@pytest.mark.parametrize("execute", [run_pipeline, resume_pipeline], ids=["run", "resume"])
+def test_a_failed_cleanup_names_the_interrupt_the_caller_receives(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, execute: Callable[..., Any]
+) -> None:
+    """Passing the wrapper to cleanup would log _RunFailedWithPartialResultError for a KeyboardInterrupt."""
+    env = _build_resumable(tmp_path, monkeypatch, _LIFT)
+    if execute is resume_pipeline:
+        _stop_before_the_second_row(env, monkeypatch)
+    interrupt = KeyboardInterrupt()
+
+    def interrupted(transform: ValueTransform, row: Any, ctx: Any) -> None:
+        raise interrupt
+
+    def failed_close(transform: ValueTransform) -> None:
+        raise RuntimeError("close failed")
+
+    monkeypatch.setattr(ValueTransform, "process", interrupted)
+    monkeypatch.setattr(ValueTransform, "close", failed_close)
+    with structlog.testing.capture_logs() as logged, pytest.raises(KeyboardInterrupt) as raised:
+        execute(env)
+    assert raised.value is interrupt
+    assert [entry["pending_error_type"] for entry in logged if "pending_error_type" in entry] == ["KeyboardInterrupt"]
 
 
 #: The system keeps one signal of a kind that a process has not received yet. So the test sends the next one when the last has arrived.

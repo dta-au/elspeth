@@ -316,7 +316,9 @@ class PhaseRetryCases:
         # The seal after the wait still had time of its own, and the wait was added to the budget once.
         assert store.read_held(sealed, _KEY) == _DATA
         assert attempt_states(ledger_db) == [PayloadAttemptState.SEALED]
-        assert deadline.end - float(deadline) == pytest.approx(2.5, abs=1.0)
+        # The lock is held for 2.5 s. The last pause before it is seen free is up to 1 s, and the attempt itself
+        # takes its time. A wait counted twice would be 5 s or more.
+        assert 2.4 <= deadline.end - float(deadline) < 4.5
         assert counts.exhausted.added == []
 
     @pytest.mark.parametrize("way", ["saved", "stop", "limit"])

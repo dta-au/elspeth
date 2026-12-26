@@ -1224,6 +1224,7 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
   a PostgreSQL server follows the same rule. A stop can thus take about a minute
   and a half while another program holds the database. A run whose end could
   not be written stays `running` in its record until it is resumed.
+- After an interrupt, the summary shows how many rows the run took.
 - A cancel in the Web interface does not end that wait. The run stays at
   "cancelling" until the lock is released; then it decides the row in work,
   writes its finished rows and ends as cancelled. If the web server dies before
