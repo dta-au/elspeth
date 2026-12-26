@@ -932,6 +932,8 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
   correction text now says to keep what you asked for and names the two values that a trigger condition can use.
 - The Composer can open and repair an imported pipeline whose aggregation trigger does not fit or whose gate has an empty
   `on_error`. Before, its reply was lost as soon as it read the pipeline.
+- An exported pipeline whose queries had their prompts in files can be imported without them. It is saved as a draft that
+  names each query without a prompt and cannot run until every one has its prompt. Its review card appears then.
 - The YAML import refuses a whole number beyond ±9007199254740991 and text that is not valid Unicode, and names the field;
   before, the pipeline was saved but could not be opened. Put a long ID in quotes.
 - When a store gives a Web run's worker no answer and the run goes on later, the log says `run_worker_ended_early` (a warning,

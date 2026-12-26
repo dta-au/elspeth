@@ -32,6 +32,7 @@ from elspeth.web.composer.source_demand import (
     source_data_contract_artifact_hash,
     stamp_source_options_with_guarantees,
 )
+from elspeth.web.composer.state import llm_queries_without_prompt
 from elspeth.web.interpretation_state import (
     INTERPRETATION_REQUIREMENTS_KEY,
     PENDING_INTERPRETATION_AUTHORING_TEXT,
@@ -194,6 +195,11 @@ def _find_llm_transform_node(
             message=f"{context}: node {affected_node_id!r} has no options mapping",
         )
         if multi_query_prompt_surface_from_options(options) is not None:
+            unprompted = llm_queries_without_prompt(options)
+            if unprompted:
+                raise InterpretationPlaceholderConsumedError(
+                    f"{context}: node {affected_node_id!r} has no prompt for {', '.join(repr(name) for name in unprompted)}"
+                )
             approved_prompt_artifact_hash_from_options(options)
             return node
         prompt_value = options["prompt_template"] if "prompt_template" in options else None

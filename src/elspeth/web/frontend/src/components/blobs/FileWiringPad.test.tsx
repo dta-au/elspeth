@@ -45,6 +45,21 @@ describe("FileWiringPad", () => {
     expect(request).toContain("Keep file references in the graph");
   });
 
+  it("offers a query that has no prompt of its own, and says when it uses the common one", async () => {
+    const lost = { nodes: [
+      { id: "lost", plugin: "llm", options: { queries: { q01: { input_fields: {} } } } },
+      { id: "shared", plugin: "llm", options: { prompt_template: "Common.", queries: { q02: { input_fields: {} } } } },
+    ] } as unknown as CompositionState;
+    const onConnect = vi.fn();
+    render(<FileWiringPad blob={blob} state={lost} blobs={[blob]} listComplete disabledReason={null} onConnect={onConnect} onClose={vi.fn()} />);
+    const user = userEvent.setup();
+    expect(within(step("lost")).getByRole("checkbox", { name: /query q01.*Not connected/ })).toBeEnabled();
+    expect(within(step("shared")).getByRole("checkbox", { name: /query q02.*Uses the step's common prompt/ })).toBeEnabled();
+    await user.click(within(step("lost")).getByRole("checkbox", { name: /query q01/ }));
+    await user.click(screen.getByRole("button", { name: "Connect selected prompts" }));
+    expect(onConnect.mock.calls[0][0]).toContain('"node:lost.options.queries.q01.template"');
+  });
+
   it("lets the owner describe the connection for Composer to choose", async () => {
     const { onConnect, user } = setup();
     await user.click(screen.getByRole("radio", { name: "Ask Composer" }));

@@ -26,7 +26,7 @@ from elspeth.web.composer.source_demand import (
     parse_source_data_contract_accepted_fields,
     sample_header_for_source,
 )
-from elspeth.web.composer.state import CompositionState
+from elspeth.web.composer.state import CompositionState, llm_queries_without_prompt
 from elspeth.web.composer.tools.sessions import interpretation_rate_cap_hit, rate_capped_reviews
 from elspeth.web.coordination.lifecycle import SessionOperationLease
 from elspeth.web.interpretation_state import (
@@ -364,6 +364,9 @@ def _backend_surface_args_for_site(
     if site.kind is InterpretationKind.LLM_PROMPT_TEMPLATE:
         if not is_llm_transform:
             return None
+        if llm_queries_without_prompt(options):
+            # Nothing to approve yet: see _site_waits_for_prompt.
+            return None
         review_draft = prompt_review_draft_from_options(options)
         if not review_draft:
             raise InvariantError(
@@ -434,6 +437,26 @@ def _backend_surface_args_for_site(
         return (node.id, site.user_term, draft)
 
 
+def _site_waits_for_prompt(state: CompositionState, site: InterpretationReviewSite) -> bool:
+    """Whether a review of an LLM step waits until each of its queries has a prompt.
+
+    An approval covers the step's whole prompt surface, so no card is offered
+    while a query has nothing to send. The site stays: the step counts as not
+    reviewed and cannot run, and the draft check names the queries
+    (``llm_user_prompt_missing``). The card follows with the version that holds
+    the last missing prompt.
+    """
+    if site.kind not in (InterpretationKind.LLM_PROMPT_TEMPLATE, InterpretationKind.LLM_MODEL_CHOICE):
+        return False
+    return any(
+        node.id == site.component_id
+        and node.node_type == "transform"
+        and node.plugin == "llm"
+        and bool(llm_queries_without_prompt(node.options))
+        for node in state.nodes
+    )
+
+
 def unsurfaceable_pending_interpretation_review_sites(
     state: CompositionState,
 ) -> tuple[InterpretationReviewSite, ...]:
@@ -442,10 +465,16 @@ def unsurfaceable_pending_interpretation_review_sites(
     This is the pure pre-persistence view of the same site-to-writer argument
     authority used by :func:`surface_pending_interpretation_reviews_for_state`.
     Paste/import routes use it to reject atomically instead of committing a
-    state whose fail-closed execution debt has no consumable review card.
+    state whose fail-closed execution debt has no consumable review card. A
+    site that only waits for a missing prompt is not one of them: its card
+    follows when the prompt is there (:func:`_site_waits_for_prompt`).
     """
 
-    return tuple(site for site in interpretation_sites(state) if _backend_surface_args_for_site(state, site) is None)
+    return tuple(
+        site
+        for site in interpretation_sites(state)
+        if _backend_surface_args_for_site(state, site) is None and not _site_waits_for_prompt(state, site)
+    )
 
 
 def prepare_pending_interpretation_event_drafts_for_state(
@@ -480,7 +509,7 @@ def prepare_pending_interpretation_event_drafts_for_state(
     for site in ordered_sites:
         surfaced = _backend_surface_args_for_site(state, site)
         if surfaced is None:
-            if skip_unsurfaceable:
+            if skip_unsurfaceable or _site_waits_for_prompt(state, site):
                 continue
             raise InvariantError("atomic interpretation cohort contains an unsurfaceable pending site")
         affected_node_id, user_term, llm_draft = surfaced

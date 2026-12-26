@@ -76,6 +76,7 @@ from elspeth.web.composer.state import (
     _batch_aware_required_input_fields_error,
     _validate_gate_expression,
     _validate_gate_route_parity,
+    llm_queries_without_prompt,
     queue_node_contract_error,
 )
 from elspeth.web.composer.tool_admission import AdmissionCapture, admit_intercepted
@@ -3371,6 +3372,13 @@ def _assert_affected_component(
         # The reviewed text is what the model receives — the rendered prompt
         # surface on a multi-query node, ``prompt_template`` otherwise — the
         # same derivation the auto-stager and the event writer use.
+        if llm_queries_without_prompt(options):
+            raise ToolArgumentError(
+                code="semantic_rule",
+                argument="affected_node_id",
+                expected=f"node {affected_node_id!r} to have a prompt for every query",
+                actual_type="a query without a prompt",
+            )
         review_draft = prompt_review_draft_from_options(options)
         if llm_draft is not None and llm_draft != review_draft:
             raise ToolArgumentError(

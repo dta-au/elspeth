@@ -3,8 +3,9 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+from collections.abc import Sequence
 from dataclasses import replace
-from typing import Annotated, NotRequired, TypedDict
+from typing import Annotated, Literal, NotRequired, TypedDict
 
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, field_validator
 
@@ -23,7 +24,7 @@ from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.secrets import DeferredSecretValueValidation, WebSecretResolver
 from elspeth.contracts.session_operation import SessionOperationContext, SessionOperationKind
-from elspeth.contracts.trust_boundary import trust_boundary
+from elspeth.contracts.trust_boundary import observation_boundary, trust_boundary
 from elspeth.core.secrets import collect_credential_field_violations
 from elspeth.web.async_workers import run_sync_in_worker
 from elspeth.web.blobs.protocol import BlobNotFoundError, BlobServiceProtocol
@@ -31,7 +32,15 @@ from elspeth.web.catalog.policy_view import PolicyCatalogView
 from elspeth.web.catalog.schemas import PluginKind
 from elspeth.web.compartments import compartment_ingress_record, compartment_marking_header
 from elspeth.web.composer.invariants import InvariantError
-from elspeth.web.composer.state import CompositionRestoreError, CompositionState, SourceSpec
+from elspeth.web.composer.state import (
+    CompositionRestoreError,
+    CompositionState,
+    NodeSpec,
+    SourceSpec,
+    llm_common_prompt_supplied,
+    llm_queries_without_own_prompt,
+    llm_system_prompt_supplied,
+)
 from elspeth.web.composer.tools._common import _options_with_default_prompt_template_review
 from elspeth.web.composer.tools.blobs import (
     _apply_inline_blob_marker,
@@ -41,6 +50,7 @@ from elspeth.web.composer.tools.blobs import (
 )
 from elspeth.web.composer.yaml_generator import (
     PUBLIC_EXPORT_REBIND_GUIDANCE,
+    PUBLIC_EXPORT_REDACTED_NODE_MARKER_PREFIX,
     PUBLIC_EXPORT_REDACTED_SOURCE_MARKER_PREFIX,
     public_export_redaction,
     public_export_redaction_header,
@@ -385,6 +395,10 @@ class ImportStateYamlRequest(BaseModel):
     source_blob_rows: dict[str, SourceBlobRowsBindingRequest] | None = None
     # Key: output name -> sink path option key (``path``/``file``/``persist_directory``).
     sink_path_bindings: dict[str, dict[str, SinkPathBindingRequest]] | None = None
+    # Queries of a step whose export left files out that are meant to use the
+    # step's common prompt: field paths as in ``inline_blob_bindings``. This
+    # only answers the import's question; nothing of it is stored.
+    common_prompt_queries: frozenset[str] = frozenset()
 
 
 class SeedCompositionStateRequest(BaseModel):
@@ -438,6 +452,163 @@ def _redaction_marker_source_names(yaml_text: str) -> frozenset[str]:
     degraded state and it persists ``is_valid=False``.
     """
     return frozenset(_REDACTED_SOURCE_MARKER_RE.findall(yaml_text))
+
+
+_REDACTED_NODE_MARKER_RE = re.compile(
+    "^" + re.escape(PUBLIC_EXPORT_REDACTED_NODE_MARKER_PREFIX) + r"(\S{1,64}) stripped=[a-z,-]+(?: options=(\[.*\]))?[ \t\r]*$",
+    re.MULTILINE,
+)
+_EXPORTED_LIST_POSITION_RE = re.compile(r"\[(\d+)\]")
+
+IMPORT_PROMPT_FILES_MISSING_CODE = "import_prompt_files_missing"
+
+
+@observation_boundary(
+    tier=3,
+    source="pasted runtime YAML text carrying the public exporter's comment lines",
+    source_param="yaml_text",
+    suppresses=("R5",),
+    invariant=(
+        "returns, for each step a marker line names, the option paths that line lists, or None when it lists none "
+        "or its list is not a JSON list of strings; text without marker lines yields an empty mapping; never raises"
+    ),
+)
+def _redaction_marker_node_options(yaml_text: str) -> dict[str, frozenset[str] | None]:
+    """Steps the pasted document's export marker says lost files, and the options that held them.
+
+    ``None`` means that the line does not say which options. Paths are returned
+    in the form ``inline_blob_bindings`` uses: list positions between dots.
+    """
+    marked: dict[str, frozenset[str] | None] = {}
+    for node_id, listed in _REDACTED_NODE_MARKER_RE.findall(yaml_text):
+        options: frozenset[str] | None = None
+        if listed:
+            try:
+                parsed = json.loads(listed)
+            except (ValueError, RecursionError):
+                parsed = None
+            if isinstance(parsed, list) and all(isinstance(path, str) for path in parsed):
+                options = frozenset(_EXPORTED_LIST_POSITION_RE.sub(r".\1", path) for path in parsed)
+        marked[node_id] = options
+    return marked
+
+
+class ImportMissingPrompt(BaseModel):
+    """An option of a step that may have lost its file, bound through ``inline_blob_bindings``."""
+
+    step: str
+    field_path: str
+    role: Literal["query", "common", "system", "other"]
+    # The query's or the option's own name.
+    name: str
+    # A query of a step that has a common prompt: the import refuses it until it is answered.
+    has_common_prompt: bool
+    # False for a common prompt that no query needs.
+    needed: bool
+
+
+def _option_at(options: Mapping[str, Any], option_path: str) -> object:
+    """The value at a dotted option path, or ``None`` where the document has nothing."""
+    value: object = options
+    for part in option_path.split("."):
+        if isinstance(value, Mapping):
+            value = value[part] if part in value else None
+        elif isinstance(value, Sequence) and not isinstance(value, (str, bytes)) and part.isdecimal() and int(part) < len(value):
+            value = value[int(part)]
+        else:
+            return None
+    return value
+
+
+def _step_missing_prompts(node: NodeSpec, lost: frozenset[str] | None) -> list[ImportMissingPrompt]:
+    """The options of one step that hold nothing and, by the export's comment line, may have held a file.
+
+    ``lost`` is ``None`` when the line names the step only: then every prompt
+    of an LLM step without text counts, and other steps yield nothing. The one
+    answer for the refusal during an import.
+    """
+
+    def missing(option_path: str, role: Literal["query", "common", "system", "other"], name: str, needed: bool) -> ImportMissingPrompt:
+        return ImportMissingPrompt(
+            step=node.id,
+            field_path=f"node:{node.id}.options.{option_path}",
+            role=role,
+            name=name,
+            has_common_prompt=role == "query" and llm_common_prompt_supplied(node.options),
+            needed=needed,
+        )
+
+    found: list[ImportMissingPrompt] = []
+    prompt_paths: set[str] = set()
+    if node.plugin == "llm":
+        unprompted = llm_queries_without_own_prompt(node.options)
+        prompt_paths = {"system_prompt", "prompt_template", *(option_path for option_path, _label in unprompted)}
+        may_be_lost = prompt_paths if lost is None else prompt_paths & lost
+        if "system_prompt" in may_be_lost and not llm_system_prompt_supplied(node.options):
+            found.append(missing("system_prompt", "system", "system_prompt", True))
+        if "prompt_template" in may_be_lost and not llm_common_prompt_supplied(node.options):
+            has_queries = _option_at(node.options, "queries") is not None
+            every_query_has_its_own = all(option_path in may_be_lost for option_path, _label in unprompted)
+            found.append(missing("prompt_template", "common", "prompt_template", not (has_queries and every_query_has_its_own)))
+        found.extend(missing(option_path, "query", label, True) for option_path, label in unprompted if option_path in may_be_lost)
+    for option_path in sorted((lost or frozenset()) - prompt_paths):
+        if _option_at(node.options, option_path) is None:
+            found.append(missing(option_path, "other", option_path, True))
+    return found
+
+
+def _reject_unanswered_lost_prompts(state: CompositionState, *, yaml_text: str, common_prompt_queries: frozenset[str]) -> None:
+    """400 a query that would use the common prompt only because its own file was left out.
+
+    Without its file such a query has no template, which is also how a query
+    says that it uses the step's common prompt. The document cannot tell the
+    two apart, so the importer has to say which it is: bind a file, or list the
+    query in ``common_prompt_queries``. A step without a common prompt needs no
+    question here: it is saved as a draft that cannot run, and the draft check
+    names each query (``llm_user_prompt_missing``).
+    """
+    marked = _redaction_marker_node_options(yaml_text)
+    answerable = {
+        f"node:{node.id}.options.{option_path}"
+        for node in state.nodes
+        if node.plugin == "llm" and llm_common_prompt_supplied(node.options)
+        for option_path, _label in llm_queries_without_own_prompt(node.options)
+    }
+    unanswered = [
+        prompt
+        for node in state.nodes
+        if node.id in marked
+        for prompt in _step_missing_prompts(node, marked[node.id])
+        if prompt.has_common_prompt and prompt.field_path not in common_prompt_queries
+    ]
+    unknown = sorted(common_prompt_queries - answerable)
+    if unknown:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "common_prompt_queries may only name queries that have no prompt of their own, in a step that has a "
+                f"common prompt. Not such a query: {_bounded_field_path_list(tuple(unknown), limit=_LOST_PROMPT_LIMIT)}."
+            ),
+        )
+    if not unanswered:
+        return
+    reason = (
+        "This export says that the step lost prompt files, but not which queries they belonged to."
+        if any(marked[prompt.step] is None for prompt in unanswered)
+        else "The export left out the prompt files of these queries."
+    )
+    fields = _bounded_field_path_list(tuple(prompt.field_path for prompt in unanswered), limit=_LOST_PROMPT_LIMIT)
+    raise HTTPException(
+        status_code=400,
+        detail={
+            "error_code": IMPORT_PROMPT_FILES_MISSING_CODE,
+            "message": (
+                f"{reason} Without an answer they would all use the step's common prompt. For each one, choose its file "
+                f"(inline_blob_bindings) or say that it uses the common prompt (common_prompt_queries): {fields}. "
+                "Nothing was imported."
+            ),
+        },
+    )
 
 
 def _reject_redacted_sources_without_rebind(state: CompositionState, *, yaml_text: str) -> None:
@@ -1541,6 +1712,11 @@ async def seed_state_from_runtime_yaml(
                 env_ref_names=env_ref_names,
             )
             _reject_redacted_sources_without_rebind(imported_state, yaml_text=body.yaml)
+            _reject_unanswered_lost_prompts(
+                imported_state,
+                yaml_text=body.yaml,
+                common_prompt_queries=body.common_prompt_queries,
+            )
             _reject_unbound_blob_storage_sources(
                 imported_state,
                 data_dir=str(request.app.state.settings.data_dir),
@@ -1660,13 +1836,15 @@ IMPORT_PROMPT_FILE_UNVERIFIED = "import_prompt_file_unverified"
 
 
 _REFUSAL_FIELD_PATH_LIMIT = 5
+# The import asks for an answer for each of these, so the message shows them all in any real step.
+_LOST_PROMPT_LIMIT = 200
 _REFUSAL_FIELD_PATH_UNSAFE = re.compile(r"[^A-Za-z0-9_.:-]")
 
 
-def _bounded_field_path_list(field_paths: tuple[str, ...]) -> str:
+def _bounded_field_path_list(field_paths: tuple[str, ...], *, limit: int = _REFUSAL_FIELD_PATH_LIMIT) -> str:
     """Render field paths for a refusal message: a fixed number of them, each whole.
 
-    At most ``_REFUSAL_FIELD_PATH_LIMIT`` paths are shown, followed by the
+    At most ``limit`` paths are shown, followed by the
     exact count of the rest; importing again after fixing those shown lists
     the next ones. A path is never cut, because the user has to find it in
     their YAML: its length is bounded only by the request that carried it.
@@ -1674,7 +1852,7 @@ def _bounded_field_path_list(field_paths: tuple[str, ...]) -> str:
     a name can neither break the sentence nor carry markup, whitespace or
     control characters into it.
     """
-    shown = [_REFUSAL_FIELD_PATH_UNSAFE.sub("?", field_path) for field_path in field_paths[:_REFUSAL_FIELD_PATH_LIMIT]]
+    shown = [_REFUSAL_FIELD_PATH_UNSAFE.sub("?", field_path) for field_path in field_paths[:limit]]
     rendered = ", ".join(shown)
     remaining = len(field_paths) - len(shown)
     return f"{rendered} and {remaining} more" if remaining else rendered
