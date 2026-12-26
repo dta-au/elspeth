@@ -1137,6 +1137,12 @@ owed:
     sites:
       - {file: src/elspeth/web/execution/preflight.py, context: 'bind_profiled_s3_source_audit_identities', position: 'cast', form: 'dict[str, object]', boundary: false, count: 1}
       - {file: src/elspeth/web/execution/preflight.py, context: 'bind_profiled_textract_audit_identities', position: 'cast', form: 'dict[str, object]', boundary: false, count: 1}
+  - data: A part of a stored share snapshot, held as found and passed on to a later reader.
+    closes_with: Parsing it into an owned record in parse_snapshot.
+    sites:
+      - {file: src/elspeth/web/shareable_reviews/service.py, context: '_ParsedBlob', position: 'annassign:audit_readiness', form: 'erasure:JsonValue', boundary: false, count: 1}
+      - {file: src/elspeth/web/shareable_reviews/service.py, context: '_ParsedBlob', position: 'annassign:composition_snapshot', form: 'erasure:JsonValue', boundary: false, count: 1}
+      - {file: src/elspeth/web/shareable_reviews/service.py, context: '_ParsedBlob', position: 'annassign:pipeline_metadata', form: 'erasure:Any', boundary: false, count: 1}
 reasons:
   - reason: 'Checker: one caller passes raw fields of a sidecar line just parsed from JSON; anything but text is refused.'
     sites:
@@ -3550,11 +3556,6 @@ reasons:
       - {file: src/elspeth/web/shareable_reviews/models.py, context: 'NodeSpecResponse', position: 'annassign:options', form: 'mapping[str, JsonValue]', boundary: false, count: 1}
       - {file: src/elspeth/web/shareable_reviews/models.py, context: 'OutputSpecResponse', position: 'annassign:options', form: 'mapping[str, JsonValue]', boundary: false, count: 1}
       - {file: src/elspeth/web/shareable_reviews/models.py, context: 'SourceSpecResponse', position: 'annassign:options', form: 'mapping[str, JsonValue]', boundary: false, count: 1}
-  - reason: A value of a decoded share snapshot, held as found. The strict response model, the readiness model or CompositionState.from_dict checks it when it is read.
-    sites:
-      - {file: src/elspeth/web/shareable_reviews/service.py, context: '_ParsedBlob', position: 'annassign:audit_readiness', form: 'erasure:JsonValue', boundary: false, count: 1}
-      - {file: src/elspeth/web/shareable_reviews/service.py, context: '_ParsedBlob', position: 'annassign:composition_snapshot', form: 'erasure:JsonValue', boundary: false, count: 1}
-      - {file: src/elspeth/web/shareable_reviews/service.py, context: '_ParsedBlob', position: 'annassign:pipeline_metadata', form: 'erasure:Any', boundary: false, count: 1}
 unsorted:
   wait_for: The typing of the web services outside the Composer.
   files: {}
