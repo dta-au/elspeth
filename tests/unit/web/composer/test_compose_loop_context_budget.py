@@ -1275,11 +1275,18 @@ _MEASURED = {
     [
         ("context_budget_exceeded", None),
         ("context_budget_exceeded", ToolCallCapEvidence(observed=2, cap=1)),
+        ("context_budget_exceeded", {"ceiling": "bytes", **_MEASURED}),
+        ("tool_call_cap_exceeded", None),
+        ("tool_call_cap_exceeded", ContextBudgetEvidence(ceiling="bytes", **_MEASURED)),
+        ("tool_call_cap_exceeded", {"observed": 2, "cap": 1}),
+        ("tool_call_cap_exceeded", 2),
         (None, ContextBudgetEvidence(ceiling="bytes", **_MEASURED)),
         (None, ProviderSizeEvidence(provider_reason="context_length_exceeded", **_MEASURED)),
+        (None, ToolCallCapEvidence(observed=2, cap=1)),
+        ("convergence_discovery_budget", ToolCallCapEvidence(observed=2, cap=1)),
+        ("convergence_wall_clock_timeout", 0),
     ],
-    ids=["no-evidence", "other-evidence", "unnamed-budget-refusal", "unnamed-provider-refusal"],
 )
-def test_a_size_refusal_and_its_measured_size_belong_together(reason: Any, evidence: Any) -> None:
-    with pytest.raises(TypeError, match="carries the measured size"):
+def test_a_reason_and_its_evidence_belong_together(reason: Any, evidence: Any) -> None:
+    with pytest.raises(TypeError, match="carries"):
         ComposerConvergenceError(1, reason=reason, evidence=evidence)

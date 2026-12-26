@@ -197,10 +197,14 @@ def test_reviewed_content_identity_rejects_malformed_requirements() -> None:
 
 
 @pytest.mark.parametrize(
-    ("kind", "content"),
+    ("kind", "content", "known"),
     [
-        (InterpretationKind.LLM_PROMPT_TEMPLATE, {}),
-        (InterpretationKind.LLM_MODEL_CHOICE, {"model": "gpt-test"}),
+        (InterpretationKind.LLM_PROMPT_TEMPLATE, {}, "faa0ac0dfd93baa5a5c28fd5ad02aed5ee2e90dc89f5395391c656736cd8d7ce"),
+        (
+            InterpretationKind.LLM_MODEL_CHOICE,
+            {"model": "gpt-test"},
+            "81d36a502294b072c47709f177613cd2d22eb0ced2c48bce26532292265f2ae2",
+        ),
         (
             InterpretationKind.VAGUE_TERM,
             {
@@ -209,10 +213,11 @@ def test_reviewed_content_identity_rejects_malformed_requirements() -> None:
                     {"kind": "interpretation_ref", "requirement_id": "row-one"},
                 ]
             },
+            "8f03e3ff4e97d6b2d54b0ad1ba88d33dea725da9d249ab778e9817e3f22a9b76",
         ),
     ],
 )
-def test_reviewed_content_identity_changes_with_the_reviewed_row(kind: InterpretationKind, content: dict[str, object]) -> None:
+def test_reviewed_content_identity_changes_with_the_reviewed_row(kind: InterpretationKind, content: dict[str, object], known: str) -> None:
     row = {"id": "row-one", "kind": kind.value, "user_term": "recent", "status": "pending", "draft": "last 30 days"}
 
     def identity(changed: dict[str, str]) -> str:
@@ -227,6 +232,8 @@ def test_reviewed_content_identity_changes_with_the_reviewed_row(kind: Interpret
         )
 
     reviewed = identity({})
+    # Stored rows carry this hash: its parts and their names stay as they are.
+    assert reviewed == known
     assert identity({"display_title": "Another title"}) == reviewed
     assert identity({"draft": "last 60 days"}) != reviewed
     if kind is not InterpretationKind.VAGUE_TERM:

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 from collections import UserDict
+from collections.abc import Callable
 from dataclasses import FrozenInstanceError, replace
 from hashlib import sha256
 from pathlib import Path
@@ -929,6 +930,29 @@ def test_planner_contract_owned_wire_reader_round_trips() -> None:
         secret_requirements=(SchemaSecretRequirement("api_key", ("EXAMPLE_KEY", "SECOND_EXAMPLE_KEY")),),
     )
     assert read_planner_plugin_contract_wire(json.loads(json.dumps(owned.to_dict()))) == owned
+
+
+@pytest.mark.parametrize("key", ["visible_when", "required_when"])
+@pytest.mark.parametrize("nested", [False, True])
+@pytest.mark.parametrize("form", ["ordinary", "planner"])
+def test_a_stored_card_compares_a_knob_with_text(key: str, nested: bool, form: str) -> None:
+    """No plugin writes any other comparison, so a stored card with one is a damaged record."""
+    schema = create_catalog_service().get_schema("sink", "json")
+    owned: Any = PLUGIN_SCHEMA_RESPONSE_CONTRACT.admit(schema).to_wire()
+    read: Callable[[JsonValue], object] = read_plugin_schema_wire
+    refusal: type[Exception] = FrameworkBugError
+    if form == "planner":
+        owned, read = planner_authoring_aids.planner_plugin_contract(schema).to_dict(), read_planner_plugin_contract_wire
+        refusal = CorruptDiscoveryResultError
+    card = json.loads(json.dumps(owned))
+    predicate: dict[str, object] = {"field": "mode", "equals": "write"}
+    knob = {"name": "inner", "kind": "text", "required": False, key: predicate}
+    outer = {"name": "outer", "kind": "json-object", "required": False, "item_schema": {"fields": [knob]}}
+    card["knob_schema"]["fields"].append(outer if nested else knob)
+    read(card)
+    predicate["equals"] = 1
+    with pytest.raises(refusal):
+        read(card)
 
 
 @pytest.mark.parametrize("modes", [pytest.param(["transform"], id="list"), pytest.param(("transform", 1), id="non-string-member")])

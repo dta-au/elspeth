@@ -64,6 +64,7 @@ from elspeth.web.composer._schema_response_grammar import (
     _JSON_SCHEMA_SCHEMA_LIST_KEYS,
     _JSON_SCHEMA_SINGLE_SCHEMA_KEYS,
     SchemaKeywordInvalid,
+    check_knob_schema,
     validate_json_schema_scalar,
 )
 from elspeth.web.composer.discovery_response import CorruptDiscoveryResultError
@@ -1249,6 +1250,10 @@ def _read_shared_planner_contract_fields(
         or type(raw_modes) is not list
     ):
         raise CorruptDiscoveryResultError("planner plugin contract has invalid fields")
+    try:
+        check_knob_schema(knob_schema)
+    except (SchemaKeywordInvalid, RecursionError):
+        raise CorruptDiscoveryResultError("planner plugin contract has an invalid knob schema") from None
     mode_names: list[str] = []
     for mode in raw_modes:
         if type(mode) is not str:

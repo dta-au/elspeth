@@ -223,7 +223,7 @@ def _proof_diagnostic(*, code: str, evidence: dict[str, object]) -> dict[str, ob
         "severity": "blocking",
         "message": "Observed CSV strings reach a numeric value_field.",
         "suggested_repair": "Declare the field with a numeric type in the source schema.",
-        "evidence_locator": evidence,
+        "evidence_locator": {"source": "blob", **evidence},
     }
 
 

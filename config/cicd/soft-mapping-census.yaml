@@ -817,7 +817,7 @@ files:
   src/elspeth/web/composer/audit.py:
     Mapping[str, Any]: 5
   src/elspeth/web/composer/audit_storage.py:
-    Mapping[str, Any]: 1
+    Mapping[str, Any]: 2
     dict[str, Any]: 1
   src/elspeth/web/composer/authority_hashing.py:
     Mapping[str, Any]: 4
@@ -1178,7 +1178,7 @@ files:
     dict[str, object]: 1
 totals:
   JsonSchemaNode: 3
-  Mapping[str, Any]: 651
+  Mapping[str, Any]: 652
   Mapping[str, object]: 345
   MutableMapping[str, Any]: 9
   PluginOptions: 3
@@ -1188,4 +1188,4 @@ totals:
   dict[str, object]: 384
   mapping[str, JsonValue]: 219
   mapping[str, wider Any]: 18
-  soft: 2231
+  soft: 2232

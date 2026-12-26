@@ -63,7 +63,7 @@ open_types:
     type: PluginOptions
     count: 2
     data: The prompt options of one LLM node, copied into its review.
-    reason: The LLM plugin's config model decides the shape of a prompt and of its queries. The anchor hash binds the copy.
+    reason: Not typed yet. The five outer keys are ELSPETH's own and want a record; only the content of a prompt slot and of a query belongs to the plugin.
 owed:
   - data: The arguments of a create_blob call that its model refused.
     closes_with: The typing of the reads of received arguments.
@@ -1240,9 +1240,6 @@ reasons:
   - reason: JSON Schema keywords written out from the admitted copy; the standard decides the keys.
     sites:
       - {file: src/elspeth/web/composer/_schema_response_grammar.py, context: 'JSONSchemaSnapshot.to_wire', position: 'return', form: 'mapping[str, JsonValue]', boundary: false, count: 1}
-  - reason: 'Checker of a produced knob schema: refuses unknown keys and wrong values, returns nothing.'
-    sites:
-      - {file: src/elspeth/web/composer/_schema_response_grammar.py, context: '_knob_node', position: 'param:value', form: 'erasure:object', boundary: false, count: 1}
   - reason: Checker for one JSON Schema or knob keyword value; refuses all but an object or a list of text.
     sites:
       - {file: src/elspeth/web/composer/_schema_response_grammar.py, context: '_mapping', position: 'cast', form: 'dict[str, object]', boundary: false, count: 1}
@@ -1262,6 +1259,9 @@ reasons:
       - {file: src/elspeth/web/composer/_schema_response_grammar.py, context: '_schema_node', position: 'param:value', form: 'erasure:object', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/_schema_response_grammar.py, context: 'parse_json_schema', position: 'param:value', form: 'erasure:object', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/_schema_response_grammar.py, context: 'validate_json_schema_scalar', position: 'param:value', form: 'erasure:object', boundary: false, count: 1}
+  - reason: The checker of a knob schema that a plugin or a stored card supplies. Every field is checked by name and type, and any other shape is refused.
+    sites:
+      - {file: src/elspeth/web/composer/_schema_response_grammar.py, context: 'check_knob_schema', position: 'param:value', form: 'erasure:object', boundary: false, count: 1}
   - reason: 'Checker of a produced knob schema: takes any value, returns KnobSchemaSnapshot or refuses.'
     sites:
       - {file: src/elspeth/web/composer/_schema_response_grammar.py, context: 'parse_knob_schema', position: 'param:value', form: 'erasure:object', boundary: false, count: 1}
@@ -1549,6 +1549,15 @@ reasons:
   - reason: One object read back from canonical audit text, held frozen. The tool that was called decides its keys, and the class serves every tool.
     sites:
       - {file: src/elspeth/web/composer/audit_storage.py, context: 'RecordedObject', position: 'annassign:value', form: 'Mapping[str, Any]', boundary: false, count: 1}
+  - reason: Compared by identity with the module's own seal, so any other value is refused.
+    sites:
+      - {file: src/elspeth/web/composer/audit_storage.py, context: 'RecordedObject.__init__', position: 'param:seal', form: 'erasure:object', boundary: false, count: 1}
+      - {file: src/elspeth/web/composer/call_arguments.py, context: '_HeldArguments.__init__', position: 'param:seal', form: 'erasure:object', boundary: false, count: 1}
+      - {file: src/elspeth/web/composer/received_arguments.py, context: 'ReviewedPipelineArguments.__init__', position: 'param:seal', form: 'erasure:object', boundary: false, count: 1}
+  - reason: Only the named constructors get past the seal. The value is the field described above, before it is frozen.
+    sites:
+      - {file: src/elspeth/web/composer/audit_storage.py, context: 'RecordedObject.__init__', position: 'param:value', form: 'Mapping[str, Any]', boundary: false, count: 1}
+      - {file: src/elspeth/web/composer/call_arguments.py, context: '_HeldArguments.__init__', position: 'param:value', form: 'Mapping[str, Any]', boundary: false, count: 1}
   - reason: A plain copy for the redaction manifest and the authority decoder, which decide what of it is kept.
     sites:
       - {file: src/elspeth/web/composer/audit_storage.py, context: 'RecordedObject.to_wire', position: 'cast', form: 'dict[str, Any]', boundary: false, count: 1}
@@ -1605,13 +1614,6 @@ reasons:
   - reason: Holds the frozen arguments of any tool. The keys are ours and are owed at the readers of the arguments, to the tool contracts. This holder serves every tool and reads none. The type of the holder says which preparation ran.
     sites:
       - {file: src/elspeth/web/composer/call_arguments.py, context: '_HeldArguments', position: 'annassign:value', form: 'Mapping[str, Any]', boundary: false, count: 1}
-  - reason: Compared by identity with the module's own seal, so any other value is refused.
-    sites:
-      - {file: src/elspeth/web/composer/call_arguments.py, context: '_HeldArguments.__init__', position: 'param:seal', form: 'erasure:object', boundary: false, count: 1}
-      - {file: src/elspeth/web/composer/received_arguments.py, context: 'ReviewedPipelineArguments.__init__', position: 'param:seal', form: 'erasure:object', boundary: false, count: 1}
-  - reason: Only the named constructors get past the seal. The value is the field described above, before it is frozen.
-    sites:
-      - {file: src/elspeth/web/composer/call_arguments.py, context: '_HeldArguments.__init__', position: 'param:value', form: 'Mapping[str, Any]', boundary: false, count: 1}
   - reason: The plain copy of the held arguments for an audit row, the transcript or a chat message. The keys are ours and are owed at the readers of the arguments, to the tool contracts. This holder serves every tool and reads none.
     sites:
       - {file: src/elspeth/web/composer/call_arguments.py, context: '_HeldArguments.to_wire', position: 'cast', form: 'dict[str, Any]', boundary: false, count: 1}
@@ -2764,15 +2766,15 @@ reasons:
       - {file: src/elspeth/web/composer/yaml_importer.py, context: '_json_mapping', position: 'return', form: 'Mapping[str, Any]', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/yaml_importer.py, context: '_optional_mapping', position: 'return', form: 'Mapping[str, Any]', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/yaml_importer.py, context: '_require_mapping', position: 'return', form: 'Mapping[str, Any]', boundary: false, count: 1}
-  - reason: Walks an imported document level by level and refuses nesting or whole numbers that a run or an export cannot hold.
-    sites:
-      - {file: src/elspeth/web/composer/yaml_importer.py, context: '_reject_too_deep_or_too_long', position: 'annassign:below', form: 'erasure:nested Any', boundary: false, count: 1}
-      - {file: src/elspeth/web/composer/yaml_importer.py, context: '_reject_too_deep_or_too_long', position: 'param:document', form: 'erasure:object', boundary: false, count: 1}
   - reason: Walks any imported value at any depth and refuses what cannot be stored.
     sites:
       - {file: src/elspeth/web/composer/yaml_importer.py, context: '_reject_first_value_without_canonical_form', position: 'param:value', form: 'erasure:JsonValue', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/yaml_importer.py, context: '_reject_headless_blob_marker', position: 'param:value', form: 'erasure:object', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/yaml_importer.py, context: '_reject_non_string_mapping_keys', position: 'param:value', form: 'erasure:object', boundary: true, count: 1}
+  - reason: Walks an imported document level by level and refuses nesting or whole numbers that a run or an export cannot hold.
+    sites:
+      - {file: src/elspeth/web/composer/yaml_importer.py, context: '_reject_too_deep_or_too_long', position: 'annassign:below', form: 'erasure:nested Any', boundary: false, count: 1}
+      - {file: src/elspeth/web/composer/yaml_importer.py, context: '_reject_too_deep_or_too_long', position: 'param:document', form: 'erasure:object', boundary: false, count: 1}
   - reason: The frozen copy of any YAML document. It is copied, searched and dumped at any depth, and no key is read.
     sites:
       - {file: src/elspeth/web/execution/_rendered_pipeline_yaml.py, context: '_PlainDocument', position: 'annassign:document', form: 'erasure:JsonValue', boundary: false, count: 1}

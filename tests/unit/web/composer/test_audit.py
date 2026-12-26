@@ -16,6 +16,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from enum import StrEnum
+from typing import Any
 
 import pytest
 
@@ -47,7 +48,7 @@ from elspeth.web.composer.audit import (
     planner_attempt_audit_envelope,
     planner_attempt_audit_summary,
 )
-from elspeth.web.composer.audit_storage import redacted_tool_invocation_content_and_envelope
+from elspeth.web.composer.audit_storage import RecordedObject, redacted_tool_invocation_content_and_envelope
 from elspeth.web.composer.pipeline_commit import _bind_executor_content_hash
 from tests.helpers.proposal_admission import admitted
 from tests.helpers.tool_calls import begin_dispatch
@@ -513,9 +514,17 @@ def test_llm_call_audit_envelope_omits_provider_reasoning_artifacts() -> None:
     # Every other recorded field is stored, unchanged, in the order the record type names.
     recorded = call.to_dict()
     withheld = {"reasoning_content", "reasoning_details", "thinking_blocks"}
-    assert set(payload) == set(recorded) - withheld
-    assert tuple(payload) == tuple(LLMCallPublicRecord.__annotations__)
-    assert all(payload[name] == recorded[name] for name in payload)
+    assert set(LLMCallPublicRecord.__annotations__) == set(recorded) - withheld
+    # As text, so that 0, 0.0 and false are three different values.
+    assert json.dumps(payload) == json.dumps({name: recorded[name] for name in LLMCallPublicRecord.__annotations__})
+
+
+def test_a_recorded_object_is_made_from_its_text_only() -> None:
+    make: Any = RecordedObject
+    for arguments in (({"success": True},), (object(), {"success": True}), ()):
+        with pytest.raises((AuditIntegrityError, TypeError)):
+            make(*arguments)
+    assert RecordedObject.decode('{"success":true}').to_wire() == {"success": True}
 
 
 @pytest.mark.asyncio
