@@ -64,7 +64,7 @@ def _settings(tmp_path: Path) -> WebSettings:
         composer_rate_limit_per_minute=10,
         secret_key="x" * 32,
         shareable_link_signing_key=b"\x00" * 32,
-        plugin_allowlist=("transform:passthrough",),
+        plugin_allowlist=("transform:passthrough", "transform:value_transform"),
     )
 
 
@@ -85,6 +85,7 @@ async def validate_and_run(
     filename: str = "orders.csv",
     mime_type: str = "text/csv",
     options: dict[str, Any] | None = None,
+    second_csv: tuple[bytes, dict[str, Any]] | None = None,
     nodes: tuple[NodeSpec, ...] = (),
     output_names: tuple[str, ...] = ("rows",),
     on_validation_failure: str = "discard",
@@ -103,26 +104,31 @@ async def validate_and_run(
         created = await client.post("/api/sessions", headers=headers, json={"title": "Source check against its run"})
         assert created.status_code == 201, created.text
         session_id = UUID(created.json()["id"])
-        async with acquire_operation_context(app.state.session_service, session_id, SessionOperationKind.CREATE) as create_context:
-            blob = await app.state.blob_service.create_blob(
-                session_id,
-                filename,
-                content,
-                mime_type,
-                created_by="user",
-                session_operation_context=create_context,
-                origin=UserRequest(),
+
+        async def upload(name: str, data: bytes, media_type: str, config: dict[str, Any]) -> SourceSpec:
+            async with acquire_operation_context(app.state.session_service, session_id, SessionOperationKind.CREATE) as create_context:
+                blob = await app.state.blob_service.create_blob(
+                    session_id,
+                    name,
+                    data,
+                    media_type,
+                    created_by="user",
+                    session_operation_context=create_context,
+                    origin=UserRequest(),
+                )
+            return SourceSpec(
+                plugin=plugin,
+                on_success="rows",
+                options={"path": blob.storage_path, "blob_ref": str(blob.id), "schema": {"mode": "observed"}, **config},
+                on_validation_failure=on_validation_failure,
             )
+
+        sources = {"source": await upload(filename, content, mime_type, options or {})}
+        if second_csv is not None:
+            sources["second"] = await upload("second.csv", second_csv[0], "text/csv", second_csv[1])
         output_dir = tmp_path / "outputs" / str(session_id)
         state = CompositionState(
-            sources={
-                "source": SourceSpec(
-                    plugin=plugin,
-                    on_success="rows",
-                    options={"path": blob.storage_path, "blob_ref": str(blob.id), "schema": {"mode": "observed"}, **(options or {})},
-                    on_validation_failure=on_validation_failure,
-                )
-            },
+            sources=sources,
             nodes=nodes,
             edges=(),
             outputs=tuple(_output(name, output_dir / f"{name}.csv") for name in output_names),

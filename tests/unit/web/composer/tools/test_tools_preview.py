@@ -89,6 +89,7 @@ def _apply_model_built_fork(
         {
             "id": gate_id,
             "node_type": "gate",
+            "on_error": "discard",
             "input": connection,
             "condition": "True",
             "routes": {"true": "fork", "false": "fork"},
@@ -151,7 +152,7 @@ class TestPreviewPipeline:
             plugin=None,
             input="inbound",
             on_success=None,
-            on_error=None,
+            on_error="discard",
             options={},
             condition="True",
             routes={"true": "fork", "false": "fork"},
@@ -178,7 +179,7 @@ class TestPreviewPipeline:
                         node_type="gate",
                         plugin=None,
                         on_success=None,
-                        on_error=None,
+                        on_error="discard",
                         options={},
                         condition="True",
                         routes={"true": f"{side}_out", "false": f"{side}_out"},
@@ -616,7 +617,7 @@ class TestPreviewPipeline:
                     plugin=None,
                     input="rows",
                     on_success=None,
-                    on_error=None,
+                    on_error="discard",
                     options={},
                     condition="True",
                     routes={"true": "fork", "false": "fork"},
@@ -861,7 +862,7 @@ class TestPreviewPipeline:
                     plugin=None,
                     input="rows",
                     on_success=None,
-                    on_error=None,
+                    on_error="discard",
                     options={},
                     condition="True",
                     routes={"true": "fork", "false": "fork"},
@@ -986,6 +987,7 @@ class TestPreviewPipeline:
         gate = {
             "id": "split_union_out",
             "node_type": "gate",
+            "on_error": "discard",
             "input": "union_out",
             "condition": "True",
             "routes": {"true": "fork", "false": "fork"},
@@ -2947,7 +2949,7 @@ class TestPreviewProofStep:
                 plugin=None,
                 input="order_rows",
                 on_success=None,
-                on_error=None,
+                on_error="discard",
                 options={},
                 condition="row['price'] > 100",
                 routes={"true": "high_value", "false": "standard"},
@@ -3498,6 +3500,7 @@ class TestPreviewProofStep:
                 {
                     "id": "price_gate",
                     "node_type": "gate",
+                    "on_error": "discard",
                     "plugin": None,
                     "input": "rows",
                     "condition": "row['price'] >= 100",
@@ -3549,6 +3552,7 @@ class TestPreviewProofStep:
                 {
                     "id": "amp_gate",
                     "node_type": "gate",
+                    "on_error": "discard",
                     "plugin": None,
                     "input": "rows",
                     "condition": "row['price'] * 100000",
@@ -3609,6 +3613,7 @@ class TestPreviewProofStep:
                 {
                     "id": "oom_gate",
                     "node_type": "gate",
+                    "on_error": "discard",
                     "plugin": None,
                     "input": "rows",
                     "condition": "row['price'] >= 100",
@@ -3665,6 +3670,7 @@ class TestPreviewProofStep:
                 {
                     "id": "kind_gate",
                     "node_type": "gate",
+                    "on_error": "discard",
                     "plugin": None,
                     "input": "rows",
                     "condition": condition,
@@ -3713,11 +3719,11 @@ class TestPreviewProofStep:
             raise ExpressionEvaluationError("division by zero", kind="division_by_zero")
 
         mismatch = self._preview_gate_against_observed_csv(
-            "row['price'] >= 100", patch.object(_ExpressionEvaluator, "visit", raising_visit)
+            "1 / (len(row['price']) - 1) > 0", patch.object(_ExpressionEvaluator, "visit", raising_visit)
         )
         assert mismatch
         diag = mismatch[0]
-        assert diag["severity"] == "blocking"
+        assert diag["severity"] == "warning"
         text = f"{diag['message']} {diag['suggested_repair']}".lower()
         assert "divisor" in text
         assert "numeric" not in text
@@ -3736,7 +3742,7 @@ class TestPreviewProofStep:
             raise MemoryError("simulated allocation failure")
 
         mismatch = self._preview_gate_against_observed_csv(
-            "row['price'] >= 100", patch.object(_ExpressionEvaluator, "visit", exploding_visit)
+            "row['price'] == '9'", patch.object(_ExpressionEvaluator, "visit", exploding_visit)
         )
         assert mismatch
         diag = mismatch[0]
@@ -3813,6 +3819,7 @@ class TestPreviewProofStep:
         mismatch = self._preview_gate_against_observed_csv("row['customer'] == 'Alice' and row['price'] >= 100")
         assert mismatch
         repair = mismatch[0]["suggested_repair"]
+        assert mismatch[0]["severity"] == "warning"
         assert "customer: int" not in repair
         assert "<field>: int" in repair
 
@@ -4479,7 +4486,7 @@ class TestPreviewProofStep:
                         plugin=None,
                         input="rows",
                         on_success=None,
-                        on_error=None,
+                        on_error="discard",
                         options={},
                         condition="True",
                         routes={"true": "fork", "false": "fork"},
@@ -5067,7 +5074,7 @@ class TestFieldPreservationWalk:
                     node_type="gate",
                     plugin=None,
                     on_success=None,
-                    on_error=None,
+                    on_error="discard",
                     options={},
                     condition="True",
                     routes={"true": "fork", "false": "fork"},

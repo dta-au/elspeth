@@ -846,7 +846,8 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
 - A Composer MCP session file and a long pipeline that the model reads in parts keep the order of sources, branches and
   routes. Both had the order of the names, so the loaded or resubmitted pipeline could compute other values.
 - The check of a gate over a CSV file reads the file as its source does, for example with another delimiter.
-  It refuses only a gate that is certain to fail the run.
+  It refuses a condition that cannot be evaluated for any row at the gate, even if another branch delivers rows.
+  Other evaluation failures on sampled rows produce a warning.
 - A text file that contains a link runs without a step that fetches the page. The check of the source refused such a pipeline.
 - A row that lacks one of a source's `guaranteed_fields` no longer ends the run: only that row is rejected, and it goes where
   `on_validation_failure` says. A `text` or `blob_rows` source with a guarantee that no row can meet is refused before the run.

@@ -159,6 +159,7 @@ def test_no_text_calls_the_check_itself_wrong(kind: ExpressionEvaluationKind, ab
     assert "raw header spelling" not in text
     assert "cannot judge" not in text
     assert "tell the user" not in text
+    assert "on_error" not in repair
 
 
 def test_incompatible_types_does_not_claim_typing_is_the_only_cause() -> None:

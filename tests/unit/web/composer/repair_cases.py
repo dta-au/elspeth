@@ -101,6 +101,7 @@ def _route(gate_id: str = "route", **fields: Any) -> Args:
     return {
         "id": gate_id,
         "node_type": "gate",
+        "on_error": "discard",
         "input": "rows",
         "condition": "row['text'] == 'a'",
         "routes": {"true": "main", "false": "main"},

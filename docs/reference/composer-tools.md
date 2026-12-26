@@ -1052,6 +1052,12 @@ source proof.
 
 Gate conditions use a restricted expression language validated by `ExpressionParser`.
 
+For an observed CSV source, `gate_expression_type_mismatch_against_source_schema`
+blocks preview when the condition cannot be evaluated for any row at the gate.
+Correct the field name or type, even if another branch delivers rows.
+A warning means some or all sampled rows fail. Rows that fail at the gate
+leave through `on_error`. Change the gate only if the request needs those rows.
+
 ### Allowed
 
 | Construct | Example |

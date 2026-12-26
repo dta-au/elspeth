@@ -6,7 +6,7 @@ import ast
 import hmac
 import re
 from collections import Counter
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass, replace
 from types import MappingProxyType
 from typing import Any, Final, Literal, TypedDict, assert_never, final
@@ -47,7 +47,7 @@ from elspeth.web.blobs.protocol import BlobIntegrityError
 from elspeth.web.catalog.protocol import PluginKind
 from elspeth.web.composer._producer_resolver import ProducerEntry, ProducerResolver, is_source_producer_id, source_producer_id
 from elspeth.web.composer._validation_probe import prepare_validation_probe_options
-from elspeth.web.composer.csv_source_sample import CSVSourceSample, sample_csv_source
+from elspeth.web.composer.csv_source_sample import sample_csv_source
 from elspeth.web.composer.error_codes import EXACT_VALIDATION_EXPLANATION_FACTS as EXACT_VALIDATION_EXPLANATION_FACTS
 from elspeth.web.composer.hint_requirements import validate_hint_requirements
 from elspeth.web.composer.redaction import _JsonInteger, _OmittableString
@@ -3124,57 +3124,48 @@ def _source_schema_mode(source: SourceSpec) -> str | None:
     return mode.strip().lower()
 
 
+def _row_field_name(node: ast.AST) -> str | None:
+    match node:
+        case ast.Subscript(value=ast.Name(id="row"), slice=ast.Constant(value=str() as name)):
+            return name
+        case ast.Call(func=ast.Attribute(value=ast.Name(id="row"), attr="get"), args=[ast.Constant(value=str() as name)]):
+            return name
+        case _:
+            return None
+
+
 def _row_fields_referenced_by_condition(condition: str) -> tuple[str, ...]:
     tree = ast.parse(condition, mode="eval")
-    fields: list[str] = []
-    for node in ast.walk(tree):
-        if (
-            isinstance(node, ast.Subscript)
-            and isinstance(node.value, ast.Name)
-            and node.value.id == "row"
-            and isinstance(node.slice, ast.Constant)
-            and isinstance(node.slice.value, str)
-        ):
-            fields.append(node.slice.value)
-            continue
-        if (
-            isinstance(node, ast.Call)
-            and isinstance(node.func, ast.Attribute)
-            and node.func.attr == "get"
-            and isinstance(node.func.value, ast.Name)
-            and node.func.value.id == "row"
-            and len(node.args) == 1
-            and isinstance(node.args[0], ast.Constant)
-            and isinstance(node.args[0].value, str)
-        ):
-            fields.append(node.args[0].value)
-    return tuple(dict.fromkeys(fields))
+    return tuple(dict.fromkeys(name for part in ast.walk(tree) if (name := _row_field_name(part)) is not None))
 
 
-def _compares_text_with_a_number_first(condition: str) -> bool:
-    """Whether the condition starts by ordering a field of the row against a number.
-
-    Such a comparison fails for any text, so for every row of an observed CSV.
-    """
-    node = ast.parse(condition, mode="eval").body
-    while True:
-        match node:
-            case ast.BoolOp(values=[first, *_]):
-                node = first
-            case ast.Compare(left=left, ops=[ast.Lt() | ast.LtE() | ast.Gt() | ast.GtE(), *_], comparators=[right, *_]):
-                return (_is_row_field(left) and _is_number(right)) or (_is_number(left) and _is_row_field(right))
-            case _:
-                return False
-
-
-def _is_row_field(node: ast.expr) -> bool:
+def _always_evaluated(node: ast.AST) -> Iterator[ast.AST]:
+    """Parts of the condition that a successful evaluation cannot skip."""
+    yield node
     match node:
-        case ast.Subscript(value=ast.Name(id="row"), slice=ast.Constant(value=str())):
-            return True
-        case ast.Call(func=ast.Attribute(value=ast.Name(id="row"), attr="get"), args=[ast.Constant(value=str())]):
-            return True
+        case ast.BoolOp(values=[first, *_]):
+            yield from _always_evaluated(first)
+        case ast.IfExp(test=test):
+            yield from _always_evaluated(test)
+        case ast.Compare(left=left, comparators=[right, *_]):
+            yield from _always_evaluated(left)
+            yield from _always_evaluated(right)
         case _:
-            return False
+            for child in ast.iter_child_nodes(node):
+                yield from _always_evaluated(child)
+
+
+def _fields_that_prevent_evaluation(tree: ast.Expression, row: PipelineRow) -> Iterator[str]:
+    for node in _always_evaluated(tree.body):
+        match node:
+            case ast.Subscript():
+                name = _row_field_name(node)
+                if name is not None and name not in row:
+                    yield name
+            case ast.Compare(left=left, ops=[ast.Lt() | ast.LtE() | ast.Gt() | ast.GtE(), *_], comparators=[right, *_]):
+                for field, number in ((left, right), (right, left)):
+                    if _is_number(number) and (name := _row_field_name(field)) is not None:
+                        yield name
 
 
 def _is_number(node: ast.expr) -> bool:
@@ -3204,28 +3195,21 @@ def _gate_expression_type_diagnostics_for_observed_csv(
     content: bytes,
     total_size_bytes: int,
 ) -> list[Mapping[str, Any]]:
-    """Check sampled source rows and block only evaluation failures certain to end the run."""
+    """Block only conditions that cannot be evaluated for any row at the gate."""
     if source.plugin != "csv" or _source_schema_mode(source) != "observed":
         return []
     if not any(node.node_type == "gate" for node in state.nodes):
         return []
 
-    sample = sample_csv_source(source, content=content, total_size_bytes=total_size_bytes)
-    if not sample.rows:
+    rows = sample_csv_source(source, content=content, total_size_bytes=total_size_bytes)
+    if not rows:
         return []
 
-    rows = sample.rows
     resolver = _proof_producer_resolver(state)
-    parsers = {
-        node.condition: ExpressionParser(node.condition)
-        for node in state.nodes
-        if node.node_type == "gate" and node.condition is not None and _validate_gate_expression(node.condition) is None
-    }
-    paths = _SampledRowPaths(state, source.on_success, rows, parsers)
     diagnostics: list[Mapping[str, Any]] = []
     for node in state.nodes:
         condition = node.condition
-        if node.node_type != "gate" or condition is None or condition not in parsers:
+        if node.node_type != "gate" or condition is None or _validate_gate_expression(condition) is not None:
             continue
         fields = _row_fields_referenced_by_condition(condition)
         if not fields or not all(
@@ -3239,7 +3223,7 @@ def _gate_expression_type_diagnostics_for_observed_csv(
             for field_name in fields
         ):
             continue
-        parser = parsers[condition]
+        parser = ExpressionParser(condition)
         field = fields[0] if fields else None
         if parser.has_string_amplification_risk():
             # THREAT-001: str repetition / printf-formatting over observed
@@ -3310,19 +3294,24 @@ def _gate_expression_type_diagnostics_for_observed_csv(
         else:
             if not failures:
                 continue
-            blocking_failure = _blocking_gate_failure(
-                failures,
-                node=node,
-                sample=sample,
-                source=source,
-                single_source=len(state.sources) == 1,
-                paths=paths,
+            failure = failures[0]
+            blocking = any(
+                all(
+                    _source_field_reaches_connection_without_type_change(
+                        state,
+                        node.input,
+                        source_name=source_name,
+                        field_name=spelling,
+                        resolver=resolver,
+                        proof="present" if name in rows[0] else "absent",
+                    )
+                    for spelling in {name, rows[0].contract.find_name(name) or name}
+                )
+                for name in _fields_that_prevent_evaluation(ast.parse(condition, mode="eval"), rows[0])
             )
-            blocking = blocking_failure is not None
-            failure = blocking_failure or failures[0]
             message, suggested_repair = _gate_failure_text_with_verdict(
                 failure.kind,
-                node=node,
+                node_id=node.id,
                 condition=condition,
                 # The name to declare in a schema is the runtime name; with several fields the one to type is unknown.
                 field=(rows[0].contract.find_name(fields[0]) or fields[0]) if len(fields) == 1 else None,
@@ -3360,26 +3349,16 @@ def _gate_expression_type_diagnostics_for_observed_csv(
 def _gate_failure_text_with_verdict(
     kind: ExpressionEvaluationKind,
     *,
-    node: NodeSpec,
+    node_id: str,
     condition: str,
     field: str | None,
     absent_fields: tuple[str, ...],
     blocking: bool,
     every_sampled_row_fails: bool,
 ) -> tuple[str, str]:
-    message, repair = _gate_evaluation_failure_text(kind, node_id=node.id, condition=condition, field=field, absent_fields=absent_fields)
-    if node.on_error is None:
-        if blocking:
-            message += f" Gate '{node.id}' has no on_error, so the first such row ends the whole run."
-        else:
-            message += (
-                " Whether such a row reaches the gate is not certain; if one does, it ends the whole run, "
-                "as the gate has no on_error. This finding does not stop the run."
-            )
-        if not every_sampled_row_fails:
-            repair += " If such rows are expected, set the gate's on_error to an output or to 'discard'."
-    elif blocking:
-        message += " No row of the source gets through, so the run cannot succeed."
+    message, repair = _gate_evaluation_failure_text(kind, node_id=node_id, condition=condition, field=field, absent_fields=absent_fields)
+    if blocking:
+        message += " This condition cannot be evaluated for any row of the source, so no row gets through the gate."
     elif every_sampled_row_fails:
         message += (
             " The condition fails on every sampled row. A row that reaches the gate and fails leaves through on_error. "
@@ -3626,141 +3605,7 @@ def _proof_producer_resolver(state: CompositionState) -> ProducerResolver:
     )
 
 
-def _gate_targets(node: NodeSpec, row: PipelineRow, parsers: Mapping[str, ExpressionParser]) -> tuple[str, ...] | ExpressionEvaluationKind:
-    """The connections the gate sends the row to, none when that is not known, or why its condition fails."""
-    if node.condition is None or node.condition not in parsers or node.routes is None:
-        return ()
-    parser = parsers[node.condition]
-    if parser.has_string_amplification_risk():
-        return ()
-    try:
-        result = parser.evaluate(row)
-    except ExpressionEvaluationError as exc:
-        return exc.kind
-    except MemoryError:
-        return "unexpected_error"
-    if type(result) is bool:
-        label = "true" if result else "false"
-    elif type(result) is str:
-        label = result
-    else:
-        return ()
-    if label not in node.routes:
-        return ()
-    target = node.routes[label]
-    if target == "fork":
-        return tuple(node.fork_to or ())
-    return (target,)
-
-
-@dataclass(frozen=True, slots=True)
-class _RowPath:
-    """What is certain about one sampled row in the run.
-
-    ``fails_at`` names the gates that the row reaches unchanged and whose
-    condition fails on it. ``may_pass``: the row, or a copy of it, may go on
-    to an output.
-    """
-
-    fails_at: frozenset[str]
-    may_pass: bool
-
-
-class _SampledRowPaths:
-    """Follows sampled rows from their source as the run does, through gates, queues and copying steps."""
-
-    def __init__(self, state: CompositionState, start: str, rows: tuple[PipelineRow, ...], parsers: Mapping[str, ExpressionParser]) -> None:
-        self._start = start
-        self._rows = rows
-        self._parsers = parsers
-        self._readers: dict[str, list[NodeSpec]] = {}
-        for node in state.nodes:
-            # A queue's id is the connection its producers write to and its reader reads from.
-            if node.node_type != "queue":
-                self._readers.setdefault(node.input, []).append(node)
-        self._paths: dict[int, _RowPath] = {}
-
-    def path(self, row_index: int) -> _RowPath:
-        if row_index not in self._paths:
-            self._paths[row_index] = self._follow(self._rows[row_index])
-        return self._paths[row_index]
-
-    def every_row_reaches(self, node: NodeSpec) -> bool:
-        """Whether only queues and copying steps lie before the node, so that the rows beyond the sample arrive too."""
-        connection = self._start
-        seen: set[str] = set()
-        while connection not in seen and connection in self._readers and len(self._readers[connection]) == 1:
-            seen.add(connection)
-            reader = self._readers[connection][0]
-            if reader.id == node.id:
-                return True
-            if not _copies_every_row(reader) or reader.on_success is None:
-                return False
-            connection = reader.on_success
-        return False
-
-    def _follow(self, row: PipelineRow) -> _RowPath:
-        fails_at: set[str] = set()
-        may_pass = False
-        seen: set[str] = set()
-        pending = [self._start]
-        while pending:
-            connection = pending.pop()
-            if connection in seen:
-                continue
-            seen.add(connection)
-            readers = self._readers[connection] if connection in self._readers else []
-            targets: tuple[str, ...] | ExpressionEvaluationKind = ()
-            if len(readers) == 1 and readers[0].node_type == "gate":
-                targets = _gate_targets(readers[0], row, self._parsers)
-            elif len(readers) == 1 and _copies_every_row(readers[0]) and readers[0].on_success is not None:
-                targets = (readers[0].on_success,)
-            if type(targets) is tuple and targets:
-                pending.extend(targets)
-            elif type(targets) is tuple or targets == "unexpected_error":
-                # An output, a step that may keep or change the row, or an error (memory, for example) that the run may not repeat.
-                may_pass = True
-            else:
-                fails_at.add(readers[0].id)
-        return _RowPath(fails_at=frozenset(fails_at), may_pass=may_pass)
-
-
-def _copies_every_row(node: NodeSpec) -> bool:
-    return (
-        node.node_type == "transform"
-        and node.plugin == "passthrough"
-        and "schema" in node.options
-        and deep_thaw(node.options["schema"]) in ({"mode": "observed"}, {"mode": "observed", "guaranteed_fields": []})
-    )
-
-
-def _blocking_gate_failure(
-    failures: list[_GateSampleFailure],
-    *,
-    node: NodeSpec,
-    sample: CSVSourceSample,
-    source: SourceSpec,
-    single_source: bool,
-    paths: _SampledRowPaths,
-) -> _GateSampleFailure | None:
-    """Return the failure that makes the run certain to fail, or None.
-
-    Without on_error the first failing row that arrives ends the run. With it,
-    only the failing rows leave: the run fails when no row can get through.
-    Of a longer file that is known when every row reaches this gate and its
-    condition fails for any text. A row that the source sends to an output of
-    its own counts as delivered, and one may follow after the sample.
-    """
-    if node.on_error is not None:
-        no_other_row = sample.is_every_row or (
-            source.on_validation_failure == "discard"
-            and node.condition is not None
-            and _compares_text_with_a_number_first(node.condition)
-            and paths.every_row_reaches(node)
-        )
-        if not (single_source and no_other_row) or any(paths.path(row_index).may_pass for row_index in range(len(sample.rows))):
-            return None
-    return next((failure for failure in failures if node.id in paths.path(failure.row_index).fails_at), None)
+_FieldProof = Literal["any", "present", "absent"]
 
 
 def _field_preservation_walker(
@@ -3769,11 +3614,16 @@ def _field_preservation_walker(
     source_name: str,
     field_name: str,
     resolver: ProducerResolver | None = None,
+    proof: _FieldProof = "any",
 ) -> tuple[ProducerResolver, Callable[..., bool], Callable[..., bool]]:
     """Build the shared field-preservation walk over one composition.
 
     Returns ``(resolver, producer_preserves, connection_preserves)`` — the
     closures the connection-form and sink-form entry points below both drive.
+
+    "any" follows any preserving path. "present" and "absent" require every input
+    to preserve the field or its absence, respectively. A pass-through plugin
+    can add undeclared fields, so its declaration cannot prove absence.
 
     The walk intentionally recognises only field-preserving nodes. Declared
     queues traverse their predecessor set source-by-source; unrelated fan-in
@@ -3806,9 +3656,9 @@ def _field_preservation_walker(
             return False
         next_visiting = visiting | {producer.producer_id}
         if node.node_type == "queue":
-            result = any(
-                _producer_preserves_field(predecessor, visiting=next_visiting) for predecessor in resolver.queue_predecessors(node.id)
-            )
+            predecessors = resolver.queue_predecessors(node.id)
+            check = any if proof == "any" else all
+            result = bool(predecessors) and check(_producer_preserves_field(p, visiting=next_visiting) for p in predecessors)
         elif node.node_type == "gate":
             result = _connection_preserves_field(node.input, visiting=next_visiting)
         elif node.node_type in ("coalesce", "row_union"):
@@ -3819,7 +3669,7 @@ def _field_preservation_walker(
             # branch can only force abstention, never a wrong positive). A
             # nested-merge coalesce rewrites the top level to branch names, so
             # no top-level source field survives it.
-            if node.node_type == "coalesce" and node.merge == "nested":
+            if proof != "any" or (node.node_type == "coalesce" and node.merge == "nested"):
                 result = False
             else:
                 branch_connections = _coalesce_branch_connections(node.branches)
@@ -3828,7 +3678,12 @@ def _field_preservation_walker(
                 )
         elif node.plugin == "passthrough" or (node.plugin == "value_transform" and _value_transform_preserves_field(node, field_name)):
             result = _connection_preserves_field(node.input, visiting=next_visiting)
-        elif node.node_type == "transform" and node.plugin is not None and node.plugin in _pass_through_transform_plugin_names():
+        elif (
+            proof != "absent"
+            and node.node_type == "transform"
+            and node.plugin is not None
+            and node.plugin in _pass_through_transform_plugin_names()
+        ):
             # Engine declaration discipline (``resolve_guaranteed_field_type``):
             # a pass-through transform forwards the whole input row, and one
             # that rewrites a field in place declares it in its OUTPUT schema
@@ -3867,6 +3722,7 @@ def _source_field_reaches_connection_without_type_change(
     source_name: str,
     field_name: str,
     resolver: ProducerResolver | None = None,
+    proof: _FieldProof = "any",
 ) -> bool:
     """Return True when a source field flows to a connection unchanged."""
     _resolver, _producer_preserves, connection_preserves = _field_preservation_walker(
@@ -3874,6 +3730,7 @@ def _source_field_reaches_connection_without_type_change(
         source_name=source_name,
         field_name=field_name,
         resolver=resolver,
+        proof=proof,
     )
     return connection_preserves(connection_name, visiting=frozenset())
 
@@ -4279,8 +4136,8 @@ def _compute_proof_diagnostics_for_source(
         contains URL candidates and no compatible HTTP fetch transform
         is wired downstream from that source.
       * ``gate_expression_type_mismatch_against_source_schema`` — a gate
-        condition fails on sampled observed CSV rows. This blocks only
-        when routing and on_error make run failure certain.
+        condition fails on sampled observed CSV rows. This blocks only when
+        the condition cannot be evaluated for any row at the gate.
       * ``aggregation_numeric_value_field_type_mismatch_against_source_schema`` —
         observed CSV strings flow unchanged into a numeric aggregation
         ``value_field`` before runtime can reject the batch.
