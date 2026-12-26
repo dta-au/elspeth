@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import hashlib
-from typing import Any, Protocol, final, runtime_checkable
+from typing import Protocol, final, runtime_checkable
 
 from sqlalchemy import Engine, select
+from sqlalchemy.dialects.postgresql import Insert as PostgreSQLInsert
 from sqlalchemy.dialects.postgresql import insert as postgresql_insert
+from sqlalchemy.dialects.sqlite import Insert as SQLiteInsert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 
 from elspeth.contracts.errors import AuditIntegrityError
@@ -51,17 +53,17 @@ class RepositorySkillMarkdownHistoryAuthority:
             "content": content,
             "first_seen_at": database_now_default(self._dialect),
         }
-        stmt: Any
+        stmt: SQLiteInsert | PostgreSQLInsert
         if self._dialect == "sqlite":
             stmt = sqlite_insert(skill_markdown_history_table).values(**values)
         else:
             stmt = postgresql_insert(skill_markdown_history_table).values(**values)
-        stmt = stmt.on_conflict_do_nothing(index_elements=[skill_markdown_history_table.c.hash]).returning(
+        returning_stmt = stmt.on_conflict_do_nothing(index_elements=[skill_markdown_history_table.c.hash]).returning(
             skill_markdown_history_table.c.hash
         )
 
         with self._engine.begin() as conn:
-            inserted_hash = conn.execute(stmt).scalar_one_or_none()
+            inserted_hash = conn.execute(returning_stmt).scalar_one_or_none()
             if inserted_hash is not None:
                 if inserted_hash != skill_hash:
                     raise AuditIntegrityError("skill markdown insert returned an unexpected hash")

@@ -18,9 +18,11 @@ from __future__ import annotations
 import asyncio
 import threading
 from datetime import UTC, datetime, timedelta
+from unittest.mock import MagicMock
 
 import pytest
 from sqlalchemy import event, select, text
+from sqlalchemy.dialects import postgresql, sqlite
 from sqlalchemy.engine import Engine
 from sqlalchemy.pool import StaticPool
 
@@ -30,6 +32,7 @@ from elspeth.web.preferences.models import UpdateComposerPreferencesRequest
 from elspeth.web.preferences.service import (
     CorruptPreferencesError,
     PreferencesService,
+    TutorialProgressConflict,
     prior_read_is_serialised,
 )
 from elspeth.web.sessions.engine import create_session_engine
@@ -1170,3 +1173,54 @@ def test_unrelated_first_write_preserves_detail_preference(service, engine):
     assert result.current.show_advanced is True
     asyncio.run(service.update_composer_preferences(user, UpdateComposerPreferencesRequest(freeform_intro_dismissed_at=datetime.now(UTC))))
     assert asyncio.run(service.get_composer_preferences(user)).show_advanced is True
+
+
+@pytest.mark.parametrize(
+    "dialect", [sqlite.dialect(paramstyle="named"), postgresql.dialect(paramstyle="named")], ids=["sqlite", "postgresql"]
+)
+@pytest.mark.parametrize("case", ["intro", "null-progress", "progress", "completion", "reset"])
+def test_conflict_update_columns_and_values(dialect, case):
+    now = datetime(2026, 9, 21, tzinfo=UTC)
+    timestamp = now - timedelta(days=1)
+    progress = {
+        "tutorial_stage": "audit",
+        "tutorial_session_id": "session",
+        "tutorial_run_id": "run",
+        "tutorial_source_data_hash": "a" * 64,
+    }
+    if case == "intro":
+        fields = {"freeform_intro_dismissed_at": timestamp}
+        expected = fields
+    elif case == "null-progress":
+        fields = {"tutorial_run_id": None}
+        expected = fields
+    elif case == "progress":
+        fields = progress
+        expected = progress
+    else:
+        fields = (
+            {"tutorial_completed_at": timestamp, "tutorial_completed_via": "complete"}
+            if case == "completion"
+            else {"tutorial_completed_at": None}
+        )
+        expected = {"tutorial_completed_at": fields["tutorial_completed_at"], **dict.fromkeys(progress)}
+
+    engine = MagicMock(spec=Engine)
+    engine.dialect = dialect
+    conn = engine.begin.return_value.__enter__.return_value
+    conn.dialect = dialect
+    conn.execute.return_value.first.return_value = None
+    conn.execute.return_value.one_or_none.return_value = None
+    service = PreferencesService(engine, now=lambda: now)
+    with pytest.raises(TutorialProgressConflict):
+        asyncio.run(service.update_composer_preferences("conflict", UpdateComposerPreferencesRequest.model_validate(fields)))
+
+    compiled = conn.execute.call_args.args[0].compile(dialect=dialect)
+    assignments = str(compiled).split(" ON CONFLICT (user_id) DO UPDATE SET ")[1].split(" RETURNING ")[0].split(" WHERE ")[0]
+    actual = []
+    for assignment in assignments.split(", "):
+        column, bind = assignment.split(" = :")
+        actual.append((column, compiled.params[bind]))
+    assert actual == [*expected.items(), ("updated_at", now)]
+    inserted = {name: compiled.params[name] for name in progress}
+    assert inserted == {name: fields[name] if name in fields else None for name in progress}
