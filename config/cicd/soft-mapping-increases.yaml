@@ -204,7 +204,7 @@ owed:
     closes_with: The typing of the model request.
     sites:
       - {file: src/elspeth/contracts/prompt_guard.py, context: 'DetachedPromptGuardEvidence', position: 'annassign:_bound_messages', form: 'Mapping[str, object]', boundary: false, count: 1}
-      - {file: src/elspeth/contracts/prompt_guard.py, context: 'DetachedPromptGuardEvidence.for_transport', position: 'param:messages', form: 'dict[str, object]', boundary: false, count: 1}
+      - {file: src/elspeth/contracts/prompt_guard.py, context: 'DetachedPromptGuardEvidence.for_transport', position: 'param:messages', form: 'Mapping[str, object]', boundary: false, count: 1}
       - {file: src/elspeth/contracts/prompt_guard.py, context: 'validate_prompt_guard_content_parts', position: 'param:messages', form: 'Mapping[str, Any]', boundary: false, count: 1}
       - {file: src/elspeth/contracts/prompt_guard.py, context: 'validate_prompt_guard_thinking_parts', position: 'param:messages', form: 'Mapping[str, Any]', boundary: false, count: 1}
       - {file: src/elspeth/contracts/prompt_guard.py, context: 'validate_prompt_guard_tool_argument_parts', position: 'param:messages', form: 'Mapping[str, Any]', boundary: false, count: 1}

@@ -1,7 +1,10 @@
 """Detachment preserves replay values and binds tool origins for dispatch."""
 
 import json
+from collections import OrderedDict
+from collections.abc import Callable, Mapping
 from dataclasses import replace
+from types import MappingProxyType
 from typing import Any
 
 import pytest
@@ -84,6 +87,34 @@ def test_transport_hands_over_the_rows_it_compared(message: ComposerMessage) -> 
         for changed in ({**row, **change}, {**marked, **change}):
             with pytest.raises(AuditIntegrityError, match="Message changed before physical dispatch"):
                 projection.evidence.for_transport([changed])
+
+
+@pytest.mark.parametrize("wrap", [MappingProxyType, OrderedDict], ids=["read-only", "dict-subclass"])
+@pytest.mark.parametrize(
+    ("message", "refusal"),
+    [
+        (SystemMessage("rules"), "Expected an exact wire message before physical dispatch"),
+        (UserMessage("question"), "Expected an exact wire message before physical dispatch"),
+        (AssistantMessage("answer"), "Expected an exact wire message before physical dispatch"),
+        (
+            ToolResultMessage(
+                "call-1", "{}", (PromptGuardContentPart("{}"),), ToolResultOrigin("list_sources", ToolResultVariant.COMPLETED)
+            ),
+            "Tool result changed before physical dispatch",
+        ),
+    ],
+    ids=["system", "user", "assistant", "tool"],
+)
+def test_transport_refuses_an_equal_row_that_is_not_exactly_a_dict(
+    message: ComposerMessage, refusal: str, wrap: Callable[[dict[str, object]], Mapping[str, object]]
+) -> None:
+    """The parameter admits any mapping to the type checker; only an exact ``dict`` goes to the provider."""
+    projection = lower_for_provider([message])
+    (row,) = projection.messages
+    assert projection.evidence.for_transport([row]) == [row]
+    assert wrap(row) == row
+    with pytest.raises(AuditIntegrityError, match=refusal):
+        projection.evidence.for_transport([wrap(row)])
 
 
 @pytest.mark.parametrize("bound", ["text", ("role", "user"), None, 7, frozenset({"role"})], ids=["text", "tuple", "null", "number", "set"])

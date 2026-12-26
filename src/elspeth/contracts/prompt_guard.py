@@ -148,7 +148,7 @@ class DetachedPromptGuardEvidence:
             raise AuditIntegrityError("Prompt guard evidence requires a message object for every bound row")
         object.__setattr__(self, "_bound_messages", bound)
 
-    def for_transport(self, messages: Sequence[dict[str, object]]) -> list[ProviderMessage]:
+    def for_transport(self, messages: Sequence[Mapping[str, object]]) -> list[ProviderMessage]:
         """Check the prepared wire against producer evidence without serializing it.
 
         The intermediate wire copy can acquire cache markers or pass through
