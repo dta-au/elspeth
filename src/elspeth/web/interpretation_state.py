@@ -3810,6 +3810,7 @@ def _vague_review_is_unchanged(
     previous: NodeSpec,
     proposed: NodeSpec,
     requirement: InterpretationRequirement,
+    proposed_draft: str | None,
 ) -> bool:
     previous_parts = _prompt_parts(previous.options)
     proposed_parts = _prompt_parts(proposed.options)
@@ -3859,6 +3860,9 @@ def _vague_review_is_unchanged(
             component_type="transform",
             kind=InterpretationKind.VAGUE_TERM,
         )
+    # A round trip can repeat either the original draft or the user's amendment.
+    if proposed_draft not in (requirement["draft"], requirement["accepted_value"]):
+        return False
     return prompt_structure_hash(previous_parts) == prompt_structure_hash(proposed_parts)
 
 
@@ -4098,7 +4102,7 @@ def _reconcile_node_options(
 
         _require_resolved_review_coherence(previous_requirement)
         if kind is InterpretationKind.VAGUE_TERM:
-            unchanged = _vague_review_is_unchanged(previous, proposed, previous_requirement)
+            unchanged = _vague_review_is_unchanged(previous, proposed, previous_requirement, proposed_requirement["draft"])
             if not unchanged and proposed_requirement["draft"] == previous_requirement["draft"]:
                 # Carry unless the term itself changed. The checks above hold:
                 # the slot is still referenced, the stored evidence is intact,

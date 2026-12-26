@@ -853,6 +853,7 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
 
 ### Fixed
 
+- With reviews on, Composer asks you to approve a changed term definition before the pipeline runs.
 - In a session where you chose "stop asking", a Composer message goes on from
   the reviews the server decides during that message. The message ends with its
   reply, and a proposal it makes can be accepted. A change from another tab is
