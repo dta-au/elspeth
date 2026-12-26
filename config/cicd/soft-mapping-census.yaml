@@ -102,7 +102,8 @@ files:
     dict[str, object]: 2
   src/elspeth/contracts/prompt_guard.py:
     Mapping[str, Any]: 3
-    Mapping[str, object]: 2
+    Mapping[str, object]: 1
+    dict[str, object]: 1
   src/elspeth/contracts/recorded_error.py:
     mapping[str, JsonValue]: 6
   src/elspeth/contracts/results.py:
@@ -1179,13 +1180,13 @@ files:
 totals:
   JsonSchemaNode: 3
   Mapping[str, Any]: 648
-  Mapping[str, object]: 346
+  Mapping[str, object]: 345
   MutableMapping[str, Any]: 9
   PluginOptions: 3
   UnparsedObject: 0
   boundary: 66
   dict[str, Any]: 817
-  dict[str, object]: 384
+  dict[str, object]: 385
   mapping[str, JsonValue]: 222
   mapping[str, wider Any]: 18
   soft: 2228

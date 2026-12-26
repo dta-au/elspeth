@@ -1,6 +1,8 @@
 """Detachment preserves replay values and binds tool origins for dispatch."""
 
 import json
+from dataclasses import replace
+from typing import Any
 
 import pytest
 
@@ -82,6 +84,14 @@ def test_transport_hands_over_the_rows_it_compared(message: ComposerMessage) -> 
         for changed in ({**row, **change}, {**marked, **change}):
             with pytest.raises(AuditIntegrityError, match="Message changed before physical dispatch"):
                 projection.evidence.for_transport([changed])
+
+
+@pytest.mark.parametrize("bound", ["text", ("role", "user"), None, 7, frozenset({"role"})], ids=["text", "tuple", "null", "number", "set"])
+def test_evidence_refuses_a_bound_row_that_is_no_message(bound: Any) -> None:
+    evidence = lower_for_provider([UserMessage("first"), UserMessage("second")]).evidence
+    assert replace(evidence, _bound_messages=evidence._bound_messages) == evidence
+    with pytest.raises(AuditIntegrityError, match="requires a message object for every bound row"):
+        replace(evidence, _bound_messages=(evidence._bound_messages[0], bound))
 
 
 def test_planner_replay_content_is_preserved_until_canonical_serialization() -> None:

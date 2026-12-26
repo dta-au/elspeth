@@ -164,8 +164,31 @@ def test_every_sent_message_fits_its_record(message: ComposerMessage) -> None:
         {"role": "user", "content": "text", "cache_control": {"type": "ephemeral", "ttl": "5m"}},
         {"role": "tool", "content": "text"},
         {"role": "assistant", "content": [{"type": "text", "text": "t", "cache_control": {"type": "ephemeral", "ttl": "2h"}}]},
+        {"role": "system", "content": "text", "cache_control": {"type": "ephemeral", "ttl": "5m"}},
+        {"role": "user", "content": [{"type": "text", "text": "t"}]},
+        {"role": "tool", "tool_call_id": "call_a", "content": None},
+        {"role": "assistant", "content": "text", "name": "n"},
+        {"role": "assistant", "content": "text", "reasoning_content": "why"},
+        {"role": "assistant", "tool_calls": [{"id": "a", "type": "function", "function": {"name": "n", "arguments": "{}"}, "index": 0}]},
+        {
+            "role": "assistant",
+            "thinking_blocks": [{"type": "thinking", "thinking": "t", "signature": "s", "cache_control": {"type": "ephemeral"}}],
+        },
     ],
-    ids=["role", "message key", "message marker with a lifetime", "missing call id", "unknown lifetime"],
+    ids=[
+        "role",
+        "message key",
+        "message marker with a lifetime",
+        "missing call id",
+        "unknown lifetime",
+        "system marker with a lifetime",
+        "user blocks",
+        "tool null",
+        "assistant name",
+        "assistant reasoning",
+        "tool call index",
+        "marked thinking block",
+    ],
 )
 def test_a_message_outside_the_record_is_seen(written: object) -> None:
     with pytest.raises((AssertionError, ValueError)):
