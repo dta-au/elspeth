@@ -75,6 +75,7 @@ def _gate(name: str, source: str, target: str) -> str:
   - name: {name}
     input: {source}
     condition: "True"
+    on_error: discard
     routes: {{{{"true": {target}, "false": discard}}}}"""
 
 
@@ -113,6 +114,7 @@ gates:
   - name: which
     input: fork_input
     condition: "row['id'] == 1"
+    on_error: discard
     routes: {{"true": one, "false": two}}"""
 )
 
@@ -121,6 +123,7 @@ _FORK_OF_TWO = """
   - name: fork_NAME
     input: NAME
     condition: "True"
+    on_error: discard
     routes: {{"true": fork, "false": discard}}
     fork_to: [NAME_a, NAME_b]"""
 _MERGE_OF_TWO = """

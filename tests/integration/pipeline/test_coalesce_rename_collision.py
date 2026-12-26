@@ -47,6 +47,7 @@ gates:
 - name: fan_out
   input: raw
   condition: 'True'
+  on_error: discard
   routes:
     'true': fork
     'false': fork

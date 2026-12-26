@@ -476,6 +476,7 @@ def _acceptance(spec: FixtureSpec) -> Fixture:
                 "name": "moderation_gate",
                 "input": gate_route,
                 "condition": f"row['{first}'] >= 50",
+                "on_error": "discard",
                 "routes": {"true": route, "false": "moderation_queue"},
             }
             names_in_order.append("moderation_gate")

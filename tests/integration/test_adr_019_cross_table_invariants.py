@@ -477,6 +477,7 @@ def test_valid_fork_coalesce_run_does_not_false_positive_after_sink_writes(
         name="fork_gate",
         input="primary_out",
         condition="True",
+        on_error="discard",
         routes={"true": "fork", "false": "fork"},
         fork_to=["path_a", "path_b"],
     )

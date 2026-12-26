@@ -82,11 +82,13 @@ def test_ordinary_yaml_failure_choice_is_nonblank_private_safe(kind, route):
 
 @pytest.mark.parametrize("kind", ["transforms", "aggregations", "sinks"])
 @pytest.mark.parametrize("route", ["discard", " discard ", " quarantine "])
-def test_ordinary_yaml_failure_choice_is_canonical_without_gate_policy_change(kind, route):
+def test_ordinary_yaml_failure_choice_is_canonical_and_preserves_gate_discard(kind, route):
     document = yaml.safe_load(_ordinary_failure_yaml(kind, route))
-    document["gates"] = [{"name": "gate", "input": "rows", "condition": "True", "routes": {"true": "PRIVATE_SINK_MARKER"}}]
+    document["gates"] = [
+        {"name": "gate", "input": "rows", "condition": "True", "on_error": "discard", "routes": {"true": "PRIVATE_SINK_MARKER"}}
+    ]
     imported = composition_state_from_runtime_yaml(yaml.safe_dump(document))
-    assert next(node for node in imported.nodes if node.node_type == "gate").on_error is None
+    assert next(node for node in imported.nodes if node.node_type == "gate").on_error == "discard"
     if kind == "sinks":
         assert imported.outputs[0].on_write_failure == route.strip()
     else:
@@ -107,13 +109,18 @@ def test_unknown_yaml_named_choice_is_admitted_then_checked_against_the_graph(ki
 
 
 @pytest.mark.parametrize("choice", [None, "discard", "quarantine"])
-def test_yaml_optional_gate_failure_choice_is_preserved(choice):
+def test_yaml_gate_failure_choice_is_required_and_preserved(choice):
     document = yaml.safe_load(_ordinary_failure_yaml("sinks", "discard"))
     document["gates"] = [
         {"name": "gate", "input": "rows", "condition": "True", "routes": {"true": "PRIVATE_SINK_MARKER"}, "on_error": choice}
     ]
-    imported = composition_state_from_runtime_yaml(yaml.safe_dump(document))
-    assert imported.nodes[0].on_error == choice
+    if choice is None:
+        with pytest.raises(RuntimeYamlImportError, match="on_error") as caught:
+            composition_state_from_runtime_yaml(yaml.safe_dump(document))
+        assert "sink name" in str(caught.value) and "'discard'" in str(caught.value)
+    else:
+        imported = composition_state_from_runtime_yaml(yaml.safe_dump(document))
+        assert imported.nodes[0].on_error == choice
 
 
 @pytest.mark.parametrize(

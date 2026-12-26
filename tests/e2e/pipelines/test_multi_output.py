@@ -40,6 +40,7 @@ class TestMultiOutput:
             name="category_router",
             input="source_out",
             condition="row['category'] == 'A'",
+            on_error="discard",
             routes={"true": "sink_a", "false": "sink_b"},
         )
 
@@ -93,6 +94,7 @@ class TestMultiOutput:
             name="category_router",
             input="source_out",
             condition="row['category'] == 'A'",
+            on_error="discard",
             routes={"true": "sink_a", "false": "sink_b"},
         )
 

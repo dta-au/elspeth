@@ -1090,6 +1090,7 @@ transforms:
 gates:
 - name: split
   condition: ${PROFILE_KEY}
+  on_error: discard
   routes: {"true": {secret_ref: PROFILE_KEY, secret_scope: server}}
 sinks: {}
 """

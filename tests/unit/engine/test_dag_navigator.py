@@ -334,7 +334,7 @@ class TestResolveJumpTargetSink:
 
     def test_returns_none_for_gate_path(self) -> None:
         """Paths containing a gate return None (gate self-routes)."""
-        gate = GateSettings(name="gate1", input="in_conn", condition="True", routes={"true": "out", "false": "err"})
+        gate = GateSettings(name="gate1", input="in_conn", condition="True", on_error="discard", routes={"true": "out", "false": "err"})
         nav = _make_nav(
             node_to_plugin={NodeID("gate-1"): gate},
             node_to_next={
@@ -347,7 +347,7 @@ class TestResolveJumpTargetSink:
     def test_gate_path_does_not_pre_resolve_its_transform_destination_sink(self) -> None:
         """A gate owns routing even when its selected transform is sink-bound."""
         transform = _make_mock_transform(node_id="branch-t1", on_success="branch_sink")
-        gate = GateSettings(name="gate1", input="in_conn", condition="True", routes={"true": "out", "false": "err"})
+        gate = GateSettings(name="gate1", input="in_conn", condition="True", on_error="discard", routes={"true": "out", "false": "err"})
         nav = _make_nav(
             node_to_plugin={NodeID("branch-t1"): transform, NodeID("gate-1"): gate},
             node_to_next={
@@ -520,7 +520,7 @@ class TestCreateContinuationWorkItem:
 
     def test_jumps_to_branch_start_when_fork_gate_origin(self) -> None:
         """With coalesce name from a gate node, routes to branch first node."""
-        gate = GateSettings(name="fork_gate", input="in", condition="True", routes={"true": "out", "false": "err"})
+        gate = GateSettings(name="fork_gate", input="in", condition="True", on_error="discard", routes={"true": "out", "false": "err"})
         gate_node = NodeID("gate-1")
         token = _forked_token_info(data={"v": 1}, branch_name="path_a")
         coalesce_node = NodeID("coalesce::merge")
@@ -723,7 +723,7 @@ class TestBranchTransformRouting:
         When branch_first_node maps a branch to a transform node (not the
         coalesce), the fork child should be routed to that transform first.
         """
-        gate = GateSettings(name="fork_gate", input="in", condition="True", routes={"true": "out", "false": "err"})
+        gate = GateSettings(name="fork_gate", input="in", condition="True", on_error="discard", routes={"true": "out", "false": "err"})
         gate_node = NodeID("gate-1")
         transform = _make_mock_transform(node_id="branch-t1", name="enrich")
         coalesce_node = NodeID("coalesce::merge")
@@ -759,7 +759,7 @@ class TestBranchTransformRouting:
         When branch_first_node maps a branch to the coalesce node itself,
         the fork child goes straight there (preserving pre-ARCH-15 behavior).
         """
-        gate = GateSettings(name="fork_gate", input="in", condition="True", routes={"true": "out", "false": "err"})
+        gate = GateSettings(name="fork_gate", input="in", condition="True", on_error="discard", routes={"true": "out", "false": "err"})
         gate_node = NodeID("gate-1")
         coalesce_node = NodeID("coalesce::merge")
 
@@ -791,7 +791,7 @@ class TestBranchTransformRouting:
         and coalesce_node_id must be carried forward so the processor knows
         to route to the coalesce node after the branch chain completes.
         """
-        gate = GateSettings(name="fork_gate", input="in", condition="True", routes={"true": "out", "false": "err"})
+        gate = GateSettings(name="fork_gate", input="in", condition="True", on_error="discard", routes={"true": "out", "false": "err"})
         gate_node = NodeID("gate-1")
         transform = _make_mock_transform(node_id="branch-t1", name="enrich")
         coalesce_node = NodeID("coalesce::merge")
@@ -857,7 +857,7 @@ class TestContinuationCoalesceNonForkRegression:
         A child token from expand_token at branch_t1 should continue to branch_t2,
         not jump back to branch_t1.
         """
-        gate = GateSettings(name="fork_gate", input="in", condition="True", routes={"true": "out", "false": "err"})
+        gate = GateSettings(name="fork_gate", input="in", condition="True", on_error="discard", routes={"true": "out", "false": "err"})
         gate_node = NodeID("gate-1")
         deagg_transform = _make_mock_transform(node_id="branch-t1", name="deagg")
         next_transform = _make_mock_transform(node_id="branch-t2", name="next_step")
@@ -900,7 +900,7 @@ class TestContinuationCoalesceNonForkRegression:
         Simulates: fork gate -> branch_t1 (agg transform) -> branch_t2 -> coalesce
         After aggregation flush at branch_t1, tokens should continue to branch_t2.
         """
-        gate = GateSettings(name="fork_gate", input="in", condition="True", routes={"true": "out", "false": "err"})
+        gate = GateSettings(name="fork_gate", input="in", condition="True", on_error="discard", routes={"true": "out", "false": "err"})
         gate_node = NodeID("gate-1")
         agg_transform = _make_mock_transform(node_id="branch-t1", name="batch_agg")
         post_agg = _make_mock_transform(node_id="branch-t2", name="post_agg")
@@ -943,7 +943,7 @@ class TestContinuationCoalesceNonForkRegression:
         originates from a gate node, fresh fork children should still be
         routed to the branch's first processing node.
         """
-        gate = GateSettings(name="fork_gate", input="in", condition="True", routes={"true": "out", "false": "err"})
+        gate = GateSettings(name="fork_gate", input="in", condition="True", on_error="discard", routes={"true": "out", "false": "err"})
         gate_node = NodeID("gate-1")
         branch_t1 = _make_mock_transform(node_id="branch-t1", name="enrich")
         coalesce_node = NodeID("coalesce::merge")
@@ -1011,7 +1011,7 @@ class TestContinuationCoalesceNonForkRegression:
         Deaggregation children inherit on_success_sink from their parent.
         This must survive the coalesce-aware continuation routing.
         """
-        gate = GateSettings(name="fork_gate", input="in", condition="True", routes={"true": "out", "false": "err"})
+        gate = GateSettings(name="fork_gate", input="in", condition="True", on_error="discard", routes={"true": "out", "false": "err"})
         gate_node = NodeID("gate-1")
         deagg_transform = _make_mock_transform(node_id="branch-t1", name="deagg")
         coalesce_node = NodeID("coalesce::merge")
@@ -1131,6 +1131,7 @@ class TestContinuationNullBranchNameGuard:
             name="fork_gate",
             input="in",
             condition="True",
+            on_error="discard",
             routes={"true": "out", "false": "err"},
         )
         gate_node = NodeID("gate-1")

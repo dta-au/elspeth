@@ -305,6 +305,7 @@ gates:
   - name: my_gate
     input: my_gate
     condition: "True"
+    on_error: discard
     routes:
       "true": nonexistent_sink
       "false": output
@@ -354,6 +355,7 @@ gates:
   - name: classifier
     input: classifier
     condition: "row['suspicious'] == True"
+    on_error: discard
     routes:
       "true": flagged
       "false": results
@@ -412,6 +414,7 @@ gates:
   - name: variant_fork
     input: routed
     condition: "True"
+    on_error: discard
     routes:
       'true': fork
       'false': output

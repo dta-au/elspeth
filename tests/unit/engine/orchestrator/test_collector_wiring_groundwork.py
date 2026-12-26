@@ -174,24 +174,29 @@ gates:
   - name: kind
     input: rows
     condition: "row['id'] > 2"
+    on_error: discard
     routes: {"true": plain, "false": document}
   - name: which_plain
     input: plain
     condition: "row['id'] > 3"
+    on_error: discard
     routes: {"true": plain_one, "false": plain_two}
   - name: fork_one
     input: plain_one
     condition: "True"
+    on_error: discard
     routes: {"true": fork, "false": discard}
     fork_to: [one_a, one_b]
   - name: fork_two
     input: plain_two
     condition: "True"
+    on_error: discard
     routes: {"true": fork, "false": discard}
     fork_to: [two_a, two_b]
   - name: which_document
     input: document
     condition: "row['id'] > 1"
+    on_error: discard
     routes: {"true": document_one, "false": document_two}
 transforms:
   - name: explode_one
@@ -285,24 +290,29 @@ gates:
   - name: size
     input: buffered
     condition: "row['id'] > 9"
+    on_error: discard
     routes: {"true": large, "false": small}
   - name: large_fork
     input: large
     condition: "True"
+    on_error: discard
     routes: {"true": fork, "false": discard}
     fork_to: [out, copy]
   - name: kind
     input: small
     condition: "row['id'] > 1"
+    on_error: discard
     routes: {"true": plain, "false": document}
   - name: plain_fork
     input: plain
     condition: "True"
+    on_error: discard
     routes: {"true": fork, "false": discard}
     fork_to: [plain_a, plain_b]
   - name: document_fork
     input: document
     condition: "True"
+    on_error: discard
     routes: {"true": fork, "false": discard}
     fork_to: [document_a, document_b]
 transforms:

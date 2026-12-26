@@ -4166,6 +4166,7 @@ gates:
   - name: threshold
     input: gate_in
     condition: row['amount'] > 500
+    on_error: discard
     routes:
       true: high
       false: standard

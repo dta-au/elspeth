@@ -138,6 +138,7 @@ class TestExplicitSinkRouting:
             name="fork_gate",
             input="source_out",
             condition="True",
+            on_error="discard",
             routes={"true": "fork", "false": "sink_a"},
             fork_to=["sink_a", "sink_b"],
         )
@@ -187,6 +188,7 @@ class TestExplicitSinkRouting:
             name="fork_gate",
             input="transform_out",
             condition="True",
+            on_error="discard",
             routes={"true": "fork", "false": "output"},
             fork_to=["path_a", "path_b"],
         )
@@ -196,6 +198,7 @@ class TestExplicitSinkRouting:
             name="terminal_gate",
             input="merge_paths",
             condition="True",
+            on_error="discard",
             routes={"true": "output", "false": "output"},
         )
 
@@ -515,6 +518,7 @@ class TestExplicitSinkRoutingEdgeCases:
             name="router",
             input="gate_in",
             condition="True",
+            on_error="discard",
             routes={"true": "downstream_conn", "false": "flagged"},
         )
 

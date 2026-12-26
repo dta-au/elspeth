@@ -74,11 +74,13 @@ gates:
   - name: outer_fork
     input: outer_input
     condition: "True"
+    on_error: discard
     routes: {{"true": fork, "false": discard}}
     fork_to: [scope_path, bypass]
   - name: inner_fork
     input: exploded
     condition: "True"
+    on_error: discard
     routes: {{"true": fork, "false": discard}}
     fork_to: [inner_left, inner_right]
 transforms:

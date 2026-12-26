@@ -148,7 +148,9 @@ def _engine_graph(*, merge: str, with_consumer: bool) -> ExecutionGraph:
         transforms=transforms,
         sinks={"out": _Sink()},  # type: ignore[dict-item]
         aggregations={},
-        gates=[GateSettings(name="fork_gate", input="rows", condition="'all'", routes={"all": "fork"}, fork_to=["a", "b"])],
+        gates=[
+            GateSettings(name="fork_gate", input="rows", condition="'all'", on_error="discard", routes={"all": "fork"}, fork_to=["a", "b"])
+        ],
         coalesce_settings=[
             CoalesceSettings(
                 name="merge",

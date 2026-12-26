@@ -1641,6 +1641,7 @@ class TestComposerRuntimeAgreement:
                     name="fork_gate",
                     input="gate_in",
                     condition="True",
+                    on_error="discard",
                     routes={"true": "fork", "false": "fork"},
                     fork_to=["main"],
                 )
@@ -1813,6 +1814,7 @@ class TestComposerRuntimeAgreement:
                     name="fork_gate",
                     input="gate_in",
                     condition="True",
+                    on_error="discard",
                     routes={"true": "fork", "false": "fork"},
                     fork_to=["path_a", "path_b"],
                 )
@@ -2025,6 +2027,7 @@ class TestComposerRuntimeAgreement:
                     name="fork_gate",
                     input="gate_in",
                     condition="True",
+                    on_error="discard",
                     routes={"true": "fork", "false": "fork"},
                     fork_to=["path_a", "path_b"],
                 )
@@ -2962,6 +2965,7 @@ class TestComposerRuntimeRouteTargetAgreement:
                     name="g1",
                     input="g1",
                     condition="row['value'] != ''",
+                    on_error="discard",
                     routes={"true": "main", "false": "missing_route_sink"},
                 ),
             ],
@@ -3512,6 +3516,7 @@ class TestComposerRuntimeRunStatusAgreement:
             name="tier_gate",
             input="source_out",
             condition="row['tier'] == 'high'",
+            on_error="discard",
             routes={"true": "high_priority", "false": "low_priority"},
         )
         high_sink = CollectSink(name="high_priority")
@@ -5131,6 +5136,7 @@ class TestComposerRuntimeGateRouteParityAgreement:
                 name="g1",
                 input="g1",
                 condition='row["x"] > 0',
+                on_error="discard",
                 routes={"high": "main", "low": "main"},
             )
 
@@ -5147,6 +5153,7 @@ class TestComposerRuntimeGateRouteParityAgreement:
                 name="g1",
                 input="g1",
                 condition='row["x"] + 1',
+                on_error="discard",
                 routes={"a": "main"},
             )
 
@@ -5165,6 +5172,7 @@ class TestComposerRuntimeGateRouteParityAgreement:
             name="g1",
             input="g1",
             condition='"high" if row["x"] > 0 else "low"',
+            on_error="discard",
             routes={"high": "main", "low": "main"},
         )
 
@@ -5182,6 +5190,7 @@ class TestComposerRuntimeGateRouteParityAgreement:
             name="g1",
             input="g1",
             condition='row["x"] > 0',
+            on_error="discard",
             routes={"true": "main", "false": "main"},
         )
 
@@ -5335,6 +5344,7 @@ class TestComposerRuntimeQueueAgreement:
                     "name": "fork_rows",
                     "input": "fork_input",
                     "condition": "True",
+                    "on_error": "discard",
                     "routes": {"true": "fork", "false": "discard"},
                     "fork_to": fork_to,
                 }
@@ -5497,6 +5507,7 @@ gates:
   - name: fork_rows
     input: fork_input
     condition: "True"
+    on_error: discard
     routes: {'true': fork, 'false': discard}
     fork_to: [queued_path, other_path]
 coalesce:
@@ -5731,6 +5742,7 @@ class TestComposerRuntimeRowUnionAgreement:
                 "name": "nested_fork",
                 "input": "control_staged",
                 "condition": "True",
+                "on_error": "discard",
                 "routes": {"true": "fork", "false": "control_scored"},
                 "fork_to": ["inner_left", "inner_right"],
             }
@@ -5979,6 +5991,7 @@ class TestComposerRuntimeCoalesceUnionTypeAgreement:
                     name="fork_gate",
                     input="gate_in",
                     condition="True",
+                    on_error="discard",
                     routes={"true": "fork", "false": "fork"},
                     fork_to=["branch_label", "branch_price"],
                 )
@@ -6753,6 +6766,7 @@ class TestComposerRuntimeCoalesceGuaranteedExtrasAgreement:
                     name="fork_gate",
                     input="gate_in",
                     condition="True",
+                    on_error="discard",
                     routes={"true": "fork", "false": "fork"},
                     fork_to=["branch_a", "branch_b"],
                 )
@@ -7078,6 +7092,7 @@ class TestComposerRuntimeAbstainingCoalesceBranchAgreement:
                     "name": "fork_gate",
                     "input": "gate_in",
                     "condition": "True",
+                    "on_error": "discard",
                     "routes": {"true": "fork", "false": "fork"},
                     "fork_to": ["branch_a", "branch_b"],
                 }
@@ -9571,6 +9586,7 @@ class TestComposerRuntimeCertainUnionTypeConflictAgreement:
                     "name": "fork_gate",
                     "input": "raw",
                     "condition": "True",
+                    "on_error": "discard",
                     "routes": {"true": "fork", "false": "out"},
                     "fork_to": ["path_a", "path_b"],
                 }

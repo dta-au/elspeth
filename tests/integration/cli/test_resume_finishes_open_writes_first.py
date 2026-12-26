@@ -137,6 +137,7 @@ def _fallback_pipeline(
   - name: split
     input: gate_in
     condition: "row['dest'] == 'aux'"
+    on_error: discard
     routes: {'true': aux, 'false': out}
 sinks:
 """
@@ -153,6 +154,7 @@ def _two_group_pipeline(root: Path, rows: list[tuple[str, str]]) -> Path:
   - name: split
     input: gate_in
     condition: "row['dest'] == 'gate'"
+    on_error: discard
     routes: {{'true': out, 'false': step}}
 transforms:
   - name: pass

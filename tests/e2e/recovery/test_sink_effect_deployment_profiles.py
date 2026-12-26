@@ -114,6 +114,7 @@ gates:
   - name: fork_row
     input: processing
     condition: "True"
+    on_error: discard
     routes: {{"true": fork, "false": discard}}
     fork_to: [branch_a, branch_b]
 sinks:

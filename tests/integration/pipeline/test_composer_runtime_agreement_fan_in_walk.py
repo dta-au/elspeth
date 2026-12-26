@@ -121,6 +121,7 @@ def _fork(input_connection: str = "routed") -> dict[str, Any]:
         "name": "variant_fork",
         "input": input_connection,
         "condition": "True",
+        "on_error": "discard",
         "routes": {"true": "fork", "false": "out"},
         "fork_to": ["a_branch", "b_branch"],
     }
@@ -149,7 +150,9 @@ def _queue_pipeline(
         "sinks": {"out": _sink(tmp_path, sink_schema)},
     }
     if via_gate:
-        document["gates"] = [{"name": "route", "input": "inbound", "condition": "True", "routes": {"true": "work", "false": "out"}}]
+        document["gates"] = [
+            {"name": "route", "input": "inbound", "condition": "True", "on_error": "discard", "routes": {"true": "work", "false": "out"}}
+        ]
     return _dump(document)
 
 
@@ -405,8 +408,20 @@ class TestRoutingLoopWalkBackAgreement:
             {
                 "sources": {"rows": _source(tmp_path, "rows", "routed", _FIXED_ID)},
                 "gates": [
-                    {"name": "first", "input": "loop_b", "condition": "True", "routes": {"true": "loop_a", "false": "out"}},
-                    {"name": "second", "input": "loop_a", "condition": "True", "routes": {"true": "loop_b", "false": "work"}},
+                    {
+                        "name": "first",
+                        "input": "loop_b",
+                        "condition": "True",
+                        "on_error": "discard",
+                        "routes": {"true": "loop_a", "false": "out"},
+                    },
+                    {
+                        "name": "second",
+                        "input": "loop_a",
+                        "condition": "True",
+                        "on_error": "discard",
+                        "routes": {"true": "loop_b", "false": "work"},
+                    },
                 ],
                 "transforms": [
                     _passthrough("tail", "work", "out", {"mode": "observed", "required_fields": ["id"]}),

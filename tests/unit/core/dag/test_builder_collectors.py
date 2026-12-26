@@ -252,7 +252,11 @@ def _build_expand_outer_fork_inner() -> ExecutionGraph:
             )
         },
         scope_settings=[_scope_settings()],
-        gates=[GateSettings(name="inner_gate", input="pages", condition="'all'", routes={"all": "fork"}, fork_to=["p", "q"])],
+        gates=[
+            GateSettings(
+                name="inner_gate", input="pages", condition="'all'", on_error="discard", routes={"all": "fork"}, fork_to=["p", "q"]
+            )
+        ],
         coalesce_settings=[CoalesceSettings(name="merge", branches={"p": "p_out", "q": "q_out"}, policy="require_all", merge="union")],
     )
 
@@ -289,8 +293,8 @@ def _build_three_level_expand_fork_fork(*, max_bound_region_depth: int = 5) -> E
         },
         scope_settings=[_scope_settings()],
         gates=[
-            GateSettings(name="g1", input="pages", condition="'all'", routes={"all": "fork"}, fork_to=["a", "b"]),
-            GateSettings(name="g2", input="a", condition="'all'", routes={"all": "fork"}, fork_to=["aa", "ab"]),
+            GateSettings(name="g1", input="pages", condition="'all'", on_error="discard", routes={"all": "fork"}, fork_to=["a", "b"]),
+            GateSettings(name="g2", input="a", condition="'all'", on_error="discard", routes={"all": "fork"}, fork_to=["aa", "ab"]),
         ],
         coalesce_settings=[
             CoalesceSettings(name="c2", branches={"aa": "aa_out", "ab": "ab_out"}, policy="require_all", merge="union"),

@@ -202,6 +202,7 @@ gates:
   - name: split
     input: fork_input
     condition: "True"
+    on_error: discard
     routes: {{"true": fork, "false": discard}}
     fork_to: [ctl, trt]
 transforms:
@@ -285,6 +286,7 @@ gates:
   - name: g
     input: rows
     condition: "True"
+    on_error: discard
     routes: {{'true': fork, 'false': out}}
     fork_to: [pa, pb]
 transforms:
