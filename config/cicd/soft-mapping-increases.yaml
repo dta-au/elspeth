@@ -1027,11 +1027,6 @@ owed:
       - {file: src/elspeth/web/execution/preflight.py, context: '_required_component_list', position: 'param:config', form: 'Mapping[str, Any]', boundary: false, count: 1}
       - {file: src/elspeth/web/execution/preflight.py, context: '_required_component_mapping', position: 'param:config', form: 'Mapping[str, Any]', boundary: false, count: 1}
       - {file: src/elspeth/web/execution/preflight.py, context: 'audit_safe_resolved_config', position: 'return', form: 'dict[str, Any]', boundary: false, count: 1}
-  - data: A runtime plugin, or its configuration kept to put it back.
-    closes_with: The typing of the runtime plugins in the preflight.
-    sites:
-      - {file: src/elspeth/web/execution/preflight.py, context: '_audit_safe_plugin_configs', position: 'annassign:restored', form: 'erasure:nested Any', boundary: false, count: 2}
-      - {file: src/elspeth/web/execution/preflight.py, context: '_audit_safe_plugin_configs.substitute', position: 'param:plugin', form: 'erasure:Any', boundary: false, count: 1}
   - data: An object of a class that ELSPETH or the web framework already has.
     closes_with: The typing of the web services outside the Composer.
     sites:
@@ -1039,8 +1034,11 @@ owed:
       - {file: src/elspeth/web/execution/routes.py, context: '_load_run_status_snapshot_with_accounting', position: 'param:app', form: 'erasure:Any', boundary: false, count: 1}
       - {file: src/elspeth/web/execution/routes.py, context: '_load_run_status_with_accounting', position: 'param:app', form: 'erasure:Any', boundary: false, count: 1}
       - {file: src/elspeth/web/execution/routes.py, context: 'create_execution_router.get_run_output_content', position: 'return', form: 'erasure:Any', boundary: false, count: 1}
+      - {file: src/elspeth/web/sessions/composer_async_worker.py, context: 'ComposerAsyncWorker._verify_terminal_before_release', position: 'param:terminal', form: 'erasure:object', boundary: false, count: 1}
       - {file: src/elspeth/web/sessions/routes/composer/state.py, context: '_reject_fabricated_secret_literals', position: 'param:secret_service', form: 'erasure:nested Any', boundary: false, count: 1}
       - {file: src/elspeth/web/sessions/routes/composer/state.py, context: '_surface_reverted_interpretation_reviews', position: 'param:state_record', form: 'erasure:Any', boundary: false, count: 1}
+      - {file: src/elspeth/web/sessions/routes/composer/state.py, context: 'revert_state._replay', position: 'param:result', form: 'erasure:object', boundary: false, count: 1}
+      - {file: src/elspeth/web/sessions/routes/sessions.py, context: 'register_session_routes.fork_from_message._replay', position: 'param:result', form: 'erasure:object', boundary: false, count: 1}
       - {file: src/elspeth/web/shareable_reviews/service.py, context: '_ExecutionServiceLike.validate', position: 'return', form: 'erasure:Any', boundary: false, count: 1}
       - {file: src/elspeth/web/shareable_reviews/service.py, context: '_ExecutionServiceLike.validate_state', position: 'param:state', form: 'erasure:Any', boundary: false, count: 1}
       - {file: src/elspeth/web/shareable_reviews/service.py, context: '_ExecutionServiceLike.validate_state', position: 'return', form: 'erasure:Any', boundary: false, count: 1}
@@ -1100,6 +1098,7 @@ owed:
       - {file: src/elspeth/web/sessions/protocol.py, context: 'SessionForkCreationTransaction.read_parent_state', position: 'return', form: 'erasure:nested Any', boundary: false, count: 1}
       - {file: src/elspeth/web/sessions/protocol.py, context: 'SessionForkCreationTransaction.require_parent_fork_receipt', position: 'return', form: 'Mapping[str, Any]', boundary: false, count: 1}
       - {file: src/elspeth/web/sessions/service.py, context: 'SessionServiceImpl._require_session_fork_authority_on_connection', position: 'return', form: 'erasure:nested Any', boundary: false, count: 1}
+      - {file: src/elspeth/web/sessions/service.py, context: 'SessionServiceImpl.get_messages._sync', position: 'return', form: 'erasure:nested Any', boundary: false, count: 1}
       - {file: src/elspeth/web/sessions/service.py, context: 'SessionServiceImpl.resolve_interpretation_event._read_pending_event', position: 'return', form: 'erasure:Any', boundary: false, count: 1}
       - {file: src/elspeth/web/shareable_reviews/service.py, context: 'ShareableReviewService._latest_mark_ready_event', position: 'return', form: 'erasure:nested Any', boundary: false, count: 1}
   - data: 'The records of a saved turn, whose classes exist: tool rows, refusals and the outcome.'
@@ -1136,6 +1135,21 @@ owed:
       - {file: src/elspeth/web/shareable_reviews/service.py, context: '_BlobShape', position: 'annassign:audit_readiness', form: 'erasure:Any', boundary: false, count: 1}
       - {file: src/elspeth/web/shareable_reviews/service.py, context: '_BlobShape', position: 'annassign:composition_snapshot', form: 'erasure:Any', boundary: false, count: 1}
       - {file: src/elspeth/web/shareable_reviews/service.py, context: '_BlobShape', position: 'annassign:pipeline_metadata', form: 'erasure:Any', boundary: false, count: 1}
+  - data: A runtime plugin.
+    closes_with: The typing of the runtime plugins in the preflight.
+    sites:
+      - {file: src/elspeth/web/execution/preflight.py, context: '_audit_safe_plugin_configs', position: 'annassign:restored', form: 'erasure:nested Any', boundary: false, count: 1}
+      - {file: src/elspeth/web/execution/preflight.py, context: '_audit_safe_plugin_configs.substitute', position: 'param:plugin', form: 'erasure:Any', boundary: false, count: 1}
+  - data: A connection record or a constraint of the database library.
+    closes_with: The typing of the web services outside the Composer.
+    sites:
+      - {file: src/elspeth/web/sessions/engine.py, context: 'create_session_engine._configure_sqlite_session', position: 'param:_record', form: 'erasure:object', boundary: false, count: 1}
+      - {file: src/elspeth/web/sessions/schema.py, context: '_create_session_tables', position: 'annassign:create_rules', form: 'erasure:nested Any', boundary: false, count: 1}
+  - data: The audit-safe options of a profiled plugin. ELSPETH owns the closed list of their keys and refuses every other key.
+    closes_with: A named type for the audit-safe options of a profiled plugin.
+    sites:
+      - {file: src/elspeth/web/execution/preflight.py, context: 'bind_profiled_s3_source_audit_identities', position: 'cast', form: 'dict[str, object]', boundary: false, count: 1}
+      - {file: src/elspeth/web/execution/preflight.py, context: 'bind_profiled_textract_audit_identities', position: 'cast', form: 'dict[str, object]', boundary: false, count: 1}
 reasons:
   - reason: 'Checker: one caller passes raw fields of a sidecar line just parsed from JSON; anything but text is refused.'
     sites:
@@ -1579,8 +1593,6 @@ reasons:
       - {file: src/elspeth/web/composer/tools/transforms.py, context: '_execute_upsert_node', position: 'annassign:node_options', form: 'Mapping[str, Any]', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/tools/transforms.py, context: '_prepare_transform_candidate', position: 'param:existing_options', form: 'Mapping[str, Any]', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/tools/transforms.py, context: '_prepare_transform_candidate', position: 'param:options', form: 'Mapping[str, Any]', boundary: false, count: 1}
-      - {file: src/elspeth/web/execution/preflight.py, context: 'bind_profiled_s3_source_audit_identities', position: 'cast', form: 'dict[str, object]', boundary: false, count: 1}
-      - {file: src/elspeth/web/execution/preflight.py, context: 'bind_profiled_textract_audit_identities', position: 'cast', form: 'dict[str, object]', boundary: false, count: 1}
       - {file: src/elspeth/web/interpretation_state.py, context: '_prompt_parts', position: 'param:options', form: 'Mapping[str, Any]', boundary: true, count: 1}
       - {file: src/elspeth/web/interpretation_state.py, context: '_reconcile_node_options', position: 'return', form: 'Mapping[str, Any]', boundary: false, count: 1}
       - {file: src/elspeth/web/interpretation_state.py, context: '_reconcile_source_options', position: 'return', form: 'Mapping[str, Any]', boundary: false, count: 1}
@@ -2732,7 +2744,6 @@ reasons:
       - {file: src/elspeth/web/sessions/proposal_blob_effects.py, context: 'blob_row_snapshot_payload', position: 'param:row', form: 'erasure:Any', boundary: false, count: 1}
       - {file: src/elspeth/web/sessions/proposal_decoder.py, context: '_proposal_event_record_from_row', position: 'param:row', form: 'erasure:Any', boundary: false, count: 1}
       - {file: src/elspeth/web/sessions/proposal_decoder.py, context: '_proposal_record_from_row', position: 'param:row', form: 'erasure:Any', boundary: false, count: 1}
-      - {file: src/elspeth/web/sessions/service.py, context: 'SessionServiceImpl._effective_state_record_on_connection', position: 'param:row', form: 'erasure:Any', boundary: false, count: 1}
       - {file: src/elspeth/web/sessions/service.py, context: 'SessionServiceImpl._row_to_chat_message_record', position: 'param:row', form: 'erasure:Any', boundary: false, count: 1}
       - {file: src/elspeth/web/sessions/service.py, context: 'SessionServiceImpl._row_to_run_event_record', position: 'param:row', form: 'erasure:Any', boundary: false, count: 1}
       - {file: src/elspeth/web/sessions/service.py, context: 'SessionServiceImpl._row_to_run_record', position: 'param:row', form: 'erasure:Any', boundary: false, count: 1}
@@ -3015,13 +3026,9 @@ reasons:
       - {file: src/elspeth/web/execution/_rendered_pipeline_yaml.py, context: '_PlainDocument.load', position: 'return', form: 'erasure:object', boundary: false, count: 1}
       - {file: src/elspeth/web/execution/_rendered_pipeline_yaml.py, context: '_RenderedText.load', position: 'return', form: 'erasure:object', boundary: false, count: 1}
       - {file: src/elspeth/web/execution/_rendered_pipeline_yaml.py, context: '_SuppliedText.load', position: 'return', form: 'erasure:object', boundary: false, count: 1}
-      - {file: src/elspeth/web/execution/_validation_runtime.py, context: '_YamlLoader.__call__', position: 'return', form: 'erasure:object', boundary: false, count: 1}
-  - reason: Any document of plain data, measured or copied at any depth. No key is read by name.
+  - reason: The resolved configuration of a run, only measured and copied here, at any depth. No key is read by name.
     sites:
       - {file: src/elspeth/web/execution/_rendered_pipeline_yaml.py, context: 'RenderedPipelineYaml.of_resolved', position: 'param:document', form: 'erasure:object', boundary: false, count: 1}
-      - {file: src/elspeth/web/execution/_rendered_pipeline_yaml.py, context: '_PlainSnapshot.copy', position: 'param:value', form: 'erasure:object', boundary: false, count: 1}
-      - {file: src/elspeth/web/execution/_rendered_pipeline_yaml.py, context: 'resolved_text_bytes', position: 'annassign:stack', form: 'erasure:nested Any', boundary: false, count: 1}
-      - {file: src/elspeth/web/execution/_rendered_pipeline_yaml.py, context: 'resolved_text_bytes', position: 'param:document', form: 'erasure:object', boundary: false, count: 1}
   - reason: The frozen copy of any YAML document. It is copied, searched and dumped at any depth, and no key is read by name.
     sites:
       - {file: src/elspeth/web/execution/_rendered_pipeline_yaml.py, context: '_PlainDocument', position: 'annassign:document', form: 'erasure:JsonValue', boundary: false, count: 1}
@@ -3032,6 +3039,11 @@ reasons:
   - reason: Only the identity of the container is looked at.
     sites:
       - {file: src/elspeth/web/execution/_rendered_pipeline_yaml.py, context: '_PlainSnapshot._first_visit', position: 'param:container', form: 'erasure:object', boundary: false, count: 1}
+  - reason: Any document of plain data, measured or copied at any depth. No key is read by name.
+    sites:
+      - {file: src/elspeth/web/execution/_rendered_pipeline_yaml.py, context: '_PlainSnapshot.copy', position: 'param:value', form: 'erasure:object', boundary: false, count: 1}
+      - {file: src/elspeth/web/execution/_rendered_pipeline_yaml.py, context: 'resolved_text_bytes', position: 'annassign:stack', form: 'erasure:nested Any', boundary: false, count: 1}
+      - {file: src/elspeth/web/execution/_rendered_pipeline_yaml.py, context: 'resolved_text_bytes', position: 'param:document', form: 'erasure:object', boundary: false, count: 1}
   - reason: 'Checker of one mapping key: returns the text or refuses.'
     sites:
       - {file: src/elspeth/web/execution/_rendered_pipeline_yaml.py, context: '_str_key', position: 'param:key', form: 'erasure:object', boundary: false, count: 1}
@@ -3057,6 +3069,9 @@ reasons:
   - reason: The YAML loader's answer can be any YAML value; the next line checks it.
     sites:
       - {file: src/elspeth/web/execution/_validation_materialization.py, context: 'materialize_validation_yaml', position: 'param:load_yaml', form: 'erasure:open callable', boundary: false, count: 1}
+  - reason: The answer of a YAML loader, any YAML value. The caller refuses anything but an object before it reads a key.
+    sites:
+      - {file: src/elspeth/web/execution/_validation_runtime.py, context: '_YamlLoader.__call__', position: 'return', form: 'erasure:object', boundary: false, count: 1}
   - reason: Formats any stored value for an error text.
     sites:
       - {file: src/elspeth/web/execution/accounting.py, context: '_diagnostic_value', position: 'param:value', form: 'erasure:object', boundary: false, count: 1}
@@ -3085,13 +3100,16 @@ reasons:
       - {file: src/elspeth/web/execution/fanout_guard.py, context: '_count_text_source_rows', position: 'param:options', form: 'Mapping[str, Any]', boundary: false, count: 1}
       - {file: src/elspeth/web/execution/fanout_guard.py, context: '_provider_calls_per_row', position: 'param:options', form: 'Mapping[str, Any]', boundary: false, count: 1}
       - {file: src/elspeth/web/execution/fanout_guard.py, context: '_string_option', position: 'param:options', form: 'Mapping[str, Any]', boundary: false, count: 1}
-  - reason: The options of an LLM node. Only the key option is read, to tell which credential the node names. The plugin decides the keys.
+  - reason: The options of an LLM node. Only the key option is read, and in it the name in a secret reference of ELSPETH, to tell which credential the node names. The plugin decides the other keys.
     sites:
       - {file: src/elspeth/web/execution/fanout_guard.py, context: '_credential_ref', position: 'param:options', form: 'Mapping[str, Any]', boundary: false, count: 1}
   - reason: A row of the database driver; reading step.
     sites:
       - {file: src/elspeth/web/execution/outputs.py, context: '_written_again_since', position: 'annassign:writes', form: 'erasure:nested Any', boundary: false, count: 1}
       - {file: src/elspeth/web/execution/outputs.py, context: '_written_again_since', position: 'param:rows', form: 'erasure:nested Any', boundary: false, count: 1}
+  - reason: The configuration of a runtime plugin, kept unread to put it back. The plugin decides the keys.
+    sites:
+      - {file: src/elspeth/web/execution/preflight.py, context: '_audit_safe_plugin_configs', position: 'annassign:restored', form: 'erasure:nested Any', boundary: false, count: 1}
   - reason: 'Runs before pydantic checks the field or the event: takes the raw value, refuses it or hands it on.'
     sites:
       - {file: src/elspeth/web/execution/schemas.py, context: 'RunEvent._reject_epoch_timestamp', position: 'param:v', form: 'erasure:object', boundary: false, count: 1}
@@ -3247,9 +3265,6 @@ reasons:
   - reason: Object_pairs hook of the JSON decoder that refuses a key written twice in the archive manifest.
     sites:
       - {file: src/elspeth/web/sessions/archive_quarantine.py, context: '_reject_duplicate_fields', position: 'param:pairs', form: 'erasure:nested Any', boundary: false, count: 1}
-  - reason: 'Checker: refuses anything but a ComposerOperationRecord.'
-    sites:
-      - {file: src/elspeth/web/sessions/composer_async_worker.py, context: 'ComposerAsyncWorker._verify_terminal_before_release', position: 'param:terminal', form: 'erasure:object', boundary: false, count: 1}
   - reason: A task whose result is not used here. It is only watched or cancelled.
     sites:
       - {file: src/elspeth/web/sessions/composer_async_worker.py, context: 'ComposerAsyncWorker._watch', position: 'param:owner', form: 'erasure:nested Any', boundary: false, count: 1}
@@ -3305,9 +3320,6 @@ reasons:
   - reason: Keyword arguments for create_engine. The database library decides them.
     sites:
       - {file: src/elspeth/web/sessions/engine.py, context: 'create_session_engine', position: 'param:**kwargs', form: 'erasure:Any', boundary: false, count: 1}
-  - reason: An argument that the database library passes. It is not used.
-    sites:
-      - {file: src/elspeth/web/sessions/engine.py, context: 'create_session_engine._configure_sqlite_session', position: 'param:_record', form: 'erasure:object', boundary: false, count: 1}
   - reason: A SQL function the database library makes from its name. The library gives its arguments no type.
     sites:
       - {file: src/elspeth/web/sessions/engine.py, context: 'session_unicode_lower', position: 'annassign:lowered', form: 'erasure:open callable', boundary: false, count: 1}
@@ -3436,9 +3448,6 @@ reasons:
   - reason: Source options looked at for a blob storage path; the plugin decides the keys.
     sites:
       - {file: src/elspeth/web/sessions/routes/composer/state.py, context: '_source_options_reference_blob_storage', position: 'param:options', form: 'Mapping[str, Any]', boundary: true, count: 1}
-  - reason: 'Checker: refuses anything but a StateRevertReceiptResult.'
-    sites:
-      - {file: src/elspeth/web/sessions/routes/composer/state.py, context: 'revert_state._replay', position: 'param:result', form: 'erasure:object', boundary: false, count: 1}
   - reason: 'Reading step: six values of a stored review row. parse_end_review_pass checks each one and returns the response record; the test for an early pass compares the first one with a word.'
     sites:
       - {file: src/elspeth/web/sessions/routes/end_review_view.py, context: '_stored_pass', position: 'return', form: 'erasure:nested Any', boundary: false, count: 1}
@@ -3457,12 +3466,9 @@ reasons:
       - {file: src/elspeth/web/sessions/routes/sessions.py, context: '_rewrite_session_owned_sink_options', position: 'return', form: 'dict[str, Any]', boundary: false, count: 1}
       - {file: src/elspeth/web/sessions/routes/sessions.py, context: '_rewrite_source_blob_options', position: 'param:options', form: 'erasure:object', boundary: false, count: 1}
       - {file: src/elspeth/web/sessions/routes/sessions.py, context: '_rewrite_source_blob_options', position: 'return', form: 'dict[str, Any]', boundary: false, count: 1}
-  - reason: 'Checker: refuses anything but a SessionForkReceiptResult.'
+  - reason: A private attribute of a constraint of the database library, kept unread and put back.
     sites:
-      - {file: src/elspeth/web/sessions/routes/sessions.py, context: 'register_session_routes.fork_from_message._replay', position: 'param:result', form: 'erasure:object', boundary: false, count: 1}
-  - reason: Constraints of the database library and a private attribute of theirs, kept unread and put back.
-    sites:
-      - {file: src/elspeth/web/sessions/schema.py, context: '_create_session_tables', position: 'annassign:create_rules', form: 'erasure:nested Any', boundary: false, count: 2}
+      - {file: src/elspeth/web/sessions/schema.py, context: '_create_session_tables', position: 'annassign:create_rules', form: 'erasure:nested Any', boundary: false, count: 1}
   - reason: Printed in an error text. Any value may stand there.
     sites:
       - {file: src/elspeth/web/sessions/schema.py, context: '_schema_error', position: 'param:actual', form: 'erasure:nested Any', boundary: false, count: 1}
@@ -3481,6 +3487,9 @@ reasons:
   - reason: 'Runs before pydantic checks the field: takes the raw request value and returns a UUID or the word for the empty state, or refuses.'
     sites:
       - {file: src/elspeth/web/sessions/schemas.py, context: 'RevertStateRequest._parse_state_id', position: 'param:value', form: 'erasure:object', boundary: false, count: 1}
+  - reason: A row of the database driver, handed to the step that builds the state record from it.
+    sites:
+      - {file: src/elspeth/web/sessions/service.py, context: 'SessionServiceImpl._effective_state_record_on_connection', position: 'param:row', form: 'erasure:Any', boundary: false, count: 1}
   - reason: Rows of the database driver, grouped by proposal. The converter of proposal events builds the records from them here.
     sites:
       - {file: src/elspeth/web/sessions/service.py, context: 'SessionServiceImpl._list_composition_proposals_on_connection', position: 'annassign:by_proposal', form: 'mapping[str, wider Any]', boundary: false, count: 1}
@@ -3507,8 +3516,6 @@ reasons:
     sites:
       - {file: src/elspeth/web/sessions/service.py, context: 'SessionServiceImpl.add_message_with_transcript._sync', position: 'return', form: 'erasure:nested Any', boundary: false, count: 1}
       - {file: src/elspeth/web/sessions/service.py, context: 'SessionServiceImpl.get_active_run._sync', position: 'return', form: 'erasure:Any', boundary: false, count: 1}
-      - {file: src/elspeth/web/sessions/service.py, context: 'SessionServiceImpl.get_last_validated_state._sync', position: 'return', form: 'erasure:Any', boundary: false, count: 1}
-      - {file: src/elspeth/web/sessions/service.py, context: 'SessionServiceImpl.get_messages._sync', position: 'return', form: 'erasure:nested Any', boundary: false, count: 1}
       - {file: src/elspeth/web/sessions/service.py, context: 'SessionServiceImpl.get_session._sync', position: 'return', form: 'erasure:Any', boundary: false, count: 1}
       - {file: src/elspeth/web/sessions/service.py, context: 'SessionServiceImpl.get_state_versions._sync', position: 'return', form: 'erasure:Any', boundary: false, count: 1}
       - {file: src/elspeth/web/sessions/service.py, context: 'SessionServiceImpl.list_composition_rejection_events._sync', position: 'return', form: 'erasure:Any', boundary: false, count: 1}
@@ -3523,6 +3530,9 @@ reasons:
   - reason: A row of the database driver. _row_to_run_record builds the RunRecord from it, and only that leaves.
     sites:
       - {file: src/elspeth/web/sessions/service.py, context: 'SessionServiceImpl.find_run._sync', position: 'return', form: 'erasure:Any', boundary: false, count: 1}
+  - reason: Rows of the database driver, from a query. The method around it builds the state records from them and reads the version of the last row to find the next page. Only a record leaves.
+    sites:
+      - {file: src/elspeth/web/sessions/service.py, context: 'SessionServiceImpl.get_last_validated_state._sync', position: 'return', form: 'erasure:Any', boundary: false, count: 1}
   - reason: Rows of the database driver, with id and version only. The method around it returns them as a typed mapping.
     sites:
       - {file: src/elspeth/web/sessions/service.py, context: 'SessionServiceImpl.get_state_version_numbers._sync', position: 'return', form: 'erasure:Any', boundary: false, count: 1}
