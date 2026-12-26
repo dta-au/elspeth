@@ -1046,7 +1046,6 @@ owed:
       - {file: src/elspeth/web/shareable_reviews/service.py, context: '_ExecutionServiceLike.validate_state', position: 'return', form: 'erasure:Any', boundary: false, count: 1}
       - {file: src/elspeth/web/shareable_reviews/service.py, context: '_SessionServiceLike.get_current_state', position: 'return', form: 'erasure:Any', boundary: false, count: 1}
       - {file: src/elspeth/web/shareable_reviews/service.py, context: '_SessionServiceLike.get_session', position: 'return', form: 'erasure:Any', boundary: false, count: 1}
-      - {file: src/elspeth/web/shareable_reviews/service.py, context: '_build_snapshot', position: 'param:state_record', form: 'erasure:Any', boundary: false, count: 1}
   - data: The error body of a run route.
     closes_with: The typing of the web services outside the Composer.
     sites:
@@ -1131,11 +1130,7 @@ owed:
   - data: A part of a stored share snapshot, written by ELSPETH.
     closes_with: The typing of the web services outside the Composer.
     sites:
-      - {file: src/elspeth/web/shareable_reviews/file_manifest.py, context: 'file_binding_to_json', position: 'return', form: 'dict[str, object]', boundary: false, count: 1}
-      - {file: src/elspeth/web/shareable_reviews/service.py, context: 'ShareFileEntry', position: 'annassign:bindings', form: 'dict[str, object]', boundary: false, count: 1}
-      - {file: src/elspeth/web/shareable_reviews/service.py, context: '_BlobShape', position: 'annassign:audit_readiness', form: 'erasure:Any', boundary: false, count: 1}
-      - {file: src/elspeth/web/shareable_reviews/service.py, context: '_BlobShape', position: 'annassign:composition_snapshot', form: 'erasure:Any', boundary: false, count: 1}
-      - {file: src/elspeth/web/shareable_reviews/service.py, context: '_BlobShape', position: 'annassign:pipeline_metadata', form: 'erasure:Any', boundary: false, count: 1}
+      - {file: src/elspeth/web/shareable_reviews/service.py, context: '_SnapshotShape', position: 'annassign:audit_readiness', form: 'mapping[str, JsonValue]', boundary: false, count: 1}
 reasons:
   - reason: 'Checker: one caller passes raw fields of a sidecar line just parsed from JSON; anything but text is refused.'
     sites:
@@ -3542,6 +3537,11 @@ reasons:
     sites:
       - {file: src/elspeth/web/shareable_reviews/file_manifest.py, context: 'file_binding_from_json', position: 'cast', form: 'dict[str, object]', boundary: false, count: 1}
       - {file: src/elspeth/web/shareable_reviews/file_manifest.py, context: 'sink_path_entry_from_json', position: 'cast', form: 'dict[str, object]', boundary: false, count: 1}
+  - reason: A value of a decoded share snapshot, held as found. The strict response model, the readiness model or CompositionState.from_dict checks it when it is read.
+    sites:
+      - {file: src/elspeth/web/shareable_reviews/service.py, context: '_ParsedBlob', position: 'annassign:audit_readiness', form: 'erasure:JsonValue', boundary: false, count: 1}
+      - {file: src/elspeth/web/shareable_reviews/service.py, context: '_ParsedBlob', position: 'annassign:composition_snapshot', form: 'erasure:JsonValue', boundary: false, count: 1}
+      - {file: src/elspeth/web/shareable_reviews/service.py, context: '_ParsedBlob', position: 'annassign:pipeline_metadata', form: 'erasure:Any', boundary: false, count: 1}
   - reason: 'Reading step of a stored share manifest: returns the owned records or refuses.'
     sites:
       - {file: src/elspeth/web/shareable_reviews/file_manifest.py, context: 'file_binding_from_json', position: 'param:value', form: 'erasure:object', boundary: false, count: 1}

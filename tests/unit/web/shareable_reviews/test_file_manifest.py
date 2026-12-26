@@ -197,6 +197,33 @@ def test_binding_json_round_trips(binding: FileBinding) -> None:
     assert file_binding_from_json(file_binding_to_json(binding)) == binding
 
 
+@pytest.mark.parametrize(
+    ("binding", "stored"),
+    [
+        (
+            FileBinding("source_blob_ref", "source", None, None, None),
+            [("kind", "source_blob_ref"), ("source_name", "source"), ("row_index", None), ("field_path", None), ("encoding", None)],
+        ),
+        (
+            FileBinding("source_blob_rows", "source", 2, None, None),
+            [("kind", "source_blob_rows"), ("source_name", "source"), ("row_index", 2), ("field_path", None), ("encoding", None)],
+        ),
+        (
+            FileBinding("inline_content", None, None, "node:n.options.a.b", "utf-16"),
+            [
+                ("kind", "inline_content"),
+                ("source_name", None),
+                ("row_index", None),
+                ("field_path", "node:n.options.a.b"),
+                ("encoding", "utf-16"),
+            ],
+        ),
+    ],
+)
+def test_binding_json_has_exactly_these_keys_in_this_order(binding: FileBinding, stored: list[tuple[str, object]]) -> None:
+    assert list(file_binding_to_json(binding).items()) == stored
+
+
 def test_binding_from_json_rejects_extra_and_missing_keys() -> None:
     good = file_binding_to_json(FileBinding("source_blob_ref", "source", None, None, None))
 

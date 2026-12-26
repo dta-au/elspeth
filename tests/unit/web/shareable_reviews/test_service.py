@@ -3193,6 +3193,27 @@ def test_parse_blob_preserves_canonical_double_in_snapshot() -> None:
     assert type(parsed.blob["composition_snapshot"]["threshold"]) is float
 
 
+def test_parse_blob_holds_each_field_under_its_own_name() -> None:
+    """The three values that their own reader checks are held as decoded, whatever they are."""
+    blob = _v2_blob(
+        pipeline_metadata=["not checked here"],
+        composition_snapshot=7,
+        audit_readiness=None,
+        created_by_user_id="opaque-id",
+        created_by_username="Alice",
+        compartment_id="team-a",
+    )
+
+    assert ShareableReviewService.parse_snapshot(canonical_json(blob).encode()).blob == {
+        "pipeline_metadata": ["not checked here"],
+        "composition_snapshot": 7,
+        "audit_readiness": None,
+        "created_by_user_id": "opaque-id",
+        "created_by_username": "Alice",
+        "compartment_id": "team-a",
+    }
+
+
 def _file_entry(**overrides: object) -> dict[str, Any]:
     entry: dict[str, Any] = dict(_v2_blob()["files"][0])
     entry.update(overrides)

@@ -52,6 +52,7 @@ __all__ = [
     "BindingKind",
     "BoundBlob",
     "FileBinding",
+    "FileBindingJson",
     "ShareManifestError",
     "SinkPathEntry",
     "SinkPathJson",
@@ -198,7 +199,17 @@ def collect_file_bindings(state: CompositionState) -> tuple[BoundBlob, ...]:
     return tuple(found)
 
 
-def file_binding_to_json(binding: FileBinding) -> dict[str, object]:
+class FileBindingJson(TypedDict):
+    """A ``FileBinding`` as the snapshot's ``files`` manifest stores it."""
+
+    kind: BindingKind
+    source_name: str | None
+    row_index: int | None
+    field_path: str | None
+    encoding: ContentEncoding | None
+
+
+def file_binding_to_json(binding: FileBinding) -> FileBindingJson:
     return {
         "kind": binding.kind,
         "source_name": binding.source_name,
