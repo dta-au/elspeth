@@ -227,6 +227,8 @@ async def _check_refusal(
         (_TYPO, None, {}),
         ("row.get('amuont') >= 5", None, {}),
         ("not (row['amount'] > 5)", None, {}),
+        ("row['amount'] + 1 > 5", None, {}),
+        ("-row['amount'] < 0", None, {}),
         (_NUMBER, _SPLIT, {}),
         (_TYPO, _SPLIT, {}),
         (_NUMBER, _COPY, {}),
@@ -258,6 +260,7 @@ async def test_a_refused_gate_records_failures_and_delivers_no_rows(
         ),
         (b"id;status\n1;ok\n2;late\n", {"delimiter": ";"}, (_gate("row['id'] > 1"),), 2, "discard"),
         (b"id,status\n1,ok\n2,late\n", {}, (_gate("row['sttaus'] == 'ok'"),), 2, "discard"),
+        (b"id,status\n1,ok\n2,ok,yes\n", {}, (_gate("row['extra'] == 'yes'"),), 1, "rejected"),
         (
             b"id,status\n1,ok\n2,late\n",
             {},

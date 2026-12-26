@@ -174,6 +174,17 @@ def test_division_by_zero_on_every_sampled_row_is_a_warning(content: bytes) -> N
         ("0 < row['id'] < 9", "blocking"),
         ("row['id'] > 1 and row['status'] == 'ok'", "blocking"),
         ("(row['id'] > 1 or row['status'] == 'ok') and row['status'] != ''", "blocking"),
+        ("row['id'] + 1 > 3", "blocking"),
+        ("1.5 + row['id'] > 3", "blocking"),
+        ("row['id'] - 1 == 0", "blocking"),
+        ("row['id'] / 2 == 1", "blocking"),
+        ("7 // row.get('id') == 1", "blocking"),
+        ("-row['id'] < 0", "blocking"),
+        ("+row['id'] == 1", "blocking"),
+        ("row['id'] == '1' and row['id'] + 1 > 3", "warning"),
+        ("row['id'] + row['status'] > 3", "warning"),
+        ("row['id'] in 5", "warning"),
+        ("not row['id'] or row['status'][5] == 'x'", "warning"),
         ("row['status'] == 'ok' and row['id'] > 1", "warning"),
         ("'0' < row['id'] < 9", "warning"),
         ("row['status'][5] > 1", "warning"),
@@ -341,6 +352,21 @@ def test_every_queue_input_must_preserve_the_field(condition: str) -> None:
         on_success="inbound",
     )
     assert _found(_ONE_BAD_ROW, split, step, queue, gate) == [("the_gate", "warning")]
+
+
+@pytest.mark.parametrize("written", ["order_total", "Order Total"])
+@pytest.mark.parametrize("read", ["order_total", "Order Total"])
+def test_one_way_that_sets_the_field_under_either_name_leaves_a_warning(read: str, written: str) -> None:
+    split = _gate("row['id'] == '1'", node_id="split", on_true="inbound", on_false="change")
+    step = _transform(
+        "value_transform",
+        {"schema": {"mode": "observed"}, "operations": [{"target": written, "expression": "5"}]},
+        reads="change",
+        on_success="inbound",
+    )
+    queue = _node("inbound", "queue", "inbound")
+    found = _found(b"id,Order Total\n1,5\n2,5\n", split, step, queue, _gate(f"row['{read}'] > 1", reads="inbound"))
+    assert found == [("the_gate", "blocking" if (read, written) == ("order_total", "Order Total") else "warning")]
 
 
 def test_each_gate_is_evaluated_once_per_sampled_row() -> None:

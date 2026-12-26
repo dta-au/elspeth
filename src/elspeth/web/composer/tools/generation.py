@@ -3163,10 +3163,15 @@ def _fields_that_prevent_evaluation(tree: ast.Expression, row: PipelineRow) -> I
                 name = _row_field_name(node)
                 if name is not None and name not in row:
                     yield name
-            case ast.Compare(left=left, ops=[ast.Lt() | ast.LtE() | ast.Gt() | ast.GtE(), *_], comparators=[right, *_]):
+            case (
+                ast.Compare(left=left, ops=[ast.Lt() | ast.LtE() | ast.Gt() | ast.GtE(), *_], comparators=[right, *_])
+                | ast.BinOp(left=left, op=ast.Add() | ast.Sub() | ast.Div() | ast.FloorDiv(), right=right)
+            ):
                 for field, number in ((left, right), (right, left)):
                     if _is_number(number) and (name := _row_field_name(field)) is not None:
                         yield name
+            case ast.UnaryOp(op=ast.USub() | ast.UAdd(), operand=operand) if (name := _row_field_name(operand)) is not None:
+                yield name
 
 
 def _is_number(node: ast.expr) -> bool:

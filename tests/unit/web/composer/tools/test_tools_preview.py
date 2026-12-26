@@ -5129,6 +5129,17 @@ class TestFieldPreservationWalk:
         )
         assert self._walk(state, "merged", "price") is False
 
+    def test_one_queue_input_that_preserves_the_field_is_enough(self) -> None:
+        """Without a stricter proof asked for, a second input of the queue does not matter."""
+        state = self._observed_csv_state().with_node(self._node("copy", on_success="inbound"))
+        state = state.with_node(
+            self._node("inbound", node_type="queue", plugin=None, input="inbound", on_success=None, on_error=None, options={})
+        )
+        state = state.with_named_source(
+            "second", SourceSpec(plugin="null", on_success="inbound", options={}, on_validation_failure="discard")
+        )
+        assert self._walk(state, "inbound", "price") is True
+
     def test_shared_queue_predecessors_are_evaluated_once(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """Layered queue fan-in remains linear in the authored graph size."""
         from elspeth.web.composer._producer_resolver import ProducerResolver
