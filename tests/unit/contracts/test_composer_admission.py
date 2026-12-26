@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from dataclasses import FrozenInstanceError, replace
+from dataclasses import FrozenInstanceError, asdict, replace
 
 import pytest
 
@@ -55,6 +55,12 @@ def test_a_malformed_reference_is_refused(reference: object) -> None:
 def test_private_admission_evidence_round_trips_with_and_without_its_arguments_hash(arguments_hash: str | None) -> None:
     evidence = AdmissionEvidence(_REFERENCE, arguments_hash, _operation().scope)
     assert AdmissionEvidence.from_dict(json.loads(json.dumps(evidence.to_dict()))) == evidence
+
+
+def test_private_admission_evidence_stores_every_field_of_its_scope_in_order() -> None:
+    scope = replace(_operation().scope, baseline_hash=_BASELINE)
+    stored = AdmissionEvidence(_REFERENCE, _ARGUMENTS, scope).to_dict()
+    assert json.dumps(stored) == json.dumps({"reference": _REFERENCE, "arguments_hash": _ARGUMENTS, "scope": asdict(scope)})
 
 
 @pytest.mark.parametrize(

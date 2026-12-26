@@ -12,7 +12,10 @@ from elspeth.web.composer import diagnostic_evidence
 from elspeth.web.composer.diagnostic_evidence import (
     DIAGNOSTIC_EVIDENCE_KIND,
     ComposerDiagnosticEvidence,
+    DiagnosticEvidenceEnvelope,
+    DiagnosticEvidenceRecord,
     DiagnosticPayload,
+    DiagnosticPayloadRecord,
     build_private_tool_evidence,
     diagnostic_evidence_identity,
     is_diagnostic_evidence_envelope,
@@ -65,6 +68,43 @@ def test_private_admission_keeps_the_arguments_hash_beside_complete_arguments() 
     assert evidence.arguments.disposition == "retained"
     assert evidence.admission == AdmissionEvidence(operation.reference, operation.arguments_hash, operation.scope)
     assert ComposerDiagnosticEvidence.from_envelope(evidence.to_envelope(), expected_session_id="session-a") == evidence
+
+
+def test_private_evidence_is_stored_with_these_fields_in_this_order() -> None:
+    envelope = json.loads(json.dumps(build({"api_key": "private-value"}, admission=_operation()).to_envelope()))
+    assert list(envelope) == [
+        "_kind",
+        "session_id",
+        "operation_id",
+        "operation_epoch",
+        "tool_call_id",
+        "evidence_id",
+        "evidence",
+        "evidence_sha256",
+    ]
+    evidence = envelope["evidence"]
+    assert list(evidence) == [
+        "admission",
+        "schema_version",
+        "detector_version",
+        "session_id",
+        "operation_id",
+        "operation_epoch",
+        "tool_call_id",
+        "tool_name",
+        "status",
+        "evidence_id",
+        "arguments",
+        "authority_arguments",
+        "result",
+        "wire_arguments",
+    ]
+    assert list(evidence["arguments"]) == ["disposition", "encoding", "content", "retained_sha256", "reasons"]
+    assert evidence["arguments"]["reasons"] == ["credential_field"]
+    assert evidence["authority_arguments"] is None
+    assert list(DiagnosticEvidenceEnvelope.__annotations__) == list(envelope)
+    assert list(DiagnosticEvidenceRecord.__annotations__) == list(evidence)
+    assert list(DiagnosticPayloadRecord.__annotations__) == list(evidence["arguments"])
 
 
 def _incomplete_arguments(disposition: str) -> DiagnosticPayload:

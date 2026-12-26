@@ -157,16 +157,6 @@ owed:
     sites:
       - {file: src/elspeth/web/composer/audit.py, context: '_finish_completed', position: 'param:result_payload', form: 'erasure:object', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/audit.py, context: 'finish_advisor_disposition', position: 'param:result_payload', form: 'erasure:object', boundary: false, count: 1}
-  - data: The scope of an admission evidence record.
-    closes_with: The typing of the audit records.
-    sites:
-      - {file: src/elspeth/contracts/composer_admission.py, context: 'AdmissionEvidenceRecord', position: 'annassign:scope', form: 'mapping[str, JsonValue]', boundary: false, count: 1}
-  - data: The diagnostic evidence record of a failed turn.
-    closes_with: The typing of the audit records.
-    sites:
-      - {file: src/elspeth/web/composer/diagnostic_evidence.py, context: 'ComposerDiagnosticEvidence.to_dict', position: 'return', form: 'mapping[str, JsonValue]', boundary: false, count: 1}
-      - {file: src/elspeth/web/composer/diagnostic_evidence.py, context: 'ComposerDiagnosticEvidence.to_envelope', position: 'return', form: 'mapping[str, JsonValue]', boundary: false, count: 1}
-      - {file: src/elspeth/web/composer/diagnostic_evidence.py, context: 'DiagnosticPayload.to_dict', position: 'return', form: 'mapping[str, JsonValue]', boundary: false, count: 1}
   - data: The stored result of a completed tool invocation, after it was read.
     closes_with: The typing of the audit records.
     sites:
@@ -360,14 +350,6 @@ owed:
       - {file: src/elspeth/web/composer/tools/secrets.py, context: '_encode_secret_inventory_item', position: 'return', form: 'erasure:JsonValue', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/tools/secrets.py, context: '_encode_secret_status', position: 'return', form: 'erasure:JsonValue', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/tools/state_inspection.py, context: '_select', position: 'param:data', form: 'erasure:Any', boundary: false, count: 1}
-  - data: The admission record inside the diagnostic evidence of a failed turn.
-    closes_with: The typing of the audit records.
-    sites:
-      - {file: src/elspeth/web/composer/diagnostic_evidence.py, context: 'ComposerDiagnosticEvidence.to_dict', position: 'cast', form: 'mapping[str, JsonValue]', boundary: false, count: 1}
-  - data: The model call records attached to an exception.
-    closes_with: The typing of the audit records.
-    sites:
-      - {file: src/elspeth/web/composer/llm_response_parsing.py, context: 'attach_llm_calls', position: 'cast', form: 'erasure:Any', boundary: false, count: 1}
   - data: The planner attempt records attached to an exception.
     closes_with: The typing of the audit records.
     sites:
@@ -695,8 +677,6 @@ owed:
   - data: A value that every caller already holds with its type.
     closes_with: The typing of the reads of the draft.
     sites:
-      - {file: src/elspeth/web/composer/context_budget_history.py, context: '_measured_density', position: 'param:prompt_tokens', form: 'erasure:object', boundary: false, count: 1}
-      - {file: src/elspeth/web/composer/context_budget_history.py, context: '_measured_density', position: 'param:wire_bytes', form: 'erasure:object', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/pipeline_commit.py, context: '_validate_pipeline_authority_binding', position: 'param:authority_arguments_canonical', form: 'erasure:object', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/pipeline_commit.py, context: '_validate_pipeline_authority_binding', position: 'param:authority_arguments_hash', form: 'erasure:object', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/source_inspection.py, context: 'inspect_csv_source_content', position: 'param:encoding', form: 'erasure:object', boundary: false, count: 1}
@@ -1070,11 +1050,6 @@ owed:
     sites:
       - {file: src/elspeth/web/execution/preflight.py, context: '_audit_safe_plugin_configs', position: 'annassign:restored', form: 'erasure:nested Any', boundary: false, count: 1}
       - {file: src/elspeth/web/execution/preflight.py, context: '_audit_safe_plugin_configs.substitute', position: 'param:plugin', form: 'erasure:Any', boundary: false, count: 1}
-  - data: A connection record or a constraint of the database library.
-    closes_with: The typing of the web services outside the Composer.
-    sites:
-      - {file: src/elspeth/web/sessions/engine.py, context: 'create_session_engine._configure_sqlite_session', position: 'param:_record', form: 'erasure:object', boundary: false, count: 1}
-      - {file: src/elspeth/web/sessions/schema.py, context: '_create_session_tables', position: 'annassign:create_rules', form: 'erasure:nested Any', boundary: false, count: 1}
   - data: The audit-safe options of a profiled plugin. ELSPETH owns the closed list of their keys and refuses every other key.
     closes_with: A named type for the audit-safe options of a profiled plugin.
     sites:

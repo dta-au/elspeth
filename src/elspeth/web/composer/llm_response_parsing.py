@@ -38,7 +38,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from datetime import datetime, timedelta
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, Final, TypedDict, cast
+from typing import TYPE_CHECKING, Any, Final, Protocol, TypedDict, cast
 
 from pydantic import JsonValue
 
@@ -946,6 +946,12 @@ def build_llm_call_record(
     return provider_custody.bind_call(call) if provider_custody is not None else bind_provider_attempt(call)
 
 
+class _CarriesLLMCalls(Protocol):
+    """An exception that is given the model calls made before it was raised."""
+
+    llm_calls: tuple[ComposerLLMCall, ...]
+
+
 def attach_llm_calls(
     exc: BaseException,
     recorder: BufferingRecorder | None,
@@ -957,7 +963,7 @@ def attach_llm_calls(
         return
     if type(start_index) is not int or start_index < 0:
         raise ValueError("start_index must be a non-negative exact integer")
-    exc_with_calls = cast(Any, exc)
+    exc_with_calls = cast(_CarriesLLMCalls, exc)
     exc_with_calls.llm_calls = recorder.llm_calls[start_index:]
 
 

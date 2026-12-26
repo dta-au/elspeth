@@ -9,9 +9,9 @@ schema; preserve unsupported stores and select an explicitly new store.
 from __future__ import annotations
 
 from threading import Lock
-from typing import Any, NoReturn, final
+from typing import NoReturn, final
 
-from sqlalchemy import CheckConstraint, Connection, Engine, Index, UniqueConstraint, insert, inspect, text
+from sqlalchemy import CheckConstraint, Connection, Constraint, Engine, Index, UniqueConstraint, insert, inspect, text
 from sqlalchemy.engine.reflection import Inspector
 from sqlalchemy.sql.elements import ClauseElement
 
@@ -150,7 +150,7 @@ def _create_session_tables(bind: Engine | Connection, *, checkfirst: bool = True
     schema.
     """
     with _SESSION_METADATA_CREATE_LOCK:
-        create_rules: list[tuple[Any, object]] = []
+        create_rules: list[tuple[Constraint, object]] = []
         for table in metadata.tables.values():
             for constraint in table.constraints:
                 create_rules.append((constraint, constraint._create_rule))

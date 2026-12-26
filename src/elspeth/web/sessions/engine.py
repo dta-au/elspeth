@@ -29,6 +29,7 @@ from urllib.parse import quote
 from sqlalchemy import ColumnElement, Engine, create_engine, event, func, text
 from sqlalchemy.engine import Connection
 from sqlalchemy.engine.interfaces import DBAPIConnection
+from sqlalchemy.pool import ConnectionPoolEntry
 
 from elspeth.contracts.database_url import parse_database_url
 from elspeth.contracts.url import require_sqlite_filename
@@ -134,7 +135,7 @@ def create_session_engine(url: str, *, read_only: bool = False, **kwargs: Any) -
         @event.listens_for(engine, "connect")
         def _configure_sqlite_session(
             dbapi_conn: DBAPIConnection,
-            _record: object,  # SQLAlchemy internal _ConnectionRecord; unused
+            _record: ConnectionPoolEntry,  # unused
         ) -> None:
             cursor = dbapi_conn.cursor()
             try:

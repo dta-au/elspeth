@@ -42,8 +42,6 @@ files:
     dict[str, Any]: 7
   src/elspeth/contracts/coalesce_metadata.py:
     dict[str, Any]: 3
-  src/elspeth/contracts/composer_admission.py:
-    mapping[str, JsonValue]: 1
   src/elspeth/contracts/composer_audit.py:
     mapping[str, JsonValue]: 1
   src/elspeth/contracts/composer_messages.py:
@@ -839,7 +837,7 @@ files:
   src/elspeth/web/composer/control_messages.py:
     UnparsedObject: 1
   src/elspeth/web/composer/diagnostic_evidence.py:
-    mapping[str, JsonValue]: 7
+    mapping[str, JsonValue]: 4
   src/elspeth/web/composer/hint_projection.py:
     mapping[str, JsonValue]: 10
   src/elspeth/web/composer/implicit_decisions.py:
@@ -1172,6 +1170,6 @@ totals:
   boundary: 69
   dict[str, Any]: 794
   dict[str, object]: 378
-  mapping[str, JsonValue]: 211
+  mapping[str, JsonValue]: 207
   mapping[str, wider Any]: 18
   soft: 2196

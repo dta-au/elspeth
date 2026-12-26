@@ -11,12 +11,12 @@ import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 from types import MappingProxyType
-from typing import Final, Literal, TypeIs, assert_never, cast
+from typing import Final, Literal, TypedDict, TypeIs, assert_never, cast
 
 from pydantic import JsonValue
 from rfc8785 import CanonicalizationError
 
-from elspeth.contracts.composer_admission import AdmissionEvidence, AdmittedOperation
+from elspeth.contracts.composer_admission import AdmissionEvidence, AdmissionEvidenceRecord, AdmittedOperation
 from elspeth.contracts.composer_audit import ComposerToolStatus
 from elspeth.contracts.credential_material import (
     CREDENTIAL_DETECTOR_VERSION,
@@ -107,6 +107,48 @@ def _mapping(value: object, keys: set[str]) -> dict[str, JsonValue]:
     return result
 
 
+class DiagnosticPayloadRecord(TypedDict):
+    """Stored form of one payload of the private evidence."""
+
+    disposition: str
+    encoding: str
+    content: str | None
+    retained_sha256: str | None
+    reasons: list[str]
+
+
+class DiagnosticEvidenceRecord(TypedDict):
+    """Stored form of the private evidence; its canonical text is what the envelope hashes."""
+
+    admission: AdmissionEvidenceRecord | None
+    schema_version: str
+    detector_version: str
+    session_id: str
+    operation_id: str
+    operation_epoch: int
+    tool_call_id: str
+    tool_name: str
+    status: str
+    evidence_id: str
+    arguments: DiagnosticPayloadRecord
+    authority_arguments: DiagnosticPayloadRecord | None
+    result: DiagnosticPayloadRecord
+    wire_arguments: DiagnosticPayloadRecord
+
+
+class DiagnosticEvidenceEnvelope(TypedDict):
+    """The stored ``tool_calls`` envelope of one private evidence record."""
+
+    _kind: Literal["composer_diagnostic_evidence"]
+    session_id: str
+    operation_id: str
+    operation_epoch: int
+    tool_call_id: str
+    evidence_id: str
+    evidence: DiagnosticEvidenceRecord
+    evidence_sha256: str
+
+
 @dataclass(frozen=True, slots=True)
 class DiagnosticPayload:
     disposition: str
@@ -147,7 +189,7 @@ class DiagnosticPayload:
         elif self.disposition == "not_returned" and self.reasons:
             raise AuditIntegrityError("Unreturned private evidence has filtering reasons")
 
-    def to_dict(self) -> dict[str, JsonValue]:
+    def to_dict(self) -> DiagnosticPayloadRecord:
         return {
             "disposition": self.disposition,
             "encoding": self.encoding,
@@ -234,9 +276,9 @@ class ComposerDiagnosticEvidence:
             if not attests:
                 raise AuditIntegrityError("Private evidence cannot attest to an admitted operation")
 
-    def to_dict(self) -> dict[str, JsonValue]:
+    def to_dict(self) -> DiagnosticEvidenceRecord:
         return {
-            "admission": cast("dict[str, JsonValue]", self.admission.to_dict()) if self.admission is not None else None,
+            "admission": self.admission.to_dict() if self.admission is not None else None,
             "schema_version": self.schema_version,
             "detector_version": self.detector_version,
             "session_id": self.session_id,
@@ -252,7 +294,7 @@ class ComposerDiagnosticEvidence:
             "wire_arguments": self.wire_arguments.to_dict(),
         }
 
-    def to_envelope(self) -> dict[str, JsonValue]:
+    def to_envelope(self) -> DiagnosticEvidenceEnvelope:
         evidence = self.to_dict()
         return {
             "_kind": DIAGNOSTIC_EVIDENCE_KIND,
