@@ -50,6 +50,10 @@ or an image.
   sorted order.** A shared review and a copy imported from it now keep the
   declared order. A copy that was imported before has them sorted by name.
   Import it again from a new link, or put its branches and sources in order.
+- **If a Composer MCP session file of an earlier release loads, check its
+  order.** It has its sources, branches and routes sorted by name and is read in
+  the order it has. Put them in order after loading it. The same can hold for a
+  long pipeline that the model read in parts and then submitted again.
 - **Start `elspeth` from the folder that holds your `.env`, or name the file
   with `--env-file`.** The command line loads the `.env` of the folder it is
   started in and searches no other folder. If your `.env` is in a folder
@@ -825,6 +829,8 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
   could be read in another order, without a message. The command line was not affected. See the upgrade notes.
 - A shared review shows sources and branches in the order in which the pipeline declares them, and an imported copy keeps
   that order. Both had the order of the names, so the copy could compute other values than the original.
+- A Composer MCP session file and a long pipeline that the model reads in parts keep the order of sources, branches and
+  routes. Both had the order of the names, so the loaded or resubmitted pipeline could compute other values.
 - The check of a gate over a CSV file reads the file as its source does, for example with another delimiter.
   It refuses only a gate that is certain to fail the run.
 - A text file that contains a link runs without a step that fetches the page. The check of the source refused such a pipeline.

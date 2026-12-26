@@ -34,8 +34,10 @@ from tests.helpers.tree_gate import iter_gate_sources
 _ROOT = Path(__file__).resolve().parents[3] / "src" / "elspeth"
 _YAML_WRITERS = frozenset({"dump", "dump_all", "safe_dump", "safe_dump_all", "serialize", "serialize_all", "emit"})
 _WAY_OF_A_PIPELINE = (
+    "composer_mcp/session.py",
     "config_loading.py",
     "core/config.py",
+    "web/composer/tools/state_inspection.py",
     "web/composer/yaml_generator.py",
     "web/coordination/repository.py",
     "web/execution/",
@@ -48,6 +50,7 @@ _STORED_TEXTS = frozenset({"envelope_json", "snapshot_bytes"})
 
 #: Sorted JSON on that way, and why its order cannot reach a pipeline.
 _SORTED_JSON = {
+    ("composer_mcp/session.py", "_read_session_snapshot"): "a check, whose text is thrown away",
     ("web/execution/envelope.py", "_digest_json"): "hashed",
     ("web/execution/preflight.py", "runtime_preflight_settings_hash"): "hashed",
     ("web/execution/diagnostics.py", "_summarize_error_payload_for_llm"): "measured",
