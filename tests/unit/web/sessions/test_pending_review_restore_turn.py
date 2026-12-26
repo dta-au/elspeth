@@ -41,20 +41,22 @@ async def test_provider_restore_checks_preexisting_pending_review(tmp_path, monk
         session.id, CompositionStateData(nodes=[_llm_node()], metadata_={"name": "Review", "description": ""}), provenance="session_seed"
     )
     with fenced_operation_context(engine, session.id) as context:
-        pending = await service.create_pending_interpretation_event(
-            session_id=session.id,
-            composition_state_id=current.id,
-            affected_node_id="llm_transform_1",
-            tool_call_id="review-1",
-            user_term="cool",
-            kind=InterpretationKind.VAGUE_TERM,
-            llm_draft="concise",
-            model_identifier="synthetic/model",
-            model_version="synthetic-v1",
-            provider="synthetic",
-            composer_skill_hash="a" * 64,
-            session_operation_context=context,
-        )
+        pending = (
+            await service.create_pending_interpretation_event(
+                session_id=session.id,
+                composition_state_id=current.id,
+                affected_node_id="llm_transform_1",
+                tool_call_id="review-1",
+                user_term="cool",
+                kind=InterpretationKind.VAGUE_TERM,
+                llm_draft="concise",
+                model_identifier="synthetic/model",
+                model_version="synthetic-v1",
+                provider="synthetic",
+                composer_skill_hash="a" * 64,
+                session_operation_context=context,
+            )
+        ).event
     assert pending.choice is InterpretationChoice.PENDING
     if corrupt:
         with engine.begin() as conn:

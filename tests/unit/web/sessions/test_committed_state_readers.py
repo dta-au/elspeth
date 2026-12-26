@@ -98,19 +98,21 @@ async def test_source_contract_resolution_refuses_unreadable_anchor(test_client:
     graph = _uploaded_source_contract_state(str(path), required_fields=["colour"])
     data = CompositionStateData(sources=graph["sources"], nodes=graph["nodes"], metadata_=graph["metadata"], is_valid=False)
     anchor = await service.save_composition_state(session_id, data, provenance="tool_call")
-    event = await service.create_pending_interpretation_event(
-        session_id=session_id,
-        composition_state_id=anchor.id,
-        affected_node_id="source",
-        tool_call_id="call_data_contract",
-        user_term=SOURCE_DATA_CONTRACT_USER_TERM,
-        kind=InterpretationKind.SOURCE_DATA_CONTRACT,
-        llm_draft=build_source_data_contract_draft(["colour"], ("colour", "size")),
-        model_identifier="anthropic/test-model",
-        model_version="1",
-        provider="anthropic",
-        composer_skill_hash="0" * 64,
-    )
+    event = (
+        await service.create_pending_interpretation_event(
+            session_id=session_id,
+            composition_state_id=anchor.id,
+            affected_node_id="source",
+            tool_call_id="call_data_contract",
+            user_term=SOURCE_DATA_CONTRACT_USER_TERM,
+            kind=InterpretationKind.SOURCE_DATA_CONTRACT,
+            llm_draft=build_source_data_contract_draft(["colour"], ("colour", "size")),
+            model_identifier="anthropic/test-model",
+            model_version="1",
+            provider="anthropic",
+            composer_skill_hash="0" * 64,
+        )
+    ).event
     head = await service.save_composition_state(session_id, data, provenance="tool_call")
     assert head.id != anchor.id
     _damage_metadata(engine, str(anchor.id))

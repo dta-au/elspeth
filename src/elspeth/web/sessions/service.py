@@ -384,6 +384,7 @@ from elspeth.web.sessions.protocol import (
     CompositionValidationError,
     DamagedRunRecordError,
     DamagedRunRow,
+    ExpectedStateHead,
     GlobalRunRecoveryAuthority,
     InterpretationEventAlreadyResolvedError,
     InterpretationEventNotFoundError,
@@ -401,6 +402,7 @@ from elspeth.web.sessions.protocol import (
     OperationReceiptOutcome,
     OperationReceiptResult,
     OperationReceiptSettlementConflictError,
+    PendingInterpretationCreationResult,
     PipelineDispatchRecovery,
     PipelineProposalRejectionReason,
     PipelineProposalSettlementResult,
@@ -5265,7 +5267,7 @@ class SessionServiceImpl:
         session_operation_context: SessionOperationContext,
         created_at: datetime | None = None,
         surface_origin: InterpretationSurfaceOrigin = InterpretationSurfaceOrigin.COMPOSER_LLM,
-    ) -> InterpretationEventRecord:
+    ) -> PendingInterpretationCreationResult:
         """Insert one checked pending event in its own locked transaction."""
 
         result = await self._prepare_or_create_pending_interpretation_event(
@@ -5284,7 +5286,7 @@ class SessionServiceImpl:
             created_at=created_at,
             surface_origin=surface_origin,
         )
-        return cast(InterpretationEventRecord, result)
+        return cast(PendingInterpretationCreationResult, result)
 
     async def _prepare_or_create_pending_interpretation_event(
         self,
@@ -5308,7 +5310,7 @@ class SessionServiceImpl:
         proposed_state: CompositionStateData | None = None,
         preparation_work: RequiredWorkBinding | None = None,
         _publication: _PendingInterpretationPublication | None = None,
-    ) -> InterpretationEventRecord | _PreparedPendingInterpretation:
+    ) -> PendingInterpretationCreationResult | _PreparedPendingInterpretation:
         """Insert a PENDING interpretation event.
 
         Called from the compose-loop tool handler for
@@ -5430,7 +5432,7 @@ class SessionServiceImpl:
         if _prepare_only:
             return prepared
         return cast(
-            InterpretationEventRecord,
+            PendingInterpretationCreationResult,
             await self._run_sync(
                 self._session_operation_authority.mutate,
                 session_operation_context,
@@ -6901,11 +6903,12 @@ class SessionServiceImpl:
         provenance: CompositionStateProvenance,
         session_operation_context: SessionOperationContext,
         required_work: RequiredWorkTicket | None = None,
+        expected_head: ExpectedStateHead | None = None,
     ) -> CompositionStateRecord:
         """Save a new immutable composition state snapshot.
 
         The session-operation authority owns the locked transaction, exact
-        COMPOSE fence validation, version allocation, and insert.
+        COMPOSE fence validation, the head check, version allocation, and insert.
 
         Version is max(existing versions for session) + 1, starting at 1.
 
@@ -6941,6 +6944,7 @@ class SessionServiceImpl:
                 provenance=provenance,
                 created_at=now,
                 derived_from_state_id=None,
+                expected_head=expected_head,
             )
         if required_work is not None:
             return await run_required_sql_in_worker(

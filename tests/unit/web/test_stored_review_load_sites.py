@@ -553,6 +553,10 @@ _LOAD_SITES: dict[str, tuple[frozenset[str], Disposition]] = {
         frozenset({"_state_from_record"}),
         Behind((_TURN,), "hydrates the head the turn admission has already read and checked"),
     ),
+    "web/composer/held_draft.py:HeldDraft.after": (
+        frozenset({"state_from_committed_record"}),
+        Behind((_TURN,), "compares the head the turn holds with the decision just written on it"),
+    ),
     "web/sessions/converters.py:pipeline_dict_from_record": (
         frozenset({"state_from_committed_record"}),
         Producer("record-to-runtime-dict helper; its caller is the site"),

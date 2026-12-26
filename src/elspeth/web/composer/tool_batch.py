@@ -197,6 +197,7 @@ from elspeth.web.sessions.proposal_blob_refs import (
     MalformedProposalBlobReferenceError,
     ProposalResourceUnavailableError,
 )
+from elspeth.web.sessions.protocol import StaleComposeStateError
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -3122,8 +3123,9 @@ async def run_tool_batch(
                 # handler below: interpreter/Tier-1 invariant states must
                 # unwind, never be laundered into a recoverable envelope.
                 raise
-            except (AuditIntegrityError, EarlierReleaseStoredDataError):
-                # Stored-data failures keep their own session-level response.
+            except (AuditIntegrityError, EarlierReleaseStoredDataError, StaleComposeStateError):
+                # Stored-data failures and a head another writer changed keep
+                # their own session-level response.
                 raise
             except Exception as tool_exc:
                 # elspeth-9c01c943a5: the session-aware dispatch converts
@@ -3161,6 +3163,10 @@ async def run_tool_batch(
                 error_message=session_aware_outcome.error_message,
                 post_version=session_aware_outcome.post_version,
             )
+            if session_aware_outcome.state_id is not None:
+                current_state_id = session_aware_outcome.state_id
+                if ctx.turn_evidence is not None:
+                    ctx.turn_evidence.follow_decision(current_state_id)
             if session_aware_outcome.is_discovery:
                 turn_has_discovery = True
             else:
@@ -3345,6 +3351,7 @@ async def run_tool_batch(
             _effect_tool_call_id: str = tool_call.id,
             _arguments: dict[str, Any] = arguments,
             _state: CompositionState = state,
+            _current_state_id: str | None = current_state_id,
             _last_validation: ValidationSummary | None = last_validation,
             _runtime_preflight_callback: RuntimePreflight | None = runtime_preflight_callback,
             _structural_preflight_callback: RuntimePreflight | None = structural_preflight_callback,
@@ -3435,7 +3442,7 @@ async def run_tool_batch(
                 data_dir=ctx.custody.data_dir,
                 session_engine=ctx.custody.session_engine,
                 session_id=session_id,
-                current_state_id=current_state_id,
+                current_state_id=_current_state_id,
                 session_operation_context=ctx.session_operation_context,
                 session_operation_authority=ctx.session_operation_authority,
                 secret_service=ctx.custody.secret_service,
@@ -3906,6 +3913,7 @@ async def run_tool_batch(
         assistant_tool_calls=assistant_tool_calls,
         mutation_success_observed=mutation_success_observed,
         pre_state_id=pre_state_id,
+        current_state_id=current_state_id,
     )
     return dispatch, advisor_calls_used
 

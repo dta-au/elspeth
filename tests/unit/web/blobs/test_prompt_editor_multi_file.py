@@ -146,7 +146,7 @@ def _two_file_node(
                 composer_skill_hash="a" * 64,
                 session_operation_context=operation,
             )
-        )
+        ).event
         asyncio.run(
             service.resolve_interpretation_event(
                 session_id=UUID(session_id),

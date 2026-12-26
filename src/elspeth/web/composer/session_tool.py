@@ -22,6 +22,7 @@ from elspeth.web.composer.anti_anchor import AntiAnchorTracker
 from elspeth.web.composer.audit import BufferingRecorder, DispatchAudit, finish_arg_error, finish_success
 from elspeth.web.composer.discovery_cache import serialize_tool_result as _serialize_tool_result
 from elspeth.web.composer.discovery_cache import tool_result_content_parts
+from elspeth.web.composer.held_draft import HeldDraft
 from elspeth.web.composer.prompt_guard_rendering import json_content_parts
 from elspeth.web.composer.protocol import ToolArgumentError
 from elspeth.web.composer.state import CompositionState
@@ -39,7 +40,7 @@ from elspeth.web.composer.tools.declarations import EffectDomain
 from elspeth.web.execution.schemas import ValidationResult
 
 if TYPE_CHECKING:
-    from elspeth.web.sessions.protocol import SessionServiceProtocol
+    from elspeth.web.sessions.protocol import PendingInterpretationCreationResult, SessionServiceProtocol
     from elspeth.web.sessions.telemetry import _SessionsTelemetry
 
 # A review requested while the runtime preflight still has errors is refused.
@@ -95,6 +96,9 @@ class _SessionAwareDispatchOutcome:
       discovery or composition budget. Session-aware tools that mutate
       composition state report ``False`` so they count as composition
       turns regardless of the success/failure shape.
+    - ``state_id``: the session head the call wrote, when the session asks for
+      no reviews and the review was therefore decided at once. ``result``
+      then carries the decided draft.
     - ``error_class`` / ``error_category`` / ``error_message`` /
       ``post_version``: the P4 audit outcome metadata required to preserve
       the assistant tool-call row.
@@ -106,6 +110,8 @@ class _SessionAwareDispatchOutcome:
     error_category: ToolArgumentErrorCategory | None = None
     error_message: str | None = None
     post_version: int = 0
+    # The session head after the call, where the call itself moved it.
+    state_id: str | None = None
 
 
 class SessionToolOwner:
@@ -267,6 +273,11 @@ class SessionToolOwner:
             composer_model_version=composer_model_version,
             session_operation_context=session_operation_context,
         )
+        held = HeldDraft(state, current_state_id)
+
+        def _follow(written: PendingInterpretationCreationResult) -> None:
+            nonlocal held
+            held = held.after(written)
 
         try:
             # Hold the arguments to the tool's closed-root flat schema S before
@@ -293,7 +304,7 @@ class SessionToolOwner:
                     },
                 )
             else:
-                result = await handler(**kwargs, admission=audit.admission)
+                result = await handler(**kwargs, admission=audit.admission, on_written=_follow)
         except ToolArgumentError as exc:
             # Two sub-paths: rate-cap (write F-6 row + emit F-15 telemetry
             # BEFORE raising the LLM-facing ARG_ERROR) vs. generic
@@ -376,6 +387,8 @@ class SessionToolOwner:
                 post_version=state.version,
             )
 
+        if held.state_id != current_state_id:
+            result = replace(result, updated_state=held.state, validation=held.state.validate())
         result = normalize_tool_result_validation(result, policy_catalog)
 
         # Prepare the reply before recording the completed operation. The
@@ -412,6 +425,7 @@ class SessionToolOwner:
             error_class=None,
             error_message=None,
             post_version=result.updated_state.version,
+            state_id=held.state_id if held.state_id != current_state_id else None,
         )
 
     def _build_session_aware_kwargs(

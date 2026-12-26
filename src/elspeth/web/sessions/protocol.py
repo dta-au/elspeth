@@ -914,8 +914,20 @@ class PendingInterpretationPolicy(StrEnum):
 
 @dataclass(frozen=True, slots=True)
 class PendingInterpretationCreationResult:
+    """What one request for a review wrote.
+
+    In a session that asks for no reviews the review is decided at once.
+    ``produced_state`` is then the new session head and ``decided_on`` the head
+    the decision was made on; a caller that holds a draft goes on from them.
+    """
+
     event: InterpretationEventRecord
     produced_state: CompositionStateRecord | None
+    decided_on: CompositionStateRecord | None = None
+
+    def __post_init__(self) -> None:
+        if (self.produced_state is None) != (self.decided_on is None):
+            raise AuditIntegrityError("A produced composition state and the state it was decided on come together")
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -1133,6 +1145,14 @@ class CompositionStateData:
 
 @final
 @dataclass(frozen=True, slots=True)
+class ExpectedStateHead:
+    """The session head a writer stands on; ``None`` is a session without a state."""
+
+    state_id: UUID | None
+
+
+@final
+@dataclass(frozen=True, slots=True)
 class SessionCompositionStateCreation:
     """One ordinary COMPOSE checkpoint with repository-owned versioning."""
 
@@ -1141,6 +1161,7 @@ class SessionCompositionStateCreation:
     provenance: CompositionStateProvenance
     created_at: datetime
     derived_from_state_id: UUID | None = None
+    expected_head: ExpectedStateHead | None = None
 
     def __post_init__(self) -> None:
         if type(self.id) is not UUID:
@@ -2214,7 +2235,7 @@ class SessionOperationInterpretationMutations(Protocol):
         self,
         command: SessionPendingInterpretationCommand,
         validator: SessionPendingInterpretationValidator,
-    ) -> InterpretationEventRecord: ...
+    ) -> PendingInterpretationCreationResult: ...
 
     # Settlement creates fresh candidate-bound evidence and returns any opt-out-produced state.
     def create_pipeline_candidate_pending(
@@ -3108,8 +3129,12 @@ class SessionServiceProtocol(Protocol):
         session_operation_context: SessionOperationContext,
         created_at: datetime | None = None,
         surface_origin: InterpretationSurfaceOrigin = InterpretationSurfaceOrigin.COMPOSER_LLM,
-    ) -> InterpretationEventRecord:
-        """Insert a PENDING interpretation event.
+    ) -> PendingInterpretationCreationResult:
+        """Insert a PENDING interpretation event, or decide it where the session asks for no reviews.
+
+        A decision writes a new session head. It is returned with the event,
+        so a caller that holds a draft goes on from the head it caused and
+        never has to read the newest one.
 
         ``surface_origin`` defaults to the composer LLM because that default
         cannot mis-state provenance: the writer rejects ``composer_llm``
@@ -3488,8 +3513,12 @@ class SessionServiceProtocol(Protocol):
         provenance: CompositionStateProvenance,
         session_operation_context: SessionOperationContext,
         required_work: RequiredWorkTicket | None = None,
+        expected_head: ExpectedStateHead | None = None,
     ) -> CompositionStateRecord:
         """Save a new immutable composition state snapshot.
+
+        With ``expected_head`` the snapshot is saved only on that session head;
+        any other head raises :class:`StaleComposeStateError` and stays.
 
         Callers supply admitted current-format graph sections, normally
         serialized by ``CompositionState.to_dict()``. Storage owns version

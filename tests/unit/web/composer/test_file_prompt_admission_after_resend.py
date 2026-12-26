@@ -203,20 +203,22 @@ async def _open_card(service: SessionServiceImpl, env: dict[str, Any], state: Co
     assert current is not None
     row = _row(saved, kind.value)
     assert row["status"] == "pending", row
-    return await service.create_pending_interpretation_event(
-        session_id=session_id,
-        composition_state_id=current.id,
-        affected_node_id="classify",
-        tool_call_id="file-prompt-admission-test",
-        user_term=row["user_term"],
-        kind=kind,
-        llm_draft=row["draft"],
-        model_identifier="test-model",
-        model_version="1",
-        provider="test-provider",
-        composer_skill_hash="a" * 64,
-        session_operation_context=env["operation"],
-    )
+    return (
+        await service.create_pending_interpretation_event(
+            session_id=session_id,
+            composition_state_id=current.id,
+            affected_node_id="classify",
+            tool_call_id="file-prompt-admission-test",
+            user_term=row["user_term"],
+            kind=kind,
+            llm_draft=row["draft"],
+            model_identifier="test-model",
+            model_version="1",
+            provider="test-provider",
+            composer_skill_hash="a" * 64,
+            session_operation_context=env["operation"],
+        )
+    ).event
 
 
 async def _bound_file_prompt(service: SessionServiceImpl, env: dict[str, Any], tmp_path: Path) -> tuple[CompositionState, str]:

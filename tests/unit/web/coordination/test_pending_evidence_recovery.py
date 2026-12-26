@@ -35,20 +35,22 @@ async def _pending_review(store, running):
         provenance="tool_call",
         session_operation_context=context,
     )
-    event = await service.create_pending_interpretation_event(
-        session_id=sid,
-        composition_state_id=head.id,
-        affected_node_id="llm_transform_1",
-        tool_call_id="review-1",
-        user_term="cool",
-        kind=InterpretationKind.VAGUE_TERM,
-        llm_draft="concise",
-        model_identifier="synthetic/model",
-        model_version="synthetic-v1",
-        provider="synthetic",
-        composer_skill_hash="a" * 64,
-        session_operation_context=context,
-    )
+    event = (
+        await service.create_pending_interpretation_event(
+            session_id=sid,
+            composition_state_id=head.id,
+            affected_node_id="llm_transform_1",
+            tool_call_id="review-1",
+            user_term="cool",
+            kind=InterpretationKind.VAGUE_TERM,
+            llm_draft="concise",
+            model_identifier="synthetic/model",
+            model_version="synthetic-v1",
+            provider="synthetic",
+            composer_skill_hash="a" * 64,
+            session_operation_context=context,
+        )
+    ).event
     assert event.choice is InterpretationChoice.PENDING
     assert event.arguments_hash is None and event.hash_domain_version is None
     assert [row.id for row in await service.list_interpretation_events(sid, status="pending")] == [event.id]

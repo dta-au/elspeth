@@ -476,7 +476,7 @@ def _live_prompt_setup(
                     composer_skill_hash="a" * 64,
                     session_operation_context=operation,
                 )
-            )
+            ).event
             events[node["id"]] = event.id
             model_event = asyncio.run(
                 service.create_pending_interpretation_event(
@@ -493,7 +493,7 @@ def _live_prompt_setup(
                     composer_skill_hash="a" * 64,
                     session_operation_context=operation,
                 )
-            )
+            ).event
             asyncio.run(
                 service.resolve_interpretation_event(
                     session_id=UUID(session_id),
@@ -700,7 +700,7 @@ def test_save_admits_then_agent_edit_requires_review(tmp_path: Path) -> None:
                 composer_skill_hash="a" * 64,
                 session_operation_context=operation,
             )
-        )
+        ).event
     with blob_service._engine.connect() as conn:
         pending = conn.execute(
             select(interpretation_events_table.c.choice).where(interpretation_events_table.c.id == str(new_event.id))
@@ -1037,7 +1037,7 @@ def test_same_id_replacement_refuses_until_new_card_approval(tmp_path: Path) -> 
                 composer_skill_hash="a" * 64,
                 session_operation_context=operation,
             )
-        )
+        ).event
     with pytest.raises(PromptFileReviewStale):
         _admit(service, blob_service, session_id)
     _approve_card(service, blob_service, session_id, event.id)
@@ -1286,7 +1286,7 @@ def _query_fallback_setup(tmp_path: Path, queries_form: str) -> tuple[Any, Any, 
                 composer_skill_hash="a" * 64,
                 session_operation_context=operation,
             )
-        )
+        ).event
         asyncio.run(
             service.resolve_interpretation_event(
                 session_id=UUID(session_id),
@@ -1324,7 +1324,7 @@ def _raise_prompt_card(service: Any, blob_service: Any, session_id: str, *, tool
                 composer_skill_hash="a" * 64,
                 session_operation_context=operation,
             )
-        )
+        ).event
     return event.id
 
 
@@ -1558,7 +1558,7 @@ def _vague_beside_file_setup(tmp_path: Path, *, file_backed: bool = True) -> tup
                     composer_skill_hash="a" * 64,
                     session_operation_context=operation,
                 )
-            ).id
+            ).event.id
         asyncio.run(
             service.resolve_interpretation_event(
                 session_id=UUID(session_id),

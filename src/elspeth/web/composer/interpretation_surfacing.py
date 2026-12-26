@@ -20,6 +20,7 @@ from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.session_operation import SessionOperationContext, SessionOperationKind
 from elspeth.contracts.trust_boundary import observation_boundary
+from elspeth.web.composer.held_draft import HeldDraft
 from elspeth.web.composer.invariants import InvariantError
 from elspeth.web.composer.source_demand import (
     build_source_data_contract_draft,
@@ -237,7 +238,7 @@ async def _auto_surface_prompt_template_reviews_for_state(
     session_operation_context: SessionOperationContext,
     already_surfaced: frozenset[tuple[str, str, InterpretationKind]] = frozenset(),
     repair_mode: bool = False,
-) -> None:
+) -> HeldDraft:
     """Canonical ``llm_prompt_template`` surfacing pass (see the instance method).
 
     Module-level so persistence-layer callers that hold a sessions service but
@@ -247,6 +248,7 @@ async def _auto_surface_prompt_template_reviews_for_state(
 
     from elspeth.web.sessions.protocol import InterpretationResolveError, PromptFileTooLargeError
 
+    held = HeldDraft(state, current_state_id)
     for site in interpretation_sites(state):
         if site.kind is not InterpretationKind.LLM_PROMPT_TEMPLATE:
             continue
@@ -261,7 +263,7 @@ async def _auto_surface_prompt_template_reviews_for_state(
         # unrelated state versions while allowing same-text skeleton changes to
         # supersede stale cards.
         try:
-            await sessions_service.create_pending_interpretation_event(
+            written = await sessions_service.create_pending_interpretation_event(
                 session_id=UUID(session_id),
                 composition_state_id=UUID(current_state_id),
                 affected_node_id=affected_node_id,
@@ -301,6 +303,8 @@ async def _auto_surface_prompt_template_reviews_for_state(
                 exc=exc,
             )
             continue
+        held = held.after(written)
+    return held
 
 
 def _backend_surface_args_for_site(
@@ -516,7 +520,45 @@ async def surface_pending_interpretation_reviews_for_state(
     session_operation_context: SessionOperationContext,
     only_missing_evidence: bool = False,
 ) -> None:
+    """Surface the pending reviews of one persisted state for a caller that holds no draft.
+
+    See :func:`surface_reviews_on_held_draft`, which a running turn uses.
+    """
+
+    if session_id is None or current_state_id is None:
+        return
+    await surface_reviews_on_held_draft(
+        HeldDraft(state, current_state_id),
+        sessions_service=sessions_service,
+        session_id=session_id,
+        surface_origin=surface_origin,
+        model_identifier=model_identifier,
+        model_version=model_version,
+        provider=provider,
+        composer_skill_hash=composer_skill_hash,
+        session_operation_context=session_operation_context,
+        only_missing_evidence=only_missing_evidence,
+    )
+
+
+async def surface_reviews_on_held_draft(
+    held: HeldDraft,
+    *,
+    sessions_service: SessionServiceProtocol,
+    session_id: str,
+    surface_origin: InterpretationSurfaceOrigin,
+    model_identifier: str | None,
+    model_version: str | None,
+    provider: str | None,
+    composer_skill_hash: str | None,
+    session_operation_context: SessionOperationContext,
+    only_missing_evidence: bool = False,
+) -> HeldDraft:
     """Kind-general pending-review surfacer over one persisted state (B1).
+
+    Returns the draft to go on from. It is ``held`` itself unless the session
+    asks for no reviews: a review is then decided at once, and the draft
+    carries that decision.
 
     ``only_missing_evidence`` repairs a surfacing DEBT rather than surfacing
     afresh: every site already carrying evidence on this state — in any
@@ -535,8 +577,8 @@ async def surface_pending_interpretation_reviews_for_state(
     execution fails closed with ``UnresolvedInterpretationPlaceholderError``.
     """
 
-    if session_id is None or current_state_id is None:
-        return
+    state = held.state
+    current_state_id = held.state_id
     already_surfaced: frozenset[tuple[str, str, InterpretationKind]] = frozenset()
     if only_missing_evidence:
         already_surfaced = await _surfaced_evidence_keys(
@@ -545,7 +587,7 @@ async def surface_pending_interpretation_reviews_for_state(
             current_state_id=current_state_id,
         )
     if not _has_unsurfaced_site(state, already_surfaced):
-        return
+        return held
     # Surfacing is a write: the interpretation writer admits only COMPOSE or
     # PROPOSAL authority. A caller holding a shareable BLOB_READ admission
     # (the validate route's repair pass) escalates to its own COMPOSE lease
@@ -560,7 +602,7 @@ async def surface_pending_interpretation_reviews_for_state(
             lease_seconds=sessions_service.session_operation_lease_seconds,
         )
         try:
-            await _surface_pending_interpretation_reviews_under_writer(
+            return await _surface_pending_interpretation_reviews_under_writer(
                 state,
                 sessions_service=sessions_service,
                 session_id=session_id,
@@ -576,8 +618,7 @@ async def surface_pending_interpretation_reviews_for_state(
             )
         finally:
             await write_lease.close()
-        return
-    await _surface_pending_interpretation_reviews_under_writer(
+    return await _surface_pending_interpretation_reviews_under_writer(
         state,
         sessions_service=sessions_service,
         session_id=session_id,
@@ -644,13 +685,13 @@ async def _surface_pending_interpretation_reviews_under_writer(
     already_surfaced: frozenset[tuple[str, str, InterpretationKind]],
     only_missing_evidence: bool,
     session_operation_context: SessionOperationContext,
-) -> None:
+) -> HeldDraft:
     """Both surfacing arms under one writer's authority."""
     from elspeth.web.sessions.protocol import InterpretationResolveError
 
     # llm_prompt_template is already handled by the existing surfacer,
     # which carries the exact draft-aware dedup the writer boundary needs.
-    await _auto_surface_prompt_template_reviews_for_state(
+    held = await _auto_surface_prompt_template_reviews_for_state(
         state,
         sessions_service=sessions_service,
         session_id=session_id,
@@ -688,7 +729,7 @@ async def _surface_pending_interpretation_reviews_under_writer(
         # logged once (see _log_surface_skipped): a silent skip left review
         # debt with no card and no trace of why.
         try:
-            await sessions_service.create_pending_interpretation_event(
+            written = await sessions_service.create_pending_interpretation_event(
                 session_id=UUID(session_id),
                 composition_state_id=UUID(current_state_id),
                 affected_node_id=affected_node_id,
@@ -713,6 +754,8 @@ async def _surface_pending_interpretation_reviews_under_writer(
                 exc=exc,
             )
             continue
+        held = held.after(written)
+    return held
 
 
 class InterpretationSurfacing:
@@ -911,6 +954,39 @@ class InterpretationSurfacing:
             provider=self._provider,
             composer_skill_hash=self._composer_skill_hash,
             skip_unsurfaceable=True,
+        )
+
+    async def settle_automatic_decisions(
+        self,
+        held: HeldDraft,
+        *,
+        session_id: str,
+        session_operation_context: SessionOperationContext,
+    ) -> HeldDraft:
+        """Decide what is open in a session that asks for no reviews.
+
+        A running turn calls this before anything judges its draft, so that
+        preflight, the advisor and the reply all read the decided draft. It
+        writes nothing where reviews are on: a card belongs to the draft the
+        turn ends with (:meth:`surface_pending_interpretation_reviews`).
+        """
+        if not interpretation_sites(held.state):
+            return held
+        sessions_service = self._sessions_service_required()
+        preferences = await sessions_service.get_composer_preferences(UUID(session_id))
+        if not preferences.interpretation_review_disabled:
+            return held
+        refuse_unregistered_stored_decision_reviews(held.state)
+        return await surface_reviews_on_held_draft(
+            held,
+            sessions_service=sessions_service,
+            session_id=session_id,
+            surface_origin=InterpretationSurfaceOrigin.COMPOSER_LLM,
+            model_identifier=self._model_identifier,
+            model_version=self._model_identifier,
+            provider=self._provider,
+            composer_skill_hash=self._composer_skill_hash,
+            session_operation_context=session_operation_context,
         )
 
     async def surface_pending_interpretation_reviews(

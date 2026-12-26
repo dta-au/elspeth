@@ -109,7 +109,7 @@ def _create(service: Any, engine: Any, session_id: str, state_id: UUID, *, kind:
                 composer_skill_hash="a" * 64,
                 session_operation_context=operation,
             )
-        )
+        ).event
 
 
 def _current(service: Any, session_id: str) -> Any:

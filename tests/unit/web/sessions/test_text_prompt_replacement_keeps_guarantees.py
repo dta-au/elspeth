@@ -115,20 +115,22 @@ async def _approve(service: SessionServiceImpl, env: dict[str, Any], state: Comp
     )
     row = _row(state, kind.value)
     assert row["status"] == "pending", row
-    event = await service.create_pending_interpretation_event(
-        session_id=session_id,
-        composition_state_id=saved.id,
-        affected_node_id="classify",
-        tool_call_id="text-prompt-replacement-test",
-        user_term=row["user_term"],
-        kind=kind,
-        llm_draft=row["draft"],
-        model_identifier="test-model",
-        model_version="1",
-        provider="test-provider",
-        composer_skill_hash="a" * 64,
-        session_operation_context=env["operation"],
-    )
+    event = (
+        await service.create_pending_interpretation_event(
+            session_id=session_id,
+            composition_state_id=saved.id,
+            affected_node_id="classify",
+            tool_call_id="text-prompt-replacement-test",
+            user_term=row["user_term"],
+            kind=kind,
+            llm_draft=row["draft"],
+            model_identifier="test-model",
+            model_version="1",
+            provider="test-provider",
+            composer_skill_hash="a" * 64,
+            session_operation_context=env["operation"],
+        )
+    ).event
     resolved, returned = await service.resolve_interpretation_event(
         session_id=session_id,
         event_id=event.id,

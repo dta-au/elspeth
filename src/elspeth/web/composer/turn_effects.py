@@ -988,6 +988,10 @@ class TurnEvidence:
             batches=(*self.effects.batches, batch),
         )
 
+    def follow_decision(self, state_id: str) -> None:
+        """Follow a review the server decided in this turn: it moved the session head."""
+        self.effects = replace(self.effects, latest_committed_state_id=state_id)
+
     def render_saved_scope(self) -> str:
         """Describe owned checkpoint evidence, not subsequent route settlement.
 

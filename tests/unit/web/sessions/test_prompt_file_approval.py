@@ -168,20 +168,22 @@ async def _pending_file_review(
     )
     draft = prompt_review_draft_from_options(node["options"])
     assert draft is not None
-    event = await service.create_pending_interpretation_event(
-        session_id=session_id,
-        composition_state_id=saved.id,
-        affected_node_id="classify",
-        tool_call_id="prompt-file-test",
-        user_term="llm_prompt_template:classify",
-        kind=InterpretationKind.LLM_PROMPT_TEMPLATE,
-        llm_draft=draft,
-        model_identifier="test-model",
-        model_version="1",
-        provider="test-provider",
-        composer_skill_hash="a" * 64,
-        session_operation_context=env["operation"],
-    )
+    event = (
+        await service.create_pending_interpretation_event(
+            session_id=session_id,
+            composition_state_id=saved.id,
+            affected_node_id="classify",
+            tool_call_id="prompt-file-test",
+            user_term="llm_prompt_template:classify",
+            kind=InterpretationKind.LLM_PROMPT_TEMPLATE,
+            llm_draft=draft,
+            model_identifier="test-model",
+            model_version="1",
+            provider="test-provider",
+            composer_skill_hash="a" * 64,
+            session_operation_context=env["operation"],
+        )
+    ).event
     return service, session_id, event.id, blob_id
 
 

@@ -250,20 +250,22 @@ async def test_denied_primary_preserves_real_resolved_review_graph_and_version(i
         provenance="tool_call",
         session_operation_context=context,
     )
-    pending = await sessions.create_pending_interpretation_event(
-        session_id=sid,
-        composition_state_id=saved.id,
-        affected_node_id="llm_transform_1",
-        tool_call_id="review-1",
-        user_term="cool",
-        kind=InterpretationKind.VAGUE_TERM,
-        llm_draft="Compare the neutral columns.",
-        model_identifier="anthropic/claude-opus-4-7",
-        model_version="2026-05-01",
-        provider="anthropic",
-        composer_skill_hash="a" * 64,
-        session_operation_context=context,
-    )
+    pending = (
+        await sessions.create_pending_interpretation_event(
+            session_id=sid,
+            composition_state_id=saved.id,
+            affected_node_id="llm_transform_1",
+            tool_call_id="review-1",
+            user_term="cool",
+            kind=InterpretationKind.VAGUE_TERM,
+            llm_draft="Compare the neutral columns.",
+            model_identifier="anthropic/claude-opus-4-7",
+            model_version="2026-05-01",
+            provider="anthropic",
+            composer_skill_hash="a" * 64,
+            session_operation_context=context,
+        )
+    ).event
     approved, head = await sessions.resolve_interpretation_event(
         session_id=sid,
         event_id=pending.id,

@@ -141,7 +141,7 @@ def test_retained_failure_transfers_refuse_changed_source(fault: str, monkeypatc
     assert fencing._reserve_retained_failure_transfer_receipts(units)[0] == []
     index = {unit.path: unit for unit in units}
     turn = fencing._reserve_node_at(index[TURN], "_run_composer_turn")
-    history = turn.body[36].body[6]
+    history = turn.body[37].body[6]
     reader = next(
         node for node in ast.walk(history) if isinstance(node, ast.Call) and ast.unparse(node.func) == "_read_retained_operation_context"
     )
@@ -153,9 +153,9 @@ def test_retained_failure_transfers_refuse_changed_source(fault: str, monkeypatc
     elif fault == "task_supplier":
         history.value.func.value = ast.Name(id="foreign_lease", ctx=ast.Load())
     elif fault == "join":
-        turn.body[36].body[8].value.value.args[0] = ast.Name(id="foreign_task", ctx=ast.Load())
+        turn.body[37].body[8].value.value.args[0] = ast.Name(id="foreign_task", ctx=ast.Load())
     elif fault == "cancellation":
-        turn.body[36].body[11].body[0] = ast.Pass()
+        turn.body[37].body[11].body[0] = ast.Pass()
     elif fault == "reader_forwarding":
         declaration = fencing._reserve_node_at(index[TURN], "_read_retained_operation_context")
         declaration.body.insert(1, ast.parse("foreign(authority)").body[0])
@@ -361,7 +361,7 @@ def test_retained_operation_context_cannot_be_replaced_at_dispatch(monkeypatch: 
     units = _source_units((TURN, compose.SERVICE, compose.PROPOSALS, compose.SETTLEMENT))
     assert compose.compose_proposal_local_transfers(units)[0] == []
     method = fencing._reserve_node_at(units[0], "_run_composer_turn")
-    calls = receiver.composer_dispatch_calls(method.body[36].body[21])
+    calls = receiver.composer_dispatch_calls(method.body[37].body[21])
     assert calls is not None
     ordinary = next(call for call in calls if call.func.attr == "compose")
     context = next(keyword for keyword in ordinary.keywords if keyword.arg == "retained_operation_context")
@@ -397,7 +397,7 @@ def test_composer_admission_structure_refuses_drift_even_with_rebound_grammar(
 @pytest.mark.parametrize("fault", ("authority", "binding", "join", "outcome", "error", "context", "move"))
 def test_history_receiver_prefix_refuses_changed_transfer_without_body_hash(fault: str) -> None:
     method = fencing._reserve_node_at(_source_units((TURN,))[0], "_run_composer_turn")
-    prefix = method.body[36].body[4:15] + method.body[36].body[16:21]
+    prefix = method.body[37].body[4:15] + method.body[37].body[16:21]
     assert receiver.receiver_transfer_prefix(prefix)
     if fault in {"authority", "binding"}:
         read = next(
@@ -557,7 +557,7 @@ def test_direct_composer_dispatch_requires_the_retained_authority(fault: str) ->
     assert compose.compose_proposal_local_transfers(units)[0] == []
     assert compose._source3_local_transfers(units)[0] == []
     method = fencing._reserve_node_at(units[0], "_run_composer_turn")
-    invoke = method.body[36].body[21]
+    invoke = method.body[37].body[21]
     calls = receiver.composer_dispatch_calls(invoke)
     assert calls == (invoke.body[1].value.value,)
     (call,) = calls
@@ -591,7 +591,7 @@ def test_composer_receiver_binds_live_await_and_refuses_retired_entry() -> None:
     failures, receipt = receiver.composer_receiver_local_contracts(units)
     assert failures == []
     turn = fencing._reserve_node_at(units[0], "_run_composer_turn")
-    statement = turn.body[36].body[21].body[1]
+    statement = turn.body[37].body[21].body[1]
     assert isinstance(statement, ast.Assign) and isinstance(statement.value, ast.Await)
     assert receipt["receiver_dominance_path"]["await_statement"] == (TURN, id(statement))
     assert receipt["compose_call"] == (TURN, id(statement.value.value))
@@ -605,7 +605,7 @@ def test_second_composer_dispatch_is_rejected_even_after_result_capture(method_n
     units = _source_units((TURN, compose.SERVICE, compose.PROPOSALS, compose.SETTLEMENT))
     assert compose.compose_proposal_local_transfers(units)[0] == []
     method = fencing._reserve_node_at(units[0], "_run_composer_turn")
-    invoke = method.body[36].body[21]
+    invoke = method.body[37].body[21]
     invoke.body.insert(3, ast.parse(f"await composer.{method_name}()").body[0])
     assert compose._source3_local_transfers(units)[0] == ["composer turn compose call universe changed"]
     assert compose.compose_proposal_local_transfers(units)[0] == ["composer complete executed method grammar changed " + TURN]
@@ -638,7 +638,7 @@ def test_second_composer_dispatch_is_rejected_even_after_result_capture(method_n
 def test_guarded_title_interval_refuses_drift_even_with_rebound_grammar(fault: str, monkeypatch: pytest.MonkeyPatch) -> None:
     units = _source_units((TURN, compose.SERVICE, compose.PROPOSALS, compose.SETTLEMENT))
     method = fencing._reserve_node_at(units[0], "_run_composer_turn")
-    invoke = method.body[36].body[21]
+    invoke = method.body[37].body[21]
     title = receiver.composer_title_prelude(invoke)
     assert title is not None
     assert receiver.composer_dispatch_calls(invoke) is not None
@@ -818,7 +818,7 @@ def test_captured_composer_receiver_interval_is_closed_after_history(fault: str 
     failures, receipt = fencing._reserve_captured_composer_receiver(units, (dto.path, id(read)), (TURN, id(dispatch)))
     if fault is None:
         assert failures == []
-        binding = turn.body[36].body[15]
+        binding = turn.body[37].body[15]
         assert ast.unparse(binding) == "composer = services.composer_service"
         assert receipt == ((TURN, id(binding)), (TURN, id(dispatch)))
     else:

@@ -813,6 +813,11 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
 
 ### Fixed
 
+- In a session where you chose "stop asking", a Composer message goes on from
+  the reviews the server decides during that message. The message ends with its
+  reply, and a proposal it makes can be accepted. If another tab saves the
+  pipeline while the message runs, the message ends in HTTP 409
+  (`stale_compose_state`) and the other tab's pipeline stays.
 - A run started from the Web keeps the order in which its pipeline declares sources and branches, also after another
   server took it over. It sorted them by name, so a union merge could keep the value of another branch, and the sources
   could be read in another order, without a message. The command line was not affected. See the upgrade notes.

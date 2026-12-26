@@ -315,32 +315,36 @@ async def _persist_state_with_unresolved_node(
     # confirms an llm transform node with a non-empty prompt_template and does no
     # staged-requirement-shape check. Resolving BOTH marks both requirements
     # resolved, clearing every site (PERMIT).
-    pt_event = await sessions_service.create_pending_interpretation_event(
-        session_id=session_id,
-        composition_state_id=record.id,
-        affected_node_id="rate_node",
-        tool_call_id=f"backend_auto_surface:{uuid4()}",
-        user_term="llm_prompt_template:rate_node",
-        kind=InterpretationKind.LLM_PROMPT_TEMPLATE,
-        llm_draft=PROMPT,
-        model_identifier=composer._model,
-        model_version=composer._model,
-        provider="anthropic",
-        composer_skill_hash=composer._composer_skill_hash,
-    )
-    mc_event = await sessions_service.create_pending_interpretation_event(
-        session_id=session_id,
-        composition_state_id=record.id,
-        affected_node_id="rate_node",
-        tool_call_id=f"backend_auto_surface:{uuid4()}",
-        user_term="llm_model_choice:rate_node",
-        kind=InterpretationKind.LLM_MODEL_CHOICE,
-        llm_draft=MODEL,
-        model_identifier=composer._model,
-        model_version=composer._model,
-        provider="anthropic",
-        composer_skill_hash=composer._composer_skill_hash,
-    )
+    pt_event = (
+        await sessions_service.create_pending_interpretation_event(
+            session_id=session_id,
+            composition_state_id=record.id,
+            affected_node_id="rate_node",
+            tool_call_id=f"backend_auto_surface:{uuid4()}",
+            user_term="llm_prompt_template:rate_node",
+            kind=InterpretationKind.LLM_PROMPT_TEMPLATE,
+            llm_draft=PROMPT,
+            model_identifier=composer._model,
+            model_version=composer._model,
+            provider="anthropic",
+            composer_skill_hash=composer._composer_skill_hash,
+        )
+    ).event
+    mc_event = (
+        await sessions_service.create_pending_interpretation_event(
+            session_id=session_id,
+            composition_state_id=record.id,
+            affected_node_id="rate_node",
+            tool_call_id=f"backend_auto_surface:{uuid4()}",
+            user_term="llm_model_choice:rate_node",
+            kind=InterpretationKind.LLM_MODEL_CHOICE,
+            llm_draft=MODEL,
+            model_identifier=composer._model,
+            model_version=composer._model,
+            provider="anthropic",
+            composer_skill_hash=composer._composer_skill_hash,
+        )
+    ).event
     # InterpretationEventRecord.id is a UUID (contracts/composer_interpretation.py:210).
     return session_id, record.id, pt_event.id, mc_event.id, state
 

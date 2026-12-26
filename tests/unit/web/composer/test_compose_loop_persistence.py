@@ -2164,19 +2164,21 @@ async def test_tool_batch_rejects_id_owned_only_by_prior_interpretation_event(
         ),
         provenance="tool_call",
     )
-    event = await sessions_service.create_pending_interpretation_event(
-        session_id=session_uuid,
-        composition_state_id=state.id,
-        affected_node_id="interpretation_node",
-        tool_call_id="call_interpretation_orphan",
-        user_term="cool",
-        kind=InterpretationKind.VAGUE_TERM,
-        llm_draft="Stylish and appealing.",
-        model_identifier="test/composer",
-        model_version="test-v1",
-        provider="test",
-        composer_skill_hash="a" * 64,
-    )
+    event = (
+        await sessions_service.create_pending_interpretation_event(
+            session_id=session_uuid,
+            composition_state_id=state.id,
+            affected_node_id="interpretation_node",
+            tool_call_id="call_interpretation_orphan",
+            user_term="cool",
+            kind=InterpretationKind.VAGUE_TERM,
+            llm_draft="Stylish and appealing.",
+            model_identifier="test/composer",
+            model_version="test-v1",
+            provider="test",
+            composer_skill_hash="a" * 64,
+        )
+    ).event
     current_state_id = state.id
     if durable_choice is InterpretationChoice.ACCEPTED_AS_DRAFTED:
         event, resolved_state = await sessions_service.resolve_interpretation_event(

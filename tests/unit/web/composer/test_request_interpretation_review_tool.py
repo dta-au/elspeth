@@ -88,6 +88,7 @@ from elspeth.web.sessions.protocol import (
     CompositionStateRecord,
     InterpretationDraftMismatchError,
     InterpretationPlaceholderConsumedError,
+    PendingInterpretationCreationResult,
 )
 from elspeth.web.sessions.schema import initialize_session_schema
 from elspeth.web.sessions.service import SessionServiceImpl
@@ -437,8 +438,8 @@ async def _empty_list_interpretation_events(*_: Any, **__: Any) -> list[Interpre
     return []
 
 
-async def _fake_create_pending_interpretation_event(**kwargs: Any) -> InterpretationEventRecord:
-    return InterpretationEventRecord(
+async def _fake_create_pending_interpretation_event(**kwargs: Any) -> PendingInterpretationCreationResult:
+    event = InterpretationEventRecord(
         id=uuid4(),
         session_id=kwargs["session_id"],
         composition_state_id=kwargs["composition_state_id"],
@@ -464,6 +465,7 @@ async def _fake_create_pending_interpretation_event(**kwargs: Any) -> Interpreta
         runtime_model_version_at_resolve=None,
         approved_prompt_artifact_hash=None,
     )
+    return PendingInterpretationCreationResult(event=event, produced_state=None)
 
 
 async def _seed_session(service: SessionServiceImpl, session_id: UUID) -> UUID:
@@ -765,16 +767,18 @@ async def test_only_event_for_exact_current_draft_can_settle(
     old_state, affected_node_id, user_term = _event_liveness_state(kind, draft=old_draft)
     session_id = uuid4()
     old_state_id = await _seed_event_liveness_session(service, session_id, old_state)
-    old_event = await service.create_pending_interpretation_event(
-        session_id=session_id,
-        composition_state_id=old_state_id,
-        affected_node_id=affected_node_id,
-        tool_call_id=f"old-{kind.value}",
-        user_term=user_term,
-        kind=kind,
-        llm_draft=old_draft,
-        **_provenance_kwargs(),
-    )
+    old_event = (
+        await service.create_pending_interpretation_event(
+            session_id=session_id,
+            composition_state_id=old_state_id,
+            affected_node_id=affected_node_id,
+            tool_call_id=f"old-{kind.value}",
+            user_term=user_term,
+            kind=kind,
+            llm_draft=old_draft,
+            **_provenance_kwargs(),
+        )
+    ).event
 
     current_state, current_component_id, current_user_term = _event_liveness_state(kind, draft=current_draft)
     assert current_component_id == affected_node_id
@@ -795,16 +799,18 @@ async def test_only_event_for_exact_current_draft_can_settle(
     pending_rows = await service.list_interpretation_events(session_id, status="pending")
     assert [row.id for row in pending_rows] == [old_event.id]
 
-    current_event = await service.create_pending_interpretation_event(
-        session_id=session_id,
-        composition_state_id=current_state_id,
-        affected_node_id=affected_node_id,
-        tool_call_id=f"current-{kind.value}",
-        user_term=user_term,
-        kind=kind,
-        llm_draft=current_draft,
-        **_provenance_kwargs(),
-    )
+    current_event = (
+        await service.create_pending_interpretation_event(
+            session_id=session_id,
+            composition_state_id=current_state_id,
+            affected_node_id=affected_node_id,
+            tool_call_id=f"current-{kind.value}",
+            user_term=user_term,
+            kind=kind,
+            llm_draft=current_draft,
+            **_provenance_kwargs(),
+        )
+    ).event
     all_rows = await service.list_interpretation_events(session_id, status="all")
     by_id = {row.id: row for row in all_rows}
     assert by_id[old_event.id].choice is InterpretationChoice.SUPERSEDED
@@ -858,29 +864,33 @@ async def test_delayed_older_surface_cannot_displace_current_pending_review(
     assert current_component_id == affected_node_id
     assert current_user_term == user_term
     current_state_id = await _save_event_liveness_state(service, session_id, current_state)
-    current_event = await service.create_pending_interpretation_event(
-        session_id=session_id,
-        composition_state_id=current_state_id,
-        affected_node_id=affected_node_id,
-        tool_call_id="current-surface",
-        user_term=user_term,
-        kind=kind,
-        llm_draft="the current interpretation",
-        **_provenance_kwargs(),
-    )
+    current_event = (
+        await service.create_pending_interpretation_event(
+            session_id=session_id,
+            composition_state_id=current_state_id,
+            affected_node_id=affected_node_id,
+            tool_call_id="current-surface",
+            user_term=user_term,
+            kind=kind,
+            llm_draft="the current interpretation",
+            **_provenance_kwargs(),
+        )
+    ).event
 
     # This older invocation was prepared from the historical state but did not
     # reach the session writer until after the current state and card committed.
-    delayed_event = await service.create_pending_interpretation_event(
-        session_id=session_id,
-        composition_state_id=old_state_id,
-        affected_node_id=affected_node_id,
-        tool_call_id="delayed-older-surface",
-        user_term=user_term,
-        kind=kind,
-        llm_draft="the older interpretation",
-        **_provenance_kwargs(),
-    )
+    delayed_event = (
+        await service.create_pending_interpretation_event(
+            session_id=session_id,
+            composition_state_id=old_state_id,
+            affected_node_id=affected_node_id,
+            tool_call_id="delayed-older-surface",
+            user_term=user_term,
+            kind=kind,
+            llm_draft="the older interpretation",
+            **_provenance_kwargs(),
+        )
+    ).event
 
     rows = await service.list_interpretation_events(session_id, status="all")
     assert {row.llm_draft: row.choice for row in rows} == {
@@ -953,16 +963,18 @@ async def test_delayed_surface_after_review_site_removal_receives_the_superseded
     )
     session_id = uuid4()
     old_state_id = await _seed_event_liveness_session(service, session_id, old_state)
-    previous_event = await service.create_pending_interpretation_event(
-        session_id=session_id,
-        composition_state_id=old_state_id,
-        affected_node_id=affected_node_id,
-        tool_call_id="original-surface",
-        user_term=user_term,
-        kind=kind,
-        llm_draft="the reviewed interpretation",
-        **_provenance_kwargs(),
-    )
+    previous_event = (
+        await service.create_pending_interpretation_event(
+            session_id=session_id,
+            composition_state_id=old_state_id,
+            affected_node_id=affected_node_id,
+            tool_call_id="original-surface",
+            user_term=user_term,
+            kind=kind,
+            llm_draft="the reviewed interpretation",
+            **_provenance_kwargs(),
+        )
+    ).event
 
     # A different worker commits a state that removes this review site before
     # the delayed surfacer reaches the session lock.
@@ -972,16 +984,18 @@ async def test_delayed_surface_after_review_site_removal_receives_the_superseded
         _state_with(_llm_node(node_id="replacement-node", term="other")),
     )
 
-    reconciled = await service.create_pending_interpretation_event(
-        session_id=session_id,
-        composition_state_id=old_state_id,
-        affected_node_id=affected_node_id,
-        tool_call_id="delayed-after-removal",
-        user_term=user_term,
-        kind=kind,
-        llm_draft="the reviewed interpretation",
-        **_provenance_kwargs(),
-    )
+    reconciled = (
+        await service.create_pending_interpretation_event(
+            session_id=session_id,
+            composition_state_id=old_state_id,
+            affected_node_id=affected_node_id,
+            tool_call_id="delayed-after-removal",
+            user_term=user_term,
+            kind=kind,
+            llm_draft="the reviewed interpretation",
+            **_provenance_kwargs(),
+        )
+    ).event
 
     rows = await service.list_interpretation_events(session_id, status="all")
     assert reconciled.id == previous_event.id
@@ -1019,16 +1033,18 @@ async def test_review_event_identity_supersedes_same_text_changed_artifact(
     )
     session_id = uuid4()
     state_a_id = await _seed_event_liveness_session(service, session_id, state_a)
-    event_a = await service.create_pending_interpretation_event(
-        session_id=session_id,
-        composition_state_id=state_a_id,
-        affected_node_id=affected_node_id,
-        tool_call_id=f"artifact-a-{kind.value}",
-        user_term=user_term,
-        kind=kind,
-        llm_draft=draft,
-        **_provenance_kwargs(),
-    )
+    event_a = (
+        await service.create_pending_interpretation_event(
+            session_id=session_id,
+            composition_state_id=state_a_id,
+            affected_node_id=affected_node_id,
+            tool_call_id=f"artifact-a-{kind.value}",
+            user_term=user_term,
+            kind=kind,
+            llm_draft=draft,
+            **_provenance_kwargs(),
+        )
+    ).event
 
     state_b, current_component_id, current_user_term = _event_liveness_state(
         kind,
@@ -1052,16 +1068,18 @@ async def test_review_event_identity_supersedes_same_text_changed_artifact(
         )
     assert [row.id for row in await service.list_interpretation_events(session_id, status="pending")] == [event_a.id]
 
-    event_b = await service.create_pending_interpretation_event(
-        session_id=session_id,
-        composition_state_id=state_b_id,
-        affected_node_id=affected_node_id,
-        tool_call_id=f"artifact-b-{kind.value}",
-        user_term=user_term,
-        kind=kind,
-        llm_draft=draft,
-        **_provenance_kwargs(),
-    )
+    event_b = (
+        await service.create_pending_interpretation_event(
+            session_id=session_id,
+            composition_state_id=state_b_id,
+            affected_node_id=affected_node_id,
+            tool_call_id=f"artifact-b-{kind.value}",
+            user_term=user_term,
+            kind=kind,
+            llm_draft=draft,
+            **_provenance_kwargs(),
+        )
+    ).event
     assert event_b.id != event_a.id
     rows_after_supersession = await service.list_interpretation_events(session_id, status="all")
     by_id = {row.id: row for row in rows_after_supersession}
@@ -1076,16 +1094,18 @@ async def test_review_event_identity_supersedes_same_text_changed_artifact(
         metadata=PipelineMetadata(name="Unrelated metadata edit"),
     )
     unrelated_state_id = await _save_event_liveness_state(service, session_id, unrelated_state)
-    event_b_again = await service.create_pending_interpretation_event(
-        session_id=session_id,
-        composition_state_id=unrelated_state_id,
-        affected_node_id=affected_node_id,
-        tool_call_id=f"artifact-b-unrelated-{kind.value}",
-        user_term=user_term,
-        kind=kind,
-        llm_draft=draft,
-        **_provenance_kwargs(),
-    )
+    event_b_again = (
+        await service.create_pending_interpretation_event(
+            session_id=session_id,
+            composition_state_id=unrelated_state_id,
+            affected_node_id=affected_node_id,
+            tool_call_id=f"artifact-b-unrelated-{kind.value}",
+            user_term=user_term,
+            kind=kind,
+            llm_draft=draft,
+            **_provenance_kwargs(),
+        )
+    ).event
     assert event_b_again.id == event_b.id
     assert [row.id for row in await service.list_interpretation_events(session_id, status="pending")] == [event_b.id]
 
@@ -1159,16 +1179,18 @@ async def test_structured_vague_term_identity_tracks_prompt_parts_structure(
     )
     session_id = uuid4()
     state_a_id = await _seed_event_liveness_session(service, session_id, state_a)
-    event_a = await service.create_pending_interpretation_event(
-        session_id=session_id,
-        composition_state_id=state_a_id,
-        affected_node_id=affected_node_id,
-        tool_call_id="vague-structure-a",
-        user_term=user_term,
-        kind=InterpretationKind.VAGUE_TERM,
-        llm_draft=draft,
-        **_provenance_kwargs(),
-    )
+    event_a = (
+        await service.create_pending_interpretation_event(
+            session_id=session_id,
+            composition_state_id=state_a_id,
+            affected_node_id=affected_node_id,
+            tool_call_id="vague-structure-a",
+            user_term=user_term,
+            kind=InterpretationKind.VAGUE_TERM,
+            llm_draft=draft,
+            **_provenance_kwargs(),
+        )
+    ).event
 
     node_a = state_a.nodes[0]
     requirement_id = node_a.options[INTERPRETATION_REQUIREMENTS_KEY][0]["id"]
@@ -1195,32 +1217,36 @@ async def test_structured_vague_term_identity_tracks_prompt_parts_structure(
             **await reviewed_anchor_kwargs(service, session_id, event_a.id, event_a.kind),
         )
 
-    event_b = await service.create_pending_interpretation_event(
-        session_id=session_id,
-        composition_state_id=state_b_id,
-        affected_node_id=affected_node_id,
-        tool_call_id="vague-structure-b",
-        user_term=user_term,
-        kind=InterpretationKind.VAGUE_TERM,
-        llm_draft=draft,
-        **_provenance_kwargs(),
-    )
+    event_b = (
+        await service.create_pending_interpretation_event(
+            session_id=session_id,
+            composition_state_id=state_b_id,
+            affected_node_id=affected_node_id,
+            tool_call_id="vague-structure-b",
+            user_term=user_term,
+            kind=InterpretationKind.VAGUE_TERM,
+            llm_draft=draft,
+            **_provenance_kwargs(),
+        )
+    ).event
     assert event_b.id != event_a.id
     all_rows = await service.list_interpretation_events(session_id, status="all")
     by_id = {row.id: row for row in all_rows}
     assert by_id[event_a.id].choice is InterpretationChoice.SUPERSEDED
     assert by_id[event_b.id].choice is InterpretationChoice.PENDING
 
-    event_b_again = await service.create_pending_interpretation_event(
-        session_id=session_id,
-        composition_state_id=state_b_id,
-        affected_node_id=affected_node_id,
-        tool_call_id="vague-structure-b-again",
-        user_term=user_term,
-        kind=InterpretationKind.VAGUE_TERM,
-        llm_draft=draft,
-        **_provenance_kwargs(),
-    )
+    event_b_again = (
+        await service.create_pending_interpretation_event(
+            session_id=session_id,
+            composition_state_id=state_b_id,
+            affected_node_id=affected_node_id,
+            tool_call_id="vague-structure-b-again",
+            user_term=user_term,
+            kind=InterpretationKind.VAGUE_TERM,
+            llm_draft=draft,
+            **_provenance_kwargs(),
+        )
+    ).event
     assert event_b_again.id == event_b.id
 
     resolved_event, resolved_state = await service.resolve_interpretation_event(
@@ -1251,16 +1277,18 @@ async def test_legacy_vague_term_event_is_bound_to_its_surfacing_prompt(
         )
     )
     old_state_id = await _seed_event_liveness_session(service, session_id, old_state)
-    old_event = await service.create_pending_interpretation_event(
-        session_id=session_id,
-        composition_state_id=old_state_id,
-        affected_node_id="legacy_llm",
-        tool_call_id="old-legacy-vague",
-        user_term="cool",
-        kind=InterpretationKind.VAGUE_TERM,
-        llm_draft="visually appealing",
-        **_provenance_kwargs(),
-    )
+    old_event = (
+        await service.create_pending_interpretation_event(
+            session_id=session_id,
+            composition_state_id=old_state_id,
+            affected_node_id="legacy_llm",
+            tool_call_id="old-legacy-vague",
+            user_term="cool",
+            kind=InterpretationKind.VAGUE_TERM,
+            llm_draft="visually appealing",
+            **_provenance_kwargs(),
+        )
+    ).event
     current_state = _state_with(
         _llm_node(
             node_id="legacy_llm",
@@ -1280,16 +1308,18 @@ async def test_legacy_vague_term_event_is_bound_to_its_surfacing_prompt(
             **await reviewed_anchor_kwargs(service, session_id, old_event.id, old_event.kind),
         )
 
-    current_event = await service.create_pending_interpretation_event(
-        session_id=session_id,
-        composition_state_id=current_state_id,
-        affected_node_id="legacy_llm",
-        tool_call_id="current-legacy-vague",
-        user_term="cool",
-        kind=InterpretationKind.VAGUE_TERM,
-        llm_draft="aesthetically pleasing",
-        **_provenance_kwargs(),
-    )
+    current_event = (
+        await service.create_pending_interpretation_event(
+            session_id=session_id,
+            composition_state_id=current_state_id,
+            affected_node_id="legacy_llm",
+            tool_call_id="current-legacy-vague",
+            user_term="cool",
+            kind=InterpretationKind.VAGUE_TERM,
+            llm_draft="aesthetically pleasing",
+            **_provenance_kwargs(),
+        )
+    ).event
     resolved, resolved_state = await service.resolve_interpretation_event(
         session_id=session_id,
         event_id=current_event.id,

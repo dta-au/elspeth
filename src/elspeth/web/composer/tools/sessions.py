@@ -210,7 +210,7 @@ from elspeth.web.interpretation_state import (
 from elspeth.web.provider_config_policy import (
     web_aws_s3_endpoint_url_policy_error,
 )
-from elspeth.web.sessions.protocol import InterpretationResolveError
+from elspeth.web.sessions.protocol import InterpretationResolveError, PendingInterpretationCreationResult
 from elspeth.web.validation import (
     _validate_accepted_value_content,
     reject_credential_material,
@@ -3764,9 +3764,10 @@ async def _handle_request_interpretation_review(
     model_version: str,
     provider: str,
     composer_skill_hash: str,
-    create_pending_interpretation_event: Callable[..., Awaitable[InterpretationEventRecord]],
+    create_pending_interpretation_event: Callable[..., Awaitable[PendingInterpretationCreationResult]],
     list_interpretation_events: Callable[..., Awaitable[list[InterpretationEventRecord]]],
     admission: AdmissionCapture | None = None,
+    on_written: Callable[[PendingInterpretationCreationResult], None] | None = None,
 ) -> ToolResult:
     """Stage a pending interpretation event for user review.
 
@@ -3893,7 +3894,7 @@ async def _handle_request_interpretation_review(
     # in principle race with another writer; the service is the authoritative
     # consistency gate).
     try:
-        event = await create_pending_interpretation_event(
+        written = await create_pending_interpretation_event(
             session_id=session_id,
             composition_state_id=composition_state_id,
             affected_node_id=parsed.affected_node_id,
@@ -3920,7 +3921,11 @@ async def _handle_request_interpretation_review(
             expected="the current composition state with matching reviewed content; reload the latest state and retry",
             actual_type="stale composition state or reviewed content",
         ) from exc
+    if on_written is not None:
+        on_written(written)
+    event = written.event
     if event.interpretation_source is InterpretationSource.AUTO_INTERPRETED_OPT_OUT:
+        # The dispatcher takes over the decided draft; it holds the session head.
         return ToolResult(
             success=True,
             updated_state=state,

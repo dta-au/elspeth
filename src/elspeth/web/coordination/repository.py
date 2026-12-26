@@ -203,6 +203,7 @@ from elspeth.web.sessions.protocol import (
     SessionRecord,
     SessionRunEventType,
     SessionRunStatus,
+    StaleComposeStateError,
     decode_stored_composition_validation_errors,
     serialize_composition_validation_errors,
 )
@@ -1062,6 +1063,16 @@ class _RepositoryCompositionStateMutations:
             raise SessionOperationFenceLost(FenceLossReason.TOKEN_MISMATCH)
 
         connection = _resolve_mutation_connection(state._connection_token)
+        if creation.expected_head is not None:
+            head = connection.execute(
+                select(composition_states_table.c.id)
+                .where(composition_states_table.c.session_id == state._session_id)
+                .order_by(composition_states_table.c.version.desc())
+                .limit(1)
+                .with_for_update()
+            ).scalar_one_or_none()
+            if (UUID(head) if head is not None else None) != creation.expected_head.state_id:
+                raise StaleComposeStateError("The session head changed before this composition state was saved")
         derived_from_state_id = creation.derived_from_state_id
         if derived_from_state_id is not None:
             predecessor = connection.execute(
@@ -1261,8 +1272,8 @@ class _RepositoryInterpretationMutations:
         self,
         command: SessionPendingInterpretationCommand,
         validator: SessionPendingInterpretationValidator,
-    ) -> InterpretationEventRecord:
-        return self._create_pending(command, validator, policy=PendingInterpretationPolicy.RECONCILE).event
+    ) -> PendingInterpretationCreationResult:
+        return self._create_pending(command, validator, policy=PendingInterpretationPolicy.RECONCILE)
 
     def create_pipeline_candidate_pending(
         self,
@@ -1719,6 +1730,7 @@ class _RepositoryInterpretationMutations:
                     is_valid=data.is_valid,
                     validation_errors=serialize_composition_validation_errors(data.validation_errors),
                     composer_meta=_composition_state_column(data.composer_meta),
+                    creator_operation_id=state._operation_context.fence.operation_id if state._operation_context is not None else None,
                     derived_from_state_id=str(appended_state.derived_from_state_id),
                     provenance=appended_state.provenance,
                     created_at=appended_state.created_at,
@@ -1755,7 +1767,11 @@ class _RepositoryInterpretationMutations:
                 record=state._approval_supersession_recorder,
             )
         row = connection.execute(select(interpretation_events_table).where(interpretation_events_table.c.id == str(command.event_id))).one()
-        return PendingInterpretationCreationResult(event=self._event_record(row), produced_state=appended_record)
+        return PendingInterpretationCreationResult(
+            event=self._event_record(row),
+            produced_state=appended_record,
+            decided_on=live_state if appended_record is not None else None,
+        )
 
     def record_session_opt_out(
         self,

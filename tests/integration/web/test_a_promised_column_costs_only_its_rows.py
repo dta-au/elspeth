@@ -108,20 +108,22 @@ class _Session:
             lease_seconds=service.session_operation_lease_seconds,
         )
         async with lease:
-            card = await service.create_pending_interpretation_event(
-                session_id=session_id,
-                composition_state_id=record.id,
-                affected_node_id="source",
-                tool_call_id="call_data_contract",
-                user_term=SOURCE_DATA_CONTRACT_USER_TERM,
-                kind=InterpretationKind.SOURCE_DATA_CONTRACT,
-                llm_draft=build_source_data_contract_draft(["colour"], None),
-                model_identifier="test-model",
-                model_version="1",
-                provider="anthropic",
-                composer_skill_hash="0" * 64,
-                session_operation_context=lease.context,
-            )
+            card = (
+                await service.create_pending_interpretation_event(
+                    session_id=session_id,
+                    composition_state_id=record.id,
+                    affected_node_id="source",
+                    tool_call_id="call_data_contract",
+                    user_term=SOURCE_DATA_CONTRACT_USER_TERM,
+                    kind=InterpretationKind.SOURCE_DATA_CONTRACT,
+                    llm_draft=build_source_data_contract_draft(["colour"], None),
+                    model_identifier="test-model",
+                    model_version="1",
+                    provider="anthropic",
+                    composer_skill_hash="0" * 64,
+                    session_operation_context=lease.context,
+                )
+            ).event
         status, accepted = await self.request(
             "POST", f"/api/sessions/{self.session_id}/interpretations/{card.id}/resolve", json={"choice": "accepted_as_drafted"}
         )
