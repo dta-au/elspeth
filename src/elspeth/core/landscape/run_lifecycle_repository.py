@@ -1299,7 +1299,7 @@ class RunLifecycleRepository:
         - non-live run mode             → no mode-aware resume exists;
         - no checkpoint rows            → no resume point exists;
         - no ``run_sources`` records    → ``EmptyResumeStateError``;
-        - any source lifecycle outside ``SOURCE_COMPLETE_LIFECYCLE_STATES``
+        - any source lifecycle outside ``SOURCE_DELIVERS_NO_MORE_STATES``
                                         → ``IncompleteSourceResumeError``.
 
         When the run IS resumable, undecided tokens keep their BUFFERED

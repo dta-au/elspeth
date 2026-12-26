@@ -31,7 +31,7 @@ def _source_setup(setup: RecorderSetup, *, contract: bool = True) -> tuple[Recor
         source_name="orders",
         plugin_name="csv",
         config_hash=fake_sha256("csv"),
-        lifecycle_state="loaded",
+        lifecycle_state="exhausted",
         source_schema_json='{"type":"object"}',
         schema_contract=schema if contract else None,
         coordination_token=setup.coordination_token,
@@ -128,7 +128,7 @@ def test_single_source_resume_uses_scoped_mapping_or_legacy_resolution(recorder_
             source_name="orders",
             plugin_name="csv",
             config_hash=fake_sha256("csv"),
-            lifecycle_state="loaded",
+            lifecycle_state="exhausted",
             field_resolution_mapping=mapping,
             coordination_token=setup.coordination_token,
         )
@@ -147,7 +147,7 @@ def test_source_metadata_cannot_bind_missing_or_non_source_node(recorder_setup: 
             source_name="invalid",
             plugin_name="csv",
             config_hash=fake_sha256("csv"),
-            lifecycle_state="loaded",
+            lifecycle_state="exhausted",
             coordination_token=setup.coordination_token,
         )
     assert _sources(setup) == before

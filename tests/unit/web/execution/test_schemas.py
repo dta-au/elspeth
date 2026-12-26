@@ -36,6 +36,8 @@ from elspeth.web.execution.schemas import (
     ValidationWarning,
 )
 
+_NOT_READ = "source 'primary' was not read to its end: a quote is open. Reading stopped there; the rest was not read."
+
 
 def _accounting(
     *,
@@ -1465,6 +1467,17 @@ class TestRunStatusResponseStatusInvariant:
         response = self._build(status="completed_with_failures", accounting=_accounting(collector_groups_failed=1))
         assert response.accounting is not None
         assert response.accounting.collector_groups_failed == 1
+
+    @pytest.mark.parametrize("status", ["completed", "empty"])
+    def test_a_source_that_was_not_read_to_its_end_refuses_a_clean_status(self, status: str) -> None:
+        clean = _accounting(source_rows=10, succeeded=10) if status == "completed" else _accounting(source_rows=0, succeeded=0, emitted=0)
+        self._build(status=status, accounting=clean)
+        with pytest.raises(pydantic.ValidationError, match="every source to have been read to its end"):
+            self._build(status=status, accounting=clean.model_copy(update={"sources_cut_short": [_NOT_READ]}))
+
+    def test_a_source_that_was_not_read_to_its_end_explains_failures_without_a_failed_token(self) -> None:
+        accounting = _accounting(source_rows=10, succeeded=10).model_copy(update={"sources_cut_short": [_NOT_READ]})
+        assert self._build(status="completed_with_failures", accounting=accounting).status == "completed_with_failures"
 
     def test_completed_with_failures_rejects_zero_succeeded(self) -> None:
         with pytest.raises(pydantic.ValidationError, match=r"completed_with_failures.*tokens.succeeded > 0"):

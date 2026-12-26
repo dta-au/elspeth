@@ -38,7 +38,7 @@ def test_a_run_without_sources_is_not_left() -> None:
 
 
 def test_a_run_is_not_left_by_default_or_for_another_error() -> None:
-    read = {"a": "exhausted", "b": "loaded"}
+    read = {"a": "exhausted", "b": "cut_short"}
 
     assert leaves_run_for_successor(StoreUnansweredPolicy.FAIL, _BLIP, read, run_id="run", heartbeat_failure=None) is False
     assert (
@@ -139,9 +139,9 @@ def test_a_heartbeat_that_failed_without_naming_an_error_keeps_the_run_from_bein
 
 def test_leaving_a_run_is_said_once(caplog: pytest.LogCaptureFixture) -> None:
     with caplog.at_level("WARNING", logger="elspeth.engine.orchestrator.unanswered_ending"):
-        leaves_run_for_successor(StoreUnansweredPolicy.LEAVE, _BLIP, {"a": "loaded"}, run_id="run-7", heartbeat_failure=None)
+        leaves_run_for_successor(StoreUnansweredPolicy.LEAVE, _BLIP, {"a": "exhausted"}, run_id="run-7", heartbeat_failure=None)
         leaves_run_for_successor(
-            StoreUnansweredPolicy.LEAVE, RuntimeError("a plugin failed"), {"a": "loaded"}, run_id="run-7", heartbeat_failure=None
+            StoreUnansweredPolicy.LEAVE, RuntimeError("a plugin failed"), {"a": "exhausted"}, run_id="run-7", heartbeat_failure=None
         )
 
     (record,) = caplog.records

@@ -355,8 +355,8 @@ class TestAbandonmentSweepStaysSilent:
         operation = setup.factory.execution.get_operation(operation_id)
         assert operation is not None and operation.status == "open"
 
-    def test_loaded_lifecycle_also_counts_complete(self) -> None:
-        setup, _token_ids = _setup_run_with_tokens(lifecycle_state=RunSourceLifecycleState.LOADED, with_checkpoint=True)
+    def test_a_source_that_was_cut_short_delivers_no_more(self) -> None:
+        setup, _token_ids = _setup_run_with_tokens(lifecycle_state=RunSourceLifecycleState.CUT_SHORT, with_checkpoint=True)
 
         setup.factory.run_lifecycle.finalize_run(RunStatus.FAILED, coordination_token=_leader_token(setup))
 

@@ -69,7 +69,8 @@ def test_current_epoch_and_required_landscape_shape() -> None:
     # Epoch 53 adds the payload ledger and refuses stores with earlier digest guards.
     # Epoch 54 binds an error handoff to the decision that produced it.
     # Epoch 55 lets the end of a payload pin and of a RUN reservation move later.
-    assert SQLITE_SCHEMA_EPOCH == 55
+    # Epoch 56 records a source that was not read to its end as cut_short.
+    assert SQLITE_SCHEMA_EPOCH == 56
     assert ("runs", "rate_limit_policy_json") in set(_REQUIRED_COLUMNS)
     assert ("calls", "limiter_wait_ms") in set(_REQUIRED_COLUMNS)
     assert ("calls", "calls_limiter_wait_nonnegative") in set(_REQUIRED_CHECK_CONSTRAINTS)

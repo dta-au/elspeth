@@ -819,8 +819,9 @@ final record terminator is excluded. S3 uses its own `max_record_chars`.
 For an oversized field or record, the source drains the complete data
 record, applies `on_validation_failure` and continues at the next record.
 Split oversized fields or records before retrying.
-An oversize header or a quotation error that makes the next boundary
-uncertain stops the reader. Local `skip_rows` counts a complete preamble
+After an oversize header or a quotation error the source cannot tell where
+the next record begins, so it [stops there and says
+so](#when-a-source-is-not-read-to-its-end). Local `skip_rows` counts a complete preamble
 record as one skip even if it exceeds the size limits.
 
 ### Bytes that do not fit the encoding
@@ -830,13 +831,47 @@ the configured `encoding`, the source refuses that record alone, applies
 `on_validation_failure` and continues at the next one. The reason names the
 line and the encoding. The rejected row holds the bytes of the record in
 `__raw_bytes_hex__`. A header with such bytes gives no column names, so no row
-of the file is read.
+of the file is read, and [the run says
+so](#when-a-source-is-not-read-to-its-end).
 
 - With `big5`, `big5hkscs`, `cp932`, `cp950` and `johab`, `__raw_bytes_hex__`
   can show another valid spelling of a character that stands beside the
   invalid bytes.
 - In a UTF-16 or UTF-32 file, two stray bytes at different places turn all rows
   between them into one rejected record, and nothing shows that it was several.
+
+### When a source is not read to its end
+
+Some faults cost more than one record. The `csv`, `json`, `text`, `aws_s3` and
+`azure_blob` sources stop where the rest of the input cannot be read:
+
+- a quoted CSV field that is never closed, or text after a closing quote;
+- a CSV header that cannot be read, or that gives two columns the same name;
+- a JSON document that is not valid, that lacks the `data_key`, or that holds no
+  array. A JSON document is one whole, so usually none of its rows is read;
+- a file that the encoding refuses as a whole, such as `utf-16` without a
+  byte-order mark (`azure_blob` reads a CSV file or JSON document without the
+  mark as little-endian);
+- a UTF-16 or UTF-32 file that ends in half a character. A byte is missing or
+  one too many somewhere in the last record, and that record then holds
+  everything after the place.
+
+The rows that were read before the stop are processed and written. The run does
+not end as completed, also with `on_validation_failure: discard`:
+
+| Rows that succeeded | Status | Exit code |
+|---------------------|--------|-----------|
+| at least one | `completed_with_failures` (`Run PARTIAL`) | 1 |
+| none | `failed` (`Run FAILED`) | 2 |
+
+With several sources, one that stopped early is enough; the others are read. The
+closing line, the JSON events (`sources_cut_short`) and the run page name the
+source, the reason, the line where the format has lines, and say that the rest
+was not read. The audit database records the source as `cut_short`, and its
+newest validation error holds the reason. A pipeline that names such a run in
+[`depends_on`](#pipeline-dependencies) does not start.
+
+A file with no rows was read to its end: that run is `empty`, exit code 0.
 
 ### Multi-Source Pipelines
 
@@ -2849,7 +2884,7 @@ depends_on:
 | `name` | string | **Yes** | Unique label for this dependency |
 | `settings` | string | **Yes** | Path to the dependency pipeline settings file |
 
-Dependencies are executed in order before the main pipeline starts. Each dependency produces a `DependencyRunResult` recorded in the audit trail.
+Dependencies are executed in order before the main pipeline starts. The main pipeline starts only if each one ended `completed`. Each dependency produces a `DependencyRunResult` recorded in the audit trail.
 
 ---
 
@@ -3001,7 +3036,11 @@ Keep the original table name in sink settings. In artifact locations,
 `db+quoted://sales%402026@sqlite:///out.db`. Decode the table component
 once for `db+quoted://`. The artifact metadata retains the original name.
 
-### Landscape schema epoch 55
+### Landscape schema epoch 56
+
+Epoch 56 adds the state `cut_short` to `run_sources.lifecycle_state`, for a
+source that was [not read to its end](#when-a-source-is-not-read-to-its-end).
+It replaces `loaded`, which no run recorded.
 
 Epoch 55 has these changes:
 
@@ -3038,12 +3077,12 @@ before dispatch has no provider latency. A call with rate limiting disabled
 has no measured wait. Replay uses archived timings without acquiring
 capacity. Verify records fresh timings for live calls.
 
-This release refuses earlier Landscape stores, including epochs 51, 52, 53 and 54.
+This release refuses earlier Landscape stores, including epochs 51 to 55.
 Preserve each database, its payload store and its compatible application.
 Provision an explicitly new, object-free target for a fresh installation.
 There is no in-place upgrade.
 Do not delete, recreate, restamp or downgrade an existing store, or roll an
-older application back over an epoch-55 store. PostgreSQL schema-owner and
+older application back over an epoch-56 store. PostgreSQL schema-owner and
 runtime/DML roles remain separate.
 
 #### Earlier Landscape schema epochs (26 to 51)
@@ -3224,7 +3263,7 @@ compatibility record rather than relying on a structural probe alone.
 `audit-export-v4` includes the decoded `rate_limit_policy` object on the run
 record. Both operation and state call records contain nullable `latency_ms`
 and `limiter_wait_ms` fields. Their meanings match the [Landscape
-columns](#landscape-schema-epoch-55). The `sink_effect_stream` record has no
+columns](#landscape-schema-epoch-56). The `sink_effect_stream` record has no
 `role` field; the `sink_effect` and `sink_effect_member` records have it. These
 differences change record hashes.
 Use the earlier application to finish pending exports and verify archived
@@ -3509,7 +3548,7 @@ Rate limits apply per-service across all uses in a pipeline. For example, if you
 The CLI announces the defaults and service count at run start when rate
 limiting is enabled. JSON mode includes a bounded `rate_limit_policy`
 summary in the `run_started` event.
-See [Landscape](#landscape-schema-epoch-55) for the complete policy.
+See [Landscape](#landscape-schema-epoch-56) for the complete policy.
 
 The request timeout covers the provider call. Waiting for capacity can
 extend wall time beyond that timeout. A run shutdown interrupts a pending
@@ -3968,7 +4007,7 @@ because unread source rows may exist. In that case, start a fresh run. See
 
 Configure storage for large binary payloads. When upgrading to 0.8.21,
 provision a new payload directory with the [new Landscape
-database](#landscape-schema-epoch-55). Preserve the old pair together.
+database](#landscape-schema-epoch-56). Preserve the old pair together.
 
 A payload directory belongs to one Landscape database. ELSPETH refuses it with
 any other database, and refuses a new database on the directory of a deleted one.

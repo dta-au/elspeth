@@ -315,6 +315,13 @@ def load(self, ctx: PluginContext) -> Iterator[SourceRow]:
     Yields rows on source's own schedule.
     Iterator exhausts when source has no more data.
 
+    If the rest of the input cannot be read, the source records why with
+    ctx.record_validation_error() as its LAST record, yields that refusal
+    unless it is discarded, locks its contract and raises
+    SourceNotReadToEndError(reason) with the same text. Returning instead
+    would say that the input was read to its end. The reason is shown to the
+    user: it names the place and the cause, and no value from the input.
+
     Returns:
         Iterator yielding SourceRow instances - either SourceRow.valid() for
         valid rows or SourceRow.quarantined() for invalid rows.
@@ -357,7 +364,7 @@ def on_start(self, ctx: PluginContext) -> None:
     """
 
 def on_complete(self, ctx: PluginContext) -> None:
-    """Called after load() exhausts (before close).
+    """Called after load() exhausts or raises SourceNotReadToEndError (before close).
 
     Use for: Finalization, recording completion metrics.
 
@@ -1785,7 +1792,7 @@ These operations are engine-level because:
 | `on_start` | CODE BUG → crash |
 | `on_complete` | CODE BUG → crash |
 | `close` | Log error, don't raise |
-| `load` (Source) | Validation failure → quarantine via `on_validation_failure`; Code bug → crash |
+| `load` (Source) | Validation failure → quarantine via `on_validation_failure`; the rest cannot be read → `SourceNotReadToEndError`; Code bug → crash |
 | `process` (Transform) | Processing error → route via `on_error`; Code bug → crash |
 | `write` (Sink) | Data error → return error result; Code bug → raise |
 

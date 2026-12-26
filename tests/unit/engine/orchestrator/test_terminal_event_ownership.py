@@ -86,6 +86,7 @@ def test_run_ceremony_emits_terminal_run_events() -> None:
         rows_sent_to_fallback=result.rows_sent_to_fallback,
         rows_split_or_combined=result.rows_split_or_combined,
         rows_discarded_by_source=0,
+        sources_cut_short=(),
         duration_seconds=1.25,
         exit_code=0,
         rows_routed_success=result.rows_routed_success,

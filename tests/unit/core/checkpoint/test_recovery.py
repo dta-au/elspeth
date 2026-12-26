@@ -170,7 +170,7 @@ def _insert_run(
                 source_node_id="source-node",
                 source_name="primary",
                 plugin_name="test_source",
-                lifecycle_state="loaded",
+                lifecycle_state="exhausted",
                 config_hash=fake_sha256("src_cfg"),
                 schema_json="{}",
                 schema_contract_json=schema_contract_json,
@@ -619,7 +619,7 @@ def test_can_resume_rejects_incomplete_source_lifecycle(
     """elspeth-1f5b83cd28: the advisory gate must refuse what resume() refuses.
 
     ``resume()`` raises ``IncompleteSourceResumeError`` for any source whose
-    lifecycle never reached ``SOURCE_COMPLETE_LIFECYCLE_STATES`` — resume
+    lifecycle never reached ``SOURCE_DELIVERS_NO_MORE_STATES`` — resume
     replays only persisted row payloads, so unread source rows would be
     silently lost. ``can_resume`` answering True for such a run is a false
     green: the operator is told the run is recoverable, then every resume
@@ -643,7 +643,7 @@ def test_can_resume_rejects_incomplete_source_lifecycle(
     assert exc_info.value.reason == check.reason
 
 
-@pytest.mark.parametrize("lifecycle_state", ["exhausted", "loaded"])
+@pytest.mark.parametrize("lifecycle_state", ["exhausted", "cut_short"])
 def test_can_resume_accepts_complete_source_lifecycle(
     db: LandscapeDB,
     checkpoint_manager: CheckpointManager,

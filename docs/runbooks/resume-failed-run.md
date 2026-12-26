@@ -226,6 +226,14 @@ The checkpoint was corrupted or source data changed. Options:
 2. Preserve the failed run's audit database and checkpoint files if they are
    needed for incident evidence.
 
+### A source was not read to its end
+
+The closing line says `was not read to its end` and names the place. The rows
+before it were processed. Such a run has ended, so a resume cannot read the
+rest: correct the file and start a new run. If the run was interrupted after its
+source had stopped, `elspeth resume` finishes the rows that were read and ends
+with the same status and sentence.
+
 ### A row raised an unexpected error
 
 The run stopped with a traceback from a transform (a plugin bug or an ELSPETH

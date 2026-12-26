@@ -1093,6 +1093,7 @@ class RunLifecycleCoordinator:
                 rows_routed_failure=result.rows_routed_failure,
                 routed_destinations=result.routed_destinations,
                 collector_groups_failed=result.collector_groups_failed,
+                sources_cut_short=result.sources_cut_short,
             )
 
             return result

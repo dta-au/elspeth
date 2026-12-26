@@ -23,6 +23,7 @@ from elspeth.contracts.events import (
     RunSummary,
 )
 from elspeth.contracts.run_result import RunResult
+from elspeth.contracts.source_end import SourceCutShort
 from elspeth.core.landscape.factory import RecorderFactory
 from elspeth.engine._best_effort import best_effort
 from elspeth.engine.orchestrator.counter_classification import TERMINAL_PAIR_COUNTER_EFFECTS
@@ -122,6 +123,7 @@ class RunCeremony:
         collector_groups_failed: int = 0,
         outcome_counts_known: bool = True,
         rows_processed_known: bool = True,
+        sources_cut_short: tuple[SourceCutShort, ...],
     ) -> None:
         """Emit the terminal operator-facing RunSummary event."""
         if isinstance(routed_destinations, Mapping):
@@ -147,6 +149,7 @@ class RunCeremony:
                 collector_groups_failed=collector_groups_failed,
                 outcome_counts_known=outcome_counts_known,
                 total_rows_known=rows_processed_known,
+                sources_cut_short=sources_cut_short,
             )
         )
 
@@ -176,6 +179,7 @@ class RunCeremony:
             rows_routed_failure=result.rows_routed_failure,
             routed_destinations=result.routed_destinations,
             collector_groups_failed=result.collector_groups_failed,
+            sources_cut_short=result.sources_cut_short,
         )
 
     def emit_phase_error(
@@ -317,6 +321,7 @@ class RunCeremony:
             rows_routed_failure=shutdown_exc.rows_routed_failure,
             routed_destinations=shutdown_exc.routed_destinations,
             collector_groups_failed=collector_groups_failed,
+            sources_cut_short=factory.run_status_projection.sources_cut_short(run_id),
         )
 
     def emit_failed_ceremony(
@@ -386,6 +391,7 @@ class RunCeremony:
                 exit_code=exit_code,
                 outcome_counts_known=False,
                 rows_processed_known=live_rows_processed is not None,
+                sources_cut_short=(),
             )
             return
         failed_result, rows_discarded_by_source = audit_result
@@ -412,4 +418,5 @@ class RunCeremony:
             rows_routed_failure=failed_result.rows_routed_failure,
             routed_destinations=failed_result.routed_destinations,
             collector_groups_failed=failed_result.collector_groups_failed,
+            sources_cut_short=failed_result.sources_cut_short,
         )

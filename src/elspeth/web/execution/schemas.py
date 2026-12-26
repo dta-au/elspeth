@@ -482,6 +482,8 @@ class RunAccounting(_StrictResponse):
     tokens: RunAccountingTokens
     routing: RunAccountingRouting
     collector_groups_failed: int = Field(default=0, ge=0)
+    # One sentence for each source that was not read to its end: which, why and where.
+    sources_cut_short: list[str] = Field(default_factory=list)
     integrity: RunAccountingIntegrity
 
     @model_validator(mode="after")
@@ -579,6 +581,8 @@ def _check_status_accounting_invariant(status: str, accounting: RunAccounting | 
             raise ValueError("status='completed' requires tokens.failed == 0")
         if accounting.collector_groups_failed != 0:
             raise ValueError("status='completed' requires collector_groups_failed == 0")
+        if accounting.sources_cut_short:
+            raise ValueError("status='completed' requires every source to have been read to its end")
         return
 
     if status == "completed_with_failures":
@@ -592,8 +596,11 @@ def _check_status_accounting_invariant(status: str, accounting: RunAccounting | 
             raise ValueError(
                 "status='completed_with_failures' requires a clean terminal indicator (tokens.succeeded > 0 or routing.quarantined > 0)"
             )
-        if accounting.tokens.failed <= 0 and accounting.collector_groups_failed <= 0:
-            raise ValueError("status='completed_with_failures' requires tokens.failed > 0 or collector_groups_failed > 0")
+        if accounting.tokens.failed <= 0 and accounting.collector_groups_failed <= 0 and not accounting.sources_cut_short:
+            raise ValueError(
+                "status='completed_with_failures' requires tokens.failed > 0, collector_groups_failed > 0 "
+                "or a source that was not read to its end"
+            )
         return
 
     if status == "failed":
@@ -609,6 +616,8 @@ def _check_status_accounting_invariant(status: str, accounting: RunAccounting | 
             raise ValueError(f"status='empty' requires accounting.tokens.emitted == 0, got {accounting.tokens.emitted}")
         if accounting.collector_groups_failed != 0:
             raise ValueError("status='empty' requires collector_groups_failed == 0")
+        if accounting.sources_cut_short:
+            raise ValueError("status='empty' requires every source to have been read to its end")
         return
 
     raise ValueError(f"Unknown status {status!r}")

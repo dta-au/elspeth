@@ -2,23 +2,49 @@
 
 from __future__ import annotations
 
-from sqlalchemy import case, func, select
+from collections.abc import Sequence
+
+from sqlalchemy import Select, case, func, select
 
 from elspeth.contracts import NodeStateStatus, NodeType
 from elspeth.contracts.enums import FrameKind, GroupSettlementReason, TerminalOutcome
 from elspeth.contracts.errors import AuditIntegrityError
+from elspeth.contracts.source_end import SourceCutShort
 from elspeth.core.landscape._database_ops import ReadOnlyDatabaseOps
 from elspeth.core.landscape.data_flow.serialization import decode_recorded_json
 from elspeth.core.landscape.rejected_rows import RefusedFailedRows, discarded_by_source, refused_failed_rows
 from elspeth.core.landscape.schema import (
+    RunSourceLifecycleState,
     node_states_table,
     nodes_table,
+    run_sources_table,
     token_lineage_frames_table,
     token_outcomes_table,
     tokens_table,
     validation_errors_table,
 )
 from elspeth.core.landscape.terminal_transform_failures import failed_collector_groups
+
+
+def cut_short_sources(run_ids: Sequence[str]) -> Select[tuple[str, str, str | None]]:
+    """Select run, name and reason of every source of these runs that was not read to its end.
+
+    The refusal that ended such a source is its newest validation error:
+    nothing is read after it. The reason is NULL only in a damaged store.
+    """
+    errors, sources = validation_errors_table.c, run_sources_table.c
+    reason = (
+        select(errors.error)
+        .where(errors.run_id == sources.run_id, errors.node_id == sources.source_node_id)
+        .order_by(errors.created_at.desc())
+        .limit(1)
+        .scalar_subquery()
+    )
+    return (
+        select(sources.run_id, sources.source_name, reason.label("reason"))
+        .where(sources.run_id.in_(run_ids), sources.lifecycle_state == RunSourceLifecycleState.CUT_SHORT.value)
+        .order_by(sources.run_id, sources.source_name)
+    )
 
 
 class AuditRunStatusProjection:
@@ -55,6 +81,14 @@ class AuditRunStatusProjection:
         if row is None:
             raise AuditIntegrityError("count_rows_discarded_by_source returned no row for a COUNT aggregate")
         return int(row[0])
+
+    def sources_cut_short(self, run_id: str) -> tuple[SourceCutShort, ...]:
+        """List the sources of this run that were not read to their end, each with its reason."""
+        rows = self._ops.execute_fetchall(cut_short_sources((run_id,)))
+        for row in rows:
+            if not row.reason:
+                raise AuditIntegrityError(f"Run {run_id!r}: source {row.source_name!r} was cut short without a recorded reason")
+        return tuple(SourceCutShort(source_name=row.source_name, reason=row.reason) for row in rows)
 
     def count_distinct_source_rows_with_terminal_outcome(self, run_id: str) -> int:
         """Count the distinct source rows that reached a terminal outcome.

@@ -9,7 +9,7 @@ leaves the run resumable as *source-exhausted engine work*:
   the EOF flush runs (source_iteration.py finalize_source_iteration), so a
   flush crash is distinguishable from a mid-source interruption;
 - the resume path accepts exhausted sources (resume.py
-  ``SOURCE_COMPLETE_LIFECYCLE_STATES``) and drains the restored EOF
+  ``SOURCE_DELIVERS_NO_MORE_STATES``) and drains the restored EOF
   aggregation work to the sink;
 - the source plugin is NOT re-invoked on resume (rows replay from persisted
   payloads, never from the source — load() invocation count stays 1);
@@ -300,7 +300,7 @@ class TestExhaustedSourceEOFResume:
 
         Invariants proven:
         - ``lifecycle_state='exhausted'`` sources are ACCEPTED by the public
-          resume path (resume.py ``SOURCE_COMPLETE_LIFECYCLE_STATES``) — the
+          resume path (resume.py ``SOURCE_DELIVERS_NO_MORE_STATES``) — the
           run resumes instead of raising IncompleteSourceResumeError;
         - the restored EOF aggregation work drains: the count-100 trigger
           never fired in-run, so the only flush is the resume's end-of-input
@@ -634,20 +634,10 @@ class TestExhaustedSourceEOFResume:
         assert source.load_invocations == 1
 
     def test_completed_run_persists_exhausted_terminal_state(self, tmp_path: Any) -> None:
-        """A naturally-completing run must persist lifecycle_state='exhausted', not 'loaded'.
+        """A naturally-completing run must persist lifecycle_state='exhausted'.
 
-        Regression for elspeth-5c5980d6c1 (exhausted-clobber): after
-        finalize_source_iteration writes 'exhausted', the post-finalize
-        record_run_source_lifecycle call must NOT overwrite it with 'loaded'
-        when source_exhausted=True and interrupted_by_shutdown=False.
-
-        Pre-fix: the ternary ``INTERRUPTED if interrupted_by_shutdown else
-        LOADED`` always wrote LOADED on normal completion, clobbering the
-        'exhausted' state that finalize_source_iteration had just written.
-
-        Post-fix: the write is skipped entirely when source_exhausted=True
-        (the EXHAUSTED record from finalize_source_iteration is the durable
-        terminal state and must not be downgraded).
+        Regression for elspeth-5c5980d6c1 (exhausted-clobber): nothing that runs
+        after finalize_source_iteration may overwrite the state it wrote.
         """
         from elspeth.core.payload_store import FilesystemPayloadStore
 
@@ -677,10 +667,4 @@ class TestExhaustedSourceEOFResume:
 
         run_id = _single_run_id(db)
 
-        # Core assertion: finalize_source_iteration wrote 'exhausted' and the
-        # subsequent post-finalize call must NOT have clobbered it with 'loaded'.
-        assert _run_sources_states(db, run_id) == {"primary": "exhausted"}, (
-            "Expected lifecycle_state='exhausted' after natural source drain; "
-            "got 'loaded' — post-finalize record_run_source_lifecycle unconditionally "
-            "overwrote the terminal EXHAUSTED state (elspeth-5c5980d6c1)"
-        )
+        assert _run_sources_states(db, run_id) == {"primary": "exhausted"}

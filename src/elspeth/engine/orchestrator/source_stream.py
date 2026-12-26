@@ -1,10 +1,18 @@
 """Resource ownership for iterators returned by source plugins."""
 
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 
 from elspeth.contracts import SourceRow
+from elspeth.contracts.source_end import SourceNotReadToEndError
 from elspeth.engine._best_effort import best_effort
+
+
+def rows_then_end(rows: Iterable[SourceRow], cut_short: str | None) -> Iterator[SourceRow]:
+    """Give kept rows again, and end as the source ended when they were read."""
+    yield from rows
+    if cut_short is not None:
+        raise SourceNotReadToEndError(cut_short)
 
 
 @contextmanager

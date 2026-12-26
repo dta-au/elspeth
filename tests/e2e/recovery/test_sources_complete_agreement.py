@@ -41,4 +41,4 @@ def test_the_resume_gate_the_abandonment_sweep_and_this_ending_agree_on_complete
         if left:
             complete.add(state)
 
-    assert complete == {RunSourceLifecycleState.EXHAUSTED, RunSourceLifecycleState.LOADED}
+    assert complete == {RunSourceLifecycleState.EXHAUSTED, RunSourceLifecycleState.CUT_SHORT}

@@ -535,7 +535,7 @@ def test_source_run_admission_refuses_mutable_or_uncommitted_history(failure: st
 @pytest.mark.parametrize(
     ("corruption", "reason"),
     [
-        ("lifecycle", "not exhausted"),
+        ("lifecycle", "may have rows that were not read"),
         ("node", "node is missing"),
         ("plugin", "plugin identity differs"),
         ("config-hash", "config is corrupt"),

@@ -40,7 +40,7 @@ def test_resume_audit_snapshot_freezes_container_fields() -> None:
 
     # Mutating the caller-owned dicts after construction must not leak in.
     source_names_by_source[source_id_after_creation] = "source-2"
-    source_lifecycle_by_source[source_id_after_creation] = "loaded"
+    source_lifecycle_by_source[source_id_after_creation] = "exhausted"
 
     for frozen_map in (
         snapshot.source_names_by_source,

@@ -39,13 +39,14 @@ from elspeth.contracts.payload_store import IntegrityError, PayloadNotFoundError
 from elspeth.contracts.row_data import RowDataState
 from elspeth.contracts.schema_contract import SchemaContract
 from elspeth.contracts.secret_scrub import scrub_text_for_audit
+from elspeth.contracts.source_end import SourceNotReadToEndError
 from elspeth.contracts.source_read_verification import SourceReadVerificationPolicy
 from elspeth.contracts.type_normalization import CONTRACT_TYPE_MAP
 from elspeth.contracts.types import NodeID
 from elspeth.core.canonical import canonical_json, stable_hash
 from elspeth.core.checkpoint.serialization import checkpoint_loads
 from elspeth.core.landscape.data_flow.serialization import read_node_error
-from elspeth.core.landscape.schema import SOURCE_COMPLETE_LIFECYCLE_STATES
+from elspeth.core.landscape.schema import SOURCE_DELIVERS_NO_MORE_STATES, RunSourceLifecycleState
 from elspeth.core.operations import track_operation
 from elspeth.core.payload_ledger.runtime import RunPayloadStore
 from elspeth.core.quarantine_storable import storable_quarantine_row
@@ -75,6 +76,8 @@ class AuditedSource:
     field_resolution: Mapping[str, str] | None
     normalization_version: str | None
     validation_errors: tuple[ValidationErrorRecord, ...] = ()
+    # The reason, if the source stopped before the end of its input.
+    cut_short: str | None = None
 
     def __post_init__(self) -> None:
         freeze_fields(self, "field_resolution")
@@ -154,14 +157,26 @@ def replay_source_rows(audited: AuditedSource, ctx: PluginContext) -> Iterator[S
             yield replace(row, validation_error_id=replay_error_ids[row.validation_error_id])
         else:
             yield row
+    if audited.cut_short is not None:
+        raise SourceNotReadToEndError(audited.cut_short)
 
 
 def _verified_rows(source: SourceProtocol, ctx: PluginContext, audited: AuditedSource) -> tuple[SourceRow, ...]:
-    """Read one live source to EOF and reject every source-level difference."""
+    """Read one live source until it ends and reject every source-level difference, its end included."""
     rows: list[SourceRow] = []
     missing = object()
+    live_cut_short = False
+
+    def until_end(stream: Iterator[SourceRow]) -> Iterator[SourceRow]:
+        nonlocal live_cut_short
+        try:
+            yield from stream
+        except SourceNotReadToEndError:
+            # Its reason is the last validation record, which the caller compares.
+            live_cut_short = True
+
     with managed_source_rows(source.load(ctx)) as stream:
-        for ordinal, (live, recorded) in enumerate(itertools.zip_longest(stream, audited.rows, fillvalue=missing)):
+        for ordinal, (live, recorded) in enumerate(itertools.zip_longest(until_end(stream), audited.rows, fillvalue=missing)):
             if live is missing or recorded is missing:
                 raise VerificationMismatchError(f"Verify source {audited.name!r}: row count differs at ordinal {ordinal}")
             if type(live) is not SourceRow or type(recorded) is not SourceRow:
@@ -188,6 +203,8 @@ def _verified_rows(source: SourceProtocol, ctx: PluginContext, audited: AuditedS
             # by the source generator. Preserve the exact value we compared before
             # advancing the generator to its next yield.
             rows.append(replace(live, row=copy.deepcopy(live.row)))
+    if live_cut_short is not (audited.cut_short is not None):
+        raise VerificationMismatchError(f"Verify source {audited.name!r}: only one of the two runs read the input to its end")
     return tuple(rows)
 
 
@@ -416,8 +433,8 @@ def prepare_audited_sources(
 
     for name, source in sources.items():
         record = by_name[name]
-        if record.lifecycle_state not in SOURCE_COMPLETE_LIFECYCLE_STATES:
-            raise AuditIntegrityError(f"Source replay run {replay_from}: source {name!r} was not exhausted")
+        if record.lifecycle_state not in SOURCE_DELIVERS_NO_MORE_STATES:
+            raise AuditIntegrityError(f"Source replay run {replay_from}: source {name!r} may have rows that were not read")
         if record.source_node_id not in nodes:
             raise AuditIntegrityError(f"Source replay run {replay_from}: source {name!r} node is missing")
         node = nodes[record.source_node_id]
@@ -598,6 +615,11 @@ def prepare_audited_sources(
     result: dict[str, AuditedSource] = {}
     for name, record in by_name.items():
         resolution = resolutions[record.source_node_id] if record.source_node_id in resolutions else None
+        cut_short = None
+        if record.lifecycle_state == RunSourceLifecycleState.CUT_SHORT:
+            if not errors_by_source[name]:
+                raise AuditIntegrityError(f"Source replay run {replay_from}: source {name!r} was cut short without a recorded reason")
+            cut_short = errors_by_source[name][-1].error
         result[name] = AuditedSource(
             name=name,
             source_run_node_id=record.source_node_id,
@@ -607,5 +629,6 @@ def prepare_audited_sources(
             field_resolution=resolution.resolution_mapping if resolution is not None else None,
             normalization_version=record.normalization_version,
             validation_errors=tuple(errors_by_source[name]),
+            cut_short=cut_short,
         )
     return result

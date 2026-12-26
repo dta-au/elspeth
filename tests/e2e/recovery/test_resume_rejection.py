@@ -216,7 +216,7 @@ class TestResumeRejection:
                     source_node_id="source",
                     source_name="source",
                     plugin_name="test_source",
-                    lifecycle_state="loaded",
+                    lifecycle_state="exhausted",
                     config_hash=fake_sha256("test"),
                     schema_json='{"properties": {"id": {"type": "integer"}, "value": {"type": "integer"}}, "required": ["id", "value"]}',
                     schema_contract_json=contract_json,

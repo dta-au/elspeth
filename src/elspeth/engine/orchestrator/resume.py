@@ -89,7 +89,7 @@ from elspeth.core.landscape.group_settlement import GroupSettlementReads
 from elspeth.core.landscape.held_locks import START_STOPS, LockWaitStopped, RunLockWaits, limit_waits
 from elspeth.core.landscape.run_lifecycle_repository import _IMMUTABLE_SUCCESS_RUN_STATUSES
 from elspeth.core.landscape.run_start_admission import RunStartAdmissionState
-from elspeth.core.landscape.schema import rows_table, run_start_admissions_table, runs_table
+from elspeth.core.landscape.schema import RunSourceLifecycleState, rows_table, run_start_admissions_table, runs_table
 from elspeth.core.landscape.source_lifecycle import incomplete_sources as incomplete_source_states
 from elspeth.core.payload_ledger.arbitration import repeat_while_held
 from elspeth.core.payload_ledger.dependencies import PayloadDependencyPlan
@@ -239,6 +239,7 @@ def pending_source_snapshot_rows(
     run_id: str,
     config: PipelineConfig,
     graph: ExecutionGraph,
+    source_lifecycle_by_source: Mapping[NodeID, str],
 ) -> tuple[tuple[tuple[str, NodeID, int, SourceRow], ...], int]:
     """Verify the ingested prefix against sealed source emissions and return its suffix."""
     source_id_map = build_source_id_map(graph)
@@ -260,18 +261,23 @@ def pending_source_snapshot_rows(
             source_id=source_id,
             source_name=source_name,
         )
+        # The status and the closing line of the resumed run come from the
+        # recorded state, so the sealed copy must tell the same end.
+        recorded_cut_short = source_lifecycle_by_source[source_id] == RunSourceLifecycleState.CUT_SHORT
+        if recorded_cut_short is not (snapshot.cut_short is not None):
+            raise AuditIntegrityError(f"Source {source_name!r} sealed snapshot disagrees with the recorded end of the source")
         with db.engine.connect() as conn:
             ingested = conn.execute(
                 select(rows_table.c.row_index, rows_table.c.source_row_index)
                 .where(rows_table.c.run_id == run_id, rows_table.c.source_node_id == source_id)
                 .order_by(rows_table.c.row_index)
             ).all()
-        if len(ingested) > len(snapshot) or any(
-            row_index != ordinal or source_row_index != snapshot[ordinal].source_row_index
+        if len(ingested) > len(snapshot.rows) or any(
+            row_index != ordinal or source_row_index != snapshot.rows[ordinal].source_row_index
             for ordinal, (row_index, source_row_index) in enumerate(ingested)
         ):
             raise AuditIntegrityError(f"Source {source_name!r} ingested rows differ from its sealed snapshot prefix")
-        pending.extend((source_name, source_id, ordinal, row) for ordinal, row in enumerate(snapshot[len(ingested) :], len(ingested)))
+        pending.extend((source_name, source_id, ordinal, row) for ordinal, row in enumerate(snapshot.rows[len(ingested) :], len(ingested)))
     return tuple(pending), 0 if next_ingest_sequence is None else next_ingest_sequence + 1
 
 
@@ -954,6 +960,7 @@ class ResumeCoordinator:
             rows_routed_failure=result.rows_routed_failure,
             routed_destinations=result.routed_destinations,
             collector_groups_failed=result.collector_groups_failed,
+            sources_cut_short=result.sources_cut_short,
         )
 
         return result
@@ -1249,6 +1256,7 @@ class ResumeCoordinator:
                 run_id,
                 config,
                 graph,
+                state.source_lifecycle_by_source,
             )
 
             # F1 QUIESCENCE GATE: the resume's work is the run's durable

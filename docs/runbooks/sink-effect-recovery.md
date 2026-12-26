@@ -2,7 +2,7 @@
 
 Use this runbook when a run has durable sink debt, an effect lease expired, or
 an external call may have completed without its response reaching ELSPETH. It
-applies to Landscape schema epoch 55 and the `sink-effect-v1` protocol. A
+applies to Landscape schema epoch 56 and the `sink-effect-v1` protocol. A
 Landscape store still at epoch 31 or below predates aggregation result
 receipts, any store below epoch 33 predates the composite token-outcome
 access path, any store below epoch 34 predates the unified-lineage
@@ -24,7 +24,8 @@ ledger. Keep the payload store with its Landscape database for recovery.
 Epoch 54 records the decision behind each failed row awaiting sink delivery.
 Recovery refuses to retry delivery if the decision and the original
 scheduler event disagree. Epoch 55 lets the end of a payload pin and of a run's
-reservation move later while its owner makes progress.
+reservation move later while its owner makes progress. Epoch 56 records a source
+that was not read to its end as `cut_short`.
 The sink-effect protocol is unchanged. A limiter refusal with
 `request_sent=false` means that particular request never left the client.
 It tells you nothing about an earlier attempt.
