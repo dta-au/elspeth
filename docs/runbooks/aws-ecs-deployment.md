@@ -1466,9 +1466,10 @@ first person.
 
 An existing pool crossing a schema boundary is outside the current deployment
 policy. Stop candidate deployment and preserve its existing Sessions and
-Landscape stores. The [identity workflow cutover handoff](identity-workflow-cutover.md)
-is historical context, not permission to drop, recreate, restamp or restore
-those stores under this policy.
+Landscape stores. For a separate fresh deployment, the
+[identity workflow cutover handoff](identity-workflow-cutover.md) describes how
+to admit the same people again. It is not permission to drop, recreate, restamp
+or restore those stores under this policy.
 
 The legacy browser-client settings (`oidc_*`), the browser-origin allowlist
 and the Cognito access-token audience-claim mode are deleted; a task

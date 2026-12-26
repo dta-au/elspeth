@@ -353,9 +353,9 @@ decisions.
 
 For a later candidate that has used identity administration, the window also
 needs the [identity workflow cutover handoff](identity-workflow-cutover.md):
-export the stopped store's identity, grant and approver-edge cohort before the
-drop; re-admit eligible people after initialization; and issue the notice only
-after that re-admission succeeds. Measure the candidate's final epochs at its
+export the identity, grant and approver-edge cohort from the stopped store,
+which stays unchanged; re-admit eligible people in the new store; and issue the
+notice only after that re-admission succeeds. Measure the candidate's final epochs at its
 exact commit rather than carrying forward the 0.8.1 values above.
 
 Deployments crossing the 0.7.0 boundary from an older release must also account
@@ -1007,7 +1007,7 @@ HTTP 500, and no `UnresolvedInterpretationPlaceholderError`. Any of these in
 the journal means the deploy is not clean — stop and inspect before handing
 staging back to users.
 
-Before handing staging back to users, verify the `user_secrets` outcome the operator chose in the preconditions. Confirm the affected composer/provider flow reports the expected missing-secret state and that the operator has re-entered or reseeded any required staging secrets. Never reopen the predecessor archive in the current release. On the 0.8.0 cutover, every local account is `pending` until an operator activates it, per [Every local account lands `pending` after this reset](#every-local-account-lands-pending-after-this-reset). On a later identity-workflow cutover, finish the [cohort re-admission and notice](identity-workflow-cutover.md#recreate-and-re-admit-within-the-window) before handing the service back.
+Before handing staging back to users, verify the `user_secrets` outcome the operator chose in the preconditions. Confirm the affected composer/provider flow reports the expected missing-secret state and that the operator has re-entered or reseeded any required staging secrets. Never reopen the predecessor archive in the current release. On the 0.8.0 cutover, every local account is `pending` until an operator activates it, per [Every local account lands `pending` after this reset](#every-local-account-lands-pending-after-this-reset). On a later identity-workflow cutover, finish the [cohort re-admission and notice](identity-workflow-cutover.md#admit-people-again-in-the-new-store) before handing the service back.
 
 At the **end of the deploy window**, destroy or secure the archive directories created above. Each is a long-lived copy of live encrypted secret material. It is only inert if `settings.secret_key` was **rotated** during this deploy; if the key was reused, the archive is decryptable with the running app's key, so an unattended snapshot directory is equivalent to leaving a readable copy of every staging secret on disk. Deriving the encryption key from `settings.secret_key` rather than using it raw does not change that conclusion: the derivation is deterministic and unsalted, so holding `settings.secret_key` still yields the key the archived rows were written under. If evidence retention requires keeping an archive, rotate `settings.secret_key` or move the archive to access-controlled storage.
 

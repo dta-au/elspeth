@@ -1,89 +1,84 @@
 # Identity workflow cutover: operator handoff
 
-Use this handoff for a pre-1.0 release that recreates the Sessions store after
-identity administration has been used. The database owner performs the
-destructive archive/drop/recreate action during a stopped-service window. This
-document is a procedure and a record template, not evidence that a cutover has
-occurred. Complete it against the final candidate commit after the integrated
-identity tests and release gates have finished. The current development base
-has Sessions epoch 63 and Landscape epoch 43; measure the final candidate
-values instead of copying those numbers into the operator record.
+Use this handoff when a new release does not support the Sessions store you
+have and people were admitted in that store. Nothing is dropped: the old stores
+stay unchanged with the release that wrote them, the new release gets new, empty
+databases, and an administrator admits the people again there.
+
+The order is:
+
+1. Stop the service.
+2. Export the people, their roles and their approvers from the stopped old store.
+3. Leave the old stores as they are and set up new targets.
+4. Admit the people again in the new store.
+5. Send the notice and restore traffic.
+
+This document is a procedure and a record template, not evidence that a cutover
+has occurred. The rule for a store that a release does not support is in the
+[store compatibility runbook](staging-session-db-recreation.md#current-procedure).
+Where a platform runbook allows only fresh deployments, that rule applies; this
+page does not lift it.
 
 ## Before stopping the service
 
-Record the exact candidate SHA, package version, both schema epoch constants,
-the installed Sessions and Landscape epochs, and whether the candidate's signed
-Landscape export includes `compartment_id`. Read the constants from
-`src/elspeth/web/sessions/models.py` and `src/elspeth/core/landscape/schema.py`
-at that SHA and the installed values with `elspeth doctor deployment --json`
-(or the platform-specific doctor). Confirm the deployed configuration's
-`workflow_governance`, `compartment_id`, registration mode, token/storage quota
-defaults, and the approved identity cohort. Record the database owner's archive
-location and how the former audit exports will remain accessible. Do not include
-secrets or raw IdP claims in this record.
+Record the exact commit of the new release, its package version, and the schema
+version of both stores, installed and expected. The upgrade notes name the
+versions that the new release expects. Read the installed versions with
+read-only queries:
 
-Use the [session DB reset runbook](staging-session-db-recreation.md) for the
-pre-1.0 recreate rule and the [identity provider guide](../guides/identity-providers.md)
-for first-admin bootstrap. The old image cannot reopen a recreated store whose
-epoch or contract has changed. Keep traffic drained and repair the candidate
-forward if initialization or admission fails. There is no in-place VM rebuild.
+- SQLite: `sqlite3 -readonly <database> 'PRAGMA user_version;'`
+- PostgreSQL: `SELECT store_kind, schema_epoch FROM elspeth_schema_identity;`
 
-## Archive and export before dropping the old store
+If both stores have the expected version and the new release opens them, you do
+not need this page.
 
-Stop all writers. Archive both stores and their required evidence under the
-database owner's access controls. Export from the **stopped live Sessions
-store**, before dropping it. Keep the three CSVs beside the archive with the
-same access controls. The archive preserves historical IDs; the CSVs give the
-operator the identities and unrevoked grants/edges to consider restoring.
-Before export, measure both stored provider/kind mismatches on the stopped
-store. Run `SELECT identity_id, provider, kind, access_state FROM identities
-WHERE (provider = 'service' AND kind <> 'service') OR (provider <> 'service'
-AND kind = 'service') ORDER BY identity_id;` and record every returned row in
-the compatibility record. Exclude mismatched rows and their grants from
-re-admission; use the archive for investigation and a separately approved
-repair. A historical `provider='service', kind='human'` row with an active,
-unscoped `admin` grant can count as the sole human administrator and make
-operator bootstrap refuse before the recreate. Resolve that lockout with the
-database owner before enabling governance; after recreation appoint a valid
-human bootstrap identity rather than restoring the malformed row. A
-browser-provider row with `kind='service'` is also excluded even if it has a
-workload grant. The current human pre-provision path refuses the first pairing,
-but old stores may contain either direction.
-Select only the columns below. The one-time mapping **does** retain the
-administrator-entered `username` and `organisation_id` so those values can be
-restored. Keep it beside the protected database archive. Do not export raw IdP
-claims, email, display name, or `subject_email_at_first_seen`. An expired but
-unrevoked grant is exported so its lapsed outcome can be recorded. A revoked
-grant or edge stays only in the
-archive. Empty edge output is valid; an empty identity or grant cohort requires
-an explicit first-install or no-grant decision in the compatibility record.
+Confirm the configured `workflow_governance`, `compartment_id`, registration
+mode, token and storage quota defaults, and the list of people to admit. Decide
+where the old stores and the exported files stay and who may read them. Do not
+put secrets or raw identity provider claims in this record.
 
-For SQLite, the stopped-service reset procedure sets `DB_PATH` and
-`SNAPSHOT_DIR`. Run this in a separate operator shell while its export pause is
-waiting, supplying those resolved values. SQLite timestamps in this store are
-UTC naive text; the SQL emits the UTC `Z` form expected by the admin requests.
+## Export the people from the stopped old store
+
+Stop all writers first, and keep them stopped. Back up both databases with their
+payload folder as usual. The export only reads the old store. It writes three
+CSV files: the people, their unrevoked roles, and their unrevoked approver
+relationships. Keep the files with the same access controls as the databases.
+
+The files hold the administrator-entered `username` and `organisation_id`, so
+that you can restore them. Do not add raw claims, e-mail addresses or display
+names. A role that has expired but was not revoked is exported, so that its
+outcome can be recorded. Revoked roles and relationships are not exported; the
+old store still has them.
+
+For SQLite, run this on the host. `STORE_USER` is the account that owns the
+database file. SQLite keeps these times in UTC without a zone; the query adds the
+`Z` that the administration API expects. Reading can leave an empty `-wal` file
+and a `-shm` file beside the database; leave them there.
 
 ```bash
 set -euo pipefail
 umask 077
-: "${DB_PATH:?resolved path of the stopped live Sessions store}"
-: "${SNAPSHOT_DIR:?directory holding the archived Sessions store}"
-sudo install -m 0600 /dev/null "$SNAPSHOT_DIR/identity-mapping.pre.csv"
-sudo install -m 0600 /dev/null "$SNAPSHOT_DIR/identity-grants.pre.csv"
-sudo install -m 0600 /dev/null "$SNAPSHOT_DIR/identity-relationships.pre.csv"
-sqlite3 -header -csv "$DB_PATH" "
+: "${OLD_DB_PATH:?path of the stopped old Sessions database}"
+: "${EXPORT_DIR:?protected directory for the exported files}"
+: "${STORE_USER:?account that owns the old Sessions database}"
+sudo test -f "$OLD_DB_PATH"
+sudo install -d -m 0700 "$EXPORT_DIR"
+sudo install -m 0600 /dev/null "$EXPORT_DIR/identity-mapping.pre.csv"
+sudo install -m 0600 /dev/null "$EXPORT_DIR/identity-grants.pre.csv"
+sudo install -m 0600 /dev/null "$EXPORT_DIR/identity-relationships.pre.csv"
+sudo -u "$STORE_USER" sqlite3 -readonly -header -csv "$OLD_DB_PATH" "
   SELECT provider, subject, identity_id AS pre_cutover_identity_id,
          username, organisation_id, kind, access_state
   FROM identities ORDER BY provider, subject
-" | sudo tee "$SNAPSHOT_DIR/identity-mapping.pre.csv" >/dev/null
-sqlite3 -header -csv "$DB_PATH" "
+" | sudo tee "$EXPORT_DIR/identity-mapping.pre.csv" >/dev/null
+sudo -u "$STORE_USER" sqlite3 -readonly -header -csv "$OLD_DB_PATH" "
   SELECT i.provider, i.subject, r.identity_id AS pre_cutover_identity_id,
          r.role, r.scope, replace(r.expires_at, ' ', 'T') || 'Z' AS expires_at
   FROM identity_roles AS r JOIN identities AS i ON i.identity_id = r.identity_id
   WHERE r.revoked_at IS NULL
   ORDER BY i.provider, i.subject, r.role, r.scope
-" | sudo tee "$SNAPSHOT_DIR/identity-grants.pre.csv" >/dev/null
-sqlite3 -header -csv "$DB_PATH" "
+" | sudo tee "$EXPORT_DIR/identity-grants.pre.csv" >/dev/null
+sudo -u "$STORE_USER" sqlite3 -readonly -header -csv "$OLD_DB_PATH" "
   SELECT f.provider AS from_provider, f.subject AS from_subject,
          r.from_identity_id AS from_pre_cutover_identity_id,
          t.provider AS to_provider, t.subject AS to_subject,
@@ -95,177 +90,179 @@ sqlite3 -header -csv "$DB_PATH" "
   JOIN identities AS t ON t.identity_id = r.to_identity_id
   WHERE r.revoked_at IS NULL
   ORDER BY t.provider, t.subject, f.provider, f.subject
-" | sudo tee "$SNAPSHOT_DIR/identity-relationships.pre.csv" >/dev/null
-sudo test -f "$SNAPSHOT_DIR/identity-mapping.pre.csv"
-sudo test -f "$SNAPSHOT_DIR/identity-grants.pre.csv"
-sudo test -f "$SNAPSHOT_DIR/identity-relationships.pre.csv"
-sudo touch "$SNAPSHOT_DIR/identity-export.complete"
+" | sudo tee "$EXPORT_DIR/identity-relationships.pre.csv" >/dev/null
+sudo touch "$EXPORT_DIR/identity-export.complete"
 ```
 
-For PostgreSQL, the database owner runs `psql` on the host holding the archive.
-`SCHEMA_OWNER_SESSION_URL` must reach the stopped Sessions database; keep it in
-the operator's private environment and away from the service configuration.
-Choose an `ARCHIVE_DIR` owned by that operator. These are client-side `\copy`
-exports, so the CSVs are written on that host. The UTC conversion matters when
-the stored timestamp originally had a non-UTC offset.
+For PostgreSQL, run `psql` on the host that keeps the files. `OLD_SESSION_URL`
+is a `postgresql://` URL of the stopped old Sessions database; an account that
+can read the three tables is enough. Keep it out of the service configuration.
+These are client-side `\copy` exports, so `psql` writes the files on that host.
+The conversion to UTC matters when a stored time had another offset.
 
 ```bash
 set -euo pipefail
 umask 077
-: "${ARCHIVE_DIR:?directory holding the database archive for this window}"
-: "${SCHEMA_OWNER_SESSION_URL:?schema-owner URL of the stopped Sessions store}"
-psql "$SCHEMA_OWNER_SESSION_URL" --no-psqlrc --set=ON_ERROR_STOP=1 \
-  --command "\\copy (SELECT provider, subject, identity_id AS pre_cutover_identity_id, username, organisation_id, kind, access_state FROM identities ORDER BY provider, subject) TO '$ARCHIVE_DIR/identity-mapping.pre.csv' CSV HEADER" \
-  --command "\\copy (SELECT i.provider, i.subject, r.identity_id AS pre_cutover_identity_id, r.role, r.scope, to_char(r.expires_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') AS expires_at FROM identity_roles AS r JOIN identities AS i ON i.identity_id = r.identity_id WHERE r.revoked_at IS NULL ORDER BY i.provider, i.subject, r.role, r.scope) TO '$ARCHIVE_DIR/identity-grants.pre.csv' CSV HEADER" \
-  --command "\\copy (SELECT f.provider AS from_provider, f.subject AS from_subject, r.from_identity_id AS from_pre_cutover_identity_id, t.provider AS to_provider, t.subject AS to_subject, r.to_identity_id AS to_pre_cutover_identity_id, r.relationship_type, to_char(r.effective_from AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') AS effective_from, to_char(r.effective_until AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') AS effective_until FROM identity_relationships AS r JOIN identities AS f ON f.identity_id = r.from_identity_id JOIN identities AS t ON t.identity_id = r.to_identity_id WHERE r.revoked_at IS NULL ORDER BY t.provider, t.subject, f.provider, f.subject) TO '$ARCHIVE_DIR/identity-relationships.pre.csv' CSV HEADER"
-test -f "$ARCHIVE_DIR/identity-mapping.pre.csv"
-test -f "$ARCHIVE_DIR/identity-grants.pre.csv"
-test -f "$ARCHIVE_DIR/identity-relationships.pre.csv"
-touch "$ARCHIVE_DIR/identity-export.complete"
+: "${EXPORT_DIR:?protected directory for the exported files}"
+: "${OLD_SESSION_URL:?postgresql:// URL of the stopped old Sessions database}"
+mkdir -p "$EXPORT_DIR"
+psql "$OLD_SESSION_URL" --no-psqlrc --set=ON_ERROR_STOP=1 \
+  --command "\\copy (SELECT provider, subject, identity_id AS pre_cutover_identity_id, username, organisation_id, kind, access_state FROM identities ORDER BY provider, subject) TO '$EXPORT_DIR/identity-mapping.pre.csv' CSV HEADER" \
+  --command "\\copy (SELECT i.provider, i.subject, r.identity_id AS pre_cutover_identity_id, r.role, r.scope, to_char(r.expires_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') AS expires_at FROM identity_roles AS r JOIN identities AS i ON i.identity_id = r.identity_id WHERE r.revoked_at IS NULL ORDER BY i.provider, i.subject, r.role, r.scope) TO '$EXPORT_DIR/identity-grants.pre.csv' CSV HEADER" \
+  --command "\\copy (SELECT f.provider AS from_provider, f.subject AS from_subject, r.from_identity_id AS from_pre_cutover_identity_id, t.provider AS to_provider, t.subject AS to_subject, r.to_identity_id AS to_pre_cutover_identity_id, r.relationship_type, to_char(r.effective_from AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') AS effective_from, to_char(r.effective_until AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') AS effective_until FROM identity_relationships AS r JOIN identities AS f ON f.identity_id = r.from_identity_id JOIN identities AS t ON t.identity_id = r.to_identity_id WHERE r.revoked_at IS NULL ORDER BY t.provider, t.subject, f.provider, f.subject) TO '$EXPORT_DIR/identity-relationships.pre.csv' CSV HEADER"
+touch "$EXPORT_DIR/identity-export.complete"
 ```
 
-Compare the CSV headers and row totals with read-only queries on the stopped
-store before dropping it. In particular, count **all** `identities`, all
-`identity_roles WHERE revoked_at IS NULL`, and all
-`identity_relationships WHERE revoked_at IS NULL`; a header-only CSV means
-zero rows, not a failed export. SQLite emits a zero-byte file for a zero-row
-query. The `identity-export.complete` marker is written only after the three
-commands exit successfully; it does not replace the row-total comparison.
-Preserve the archive and CSVs according to the
-deployment's evidence-retention decision. The pre-window export, not a later
-read of the archive, is the working input for re-admission.
+Compare the row totals with read-only queries on the old store: all rows of
+`identities`, the rows of `identity_roles` with `revoked_at IS NULL`, and the
+rows of `identity_relationships` with `revoked_at IS NULL`. For no rows, SQLite
+writes an empty file and PostgreSQL a header only. No relationships is a valid
+result. No people or no roles needs an explicit decision in the record. The
+`identity-export.complete` file says only that the commands ended without an
+error; it does not replace this comparison.
 
-## Recreate and re-admit within the window
+In the people file, find rows whose `provider` is `service` and whose `kind` is
+not, or the reverse. Record them and leave them and their roles out of the
+admission below.
 
-The database owner drops/recreates both stale stores and initializes them with
-the final candidate's schema-owner credentials. Verify both installed epochs
-and the doctor's structural and semantic checks before starting ordinary
-traffic. A recreated Sessions store has no old identities or session-token
-subjects. Every old bearer session fails its next authenticate/refresh and the
-user must sign in again. Encrypted Composer secrets, sessions/chat, workflow
-requests, library rows and run history in the old stores do not return; the
-archive and pre-window signed exports remain evidence.
+Individual quotas are not in these files. Record the ones you want to keep from
+the old store.
 
-Restore using the current authenticated administration API; do not insert
-identity, role, relationship or quota rows with ad-hoc SQL:
+## Keep the old stores and set up new targets
 
-1. Bootstrap a consistent human administrator whose exported identity was
-   active and had an unscoped, unexpired `admin` grant. Use `elspeth composer
-   users bootstrap-admin PROVIDER SUBJECT --username USERNAME
-   --organisation-id ORGANISATION_ID --note TEXT` and the approved quota
-   defaults. Supply the exported `username` exactly; omit
-   `--organisation-id` when the CSV cell is empty. Record the new
-   `identity_id` and bootstrap grant's `role_id` from
-   `GET /api/auth/admin/roles?identity_id=...`. If no exported grant is
-   eligible, the deployment owner must name a new appointment and record it
-   as such; an expired old grant is not silently extended.
-2. For each other consistent exported `kind=human, access_state=active` row,
-   call `POST /api/auth/admin/identities` with its `provider`, `subject`, exact
-   `username`, `organisation_id` when nonempty, `role: "none"`, and a nonempty
-   restoration note. Record the returned new
-   `identity_id` next to `pre_cutover_identity_id`. Compare the stored
-   `username` and `organisation_id` through the admin identity view before
-   restoring grants. Do not auto-activate pending, disabled, or service
-   identities. Existing local accounts in
-   `auth.db` still need an active Sessions identity; a password alone does not
-   re-admit them.
-3. Restore each unrevoked grant for a restored identity only if its
-   `expires_at` is empty or still later than the current UTC instant. Use
-   `POST /api/auth/admin/roles` with the new `identity_id`, exact `role`,
-   `scope`, `expires_at` and a note. Omit empty `scope`/`expires_at`; never
-   replace an expiry with a later one. Record the returned `role_id`. Mark a
-   grant that expires before or during the call `lapsed` and verify no new row
-   was created. The bootstrap `admin` grant is already restored. If that
-   bootstrap changed an expiring grant into a permanent one, record the
-   exception and use a second active administrator to revoke/regrant with the
-   original expiry when possible. Respect the last-admin protection and the
-   `admin` versus workload-role exclusion; record any deliberate new
-   appointment or non-restoration.
-4. Restore each unrevoked `approver` relationship only if both endpoints were
-   restored and its `from` identity still has an active `approver` role. Use
-   `POST /api/auth/admin/relationships` with new endpoint IDs, the exported
-   `relationship_type`, `effective_from`, `effective_until`, and a note.
-   Record the returned `relationship_id`; otherwise mark `not_restored`.
-   The time window is an annotation, and a default-approver edge supplies a
-   suggestion and scoped audit/curator reachability. It does **not** limit
-   approval decisions: any active non-author identity with the `approver`
-   role may inspect and decide an open request. The addressed approver sorts
-   first in the inbox.
-5. Save `identity-mapping.<window>.csv` with the new ID (empty for an
-   excluded row); `identity-grants.<window>.csv` with `restored_role_id` and
-   `bootstrap`, `restored`, `lapsed`, or `not_restored`; and
-   `identity-relationships.<window>.csv` with `restored_relationship_id` and
-   `restored` or `not_restored`. Keep them beside the pre-window CSVs. List
-   identities, grants and edges through the admin API and compare ID,
-   `username`, `organisation_id`, scope, expiry and window values. Confirm an
-   admitted identity can sign in and
-   that chargeable admission gives the intended quota result.
+Leave both old databases, their sidecar files and their payload folder where
+they are. Do not delete, change or restamp them. They keep the conversations,
+runs, approvals and audit records, and only the release that wrote them reads
+them. Keep that release available for as long as you need those records.
 
-With `workflow_governance=on`, require readiness to pass with a configured
-`compartment_id`, closed registration for local auth, and at least one active
-non-author approver for the intended workflow. Recreated compositions need
-fresh approvals; a later rejection for a state retires earlier approvals for
-that state and blocks its run. Verify one representative request, inspected
-state, decision and run admission before reopening ordinary traffic. A signed
-Landscape export from the candidate must include `compartment_id`; record the
-export version and verifier outcome in the compatibility record. The
-compartment-ingress proof includes chat-pasted text when it creates a
-composition state. A reviewer attestation requires an open exact-state review
-request for that reviewer; recreate those requests rather than carrying over
-old attestations. No old approval, review request, attestation, or library
-entry is copied into the new store.
+Give the new release its own databases and an empty payload folder:
 
-## Deployment shape
-
-| Shape | Schema-owner action | Candidate and cohort handoff |
+| Deployment | Old stores | New targets |
 | --- | --- | --- |
-| ECS/Fargate, PostgreSQL | Stop old tasks; archive/export, drop and recreate both databases; run the schema-owner `doctor aws-ecs --init-schema` task. | Use the [ECS schema compatibility gate](aws-ecs-deployment.md#3-apply-the-schema-compatibility-gate) for a release cutover. The [ordinary ECS redeploy](aws-ecs-existing-service-redeploy.md) assumes current schemas. Bootstrap the admin, restore the cohort, then enable traffic. |
-| Azure Container Apps, PostgreSQL | Drain old revision; archive/export, drop and recreate both databases; rerun the [cold-install schema Job](azure-container-apps-cold-install.md). | Apply the candidate revision only after schema initialization. The [ordinary ACA redeploy](azure-container-apps-existing-service-redeploy.md) assumes current schemas. Restore the cohort before its authenticated check and traffic handback. |
-| VM, SQLite | Stop service; archive the Sessions and Landscape file/sidecar sets and export the cohort; recreate both stale files. | Use the [SQLite reset](staging-session-db-recreation.md#staging-reset-for-elspethexamplegovau) and [VM upgrade](ansible-ubuntu-deployment.md). Restore the cohort before traffic. |
-| VM, external PostgreSQL | Stop service; archive/export, drop and recreate both databases; run `elspeth doctor deployment --init-schema` with schema-owner URLs. | Return to least-privileged runtime URLs, run the [VM external-state doctor](ansible-ubuntu-deployment.md), and restore the cohort before traffic. |
+| VM, SQLite | Stay in the old data and payload folders. | Create new folders and point the environment file at them, as described in [Upgrade validation: SQLite](ansible-ubuntu-deployment.md#upgrade-validation-sqlite). The first start creates the databases. |
+| VM, external PostgreSQL | Both databases and the data and payload folders stay. | The database owner creates two new databases. Create new data and payload folders as in steps 1 to 4 for SQLite, point the environment file at the new databases and folders, then follow [Initialize external schemas once](ansible-ubuntu-deployment.md#initialize-external-schemas-once). |
+| ECS/Fargate, PostgreSQL | Both databases and their payload directory stay. | Only a fresh deployment is supported. Its new databases are initialized in the [schema compatibility gate](aws-ecs-deployment.md#3-apply-the-schema-compatibility-gate). |
+| Azure Container Apps, PostgreSQL | Both databases and their payload share stay. | Only a fresh deployment is supported. Follow the [cold-install runbook](azure-container-apps-cold-install.md). |
 
-Kubernetes follows the separate K8 deployment work after this handoff; do not
-infer a Kubernetes cutover from one of these four procedures.
+Kubernetes has no cutover procedure yet. Do not infer one from this table.
 
-## Compatibility record and notice
+Before you admit anyone, verify that both new databases have the expected
+version and that `/api/ready` returns HTTP 200. Keep public traffic away until
+the end of the next section. The previous release must not open the new stores.
 
-Fill this ordinary operator record for the actual deployment window. Store it
-with the database archive and completed mapping files; it is not a signed plan
-or a substitute for the product's signed audit export.
+## Admit people again in the new store
+
+A new Sessions store has no people in it. Old browser sessions are refused, so
+everyone signs in again. Saved Composer secrets, conversations, workflow
+requests, library entries and run history are not in the new stores.
+
+Use the commands and the administration API below. Do not insert people, roles,
+relationships or quotas with SQL.
+
+1. **Create the first administrator.** Choose a person from the export who was
+   active, whose `kind` is `human`, and who had an `admin` role without a scope
+   that has not expired. Without such a person, the deployment owner names one;
+   record that as a new appointment. Run the command as the service account:
+
+   ```bash
+   elspeth composer users bootstrap-admin PROVIDER SUBJECT \
+     --username USERNAME --organisation-id ORGANISATION_ID \
+     --note "Admission after the move to new stores"
+   ```
+
+   Give `username` exactly as exported, and omit `--organisation-id` when that
+   cell is empty. The command uses `ELSPETH_WEB__SESSION_DB_URL` and
+   `ELSPETH_WEB__LANDSCAPE_URL` if its environment has them. Otherwise name the
+   **new** data folder with `--data-dir`. If the deployment has quota defaults,
+   give both `--quota-tokens-per-day` and `--quota-storage-bytes`. The command
+   prints the new identity ID. It grants `admin` without an expiry and is refused
+   once an active human administrator exists.
+2. **Admit the other people.** Sign in as that administrator. For each other
+   exported person with `kind` `human` and `access_state` `active`, call
+   `POST /api/auth/admin/identities` with `provider`, `subject`, `username`,
+   `organisation_id` when it is not empty, `role: "none"` and a note. Record the
+   new `identity_id` next to the old one. Do not admit pending, disabled or
+   service identities this way. A local account in a copied `auth.db` also needs
+   this step: its password alone does not admit it.
+
+   If the call answers `identity_already_exists`, the person tried to sign in
+   before you admitted them. Find them with
+   `GET /api/auth/admin/identities?access_state=pending` and call
+   `POST /api/auth/admin/identities/{identity_id}/activate` with `role: "none"`
+   and a note. This does not set an `organisation_id`; record the difference. To
+   avoid it, admit everyone before you restore traffic.
+3. **Restore the roles.** For each exported role of a person you admitted, call
+   `POST /api/auth/admin/roles` with the new `identity_id`, the `role`, a note,
+   and `scope` and `expires_at` when they are not empty. Never extend an expiry.
+   If it has passed, skip the role and record it as `lapsed`. The first
+   administrator already has `admin`. One person cannot hold `admin` together
+   with `user`, `approver`, `reviewer` or `curator`, so an administrator who
+   builds pipelines needs a second account with the role `user`.
+4. **Restore the approvers.** For each exported relationship whose two people
+   you admitted, call `POST /api/auth/admin/relationships` with the new
+   `from_identity_id` and `to_identity_id`, the `relationship_type`, a note, and
+   `effective_from` and `effective_until` when they are not empty. The `from`
+   person must hold an active `approver` role, and a person has one default
+   approver. The relationship suggests an approver. It does not limit who may
+   decide: any active person with the role `approver`, other than the author, may
+   decide an open request.
+5. **Compare and record.** List people, roles and relationships with
+   `GET /api/auth/admin/identities?access_state=active`,
+   `GET /api/auth/admin/roles` and `GET /api/auth/admin/relationships`. Compare
+   `username`, `organisation_id`, scope, expiry and time window with the export.
+   Save three completed files beside the export:
+   `identity-mapping.<window>.csv` with the new ID, or empty for a person left
+   out; `identity-grants.<window>.csv` with the new role ID and `bootstrap`,
+   `restored`, `lapsed` or `not_restored`; and
+   `identity-relationships.<window>.csv` with the new relationship ID and
+   `restored` or `not_restored`.
+6. **Check the result.** Confirm that an admitted person can sign in and that a
+   person with the role `user` can build and run a pipeline within the intended
+   quota.
+
+With `workflow_governance=on`, readiness needs a configured `compartment_id`
+and, for local sign-in, a registration mode other than `open`. The intended
+workflow needs at least one active approver who is not its author. Pipelines
+built again in the new store need new approvals and new review requests; none is
+copied. Verify one request, decision and run before you restore traffic. A
+signed Landscape export of the new release must include `compartment_id`.
+
+## Record and notice
+
+Fill this ordinary operator record for the actual window. Store it with the
+exported files. It is not a signed plan or a substitute for the product's signed
+audit export.
 
 | Field | Recorded value |
 | --- | --- |
 | Deployment, window and release | `<deployment>; <start/end UTC>; <version>` |
-| Candidate and predecessor | `<exact candidate SHA/image digest>; <predecessor SHA/image digest>` |
-| Candidate Sessions / Landscape epochs | `<measured at candidate SHA>; <measured at candidate SHA>` |
-| Installed predecessor epochs and schema status | `<doctor output reference and measured values>` |
-| Archive/export decision and location | `<both stores, three CSVs, access/retention decision>` |
-| Recreated store and initialization result | `<database owner action; terminal doctor result>` |
-| Identity, grant and edge outcomes | `<completed CSV paths; excluded/lapsed/new appointments>` |
-| Provider/kind consistency | `<both mismatch directions measured; any sole-admin recovery decision>` |
-| Governance and quota check | `<readiness; approver; sample admission/refusal>` |
-| Signed export and ingress compatibility | `<format/version; compartment_id present; chat-paste ingress evidence; verifier result>` |
-| Rollback disposition | `old code forbidden on recreated stores; repair candidate forward` |
-| Notice and traffic handback | `<actual notice channel/time; operator's readiness and cohort decision>` |
+| New and previous release | `<exact commit or image digest>; <exact commit or image digest>` |
+| Expected Sessions / Landscape versions | `<from the upgrade notes>` |
+| Installed Sessions / Landscape versions | `<measured on the old stores>` |
+| Old stores | `<location of both databases and the payload folder; who may read them; how long they stay>` |
+| Exported files | `<location; row totals compared>` |
+| New stores | `<location; measured versions; readiness result>` |
+| People, roles and approvers | `<completed files; left out, lapsed, new appointments>` |
+| Governance and quota check | `<readiness; approver; sample run>` |
+| Signed export | `<format and version; compartment_id present; verifier result>` |
+| Rollback | `<previous release with its own configuration and old stores; work in the new stores is not in them>` |
+| Notice and traffic | `<channel and time; operator's decision>` |
 
-Send the notice only after the listed cohort has actually been re-admitted.
-Address it to the cohort and adapt the excluded-account sentence to the
-deployment's support channel. Do not send a claim that everyone was activated
-when the completed mapping shows otherwise.
+Send the notice only after the people it is addressed to have been admitted
+again. Do not say that everyone was admitted when the completed files show
+otherwise.
 
 ```text
-Subject: ELSPETH <deployment> database recreation — <date and window>
+Subject: ELSPETH <deployment> moved to new databases — <date and window>
 
-ELSPETH was unavailable while its Sessions and Landscape databases were
-recreated for <release>. The active accounts listed for this window have been
-re-activated by an administrator. All previous sessions are invalid; please
-sign in again. If sign-in is refused although your password is correct, contact
-<admin contact> for activation.
+ELSPETH was unavailable while it moved to new databases for <release>. An
+administrator has admitted the active accounts again. All previous sessions have
+ended; please sign in again. If sign-in is refused although your password is
+correct, contact <admin contact>.
 
-Stored Composer provider secrets must be entered again before a pipeline can
-use them. Composer sessions and chat, run history, workflow approvals, review
-requests and attestations, and the shared library start empty. Pre-window signed
-exports remain evidence; the operator retains the identity mapping that
-relates their old identity IDs to newly admitted accounts. Uploaded payload
-files remain in storage, although old session links to them do not return.
+Saved Composer secrets must be entered again before a pipeline can use them.
+Conversations, run history, workflow approvals, review requests and
+attestations, and the shared library start empty. The earlier records and
+uploaded files are kept with the old databases. Contact <admin contact> if you
+need something from them.
 ```

@@ -329,7 +329,7 @@ give the new release new folders:
 6. Admissions and roles are stored in `sessions.db`. Admit people again in the
    new store before you restore public service, with the export and re-admission
    steps of the
-   [identity workflow cutover](identity-workflow-cutover.md#recreate-and-re-admit-within-the-window).
+   [identity workflow cutover](identity-workflow-cutover.md#admit-people-again-in-the-new-store).
    Name the new data folder with `--data-dir` when you run
    `elspeth composer users bootstrap-admin`. The old stores stay in place.
 
