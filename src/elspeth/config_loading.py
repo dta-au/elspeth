@@ -76,16 +76,12 @@ def _admit_power_automate_effective_settings(settings: ElspethSettings, archive:
         raise ValueError("power_automate_execution_settings_differ")
 
 
-def _settings_sections(document: Mapping[Any, Any]) -> dict[str, Any]:
-    """The sections that are settings, their keys in lower case. Two keys that become one are refused.
+def _section_value(key: object, value: object) -> object:
+    """Compare all section names but only descend into settings.
 
-    Of any other section only the name is compared, not what stands in it:
-    ``secrets.mapping`` holds names of environment variables, where ``KEY``
-    and ``key`` are two.
+    In particular, secrets.mapping holds case-sensitive environment names.
     """
-    fields = ElspethSettings.model_fields
-    sections = _lowercase_schema_keys({key: value if str(key).lower() in fields else None for key, value in document.items()})
-    return {key: value for key, value in sections.items() if key in fields}
+    return value if str(key).lower() in ElspethSettings.model_fields else None
 
 
 def load_nonlive_settings_from_config_dict(
@@ -108,7 +104,10 @@ def load_nonlive_settings(config_path: Path, *, archive: PowerAutomateArchive) -
     raw = load_bounded_pipeline_yaml(config_path.read_text())
     if not isinstance(raw, Mapping):
         raise ValueError("Configuration must be a mapping")
-    _, context = project_power_automate_nonlive(_settings_sections(raw), archive)
+    sections = _lowercase_schema_keys({key: _section_value(key, value) for key, value in raw.items()})
+    _, context = project_power_automate_nonlive(
+        {key: value for key, value in sections.items() if key in ElspethSettings.model_fields}, archive
+    )
     settings = load_settings(config_path, source_settings=archive.settings, power_automate_archive=archive)
     _admit_power_automate_effective_settings(settings, archive)
     return LoadedNonliveSettings(settings, context)
@@ -464,10 +463,12 @@ def load_settings(
                 f"{requested_path.name}: the key in line {line} stands twice in its section; rename or remove one of them"
             ) from None
         # The names of the file are compared before the environment is mixed in: a variable is written in capitals and replaces a value of the file.
-        sections = {key.upper(): value for key, value in _settings_sections(document).items()}
+        normalized = _lowercase_schema_keys({key: _section_value(key, value) for key, value in document.items()})
+        sections = {key.upper(): value for key, value in normalized.items() if key in known_fields}
         dynaconf_settings.update(sections, loader_identifier=str(config_path))
     env_loader.load_from_env(dynaconf_settings, prefix="ELSPETH")
-    raw_config = _settings_sections(dynaconf_settings.as_dict())
+    normalized = _lowercase_schema_keys({key: _section_value(key, value) for key, value in dynaconf_settings.as_dict().items()})
+    raw_config = {key: value for key, value in normalized.items() if key in known_fields}
     from elspeth.plugins.infrastructure.power_automate_nonlive import has_power_automate_components, project_power_automate_nonlive
 
     if power_automate_archive is not None:

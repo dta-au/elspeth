@@ -391,14 +391,14 @@ def _snapshot(client: SyncASGITestClient, shared: _Shared) -> dict[str, Any]:
     return json.loads(_share_path(client, shared.payload_digest.removeprefix("sha256:")).read_bytes())
 
 
-def _issue_snapshot(client: SyncASGITestClient, shared: _Shared, saved: dict[str, Any]) -> str:
+def _issue_snapshot(client: SyncASGITestClient, shared: _Shared, saved: dict[str, Any], *, snapshot: bytes | None = None) -> str:
     signer = ShareTokenSigner(_TEST_SHARE_SIGNING_KEY)
     payload = signer.verify(shared.token)
     grant = client.app.state.share_grants.create(
         grant_id=str(uuid4()),
         scope="import",
         expires_at=payload.expires_at,
-        snapshot=canonical_json(saved).encode(),
+        snapshot=canonical_json(saved).encode() if snapshot is None else snapshot,
         files=tuple(_share_path(client, entry["sha256"]).read_bytes() for entry in saved["files"]),
     )
     return signer.sign(replace(payload, grant=grant, payload_digest=f"sha256:{grant.grant_hash}"))
@@ -848,6 +848,20 @@ def test_import_non_text_pipeline_name_is_refused_without_creating_a_session(
     assert resolved.json()["detail"]["error_type"] == "shared_pipeline_name_not_text"
     assert created_sessions == []
     assert _stored_session_ids(client, _CHRIS) == before
+
+
+def test_shared_import_keeps_one_emoji_in_the_opened_draft(client: SyncASGITestClient, actor: _Actor) -> None:
+    shared = _tom_shares(client, actor)
+    saved = _snapshot(client, shared)
+    saved["composition_snapshot"]["outputs"][0]["options"]["note"] = "😀"
+    snapshot = json.dumps(saved, ensure_ascii=True).encode()
+    assert rb"\ud83d\ude00" in snapshot
+    imported = _import(client, actor, _issue_snapshot(client, shared, saved, snapshot=snapshot))
+    assert imported.status_code == 201, imported.text
+    opened = client.get(f"/api/sessions/{imported.json()['session_id']}/state")
+    assert opened.status_code == 200, opened.text
+    assert opened.json()["id"] == imported.json()["state_id"]
+    assert opened.json()["outputs"][0]["options"]["note"] == "😀"
 
 
 def test_a_shared_pipeline_that_could_not_be_opened_is_refused_and_creates_nothing(

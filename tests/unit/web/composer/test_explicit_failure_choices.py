@@ -43,7 +43,7 @@ def _ordinary_failure_yaml(kind: str, route: object) -> str:
             }
         },
         "sinks": {
-            "PRIVATE_SINK_MARKER": {
+            "private_sink_marker": {
                 "plugin": "json",
                 "on_write_failure": route if kind == "sinks" else "discard",
                 "options": {"path": "outputs/out.json", "schema": {"mode": "observed"}},
@@ -56,7 +56,7 @@ def _ordinary_failure_yaml(kind: str, route: object) -> str:
                 "name": "PRIVATE_NODE_MARKER",
                 "plugin": "passthrough",
                 "input": "rows",
-                "on_success": "PRIVATE_SINK_MARKER",
+                "on_success": "private_sink_marker",
                 "on_error": route,
                 "options": {"schema": {"mode": "observed"}},
             }
@@ -68,7 +68,7 @@ def _ordinary_failure_yaml(kind: str, route: object) -> str:
 @pytest.mark.parametrize("route", [None, "", "   ", 42, "OMITTED"])
 def test_ordinary_yaml_failure_choice_is_nonblank_private_safe(kind, route):
     document = yaml.safe_load(_ordinary_failure_yaml(kind, route))
-    entry = document["sinks"]["PRIVATE_SINK_MARKER"] if kind == "sinks" else document[kind][0]
+    entry = document["sinks"]["private_sink_marker"] if kind == "sinks" else document[kind][0]
     field = "on_write_failure" if kind == "sinks" else "on_error"
     if route == "OMITTED":
         entry.pop(field)
@@ -85,7 +85,7 @@ def test_ordinary_yaml_failure_choice_is_nonblank_private_safe(kind, route):
 def test_ordinary_yaml_failure_choice_is_canonical_and_preserves_gate_discard(kind, route):
     document = yaml.safe_load(_ordinary_failure_yaml(kind, route))
     document["gates"] = [
-        {"name": "gate", "input": "rows", "condition": "True", "on_error": "discard", "routes": {"true": "PRIVATE_SINK_MARKER"}}
+        {"name": "gate", "input": "rows", "condition": "True", "on_error": "discard", "routes": {"true": "private_sink_marker"}}
     ]
     imported = composition_state_from_runtime_yaml(yaml.safe_dump(document))
     assert next(node for node in imported.nodes if node.node_type == "gate").on_error == "discard"
@@ -112,7 +112,7 @@ def test_unknown_yaml_named_choice_is_admitted_then_checked_against_the_graph(ki
 def test_yaml_gate_failure_choice_is_required_and_preserved(choice):
     document = yaml.safe_load(_ordinary_failure_yaml("sinks", "discard"))
     document["gates"] = [
-        {"name": "gate", "input": "rows", "condition": "True", "routes": {"true": "PRIVATE_SINK_MARKER"}, "on_error": choice}
+        {"name": "gate", "input": "rows", "condition": "True", "routes": {"true": "private_sink_marker"}, "on_error": choice}
     ]
     if choice is None:
         with pytest.raises(RuntimeYamlImportError, match="on_error") as caught:

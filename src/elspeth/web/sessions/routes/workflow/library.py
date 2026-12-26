@@ -485,7 +485,10 @@ def create_library_router() -> APIRouter:
             env_ref_names=env_ref_names,
         )
         await run_sync_in_worker(
-            require_draft_that_can_be_opened, source_state, remedy="Ask its publisher to correct the pipeline and publish it again."
+            require_draft_that_can_be_opened,
+            source_state,
+            dialect=request.app.state.session_engine.dialect,
+            remedy="Ask its publisher to correct the pipeline and publish it again.",
         )
         # The app supplies the ordinary YAML importer as a typed seam. Resolve
         # it before creating a session, so incomplete wiring cannot strand one.

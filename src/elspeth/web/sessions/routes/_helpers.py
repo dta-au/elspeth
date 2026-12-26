@@ -153,6 +153,7 @@ from elspeth.web.sessions._persist_payload import AuditMessageDraft
 from elspeth.web.sessions.audit_story_models import RunAuditStoryResponse
 from elspeth.web.sessions.audit_story_service import AuditStoryIntegrityError, AuditStoryService
 from elspeth.web.sessions.composer_operations import CONTEXT_BUDGET_FAILURE_CODE, ComposerRequiredRecoveryFailure
+from elspeth.web.sessions.converters import composition_save_columns
 from elspeth.web.sessions.converters import state_from_committed_record as _state_from_record
 from elspeth.web.sessions.models import composer_completion_events_table
 from elspeth.web.sessions.proposal_projection import project_composition_proposal
@@ -3010,7 +3011,7 @@ async def _state_data_from_composer_state(
         authoring,
         runtime,
     )
-    state_d = state.to_dict()
+    columns = composition_save_columns(state)
     surface_meta = dict(deep_thaw(composer_meta)) if composer_meta is not None else {}
     # Which predicate produced this row's ``is_valid``: this writer always
     # derives it through the strict authoring+runtime pipeline above
@@ -3032,11 +3033,7 @@ async def _state_data_from_composer_state(
     }
     return (
         CompositionStateData(
-            sources=state_d["sources"],
-            nodes=state_d["nodes"],
-            edges=state_d["edges"],
-            outputs=state_d["outputs"],
-            metadata_=state_d["metadata"],
+            **columns,
             is_valid=persisted_is_valid,
             validation_errors=persisted_errors,
             composer_meta=persisted_composer_meta,

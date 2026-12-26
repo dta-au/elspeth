@@ -10,6 +10,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import create_autospec
 from uuid import UUID, uuid4
 
 import pytest
@@ -17,13 +18,15 @@ import yaml
 from httpx import AsyncClient, Response
 from sqlalchemy import func, insert, null, select, update
 
+from elspeth.contracts.auth import IdentityProviderType
+from elspeth.contracts.secrets import WebSecretResolver
 from elspeth.contracts.session_operation import SessionOperationKind
 from elspeth.core.payload_store import FilesystemPayloadStore
 from elspeth.web.auth.middleware import get_current_user
 from elspeth.web.auth.models import UserIdentity
 from elspeth.web.composer.yaml_importer import composition_state_from_runtime_yaml
 from elspeth.web.coordination.identity_authority import RepositoryIdentityAuthority
-from elspeth.web.coordination.library_authority import RepositoryLibraryAuthority
+from elspeth.web.coordination.library_authority import LibraryForkSource, RepositoryLibraryAuthority
 from elspeth.web.coordination.repository import SessionOperationRecordDamagedError
 from elspeth.web.credential_guard import CredentialMaterialRefused, require_no_credential_material_in_state
 from elspeth.web.sessions.models import (
@@ -34,6 +37,7 @@ from elspeth.web.sessions.models import (
     sessions_table,
 )
 from elspeth.web.sessions.protocol import SessionNotFoundError, SessionRecord
+from elspeth.web.sessions.routes.composer.state import seed_state_from_runtime_yaml
 from elspeth.web.sessions.routes.workflow import library as library_routes
 from elspeth.web.sessions.routes.workflow.library import create_library_router
 from elspeth.web.sessions.telemetry import build_sessions_telemetry
@@ -378,7 +382,7 @@ def test_fork_invalid_yaml_refuses_before_session_creation_without_private_echo(
     response = client.post(f"/api/library/{published['entry_id']}/fork")
     assert response.status_code == 400
     assert "explicit non-empty failure choices" in response.text
-    assert "PRIVATE_" not in response.text
+    assert "private_" not in response.text.casefold()
     with engine.connect() as conn:
         assert conn.execute(select(func.count()).select_from(sessions_table)).scalar_one() == before
 
@@ -518,6 +522,36 @@ def test_a_fork_with_a_credential_in_an_option_is_refused_and_creates_no_session
     assert seeded == []
     with engine.connect() as conn:
         assert conn.execute(select(func.count()).select_from(sessions_table)).scalar_one() == before
+
+
+def test_fork_keeps_one_character_written_as_two_escapes(
+    library_client: tuple[SyncASGITestClient, _Actor, list[str]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client, actor, _events = library_client
+    _, published = _publish(client)
+    actor.identity_id = "carol"
+    assert client.post(f"/api/library/{published['entry_id']}/accept", json={}).status_code == 200
+    actor.identity_id = "bob"
+    authorize = client.app.state.library_authority.authorize_fork_source
+
+    def stored_source(
+        self: RepositoryLibraryAuthority, *, entry_id: str, forker_identity_id: str, provider: IdentityProviderType
+    ) -> LibraryForkSource:
+        source = authorize(entry_id=entry_id, forker_identity_id=forker_identity_id, provider=provider)
+        document = _ordinary_failure_yaml("sinks", "discard").replace("path: outputs/out.json", r'note: "\ud83d\ude00"')
+        return replace(source, payload_yaml=document)
+
+    monkeypatch.setattr(RepositoryLibraryAuthority, "authorize_fork_source", stored_source)
+    resolver = create_autospec(WebSecretResolver, instance=True)
+    resolver.list_refs.return_value = []
+    client.app.state.scoped_secret_resolver = resolver
+    client.app.state.library_state_seeder = seed_state_from_runtime_yaml
+    forked = client.post(f"/api/library/{published['entry_id']}/fork")
+    assert forked.status_code == 201, forked.text
+    opened = client.get(f"/api/sessions/{forked.json()['session_id']}/state")
+    assert opened.status_code == 200, opened.text
+    assert opened.json()["id"] == forked.json()["state_id"]
+    assert opened.json()["outputs"][0]["options"]["note"] == "😀"
 
 
 def test_a_fork_that_could_not_be_opened_is_refused_and_creates_no_session(
