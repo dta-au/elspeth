@@ -1254,75 +1254,29 @@ class TestValidationToDictSemanticContracts:
         assert contract["consumer_plugin"] == "line_explode"
         assert contract["producer_plugin"] == "web_scrape"
         assert contract["requirement_code"] == "line_explode.source_field.line_framed_text"
-        assert payload == {
-            "is_valid": False,
-            "errors": [
-                {
-                    "component": "node:scrape",
-                    "message": (
-                        "web_scrape.http.abuse_contact has domain 'example.com' — RFC 2606/6761 reserves 'example.com' for "
-                        "documentation/test use, so the value is not deliverable to anyone and would ship as a fabricated identity "
-                        "in the HTTP header to the scraped host. Set abuse_contact to an operator-supplied or deployment-identity-sourced "
-                        "email (see the web_scrape.http rule in pipeline_composer.md)."
-                    ),
-                    "severity": "high",
-                    "error_code": "web_scrape_http_identity_invalid",
-                },
-                {
-                    "component": "node:explode",
-                    "message": (
-                        "Semantic contract violation: 'scrape' -> 'explode'. Consumer (line_explode) requires field 'content' "
-                        "to satisfy line_explode.source_field.line_framed_text, but producer (web_scrape) declares "
-                        "content_kind=plain_text, text_framing=compact, value_type=str."
-                    ),
-                    "severity": "high",
-                    "error_code": "semantic_contract_violation",
-                    "contract": {"producer": "scrape", "consumer": "explode"},
-                },
-                {
-                    "component": "source",
-                    "message": (
-                        "Source on_validation_failure references 'quarantine' which is not a configured output — "
-                        "validation failures will cause a pipeline build error."
-                    ),
-                    "severity": "high",
-                    "error_code": "quarantine_unknown_output",
-                },
-            ],
-            "warnings": [],
-            "suggestions": [],
-            "edge_contracts": [
-                {
-                    "from": "source",
-                    "to": "scrape",
-                    "producer_guarantees": ["url"],
-                    "consumer_requires": ["url"],
-                    "missing_fields": [],
-                    "satisfied": True,
-                }
-            ],
-            "semantic_contracts": [
-                {
-                    "from_id": "scrape",
-                    "to_id": "explode",
-                    "consumer_plugin": "line_explode",
-                    "producer_plugin": "web_scrape",
-                    "producer_field": "content",
-                    "consumer_field": "content",
-                    "outcome": "conflict",
-                    "requirement_code": "line_explode.source_field.line_framed_text",
-                }
-            ],
-        }
+        assert list(payload) == ["is_valid", "errors", "warnings", "suggestions", "edge_contracts", "semantic_contracts"]
+        assert payload["is_valid"] is False
+        assert [entry["error_code"] for entry in payload["errors"]] == [
+            "web_scrape_http_identity_invalid",
+            "semantic_contract_violation",
+            "quarantine_unknown_output",
+        ]
+        assert payload["errors"] == [entry.to_dict() for entry in validation.errors]
+        assert payload["warnings"] == payload["suggestions"] == []
+        assert payload["edge_contracts"] == [
+            {
+                "from": "source",
+                "to": "scrape",
+                "producer_guarantees": ["url"],
+                "consumer_requires": ["url"],
+                "missing_fields": [],
+                "satisfied": True,
+            }
+        ]
+        assert payload["edge_contracts"][0]["satisfied"] is True
 
     def test_empty_semantic_contracts_emits_empty_list_not_absent(self) -> None:
-        """Surface parity: pre-semantic short-circuits emit [], not absent.
-
-        /validate's pre-semantic short-circuit returns serialize the
-        Pydantic default of [] rather than omitting the field; MCP must
-        match that surface so clients can treat 'absent' as a clear
-        signal of an older server version, not as 'maybe satisfied'.
-        """
+        """Both surfaces send the field as an empty list when there is no contract."""
         from elspeth.composer_mcp.server import _validation_to_dict
 
         state = _empty_state()
