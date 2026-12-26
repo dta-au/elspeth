@@ -3,16 +3,18 @@
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Callable, Iterator, Mapping
 from copy import deepcopy
 from dataclasses import asdict, replace
+from functools import partial
 from pathlib import Path
 from typing import Any
 
 import pytest
 
 from elspeth.web.composer.tool_dictionary.checker import RegistrarSnapshot
-from elspeth.web.composer.tool_dictionary.eligibility import Carrier, EntryPath
+from elspeth.web.composer.tool_dictionary.eligibility import Carrier, EntryPath, Lifecycle
 from elspeth.web.composer.tool_dictionary.owners import ToolId
 from elspeth.web.composer.tool_dictionary.records import (
     ClaimRef,
@@ -37,9 +39,10 @@ from elspeth.web.composer.tool_dictionary.yaml_contracts import (
 )
 from tests.unit.web.composer.tool_dictionary import binder
 from tests.unit.web.composer.tool_dictionary.binder import RULES, assess_tool, check_succession
-from tests.unit.web.composer.tool_dictionary.claim_rules import INSTRUCTED, MARKER, NO_OBJECT, OMITTED
+from tests.unit.web.composer.tool_dictionary.claim_rules import INSTRUCTED, MARKER, NO_OBJECT, OMITTED, constraint
 from tests.unit.web.composer.tool_dictionary.claim_samples import altered, rewritten, sample_record
 from tests.unit.web.composer.tool_dictionary.evidence import Run, approved_runs
+from tests.unit.web.composer.tool_dictionary.facts import surface_facts
 from tests.unit.web.composer.tool_dictionary.grammar_rules import ATTEMPT, UNREAD
 from tests.unit.web.composer.tool_dictionary.snapshot import snapshot_live_registrars
 
@@ -81,6 +84,10 @@ def _claim(entry: EntryDocument, claim_id: str) -> ReviewedClaim:
     (claim,) = (claim for claim in entry.claims if claim.id == claim_id)
     assert isinstance(claim, ReviewedClaim)
     return claim
+
+
+def _of_kind(entry: EntryDocument, kind: RequirementKind) -> EntryDocument:
+    return replace(entry, claims=tuple(claim for claim in entry.claims if isinstance(claim, ReviewedClaim) and claim.kind is kind))
 
 
 def _with_cases(entry: EntryDocument, change: Callable[[ReviewedCase], ReviewedCase | None], *, only: str | None = None) -> EntryDocument:
@@ -195,8 +202,12 @@ def test_the_planner_s_attempt_record_is_owed_on_each_wire_and_stage(
 def test_a_silent_run_needs_an_excuse_that_names_it(live: RegistrarSnapshot, entry: EntryDocument, runs: tuple[Run, ...]) -> None:
     excused = [(claim.id, case.id) for claim in entry.claims if isinstance(claim, ReviewedClaim) for case in claim.cases if case.excused]
     assert excused
+
+    def unexcused(name: str, case: ReviewedCase) -> ReviewedCase:
+        return replace(case, excused=()) if case.id == name else case
+
     for claim_id, case_id in excused:
-        changed = _with_cases(entry, lambda case, name=case_id: replace(case, excused=()) if case.id == name else case, only=claim_id)
+        changed = _with_cases(entry, partial(unexcused, case_id), only=claim_id)
         with pytest.raises(ValueError, match=rf"a run shows nothing of the claim that cites it: {_TOOL.value}/{claim_id}: {case_id}/"):
             _judge(live, changed, runs)
 
@@ -221,6 +232,22 @@ def test_the_answer_to_an_unread_call_is_no_proof_that_the_tool_refuses_an_argum
     _, missing = _judge(live, frames, runs)
     refusals = {cell.surface.member.path for cell in missing if cell.kind is RequirementKind.REFUSAL and cell.scenario is Scenario.REFUSAL}
     assert refusals == {EntryPath.WEB, EntryPath.PLANNER, EntryPath.MCP}
+
+
+def test_a_call_outside_the_offer_is_no_proof_that_the_wire_form_is_asked_for(
+    live: RegistrarSnapshot, entry: EntryDocument, runs: tuple[Run, ...]
+) -> None:
+    """The call lacks the marker, and was refused before anybody read its form. Here it is recorded under the usual offer."""
+    variant = "planner.openai_strict"
+    (usual,) = (run.surface for run in runs if (run.ref.case_id, run.ref.variant_id) == ("read", variant))
+    (outside,) = (run for run in runs if (run.ref.case_id, run.ref.variant_id) == ("omitted", variant))
+    misplaced = replace(outside, ref=replace(outside.ref, case_id="misplaced"), surface=usual)
+    (case,) = _claim(entry, "reach.omitted").cases
+    cited = replace(case, id="misplaced", runs=tuple(run for run in case.runs if run.variant_id == variant))
+    arguments = _claim(entry, "arguments.none")
+    claims = tuple(replace(arguments, cases=(*arguments.cases, cited)) if claim is arguments else claim for claim in entry.claims)
+    with pytest.raises(ValueError, match=r"approved run contradicts arguments\.none: .*no record says whether the call kept"):
+        _judge(live, replace(entry, claims=claims), (*runs, misplaced))
 
 
 # The shared framing exception -----------------------------------------------------------------------------------------
@@ -319,9 +346,7 @@ def _admitting(runs: tuple[Run, ...]) -> tuple[Run, ...]:
     return tuple(found)
 
 
-def _loosened(document: SchemaDocument | None) -> SchemaDocument | None:
-    if document is None:
-        return None
+def _loosened(document: SchemaDocument) -> SchemaDocument:
     schema = json.loads(document.json_text)
     schema.pop("additionalProperties", None)
     return replace(document, json_text=json.dumps(schema))
@@ -330,12 +355,13 @@ def _loosened(document: SchemaDocument | None) -> SchemaDocument | None:
 def test_a_refusal_that_the_tool_and_its_schema_drop_together_is_still_stated(
     live: RegistrarSnapshot, entry: EntryDocument, runs: tuple[Run, ...], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    derived = binder.surface_facts
+    derived = surface_facts
     monkeypatch.setattr(
         binder,
         "surface_facts",
         lambda *live_tool: tuple(
-            replace(fact, arguments=_loosened(fact.arguments), model_schema=_loosened(fact.model_schema)) for fact in derived(*live_tool)
+            replace(fact, arguments=_loosened(fact.arguments), model_schema=fact.model_schema and _loosened(fact.model_schema))
+            for fact in derived(*live_tool)
         ),
     )
     with pytest.raises(ValueError, match=r"extra/direct\.default: call 1 is admitted"):
@@ -390,7 +416,8 @@ def test_a_claim_cannot_stand_under_an_easier_assertion(
     live: RegistrarSnapshot, entry: EntryDocument, runs: tuple[Run, ...], assertion: str, fault: str
 ) -> None:
     """Its text would stay, and nothing would ask for the call that the refusal names."""
-    changed = tuple(replace(claim, assertion_id=assertion) if claim.id == "refusal.instruction" else claim for claim in entry.claims)
+    instruction = _claim(entry, "refusal.instruction")
+    changed = tuple(replace(instruction, assertion_id=assertion) if claim is instruction else claim for claim in entry.claims)
     with pytest.raises(ValueError, match=fault):
         _judge(live, replace(entry, claims=changed), runs)
 
@@ -424,6 +451,22 @@ def _says_that_the_tool_ran(step: dict[str, Any]) -> None:
     _change_record(step, status="success", error_category=None, version_after=step["after"]["version"])
 
 
+def _notes_a_form_that_nobody_read(step: dict[str, Any]) -> None:
+    step["wire"]["wire_conformant"] = 1
+    _change_record(step, wire_conformant=1)
+
+
+def _forgets_the_form(step: dict[str, Any]) -> None:
+    settled = step["evidence"]["settled"]
+    row = json.loads(settled["reloaded_json"])
+    settled["reloaded_json"] = json.dumps({key: value for key, value in row.items() if key != "wire_conformant"})
+
+
+def _keeps_quiet_about_the_form(step: dict[str, Any]) -> None:
+    step["wire"]["wire_conformant"] = None
+    _change_record(step, wire_conformant=None)
+
+
 def _made_by_the_planner(step: dict[str, Any]) -> None:
     _change_record(step, actor="planner-user")
 
@@ -451,6 +494,11 @@ def _zero_success(step: dict[str, Any]) -> None:
         ("read", "web.none", 0, lambda step: step["resources"].update(blob_writes=[1, 1.0]), r"is not complete.*blob_writes"),
         ("omitted", "planner.none", 0, lambda step: step["resources"].update(review_writes=[1.0, 1.0]), r"is not complete.*review_writes"),
         ("omitted", "planner.none", 0, _says_that_the_tool_ran, r"contradicts reach\.omitted"),
+        ("omitted", "planner.none", 0, _notes_a_form_that_nobody_read, r"is not complete.*wire_conformant"),
+        ("omitted", "planner.none", 0, lambda step: _change_record(step, wire_conformant=False), r"is not complete.*wire_conformant"),
+        ("omitted", "planner.none", 0, _forgets_the_form, r"is not complete.*wire_conformant"),
+        ("read", "web.none", 0, _keeps_quiet_about_the_form, r"is not complete.*wire_conformant"),
+        ("unmarked", "planner.openai_strict", 0, _keeps_quiet_about_the_form, r"is not complete.*wire_conformant"),
         ("read", "web.none", 0, _made_by_the_planner, r"is not complete.*actor"),
         ("true-marker", "web.none", 0, _broken_kind, r"an outcome that nobody can approve: .*crash"),
         ("extra", "planner.none", 0, _broken_kind, r"an outcome that nobody can approve: .*crash"),
@@ -464,6 +512,11 @@ def _zero_success(step: dict[str, Any]) -> None:
         "count-float",
         "count-outside-the-offer",
         "record-of-a-run",
+        "form-outside-the-offer",
+        "form-in-the-record-alone",
+        "form-not-in-the-record",
+        "form-of-a-read-call",
+        "form-of-a-refused-call",
         "another-actor",
         "crash-in-the-web",
         "crash-in-the-planner",
@@ -490,18 +543,15 @@ def test_a_rule_that_sees_nothing_is_an_error(
     rule = RULES[assertion]
     monkeypatch.setattr(binder, "RULES", {**RULES, assertion: replace(rule, check=lambda run, cell, ground: None)})
     # The rule on the arguments is known by its check, so that another check loses the right to state constraints first.
-    said = (
-        "only the claim on the arguments states constraints"
-        if rule.check is binder.constraint
-        else "shows nothing of the claim that cites it"
-    )
+    said = "only the claim on the arguments states constraints" if rule.check is constraint else "shows nothing of the claim that cites it"
     with pytest.raises(ValueError, match=said):
         _judge(live, entry, runs)
 
 
 def test_only_the_claim_on_the_arguments_states_constraints(live: RegistrarSnapshot, entry: EntryDocument, runs: tuple[Run, ...]) -> None:
     stated = next(claim.constraints for claim in entry.claims if isinstance(claim, ReviewedClaim) and claim.constraints)
-    claims = tuple(replace(claim, constraints=stated) if claim.id == "effects.none" else claim for claim in entry.claims)
+    effects = _claim(entry, "effects.none")
+    claims = tuple(replace(effects, constraints=stated) if claim is effects else claim for claim in entry.claims)
     changed = replace(entry, claims=claims)
     with pytest.raises(ValueError, match=r"only the claim on the arguments states constraints: get_expression_grammar/effects\.none"):
         _judge(live, changed, runs)
@@ -516,6 +566,16 @@ def _parts(value: Mapping[str, Any], way: tuple[str, ...] = ()) -> Iterator[tupl
             yield from _parts(part, (*way, name))
 
 
+def _left_to_what_follows(run: Run, part: tuple[str, ...]) -> str | None:
+    """The few losses that the check on completeness leaves to the case or to a claim, and what is then said of them."""
+    if part[0] == "received" and (len(part) > 1 or run.surface.member.path is EntryPath.MCP):
+        # Null is a value there. The case states what was sent.
+        return "approved run differs from its case"
+    if run.surface.lifecycle is Lifecycle.STAGE and part in {("resources", name) for name in ("blob_writes", "review_writes", "changed")}:
+        return r"approved run contradicts effects\.none"
+    return None
+
+
 def _kinds(runs: tuple[Run, ...]) -> list[Run]:
     """One run of each kind: the same surface, and the same outcome of its first call."""
     found: dict[tuple[Any, ...], Run] = {}
@@ -528,7 +588,7 @@ def _kinds(runs: tuple[Run, ...]) -> list[Run]:
 def test_each_part_of_a_recorded_call_is_missed_when_it_is_gone(
     live: RegistrarSnapshot, entry: EntryDocument, runs: tuple[Run, ...], path: EntryPath
 ) -> None:
-    """The parts come from the recordings, so that a new one is asked for from its first day."""
+    """The parts come from the recordings, so that a new one is asked for from its first day. The error names the lost part."""
     seen = set()
     for run in _kinds(runs):
         if run.surface.member.path is not path:
@@ -546,11 +606,39 @@ def test_each_part_of_a_recorded_call_is_missed_when_it_is_gone(
 
             seen.add(part)
             changed = altered(runs, run.ref.case_id, run.ref.variant_id, lose)
-            with pytest.raises(ValueError, match=rf"{run.ref.case_id}/{run.ref.variant_id}"):
-                # Few losses are left to the claims, and to ask them takes long.
-                binder._check_complete(next(other for other in changed if other.ref == run.ref))
-                _judge(live, entry, changed)
+            (lost,) = (other for other in changed if other.ref == run.ref)
+            place, way = f"{run.ref.case_id}/{run.ref.variant_id}", "/".join(part)
+            if (says := _left_to_what_follows(run, part)) is None:
+                # A part that is empty on some paths is missed by its own name, any other by its whole way.
+                name = re.escape(part[-1] if way in binder._MAY_BE_EMPTY else way)
+                with pytest.raises(ValueError, match=rf"approved run is not complete: .*/{place}: call 1: .*'{name}'"):
+                    binder._check_complete(lost)
+            else:
+                binder._check_complete(lost)
+                with pytest.raises(ValueError, match=rf"{says}: .*{place}"):
+                    _judge(live, entry, changed)
     assert bool(seen) is (path in {EntryPath.DIRECT, EntryPath.DISCOVERY, EntryPath.WEB, EntryPath.PLANNER, EntryPath.MCP})
+
+
+@pytest.mark.parametrize(
+    ("variant", "group", "name", "value"),
+    [
+        *[("direct.default", "resources", name, [1, 1]) for name in ("pending_proposals", "blob_writes", "review_writes")],
+        ("direct.default", "resources", "changed", []),
+        *[("web.none", "resources", name, [[], []]) for name in ("information", "attempt")],
+        ("web.none", "wire", "sdk_is_error", False),
+        *[(variant, "wire", "availability", "not-applicable") for variant in (*_WEB, *_PLANNER, "mcp")],
+        ("planner.none", "wire", "availability", "absent-terminal"),
+        ("direct.default", "wire", "availability", "present"),
+    ],
+)
+def test_a_part_that_its_path_never_has_is_an_error(
+    live: RegistrarSnapshot, entry: EntryDocument, runs: tuple[Run, ...], variant: str, group: str, name: str, value: Any
+) -> None:
+    changed = altered(runs, "read", variant, lambda step: step[group].update({name: value}))
+    said = "wire" if name == "availability" else name
+    with pytest.raises(ValueError, match=rf"approved run is not complete: .*/read/{variant}: call 1: \['{said}'\]"):
+        _judge(live, entry, changed)
 
 
 @pytest.mark.parametrize("variant", [*_WEB, *_STAGED, *_PLANNER, *_SENIOR, "mcp"])
@@ -558,6 +646,32 @@ def test_an_answer_without_a_word_is_missed(live: RegistrarSnapshot, entry: Entr
     case_id = "explicit" if variant in _STAGED else "read"
     with pytest.raises(ValueError, match=rf"approved run is not complete: .*{case_id}/{variant}: call 1: \['answer'\]"):
         _judge(live, entry, altered(runs, case_id, variant, lambda step: step["wire"].update(blocks=[])))
+
+
+@pytest.mark.parametrize("ran", [True, False], ids=["of-a-call-that-ran", "of-a-refused-call"])
+@pytest.mark.parametrize("variant", ["direct.audited", *_WEB, *_PLANNER, *_SENIOR, "mcp"])
+def test_the_records_of_a_call_that_ran_and_of_a_refused_one_are_both_owed(
+    live: RegistrarSnapshot, entry: EntryDocument, runs: tuple[Run, ...], variant: str, ran: bool
+) -> None:
+    """Each is written in its own place. The one that is left does not speak for the other."""
+    (surface,) = {run.surface for run in runs if (run.ref.case_id, run.ref.variant_id) == ("read", variant)}
+    kept, left = entry, runs
+    for run in runs:
+        if run.ref.variant_id == variant and any(step.executed is ran for step in run.steps):
+            kept, left = _without(kept, left, run.ref.case_id, variant)
+    assert any(run.surface == surface and run.steps[0].receipt("settled") is not None for run in left)
+    _, missing = _judge(live, kept, left)
+    assert [cell.surface for cell in missing if cell.scenario is Scenario.AUDIT] == [surface]
+
+
+@pytest.mark.parametrize("name", ["received", "settled"])
+@pytest.mark.parametrize("part", ["call_id", "tool", "status", "canonical", "digest"])
+def test_a_receipt_that_differs_from_its_record_is_an_error(
+    live: RegistrarSnapshot, entry: EntryDocument, runs: tuple[Run, ...], name: str, part: str
+) -> None:
+    changed = altered(runs, "read", "web.none", lambda step: step["evidence"][name].update({part: "another"}))
+    with pytest.raises(ValueError, match=rf"approved run is not complete: .*read/web\.none: call 1: \['evidence/{name}'\]"):
+        _judge(live, entry, changed)
 
 
 # Records and answers ---------------------------------------------------------------------------------------------------
@@ -667,6 +781,14 @@ def _another_code(validation: dict[str, Any]) -> None:
     validation["errors"][0]["error_code"] = "no_input"
 
 
+def _another_field(validation: dict[str, Any]) -> None:
+    validation["errors"][0]["remedy"] = "Add a source."
+
+
+def _a_warning(validation: dict[str, Any]) -> None:
+    validation["warnings"] = [{"component": "source", "message": "Slow.", "severity": "low", "error_code": "slow_source"}]
+
+
 def _another_word(validation: dict[str, Any]) -> None:
     validation["errors"][1]["message"] = "Add a sink."
 
@@ -686,10 +808,10 @@ def _an_error_of_a_whole_draft(validation: dict[str, Any]) -> None:
         *[
             (variant, change)
             for variant in ("direct.default", _PLANNER[1], _SENIOR[0], "mcp")
-            for change in (_another_code, _another_word, _valid_when_empty)
+            for change in (_another_code, _another_field, _another_word, _a_warning, _valid_when_empty)
         ],
         # The draft of a Web run has a source and an output, and nothing is wrong with it.
-        *[(variant, _an_error_of_a_whole_draft) for variant in _WEB],
+        *[(variant, change) for variant in _WEB for change in (_a_warning, _an_error_of_a_whole_draft)],
     ],
 )
 def test_the_validation_of_a_draft_is_stated_and_not_asked_of_the_product(
@@ -711,8 +833,9 @@ def test_the_validation_of_a_draft_is_stated_and_not_asked_of_the_product(
 def test_a_claim_states_every_constraint_of_the_live_schemas(
     live: RegistrarSnapshot, entry: EntryDocument, runs: tuple[Run, ...], constraints: Callable[[Any], Any], says: str
 ) -> None:
+    arguments = _claim(entry, "arguments.none")
     claims = tuple(
-        replace(claim, constraints=constraints(claim.constraints)) if claim.id == "arguments.none" else claim for claim in entry.claims
+        replace(arguments, constraints=constraints(arguments.constraints)) if claim is arguments else claim for claim in entry.claims
     )
     with pytest.raises(ValueError, match=rf"constraints differ from the claim: {_TOOL.value}/arguments\.none: .*{says} \[\("):
         _judge(live, replace(entry, claims=claims), runs)
@@ -721,12 +844,13 @@ def test_a_claim_states_every_constraint_of_the_live_schemas(
 def test_a_constraint_that_the_schemas_lose_is_missed(
     live: RegistrarSnapshot, entry: EntryDocument, runs: tuple[Run, ...], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    derived = binder.surface_facts
+    derived = surface_facts
     monkeypatch.setattr(
         binder,
         "surface_facts",
         lambda *live_tool: tuple(
-            replace(fact, arguments=_loosened(fact.arguments), model_schema=_loosened(fact.model_schema)) for fact in derived(*live_tool)
+            replace(fact, arguments=_loosened(fact.arguments), model_schema=fact.model_schema and _loosened(fact.model_schema))
+            for fact in derived(*live_tool)
         ),
     )
     lost = r"lost \[\('model', '/additionalProperties'\), \('semantic', '/additionalProperties'\)\]"
@@ -779,11 +903,42 @@ def test_a_read_that_never_waits_needs_a_run_of_a_session_that_approves_each_cha
 
 
 @pytest.mark.parametrize("variant", _STAGED)
+def test_a_read_that_is_not_answered_in_its_turn_is_an_error(
+    live: RegistrarSnapshot, entry: EntryDocument, runs: tuple[Run, ...], variant: str
+) -> None:
+    """The case may state the refusal, so that the run does what its case says. The claim still promises an answer."""
+    wire = variant.replace("staged", "web")
+    (refused,) = (run for run in runs if (run.ref.case_id, run.ref.variant_id) == ("extra", wire))
+    (calls,) = {
+        run.calls
+        for claim in entry.claims
+        if isinstance(claim, ReviewedClaim)
+        for case in claim.cases
+        if case.id == "extra"
+        for run in case.runs
+        if run.variant_id == wire
+    }
+
+    def restated(case: ReviewedCase) -> ReviewedCase:
+        stated = tuple(replace(run, calls=calls) if run.variant_id == variant else run for run in case.runs)
+        return replace(case, runs=stated) if case.id == "explicit" else case
+
+    moved = tuple(
+        replace(run, steps=refused.steps) if (run.ref.case_id, run.ref.variant_id) == ("explicit", variant) else run for run in runs
+    )
+    reach = _of_kind(entry, RequirementKind.REACH)
+    with pytest.raises(
+        ValueError, match=rf"approved run contradicts reach\.never_proposed: .*explicit/{variant}: .*the call was not answered at once"
+    ):
+        _judge(live, _with_cases(reach, restated), moved)
+
+
+@pytest.mark.parametrize("variant", _STAGED)
 def test_a_read_that_leaves_a_proposal_is_no_read(
     live: RegistrarSnapshot, entry: EntryDocument, runs: tuple[Run, ...], variant: str
 ) -> None:
     # Without the claim on effects, which refuses such a run too, the claim on proposals has to see it.
-    reach = replace(entry, claims=tuple(claim for claim in entry.claims if claim.kind is RequirementKind.REACH))
+    reach = _of_kind(entry, RequirementKind.REACH)
     waits = altered(runs, "explicit", variant, lambda step: step["resources"].update(pending_proposals=[1, 2]))
     with pytest.raises(
         ValueError, match=rf"approved run contradicts reach\.never_proposed: .*explicit/{variant}: .*the call left a proposal"

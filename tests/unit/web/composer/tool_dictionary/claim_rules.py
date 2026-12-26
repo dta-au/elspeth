@@ -627,10 +627,13 @@ def never_proposed(run: Run, cell: ProofCell, ground: Ground) -> Facet | None:
 
 
 def assert_refused_outside_the_offer(run: Run, step: Step, ground: Ground) -> None:
-    """The planner refuses a call to a tool that it did not offer. The record keeps no arguments and no word on their form."""
+    """The planner refuses a call to a tool that it did not offer. The record keeps no arguments.
+
+    Nor does it keep a word on their form. ``_missing_parts`` holds that before any claim is asked.
+    """
     received, row, answer = step.receipt("received"), _record(step), step.answer()
     assert received is not None and same(json.loads(received["canonical"]), _kept_form(run, step, ground))
-    assert row["wire_conformant"] is None and row["status"] == "arg_error" and row["error_category"] == "tool_not_offered"
+    assert row["status"] == "arg_error" and row["error_category"] == "tool_not_offered"
     assert answer["error"] == "This tool was not offered in this request. Nothing ran and nothing changed."
     assert step.unchanged and step.admitted is None
 

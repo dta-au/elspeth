@@ -232,7 +232,7 @@ def _missing_parts(run: Run, step: Step) -> list[str]:
     """The parts of a recorded call that its path always has and this one has not, or the other way round."""
     path, wire, resources = run.surface.member.path, step.wire, step.resources
     with_store = path in (EntryPath.WEB, EntryPath.PLANNER)
-    counted = ("pending_proposals", "blob_writes", "review_writes", "changed")
+    counted: tuple[str, ...] = ("pending_proposals", "blob_writes", "review_writes", "changed")
     if run.surface.lifecycle is Lifecycle.STAGE:
         # A change that waits for approval counts its proposals. A claim on effects asks for the others itself.
         counted = counted[:1]
@@ -258,7 +258,8 @@ def _missing_parts(run: Run, step: Step) -> list[str]:
         row = {} if settled is None else json.loads(settled["reloaded_json"])
         if wire["strict_stamp"] is not (True if run.strict and read else None) or row.get("strict_sent") is not wire["strict_stamp"]:
             wrong.append("strict_stamp")
-        if (type(wire["wire_conformant"]) is bool) is not read or row.get("wire_conformant") is not wire["wire_conformant"]:
+        noted = type(wire["wire_conformant"]) is bool if read else wire["wire_conformant"] is None
+        if not noted or row.get("wire_conformant", "absent") is not wire["wire_conformant"]:
             wrong.append("wire_conformant")
     return wrong
 
