@@ -217,5 +217,5 @@ async def test_partial_state_is_saved_response_json(tmp_path: Path, arm: str) ->
         )
 
     _, saved = await service.get_state_versions(session.id)
-    partial = body["partial_state"]
-    assert partial == json.loads(json.dumps(partial, allow_nan=False)) == _state_response(saved).model_dump(mode="json")
+    # Compared as text: ``==`` would let 0 pass for false and ignore the order of the keys.
+    assert json.dumps(body["partial_state"], allow_nan=False) == json.dumps(_state_response(saved).model_dump(mode="json"))

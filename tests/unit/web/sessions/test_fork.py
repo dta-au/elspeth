@@ -75,10 +75,18 @@ from tests.unit.web.sessions.session_test_authority import FencedSessionServiceH
 from tests.unit.web.sessions.test_service import _admit_durable_ingress
 
 
-def test_inline_marker_rejects_non_text_blob_ref_before_missing_sha256() -> None:
-    with pytest.raises(AuditIntegrityError, match="inline_content blob_ref type int"):
+@pytest.mark.parametrize(
+    ("blob_ref", "refusal"),
+    [
+        (42, "inline_content blob_ref type int"),
+        ("not-a-uuid", "non-UUID inline_content blob_ref"),
+        ("6f0c2f8e-3f0b-4c53-9d0b-0d6a4a3f1c11", "the source blob was not copied"),
+    ],
+)
+def test_inline_marker_reports_a_wrong_blob_ref_before_a_missing_sha256(blob_ref: object, refusal: str) -> None:
+    with pytest.raises(AuditIntegrityError, match=refusal):
         _copied_blob_for_inline_marker(
-            {"mode": "inline_content", "blob_ref": 42},
+            {"mode": "inline_content", "blob_ref": blob_ref},
             {},
             composition_state_id=uuid.uuid4(),
             new_session_id=uuid.uuid4(),
