@@ -5,7 +5,7 @@
 // run's progress and outputs. Historical access lives in RunsHistoryDrawer.
 // ============================================================================
 
-import { createContext, type JSX, useContext, useEffect, useState } from "react";
+import { type JSX, useEffect, useState } from "react";
 import { Button, Icon } from "@/components/ui";
 import {
   type RunHistoryLoadOutcome,
@@ -69,17 +69,22 @@ function runSummaryParts(
   if (succeeded !== null) parts.push(`${succeeded} succeeded`);
   if (failed !== null) parts.push(`${failed} failed`);
   const summary = run?.discard_summary;
-  const rejected = accounting?.source.rows_rejected ?? summary?.validation_errors ?? 0;
-  const discarded = accounting?.routing.discarded ?? (summary ? summary.total - summary.validation_errors : 0);
-  if (rejected > 0) parts.push(`${plural(rejected, "row")} discarded at the source`);
-  if (discarded > 0) parts.push(`${discarded} discarded${rejected > 0 ? " later" : ""}`);
+  // Routing groups processing discards with source quarantines. Only the
+  // discard summary can give a total across all stages.
+  if (summary) {
+    const rejected = summary.validation_errors;
+    const later = summary.total - rejected;
+    if (rejected > 0) parts.push(`${plural(rejected, "row")} discarded at the source`);
+    if (later > 0) parts.push(`${later} discarded${rejected > 0 ? " later" : ""}`);
+  }
   return parts;
 }
 
 function hasDiscardWarning(run: Run): boolean {
-  return (run.discard_summary?.total ?? 0) > 0 ||
-    run.discard_summary?.transform_details_error != null ||
-    (run.accounting?.source.rows_rejected ?? 0) > 0 ||
+  if (run.discard_summary) {
+    return run.discard_summary.total > 0 || run.discard_summary.transform_details_error != null;
+  }
+  return (run.accounting?.source.rows_rejected ?? 0) > 0 ||
     (run.accounting?.routing.discarded ?? 0) > 0;
 }
 
@@ -174,11 +179,10 @@ function TransformDiscards({ summary }: { summary: DiscardSummary }): JSX.Elemen
   );
 }
 
-// Warnings may arrive after the panel has already announced this outcome.
-const HeadlineAnnouncedByProgress = createContext(false);
-
-function DiscardSummaryWarning({ run }: { run: Run | null }): JSX.Element | null {
-  const headlineAnnounced = useContext(HeadlineAnnouncedByProgress);
+function DiscardSummaryWarning({ run, headlineAnnounced }: {
+  run: Run | null;
+  headlineAnnounced: boolean;
+}): JSX.Element | null {
   const summary = run?.discard_summary ?? null;
   const wantRecordedReasons = (summary?.validation_errors ?? 0) > 0;
   const diagnostics = useExecutionStore((s) =>
@@ -205,8 +209,8 @@ function DiscardSummaryWarning({ run }: { run: Run | null }): JSX.Element | null
     return (
       <div role="alert" aria-atomic="false" className="discard-summary-warning">
         {headline}
-        {rejected > 0 && <span>{plural(rejected, "row")} discarded at source validation.</span>}
-        {discarded > 0 && <span>{discarded} discarded.</span>}
+        {rejected > 0 && <span>{plural(rejected, "row")} rejected at the source.</span>}
+        {discarded > 0 && <span>{discarded} discarded at a gate or an output.</span>}
       </div>
     );
   }
@@ -265,6 +269,25 @@ interface InitialRunLoadState {
   status: Exclude<RunHistoryLoadOutcome, "stale"> | "loading";
 }
 
+const RUN_POLL_MS = 3000;
+const FINAL_COUNTS_WINDOW_MS = 5 * 60_000;
+
+function runPollMode(
+  state: ReturnType<typeof useExecutionStore.getState>,
+  sessionId: string | null,
+): "live" | "final" | null {
+  if (!sessionId) return null;
+  const { activeRunId, activeRunSessionId, progress, runs } = state;
+  if (progress && isLiveRunStatus(progress.status)) return "live";
+  if (activeRunId && activeRunSessionId === sessionId && progress && !progress.accounting) {
+    const row = runs.find((run) => run.id === activeRunId);
+    if (!row?.accounting && !row?.accounting_corruption) return "final";
+  }
+  return runs.some((run) => (!run.session_id || run.session_id === sessionId) && isLiveRunStatus(run.status))
+    ? "live"
+    : null;
+}
+
 export function InlineRunResults({
   showEmptyState = false,
   runAvailable = false,
@@ -316,17 +339,35 @@ export function InlineRunResults({
   const visibleRuns = activeSessionId
     ? runs.filter((run) => !run.session_id || run.session_id === activeSessionId)
     : runs;
-  const hasActiveOrPendingRun =
-    visibleRuns.some((run) => isLiveRunStatus(run.status)) ||
-    (progress !== null && !isTerminalRunStatus(progress.status));
+  const pollMode = useExecutionStore((state) => runPollMode(state, activeSessionId));
+  const [expiredRunId, setExpiredRunId] = useState<string | null>(null);
 
   useEffect(() => {
-    if (!activeSessionId || !hasActiveOrPendingRun) return;
-    const timer = window.setInterval(() => {
+    if (!activeSessionId || !pollMode) return;
+    // A run can end before it reaches the audit store. Bound retries for
+    // missing final counts, but keep checking live runs every three seconds.
+    const deadline = pollMode === "final" ? performance.now() + FINAL_COUNTS_WINDOW_MS : Infinity;
+    let delay = RUN_POLL_MS;
+    const poll = () => {
+      // A list response can update the store before React retires this timer.
+      const current = useExecutionStore.getState();
+      if (
+        useSessionStore.getState().activeSessionId !== activeSessionId ||
+        current.activeRunId !== activeRunId ||
+        runPollMode(current, activeSessionId) !== pollMode
+      ) return;
+      const remaining = deadline - performance.now();
+      if (remaining <= 0) {
+        setExpiredRunId(activeRunId);
+        return;
+      }
+      if (pollMode === "final") delay = Math.min(delay * 2, 60_000);
+      timer = window.setTimeout(poll, Math.min(delay, remaining));
       void loadRuns(activeSessionId);
-    }, 3000);
-    return () => window.clearInterval(timer);
-  }, [activeSessionId, hasActiveOrPendingRun, loadRuns]);
+    };
+    let timer = window.setTimeout(poll, delay);
+    return () => window.clearTimeout(timer);
+  }, [activeSessionId, activeRunId, pollMode, loadRuns]);
 
   const activeRun = activeRunId
     ? (visibleRuns.find((run) => run.id === activeRunId) ?? null)
@@ -455,7 +496,7 @@ export function InlineRunResults({
     );
   }
 
-  const panel = (
+  return (
     <section
       className={`inline-run-results${isCollapsed ? " inline-run-results--collapsed" : ""}`}
       aria-label="Pipeline run results"
@@ -500,7 +541,16 @@ export function InlineRunResults({
         </div>
       </div>
 
-      {!isCollapsed && <DiscardSummaryWarning run={displayRun} />}
+      {pollMode === "final" && (
+        <p>
+          {expiredRunId === activeRunId
+            ? "Final counts could not be loaded. Open the Run tab again to retry."
+            : "Final counts are not loaded yet."}
+        </p>
+      )}
+      {!isCollapsed && (
+        <DiscardSummaryWarning run={displayRun} headlineAnnounced={outcome !== null && !announcement.inAlert} />
+      )}
       {/* A run the server settled while this tab was not attached (reload,
           another tab) has no live progress, so ProgressView is not mounted.
           Show its settlement message here; keyed only on the typed settlement. */}
@@ -528,11 +578,6 @@ export function InlineRunResults({
         />
       )}
     </section>
-  );
-  return (
-    <HeadlineAnnouncedByProgress.Provider value={outcome !== null && !announcement.inAlert}>
-      {panel}
-    </HeadlineAnnouncedByProgress.Provider>
   );
 }
 

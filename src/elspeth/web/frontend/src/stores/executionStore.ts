@@ -1323,6 +1323,9 @@ export const useExecutionStore = create<ExecutionState>((set, get) => ({
         // routing-key reason as every other outcome write.
         const ownsRun = state.activeRunId === runId;
         const currentRun = state.runs.find((run) => run.id === runId);
+        const isTerminal = isTerminalRunStatus(result.status);
+        const runSessionId = ownsRun ? state.activeRunSessionId : currentRun?.session_id;
+        refreshAccounting = isTerminal && runSessionId === sessionIdAtStart;
         const currentTerminalStatus =
           ownsRun && state.progress && isTerminalRunStatus(state.progress.status)
             ? state.progress.status
@@ -1331,14 +1334,10 @@ export const useExecutionStore = create<ExecutionState>((set, get) => ({
               : null;
         if (currentTerminalStatus !== null) {
           terminalConflict =
-            isTerminalRunStatus(result.status) && result.status !== currentTerminalStatus;
+            isTerminal && result.status !== currentTerminalStatus;
           return {};
         }
-        const isTerminal = isTerminalRunStatus(result.status);
-        if (isTerminal) {
-          runTerminalRevision += 1;
-          refreshAccounting = ownsRun && state.activeRunSessionId === sessionIdAtStart;
-        }
+        if (isTerminal) runTerminalRevision += 1;
         return {
           runs: state.runs.map((run) =>
             run.id === runId
@@ -1371,9 +1370,11 @@ export const useExecutionStore = create<ExecutionState>((set, get) => ({
           error: null,
         };
       });
-      if (terminalConflict) requestTerminalReconciliation(runId);
-      // The cancel response carries only status and can be the last event.
-      if (refreshAccounting && sessionIdAtStart && useSessionStore.getState().activeSessionId === sessionIdAtStart) {
+      // The cancel response carries only status, including for runs cancelled
+      // from history. Conflict reconciliation already reads the list.
+      if (terminalConflict) {
+        requestTerminalReconciliation(runId);
+      } else if (refreshAccounting && sessionIdAtStart && useSessionStore.getState().activeSessionId === sessionIdAtStart) {
         void get().loadRuns(sessionIdAtStart);
       }
     } catch (err) {

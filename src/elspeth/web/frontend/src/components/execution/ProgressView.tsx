@@ -150,12 +150,15 @@ export function ProgressView({ collapsed = false, announcementInAlert = false } 
   const settlementMessage = progress.status === "cancelled" && settledRun?.settlement != null
     ? settledRun.error
     : null;
-  const statusAnnouncement = settlementMessage ?? buildStatusAnnouncement(progress, cancelRequested);
+  // A settlement explains the cancellation and can arrive in a later list
+  // read. The discard alert can own the headline, never this explanation.
+  const statusAnnouncement = settlementMessage ??
+    (announcementInAlert ? "" : buildStatusAnnouncement(progress, cancelRequested));
   const displayStatus = cancelRequested ? ("cancelling" as const) : progress.status;
   const progressBarLabel = isPending ? "Pipeline execution queued" : "Pipeline execution in progress";
   const announcement = (
     <div role="status" aria-live="polite" className="sr-only">
-      <PhaseMessage key={`${activeRunId}:${displayStatus}`} message={announcementInAlert ? "" : statusAnnouncement} />
+      <PhaseMessage key={`${activeRunId}:${displayStatus}:${settlementMessage != null}`} message={statusAnnouncement} />
     </div>
   );
   // Keep the same live region when the visible controls are collapsed.
@@ -360,7 +363,8 @@ function ProgressCounters({ progress }: { progress: RunProgress }) {
           )}
           {progress.tokens_quarantined > 0 && (
             <span title={RUN_ACCOUNTING_GLOSSES.quarantined}>
-              {formattedCount(progress.tokens_quarantined)} quarantined
+              {formattedCount(progress.tokens_quarantined)} {progress.tokens_quarantined === 1 ? "token" : "tokens"}{" "}
+              quarantined at the source or discarded during processing
             </span>
           )}
         </div>

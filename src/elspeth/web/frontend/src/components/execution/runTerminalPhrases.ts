@@ -100,7 +100,7 @@ export const RUN_ACCOUNTING_LABELS = {
   tokensStructural: "Tokens structural",
   tokensPending: "Tokens pending",
   tokensAbandoned: "Tokens abandoned",
-  tokensDiscarded: "Tokens discarded",
+  tokensDiscarded: "Tokens discarded at a gate or output",
   collectorGroupsFailed: "Collector groups failed",
   auditClosure: "Audit closure",
   missingTerminal: "Missing terminal",
@@ -118,5 +118,5 @@ export const RUN_ACCOUNTING_CLOSURE_PHRASES: Record<RunAccountingIntegrity["clos
 
 export const RUN_ACCOUNTING_GLOSSES = {
   token: "A token is one row's journey through the pipeline.",
-  quarantined: "Quarantined rows are kept in the audit trail but excluded from the output.",
+  quarantined: "A source can send a row to a quarantine output. A processing step can discard it instead.",
 } as const;

@@ -70,7 +70,7 @@ describe("ProgressView", () => {
     expect(screen.getByText("2")).toBeInTheDocument();
     expect(screen.getByText("7 routed success")).toBeInTheDocument();
     expect(screen.getByText("2 routed failure")).toBeInTheDocument();
-    expect(screen.getByText("1 quarantined")).toBeInTheDocument();
+    expect(screen.getByText("1 token quarantined at the source or discarded during processing")).toBeInTheDocument();
   });
 
   it("shows a cancelling state after cancel is requested", () => {
@@ -600,11 +600,11 @@ describe("detail level (elspeth-05a240b82a)", () => {
     expect(screen.getByText("Missing terminal").closest("details")).toBeNull();
   });
 
-  it("glosses quarantined rows", () => {
-    mountProgress({ status: "completed", tokens_quarantined: 3 });
-    expect(screen.getByText("3 quarantined", { selector: "span" })).toHaveAttribute(
+  it("explains that the quarantine count includes processing discards", () => {
+    mountProgress({ status: "completed_with_failures", tokens_quarantined: 3, tokens_failed: 3 });
+    expect(screen.getByText("3 tokens quarantined at the source or discarded during processing", { selector: "span" })).toHaveAttribute(
       "title",
-      "Quarantined rows are kept in the audit trail but excluded from the output.",
+      "A source can send a row to a quarantine output. A processing step can discard it instead.",
     );
   });
 
@@ -639,7 +639,7 @@ describe("detail level (elspeth-05a240b82a)", () => {
     counts.tokens.failed = 2;
     counts.tokens.succeeded = 2;
     mountProgress({ status: "completed_with_failures", accounting: counts, tokens_failed: 2 });
-    expect(screen.getByText("Tokens discarded").nextElementSibling).toHaveTextContent("2");
+    expect(screen.getByText("Tokens discarded at a gate or output").nextElementSibling).toHaveTextContent("2");
   });
 
   it("summarises the recent-errors feed to a count and resolves node ids in the disclosure", () => {

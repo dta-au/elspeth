@@ -691,7 +691,8 @@ describe("InlineRunResults", () => {
     const run = finishedRun("failed", 4, 2);
     if (!run.accounting) throw new Error("Expected accounting");
     run.accounting.routing.routed_failure = 0;
-    run.accounting.routing.discarded = 4;
+    run.accounting.routing.discarded = 3;
+    run.accounting.routing.quarantined = 1;
     run.discard_summary = {
       total: 6, validation_errors: 2, transform_errors: 1, gate_errors: 2, sink_discards: 1,
       stages: [
@@ -721,21 +722,49 @@ describe("InlineRunResults", () => {
     expect(warning).toHaveTextContent("A required field was missing.");
   });
 
-  it("shows known discards while stage details are unavailable", async () => {
-    const run = finishedRun("completed_with_failures", 2, 1);
+  // Run-list figures from three type_coerce runs. The processing failures
+  // count towards quarantined, while the gate failure counts towards discarded.
+  function processingRun(succeeded: number, step: number, gate: number, rejected: number): Run {
+    const run = finishedRun("completed_with_failures", step + gate, rejected);
+    const processed = succeeded + step + gate;
+    const source = { rows_processed: processed, rows_rejected: rejected, rows_read: processed + rejected };
     if (!run.accounting) throw new Error("Expected accounting");
+    run.accounting.source = source;
+    run.accounting.sources = { rows: source };
+    run.accounting.tokens = { ...run.accounting.tokens, emitted: processed, terminal: processed, succeeded };
+    run.accounting.routing = { routed_success: gate ? succeeded : 0, routed_failure: 0, discarded: gate, quarantined: step };
+    run.discard_summary = {
+      total: rejected + step + gate, validation_errors: rejected, gate_errors: gate, transform_errors: step, sink_discards: 0,
+    };
+    return run;
+  }
+
+  it.each([
+    [processingRun(2, 1, 0, 0), "3 rows · 2 succeeded · 1 failed · 1 discarded"],
+    [processingRun(0, 2, 0, 0), "2 rows · 0 succeeded · 2 failed · 2 discarded"],
+    [processingRun(6, 2, 1, 1), "9 rows · 6 succeeded · 3 failed · 1 row discarded at the source · 3 discarded later"],
+  ] as const)("includes processing discards in collapsed results %#", async (run, expected) => {
+    useExecutionStore.setState({ runs: [run], loadRuns: vi.fn().mockResolvedValue("loaded") });
+    vi.spyOn(apiClient, "fetchRunDiagnostics").mockRejectedValue(new Error("Unavailable"));
+    await act(async () => { render(<InlineRunResults />); });
+    expect(screen.getByRole("alert")).toHaveTextContent(`${run.discard_summary?.transform_errors} discarded during processing.`);
+    fireEvent.click(screen.getByRole("button", { name: "Hide run results" }));
+    expect(screen.getByText(`Completed with failures · ${expected}`)).not.toHaveAttribute("role");
+  });
+
+  it("limits the warning to known categories while stage details are unavailable", async () => {
+    const run = processingRun(6, 2, 1, 1);
     run.discard_summary = null;
-    run.accounting.routing = { routed_success: 0, routed_failure: 0, discarded: 2, quarantined: 0 };
     useExecutionStore.setState({ runs: [run], loadRuns: vi.fn().mockResolvedValue("loaded") });
     await act(async () => { render(<InlineRunResults />); });
     const warning = screen.getByRole("alert");
     expect(warning).toHaveTextContent(/^Pipeline completed with failures\./);
-    expect(warning).toHaveTextContent("1 row discarded at source validation.");
-    expect(warning).toHaveTextContent("2 discarded.");
-    expect(warning).not.toHaveTextContent("3 rows discarded");
+    expect(warning).toHaveTextContent("1 row rejected at the source.");
+    expect(warning).toHaveTextContent("1 discarded at a gate or an output.");
+    expect(warning).not.toHaveTextContent(/\d+ rows? discarded|\d+ discarded\./);
     fireEvent.click(screen.getByRole("button", { name: "Hide run results" }));
     expect(screen.getByText(
-      "Completed with failures · 3 rows · 1 succeeded · 2 failed · 1 row discarded at the source · 2 discarded later",
+      "Completed with failures · 9 rows · 6 succeeded · 3 failed",
     )).not.toHaveAttribute("role");
   });
 
