@@ -1,4 +1,4 @@
-"""Both ends of a Landscape connection probe a silent peer, and nothing about that can prevent a connection."""
+"""Both ends of Landscape and session connections probe a silent peer."""
 
 import socket
 from collections.abc import Callable, Iterator
@@ -15,6 +15,7 @@ from elspeth.core.landscape.connection_keepalive import (
     keep_connections_alive,
 )
 from elspeth.core.landscape.database import LandscapeDB
+from elspeth.web.sessions.engine import create_session_engine
 
 pytestmark = pytest.mark.testcontainer
 
@@ -81,6 +82,12 @@ def test_a_landscape_connection_is_probed_from_both_ends(url: URL, opened: Calla
     with opened(url.render_as_string(hide_password=False)) as db:
         assert _both_ends(db.engine) == (_OURS, _OURS)
     assert _system(url) != _OURS
+
+
+def test_a_session_connection_is_probed_from_both_ends(url: URL) -> None:
+    assert _system(url) != _OURS
+    engine = create_session_engine(url.render_as_string(hide_password=False))
+    assert _both_ends(engine) == (_OURS, _OURS)
 
 
 @pytest.mark.parametrize(

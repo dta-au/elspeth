@@ -56,6 +56,28 @@ def file_db_url(tmp_path: Path) -> str:
     return f"sqlite:///{tmp_path / 'session_test.db'}"
 
 
+@pytest.mark.parametrize(("query", "count"), [("", 3), ("?keepalives_count=5", "5")], ids=["defaults", "url-override"])
+def test_postgres_session_keepalive_options(query: str, count: int | str) -> None:
+    class StopBeforeConnect(Exception):
+        pass
+
+    engine = create_session_engine(f"postgresql://db.example/sessions{query}")
+
+    @event.listens_for(engine, "do_connect")
+    def check_options(_dialect: object, _record: object, _args: object, options: dict[str, object]) -> None:
+        # Runs after the factory's listeners and before the driver opens a socket.
+        assert options["keepalives_idle"] == 30
+        assert options["keepalives_interval"] == 10
+        assert options["keepalives_count"] == count
+        raise StopBeforeConnect
+
+    try:
+        with pytest.raises(StopBeforeConnect):
+            engine.connect()
+    finally:
+        engine.dispose()
+
+
 def test_create_session_engine_enters_wal_mode_on_file_db(file_db_url: str) -> None:
     """A fresh on-disk session DB MUST report journal_mode=wal.
 
