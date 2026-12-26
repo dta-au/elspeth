@@ -734,6 +734,8 @@ _SET_METADATA_DECLARATION = ToolDeclaration(
 def _execute_upsert_queue_node(
     validated: _UpsertNodeArgumentsModel,
     state: CompositionState,
+    *,
+    turn_start: CompositionState | None,
 ) -> ToolResult:
     """Insert/update a canonical structural queue node.
 
@@ -783,7 +785,10 @@ def _execute_upsert_queue_node(
             state, contract_error, error_code="queue_config_invalid", rejected_component=f"node:{validated.id}"
         )
 
-    new_state = state.with_node(node)
+    # A queue can stand where a step with a decision stood; the draft then notes that decision.
+    new_state = _reconcile_graph_mutation_reviews(state, state.with_node(node), turn_start=turn_start)
+    if isinstance(new_state, ToolResult):
+        return new_state
     affected = {validated.id}
     for edge in new_state.edges:
         if edge.from_node == validated.id or edge.to_node == validated.id:
@@ -931,6 +936,7 @@ def _execute_upsert_node(
         return _execute_upsert_queue_node(
             validated.model_copy(update={"options": dict(review_options)}),
             state,
+            turn_start=context.turn_start_state,
         )
     credential_error = _saved_graph_credential_wiring_contract_failure(
         state,

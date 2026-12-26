@@ -10,6 +10,7 @@ import pytest
 
 from elspeth.contracts.composer_interpretation import InterpretationKind
 from elspeth.contracts.freeze import deep_thaw
+from elspeth.web.composer.prompts import project_server_owned_option_metadata
 from elspeth.web.composer.protocol import ToolArgumentError
 from elspeth.web.composer.state import CompositionRestoreError, CompositionState, NodeSpec, OutputSpec, PipelineMetadata, SourceSpec
 from elspeth.web.composer.yaml_generator import generate_public_composition_dict
@@ -720,6 +721,25 @@ def test_step_whose_kind_changes_leaves_the_note() -> None:
     assert _owed(_later(passing, _gate("stood"))) == {("stood", GATE_CONDITION_AUTHORED_USER_TERM)}
 
 
+@pytest.mark.parametrize("accepted", [True, False], ids=["accepted", "open"])
+def test_queue_written_over_a_gate_leaves_its_decision_owed(accepted: bool) -> None:
+    before = _decided(_state(_gate("rows")), "rows", GATE_CONDITION_AUTHORED_USER_TERM, accepted=accepted)
+    queued = _apply(before, ("upsert_node", {"id": "rows", "node_type": "queue", "input": "rows"}))
+    assert _noted(queued) == {GATE_CONDITION_AUTHORED_USER_TERM: []}
+
+    assert _owed(_later(queued, _gate("next"))) == {("next", GATE_CONDITION_AUTHORED_USER_TERM)}
+
+
+def test_gate_dropped_and_written_again_within_one_turn_owes_the_decision_that_went_beside_it() -> None:
+    """The gate stood at the start of the turn, but not in the draft before the last write."""
+    start = _decided(_state(_gate("c"), _gate("d")), "c", GATE_CONDITION_AUTHORED_USER_TERM, accepted=True)
+    emptied = reconcile_authoritative_reviews(start, _state(), turn_start=start)
+
+    after = reconcile_authoritative_reviews(emptied, _state(_gate("d")), turn_start=start)
+
+    assert _owed(after) == {("d", GATE_CONDITION_AUTHORED_USER_TERM)}
+
+
 def test_gate_made_with_its_row_and_replaced_within_one_turn_owes_the_decision() -> None:
     """The decision stood in neither the draft before the last write nor the one at the start of the turn."""
     start = _state()
@@ -784,6 +804,7 @@ def test_tools_keep_the_note_and_neither_show_nor_accept_it() -> None:
     rewritten = _apply(before, (name, arguments))
     assert _noted(named) == _noted(rewritten) == {GATE_CONDITION_AUTHORED_USER_TERM: ["stood"]}
 
+    assert project_server_owned_option_metadata(before.to_dict())["metadata"] == {"name": "decided", "description": ""}
     shown = execute_tool("get_pipeline_state", {}, before, create_catalog_service()).to_dict()
     assert shown["data"]["metadata"] == {"name": "decided", "description": ""}
 
