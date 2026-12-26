@@ -6,6 +6,40 @@
 **Tags:** declaration-contract, transform, schema, post-emission, batch-flush, tier-1, audit-integrity
 **Supersedes:** None
 **Depends on:** [ADR-010](010-declaration-trust-framework.md)
+**Amended by:** Amendment 2026-12-27 below: what only the row's data breaks is routed, not Tier 1
+
+> **Amendment 2026-12-27. Limits §"Tier classification" below; the original prose is kept for the audit trail.**
+> `_output_schema_config` holds two promises in one list: the author's options (`schema.guaranteed_fields`, required
+> `schema.fields`) and what the plugin says it writes (`declared_output_fields`, `created_output_fields()`,
+> `carried_output_fields()`). A data error costs its row; only a fault of the plugin's code may end the run. So the
+> Tier-1 classification holds for the code side:
+>
+> | One emission | Side |
+> |---|---|
+> | A missing field that the plugin says it writes, or that only the plugin's builder guarantees | code |
+> | A missing field that only the options promise, and that arrived | code: the step lost it |
+> | A missing field that only the options promise, and that did not arrive | data |
+> | `mode: fixed`, one field more whose name comes from the data (`dynamic_created_fields`, today only `blob_csv_expand`) | data |
+> | Any other field more; mode, lock, field metadata | code |
+>
+> One finding on the code side makes the whole emission the code's; it is never split. The data side raises
+> `SchemaPromiseUnmetByRowViolation`, a `PluginContractViolation`, which the engine already routes: reason
+> `missing_field` with the promised names from the options, or `contract_violation` with only the number of the fields
+> that the data named.
+>
+> **Where.** `row_side_miss` in `engine/executors/schema_config_mode.py` decides. As in ADR-013, a declaration contract
+> never routes. At a step `post_emission_check` stands back for an emission that is the row's alone, and
+> `verify_schema_promises_of_row` raises right after the dispatch, so a fault that any contract finds wins. A step that
+> makes several rows fails its one input row and releases none. At an aggregation and a collector
+> `verify_schema_promises_of_batch` runs in the shared output check, before the dispatch, because a violation there has
+> already written the members' outcomes. It leaves the batch alone when the declaration contracts will end the run, and
+> `batch_flush_check` is unchanged. The whole batch or group fails.
+>
+> **Known limits.** (1) A promised field that the step before guaranteed, that the step before did emit, and that is
+> gone on arrival, is our fault but counts as data here: this check has no proof entry for the author's output promises.
+> The step before checks its own output, so only a loss between two nodes could hide there. Closing it needs a second
+> proof set from the build. (2) In a batch that is not row for row, a field that only some rows brought and that the
+> step dropped counts as data, because the result does not say which rows made which (ADR-009, note of 2026-09-26).
 
 ## Context
 

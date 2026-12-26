@@ -943,6 +943,8 @@ schema:
 
 A source rejects a row that lacks a guaranteed field: the row follows the source's `on_validation_failure`, and the run goes on. A field that is present with an empty or null value counts as present. A service that leaves null fields out of its records does not deliver them, so such a record lacks the field. A source with a fixed set of fields (`text`, `blob_rows`, `llm`) refuses a guarantee of any other field before a run.
 
+A step treats its own `schema` the same way. A row that arrives without a field that the step's `guaranteed_fields` promises, and that the step does not write itself, fails at that step with reason `missing_field` and follows `on_error`; the run goes on. A step that makes several rows from one releases none of them. In an aggregation the whole batch follows `on_error`, and in a collector the whole group fails. Promise only what every row carries.
+
 The DAG validates at construction time that upstream `guaranteed_fields` satisfy downstream `required_fields`. For explicit schemas (`mode: fixed` or `flexible`), declared fields are implicitly guaranteed.
 
 ### Field names in declarations

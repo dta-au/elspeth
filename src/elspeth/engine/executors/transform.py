@@ -78,6 +78,7 @@ from elspeth.engine.executors.declared_output_types import verify_produced_outpu
 from elspeth.engine.executors.evidence_limit import require_bounded_evidence
 from elspeth.engine.executors.non_canonical_output import non_canonical_output_violation, output_validation_violation
 from elspeth.engine.executors.payload_scope import payload_row_scope
+from elspeth.engine.executors.schema_config_mode import verify_schema_promises_of_row
 from elspeth.engine.executors.state_guard import NodeStateGuard
 from elspeth.engine.spans import SpanFactory
 
@@ -736,6 +737,10 @@ class TransformExecutor:
                 violation=violation,
             )
             raise
+
+        # ADR-014, Tier 2: a promise of the author's options that this row's data
+        # broke. After the dispatch, so any fault of the transform's code wins.
+        verify_schema_promises_of_row(transform=transform, input_row=token.row_data, emitted_rows=emitted_rows)
 
         for idx, emitted_row in enumerate(emitted_rows):
             try:

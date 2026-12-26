@@ -1083,6 +1083,21 @@ class BaseTransform(ABC):
         """
         return {}
 
+    def author_promised_output_fields(self) -> frozenset[str]:
+        """Names that only the author's ``schema`` options promise on every emitted row.
+
+        ``_output_schema_config`` holds two promises in one list: what the
+        author wrote (``guaranteed_fields``, required ``fields``) and what the
+        plugin says it writes. This is the first without the second. A row
+        that arrives without such a field is that row's data; a missing field
+        of any other name is a fault of the transform (ADR-014).
+        """
+        if self._schema_config is None:
+            return frozenset()
+        written = self.declared_output_fields | self.carried_output_fields()
+        written |= frozenset(definition.name for definition in self.created_output_fields())
+        return self._schema_config.get_effective_guaranteed_fields() - written
+
     def _stamped_output_field_contracts(self) -> dict[str, FieldContract]:
         """The declared contract of every field this transform stamps on emission.
 

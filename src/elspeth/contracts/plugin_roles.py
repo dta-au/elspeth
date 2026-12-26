@@ -153,6 +153,21 @@ class OutputDeclaringPlugin(ContractablePlugin, Protocol):
     def output_field_declared_by(self) -> dict[str, OutputFieldDeclarer]: ...
 
 
+class AuthorPromisingPlugin(ContractablePlugin, Protocol):
+    """A transform that tells the author's schema promises from its own (ADR-014)."""
+
+    def author_promised_output_fields(self) -> frozenset[str]: ...
+
+
+def require_author_promised_output_fields(plugin: object) -> frozenset[str]:
+    """Return the names that only the author's options promise on every emitted row.
+
+    Asked when an emission breaks its schema, not per row.
+    """
+    promised = cast(AuthorPromisingPlugin, plugin).author_promised_output_fields()
+    return _validated_string_frozenset(promised, owner_name=type(plugin).__name__, attr_name="author_promised_output_fields()")
+
+
 def require_output_declaring_plugin(plugin: object) -> OutputDeclaringPlugin:
     """Return a runtime-validated plugin exposing the ADR-050 output declaration.
 

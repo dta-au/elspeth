@@ -84,6 +84,7 @@ from elspeth.contracts.types import NodeID
 from elspeth.engine.executors.declared_input_miss import classify_declared_input_miss, declared_input_proof_entry
 from elspeth.engine.executors.declared_output_types import verify_created_output_types
 from elspeth.engine.executors.non_canonical_output import output_validation_violation
+from elspeth.engine.executors.schema_config_mode import verify_schema_promises_of_batch
 
 
 def batch_declared_input_proof(
@@ -190,12 +191,16 @@ def validate_success_outputs(
     result: TransformResult,
     *,
     node_kind: str,
+    input_rows: Sequence[PipelineRow],
+    one_row_per_input: bool,
 ) -> None:
     """Validate successful batch output rows before audit completion.
 
-    Two checks, both Tier 2: the declared output schema (pydantic strict,
-    which types nothing for an observed output model), then the ADR-050
-    VALUE check — every created field (``declared_output_fields`` and
+    Three checks, all Tier 2: the promises of the author's schema options
+    that the batch's data broke (ADR-014, ``verify_schema_promises_of_batch``;
+    a fault of the plugin's code is left to the declaration contracts), the
+    declared output schema (pydantic strict, which types nothing for an
+    observed output model), then the ADR-050 VALUE check — every created field (``declared_output_fields`` and
     ``created_output_fields()``) whose stamped type is concrete, against the
     emitted value, through the same ``declared_output_types`` module the
     per-row seam uses. Input fields a passthrough batch output carries are
@@ -217,8 +222,13 @@ def validate_success_outputs(
         transform: The batch transform whose declared output contract governs.
         result: The successful result whose emitted rows are checked.
         node_kind: Operator-facing name for the node kind — message text only.
+        input_rows: The buffered rows the plugin processed, in its order.
+        one_row_per_input: The aggregation's passthrough mode: emitted row N
+            belongs to buffered row N.
 
     Raises:
+        SchemaPromiseUnmetByRowViolation: The buffered rows did not bring a
+            field that the author's options promise.
         PluginContractViolation: If any emitted row fails the declared output
             schema, or (``DeclaredOutputTypeViolation``) a created field's
             value breaks the type the transform declared for it.
@@ -229,6 +239,15 @@ def validate_success_outputs(
         emitted_rows = tuple(result.rows)
     else:
         emitted_rows = ()
+
+    verify_schema_promises_of_batch(
+        transform=transform,
+        component=f"{node_kind} transform '{transform.name}'",
+        input_rows=input_rows,
+        result=result,
+        emitted_rows=emitted_rows,
+        one_row_per_input=one_row_per_input,
+    )
 
     for idx, row in enumerate(emitted_rows):
         try:

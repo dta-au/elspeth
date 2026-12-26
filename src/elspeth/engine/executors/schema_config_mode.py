@@ -8,6 +8,34 @@ This contract registers for TWO dispatch sites:
 The contract is intentionally scoped to transforms that expose
 ``_output_schema_config``. ``applies_to`` is O(1): it reads only that single
 flag and does not inspect the config shape until the runtime check runs.
+
+Whose fault (ADR-014 Amendment 2026-12-27)
+------------------------------------------
+
+``_output_schema_config`` holds the author's options and the plugin's own
+declaration. A break of the first by a row that came that way is a fact about
+the row and must not end the run; everything else is the plugin's code and
+must. ``row_side_miss`` decides, for one whole emission:
+
+- a promised field is missing that only the options promise
+  (``author_promised_output_fields()``) and that did not arrive: the row;
+- under ``mode: fixed``, a field too many whose name comes from the data, i.e.
+  stamped ``declared`` on this emission but outside the plugin's static table
+  (``dynamic_created_fields``), and that did not arrive: the row;
+- any other missing or extra field, and every difference in mode, lock or
+  field metadata: the code.
+
+One finding on the code side makes the whole emission a fault of the code. It
+is never split.
+
+``verify_schema_promises_of_row`` and ``verify_schema_promises_of_batch``
+raise the row side (``SchemaPromiseUnmetByRowViolation``, routed). At a step
+the check runs AFTER the declaration contracts, so that any fault they find
+wins, and ``post_emission_check`` stands back for an emission that is the
+row's alone. At a batch it has to run BEFORE them, because a violation there
+has already written each member's outcome; it therefore leaves alone what
+``batch_flush_check`` or the pass-through contract will refuse, and
+``batch_flush_check`` itself stands back for nothing.
 """
 
 from __future__ import annotations
@@ -24,6 +52,7 @@ from elspeth.contracts.declaration_contracts import (
     ExampleBundle,
     PostEmissionInputs,
     PostEmissionOutputs,
+    derive_effective_input_fields,
     implements_dispatch_site,
     register_declaration_contract,
 )
@@ -33,7 +62,11 @@ from elspeth.contracts.errors import (
     SchemaConfigFieldMetadataMismatch,
     SchemaConfigModePayload,
     SchemaConfigModeViolation,
+    SchemaPromiseUnmetByRowViolation,
 )
+from elspeth.contracts.plugin_protocols import BatchTransformProtocol, TransformProtocol
+from elspeth.contracts.plugin_roles import require_author_promised_output_fields, require_output_declaring_plugin
+from elspeth.contracts.results import TransformResult
 from elspeth.contracts.schema import FieldDefinition, SchemaConfig
 from elspeth.contracts.schema_contract import (
     FieldContract,
@@ -41,6 +74,7 @@ from elspeth.contracts.schema_contract import (
     SchemaContract,
 )
 from elspeth.contracts.schema_contract_factory import expected_runtime_output_contract, field_definition_python_type
+from elspeth.engine.aggregation_result import validated_quarantined_indices
 
 _CANONICAL_RUNTIME_MODES = frozenset({"FIXED", "FLEXIBLE", "OBSERVED"})
 
@@ -138,6 +172,152 @@ def _collect_field_metadata_mismatches(
     return mismatches
 
 
+def _undeclared_extra_fields(expectation: _SchemaExpectation, emitted: PipelineRow) -> frozenset[str]:
+    """Fields of the emitted row, in payload or contract, that a fixed schema does not name."""
+    if expectation.mode != "FIXED":
+        return frozenset()
+    return (frozenset(emitted) | {fc.normalized_name for fc in emitted.contract.fields}) - expectation.allowed_fields
+
+
+def _holds_the_named_fields(config: SchemaConfig, emitted_rows: Sequence[PipelineRow]) -> bool:
+    """Whether no emitted row misses a promised field or, under ``mode: fixed``, has one too many."""
+    if config.mode == "fixed":
+        expectation = _compile_expectation(config)
+        if any(_undeclared_extra_fields(expectation, emitted) for emitted in emitted_rows):
+            return False
+    promised = config.get_effective_guaranteed_fields()
+    return not promised or all(promised.issubset(emitted) for emitted in emitted_rows)
+
+
+@dataclass(frozen=True, slots=True)
+class SchemaPromiseMiss:
+    """What the data of one emission breaks: promised names from the options, and a count of names from the data."""
+
+    absent_fields: tuple[str, ...]
+    unnamed_field_count: int
+
+
+def row_side_miss(
+    *,
+    plugin: TransformProtocol | BatchTransformProtocol,
+    emitted_rows: Sequence[PipelineRow],
+    arrived: Sequence[frozenset[str]],
+) -> SchemaPromiseMiss | None:
+    """The emission's miss when the data alone made it, else ``None`` (see the module docstring).
+
+    ``arrived`` holds, for each emitted row, the payload keys of the input it
+    was made from. The payload counts, not the contract: a field that the
+    payload carries and the contract lost is our fault, never the row's.
+    """
+    config = plugin._output_schema_config
+    if config is None:
+        return None
+    expectation = _compile_expectation(config)
+    absent: set[str] = set()
+    unnamed: set[str] = set()
+    for emitted, came in zip(emitted_rows, arrived, strict=True):
+        if emitted.contract.mode != expectation.mode or emitted.contract.locked != expectation.locked:
+            return None
+        if _collect_field_metadata_mismatches(
+            typed_fields=expectation.typed_fields, runtime_row_fields=frozenset(emitted), emitted_row=emitted
+        ):
+            return None
+        missing = expectation.required_fields - frozenset(emitted)
+        extra = _undeclared_extra_fields(expectation, emitted)
+        if (missing | extra) & came:
+            return None
+        stamped = {fc.normalized_name for fc in emitted.contract.fields if fc.source == "declared"}
+        if extra - stamped:
+            return None
+        absent |= missing
+        unnamed |= extra
+    if not absent and not unnamed:
+        return None
+    if absent and not absent <= require_author_promised_output_fields(plugin):
+        return None
+    if unnamed and unnamed & require_output_declaring_plugin(plugin).output_field_declared_by().keys():
+        return None
+    return SchemaPromiseMiss(absent_fields=tuple(sorted(absent)), unnamed_field_count=len(unnamed))
+
+
+def _refuse_row_side_miss(
+    *,
+    transform: TransformProtocol | BatchTransformProtocol,
+    component: str,
+    emitted_rows: Sequence[PipelineRow],
+    arrived: Sequence[frozenset[str]],
+) -> None:
+    miss = row_side_miss(plugin=transform, emitted_rows=emitted_rows, arrived=arrived)
+    if miss is not None:
+        raise SchemaPromiseUnmetByRowViolation(
+            component=component, absent_fields=miss.absent_fields, unnamed_field_count=miss.unnamed_field_count
+        )
+
+
+def verify_schema_promises_of_row(
+    *,
+    transform: TransformProtocol,
+    input_row: PipelineRow,
+    emitted_rows: Sequence[PipelineRow],
+) -> None:
+    """Per-row seam, after the declaration contracts: refuse the row whose data breaks the author's options."""
+    config = transform._output_schema_config
+    if config is None or _holds_the_named_fields(config, emitted_rows):
+        return
+    _refuse_row_side_miss(
+        transform=transform,
+        component=f"Transform '{transform.name}'",
+        emitted_rows=emitted_rows,
+        arrived=(frozenset(input_row),) * len(emitted_rows),
+    )
+
+
+def verify_schema_promises_of_batch(
+    *,
+    transform: BatchTransformProtocol,
+    component: str,
+    input_rows: Sequence[PipelineRow],
+    result: TransformResult,
+    emitted_rows: Sequence[PipelineRow],
+    one_row_per_input: bool,
+) -> None:
+    """Batch seam, before the declaration contracts: refuse the batch whose data breaks the author's options.
+
+    ``one_row_per_input`` (a passthrough aggregation) compares each emitted
+    row with its own input. Otherwise nothing says which inputs made a row, so
+    a field arrived when every input that was not quarantined carried it, the
+    rule of ``BatchFlushInputs.effective_input_fields``. A field that only
+    some inputs carried and that the step dropped is therefore not seen as the
+    step's fault (ADR-009, note of 2026-09-26).
+
+    Returns without a word where the batch's own checks end the run: a
+    quarantine record that contradicts the emission, a passthrough result of
+    another shape, a field lost by a pass-through step, a declared output
+    field that was not written.
+    """
+    config = transform._output_schema_config
+    if config is None or _holds_the_named_fields(config, emitted_rows):
+        return
+    try:
+        quarantined = validated_quarantined_indices(result, buffered_token_count=len(input_rows), aggregation_name=transform.name)
+    except OrchestrationInvariantError:
+        return
+    emitting = [frozenset(row) for index, row in enumerate(input_rows) if index not in quarantined]
+    if one_row_per_input:
+        if quarantined or result.rows is None or len(emitted_rows) != len(input_rows):
+            return
+        arrived = emitting
+    else:
+        if not emitting:
+            return
+        arrived = [frozenset.intersection(*emitting)] * len(emitted_rows)
+    for emitted, came in zip(emitted_rows, arrived, strict=True):
+        owed = transform.declared_output_fields | came if transform.passes_through_input else transform.declared_output_fields
+        if owed - derive_effective_input_fields(emitted):
+            return
+    _refuse_row_side_miss(transform=transform, component=component, emitted_rows=emitted_rows, arrived=arrived)
+
+
 def verify_schema_config_mode(
     *,
     output_schema_config: SchemaConfig,
@@ -169,14 +349,7 @@ def verify_schema_config_mode(
         noncanonical_runtime_mode = observed_raw_mode not in _CANONICAL_RUNTIME_MODES
         observed_locked = emitted.contract.locked
         runtime_row_fields = frozenset(emitted)
-        runtime_contract_fields = frozenset(fc.normalized_name for fc in emitted.contract.fields)
-
-        undeclared_extra_fields: list[str] | None = None
-        if declared_mode == "fixed":
-            runtime_fields = runtime_contract_fields | runtime_row_fields
-            extras = runtime_fields - expectation.allowed_fields
-            if extras:
-                undeclared_extra_fields = sorted(extras)
+        undeclared_extra_fields = sorted(_undeclared_extra_fields(expectation, emitted)) or None
 
         missing_required_fields: list[str] | None = None
         missing = expectation.required_fields - runtime_row_fields
@@ -262,15 +435,22 @@ class SchemaConfigModeContract(DeclarationContract):
         transform_node_id = inputs.plugin.node_id
         if transform_node_id is None:
             raise OrchestrationInvariantError(f"Transform {inputs.plugin.name!r} has no node_id set at schema-config-mode check time.")
-        verify_schema_config_mode(
-            output_schema_config=output_schema_config,
-            emitted_rows=outputs.emitted_rows,
-            plugin_name=inputs.plugin.name,
-            node_id=transform_node_id,
-            run_id=inputs.run_id,
-            row_id=inputs.row_id,
-            token_id=inputs.token_id,
-        )
+        try:
+            verify_schema_config_mode(
+                output_schema_config=output_schema_config,
+                emitted_rows=outputs.emitted_rows,
+                plugin_name=inputs.plugin.name,
+                node_id=transform_node_id,
+                run_id=inputs.run_id,
+                row_id=inputs.row_id,
+                token_id=inputs.token_id,
+            )
+        except SchemaConfigModeViolation:
+            # The row's data alone broke the author's options: the executor's
+            # verify_schema_promises_of_row, right after this dispatch, routes it.
+            arrived = (frozenset(inputs.input_row),) * len(outputs.emitted_rows)
+            if row_side_miss(plugin=inputs.plugin, emitted_rows=outputs.emitted_rows, arrived=arrived) is None:
+                raise
 
     @implements_dispatch_site("batch_flush_check")
     def batch_flush_check(

@@ -65,8 +65,10 @@ class PipelineValidationError(ValueError):
     422 contract — and also closes the tutorial bypass (``tutorial_service`` calls
     ``execute()`` directly with no pre-run validation).
 
-    Not every failure class is preflightable: ``SchemaConfigModeViolation`` is a
-    post-emission row check, so it remains a runtime failure by design.
+    Not every failure class is preflightable. Whether a step's output holds what
+    its schema promises is known only per row, at run time: a row whose data
+    breaks the promise follows ``on_error``, and a step that breaks it ends the
+    run (``SchemaConfigModeViolation``).
 
     Subclasses ValueError for back-compat with existing ``except ValueError`` paths;
     new callers catch this type to access ``errors`` / ``readiness``.

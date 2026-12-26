@@ -815,6 +815,25 @@ DIAGNOSTIC_CASES = (
             "emitted_row_count": (0, 2),
         },
     ),
+    # The routed half of ADR-014: the reason is its message plus the promised names.
+    _message_case(
+        errors.SchemaPromiseUnmetByRowViolation,
+        {"component": "Transform 'fixed'", "absent_fields": ("fixed_field",), "unnamed_field_count": 1},
+        "component",
+        (("Transform 'alpha_component'", "Transform 'alpha_component'"), ("Collector transform 'omega'", "Collector transform 'omega'")),
+    ),
+    _message_case(
+        errors.SchemaPromiseUnmetByRowViolation,
+        {"component": "Transform 'fixed'", "absent_fields": ("fixed_field",), "unnamed_field_count": 1},
+        "absent_fields",
+        ((("alpha_field",), "['alpha_field']"), (("omega_one", "omega_two"), "['omega_one', 'omega_two']")),
+    ),
+    _message_case(
+        errors.SchemaPromiseUnmetByRowViolation,
+        {"component": "Transform 'fixed'", "absent_fields": ("fixed_field",), "unnamed_field_count": 1},
+        "unnamed_field_count",
+        ((3, "3 field(s)"), (14, "14 field(s)")),
+    ),
     *_structured_cases(
         errors.DeclaredOutputTypeViolation,
         {
