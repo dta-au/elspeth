@@ -7,10 +7,11 @@ from __future__ import annotations
 
 import json
 from collections.abc import Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 
 from elspeth.contracts.audited_url import read_recorded_url
 from elspeth.contracts.enums import NodeType
+from elspeth.contracts.freeze import freeze_fields
 from elspeth.contracts.security import SecretFingerprintError
 from elspeth.core.canonical import canonical_json
 from elspeth.core.config import recorded_credential, recorded_web_address, sanitize_node_config_for_audit
@@ -26,15 +27,19 @@ class _Options:
     Each credential stands apart under its place, with its fingerprint, or None if it was recorded without a key.
     """
 
-    plain: dict[str, object] = field(default_factory=dict)
-    credentials: dict[tuple[str, ...], str | None] = field(default_factory=dict)
+    plain: Mapping[str, object]
+    credentials: Mapping[tuple[str, ...], str | None]
+
+    def __post_init__(self) -> None:
+        freeze_fields(self, "plain", "credentials")
 
     def option_at(self, place: tuple[str, ...]) -> str:
         return place[0] if place[-1] == _IN_THE_QUERY else ".".join(place)
 
 
 def _read(config: Mapping[str, object], plugin_name: str) -> _Options:
-    read = _Options()
+    plain: dict[str, object] = {}
+    credentials: dict[tuple[str, ...], str | None] = {}
 
     def without_credentials(value: object, path: tuple[str, ...]) -> object:
         if type(value) is list:
@@ -48,7 +53,7 @@ def _read(config: Mapping[str, object], plugin_name: str) -> _Options:
                 rest[key] = without_credentials(item, (*path, key))
             else:
                 name, fingerprint = credential
-                read.credentials[(*path, name)] = fingerprint
+                credentials[(*path, name)] = fingerprint
         return rest
 
     # The node of an aggregation or collector holds the options of its plugin one level down.
@@ -58,12 +63,12 @@ def _read(config: Mapping[str, object], plugin_name: str) -> _Options:
     if address is not None:
         name, url = address
         options[name], withheld = read_recorded_url(url)
-        read.credentials.update({(name, str(place), _IN_THE_QUERY): fingerprint for place, fingerprint in withheld.items()})
+        credentials.update({(name, str(place), _IN_THE_QUERY): fingerprint for place, fingerprint in withheld.items()})
     for option, value in options.items():
         cleaned = without_credentials({option: value}, ())
         if type(cleaned) is dict:
-            read.plain.update(cleaned)
-    return read
+            plain.update(cleaned)
+    return _Options(plain, credentials)
 
 
 def _step(node_id: str) -> str:

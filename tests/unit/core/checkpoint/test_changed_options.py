@@ -120,6 +120,16 @@ def test_the_same_credential_at_another_step_proves_nothing(monkeypatch: pytest.
     assert [sentence for sentence in _TOLD if sentence in text] == [_EITHER]
 
 
+def test_the_same_credential_at_another_option_proves_nothing(monkeypatch: pytest.MonkeyPatch) -> None:
+    text = _told(
+        monkeypatch,
+        (_ONE, {_NESTED: {"api_key": "one", "client_secret": "two"}}),
+        (_ONE, {_NESTED: {"api_key": "two", "client_secret": "one"}}),
+    )
+    assert "Changed since the start: sink 'out' (api_key, client_secret). " in text
+    assert [sentence for sentence in _TOLD if sentence in text] == [_EITHER]
+
+
 @pytest.mark.parametrize("key", [_ONE, None], ids=["key", "no_key"])
 def test_other_options_and_steps_are_named(monkeypatch: pytest.MonkeyPatch, key: str | None) -> None:
     gone = (NodeType.GATE, "sort", "config_gate")

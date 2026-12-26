@@ -3135,7 +3135,7 @@ def recorded_credential(key: str, value: object) -> tuple[str, str | None] | Non
     if type(value) is not str:
         return None
     option = key.removesuffix("_fingerprint")
-    if option != key and (option == "url_password" or is_secret_field(option)):
+    if option != key and is_secret_field(option):
         return option.removesuffix("_password") if option == "url_password" else option, value
     # Developer mode without a key records the option itself.
     return (key, None) if is_secret_field(key) else None

@@ -134,7 +134,7 @@ files:
   src/elspeth/core/canonical.py:
     dict[str, Any]: 1
   src/elspeth/core/checkpoint/changed_options.py:
-    Mapping[str, object]: 2
+    Mapping[str, object]: 3
     dict[str, object]: 2
   src/elspeth/core/checkpoint/compatibility.py:
     Mapping[str, object]: 2
@@ -1069,9 +1069,9 @@ files:
     dict[str, object]: 1
 totals:
   Mapping[str, Any]: 731
-  Mapping[str, object]: 330
+  Mapping[str, object]: 331
   MutableMapping[str, Any]: 9
   boundary: 67
   dict[str, Any]: 882
   dict[str, object]: 395
-  soft: 2347
+  soft: 2348
