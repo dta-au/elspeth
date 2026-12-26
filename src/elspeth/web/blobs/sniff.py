@@ -25,6 +25,7 @@ the upload route will reject as outside the allowlist.
 
 from __future__ import annotations
 
+import codecs
 import csv
 import io
 import json
@@ -118,6 +119,11 @@ def _whole_text(content: bytes, start: int, codec: str) -> str:
     return content[start:].decode(codec, errors="replace")
 
 
+def _sample_text(sample: bytes, codec: str, *, truncated: bool) -> str:
+    """Decode the sample strictly; a character that its cut left unfinished is no fault of the file."""
+    return codecs.getincrementaldecoder(codec)(errors="strict").decode(sample, final=not truncated)
+
+
 def detect_mime_type(content: bytes) -> str | None:
     """Detect MIME type from content bytes. Returns None if uncertain.
 
@@ -154,7 +160,7 @@ def detect_mime_type(content: bytes) -> str | None:
     for bom, codec in _BOM_CODECS:
         if sample.startswith(bom):
             try:
-                text = sample[len(bom) :].decode(codec, errors="strict")
+                text = _sample_text(sample[len(bom) :], codec, truncated=truncated)
             except UnicodeDecodeError:
                 return "application/octet-stream"
             return _detect_from_text(text, truncated=truncated, whole=partial(_whole_text, content, len(bom), codec))
@@ -171,7 +177,7 @@ def detect_mime_type(content: bytes) -> str | None:
         return "application/octet-stream"
 
     try:
-        text = sample.decode("utf-8")
+        text = _sample_text(sample, "utf-8", truncated=truncated)
     except UnicodeDecodeError:
         return "application/octet-stream"
 

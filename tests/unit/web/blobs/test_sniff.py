@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import pytest
 
-from elspeth.web.blobs.sniff import detect_mime_type
+from elspeth.web.blobs.sniff import _SAMPLE_BYTES, detect_mime_type
 
 
 class TestJsonDetection:
@@ -239,3 +239,66 @@ class TestBomEncodings:
         """
         png_magic = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR"
         assert detect_mime_type(png_magic) == "application/octet-stream"
+
+
+def _text_with_character_at_the_cut(character: str, *, codec: str, mark: bytes, before_cut: int) -> bytes:
+    """A sound text whose sample ends ``before_cut`` bytes into ``character``."""
+    filling = "x".encode(codec)
+    count, rest = divmod(_SAMPLE_BYTES - len(mark) - before_cut, len(filling))
+    assert rest == 0
+    content = mark + filling * count + (character + " goes on").encode(codec)
+    assert content[len(mark) :].decode(codec)[count] == character
+    return content
+
+
+class TestCharacterAcrossTheEndOfTheSample:
+    """The sample ends at a byte, which can lie inside a character of a sound file."""
+
+    @pytest.mark.parametrize("mark", [b"", b"\xef\xbb\xbf"], ids=["plain", "byte-order-mark"])
+    @pytest.mark.parametrize(
+        ("character", "before_cut"),
+        [(character, offset) for character in ("\u00e9", "\u20ac", "\U0001f600") for offset in range(len(character.encode()) + 1)],
+    )
+    def test_utf8_character_is_no_fault_of_the_file(self, character: str, before_cut: int, mark: bytes) -> None:
+        content = _text_with_character_at_the_cut(character, codec="utf-8", mark=mark, before_cut=before_cut)
+        assert detect_mime_type(content) == "text/plain"
+
+    @pytest.mark.parametrize(
+        ("codec", "mark", "before_cut"),
+        [
+            *(("utf-16-le", b"\xff\xfe", offset) for offset in (0, 2, 4)),
+            *(("utf-16-be", b"\xfe\xff", offset) for offset in (0, 2, 4)),
+            # Four bytes for the mark and for each character: the sample ends between two of them.
+            *(("utf-32-le", b"\xff\xfe\x00\x00", offset) for offset in (0, 4)),
+            *(("utf-32-be", b"\x00\x00\xfe\xff", offset) for offset in (0, 4)),
+        ],
+    )
+    def test_character_behind_a_byte_order_mark_is_no_fault_of_the_file(self, codec: str, mark: bytes, before_cut: int) -> None:
+        content = _text_with_character_at_the_cut("\U0001f600", codec=codec, mark=mark, before_cut=before_cut)
+        assert detect_mime_type(content) == "text/plain"
+
+    @pytest.mark.parametrize("place", [100, _SAMPLE_BYTES - 2])
+    @pytest.mark.parametrize(
+        ("codec", "mark", "wrong"),
+        [
+            ("utf-8", b"", b"\xff"),
+            ("utf-8", b"\xef\xbb\xbf", b"\xff"),
+            ("utf-16-le", b"\xff\xfe", b"\x00\xdc"),
+            ("utf-16-be", b"\xfe\xff", b"\xdc\x00"),
+        ],
+    )
+    def test_wrong_byte_inside_the_sample_of_a_longer_file_is_binary(self, codec: str, mark: bytes, wrong: bytes, place: int) -> None:
+        content = mark + ("x" * 2 * _SAMPLE_BYTES).encode(codec)
+        assert detect_mime_type(content) == "text/plain"
+        assert detect_mime_type(content[:place] + wrong + content[place + len(wrong) :]) == "application/octet-stream"
+
+    @pytest.mark.parametrize("size", [100, _SAMPLE_BYTES])
+    @pytest.mark.parametrize(
+        ("codec", "mark"),
+        [("utf-8", b""), ("utf-8", b"\xef\xbb\xbf"), ("utf-16-le", b"\xff\xfe"), ("utf-16-be", b"\xfe\xff")],
+    )
+    def test_incomplete_character_at_the_end_of_the_whole_file_is_binary(self, codec: str, mark: bytes, size: int) -> None:
+        half = "\U0001f600".encode(codec)[:2]
+        content = mark + ("x" * _SAMPLE_BYTES).encode(codec)[: size - len(mark) - len(half)] + half
+        assert len(content) == size
+        assert detect_mime_type(content) == "application/octet-stream"
