@@ -688,6 +688,8 @@ class TestTextInspection:
         assert f.url_candidates == ("https://example.com",)
         assert any("compatible HTTP fetch transform" in w for w in f.warnings)
         assert all("web_scrape" not in w for w in f.warnings)
+        # A link can be plain data: the hint depends on what was asked for.
+        assert all("must" not in w for w in f.warnings)
 
     def test_multi_line_text_with_urls(self) -> None:
         f = inspect_blob_content(

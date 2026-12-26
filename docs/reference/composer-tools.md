@@ -205,7 +205,7 @@ preview stage's own facts:
 - `preview_is_valid` — true only when the authoring check, the runtime check, and the source proof all pass (false when no runtime check ran)
 - `preview_errors` — entries the preview stage itself produces (`runtime_preflight_not_run` when no runtime check was wired); authoring errors stay on `validation.errors`
 - `edge_contracts` for declared producer/consumer field contracts
-- `proof_diagnostics` — the source proof against the bound blob; a `blocking` entry forces `preview_is_valid` false
+- `proof_diagnostics` — the source proof against the bound blob; a `blocking` entry forces `preview_is_valid` false; a `warning` entry does not stop the run
 - `structural_preview` when a tolerant structural check ran
 - source, node, and output summary data (`sources`, `nodes`, `outputs`, `node_count`, `output_count`)
 
