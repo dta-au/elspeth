@@ -70,7 +70,7 @@ def one_clock(now: float, *modules: ModuleType) -> Iterator[MagicMock]:
     A deadline measures the work of its operation itself. With a second clock
     a test would judge how fast the machine is, and not the budget.
     """
-    clock = MagicMock(return_value=now)
+    clock = MagicMock(spec=monotonic, return_value=now)
     with ExitStack() as patches:
         for module in (arbitration, payload_policy, *modules):
             patches.enter_context(patch.object(module, "monotonic", clock))
