@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 import shutil
 import sys
@@ -80,6 +81,23 @@ def test_dictionary_command_checks_the_index_and_approved_cases(
     assert "orphan" in capsys.readouterr().err
     orphan.unlink()
     assert main(args) == 0
+    # A file of an older form is no crash of the check. The message names the file, the call and the field.
+    recorded = repo / WITNESS_ROOT / "get_expression_grammar/read.json"
+    whole = recorded.read_text(encoding="utf-8")
+    for part, field, change in (("resources", "changed", "is missing"), ("wire", "sent_at", "is unknown"), ("", "evidence", "is missing")):
+        document = json.loads(whole)
+        call = document["variants"][0]["steps"][0]
+        place = call[part] if part else call
+        if change == "is missing":
+            del place[field]
+        else:
+            place[field] = None
+        recorded.write_text(json.dumps(document), encoding="utf-8")
+        assert main(args) == 1
+        name = f"{part}/{field}" if part else field
+        said = f"{recorded.relative_to(repo)}: {document['variants'][0]['variant_id']}: call 1: {name} {change}. Record this case again"
+        assert said in capsys.readouterr().err
+    recorded.write_text(whole, encoding="utf-8")
     # Without these tests the approved files, the shared exception and the tests of the claims are held to nothing.
     folder = "tests/unit/web/composer/tool_dictionary"
     for name in (
