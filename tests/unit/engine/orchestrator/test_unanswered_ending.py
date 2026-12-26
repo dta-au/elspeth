@@ -14,6 +14,7 @@ from elspeth.core.landscape.schema import RunSourceLifecycleState
 from elspeth.core.landscape.source_lifecycle import incomplete_sources
 from elspeth.core.payload_ledger.arbitration import PayloadDeadlineError
 from elspeth.engine.admission import CallerLatch, WorkAdmissionRefused, confirm_user_stop
+from elspeth.engine.answered_beats import AnsweredBeats
 from elspeth.engine.orchestrator.heartbeat import RunHeartbeatThread
 from elspeth.engine.orchestrator.run_finalization import RunFinalization
 from elspeth.engine.orchestrator.unanswered_ending import leaves_run_for_successor
@@ -58,7 +59,9 @@ def test_another_fatal_error_of_the_heartbeat_thread_keeps_the_run_from_being_le
 
 def _heartbeat() -> RunHeartbeatThread:
     member = WorkerMembershipToken(run_id="run", worker_id="worker:beat")
-    return RunHeartbeatThread(create_autospec(RunCoordinationRepository, instance=True), member_token=member)
+    return RunHeartbeatThread(
+        create_autospec(RunCoordinationRepository, instance=True), member_token=member, answered_beats=AnsweredBeats()
+    )
 
 
 @pytest.mark.parametrize("no_answer", [SQLiteBeginBusy, PayloadDeadlineError])

@@ -39,6 +39,7 @@ from elspeth.contracts.errors import (
     EmptyResumeStateError,
     GracefulShutdownError,
     IncompleteSourceResumeError,
+    RunStartStoppedError,
     RunWorkerEvictedError,
     VerificationMismatchError,
     WriteLockHeldError,
@@ -2196,7 +2197,8 @@ def _emit_interrupted(
     except Exception:  # as above: the line is left out, the exit code stays
         rows_waiting = None
     _write_interrupted(exc, output_format, failures, command=command, rows_waiting=rows_waiting)
-    if output_format == "console":
+    # A takeover that a stop ended changed nothing, so what the user knew about this run still holds.
+    if output_format == "console" and not (isinstance(exc, RunStartStoppedError) and exc.stage == "takeover"):
         _emit_interrupted_resume_guidance(db, exc.run_id, rows_in_work=rows_waiting, outputs_without_resume=outputs_without_resume)
 
 
@@ -2210,6 +2212,11 @@ def _emit_interrupted_from_url(
 ) -> None:
     """Report an interrupted ``run``, whose shutdown handler has no open audit database. Never raises."""
     from elspeth.core.landscape import LandscapeDB
+
+    if isinstance(exc, RunStartStoppedError) and exc.stage == "start":
+        # There is no such run to look up.
+        _write_interrupted(exc, output_format, TransformFailureSummary(0, {}, ()), command="Pipeline")
+        return
 
     try:
         db = LandscapeDB.from_url(db_url, passphrase=passphrase, create_tables=False)
@@ -2260,7 +2267,7 @@ def _write_interrupted(
             )
         )
         return
-    typer.echo(f"\n{command} interrupted after {exc.rows_processed} rows.")
+    typer.echo(f"\n{exc}" if isinstance(exc, RunStartStoppedError) else f"\n{command} interrupted after {exc.rows_processed} rows.")
     if isinstance(failures, Exception):
         typer.echo(f"\nRows not completed: cannot be listed — {unreadable}")
     else:
@@ -4343,6 +4350,9 @@ def resume(
         if failures.error is not None:
             resume_exit_code = 4
 
+        from elspeth.core.landscape.factory import RecorderFactory
+
+        discarded_by_source = RecorderFactory.read_only(db).run_status_projection.count_rows_discarded_by_source(run_id)
         if output_format == "json":
             import json as json_module
 
@@ -4356,6 +4366,7 @@ def resume(
                             "rows_failed": result.rows_failed,
                             "rows_quarantined": result.rows_quarantined,
                             "rows_sent_to_fallback": result.rows_sent_to_fallback,
+                            "rows_discarded_by_source": discarded_by_source,
                             "collector_groups_failed": result.collector_groups_failed,
                             "status": result.status.value,
                             "exit_code": resume_exit_code,
@@ -4372,6 +4383,7 @@ def resume(
             typer.echo(f"  Rows failed: {result.rows_failed}")
             typer.echo(f"  Rows quarantined (part of the failed): {result.rows_quarantined}")
             typer.echo(f"  Rows sent to a fallback output: {result.rows_sent_to_fallback}")
+            typer.echo(f"  Records discarded by the source (not processed): {discarded_by_source}")
             typer.echo(f"  Collector groups failed: {result.collector_groups_failed}")
             typer.echo(f"  Status: {result.status.value}")
             _echo_incomplete_rows(failures)
@@ -5164,6 +5176,16 @@ def join(
             member_token = orchestrator.join_run(
                 run_id, settings_config, config=pipeline_config, graph=execution_graph, payload_binding=binding
             )
+        except KeyboardInterrupt:
+            # An admission that waits for a held lock waits until this.
+            stopped = f"Stopped before this worker joined run {run_id}"
+            if output_format == "json":
+                import json as json_mod
+
+                machine_document().write(json_mod.dumps({"event": "interrupted", "run_id": run_id, "message": stopped}))
+            else:
+                typer.echo(f"\n{stopped}.")
+            raise typer.Exit(3) from None
         except JoinRefusedError as e:
             if output_format == "json":
                 import json as json_mod

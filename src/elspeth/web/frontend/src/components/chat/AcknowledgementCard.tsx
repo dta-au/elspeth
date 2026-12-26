@@ -173,7 +173,7 @@ interface DataContractDraft {
   missingFromSample: string[];
 }
 
-const DATA_CONTRACT_DRAFT_VERSION = 2;
+const DATA_CONTRACT_DRAFT_VERSION = 3;
 const DATA_CONTRACT_DRAFT_KEYS = [
   "contract_version",
   "kind",
@@ -608,8 +608,7 @@ export function AcknowledgementCard({
 
   // Data-contract body: the demanded columns with per-field sample warnings,
   // the illustrative sample note, and the honest consequence of acknowledging
-  // (a valid source row that breaks the producer guarantee stops the run).
-  // Source-validation quarantine is a separate, earlier path. Falls back
+  // (a row without a promised column is rejected and the run goes on). Falls back
   // to the raw draft when the payload cannot be parsed — an attestation
   // surface must never silently render a degraded summary as the real one.
   const dataContract =
@@ -657,11 +656,10 @@ export function AcknowledgementCard({
             )}
           </p>
           <p className="ack-card-data-contract-note">
-            Each valid row must carry the column in both its data and emitted
-            schema contract; the value may be empty. If either omits one of
-            these columns, the run stops and records a source data-contract
-            failure. Rows quarantined during source validation are handled
-            separately and never reach this check.
+            Each row must carry every one of these columns; the value may be
+            empty. A row without one is rejected: it goes where this source
+            sends its invalid rows, or is discarded with a record of the
+            reason. The run continues with the other rows.
           </p>
         </div>
       ) : (

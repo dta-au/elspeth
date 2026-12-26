@@ -909,3 +909,11 @@ reasons:
     count: 1
     reason: >-
       _snapshot passes an in-process tuple of ComposerHint instances from PluginSchemaInfo or PluginSchemaSnapshot.
+  - file: src/elspeth/web/composer/csv_source_sample.py
+    context: _SampleContext.record_validation_error
+    position: param:row
+    form: erasure:object
+    boundary: false
+    count: 1
+    reason: >-
+      Overrides PluginContext.record_validation_error, which takes any rejected value. The sample reads no field of it.

@@ -89,6 +89,7 @@ from elspeth.core.landscape.database_clock import read_landscape_transaction_tim
 from elspeth.core.landscape.run_coordination_repository import RunCoordinationRepository
 from elspeth.core.landscape.scheduler_repository import TokenSchedulerRepository
 from elspeth.core.landscape.schema import token_work_items_table
+from elspeth.engine.answered_beats import AnsweredBeats
 from elspeth.engine.orchestrator.heartbeat import RunHeartbeatThread
 
 ROLE_HAMMER = "hammer"
@@ -235,7 +236,9 @@ def _run_hammer(args: argparse.Namespace) -> dict[str, Any]:
         recovered_total = 0
         claimed_work_item_ids: list[str] = []
         observed = _ObservedBeats(engine)
-        heartbeat = RunHeartbeatThread(observed, member_token=member, heartbeat_seconds=args.beat_interval_ms / 1000.0)
+        heartbeat = RunHeartbeatThread(
+            observed, member_token=member, answered_beats=AnsweredBeats(), heartbeat_seconds=args.beat_interval_ms / 1000.0
+        )
 
         def timed(verb: str, fn: Callable[[], Any]) -> Any:
             """Run one repository verb; finalize its write-transaction record."""

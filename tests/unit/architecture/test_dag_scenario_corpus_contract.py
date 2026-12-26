@@ -1132,7 +1132,12 @@ EXPECTED_EVIDENCE_REGISTRY_SHA256 = "ce864e47072455449fc0498e7f0d5e39bf7f0fe25dd
 # digest moves in the same node records and in the reopen-resume full-history
 # projection (65776884... -> 94c5f274..., measured by the production harness).
 # Nothing else in the registry changes. Previous registry pin 8bf279f3...
-EXPECTED_CASE_REGISTRY_SHA256 = "081ac6470d83f7cbe829438a084907c8e1110894801419944a755b79117e51aa"
+# Sources reject a row without a guaranteed field: the CSV source digest moves
+# in fifteen node records, the JSON source digest in one, and both in the
+# reopen-resume full history (94c5f274... -> 966d2c1e..., measured by the
+# production harness). Nothing else in the registry changes. Previous registry
+# pin 081ac647...
+EXPECTED_CASE_REGISTRY_SHA256 = "a46248f28bbb820f409358308afb777603e95d4bc5c04af95469b666073faf5d"
 B2_COALESCE_POSITIVE_CASE_IDS = (
     "require-all-union",
     "require-all-nested",

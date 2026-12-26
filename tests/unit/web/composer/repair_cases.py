@@ -1429,7 +1429,6 @@ _WITHOUT_REPAIR_REASONS: Mapping[str, frozenset[str]] = {
             "gate_expression_unbounded_string_amplification",
             "runtime_preflight_not_run",
             "source_inspection_failed",
-            "text_source_url_without_web_scrape",
         }
     ),
     "An edit, file, review or import call was refused; its message carries the detail.": frozenset(

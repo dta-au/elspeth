@@ -26,6 +26,7 @@ from elspeth.contracts.aws_s3 import S3ProfiledAuditIdentities
 from elspeth.contracts.aws_textract import TextractProfiledAuditIdentities
 from elspeth.contracts.blobs_inline import BlobContentResolutionError
 from elspeth.contracts.freeze import deep_thaw, freeze_fields
+from elspeth.contracts.hashing import declared_json
 from elspeth.contracts.plugin_policy_audit import WebPluginPolicyEvidence
 from elspeth.contracts.secrets import (
     AdmittedSecretSite,
@@ -428,7 +429,7 @@ def capture_execution_envelope(
     document["plugin_snapshot"]["available"] = sorted(
         document["plugin_snapshot"]["available"], key=lambda plugin: (plugin["kind"], plugin["name"])
     )
-    return ExecutionEnvelope(json.dumps(document, sort_keys=True, separators=(",", ":"), allow_nan=False))
+    return ExecutionEnvelope(declared_json(document))
 
 
 def _credential_is_away(

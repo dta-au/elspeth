@@ -248,6 +248,13 @@ source boundary contract. Sources derive it from their effective
 source's observed-mode column heuristic must be reflected here, not only in the
 raw config dict.
 
+A source passes this set to `admit_source_row`, which rejects a row that lacks
+one of the fields; the row follows `on_validation_failure`. It also passes
+`source_written_fields`, the fields that the plugin writes itself. Their absence
+is a fault in the plugin code: such a row reaches the engine's boundary check,
+which ends the run. A source whose rows can only have the fields it writes calls
+`refuse_unmeetable_guarantees` when its configuration is validated.
+
 `field_renames: SourceFieldRenames` (a property; `BaseSource` provides it from
 the `_field_mapping` and `_field_mapping_keys` a mapping-bearing source sets at
 construction) is the source's `field_mapping` (key -> row key, empty when the

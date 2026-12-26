@@ -27,6 +27,7 @@ from elspeth.core.payload_ledger import authority, store
 from elspeth.core.payload_ledger import pins as pin_service
 from elspeth.core.payload_ledger.pins import matches_pin_on, matches_release_on
 from elspeth.core.payload_ledger.runtime import RunPayloadContext, RunPayloadRequest, RunPayloadStore
+from elspeth.engine.answered_beats import AnsweredBeats
 from elspeth.engine.orchestrator import Orchestrator
 from tests.unit.engine.orchestrator.test_run_payload_admission import _completed_source, _pipeline
 
@@ -92,6 +93,7 @@ def test_populated_staging_promotion(tmp_path: Path, monkeypatch: pytest.MonkeyP
                         payload_context=borrowed,
                         openrouter_catalog_sha256="b" * 64,
                         openrouter_catalog_source="bundled",
+                        answered_beats=AnsweredBeats(),
                     )
                 assert not released
                 assert isinstance(factory.payload_store, RunPayloadStore)

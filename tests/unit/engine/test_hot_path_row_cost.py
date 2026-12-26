@@ -330,7 +330,7 @@ UPDATE token_work_items 1 11
     "postgres": {
         "linear": {
             "counters": {
-                "statements": (779, 95),
+                "statements": (780, 95),
                 "commits": (97, 12),
                 "core.canonical.canonical_json": (20, 14),
                 "core.canonical.stable_hash": (17, 15),
@@ -416,7 +416,7 @@ UPDATE token_work_items 1 11
                 "SELECT token_parents": (1, 0),
                 "SELECT token_work_items": (5, 8),
                 "SELECT tokens": (6, 1),
-                "SET <expression>": (69, 5),
+                "SET <expression>": (70, 5),
                 "UPDATE node_states": (1, 2),
                 "UPDATE nodes": (1, 0),
                 "UPDATE operations": (2, 0),
@@ -435,7 +435,7 @@ UPDATE token_work_items 1 11
         },
         "fork": {
             "counters": {
-                "statements": (819, 391),
+                "statements": (820, 391),
                 "commits": (106, 50),
                 "core.canonical.canonical_json": (24, 36),
                 "core.canonical.stable_hash": (21, 27),
@@ -529,7 +529,7 @@ UPDATE token_work_items 1 11
                 "SELECT token_parents": (4, 0),
                 "SELECT token_work_items": (8, 33),
                 "SELECT tokens": (8, 14),
-                "SET <expression>": (75, 30),
+                "SET <expression>": (76, 30),
                 "UPDATE coalesce_effects": (0, 1),
                 "UPDATE node_states": (1, 3),
                 "UPDATE nodes": (1, 0),

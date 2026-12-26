@@ -140,7 +140,6 @@ execution_fixture = execution_custody.execution_fixture
 
 
 _TEST_PIPELINE_YAML = "source:\n  plugin: csv\n  options: {}\n"
-_RESOLVED_TEST_PIPELINE_YAML = "source:\n  options: {}\n  plugin: csv\n"
 
 
 class _WebSettingsStub:

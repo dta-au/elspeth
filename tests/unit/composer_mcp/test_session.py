@@ -20,6 +20,7 @@ from elspeth.composer_mcp.session import (
     StaleSessionVersionError,
     fcntl_module,
 )
+from elspeth.contracts.hashing import declared_json
 from elspeth.web.composer.state import NodeSpec, SourceSpec
 
 
@@ -290,7 +291,7 @@ class TestSessionManager:
         reloaded = SessionManager(scratch_dir).load(sid)
         assert reloaded.metadata.name == winner
         assert reloaded.version == original.version + 1
-        assert path.read_bytes() == json.dumps(reloaded.to_dict(), indent=2, sort_keys=True).encode("utf-8")
+        assert path.read_bytes() == declared_json(reloaded.to_dict()).encode("utf-8")
 
     def test_identical_stale_resave_is_noop_and_refreshes_cas_token(
         self,

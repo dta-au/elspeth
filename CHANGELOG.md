@@ -27,6 +27,33 @@ or an image.
 
 ### Upgrade notes
 
+- **A run started from the Web may give other values than before, namely the
+  ones its pipeline declares.** A Web run now follows the declared order of
+  branches and sources, as the command line does. Before, they were sorted by
+  name, as a program sorts text (`b10` before `b2`, capitals first). Nothing
+  changes if your names are declared in that order. Look at earlier runs of
+  these pipelines, and start them again if you need the declared result:
+  - a coalesce with `merge: union` where several branches write the same field
+    and `union_collision_policy` is `last_wins` (the default) or `first_wins`.
+    The last (or first) branch by name won, and now the declared one wins. In
+    the audit database of the run, `node_states.context_after_json` holds the
+    order that a merge used in `union_field_collisions`, and the branch that won
+    in `union_field_origins`. Compare the order with the pipeline. A field is
+    listed also when all branches wrote the same value;
+  - several sources, if the order of their rows matters. The sources were read
+    in that sorted order. `nodes.sequence_in_pipeline` holds the order that a
+    run used.
+
+  This release does not open the audit database of an earlier one. Read it with
+  the release that wrote it, or with SQL.
+- **Share a pipeline again if its branches or sources are not declared in
+  sorted order.** A shared review and a copy imported from it now keep the
+  declared order. A copy that was imported before has them sorted by name.
+  Import it again from a new link, or put its branches and sources in order.
+- **Check the order in a Composer MCP session file of an earlier release.** The
+  file has its sources, branches and routes sorted by name, and it is read in
+  the order it has. Put them in order after loading it. The same can hold for a
+  long pipeline that the model read in parts and then submitted again.
 - **Start `elspeth` from the folder that holds your `.env`, or name the file
   with `--env-file`.** The command line loads the `.env` of the folder it is
   started in and searches no other folder. If your `.env` is in a folder
@@ -530,6 +557,15 @@ or an image.
 - `elspeth-lints check` no longer accepts `--rule-set`. The option was parsed but had no effect; remove it from any
   command line that passes it (passing it is now a usage error, exit 2). Rule selection is unchanged: `--rules`.
 - A stored planner contract card written by a 0.8.21 release candidate is refused; start a new session.
+- In an admitted Sessions store, a session with a source data-contract card from 0.8.19 or 0.8.20 stays readable but
+  cannot be used further; start a new session.
+- A source file without a column named in `guaranteed_fields` no longer ends `elspeth run` with exit code 4. Its rows go
+  where the source's `on_validation_failure` says. If that leaves no row, the run ends with exit code 0 and an empty
+  output. A script that relied on exit code 4 must read `discarded_by_source` in the `run_completed` event, or check the
+  output that takes the rejected rows.
+- A `text` or `blob_rows` source whose schema names a guaranteed or required field that the source does not have is
+  refused by `elspeth validate` and before a run. Remove the field from the schema.
+- The plugin hash of every source except `null` changed. Runs admitted before the change refuse to resume.
 
 #### Composer tool and planner codes
 
@@ -680,7 +716,12 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
   (`snapshot_for_resume: true`); a run that stopped in the middle of a source
   without one cannot be resumed, and the report then says how many rows were
   in work and why a fresh run is needed. A second signal still ends the
-  process at once. A follower started with `elspeth join` leaves its row to
+  process at once, except while another program holds the database. With a
+  SQLite database, a second Ctrl-C then ends the wait, the writes that end the
+  run ask once each, and the command ends after about half a minute at most. A
+  third Ctrl-C ends the process. With PostgreSQL, most writes wait inside the
+  server, and a Ctrl-C takes effect only when the lock is released; after a
+  second one the run is then recorded as `failed`. A follower started with `elspeth join` leaves its row to
   the run, as before. A cancel in the Web interface stays final.
 - LLM transforms record rejected attempts by call ID and reason on recovery
   and failure. Empty or malformed replies and invalid structured output can
@@ -772,6 +813,19 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
 
 ### Fixed
 
+- A run started from the Web keeps the order in which its pipeline declares sources and branches, also after another
+  server took it over. It sorted them by name, so a union merge could keep the value of another branch, and the sources
+  could be read in another order, without a message. The command line was not affected. See the upgrade notes.
+- A shared review shows sources and branches in the order in which the pipeline declares them, and an imported copy keeps
+  that order. Both had the order of the names, so the copy could compute other values than the original.
+- A Composer MCP session file and a long pipeline that the model reads in parts keep the order of sources, branches and
+  routes. Both had the order of the names, so the loaded or resubmitted pipeline could compute other values.
+- The check of a gate over a CSV file reads the file as its source does, for example with another delimiter.
+  It refuses only a gate that is certain to fail the run.
+- A text file that contains a link runs without a step that fetches the page. The check of the source refused such a pipeline.
+- A row that lacks one of a source's `guaranteed_fields` no longer ends the run: only that row is rejected, and it goes where
+  `on_validation_failure` says. A `text` or `blob_rows` source with a guarantee that no row can meet is refused before the run.
+- The closing line of `elspeth run` and `elspeth resume`, and their JSON output, count the records that a source discarded.
 - A message in a fork of a conversation with a refused plugin option no longer ends with an error; a fork that failed this way can continue.
   The tool rows of a conversation can be listed after such a refusal and in a draft with more than 64 findings.
 - On shared network storage, a file named in row data that shows late fails only
@@ -1061,8 +1115,8 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
   reason where a metrics exporter is installed. A purge batch keeps its
   10-second budget.
 - A SQLite run no longer ends with `database is locked` after a short stall
-  of the Landscape database. A write that finds the file's write lock held
-  asks for it again for up to the run liveness window (80 seconds), where
+  of the Landscape database. Outside a run at work, a write that finds the
+  file's write lock held asks for it again for up to the run liveness window (80 seconds), where
   it used to fail after one 5-second wait. Nothing of the write has run
   while it waits, and a writer whose authority ended during the wait is
   still refused by its fence. The first refusal is logged once as a warning
@@ -1071,6 +1125,45 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
   what to check before a resume. The heartbeat of a run, best-effort
   coordination events and the web sign-in audit keep the single 5-second
   wait. These writes are unchanged on PostgreSQL.
+- A run that is at work waits for a lock in the Landscape database for as long
+  as another writer holds it. This applies to every write on SQLite and to
+  payload ledger steps on both databases. The wait is logged as a warning at
+  its start and every minute. The time that a payload step itself needs for its
+  files and its transactions is not limited either, so large payloads, slow
+  storage and a slow database do not end a run. Every other cause of a delay
+  keeps its limit, and so do web requests and purge.
+- Ctrl-C, a termination signal or a stop of the web server that finds a run in
+  such a wait leaves the lock up to 80 seconds more, so that the finished rows
+  are written if it is released by then. After that the writes that end the run
+  ask once each, about 5 seconds long. On SQLite a stop can thus take about
+  two minutes while another program holds the database. A run whose end could
+  not be written stays `running` in its record until it is resumed.
+- A cancel in the Web interface does not end that wait. The run stays at
+  "cancelling" until the lock is released; then it decides the row in work,
+  writes its finished rows and ends as cancelled. If the web server dies before
+  that, if the lock is still held 80 seconds after the server was stopped, or if
+  the run loses its session, the next recovery pass records the cancel. As
+  before, the finished rows are then not written, and the run's record keeps
+  showing the rows it had begun as pending.
+- The start of a run, a resume and a join wait in the same way, before the run
+  has its record or this process has its place in it. A stop or Ctrl-C ends
+  that wait without waiting for the lock. The command says how far the start
+  came and exits with code 3. A cancelled web run is recorded as cancelled by
+  the next recovery pass. What a stopped start had reserved does not affect
+  the next one; the first purge after 10 minutes removes it.
+- A stop that ends a lock wait inside a row gives the row back to the queue,
+  and a resume begins it again at once. The attempt that was cut off is
+  recorded like that of any row a stop hands back: status `failed` with the
+  type `StartedWorkHandedBack`, which is no failure of the row. If the lock is
+  still held then, or the process dies, the attempt keeps the status `open`.
+  The result of the row comes from its later attempt.
+- Both ends of a PostgreSQL connection to the Landscape database notice after
+  about a minute that the machine at the other end is gone. Keepalive values in
+  the database URL win.
+- A follower no longer leaves its run while a transaction holds the leader's
+  seat, and a leader no longer evicts a follower for beats that could not be
+  answered while the leader's own were not answered either. A follower that is
+  dead is then evicted one 80-second grace period later at the latest.
 - A run no longer ends because one heartbeat got no answer from the Landscape
   database. A held lock on an encrypted SQLite database, and on PostgreSQL the
   heartbeat's own 5-second statement limit, a lost connection, a server that

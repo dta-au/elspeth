@@ -126,7 +126,7 @@ class LLMSource(BaseSource):
     name = "llm"
     determinism = Determinism.NON_DETERMINISTIC
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:702229371fe964a8"
+    source_file_hash: str | None = "sha256:8c4d47b3cdaef4ef"
     web_config_authority = WebConfigAuthority.OPERATOR_PROFILED
     policy_capabilities = frozenset({CapabilityDeclaration(PluginCapability.LLM)})
     capability_tags: tuple[str, ...] = ("llm", "generation", "single-row")
@@ -240,9 +240,12 @@ class LLMSource(BaseSource):
         )
         self.output_schema = self._schema_class
         initial_contract = create_contract_from_config(self._schema_config)
-        nullable_output_fields = tuple(
-            field for field in _llm_created_output_fields(self._response_field, "", self._output_fields) if field.nullable
-        )
+        # Every field of the row. An answer without a structured field is
+        # rejected when it is parsed, so past that point the row is the
+        # source's own work.
+        created_fields = _llm_created_output_fields(self._response_field, "", self._output_fields)
+        self._written_fields = frozenset(field.name for field in created_fields)
+        nullable_output_fields = tuple(field for field in created_fields if field.nullable)
         if self._schema_config.is_observed and nullable_output_fields:
             # The output descriptor already fixes the scalar type. A null
             # first value must not replace that required nullable declaration
@@ -517,6 +520,8 @@ class LLMSource(BaseSource):
             admitted = admit_source_row(
                 validated,
                 schema_config=self._schema_config,
+                guaranteed_fields=self.declared_guaranteed_fields,
+                source_written_fields=self._written_fields,
                 builder=self._contract_builder,
                 contract=self.get_schema_contract(),
                 resolution=None,

@@ -122,7 +122,7 @@ class CSVSource(BaseSource):
     name = "csv"
     determinism = Determinism.IO_READ
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:63e0f64df8589ff9"
+    source_file_hash: str | None = "sha256:d4cd4b36e1c026bb"
     # Structural observed-cell fact (elspeth-e6e552ce34): CSVRecordReader yields
     # strings, and observed schemas preserve parsed cells untouched (module
     # docstring), so under mode: observed EVERY emitted cell is str by
@@ -590,6 +590,8 @@ class CSVSource(BaseSource):
                     admitted = admit_source_row(
                         validated,
                         schema_config=self._schema_config,
+                        guaranteed_fields=self.declared_guaranteed_fields,
+                        source_written_fields=frozenset(),
                         builder=self._contract_builder,
                         contract=self.get_schema_contract(),
                         resolution=self._field_resolution,

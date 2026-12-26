@@ -941,7 +941,7 @@ class AWSS3Source(BaseSource):
     name = "aws_s3"
     determinism = Determinism.IO_READ
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:f842003b3a0d9444"
+    source_file_hash: str | None = "sha256:b1fb855b62ab6607"
     config_model = AWSS3SourceConfig
     web_config_authority = WebConfigAuthority.OPERATOR_PROFILED
 
@@ -1574,6 +1574,8 @@ class AWSS3Source(BaseSource):
             admitted = admit_source_row(
                 validated,
                 schema_config=self._schema_config,
+                guaranteed_fields=self.declared_guaranteed_fields,
+                source_written_fields=frozenset(),
                 builder=self._contract_builder,
                 contract=self.get_schema_contract(),
                 resolution=prospective_resolution,

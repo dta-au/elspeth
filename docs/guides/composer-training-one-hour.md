@@ -432,8 +432,8 @@ never block Run.
 *Notes.* One nuance worth saying: tiers follow the *data flow*, not the plugin.
 An LLM in the middle of your graph creates a fresh Tier-3 boundary the moment
 the model answers. Source validation uses its configured failure route so other
-rows can continue. A row that contradicts an acknowledged producer guarantee
-instead records failed boundary evidence and stops the run.
+rows can continue. That includes a row without a column that you promised on a
+data-contract card.
 
 **Slide 31 — After the run: what survives, and for how long.**
 - Run accounting closes the books: every row reached exactly one terminal outcome, or the run says so (`Audit closure`)

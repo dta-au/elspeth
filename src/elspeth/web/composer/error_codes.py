@@ -351,7 +351,6 @@ _EMITTED_POLICY_AND_EXECUTION_ERROR_CODES: Final[frozenset[str]] = frozenset(
         "gate_expression_type_mismatch_against_source_schema",
         "gate_expression_unbounded_string_amplification",
         "source_inspection_failed",
-        "text_source_url_without_web_scrape",
         # Session-route validation (persisted runtime-preflight failure, and
         # the YAML import's refusal of a prompt file it cannot verify or that
         # is over an inline size cap; the last is PromptFileTooLargeError's
@@ -530,10 +529,12 @@ EXACT_VALIDATION_EXPLANATION_FACTS: Final = MappingProxyType(
         "csv_source_field_resolution_error": "CSV inspection, header normalization, or field mapping failed, or the source schema declaration could not be parsed.",
         "declared_input_type_mismatch_against_source_schema": "A transform or output declares a concrete non-string type for a field that flows unchanged from an observed-mode CSV source.",
         "gate_expression_preview_memory_exhaustion": "Evaluating the gate expression during source preview exhausted its memory budget.",
-        "gate_expression_type_mismatch_against_source_schema": "The gate condition raised an evaluation error on a sampled row from an observed-mode CSV source.",
+        "gate_expression_type_mismatch_against_source_schema": (
+            "The gate condition raises an evaluation error on sampled rows of an observed-mode CSV source. "
+            "With severity blocking the run is certain to fail; with severity warning it is not."
+        ),
         "gate_expression_unbounded_string_amplification": "The gate expression can amplify a source string without a provable bound.",
         "source_inspection_failed": "Preview could not complete the required source inspection or source-backed proof.",
-        "text_source_url_without_web_scrape": "A text source supplies URL text, but no compatible downstream fetch step reads the URLs' contents.",
         # Closed argument codes and their distinct audit category values.
         "schema_validation": "The tool arguments did not pass the tool's declared schema.",
         "invalid_metadata_name": "The metadata patch must supply a nonblank name when the name is present.",

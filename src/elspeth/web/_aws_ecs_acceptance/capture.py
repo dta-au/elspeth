@@ -14,11 +14,11 @@ from typing import cast
 from urllib.parse import quote
 
 import httpx
-import yaml
 
 from elspeth.contracts.hashing import canonical_json
 from elspeth.contracts.payload_policy import RunPayloadPolicy
 from elspeth.contracts.trust_boundary import trust_boundary
+from elspeth.core.config import render_pipeline_yaml
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.factory import RecorderFactory
 from elspeth.core.payload_ledger.inspection import DiagnosticPayloadStore
@@ -59,7 +59,7 @@ def build_fixed_pipeline_yaml(*, session_id: str, source_path: str = "blobs/aws-
     """Return the fixed no-LLM CSV source-to-sink acceptance pipeline."""
 
     canonical_session_id = _canonical_uuid(session_id, label="session identity")
-    return yaml.safe_dump(_fixed_pipeline_document(canonical_session_id, source_path=source_path), sort_keys=False)
+    return render_pipeline_yaml(_fixed_pipeline_document(canonical_session_id, source_path=source_path))
 
 
 def _fixed_pipeline_document(canonical_session_id: str, *, source_path: str) -> dict[str, object]:

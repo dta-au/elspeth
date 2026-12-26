@@ -14,7 +14,7 @@ from collections.abc import Iterator, Mapping
 from dataclasses import replace
 from typing import Annotated, Any
 
-from pydantic import Field, ValidationError, field_validator
+from pydantic import Field, ValidationError, field_validator, model_validator
 
 from elspeth.contracts import Determinism, PluginSchema, SourceRow
 from elspeth.contracts.contexts import SourceContext
@@ -33,7 +33,7 @@ from elspeth.plugins.infrastructure.text_decoding import (
     escaped_line_to_bytes,
     line_byte_codec,
 )
-from elspeth.plugins.sources._schema_admission import admit_source_row
+from elspeth.plugins.sources._schema_admission import admit_source_row, refuse_unmeetable_guarantees
 
 
 class TextSourceConfig(SourceDataConfig):
@@ -56,6 +56,11 @@ class TextSourceConfig(SourceDataConfig):
             raise ValueError(f"column '{v}' is a Python keyword")
         return v
 
+    @model_validator(mode="after")
+    def _refuse_unmeetable_guarantees(self) -> TextSourceConfig:
+        refuse_unmeetable_guarantees(self.schema_config, source_name="text", source_written_fields=frozenset({self.column}))
+        return self
+
 
 class TextSource(BaseSource):
     """Load one output row per text line into a configured column."""
@@ -63,7 +68,7 @@ class TextSource(BaseSource):
     name = "text"
     determinism = Determinism.IO_READ
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:29747adbea57496e"
+    source_file_hash: str | None = "sha256:1ef17cbd674868e9"
     config_model = TextSourceConfig
     _on_validation_failure: str
 
@@ -113,6 +118,7 @@ class TextSource(BaseSource):
 
         self._path = cfg.resolved_path()
         self._column = cfg.column
+        self._written_fields = frozenset({cfg.column})
         self._encoding = cfg.encoding
         self._strip_whitespace = cfg.strip_whitespace
         self._skip_blank_lines = cfg.skip_blank_lines
@@ -285,6 +291,8 @@ class TextSource(BaseSource):
             admitted = admit_source_row(
                 validated,
                 schema_config=self._schema_config,
+                guaranteed_fields=self.declared_guaranteed_fields,
+                source_written_fields=self._written_fields,
                 builder=self._contract_builder,
                 contract=self.get_schema_contract(),
                 resolution=None,

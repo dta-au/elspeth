@@ -71,7 +71,6 @@ from tests.helpers.session_fences import make_blob_read_context
 from tests.unit.core.test_audit_export_config import _enabled_config
 from tests.unit.web.execution import test_service as _service_tests
 from tests.unit.web.execution.test_service import (
-    _RESOLVED_TEST_PIPELINE_YAML,
     _TEST_PIPELINE_YAML,
     _admitted_runtime_setup,
     _blob_service_stub,
@@ -297,7 +296,7 @@ class TestExecutionFlow:
         assert create_call.kwargs == {
             "session_id": session_id,
             "state_id": state_record.id,
-            "pipeline_yaml": _RESOLVED_TEST_PIPELINE_YAML,
+            "pipeline_yaml": _TEST_PIPELINE_YAML,
             "execution_input": execution_input,
             "requested_run_id": None,
             # The exact context of the EXECUTE lease execute() was handed.
@@ -1264,6 +1263,23 @@ class TestCancelMechanism:
         assert all(event.is_set() for event in events.values())
         assert service._stop_cause(str(cancelled)) is StopCause.USER
         assert service._stop_cause(str(live)) is StopCause.HOST
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("first", ["the cancel", "the stop"])
+    async def test_only_a_users_cancel_leaves_a_wait_for_a_held_lock_alone_and_a_servers_stop_beside_it_ends_it(
+        self, service: ExecutionServiceImpl, first: str
+    ) -> None:
+        run_id = uuid4()
+        service._shutdown_events[str(run_id)] = threading.Event()
+        # Any other reason for the signal, a lost session for one, ends the wait.
+        assert service._stop_ends_waits(str(run_id))
+        if first == "the stop":
+            service.stop_live_runs()
+        await service.cancel(run_id, user=UserIdentity(user_id="peer-user", username="peer-user"))
+        assert service._stop_ends_waits(str(run_id)) is (first == "the stop")
+        service.stop_live_runs()
+        assert service._stop_ends_waits(str(run_id))
+        assert service._stop_cause(str(run_id)) is StopCause.USER
 
     def test_a_cancel_for_a_run_whose_worker_has_ended_is_not_kept(self, service: ExecutionServiceImpl) -> None:
         service._stop_for_its_user("a run that ended", threading.Event())

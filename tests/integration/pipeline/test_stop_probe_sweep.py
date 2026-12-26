@@ -53,6 +53,7 @@ from elspeth.plugins.infrastructure.results import TransformResult
 from elspeth.plugins.transforms.llm.model_catalog import read_openrouter_catalog_snapshot_id
 from elspeth.plugins.transforms.value_transform import ValueTransform
 from tests.helpers.group_loss_facts import group_loss_facts
+from tests.helpers.stop_reads import asked_by_a_write
 from tests.integration.pipeline.test_barrier_hold_payload import _COLLECTOR_ARM, build_pipeline
 from tests.integration.pipeline.test_stop_after_all_work import _PIPELINE, _ROWS
 from tests.integration.pipeline.test_terminal_coalesce_in_unbound_fork import _build as build_fork_pipeline
@@ -69,6 +70,8 @@ class _StopAtRead(threading.Event):
         self._stop_at = stop_at
 
     def is_set(self) -> bool:
+        if asked_by_a_write():
+            return super().is_set()
         self.reads += 1
         if self._stop_at is not None and self.reads >= self._stop_at:
             self.set()

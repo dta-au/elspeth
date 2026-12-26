@@ -27,6 +27,7 @@ from elspeth.contracts.sink_effects import SinkEffectExecutionPurpose, SinkEffec
 from elspeth.contracts.types import CoalesceName, CollectorName, NodeID, RowUnionName
 from elspeth.core.config import CoalesceSettings, ElspethSettings, RowUnionSettings
 from elspeth.core.dag import ExecutionGraph
+from elspeth.engine.answered_beats import AnsweredBeats
 from elspeth.engine.barrier_coordination import BarrierJournalRestoreContext
 from elspeth.engine.clock import MockClock
 from elspeth.engine.orchestrator import PipelineConfig, processor_factory
@@ -447,6 +448,7 @@ def _build_processor(graph: ExecutionGraph, config: PipelineConfig, settings: El
             if mode is ProcessorMode.FOLLOWER
             else None
         ),
+        answered_beats=AnsweredBeats() if mode is ProcessorMode.LEADER else None,
         check_coordination_latch=None,
         stop_cause=None,
     )
@@ -596,6 +598,7 @@ class TestFactoryWiring:
             payload_store=payload_store,
             barrier_restore=BarrierJournalRestoreContext(resume_checkpoint_id="checkpoint", barrier_scalars=None, batch_id_remap={}),
             coordination_token=token,
+            answered_beats=AnsweredBeats(),
             check_coordination_latch=lambda: None,
             stop_cause=lambda: StopCause.HOST,
         )
@@ -624,6 +627,8 @@ class TestFactoryWiring:
             "follower_barrier_node_ids": frozenset(graph.get_aggregation_id_map().values()),
             # Only the leader reads the source.
             "source_plugin": None,
+            # Only the leader evicts dead workers, which it judges by its own answered beats.
+            "answered_beats": None,
             # Only a resuming leader rebuilds the held rows.
             "barrier_restore": None,
             "settlement_bindings": None,

@@ -27,7 +27,7 @@ from elspeth.contracts.checkpoint import ResumeCheck, ResumeRefusalCause
 from elspeth.contracts.config.runtime import RuntimeRateLimitConfig
 from elspeth.contracts.coordination import CoordinationSnapshot, CoordinationToken
 from elspeth.contracts.enums import NodeType, RunMode, TerminalOutcome, TerminalPath
-from elspeth.contracts.errors import AuditIntegrityError, OrchestrationInvariantError
+from elspeth.contracts.errors import AuditIntegrityError, GracefulShutdownError, OrchestrationInvariantError
 from elspeth.contracts.events import RunSummary
 from elspeth.contracts.hashing import CANONICAL_VERSION
 from elspeth.contracts.payload_store import PayloadStore
@@ -47,10 +47,12 @@ from elspeth.core.dag.group_bindings import GroupBindingRegistry
 from elspeth.core.landscape.data_flow_repository import DataFlowRepository
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.factory import RecorderFactory
+from elspeth.core.landscape.held_locks import run_is_registered
 from elspeth.core.landscape.rejected_rows import RefusedRejectedRows
 from elspeth.core.landscape.run_lifecycle_repository import RunLifecycleRepository
 from elspeth.core.rate_limit.registry import RateLimitRegistry, RunRateLimitRegistry
 from elspeth.engine.admission import OwedWork, WorkPrevented, work_was_prevented
+from elspeth.engine.answered_beats import AnsweredBeats
 from elspeth.engine.coalesce_executor import CoalesceExecutor
 from elspeth.engine.orchestrator import PipelineConfig, prepare_for_run
 from elspeth.engine.orchestrator.aggregation import check_aggregation_timeouts, flush_remaining_aggregation_buffers
@@ -311,18 +313,20 @@ def test_post_acquisition_resume_failure_finalizes_and_releases(failure_stage: s
             heartbeat.return_value.start.side_effect = error
         elif failure_stage == "heartbeat-constructor":
             heartbeat.side_effect = error
-        with pytest.raises(type(error)) as raised:
+        # Ctrl-C is a stop: the run is interrupted, not failed.
+        stopped = isinstance(error, KeyboardInterrupt)
+        with pytest.raises(GracefulShutdownError if stopped else type(error)) as raised:
             orch.resume(
                 resume_point,
                 MagicMock(spec=PipelineConfig),
                 MagicMock(spec=ExecutionGraph),
                 payload_store=MockPayloadStore(),
             )
-        assert raised.value is error
+        assert (raised.value.__cause__ if stopped else raised.value) is error
 
     run = factory.run_lifecycle.get_run(run_id)
     assert run is not None
-    assert run.status == RunStatus.FAILED
+    assert run.status == (RunStatus.INTERRUPTED if stopped else RunStatus.FAILED)
     with db.engine.connect() as conn:
         seat = conn.execute(select(run_coordination_table).where(run_coordination_table.c.run_id == run_id)).one()
         worker = conn.execute(
@@ -334,6 +338,8 @@ def test_post_acquisition_resume_failure_finalizes_and_releases(failure_stage: s
     assert seat.leader_worker_id is None
     assert worker.status == "departed"
     flush.assert_called_once_with()
+    # Later work on this engine is not taken for a run that waits for a lock as long as it is held.
+    assert not run_is_registered(db.engine)
 
 
 @pytest.mark.parametrize(
@@ -569,6 +575,7 @@ class TestResumeFinalizesAsFailed:
         mock_factory.run_status_projection.count_failed_coalesce_barrier_rows.return_value = 0
         mock_factory.run_status_projection.count_failed_collector_groups.return_value = 0
         mock_factory.run_status_projection.count_refused_rejected_rows.return_value = RefusedRejectedRows(on_fallback=0, discarded=0)
+        mock_factory.run_status_projection.count_rows_discarded_by_source.return_value = 0
         prepare_for_run()
         mock_factory.run_lifecycle.get_runtime_val_manifest.return_value = canonical_json(build_runtime_val_manifest())
 
@@ -695,6 +702,7 @@ class TestResumeFinalizesAsFailed:
         mock_factory.run_status_projection.count_failed_coalesce_barrier_rows.return_value = 0
         mock_factory.run_status_projection.count_failed_collector_groups.return_value = 0
         mock_factory.run_status_projection.count_refused_rejected_rows.return_value = RefusedRejectedRows(on_fallback=0, discarded=0)
+        mock_factory.run_status_projection.count_rows_discarded_by_source.return_value = 0
 
         admit_guard = _admit_resume_point(orch, resume_point)
         with (
@@ -807,6 +815,7 @@ class TestResumeFinalizesAsFailed:
         mock_factory.run_status_projection.count_failed_coalesce_barrier_rows.return_value = 0
         mock_factory.run_status_projection.count_failed_collector_groups.return_value = 0
         mock_factory.run_status_projection.count_refused_rejected_rows.return_value = RefusedRejectedRows(on_fallback=0, discarded=0)
+        mock_factory.run_status_projection.count_rows_discarded_by_source.return_value = 0
 
         admit_guard = _admit_resume_point(orch, resume_point)
         with (
@@ -1141,6 +1150,7 @@ class TestResumeFinalizesAsFailed:
                 payload_store=MagicMock(spec=PayloadStore),
                 shutdown_event=threading.Event(),
                 coordination_token=CoordinationToken(run_id="run-with-blocked-work", worker_id="worker:test", leader_epoch=1),
+                answered_beats=AnsweredBeats(),
                 check_coordination_latch=None,
                 stop_cause=None,
             )
@@ -1200,6 +1210,7 @@ class TestResumeFinalizesAsFailed:
                 payload_store=MagicMock(spec=PayloadStore),
                 shutdown_event=threading.Event(),
                 coordination_token=CoordinationToken(run_id="run-resume-runtime-preflight-fails", worker_id="worker:test", leader_epoch=1),
+                answered_beats=AnsweredBeats(),
                 check_coordination_latch=None,
                 stop_cause=None,
             )
@@ -1266,6 +1277,7 @@ class TestResumeFinalizesAsFailed:
                         payload_store=MagicMock(spec=PayloadStore),
                         shutdown_event=threading.Event(),
                         coordination_token=CoordinationToken(run_id="run-resume-clean-boundary", worker_id="worker:test", leader_epoch=1),
+                        answered_beats=AnsweredBeats(),
                         check_coordination_latch=None,
                         stop_cause=None,
                     )
@@ -1323,6 +1335,7 @@ class TestResumeFinalizesAsFailed:
                 payload_store=MagicMock(spec=PayloadStore),
                 shutdown_event=threading.Event(),
                 coordination_token=CoordinationToken(run_id="run-fresh-preflight-interrupt", worker_id="worker:test", leader_epoch=1),
+                answered_beats=AnsweredBeats(),
                 check_coordination_latch=None,
             )
 
@@ -1809,6 +1822,7 @@ class TestResumeFinalizesAsFailed:
                 payload_store=MagicMock(spec=PayloadStore),
                 shutdown_event=threading.Event(),
                 coordination_token=CoordinationToken(run_id="run-stuck-scheduler", worker_id="worker:test", leader_epoch=1),
+                answered_beats=AnsweredBeats(),
                 check_coordination_latch=None,
             )
 
@@ -1941,6 +1955,7 @@ class TestResumeFinalizesAsFailed:
         _insert_failed_run(db, run_id)
         mock_factory = _covered_factory()
         mock_factory.scheduler.count_active_work.return_value = 0
+        mock_factory.run_status_projection.count_rows_discarded_by_source.return_value = 0
         mock_factory.barrier_restore.pending_empty_expansion_groups.return_value = ()
         mock_factory.barrier_restore.collector_groups_awaiting_verdict.return_value = ()
         mock_factory.scheduler.list_unadopted_group_losses.return_value = []
@@ -2026,6 +2041,7 @@ class TestResumeFinalizesAsFailed:
         mock_factory.run_status_projection.count_failed_coalesce_barrier_rows.return_value = 0
         mock_factory.run_status_projection.count_failed_collector_groups.return_value = 0
         mock_factory.run_status_projection.count_refused_rejected_rows.return_value = RefusedRejectedRows(on_fallback=0, discarded=0)
+        mock_factory.run_status_projection.count_rows_discarded_by_source.return_value = 0
         # ADR-030 §A.3 (slice 4): provide a valid token + healthy heartbeat snapshot.
         coordination_token = _make_heartbeat_safe_token(run_id, mock_factory)
         scalars = BarrierScalars(
@@ -2121,6 +2137,7 @@ class TestResumeFinalizesAsFailed:
         mock_factory.run_status_projection.count_failed_coalesce_barrier_rows.return_value = 0
         mock_factory.run_status_projection.count_failed_collector_groups.return_value = 0
         mock_factory.run_status_projection.count_refused_rejected_rows.return_value = RefusedRejectedRows(on_fallback=0, discarded=0)
+        mock_factory.run_status_projection.count_rows_discarded_by_source.return_value = 0
         # ADR-030 §A.3 (slice 4): provide a valid token + healthy heartbeat snapshot.
         coordination_token = _make_heartbeat_safe_token(run_id, mock_factory)
         mock_factory.query.get_all_token_outcomes_for_run.return_value = [
@@ -2238,6 +2255,7 @@ class TestResumeFinalizesAsFailed:
         mock_factory.run_status_projection.count_failed_coalesce_barrier_rows.return_value = 0
         mock_factory.run_status_projection.count_failed_collector_groups.return_value = 0
         mock_factory.run_status_projection.count_refused_rejected_rows.return_value = RefusedRejectedRows(on_fallback=0, discarded=0)
+        mock_factory.run_status_projection.count_rows_discarded_by_source.return_value = 0
         # ADR-030 §A.3 (slice 4): provide a valid token + healthy heartbeat snapshot.
         coordination_token = _make_heartbeat_safe_token(run_id, mock_factory)
 
@@ -2390,6 +2408,7 @@ class TestBuildProcessorCallsCleanupOnFailure:
                 payload_store,
                 shutdown_event=threading.Event(),
                 include_source_on_start=True,
+                answered_beats=None,
                 check_coordination_latch=None,
                 stop_cause=None,
             )
@@ -2451,6 +2470,7 @@ class TestBuildProcessorCallsCleanupOnFailure:
                 MagicMock(spec=PayloadStore),
                 shutdown_event=threading.Event(),
                 include_source_on_start=True,
+                answered_beats=None,
                 check_coordination_latch=None,
                 stop_cause=None,
             )
@@ -2510,6 +2530,7 @@ class TestBuildProcessorCallsCleanupOnFailure:
                 MagicMock(spec=PayloadStore),
                 shutdown_event=threading.Event(),
                 include_source_on_start=True,
+                answered_beats=None,
                 check_coordination_latch=None,
                 stop_cause=None,
             )
@@ -2569,6 +2590,7 @@ class TestBuildProcessorCallsCleanupOnFailure:
                 MagicMock(spec=PayloadStore),
                 shutdown_event=threading.Event(),
                 include_source_on_start=True,
+                answered_beats=None,
                 check_coordination_latch=None,
                 stop_cause=None,
             )
@@ -2633,6 +2655,7 @@ class TestBuildProcessorCallsCleanupOnFailure:
                 MagicMock(spec=PayloadStore),
                 shutdown_event=shutdown,
                 include_source_on_start=True,
+                answered_beats=None,
                 check_coordination_latch=None,
                 stop_cause=None,
             )

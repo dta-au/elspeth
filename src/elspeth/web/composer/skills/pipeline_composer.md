@@ -1146,11 +1146,11 @@ user_term="source_data_contract")` and OMIT `llm_draft` — the server computes
 the demanded field set from the graph (never supply a field list; a supplied
 draft that disagrees is rejected). On acknowledgement the server stamps exactly
 those fields into the source's `schema.guaranteed_fields` and the runtime
-enforces them per row: every promised column must be present in both row data
-and the emitted row contract. Any valid row that omits a promised column from
-either location violates the producer declaration; ELSPETH records failed
-boundary evidence and stops the run. Rows the source quarantines during its
-own validation never reach this check. Do not call it for composer-authored bound
+enforces them per row: every promised column must be present; its value may be
+empty. A row without one is rejected like any invalid row of that source: it
+follows `on_validation_failure`, and the run goes on. A `text` or `blob_rows`
+source has a fixed set of fields; a guarantee of any other field is refused
+before a run. Do not call it for composer-authored bound
 blobs (the `invented_source` flow and bind-time auto-declare own those) or
 when validation reports no missing source fields.
 
@@ -1727,7 +1727,7 @@ These are common one-shot mappings:
 | Missing source or sink schema/options | Patch the exact source/sink/node with the full replacement options object required by `get_plugin_schema`. |
 | Source or node options rejected with extra/unknown fields | Remove the rejected fields from that component's options, put them only on the plugin that owns them, and retry the call that failed. |
 | Generated source bytes and source options disagree | Preserve the same artifact and use the selected source's live schema, assistance, and diagnostic to align its framing and options without dropping requested data. |
-| `gate_expression_type_mismatch_against_source_schema` | Apply the diagnostic's own `suggested_repair`; it names the cause (a misspelt field, a zero divisor, a string compared with a number). For the string-vs-number case: declare numeric fields in source schema, or insert a `type_coerce` before the gate with a `conversions` entry targeting the numeric type. A `type_coerce` node's `schema:` block declares what ARRIVES at the node (e.g. `score: str` from a string-typed source); its output conversion type comes from `conversions`. A `value_transform` target's output type is derived from its expression over declared inputs unless the target has an authored type. Add `type_coerce` before the calculation when the input type is unknown. |
+| `gate_expression_type_mismatch_against_source_schema` | `severity` `blocking`: the run is certain to fail. `warning`: the gate fails on sampled rows, but the run may succeed; change the gate only when the request needs those rows. If only some rows fail and that is expected, set the gate's `on_error`. Apply the diagnostic's own `suggested_repair`; it names the cause (a misspelt field, a zero divisor, a string compared with a number). For the string-vs-number case: declare numeric fields in source schema, or insert a `type_coerce` before the gate with a `conversions` entry targeting the numeric type. A `type_coerce` node's `schema:` block declares what ARRIVES at the node (e.g. `score: str` from a string-typed source); its output conversion type comes from `conversions`. A `value_transform` target's output type is derived from its expression over declared inputs unless the target has an authored type. Add `type_coerce` before the calculation when the input type is unknown. |
 | `gate_expression_unbounded_string_amplification` | The gate multiplies (`*`) or %-formats a field that is string-typed under the observed source, so preview refuses to evaluate it (string repetition allocates output proportional to the literal). If the field is meant to be numeric, declare it in the source schema (or insert a `type_coerce` with a numeric `conversions` entry before the gate); string repetition/formatting is never a routable gate condition. |
 | `gate_expression_preview_memory_exhaustion` | Preview ran out of memory evaluating the gate against sampled rows — a resource failure, not a typing mismatch. Simplify the gate condition so it does not build large intermediate values, then re-run `preview_pipeline`. |
 | `aggregation_numeric_value_field_type_mismatch_against_source_schema` | A batch node's numeric `value_field` flows unchanged from an observed CSV source, so it arrives as `str` and the batch is rejected at runtime. Fires for the plugin wherever it is hosted — an `aggregation` OR a `collector` (the code name is historical; the diagnostic message names the actual node kind). Declare the field with a numeric type in the SOURCE schema (the source coerces at ingestion), or insert a `type_coerce` upstream of the batch node with a `conversions` entry targeting the numeric type. For a **collector**, that `type_coerce` may sit either inside the EXPAND scope (between the scope opener and the collector) or upstream of the scope opener — both are valid. If the field is categorical, use `batch_top_k` instead of a numeric batch plugin. |
