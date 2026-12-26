@@ -36,6 +36,13 @@ or an image.
   `application_name` in the database URL while the run uses the session. Change a filter or
   an alert that looks for your own name. See
   [Database URLs](docs/reference/configuration.md#database-urls).
+- **A command no longer fails because a telemetry exporter failed with an error
+  of its own.** `elspeth run` could end with that error after a complete run. It
+  now ends with the run's own result. If you noticed broken telemetry by the exit
+  code, watch the log instead: "A telemetry exporter failed with an error of its
+  own", and at the end `events_dropped` with the number of lost events. Failed
+  connections are not affected: `fail_on_total_exporter_failure` keeps its
+  meaning. See [Telemetry](docs/guides/telemetry.md#an-exporter-failed-with-an-error-of-its-own).
 - **A run started from the Web may give other values than before, namely the
   ones its pipeline declares.** A Web run now follows the declared order of
   branches and sources, as the command line does. Before, they were sorted by
@@ -1213,6 +1220,11 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
 - A web server that is stopped just after the session database gave no answer
   asks once more for the release of a run's lease, and then stops in order. It
   used to end with an error, and the session stayed held for up to 30 seconds.
+- A telemetry exporter that fails with an error of its own, not with a failed
+  connection, no longer holds the end of a run. A finished run could wait for
+  ever if more events were queued. The export now ends for that process, the log
+  names the type of the error once and at the end the number of lost events. The
+  run keeps its own result.
 - A stop that ends a lock wait inside a row gives the row back to the queue,
   and a resume begins it again at once. The attempt that was cut off is
   recorded like that of any row a stop hands back: status `failed` with the

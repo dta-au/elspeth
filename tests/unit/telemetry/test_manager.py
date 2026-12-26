@@ -25,6 +25,7 @@ from elspeth.contracts.enums import (
     RunStatus,
     TelemetryGranularity,
 )
+from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.events import (
     ExternalCallCompleted,
     PhaseAction,
@@ -1703,3 +1704,145 @@ class TestExportLoopTransportFailureAccounting:
             manager.flush()
         finally:
             manager.close()
+
+
+# =============================================================================
+# An exporter that fails with an error of its own
+# =============================================================================
+
+
+class _BrokenExporter(TelemetryTestExporter):
+    """Raises ``error`` in one of its calls, or in every one."""
+
+    def __init__(self, error: BaseException, call: str = "export") -> None:
+        super().__init__("broken")
+        self._error, self._call = error, call
+        self.entered, self.go = threading.Event(), threading.Event()
+
+    def export(self, event: TelemetryEvent) -> None:
+        self.entered.set()
+        assert self.go.wait(20)
+        super().export(event)
+        if self._call in {"export", "every"}:
+            raise self._error
+
+    def flush(self) -> None:
+        if self._call in {"flush", "every"}:
+            raise self._error
+
+    def close(self) -> None:
+        if self._call in {"close", "every"}:
+            raise self._error
+
+
+def _returns(call: Callable[[], None], *, within: float = 10.0) -> list[BaseException]:
+    """What ``call`` raised. It fails the test, and holds nothing, if the call does not come back."""
+    raised: list[BaseException] = []
+
+    def run() -> None:
+        try:
+            call()
+        except BaseException as exc:
+            raised.append(exc)
+
+    caller = threading.Thread(target=run, daemon=True)
+    caller.start()
+    caller.join(within)
+    assert not caller.is_alive(), "it waits for a thread that is gone"
+    return raised
+
+
+class TestAnExporterWithAnErrorOfItsOwn:
+    """Telemetry never decides about a run, and nobody waits for a thread that is gone."""
+
+    @pytest.mark.parametrize("error", [RuntimeError("own error"), SystemExit(1)], ids=lambda error: type(error).__name__)
+    @pytest.mark.parametrize("queued", [0, 1, 5])
+    def test_the_end_of_the_run_comes_and_counts_what_was_lost(self, error: BaseException, queued: int) -> None:
+        broken, healthy = _BrokenExporter(error), TelemetryTestExporter("healthy")
+        manager = TelemetryManager(MockTelemetryConfig(), exporters=[broken, healthy])
+        with capture_logs() as logs:
+            manager.handle_event(_lifecycle_event())
+            assert broken.entered.wait(10)
+            for _ in range(queued):
+                manager.handle_event(_lifecycle_event())
+            broken.go.set()
+            assert _returns(manager.flush) == []
+            # One that comes after the failure is lost as well.
+            manager.handle_event(_run_finished_event())
+            assert _returns(manager.flush) == []
+            assert _returns(manager.close) == []
+        assert not manager._export_thread.is_alive()
+        assert manager.health_metrics["events_dropped"] == queued + 2
+        assert manager.health_metrics["queue_drops"] == 0
+        assert manager.health_metrics["queue_depth"] == 0
+        (told,) = [entry for entry in logs if entry["log_level"] in {"error", "critical"}]
+        assert told["error_type"] == type(error).__name__
+        assert "own error" not in str(told)
+        # The only place where an operator can read the count.
+        assert [entry["events_dropped"] for entry in logs if entry["log_level"] == "warning"] == [queued + 2]
+
+    def test_a_full_queue_holds_nobody_after_the_failure(self) -> None:
+        """BLOCK mode waits for space, which only the export thread makes."""
+        broken = _BrokenExporter(RuntimeError("own error"))
+        with patch("elspeth.telemetry.manager.INTERNAL_DEFAULTS", {"telemetry": {"queue_size": 2}}):
+            manager = TelemetryManager(MockTelemetryConfig(backpressure_mode=BackpressureMode.BLOCK), exporters=[broken])
+        manager.handle_event(_lifecycle_event())
+        assert broken.entered.wait(10)
+
+        def emit() -> None:
+            for _ in range(5):
+                manager.handle_event(_lifecycle_event())
+
+        threading.Timer(0.3, broken.go.set).start()
+        assert _returns(emit) == []
+        assert _returns(manager.flush) == []
+        assert _returns(manager.close) == []
+        assert manager.health_metrics["events_dropped"] == 6
+
+    @pytest.mark.parametrize("call", ["flush", "close"])
+    def test_an_error_at_the_end_reaches_the_log_and_not_the_run(self, call: str) -> None:
+        broken, healthy = _BrokenExporter(RuntimeError("own error"), call), TelemetryTestExporter("healthy")
+        broken.go.set()
+        manager = TelemetryManager(MockTelemetryConfig(), exporters=[broken, healthy])
+        with capture_logs() as logs:
+            manager.handle_event(_lifecycle_event())
+            assert _returns(manager.flush) == []
+            assert _returns(manager.close) == []
+        assert (healthy.event_count, healthy.flush_count, healthy.close_count) == (1, 1, 1)
+        (told,) = [entry for entry in logs if entry["log_level"] in {"error", "critical"}]
+        assert told["error_type"] == "RuntimeError"
+
+    def test_an_exporter_that_fails_in_every_call_is_told_of_once(self) -> None:
+        broken = _BrokenExporter(RuntimeError("own error"), "every")
+        broken.go.set()
+        manager = TelemetryManager(MockTelemetryConfig(), exporters=[broken])
+        with capture_logs() as logs:
+            manager.handle_event(_lifecycle_event())
+            assert [*_returns(manager.flush), *_returns(manager.close)] == []
+        assert [entry["log_level"] for entry in logs] == ["error", "warning"]
+
+    @pytest.mark.parametrize("call", ["export", "flush", "close"])
+    def test_a_framework_error_still_reaches_the_run(self, call: str) -> None:
+        """It says that the program itself is wrong, which is no matter of telemetry. It is raised once."""
+        broken = _BrokenExporter(AuditIntegrityError("damaged"), call)
+        broken.go.set()
+        manager = TelemetryManager(MockTelemetryConfig(), exporters=[broken])
+        for _ in range(3):
+            manager.handle_event(_lifecycle_event())
+        raised = [*_returns(manager.flush), *_returns(manager.close)]
+        assert [type(exc) for exc in raised] == [AuditIntegrityError]
+        assert not manager._export_thread.is_alive()
+
+    def test_a_log_that_fails_does_not_end_the_export_thread(self) -> None:
+        """The log is the last place to say something. The run ends without it."""
+        broken = _BrokenExporter(RuntimeError("own error"))
+        manager = TelemetryManager(MockTelemetryConfig(), exporters=[broken])
+        with patch("elspeth.telemetry.manager.logger") as log:
+            log.error.side_effect = log.warning.side_effect = ValueError("I/O operation on closed file")
+            manager.handle_event(_lifecycle_event())
+            assert broken.entered.wait(10)
+            manager.handle_event(_lifecycle_event())
+            broken.go.set()
+            assert _returns(manager.flush) == []
+            assert _returns(manager.close) == []
+        assert manager.health_metrics["events_dropped"] == 2
