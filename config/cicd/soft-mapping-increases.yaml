@@ -3050,6 +3050,11 @@ reasons:
       - {file: src/elspeth/web/sessions/prompt_file_review.py, context: '_replace_surface_slot', position: 'param:options', form: 'MutableMapping[str, Any]', boundary: false, count: 1}
       - {file: src/elspeth/web/sessions/prompt_file_review.py, context: '_surface_slots', position: 'annassign:slots', form: 'erasure:nested Any', boundary: false, count: 1}
       - {file: src/elspeth/web/sessions/prompt_file_review.py, context: '_surface_slots', position: 'return', form: 'erasure:nested Any', boundary: false, count: 1}
+  - reason: Reading step for one field of a stored prompt review. Only the exact type leaves; anything else refuses the row.
+    sites:
+      - {file: src/elspeth/web/sessions/prompt_file_review.py, context: '_stored_count', position: 'param:value', form: 'erasure:object', boundary: false, count: 1}
+      - {file: src/elspeth/web/sessions/prompt_file_review.py, context: '_stored_provenance', position: 'param:value', form: 'erasure:object', boundary: false, count: 1}
+      - {file: src/elspeth/web/sessions/prompt_file_review.py, context: '_stored_text', position: 'param:value', form: 'erasure:object', boundary: false, count: 1}
   - reason: 'Reading step of a stored prompt review: checks the exact shape of each part and refuses the rest.'
     sites:
       - {file: src/elspeth/web/sessions/prompt_file_review.py, context: '_verify_review_skeleton', position: 'param:parts', form: 'erasure:object', boundary: false, count: 1}
