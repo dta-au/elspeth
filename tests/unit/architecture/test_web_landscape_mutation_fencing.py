@@ -1229,7 +1229,9 @@ _EXPECTED_CALL_COUNT = 274
 # within SinkExecutor from _handle_failsink_effect_diversions to _close_refusing_states with the same
 # member token. Still 273 with all three.
 # NodeStateGuard._close_after_a_stopped_wait -> complete_node_state: one arrival, 273 -> 274.
-_EXPECTED_PRODUCTION_CALLER_SHA256 = "23d97958cbda38798af68d816947e5869c940e0ff2bc6b6a341aa066159e8350"
+# update_node_output_contract moves within SinkExecutor from _run_sink_boundary_checks to
+# _bind_original_headers with the same member token. Still 274.
+_EXPECTED_PRODUCTION_CALLER_SHA256 = "415796171c5fa1e569e9e9a2c007ead987635daea09b91430d5712eec028d3c4"
 # C4 (recorded FAILED verdict): 138 -> 143, d3b83b4c… -> the value below. Arrived:
 # ExecutionRepository.complete_aggregation_failure -> insert_batch_transform_errors_on,
 # -> NodeStateRepository.record_routing_event_on, -> NodeStateRepository.complete_node_state_on,

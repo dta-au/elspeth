@@ -14,6 +14,7 @@ from datetime import timedelta
 from hashlib import sha256
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
+from unittest.mock import patch
 
 import pytest
 
@@ -383,7 +384,12 @@ def _resume_run(
             telemetry_manager=telemetry,
         )
         if expect_boundary_failure:
-            with pytest.raises(SinkRequiredFieldsViolation, match="must_exist"):
+            # A build that proved the field present on every row: a row without it lost it in our code.
+            [sink_node_id] = graph.get_sink_id_map().values()
+            with (
+                patch.object(RowProcessor, "declared_input_proof", {sink_node_id: frozenset({"must_exist"})}),
+                pytest.raises(SinkRequiredFieldsViolation, match="must_exist"),
+            ):
                 orchestrator.resume(resume_point, config, graph, payload_store=FilesystemPayloadStore(Path(payload_path)))
         else:
             result = orchestrator.resume(resume_point, config, graph, payload_store=FilesystemPayloadStore(Path(payload_path)))

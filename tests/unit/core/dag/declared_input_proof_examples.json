@@ -4,6 +4,7 @@
       "prompt_variant",
       "score"
     ],
+    "sink:output": [],
     "transform:assess_a": [],
     "transform:assess_b": [],
     "transform:tag_a": [],
@@ -14,6 +15,7 @@
       "prompt_variant",
       "score"
     ],
+    "sink:output": [],
     "transform:assess_a": [],
     "transform:assess_b": [],
     "transform:tag_a": [],
@@ -25,13 +27,32 @@
       "model_variant",
       "score"
     ],
+    "sink:output": [],
     "transform:assess_a": [],
     "transform:assess_b": [],
     "transform:tag_a": [],
     "transform:tag_b": []
   },
-  "examples/audit_export/settings.yaml": {},
+  "examples/audit_export/settings.yaml": {
+    "sink:corporate": [
+      "amount",
+      "category",
+      "id",
+      "name"
+    ],
+    "sink:non_corporate": [
+      "amount",
+      "category",
+      "id",
+      "name"
+    ]
+  },
   "examples/azure_blob_sentiment/settings.yaml": {
+    "sink:attacks": [],
+    "sink:blocked_keywords": [],
+    "sink:flagged": [],
+    "sink:llm_errors": [],
+    "sink:output": [],
     "transform:azure_content_safety_1": [],
     "transform:azure_prompt_shield_2": [],
     "transform:keyword_filter_0": [],
@@ -40,24 +61,31 @@
     ]
   },
   "examples/azure_blob_sentiment/settings_pooled.yaml": {
+    "sink:output": [],
     "transform:sentiment_enrichment": [
       "text"
     ]
   },
   "examples/azure_keyvault_secrets/settings.yaml": {
+    "sink:output": [],
     "transform:passthrough_0": []
   },
   "examples/azure_openai_sentiment/settings.yaml": {
+    "sink:output": [],
+    "sink:quarantine": [],
     "transform:llm_0": [
       "text"
     ]
   },
   "examples/azure_openai_sentiment/settings_pooled.yaml": {
+    "sink:output": [],
     "transform:sentiment_enrichment": [
       "text"
     ]
   },
   "examples/azure_search_rag/settings.yaml": {
+    "sink:output": [],
+    "sink:quarantine": [],
     "transform:rag_0": [
       "question"
     ]
@@ -66,88 +94,268 @@
     "aggregation:batch_totals": [
       "amount",
       "category"
+    ],
+    "sink:output": [
+      "batch_size",
+      "category",
+      "count",
+      "mean",
+      "sum"
     ]
   },
   "examples/batch_error_routing/settings.yaml": {
     "aggregation:batch_totals": [
       "amount"
-    ]
+    ],
+    "sink:failed_batches": [],
+    "sink:totals": []
   },
   "examples/batch_error_routing/settings_declared.yaml": {
     "aggregation:batch_totals": [
       "amount_cents"
     ],
+    "sink:failed_batches": [],
+    "sink:failed_rows": [],
+    "sink:totals": [],
     "transform:amount_in_cents": []
   },
   "examples/batch_error_routing/settings_discard.yaml": {
     "aggregation:batch_totals": [
       "amount"
-    ]
+    ],
+    "sink:totals": []
   },
   "examples/batch_rank_passthrough/settings.yaml": {
-    "aggregation:rank_per_prompt": []
+    "aggregation:rank_per_prompt": [],
+    "sink:remaining": [],
+    "sink:shortlist": []
   },
   "examples/batch_rank_passthrough/settings_transform.yaml": {
-    "aggregation:rank_per_prompt": []
+    "aggregation:rank_per_prompt": [],
+    "sink:remaining": [],
+    "sink:shortlist": []
   },
   "examples/blob_transforms/settings_expand_csv_blobs.yaml": {
+    "sink:expansion_failures": [],
+    "sink:output": [
+      "blob_ref",
+      "csv_row_index",
+      "id",
+      "manifest_index",
+      "source_name",
+      "source_url",
+      "text"
+    ],
     "transform:expand_csv_blob": [
       "blob_ref"
     ]
   },
   "examples/blob_transforms/settings_expand_inline_csv.yaml": {
+    "sink:expansion_failures": [],
+    "sink:output": [
+      "csv_row_index",
+      "id",
+      "record_id",
+      "source_label",
+      "text"
+    ],
     "transform:expand_inline_csv": [
       "csv_text"
     ]
   },
   "examples/blob_transforms/settings_expand_inline_json.yaml": {
+    "sink:expansion_failures": [],
+    "sink:output": [],
     "transform:expand_inline_json": [
       "json_text"
     ]
   },
   "examples/blob_transforms/settings_expand_json_blobs.yaml": {
+    "sink:expansion_failures": [],
+    "sink:output": [],
     "transform:expand_json_blob": [
       "blob_content_type",
       "blob_ref"
     ]
   },
   "examples/blob_transforms/settings_expand_text_blobs.yaml": {
+    "sink:expansion_failures": [],
+    "sink:output": [],
     "transform:expand_text_blob": [
       "blob_ref"
     ]
   },
   "examples/blob_transforms/settings_fetch_tutorial_html.yaml": {
+    "sink:fetch_failures": [],
+    "sink:output": [
+      "blob_content_type",
+      "blob_ref",
+      "blob_sha256",
+      "blob_size_bytes",
+      "fetch_status",
+      "fetch_url_final",
+      "fetch_url_final_ip",
+      "label",
+      "manifest_index",
+      "url"
+    ],
     "transform:fetch_tutorial_html": [
       "url"
     ]
   },
-  "examples/boolean_routing/settings.yaml": {},
+  "examples/boolean_routing/settings.yaml": {
+    "sink:approved": [
+      "approved",
+      "id",
+      "message"
+    ],
+    "sink:rejected": [
+      "approved",
+      "id",
+      "message"
+    ]
+  },
   "examples/chaosllm_endurance/settings.yaml": {
+    "sink:output": [],
+    "sink:quarantine": [],
     "transform:llm_0": []
   },
   "examples/chaosllm_sentiment/settings.yaml": {
+    "sink:output": [],
+    "sink:quarantine": [],
     "transform:llm_0": [
       "text"
     ]
   },
   "examples/chaosweb/settings.yaml": {
+    "sink:output": [
+      "fetch_status",
+      "fetch_url_final",
+      "fetch_url_final_ip",
+      "id",
+      "label",
+      "page_content",
+      "page_fingerprint",
+      "url"
+    ],
+    "sink:review": [
+      "fetch_status",
+      "fetch_url_final",
+      "fetch_url_final_ip",
+      "id",
+      "label",
+      "page_content",
+      "page_fingerprint",
+      "url"
+    ],
+    "sink:scrape_failures": [],
     "transform:scraper": [
       "url"
     ]
   },
   "examples/checkpoint_resume/settings.yaml": {
+    "sink:active": [
+      "amount",
+      "customer",
+      "id",
+      "status"
+    ],
+    "sink:other": [
+      "amount",
+      "customer",
+      "id",
+      "status"
+    ],
     "transform:process": []
   },
   "examples/concurrent_scheduler/settings.yaml": {
     "aggregation:rendezvous": [
       "amount"
+    ],
+    "sink:output": []
+  },
+  "examples/database_sink/settings.yaml": {
+    "sink:high_value_db": [
+      "amount",
+      "category",
+      "customer",
+      "id",
+      "region"
+    ],
+    "sink:standard": [
+      "amount",
+      "category",
+      "customer",
+      "id",
+      "region"
     ]
   },
-  "examples/database_sink/settings.yaml": {},
   "examples/deaggregation/settings.yaml": {
-    "aggregation:replicate_batch": []
+    "aggregation:replicate_batch": [],
+    "sink:output": [
+      "category",
+      "copies",
+      "copy_index",
+      "id",
+      "name"
+    ]
   },
   "examples/deep_routing/settings.yaml": {
+    "sink:approved_other": [
+      "applicant_name",
+      "application_id",
+      "credit_score",
+      "loan_amount",
+      "loan_type",
+      "notes",
+      "term_months"
+    ],
+    "sink:high_risk": [
+      "applicant_name",
+      "application_id",
+      "credit_score",
+      "loan_amount",
+      "loan_type",
+      "notes",
+      "term_months"
+    ],
+    "sink:long_term_mortgages": [
+      "applicant_name",
+      "application_id",
+      "credit_score",
+      "loan_amount",
+      "loan_type",
+      "notes",
+      "term_months"
+    ],
+    "sink:manual_review": [
+      "applicant_name",
+      "application_id",
+      "credit_score",
+      "loan_amount",
+      "loan_type",
+      "notes",
+      "term_months"
+    ],
+    "sink:micro_loans": [
+      "applicant_name",
+      "application_id",
+      "credit_score",
+      "loan_amount",
+      "loan_type",
+      "notes",
+      "term_months"
+    ],
+    "sink:quarantine": [],
+    "sink:short_term_mortgages": [
+      "applicant_name",
+      "application_id",
+      "credit_score",
+      "loan_amount",
+      "loan_type",
+      "notes",
+      "term_months"
+    ],
     "transform:content_screen": [],
     "transform:normalize": [
       "amount",
@@ -167,6 +375,7 @@
     "collector:doc_verdict": [
       "panel_gap"
     ],
+    "sink:out": [],
     "transform:disagreement": [],
     "transform:explode_pages": [],
     "transform:flatten_page": [],
@@ -181,6 +390,7 @@
     "collector:doc_verdict": [
       "panel_gap"
     ],
+    "sink:out": [],
     "transform:disagreement": [],
     "transform:explode_pages": [],
     "transform:flatten_page": [],
@@ -192,37 +402,87 @@
     "collector:corpus_verdict": [
       "review_score"
     ],
+    "sink:out": [],
     "transform:assess_document": [],
     "transform:explode_documents": [],
     "transform:need_assurance": []
   },
   "examples/error_routing/settings.yaml": {
+    "sink:commercial": [
+      "amount",
+      "category",
+      "customer",
+      "id",
+      "notes"
+    ],
+    "sink:enterprise": [
+      "amount",
+      "category",
+      "customer",
+      "id",
+      "notes"
+    ],
+    "sink:quarantine": [],
+    "sink:standard": [
+      "amount",
+      "category",
+      "customer",
+      "id",
+      "notes"
+    ],
     "transform:content_filter": [],
     "transform:truncate_notes": []
   },
   "examples/explicit_routing/settings.yaml": {
+    "sink:high_value": [
+      "amount",
+      "currency",
+      "customer",
+      "id",
+      "region"
+    ],
+    "sink:standard": [
+      "amount",
+      "currency",
+      "customer",
+      "id",
+      "region"
+    ],
     "transform:enrich": []
   },
   "examples/file_inject/settings.yaml": {
+    "sink:output": [],
+    "sink:unmatched": [],
     "transform:attach_guidance": []
   },
   "examples/file_inject/settings_all.yaml": {
+    "sink:output": [],
     "transform:attach_all": []
   },
   "examples/file_inject/settings_miss.yaml": {
+    "sink:output": [],
+    "sink:unmatched": [],
     "transform:attach_guidance": []
   },
   "examples/fixed_web_search/settings_abn_page.yaml": {
+    "sink:results": [],
+    "sink:search_failures": [],
     "transform:search_page": [
       "search_text"
     ]
   },
   "examples/fixed_web_search/settings_fixture.yaml": {
+    "sink:results": [],
+    "sink:search_failures": [],
     "transform:search_page": [
       "search_text"
     ]
   },
   "examples/fixed_web_search/settings_fixture_detail.yaml": {
+    "sink:ambiguous_candidates": [],
+    "sink:failures": [],
+    "sink:no_results": [],
+    "sink:one_candidate": [],
     "transform:count_candidates": [],
     "transform:detail_page": [
       "detail_url"
@@ -258,30 +518,40 @@
     ]
   },
   "examples/fixed_web_search/settings_fixture_form.yaml": {
+    "sink:results": [],
+    "sink:search_failures": [],
     "transform:search_page": [
       "search_form"
     ]
   },
   "examples/fixed_web_search/settings_fixture_multipart.yaml": {
+    "sink:results": [],
+    "sink:search_failures": [],
     "transform:search_page": [
       "fixture_id",
       "search_parts"
     ]
   },
   "examples/fixed_web_search/settings_fixture_pagination.yaml": {
+    "sink:results": [],
+    "sink:search_failures": [],
     "transform:search_pages": [
       "search_text"
     ]
   },
   "examples/fixed_web_search/settings_fixture_registry.yaml": {
+    "sink:results": [],
+    "sink:search_failures": [],
     "transform:search_page": [
       "search_text"
     ]
   },
   "examples/fork_coalesce/settings.yaml": {
+    "sink:output": [],
     "transform:preprocess": []
   },
   "examples/fork_coalesce/settings_per_branch.yaml": {
+    "sink:output": [],
     "transform:map_branch_b": [
       "id",
       "price",
@@ -290,18 +560,23 @@
     "transform:truncate_branch_a": []
   },
   "examples/fork_coalesce/settings_union_fail.yaml": {
+    "sink:output": [],
     "transform:truncate_branch_a": [],
     "transform:truncate_branch_b": []
   },
   "examples/fork_coalesce/settings_union_first_wins.yaml": {
+    "sink:output": [],
     "transform:truncate_branch_a": [],
     "transform:truncate_branch_b": []
   },
   "examples/fork_coalesce/settings_union_last_wins.yaml": {
+    "sink:output": [],
     "transform:truncate_branch_a": [],
     "transform:truncate_branch_b": []
   },
   "examples/join_refused/settings.yaml": {
+    "sink:output": [],
+    "sink:quarantine": [],
     "transform:explode": [
       "items"
     ],
@@ -310,6 +585,8 @@
     ]
   },
   "examples/join_refused/settings_mismatched.yaml": {
+    "sink:output": [],
+    "sink:quarantine": [],
     "transform:explode": [
       "items"
     ],
@@ -318,31 +595,59 @@
     ]
   },
   "examples/json_explode/settings.yaml": {
+    "sink:output": [],
     "transform:json_explode_0": [
       "items"
     ]
   },
   "examples/landscape_journal/settings.yaml": {
+    "sink:output": [],
     "transform:passthrough_0": []
   },
-  "examples/large_scale_test/settings.yaml": {},
+  "examples/large_scale_test/settings.yaml": {
+    "sink:high_value": [
+      "category",
+      "id",
+      "priority",
+      "timestamp",
+      "value"
+    ],
+    "sink:output": [
+      "category",
+      "id",
+      "priority",
+      "timestamp",
+      "value"
+    ]
+  },
   "examples/llm_ordered_chain/settings.yaml": {
+    "sink:output": [],
+    "sink:quarantine": [],
     "transform:assess_expense": [
       "receipt_text"
     ]
   },
-  "examples/llm_source/settings.yaml": {},
+  "examples/llm_source/settings.yaml": {
+    "sink:result": []
+  },
   "examples/multi_flow/settings.yaml": {
+    "sink:signup_events": [],
+    "sink:ticket_events": [],
     "transform:normalize_signups": [],
     "transform:normalize_tickets": []
   },
   "examples/multi_query_assessment/settings.yaml": {
+    "sink:quarantine": [],
+    "sink:results": [],
     "transform:llm_0": []
   },
   "examples/multi_source_queue/settings.yaml": {
+    "sink:combined": [],
     "transform:normalize_rows": []
   },
   "examples/multi_worker/settings.yaml": {
+    "sink:output": [],
+    "sink:quarantine": [],
     "transform:explode": [
       "items"
     ],
@@ -352,6 +657,8 @@
     "transform:start_barrier": []
   },
   "examples/multi_worker_showcase/settings.yaml": {
+    "sink:output": [],
+    "sink:quarantine": [],
     "transform:explode": [
       "items"
     ],
@@ -361,38 +668,52 @@
     "transform:start_barrier": []
   },
   "examples/openrouter_multi_query_assessment/settings.yaml": {
+    "sink:output": [],
+    "sink:quarantine": [],
     "transform:llm_0": []
   },
   "examples/openrouter_multi_query_assessment/settings_journal.yaml": {
+    "sink:output": [],
     "transform:assessment_multi_query": []
   },
   "examples/openrouter_multi_query_assessment/settings_overflow.yaml": {
+    "sink:output": [],
     "transform:assessment_multi_query": []
   },
   "examples/openrouter_multi_query_assessment/settings_stress.yaml": {
+    "sink:output": [],
     "transform:assessment_multi_query": []
   },
   "examples/openrouter_sentiment/settings.yaml": {
+    "sink:output": [],
+    "sink:quarantine": [],
     "transform:llm_0": [
       "text"
     ]
   },
   "examples/openrouter_sentiment/settings_pooled.yaml": {
+    "sink:output": [],
     "transform:sentiment_enrichment": [
       "text"
     ]
   },
   "examples/pdf_rasterize/settings.yaml": {
+    "sink:pages": [],
+    "sink:quarantine": [],
     "transform:rasterize": [
       "blob_ref"
     ]
   },
   "examples/rate_limited_llm/settings.yaml": {
+    "sink:output": [],
+    "sink:quarantine": [],
     "transform:sentiment": [
       "text"
     ]
   },
   "examples/reference_join/settings.yaml": {
+    "sink:output": [],
+    "sink:quarantine": [],
     "transform:coerce_numbers": [
       "unit_price"
     ],
@@ -400,25 +721,37 @@
     "transform:line_totals": []
   },
   "examples/reference_join/settings_chained.yaml": {
+    "sink:output": [],
+    "sink:quarantine": [],
     "transform:enrich_order": [
       "product_alias"
     ]
   },
   "examples/reference_join/settings_missing_product.yaml": {
+    "sink:output": [],
+    "sink:quarantine": [],
     "transform:enrich_products": []
   },
   "examples/reference_join/settings_multi.yaml": {
+    "sink:output": [],
+    "sink:quarantine": [],
     "transform:enrich_order": []
   },
   "examples/reference_join/settings_nested.yaml": {
+    "sink:output": [],
+    "sink:quarantine": [],
     "transform:enrich_products": []
   },
   "examples/reference_join_chain/settings.yaml": {
+    "sink:output": [],
+    "sink:quarantine": [],
     "transform:resolve_support_policy": [
       "customer_id"
     ]
   },
   "examples/reference_join_fork_llm/settings.yaml": {
+    "sink:output": [],
+    "sink:quarantine": [],
     "transform:draft_reply": [
       "message",
       "product_description",
@@ -436,6 +769,8 @@
     ]
   },
   "examples/replay_verify/settings.yaml": {
+    "sink:fetch_failures": [],
+    "sink:output": [],
     "transform:fetch_page": [
       "url"
     ]
@@ -443,9 +778,20 @@
   "examples/report_assemble/settings.yaml": {
     "aggregation:pages": [
       "line"
-    ]
+    ],
+    "sink:output": []
   },
   "examples/retention_purge/settings.yaml": {
+    "sink:public": [
+      "classification",
+      "document",
+      "id"
+    ],
+    "sink:restricted": [
+      "classification",
+      "document",
+      "id"
+    ],
     "transform:process": []
   },
   "examples/row_union_ab_experiment/settings.yaml": {
@@ -453,10 +799,12 @@
       "prompt_variant",
       "score"
     ],
+    "sink:output": [],
     "transform:tag_control": [],
     "transform:tag_treatment": []
   },
   "examples/row_union_ab_experiment/settings_identity_branches.yaml": {
+    "sink:output": [],
     "transform:stamp_replica": []
   },
   "examples/row_union_ab_experiment/settings_paired_preference.yaml": {
@@ -465,6 +813,7 @@
       "prompt_variant",
       "score"
     ],
+    "sink:output": [],
     "transform:tag_control": [],
     "transform:tag_treatment": []
   },
@@ -473,6 +822,8 @@
       "prompt_variant",
       "score"
     ],
+    "sink:output": [],
+    "sink:screened_out": [],
     "transform:tag_control": [],
     "transform:tag_treatment": []
   },
@@ -481,19 +832,39 @@
       "prompt_variant",
       "score"
     ],
+    "sink:output": [],
     "transform:tag_control": [],
     "transform:tag_treatment": []
   },
   "examples/schema_contracts_demo/settings.yaml": {
+    "sink:high_value": [
+      "amount_usd",
+      "customer_id",
+      "notes_comments",
+      "product_name",
+      "status_active_inactive",
+      "transaction_date_time"
+    ],
+    "sink:output": [
+      "amount_usd",
+      "customer_id",
+      "notes_comments",
+      "product_name",
+      "status_active_inactive",
+      "transaction_date_time"
+    ],
     "transform:passthrough_0": []
   },
   "examples/schema_contracts_llm_assessment/settings.yaml": {
+    "sink:output": [],
+    "sink:quarantine": [],
     "transform:llm_0": []
   },
   "examples/scope_collector/settings.yaml": {
     "collector:page_stitcher": [
       "reading"
     ],
+    "sink:out": [],
     "transform:explode_pages": [],
     "transform:read_value": []
   },
@@ -501,6 +872,7 @@
     "collector:page_stitcher": [
       "reading"
     ],
+    "sink:out": [],
     "transform:explode_pages": [],
     "transform:read_value": []
   },
@@ -508,63 +880,75 @@
     "aggregation:classification_summary": [
       "actual_label",
       "predicted_label"
-    ]
+    ],
+    "sink:output": []
   },
   "examples/statistical_batch_plugins/settings_data_quality_report.yaml": {
     "aggregation:data_quality_report": [
       "label",
       "score_text",
       "source"
-    ]
+    ],
+    "sink:output": []
   },
   "examples/statistical_batch_plugins/settings_distribution_profile.yaml": {
     "aggregation:latency_profile": [
       "latency_ms",
       "variant"
-    ]
+    ],
+    "sink:output": []
   },
   "examples/statistical_batch_plugins/settings_drift_compare.yaml": {
     "aggregation:score_drift": [
       "cohort",
       "score"
-    ]
+    ],
+    "sink:output": []
   },
   "examples/statistical_batch_plugins/settings_effect_size.yaml": {
     "aggregation:prompt_effect_size": [
       "prompt_variant",
       "score"
-    ]
+    ],
+    "sink:output": []
   },
   "examples/statistical_batch_plugins/settings_experiment_compare.yaml": {
     "aggregation:prompt_experiment": [
       "prompt_variant",
       "score"
-    ]
+    ],
+    "sink:output": []
   },
   "examples/statistical_batch_plugins/settings_outlier_annotator.yaml": {
     "aggregation:latency_outliers": [
       "latency_ms"
-    ]
+    ],
+    "sink:output": []
   },
   "examples/statistical_batch_plugins/settings_paired_preference.yaml": {
     "aggregation:paired_prompt_preference": [
       "case_id",
       "preference_score",
       "variant"
-    ]
+    ],
+    "sink:output": []
   },
   "examples/statistical_batch_plugins/settings_threshold_summary.yaml": {
     "aggregation:quality_thresholds": [
       "quality_score"
-    ]
+    ],
+    "sink:output": []
   },
   "examples/statistical_batch_plugins/settings_top_k.yaml": {
     "aggregation:label_top_k": [
       "model",
       "predicted_label"
-    ]
+    ],
+    "sink:output": []
   },
   "examples/template_lookups/settings.yaml": {
+    "sink:output": [],
+    "sink:quarantine": [],
     "transform:llm_0": [
       "body",
       "category_id",
@@ -573,9 +957,37 @@
       "ticket_id"
     ]
   },
-  "examples/threshold_gate/settings.yaml": {},
-  "examples/threshold_gate_container/settings.yaml": {},
+  "examples/threshold_gate/settings.yaml": {
+    "sink:high_values": [
+      "amount",
+      "category",
+      "id",
+      "name"
+    ],
+    "sink:output": [
+      "amount",
+      "category",
+      "id",
+      "name"
+    ]
+  },
+  "examples/threshold_gate_container/settings.yaml": {
+    "sink:high_values": [
+      "amount",
+      "category",
+      "id",
+      "name"
+    ],
+    "sink:output": [
+      "amount",
+      "category",
+      "id",
+      "name"
+    ]
+  },
   "examples/transform_pipeline/settings.yaml": {
+    "sink:output": [],
+    "sink:quarantine": [],
     "transform:compute_fields": [],
     "transform:normalize_types": []
   }

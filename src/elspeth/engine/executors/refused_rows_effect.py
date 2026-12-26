@@ -1,4 +1,4 @@
-"""The record that an output refused rows its source had rejected, before the output saw them.
+"""The record that an output refused rows by what it declares, before the output saw them.
 
 A row that goes to the output's fallback must name the effect that refused it.
 These rows do not fit what the output declares, so they cannot be part of an

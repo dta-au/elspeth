@@ -551,6 +551,12 @@ or an image.
 - A stored planner contract card written by a 0.8.21 release candidate is refused; start a new session.
 - In an admitted Sessions store, a session with a source data-contract card from 0.8.19 or 0.8.20 stays readable but
   cannot be used further; start a new session.
+- **A row that does not fit the schema of its output no longer ends the run.** Such a run ended with exit code 4 and
+  wrote nothing. Now the row goes to the `on_write_failure` output, or is dropped if that says `discard`, and the other
+  rows are written. Read the closing line and the exit code: a run with dropped rows is `completed_with_failures` with
+  exit code 1, one whose refused rows all went to an output is `completed` with exit code 0, and one in which every row
+  was dropped is `failed` with exit code 2. If each row must be kept, set `on_write_failure` to an output with
+  `schema: {mode: observed}`, or `require_all_rows: true` on a CSV output, which still ends the run at the first refused row.
 - A source file without a column named in `guaranteed_fields` no longer ends `elspeth run` with exit code 4. Its rows go
   where the source's `on_validation_failure` says. If that leaves no row, the run ends with exit code 0 and an empty
   output. A script that relied on exit code 4 must read `discarded_by_source` in the `run_completed` event, or check the
@@ -813,6 +819,9 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
 - The check of a gate over a CSV file reads the file as its source does, for example with another delimiter.
   It refuses only a gate that is certain to fail the run.
 - A text file that contains a link runs without a step that fetches the page. The check of the source refused such a pipeline.
+- A row that does not fit what its output declares no longer ends the run. A null, a wrong type, an extra field or a missing
+  field costs that row: it goes the `on_write_failure` way of the output, the audit record names the field and the error
+  type, and the other rows are written. A message about a row that does not fit a batch step no longer calls it a schema bug.
 - A row that lacks one of a source's `guaranteed_fields` no longer ends the run: only that row is rejected, and it goes where
   `on_validation_failure` says. A `text` or `blob_rows` source with a guarantee that no row can meet is refused before the run.
 - The closing line of `elspeth run` and `elspeth resume`, and their JSON output, count the records that a source discarded.

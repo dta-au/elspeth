@@ -491,26 +491,6 @@ def test_a_rejected_source_row_without_a_field_its_output_requires_is_discarded(
         assert discard["context"]["payload"]["missing"] == ["name"]
 
 
-def test_an_accepted_row_without_a_field_its_output_requires_still_ends_the_run(tmp_path: Path) -> None:
-    """Its schema promised the field, or the settings are wrong: either way it is no fault of one row (ADR-017)."""
-    root = tmp_path / "run"
-    settings = _settings_with_rejected_rows(root, output="csv", rejected=({"id": 2},))
-    text = settings.read_text()
-    for old, new in (
-        ("on_success: out", "on_success: bad"),
-        ("on_validation_failure: bad", "on_validation_failure: out"),
-        ('mode: fixed, fields: ["id: int", "name: str"]', "mode: observed"),
-    ):
-        assert text.count(old) == 1
-        text = text.replace(old, new)
-    settings.write_text(text)
-
-    result = runner.invoke(app, ["run", "--settings", str(settings), "--execute"])
-
-    assert _status(root) == "failed", result.output
-    assert "SinkRequiredFieldsViolation" in result.output
-
-
 def test_a_required_field_in_header_spelling_is_a_wrong_setting_and_no_missing_field(tmp_path: Path) -> None:
     """The row carries ``more``, the setting asks for ``More``: discarding every such row would hide the mistake."""
     root = tmp_path / "run"

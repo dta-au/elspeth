@@ -1,157 +1,222 @@
 {
   "aggregation-immutable-batch/eof-immutable-membership": {
-    "aggregation:eof_sum": []
+    "aggregation:eof_sum": [],
+    "sink:output": []
   },
   "aggregation-immutable-batch/resume-after-eof-flush-fault": {
-    "aggregation:eof_sum": []
+    "aggregation:eof_sum": [],
+    "sink:output": []
   },
   "checkpoint-deterministic-resume/reopen-resume": {
-    "aggregation:eof_sum": []
+    "aggregation:eof_sum": [],
+    "sink:output": []
   },
   "conditional-routing/error-route-and-discard": {
+    "sink:errors": [],
     "transform:fail_selected": []
   },
-  "conditional-routing/route-reopen-resume": {},
-  "conditional-routing/route-reopen-resume-second-sink": {},
-  "conditional-routing/two-way-gate": {},
+  "conditional-routing/route-reopen-resume": {
+    "sink:accepted": [],
+    "sink:rejected": []
+  },
+  "conditional-routing/route-reopen-resume-second-sink": {
+    "sink:accepted": [],
+    "sink:rejected": []
+  },
+  "conditional-routing/two-way-gate": {
+    "sink:accepted": [],
+    "sink:rejected": []
+  },
   "fork-coalesce-policies/best-effort-all-lost": {
+    "sink:output": [],
     "transform:lose_a": [],
     "transform:lose_b": [],
     "transform:lose_c": []
   },
   "fork-coalesce-policies/best-effort-nested-lost-c": {
+    "sink:output": [],
     "transform:lose_c": [],
     "transform:mark_a": [],
     "transform:mark_b": []
   },
   "fork-coalesce-policies/best-effort-select-lost-c": {
+    "sink:output": [],
     "transform:lose_c": [],
     "transform:mark_a": [],
     "transform:mark_b": []
   },
   "fork-coalesce-policies/best-effort-union-lost-c": {
+    "sink:output": [],
     "transform:lose_c": [],
     "transform:mark_a": [],
     "transform:mark_b": []
   },
   "fork-coalesce-policies/first-all-lost": {
+    "sink:output": [],
     "transform:lose_a": [],
     "transform:lose_b": [],
     "transform:lose_c": []
   },
   "fork-coalesce-policies/first-nested": {
+    "sink:output": [],
     "transform:mark_a": [],
     "transform:mark_b": [],
     "transform:mark_c": []
   },
   "fork-coalesce-policies/first-select": {
+    "sink:output": [],
     "transform:mark_a": [],
     "transform:mark_b": [],
     "transform:mark_c": []
   },
   "fork-coalesce-policies/first-union": {
+    "sink:output": [],
     "transform:mark_a": [],
     "transform:mark_b": [],
     "transform:mark_c": []
   },
   "fork-coalesce-policies/quorum-impossible-lost-c": {
+    "sink:output": [],
     "transform:lose_c": [],
     "transform:mark_a": [],
     "transform:mark_b": []
   },
   "fork-coalesce-policies/quorum-nested-lost-c": {
+    "sink:output": [],
     "transform:lose_c": [],
     "transform:mark_a": [],
     "transform:mark_b": []
   },
   "fork-coalesce-policies/quorum-select-lost-c": {
+    "sink:output": [],
     "transform:lose_c": [],
     "transform:mark_a": [],
     "transform:mark_b": []
   },
   "fork-coalesce-policies/quorum-union-lost-c": {
+    "sink:output": [],
     "transform:lose_c": [],
     "transform:mark_a": [],
     "transform:mark_b": []
   },
   "fork-coalesce-policies/require-all-lost-c": {
+    "sink:output": [],
     "transform:lose_c": [],
     "transform:mark_a": [],
     "transform:mark_b": []
   },
   "fork-coalesce-policies/require-all-nested": {
+    "sink:output": [],
     "transform:mark_a": [],
     "transform:mark_b": [],
     "transform:mark_c": []
   },
   "fork-coalesce-policies/require-all-nested-reopen-after-coalesce": {
+    "sink:output": [],
     "transform:mark_a": [],
     "transform:mark_b": [],
     "transform:mark_c": []
   },
   "fork-coalesce-policies/require-all-select": {
+    "sink:output": [],
     "transform:mark_a": [],
     "transform:mark_b": [],
     "transform:mark_c": []
   },
   "fork-coalesce-policies/require-all-union": {
+    "sink:output": [],
     "transform:mark_a": [],
     "transform:mark_b": [],
     "transform:mark_c": []
   },
   "fork-coalesce-policies/union-collision-fail": {
+    "sink:output": [],
     "transform:mark_a": [],
     "transform:mark_b": [],
     "transform:mark_c": []
   },
   "fork-coalesce-policies/union-collision-first-wins": {
+    "sink:output": [],
     "transform:mark_a": [],
     "transform:mark_b": [],
     "transform:mark_c": []
   },
   "fork-coalesce-policies/union-collision-last-wins": {
+    "sink:output": [],
     "transform:mark_a": [],
     "transform:mark_b": [],
     "transform:mark_c": []
   },
-  "fork-multiple-terminals-partial-failure/one-terminal-fails": {},
-  "fork-multiple-terminals-partial-failure/reopen-after-partial-terminal": {},
+  "fork-multiple-terminals-partial-failure/one-terminal-fails": {
+    "sink:failing": [],
+    "sink:survivor": []
+  },
+  "fork-multiple-terminals-partial-failure/reopen-after-partial-terminal": {
+    "sink:failing": [],
+    "sink:survivor": []
+  },
   "linear/happy-path": {
+    "sink:output": [],
     "transform:pass_rows": []
   },
   "linear/reopen-after-source": {
+    "sink:output": [],
     "transform:pass_rows": []
   },
   "multi-source-queue-fan-in/queued-fan-in": {
+    "sink:output": [],
     "transform:normalize_rows": []
   },
   "multi-source-queue-fan-in/queued-fan-in-reopen-resume": {
+    "sink:output": [],
     "transform:normalize_rows": []
   },
-  "multiple-independent-sources/independent-roots": {},
-  "multiple-independent-sources/independent-roots-reopen-resume": {},
-  "multiple-independent-sources/two-source-parallel-regions": {},
-  "parallel-coalesces/resume-after-left-finalize": {},
-  "parallel-coalesces/two-parallel-require-all": {},
+  "multiple-independent-sources/independent-roots": {
+    "sink:output": []
+  },
+  "multiple-independent-sources/independent-roots-reopen-resume": {
+    "sink:output": []
+  },
+  "multiple-independent-sources/two-source-parallel-regions": {
+    "sink:orders_output": [],
+    "sink:refunds_output": []
+  },
+  "parallel-coalesces/resume-after-left-finalize": {
+    "sink:left": [],
+    "sink:right": []
+  },
+  "parallel-coalesces/two-parallel-require-all": {
+    "sink:left": [],
+    "sink:right": []
+  },
   "retry-quarantine-discard-routed-errors/retry-success-reopen-resume": {
+    "sink:output": [],
     "transform:retry_once": []
   },
   "retry-quarantine-discard-routed-errors/retry-then-success": {
+    "sink:output": [],
     "transform:retry_once": []
   },
-  "retry-quarantine-discard-routed-errors/source-quarantine-routed": {},
+  "retry-quarantine-discard-routed-errors/source-quarantine-routed": {
+    "sink:output": [],
+    "sink:quarantine": []
+  },
   "retry-quarantine-discard-routed-errors/transform-discard": {
+    "sink:output": [],
     "transform:discard_error": []
   },
   "retry-quarantine-discard-routed-errors/transform-error-route": {
+    "sink:error_output": [],
     "transform:routed_error": []
   },
   "row-expansion-parent-child-recovery/json-explode-parent-child": {
+    "sink:output": [],
     "transform:explode_items": [
       "items"
     ]
   },
   "row-expansion-parent-child-recovery/resume-after-child-enqueue": {
+    "sink:output": [],
     "transform:explode_items": []
   },
   "row-union-interleave/two-variant-ab": {
@@ -159,6 +224,7 @@
       "prompt_variant",
       "score"
     ],
+    "sink:output": [],
     "transform:tag_control": [],
     "transform:tag_treatment": []
   },
@@ -167,11 +233,20 @@
       "prompt_variant",
       "score"
     ],
+    "sink:output": [],
     "transform:tag_control": [],
     "transform:tag_treatment": []
   },
-  "sequential-nested-fork-coalesce/reopen-terminal-publication": {},
-  "sequential-nested-fork-coalesce/two-sequential-require-all": {},
-  "sink-write-pending-redrive/pending-redrive-reopen": {},
-  "sink-write-pending-redrive/write-once": {}
+  "sequential-nested-fork-coalesce/reopen-terminal-publication": {
+    "sink:output": []
+  },
+  "sequential-nested-fork-coalesce/two-sequential-require-all": {
+    "sink:output": []
+  },
+  "sink-write-pending-redrive/pending-redrive-reopen": {
+    "sink:output": []
+  },
+  "sink-write-pending-redrive/write-once": {
+    "sink:output": []
+  }
 }

@@ -47,6 +47,7 @@ from elspeth.plugins.sinks.power_automate import PowerAutomateSink
 from elspeth.plugins.sinks.text_sink import TextSink
 from tests.fixtures.base_classes import inject_write_failure
 from tests.fixtures.landscape import RecorderSetup, expire_sink_effect_lease, register_test_node
+from tests.fixtures.sink_effects import required_fields_promised_to
 from tests.integration.pipeline.test_csv_audit_context import _new_run, _reopen
 from tests.integration.pipeline.test_csv_required_row_retention import _context, _tokens
 from tests.unit.engine.test_sink_effect_fresh_member import _FlowPostFactory
@@ -94,6 +95,7 @@ def _write(
         coordination_token=setup.coordination_token,
         sink_effect_fault_hook=fault,
         sink_effect_bindings=bindings,
+        declared_input_proof=required_fields_promised_to(sink),
     )
     _, counts = executor.write(
         sink,

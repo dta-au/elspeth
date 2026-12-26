@@ -4,6 +4,7 @@
 **Date:** 2026-04-20
 **Supersedes:** none
 **Depends on:** ADR-010
+**Amended:** 2026-12-23 and 2026-12-26 (a row that does not fit is refused alone; see §Consequences)
 
 ## Context
 
@@ -24,8 +25,8 @@ ADR-010.
 - Runtime observation: row payload membership (`row_data.keys()`)
 - Optional context: use `row_contract` only for richer coalesce-merge
   annotation on the primary sink path
-- Call posture: run before `_validate_sink_input()` and before sink I/O on both
-  primary and failsink paths
+- Call posture: run per row, before the sink's input schema and before sink I/O,
+  on both primary and failsink paths
 
 ### Violation
 
@@ -76,13 +77,29 @@ The two signals are intentionally distinct and must not be merged.
 
 - Missing sink-required fields are attributed before schema validation can mask
   them as generic plugin validation failures.
+- A row that does not fit costs that row and not the run (amended 2026-12-26).
+  Each row is checked once against the sink's required fields and input schema.
+  If it lacks a field, or holds a null, a wrong type or an extra field that the
+  schema does not allow, the sink refuses that row alone. It goes the sink's
+  `on_write_failure` way, with the reason on its state at the sink, and the
+  other rows are written.
+- Whose value it is decides whether the run ends. These are no fault of the row
+  and end the run:
+  - a required field is missing that the build proved present on every row that
+    reaches the sink over a live edge. A source or transform promised it, so our
+    code lost it. This is the rule of ADR-013 (amendment 2026-09-27), and
+    `SinkRequiredFieldsViolation` is raised. Nothing is proved for a row that
+    arrives over an error edge, because its source or a step refused it;
+  - the sink declares a field by its header spelling, which is a wrong setting;
+  - Layer 2 finds a field gone that Layer 1 saw.
+
+  The type a source or transform promises for its own field is checked where it
+  is promised. The sink does not judge it a second time.
 - Failsinks are first-class sink boundaries and run the same Layer 1 contract.
   There a violation reaches only its own row (amended 2026-12-23): the row is
   discarded, with the violation recorded on its failsink state, and the run
-  goes on. A row that its source rejected has no schema that promises its fields
-  or their types. If it does not fit the sink's required fields or input schema,
-  the sink refuses that row alone, and it goes the sink's `on_write_failure`
-  way. For every other row on the primary path a violation still ends the run.
+  goes on. A failsink's input schema is not checked: it exists to take rows that
+  did not fit.
 - The Layer 2 transactional backstop remains in place for the rarer
   post-Layer-1 divergence case.
 

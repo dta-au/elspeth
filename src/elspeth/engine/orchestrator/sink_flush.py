@@ -173,6 +173,7 @@ class SinkFlushCoordinator:
         edge_map: Mapping[tuple[NodeID, str], str],
         sink_step: int,
         *,
+        declared_input_proof: Mapping[NodeID, frozenset[str]],
         on_token_written_factory: _CheckpointFactory | None = None,
         scheduler_terminalizer: SchedulerTerminalizer | None = None,
         worker_id: str | None = None,
@@ -193,6 +194,8 @@ class SinkFlushCoordinator:
             pending_tokens: Dict of sink_name -> list of (token, pending_outcome) pairs
             sink_id_map: Maps SinkName -> NodeID for checkpoint callbacks
             sink_step: Audit step index for sink writes (from processor.resolve_sink_step())
+            declared_input_proof: The build's declared-input proof: the required
+                fields of a sink that every row on a live edge provably carries
             on_token_written_factory: Optional factory that creates per-sink checkpoint
                 PROGRESS callbacks. Takes sink_node_id, returns callback(TokenInfo) -> None.
                 When None, no checkpoint-progress callbacks are used.
@@ -246,6 +249,7 @@ class SinkFlushCoordinator:
             check_coordination_latch=check_coordination_latch,
             make_shutdown_error=_shutdown_during_sink_effect_wait,
             sink_effect_bindings=config.sink_effect_bindings,
+            declared_input_proof=declared_input_proof,
         )
         step = sink_step
         total_diversions = DiversionCounts()
@@ -429,6 +433,7 @@ class SinkFlushCoordinator:
             sink_id_map=dict(sink_id_map),
             edge_map=edge_map,
             sink_step=loop_ctx.processor.resolve_sink_step(),
+            declared_input_proof=loop_ctx.processor.declared_input_proof,
             on_token_written_factory=on_token_written_factory,
             scheduler_terminalizer=scheduler_terminalizer,
             work_prevented=loop_ctx.processor.work_prevented,
