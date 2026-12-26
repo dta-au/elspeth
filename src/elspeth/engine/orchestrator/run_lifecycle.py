@@ -961,7 +961,7 @@ class RunLifecycleCoordinator:
             )
             with (
                 stop_signal_context(shutdown_event, stop_cause, ends_waits=lock_waits.second_signal) as (active_event, active_cause),
-                lock_waits.stopped_by(active_event, ends_waits=stop_ends_waits),
+                lock_waits.stopped_by(active_event, ends_waits=stop_ends_waits, tells=shutdown_event is None),
             ):
                 result = execute_run(
                     factory,

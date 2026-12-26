@@ -24,6 +24,7 @@ from starlette.websockets import WebSocketDisconnect
 from elspeth.web.auth.models import UserIdentity
 from elspeth.web.auth.session_token import SessionBinding
 from elspeth.web.composer_stream_auth import ComposerStreamAuthServices
+from elspeth.web.execution.audit_waits import AuditWaits
 from elspeth.web.execution.errors import InvalidRunEventCursorError
 from elspeth.web.execution.run_progress_reader import RepositoryRunProgressReader
 from elspeth.web.execution.schemas import (
@@ -255,6 +256,7 @@ def _create_ws_test_app(
     )
     app.state.websocket_ticket_store = WebSocketTicketStore()
     app.state.run_progress_reader = FakeLiveReader(app.state.session_service)
+    app.state.audit_waits = AuditWaits("sqlite:///unused.db")
 
     app.include_router(create_execution_router())
     return app
@@ -305,7 +307,8 @@ async def test_durable_stream_passes_reconnect_cursor_and_advances_each_page() -
     websocket = FakeWebSocket(app)
     with patch.object(RepositoryRunProgressReader, "read_after", side_effect=[(event,), None]) as read:
         await _websocket_endpoint(app)(websocket, str(run_id), ticket=_issue_ws_ticket(app, str(run_id)), after_sequence=3)
-    assert [call.kwargs["after_sequence"] for call in read.call_args_list] == [3, 4]
+    # Only the first read gives the present state. No event after it is left out.
+    assert [(call.kwargs["after_sequence"], call.kwargs.get("newest", False)) for call in read.call_args_list] == [(3, True), (4, False)]
     assert len(websocket.sent_json) == 1
     assert websocket.sent_json[0]["event_sequence"] == 4
 

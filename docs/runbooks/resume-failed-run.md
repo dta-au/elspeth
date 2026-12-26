@@ -445,12 +445,19 @@ begun to read its rows. The run stays at "cancelling" until the lock is
 released. Then it decides the row in work, writes its finished rows and ends
 as cancelled.
 
-On PostgreSQL only a payload step and the start, takeover and join of a run
-report the wait. Every other write of a run waits inside the server without a
-message. A stop ends such a wait too, by the same rules: ELSPETH finds the
-session of the run by its name in `pg_stat_activity` and cancels the waiting
-statement. See [Database URLs](../reference/configuration.md#database-urls)
-for the name.
+On PostgreSQL most writes of a run wait inside the server. A command line run
+looks for such a wait every five seconds and logs the same warning, which then
+names `a lock in the Landscape database`. A stop ends such a wait too, by the
+same rules: ELSPETH finds the session of the run by its name in
+`pg_stat_activity` and cancels the waiting statement. See
+[Database URLs](../reference/configuration.md#database-urls) for the name.
+
+The page of a run in the Web interface says that the run waits for the audit
+database, and since when, once the wait has lasted for five seconds. The notice
+goes away when the run goes on. With PostgreSQL every server process can tell
+it, whichever of them works the run. If the page says nothing, that does not
+prove that the run does not wait: behind a connection proxy that does not pass
+the name on, or while the database does not answer, ELSPETH cannot know.
 
 The start of a run, a resume and a join wait in the same way. If you stop
 one of these, the command does not wait for the lock. It says how far the

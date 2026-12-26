@@ -26,7 +26,7 @@ from elspeth.core.landscape import database
 from elspeth.core.landscape.auth_audit_repository import AuthAuditRepository
 from elspeth.core.landscape.database import LandscapeDB, Tier1Engine, begin_write
 from elspeth.core.landscape.errors import LandscapeRecordError
-from elspeth.core.landscape.held_locks import LockStillHeld, LockWaitStopped, RunLockWaits
+from elspeth.core.landscape.held_locks import LockStillHeld, LockWaitStopped, RunLockWaits, seconds_waited_in_this_process
 from elspeth.core.landscape.run_coordination_repository import (
     BestEffortEventOutcome,
     RunCoordinationRepository,
@@ -254,6 +254,38 @@ def test_only_a_held_lock_is_called_one(engine: Tier1Engine, leader: Coordinatio
         assert type(ended.value) is LockStillHeld
     else:
         assert type(ended.value) is (LandscapeRecordError if wrapped else OperationalError)
+
+
+def test_a_run_knows_for_how_long_somebody_else_has_held_the_lock(engine: Tier1Engine) -> None:
+    waits = RunLockWaits(engine, run_id="a-run", stop=None)
+    seen: list[float | None] = []
+
+    def write() -> None:
+        with begin_write(engine):
+            # Its own second write waits for the run itself.
+            second.start()
+            time.sleep(3 * _STANDING_MS / 1000)
+            seen.append(seconds_waited_in_this_process("a-run"))
+
+    def write_again() -> None:
+        with begin_write(engine):
+            pass
+
+    first, second = threading.Thread(target=write), threading.Thread(target=write_again)
+    with waits.at_work():
+        assert seconds_waited_in_this_process("a-run") is None
+        with write_lock_held(engine, _HOLD_SECONDS):
+            started = time.monotonic()
+            first.start()
+            time.sleep(0.7 * _HOLD_SECONDS)
+            waited = seconds_waited_in_this_process("a-run")
+            assert waited is not None and time.monotonic() - started - 0.2 < waited <= time.monotonic() - started
+            assert seconds_waited_in_this_process("another-run") is None
+        first.join(10)
+        second.join(10)
+        seen.append(seconds_waited_in_this_process("a-run"))
+    assert seen == [None, None]
+    assert seconds_waited_in_this_process("a-run") is None
 
 
 @pytest.mark.parametrize("stopped", [False, True], ids=["no-stop", "stopped"])

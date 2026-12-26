@@ -2973,9 +2973,10 @@ characters, or with characters other than letters, digits, `.`, `_` and `-`,
 is given by its beginning and a short digest. The name replaces an
 `application_name` in the URL. Find the sessions of a run with
 `SELECT * FROM pg_stat_activity WHERE application_name LIKE 'elspeth:<run id>:%'`.
-ELSPETH uses the name to end the wait of a run that you stop. Behind a
-connection proxy that does not pass the name on, a second Ctrl-C takes effect
-only when the lock is released.
+ELSPETH uses the name to say that a run waits for a lock, and to end the wait
+of a run that you stop. Behind a connection proxy that does not pass the name
+on, nothing is said of such a wait, and a second Ctrl-C takes effect only when
+the lock is released.
 
 Audit records derive the URL from the driver's connection arguments. They
 omit passwords and retain only public parameters. PostgreSQL uses libpq's

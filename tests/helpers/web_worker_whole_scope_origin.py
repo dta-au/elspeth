@@ -24,9 +24,10 @@ TURN = "src/elspeth/web/sessions/composer_turn.py"
 # the earlier-release review refusal handler (a 409 through the HTTPException
 # boundary). External session engine setup now reports the database URL
 # rejection category. The audit integrity handler names a damaged run record
-# in its answer. Worker construction, admission and return are unchanged.
+# in its answer. The body makes the reader that says since when a run waits
+# for the audit database. Worker construction, admission and return are unchanged.
 GRAMMARS = {
-    "_create_app": "82bdb77cfd08cbb73bb4e96b819fb5784524fb8ff9426b731202138cf24944f3",
+    "_create_app": "31d1101bf32480681fa37ffbfc1f0e7780b64762b4027f276fbf78aad443a36a",
     "ComposerAsyncWorker._run_started_under_lease": "daf38d630a65beb59e65af3a81a44ee074492814371c532a285113ad897c2b68",
     "run_composer_turn": "3076e583c646de8005d6b1e20cd0df431c22384cd0ada0e9a96bf79b0aaae07a",
 }

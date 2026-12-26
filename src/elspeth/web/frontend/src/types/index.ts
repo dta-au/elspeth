@@ -895,6 +895,17 @@ export interface RunEvent {
   data: RunEventProgress | RunEventError | RunEventCompleted | RunEventCancelled | RunEventFailed;
 }
 
+/**
+ * Sent on the run's stream beside its events, and not one of them: it is not
+ * stored and has no sequence number. ``since`` is null when the run no longer
+ * waits for the audit database.
+ */
+export interface RunWaitingFrame {
+  run_id: string;
+  event_type: "waiting";
+  since: string | null;
+}
+
 export interface RunEventProgress {
   source_rows_processed: number;
   tokens_succeeded: number;

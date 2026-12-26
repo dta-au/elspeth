@@ -296,7 +296,7 @@ class FollowerProcessor:
         stop = threading.Event() if ctx.shutdown_event is None else ctx.shutdown_event
         waits = RunLockWaits(self._engine, run_id=self._token.run_id, stop=stop, check_authority=self._check_membership)
         try:
-            with interrupt_context(stop, ends_waits=waits.second_signal), waits.at_work(), waits.stopped_by(stop):
+            with interrupt_context(stop, ends_waits=waits.second_signal), waits.at_work(), waits.stopped_by(stop, tells=True):
                 yield
         except LockWaitStopped as stopped:
             raise KeyboardInterrupt from stopped

@@ -114,6 +114,8 @@ interface ExecutionState {
   validationError: string | null;
   isExecuting: boolean;
   wsDisconnected: boolean;
+  /** Since when the active run waits for the audit database, as far as its stream says. */
+  auditWaitSince: string | null;
   /**
    * The progress stream ended for good and will not reconnect, while the run
    * was still live (polling audit 2026-09-22, finding 1). Distinguishes the
@@ -599,6 +601,7 @@ function projectRunList(
       activeRunSessionId: null,
       progress: null,
       wsDisconnected: false,
+    auditWaitSince: null,
       wsStreamEnded: false,
     };
   }
@@ -806,6 +809,7 @@ const initialExecutionState = {
   validationError: null as string | null,
   isExecuting: false,
   wsDisconnected: false,
+  auditWaitSince: null,
   wsStreamEnded: false,
   error: null as string | null,
   uncertainLaunch: null,
@@ -1166,7 +1170,7 @@ export const useExecutionStore = create<ExecutionState>((set, get) => ({
     wsConnection?.close();
     // A live stream supersedes the previous stream's REST recovery.
     stopRunRecoveryPoll();
-    set({ wsDisconnected: false, wsStreamEnded: false });
+    set({ wsDisconnected: false, auditWaitSince: null, wsStreamEnded: false });
 
     const getTicket = async (): Promise<string> => {
       const response = await api.createRunWebSocketTicket(runId);
@@ -1227,11 +1231,15 @@ export const useExecutionStore = create<ExecutionState>((set, get) => ({
       onConnected() {
         if (!ownsConnection() || !runStillLive()) return;
         stopRunRecoveryPoll();
-        set({ wsDisconnected: false, wsStreamEnded: false });
+        set({ wsDisconnected: false, auditWaitSince: null, wsStreamEnded: false });
+      },
+      onWaiting(since) {
+        if (!runStillLive()) return;
+        set({ auditWaitSince: since });
       },
       onDisconnected() {
         if (!ownsConnection() || !runStillLive()) return;
-        set({ wsDisconnected: true, wsStreamEnded: false });
+        set({ wsDisconnected: true, auditWaitSince: null, wsStreamEnded: false });
       },
       onStreamEnded() {
         // Nothing will reconnect. A stream that ended on a run already known
@@ -1239,7 +1247,7 @@ export const useExecutionStore = create<ExecutionState>((set, get) => ({
         // hidden, so leave the connection state clean rather than reporting a
         // loss that did not happen.
         if (!runStillLive()) return;
-        set({ wsDisconnected: true, wsStreamEnded: true });
+        set({ wsDisconnected: true, auditWaitSince: null, wsStreamEnded: true });
         stopRunRecoveryPoll();
         runRecoveryPollTimer = setInterval(() => {
           if (!runStillLive()) {
@@ -1309,6 +1317,7 @@ export const useExecutionStore = create<ExecutionState>((set, get) => ({
         stopRunRecoveryPoll();
         set({
           wsDisconnected: false,
+    auditWaitSince: null,
           wsStreamEnded: false,
           error: "Run is unavailable or you do not have access.",
         });

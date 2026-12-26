@@ -446,8 +446,7 @@ def begin_write(engine: Engine, *, sqlite_busy_timeout_ms: Callable[[], int] | N
         with held.asking(), _maybe_serialize_shared_connection(engine), engine.connect() as conn:
             conn.execution_options(**{WRITE_INTENT_OPTION: True})
             if sqlite_busy_timeout_ms is not None:
-                with _begin_sqlite_write(conn, sqlite_busy_timeout_ms):
-                    held.granted()
+                with _begin_sqlite_write(conn, sqlite_busy_timeout_ms), held.writing():
                     yield conn
                 return
             refusals = _sqlite_begin_refusals(conn)
@@ -478,8 +477,7 @@ def begin_write(engine: Engine, *, sqlite_busy_timeout_ms: Callable[[], int] | N
                     "or for storage that is slow to complete a commit, then resume the run."
                 )
                 raise
-            with transaction:
-                held.granted()
+            with transaction, held.writing():
                 yield conn
             return
 

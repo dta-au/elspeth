@@ -50,6 +50,7 @@ describe("connectToRun", () => {
       onCancelled: vi.fn(),
       onFailed: vi.fn(),
       onAuthFailure: vi.fn(),
+      onWaiting: vi.fn(),
       onConnected: vi.fn(),
       onDisconnected: vi.fn(),
       onRunUnavailable: vi.fn(),
@@ -119,6 +120,20 @@ describe("connectToRun", () => {
 
     MockWebSocket.instances[1].open();
     expect(handlers.onConnected).toHaveBeenCalledTimes(2);
+  });
+
+  it("passes on that the run waits, which is no event of the run", async () => {
+    const handlers = callbacks();
+    connectToRun("run-1", vi.fn().mockResolvedValue("ticket"), handlers);
+    await flushPromises();
+    const say = (since: string | null): void =>
+      MockWebSocket.instances[0].onmessage?.({
+        data: JSON.stringify({ run_id: "run-1", event_type: "waiting", since }),
+      } as MessageEvent);
+    say("2026-04-26T05:32:00Z");
+    say(null);
+    expect(handlers.onWaiting.mock.calls).toEqual([["2026-04-26T05:32:00Z"], [null]]);
+    expect(handlers.onProgress).not.toHaveBeenCalled();
   });
 
   it("does not reconnect after the run-not-found close code", async () => {

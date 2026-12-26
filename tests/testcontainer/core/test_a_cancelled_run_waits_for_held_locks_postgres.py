@@ -27,13 +27,14 @@ from tests.integration.pipeline.test_run_waits_for_held_locks import _LIFT, _bui
 from tests.testcontainer.core.test_start_waits_for_held_locks_postgres import _Holder, new_schema
 from tests.unit.core.landscape.test_run_coordination_liveness import RUN_ID, _seed_run
 
+from elspeth.contracts import RunStatus
 from elspeth.contracts.coordination import DEFAULT_RUN_LIVENESS_WINDOW_SECONDS, StopCause, mint_worker_id
 from elspeth.core.landscape import held_locks, server_lock_waits
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.held_locks import LockStillHeld, LockWaitStopped, RunLockWaits
 from elspeth.core.landscape.run_coordination_repository import RunCoordinationRepository, fenced_member_transaction
 from elspeth.core.landscape.schema import runs_table
-from elspeth.core.landscape.server_lock_waits import end_waits, longest_wait, name_sessions
+from elspeth.core.landscape.server_lock_waits import end_waits, longest_wait, longest_wait_of_run, name_sessions
 
 pytestmark = pytest.mark.testcontainer
 
@@ -154,6 +155,9 @@ def test_a_stop_ends_only_waits_of_its_own_process_for_somebody_elses_lock(postg
                     assert time.monotonic() < deadline
                     time.sleep(0.05)
                 assert (longest_wait(look, name) is not None) == seen
+                # A user is told of locks that are not the run's own, whichever of its processes waits.
+                assert (longest_wait_of_run(look, "one-run") is not None) == (holder is other)
+                assert longest_wait_of_run(look, "one") is None
                 assert end_waits(look, workers, at_least=0.0) == 0
                 assert end_waits(look, name, at_least=60.0) == 0
                 assert end_waits(look, name, at_least=0.0) == int(seen)
@@ -259,6 +263,21 @@ def test_one_ctrl_c_ends_a_join_that_waits_inside_the_server_and_no_other_worker
     finally:
         holder.end()
         joinable.db.close()
+
+
+def test_a_command_says_that_it_waits_inside_the_server_and_goes_on(audits: Callable[[], tuple[str, LandscapeDB]], tmp_path: Path) -> None:
+    url, db = audits()
+    holder = _Holder(url)
+    with CommandThatWaits(tmp_path, holder, landscape={"backend": "postgresql", "url": url}) as command:
+        command.waits(lambda: "The run is waiting for a lock in the Landscape database, which another writer holds" in command.said)
+        assert _waits_in_the_server(db)
+        time.sleep(12)
+        # Said once, and not again at each look.
+        assert command.said.count("The run is waiting for") == 1
+        holder.end()
+        command.process.wait(60)
+    with db.engine.connect() as conn:
+        assert conn.scalar(select(runs_table.c.status)) == RunStatus.COMPLETED.value
 
 
 @pytest.mark.parametrize("apart", [0.2, 6.0])

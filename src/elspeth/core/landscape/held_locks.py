@@ -24,7 +24,7 @@ from sqlalchemy.engine import Connection, Engine, ExceptionContext
 from sqlalchemy.exc import SQLAlchemyError
 
 from elspeth.contracts.coordination import DEFAULT_RUN_LIVENESS_WINDOW_SECONDS
-from elspeth.core.landscape.server_lock_waits import end_waits, longest_wait, name_sessions
+from elspeth.core.landscape.server_lock_waits import end_waits, longest_wait, longest_wait_of_run, name_sessions
 
 __all__ = [
     "START_STOPS",
@@ -36,6 +36,7 @@ __all__ = [
     "limit_waits",
     "report_ended_waits_as_stops",
     "run_is_registered",
+    "seconds_waited_in_this_process",
     "stop_is_asked",
     "wait_was_ended_in_server",
 ]
@@ -56,8 +57,14 @@ _SERVER_WAIT = "SET LOCAL lock_timeout = '5000ms'"
 # Before the stop it asks nothing. Provisional until measured.
 _LOOKS_EVERY_SECONDS = 0.5
 
+# How often a run on the command line looks whether it waits inside a
+# PostgreSQL server, and how long it waited before that is told. Provisional.
+_TELLS_EVERY_SECONDS = 5.0
+
 # How long the thread that receives the signals waits for the answer of the server.
 _ANSWER_SECONDS = 2.0
+
+_IN_THE_SERVER = "a lock in the Landscape database"
 
 
 class LockWaitStopped(BaseException):
@@ -100,6 +107,26 @@ class RunLockWaits:
         #: The transactions that have asked for a lock and do not have it yet.
         self.waiting: WeakSet[HeldLockWait] = WeakSet()
         self._server: _ServerWatch | None = None
+        #: Since when this run has been refused a lock that is not its own, or None. Only for waits in this process.
+        self.held_since: float | None = None
+        #: The write transactions of the run that are open now, and when the last one ended. On SQLite each has the write lock.
+        self.writing: set[HeldLockWait] = set()
+        self.wrote_until = 0.0
+        #: When the log last said that the run waits.
+        self.told: float | None = None
+
+    @property
+    def run_id(self) -> str:
+        return self._run_id
+
+    def tell(self, lock: str, waited: float) -> None:
+        self.told = monotonic()
+        logger.warning(
+            "The run is waiting for %s, which another writer holds (%d s so far). It goes on when the lock is released. "
+            "Stopping this process ends the wait.",
+            lock,
+            waited,
+        )
 
     def start(self) -> None:
         with _REGISTERED_GUARD:
@@ -134,7 +161,7 @@ class RunLockWaits:
             self.end()
 
     @contextmanager
-    def stopped_by(self, stop: threading.Event, *, ends_waits: Callable[[], bool] | None = None) -> Iterator[None]:
+    def stopped_by(self, stop: threading.Event, *, ends_waits: Callable[[], bool] | None = None, tells: bool = False) -> Iterator[None]:
         """Let ``stop`` end the waits inside this block, where the run reads its rows.
 
         A wait that the stop finds goes on for as long as an ordinary write
@@ -145,10 +172,13 @@ class RunLockWaits:
         ``ends_waits`` is asked each time the signal is found set. While it
         says no, the run goes on waiting without that limit, so that it ends as
         it would have with the lock free.
+
+        ``tells`` says that somebody reads the log of this process: a wait
+        inside a PostgreSQL server is then told there as other waits are.
         """
         previous, self._stop, self._stop_ends_waits, self._reads_rows = self._stop, stop, ends_waits, True
         if self._server_name is not None and self._server is None:
-            self._server = _ServerWatch(self, self._engine, self._server_name)
+            self._server = _ServerWatch(self, self._engine, self._server_name, tells=tells)
         try:
             yield
         finally:
@@ -222,8 +252,8 @@ class _ServerWatch:
     that: each of those writes gets one look's time.
     """
 
-    def __init__(self, run: RunLockWaits, engine: Engine, name: str) -> None:
-        self._run, self._engine, self._name = run, engine, name
+    def __init__(self, run: RunLockWaits, engine: Engine, name: str, *, tells: bool) -> None:
+        self._run, self._engine, self._name, self._tells = run, engine, name, tells
         self.ended_waits = False
         self._requests: SimpleQueue[SimpleQueue[bool] | None] = SimpleQueue()
         self._thread = threading.Thread(target=self._watch, name="elspeth-server-waits", daemon=True)
@@ -244,6 +274,7 @@ class _ServerWatch:
 
     def _watch(self) -> None:
         seen_since: float | None = None
+        looked = monotonic()
         while True:
             asked: SimpleQueue[bool] | None = None
             try:
@@ -251,6 +282,9 @@ class _ServerWatch:
                 if asked is None:
                     return
             except Empty:
+                if self._tells and monotonic() - looked >= _TELLS_EVERY_SECONDS:
+                    self._tell_of_a_wait()
+                    looked = monotonic()
                 if not self._run.gave_up and not self._run.stopping:
                     continue
             waits = False
@@ -269,6 +303,20 @@ class _ServerWatch:
                 logger.debug("The lock waits of a stopped run could not be read: %s", type(exc).__name__)
             if asked is not None:
                 asked.put(waits)
+
+    def _tell_of_a_wait(self) -> None:
+        """Say in the log what the run's own thread cannot say while it is inside the server."""
+        try:
+            with self._engine.connect() as conn:
+                waited = longest_wait_of_run(conn, self._run.run_id)
+        except SQLAlchemyError as exc:
+            logger.debug("The lock waits of the run could not be read: %s", type(exc).__name__)
+            return
+        if waited is not None and waited >= _TELLS_EVERY_SECONDS:
+            # A step that asks in pieces has perhaps said it itself.
+            told = self._run.told
+            if told is None or monotonic() - told >= _REPORT_SECONDS:
+                self._run.tell(_IN_THE_SERVER, waited)
 
 
 _REGISTERED: WeakKeyDictionary[Engine, RunLockWaits] = WeakKeyDictionary()
@@ -305,6 +353,15 @@ def bound_server_waits(conn: Connection, *, one_try: bool = False) -> None:
     """
     if conn.dialect.name == "postgresql" and (one_try or run_is_registered(conn.engine)):
         conn.exec_driver_sql(_SERVER_WAIT)
+
+
+def seconds_waited_in_this_process(run_id: str) -> float | None:
+    """For how long this run has been refused a lock that is not its own, or None. For SQLite, whose runs this process works."""
+    with _REGISTERED_GUARD:
+        runs = [run for run in _REGISTERED.values() if run.run_id == run_id]
+    now = monotonic()
+    waits = [now - since for run in runs if (since := run.held_since) is not None]
+    return max(waits, default=None)
 
 
 def wait_was_ended_in_server(engine: Engine) -> bool:
@@ -369,6 +426,21 @@ class HeldLockWait:
         self._granted = True
         if self._registered is not None:
             self._registered.waiting.discard(self)
+            self._registered.held_since = None
+
+    @contextmanager
+    def writing(self) -> Iterator[None]:
+        """The caller has the lock in this block, so another write of the run that waits then waits for the run itself."""
+        self.granted()
+        if self._registered is None:
+            yield
+            return
+        self._registered.writing.add(self)
+        try:
+            yield
+        finally:
+            self._registered.writing.discard(self)
+            self._registered.wrote_until = monotonic()
 
     @property
     def asks_once(self) -> bool:
@@ -421,15 +493,13 @@ class HeldLockWait:
         The caller holds no database lock when it calls this. False leaves
         the decision to the caller's own limit.
         """
-        if not self.may_repeat():
+        if not self.may_repeat() or (run := self._run) is None:
             return False
-        waited = monotonic() - self._since
+        now = monotonic()
+        if run.held_since is None and not run.writing:
+            run.held_since = max(self._since, run.wrote_until)
+        waited = now - self._since
         if self._reported is None or waited - self._reported >= _REPORT_SECONDS:
             self._reported = waited
-            logger.warning(
-                "The run is waiting for %s, which another writer holds (%d s so far). It goes on when the lock is released. "
-                "Stopping this process ends the wait.",
-                self._lock,
-                waited,
-            )
+            run.tell(self._lock, waited)
         return True

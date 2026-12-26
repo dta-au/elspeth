@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import json
+import sqlite3
 import threading
 import time
 from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
-from datetime import UTC, datetime
+from contextlib import asynccontextmanager, closing
+from datetime import UTC, datetime, timedelta
 from functools import partial
 from pathlib import Path
 from typing import Any
@@ -16,13 +17,13 @@ from uuid import UUID, uuid4
 
 import pytest
 import uvicorn
-from sqlalchemy import func, insert, select
+from sqlalchemy import func, insert, make_url, select
 from websockets.asyncio.client import ClientConnection, connect
 from websockets.exceptions import ConnectionClosed
 
 from elspeth.core.payload_ledger.activation import ActivationTarget
 from elspeth.plugins.transforms.passthrough import PassThrough
-from elspeth.web.execution import routes
+from elspeth.web.execution import audit_waits, routes
 from elspeth.web.sessions.models import run_events_table
 from tests.helpers.recovered_run_app import pass_often
 from tests.helpers.sqlite_steps import sqlite_steps
@@ -58,14 +59,14 @@ async def _watch(run: _HeldRun, port: int, *, after: int = 0) -> ClientConnectio
     return await connect(f"ws://127.0.0.1:{port}/ws/runs/{run.run_id}?ticket={answer.json()['ticket']}&after_sequence={after}")
 
 
-def _hold_the_second_row(monkeypatch: pytest.MonkeyPatch) -> tuple[threading.Event, threading.Event]:
+def _hold_a_row(monkeypatch: pytest.MonkeyPatch, number: int = 2) -> tuple[threading.Event, threading.Event]:
     process, begun = PassThrough.process, 0
     reached, go_on = threading.Event(), threading.Event()
 
     def held(self: PassThrough, row: Any, ctx: Any) -> Any:
         nonlocal begun
         begun += 1
-        if begun == 2:
+        if begun == number:
             reached.set()
             assert go_on.wait(60)
         return process(self, row, ctx)
@@ -80,7 +81,7 @@ async def test_a_watched_run_in_a_long_row_does_not_hold_a_stop_of_the_server(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, deployment: ActivationTarget, tab: str
 ) -> None:
     pass_often(monkeypatch)
-    reached, go_on = _hold_the_second_row(monkeypatch)
+    reached, go_on = _hold_a_row(monkeypatch)
     try:
         async with _run_with_a_held_write(
             tmp_path / "data", monkeypatch, hold="nothing", deployment=deployment, snapshot_for_resume=True, through_a_transform=True
@@ -139,7 +140,7 @@ async def test_a_new_listener_costs_the_same_after_1000_stored_events_as_after_1
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, deployment: ActivationTarget
 ) -> None:
     """It gets the present state and not the way there."""
-    reached, go_on = _hold_the_second_row(monkeypatch)
+    reached, go_on = _hold_a_row(monkeypatch)
     try:
         async with _run_with_a_held_write(
             tmp_path / "data", monkeypatch, hold="nothing", deployment=deployment, through_a_transform=True
@@ -162,8 +163,8 @@ async def test_a_new_listener_costs_the_same_after_1000_stored_events_as_after_1
                     async with await _watch(run, port) as page:
                         shown = [json.loads(await asyncio.wait_for(page.recv(), 10)) for _ in range(2)]
                     read = partial(reader.read_newest, identity_id="testuser", run_id=UUID(run.run_id), after_sequence=0)
-                    # The server's own work uses the engine too, so the smallest of some readings is the read alone.
-                    costs[stored] = len(asked), min(sqlite_steps(run.session_engine, read) for _ in range(10))
+                    # The first read of a connection also reads the schema.
+                    costs[stored] = len(asked), min(sqlite_steps(run.session_engine, read) for _ in range(5))
                     assert [event["event_sequence"] for event in shown] == [stored - 1, stored]
                     assert shown[-1]["data"]["source_rows_processed"] == stored
                 # One that has missed 90 events goes on from the present state too, and one that missed none gets none.
@@ -175,3 +176,65 @@ async def test_a_new_listener_costs_the_same_after_1000_stored_events_as_after_1
             assert costs[10] == costs[1000]
     finally:
         go_on.set()
+
+
+@_bounded
+async def test_a_page_is_told_since_when_its_run_waits_for_the_audit_database(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, deployment: ActivationTarget
+) -> None:
+    """Also a page that is opened during the wait, and after a cancel. A run that nobody looks at is not asked about."""
+    asked: list[None] = []
+    ask = audit_waits.seconds_waited_in_this_process
+
+    def counted(run_id: str) -> float | None:
+        asked.append(None)
+        return ask(run_id)
+
+    monkeypatch.setattr(audit_waits, "seconds_waited_in_this_process", counted)
+    reached, go_on = _hold_a_row(monkeypatch)
+    last_reached, last_go_on = _hold_a_row(monkeypatch, 3)
+
+    async def next_waiting(page: ClientConnection) -> datetime | None:
+        while True:
+            frame = json.loads(await asyncio.wait_for(page.recv(), 30))
+            if frame["event_type"] == "waiting":
+                assert frame == {"run_id": run.run_id, "event_type": "waiting", "since": frame["since"]}
+                return None if frame["since"] is None else datetime.fromisoformat(frame["since"])
+
+    try:
+        async with _run_with_a_held_write(
+            tmp_path / "data", monkeypatch, hold="nothing", deployment=deployment, through_a_transform=True
+        ) as run:
+            await run.until(reached.is_set)
+            url = make_url(run.settings.get_landscape_url())
+            with closing(sqlite3.connect(str(url.database), isolation_level=None)) as other:
+                other.execute("BEGIN IMMEDIATE")
+                locked = datetime.now(UTC)
+                go_on.set()
+                await asyncio.sleep(3)
+                assert asked == []
+                async with _on_a_socket(run) as (_server, _serving, port), await _watch(run, port) as first:
+                    since = await next_waiting(first)
+                    assert since is not None and abs((since - locked).total_seconds()) < 2
+                    other.execute("ROLLBACK")
+                    assert await next_waiting(first) is None
+                    await run.until(last_reached.is_set)
+
+                    other.execute("BEGIN IMMEDIATE")
+                    last_go_on.set()
+                    since = await next_waiting(first)
+                    assert since is not None and since > locked + timedelta(seconds=3)
+                    answer = await run.client.post(f"/api/runs/{run.run_id}/cancel", headers=run.headers)
+                    assert answer.status_code == 200, answer.text
+                    async with await _watch(run, port) as second:
+                        assert json.loads(await asyncio.wait_for(second.recv(), 10))["event_type"] == "progress"
+                        assert await next_waiting(second) == since
+                    # The wait goes on, and nothing new is said of it.
+                    with pytest.raises(TimeoutError):
+                        await asyncio.wait_for(first.recv(), 7)
+                    other.execute("ROLLBACK")
+                    while json.loads(await asyncio.wait_for(first.recv(), 30))["event_type"] != "cancelled":
+                        pass
+    finally:
+        go_on.set()
+        last_go_on.set()

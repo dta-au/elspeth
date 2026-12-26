@@ -141,6 +141,7 @@ from elspeth.web.credential_guard import CredentialMaterialRefused
 from elspeth.web.dependencies import create_catalog_service
 from elspeth.web.deployment_contract import resolve_deployment_state_mode
 from elspeth.web.deployment_profiles import deployment_startup_profile, read_platform_identity, resolve_instance_id
+from elspeth.web.execution.audit_waits import AuditWaits
 from elspeth.web.execution.progress import ProgressBroadcaster
 from elspeth.web.execution.recovery import RunRecoveryCoordinator, is_retryable_recovery_failure
 from elspeth.web.execution.recovery_requests import EarlyRecoveryPasses
@@ -2313,6 +2314,9 @@ def _create_app(
     # never from the main one; in-memory SQLite shares the main engine.
     lease_upkeep_bind = session_engine if lease_upkeep_engine is None else lease_upkeep_engine
     app.state.lease_upkeep_engine = lease_upkeep_engine
+    audit_waits = AuditWaits(settings.get_landscape_url())
+    weakref.finalize(app, audit_waits.close)
+    app.state.audit_waits = audit_waits
 
     # Build the sessions-telemetry container ONCE per process and share it
     # across every consumer (SessionServiceImpl, ExecutionServiceImpl, and

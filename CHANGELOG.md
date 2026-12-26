@@ -1187,6 +1187,11 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
   came and exits with code 3. A cancelled web run is recorded as cancelled by
   the next recovery pass. What a stopped start had reserved does not affect
   the next one; the first purge after 10 minutes removes it.
+- The page of a run says when the run waits for the audit database because
+  another program or run is using it, and since when. While a cancel is
+  pending, it says that the cancel takes effect when the database is free. The
+  notice appears after five seconds and goes away by itself. On PostgreSQL the
+  command line now gives its warning also for a wait inside the server.
 - A page that shows a run no longer holds a stop of the web server. With a
   SQLite sessions database the server waited for the run's next event, also
   when the page had been closed, and so for as long as a row was in work.

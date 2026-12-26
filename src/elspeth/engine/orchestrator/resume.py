@@ -1333,7 +1333,10 @@ class ResumeCoordinator:
                     duration_seconds=0.0,
                 )
 
-            with shutdown_ctx as (active_event, active_cause), lock_waits.stopped_by(active_event, ends_waits=stop_ends_waits):
+            with (
+                shutdown_ctx as (active_event, active_cause),
+                lock_waits.stopped_by(active_event, ends_waits=stop_ends_waits, tells=shutdown_event is None),
+            ):
                 check_combined_coordination_latch()
                 # F1: bundle the journal-restore inputs (checkpoint scalars +
                 # batch remap) for the processor's construction-time restore

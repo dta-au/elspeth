@@ -378,6 +378,10 @@ _PINNED: dict[SiteKey, tuple[Access, str]] = {
         "the acceptance controller refuses non-PostgreSQL URLs before create_engine",
     ),
     ("web/doctor.py", "_build_engine", "create_engine", 1): _BARE_FULL,
+    ("web/execution/audit_waits.py", "AuditWaits.__init__", "create_engine", 1): (
+        "NOT-SQLITE",
+        "Only a PostgreSQL URL creates an engine. For SQLite the waits of this process are known without a connection.",
+    ),
     ("web/external_state_startup.py", "validate_only_schema_or_raise", "create_engine", 1): (
         "NOT-SQLITE",
         "_create_app enforces the external PostgreSQL contract before constructing these engines",
