@@ -853,6 +853,7 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
 
 ### Fixed
 
+- A forked session asks for its own reviews of prompts read from files and the terms in those prompts.
 - In a session where you chose "stop asking", a Composer message goes on from
   the reviews the server decides during that message. The message ends with its
   reply, and a proposal it makes can be accepted. A change from another tab is

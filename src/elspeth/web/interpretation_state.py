@@ -23,6 +23,7 @@ from pydantic import JsonValue
 
 from elspeth.contracts.blobs_inline import is_widened_blob_ref
 from elspeth.contracts.composer_interpretation import InterpretationKind
+from elspeth.contracts.composer_state import CompositionJsonObject
 from elspeth.contracts.enums import CreationModality
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.freeze import deep_thaw, freeze_fields
@@ -3685,6 +3686,22 @@ def _pending_authoring_shell(requirement: InterpretationRequirement) -> Interpre
     if "display_title" in requirement:
         shell["display_title"] = requirement["display_title"]
     return shell
+
+
+def reopen_prompt_terms(options: CompositionJsonObject) -> tuple[list[InterpretationRequirement], str | None]:
+    """Return the fork's review rows and the rendered text for a structured prompt."""
+    rows = _requirements_by_id(options)
+    parts = _prompt_parts(options)
+    if parts is not None and "prompt_template" in options and _is_inline_prompt_blob(options["prompt_template"]):
+        raise AuditIntegrityError("A file template cannot also have prompt parts")
+    slots = {part["requirement_id"] for part in parts or () if part["kind"] == "interpretation_ref"}
+    for key, row in rows.items():
+        if row["kind"] == InterpretationKind.VAGUE_TERM.value and row["status"] == "resolved":
+            if key not in slots:
+                raise AuditIntegrityError("A resolved prompt term requires a matching slot")
+            rows[key] = _pending_authoring_shell(row)
+    rendered = _render_prompt_parts(parts, rows, unresolved_text=PENDING_INTERPRETATION_AUTHORING_TEXT) if parts is not None else None
+    return list(rows.values()), rendered
 
 
 def serialize_authoring_review_options(options: Mapping[str, Any]) -> dict[str, Any]:
