@@ -3,7 +3,8 @@
 ``bad`` takes the rejected rows and declares ``id: int``. The one with a text
 as ``id`` and the one without ``id`` go the way that ``on_write_failure`` of
 ``bad`` names: to ``fallback``, or they are discarded. The third fits and is
-written. An accepted row that does not fit still ends the run.
+written. An accepted row that does not fit goes the same way
+(``test_a_row_that_does_not_fit_its_output.py``).
 """
 
 from __future__ import annotations
@@ -308,23 +309,24 @@ def test_an_output_that_must_keep_every_row_ends_the_run_and_drops_none(tmp_path
     assert "sink_discarded" not in _errors_by_end(root)
 
 
-@pytest.mark.parametrize("fallback", [True, False], ids=["fallback", "discard"])
-def test_an_accepted_row_that_does_not_fit_still_ends_the_run(tmp_path: Path, fallback: bool) -> None:
-    """Its source promised these types, or the settings are wrong: no fault of one row."""
+def test_a_later_output_that_ends_the_run_is_named_after_an_earlier_one_discarded_a_row(tmp_path: Path) -> None:
+    """``bad`` discards the rejected row, then ``out`` refuses a row it must keep: the report names that and counts both rows."""
     root = tmp_path / "run"
-    settings = _settings(root, "csv", fallback={"mode": "observed"} if fallback else None)
-    # The first row decides the types that an observed source accepts.
-    (root / "in.jsonl").write_text(json.dumps(_WRONG_TYPE) + "\n", encoding="utf-8")
+    settings = _settings(root, "csv", fallback=None)
+    (root / "in.jsonl").write_text('{"name": "no id"}\n{"id": null, "name": "accepted"}\n', encoding="utf-8")
     config = yaml.safe_load(settings.read_text(encoding="utf-8"))
-    config["sources"]["rows"]["on_success"] = "bad"
-    config["sources"]["rows"]["options"] |= {"schema": {"mode": "observed"}, "on_validation_failure": "out"}
+    config["sources"]["rows"]["options"]["schema"] = {"mode": "observed", "guaranteed_fields": ["id"]}
+    config["sinks"]["out"]["options"] |= {"require_all_rows": True, "schema": _TYPED}
+    # The outputs are written in the order of the settings.
+    config["sinks"] = {name: config["sinks"][name] for name in ("bad", "out")}
     settings.write_text(yaml.safe_dump(config, sort_keys=False), encoding="utf-8")
 
-    result = runner.invoke(app, ["run", "--settings", str(settings), "--execute"])
+    result = runner.invoke(app, ["run", "--settings", str(settings), "--execute", "--format", "json"])
 
-    assert _status(root) == "failed", result.output
-    assert "upstream transform/source schema bug" in result.output
-    assert _fallback_rows(root) == []
+    assert (result.exit_code, _status(root)) == (4, "failed"), result.output
+    assert "require_all_rows=true" in result.output
+    completed = [json.loads(line) for line in result.output.splitlines() if line.startswith("{") and "run_completed" in line]
+    assert [(event["total_rows"], event["failed"], event["quarantined"]) for event in completed] == [(2, 1, 1)]
 
 
 def test_a_field_in_header_spelling_is_a_wrong_setting_and_no_misfit(tmp_path: Path) -> None:

@@ -323,7 +323,7 @@ def test_composition_state_from_runtime_yaml_rejects_duplicate_mapping_keys(dupl
             "transforms[0].trigger",
         ),
         (
-            "gates:\n- name: gate_one\n  input: primary\n  condition: 'True'\n  routes: {true: out}\n  routs: {true: lost}\n",
+            "gates:\n- name: gate_one\n  input: primary\n  condition: 'True'\n  on_error: discard\n  routes: {true: out}\n  routs: {true: lost}\n",
             "gates[0].routs",
         ),
         (
@@ -803,7 +803,7 @@ sinks:
     assert state.nodes[0].on_success is None
 
 
-def test_composition_state_from_runtime_yaml_preserves_optional_gate_error_route() -> None:
+def test_composition_state_from_runtime_yaml_preserves_named_gate_error_route() -> None:
     state = composition_state_from_runtime_yaml(
         """
 sources:
@@ -838,9 +838,10 @@ sinks:
     assert state.nodes[0].on_error == "gate_errors"
 
 
-def test_composition_state_from_runtime_yaml_defaults_omitted_gate_error_route_to_none() -> None:
-    state = composition_state_from_runtime_yaml(
-        """
+def test_composition_state_from_runtime_yaml_rejects_missing_gate_error_route() -> None:
+    with pytest.raises(RuntimeYamlImportError, match="on_error") as caught:
+        composition_state_from_runtime_yaml(
+            """
 sources:
   source:
     plugin: csv
@@ -863,9 +864,9 @@ sinks:
     plugin: csv
     on_write_failure: discard
 """
-    )
+        )
 
-    assert state.nodes[0].on_error is None
+    assert "sink name" in str(caught.value) and "'discard'" in str(caught.value)
 
 
 def test_composition_state_from_runtime_yaml_rejects_missing_transform_error_route() -> None:
@@ -1050,6 +1051,7 @@ gates:
   - name: split
     input: main
     condition: text != ''
+    on_error: discard
     routes:
       true: accepted
       false: rejected
@@ -1140,7 +1142,7 @@ def test_composition_state_from_runtime_yaml_reimports_generate_public_yaml_outp
                 plugin=None,
                 input="main",
                 on_success=None,
-                on_error=None,
+                on_error="discard",
                 options={},
                 condition="text != ''",
                 routes={"true": "accepted", "false": "rejected"},
@@ -1415,7 +1417,7 @@ _SECTION_PROBE_YAML: dict[str, str] = {
     "concurrency": "concurrency:\n  max_workers: 2\n",
     "default_llm_profile": "default_llm_profile: fast\n",
     "depends_on": "depends_on:\n- name: dep\n  path: other.yaml\n",
-    "gates": "gates:\n- name: g\n  input: out\n  condition: \"True\"\n  routes:\n    'true': out\n",
+    "gates": "gates:\n- name: g\n  input: out\n  condition: \"True\"\n  on_error: discard\n  routes:\n    'true': out\n",
     "landscape": "landscape:\n  url: sqlite:///runs/audit.db\n",
     "llm_profiles": "llm_profiles:\n  fast:\n    provider: openrouter\n    model: test\n",
     "max_bound_region_depth": "max_bound_region_depth: 3\n",

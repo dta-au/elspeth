@@ -1573,7 +1573,7 @@ class TestComposerRuntimeAgreement:
                 plugin=None,
                 input="gate_in",
                 on_success=None,
-                on_error=None,
+                on_error="discard",
                 options={},
                 condition="True",
                 routes={"true": "fork"},
@@ -1641,6 +1641,7 @@ class TestComposerRuntimeAgreement:
                     name="fork_gate",
                     input="gate_in",
                     condition="True",
+                    on_error="discard",
                     routes={"true": "fork", "false": "fork"},
                     fork_to=["main"],
                 )
@@ -1690,7 +1691,7 @@ class TestComposerRuntimeAgreement:
                 plugin=None,
                 input="gate_in",
                 on_success=None,
-                on_error=None,
+                on_error="discard",
                 options={},
                 condition="True",
                 routes={"true": "fork", "false": "fork"},
@@ -1813,6 +1814,7 @@ class TestComposerRuntimeAgreement:
                     name="fork_gate",
                     input="gate_in",
                     condition="True",
+                    on_error="discard",
                     routes={"true": "fork", "false": "fork"},
                     fork_to=["path_a", "path_b"],
                 )
@@ -1869,7 +1871,7 @@ class TestComposerRuntimeAgreement:
                 plugin=None,
                 input="gate_in",
                 on_success=None,
-                on_error=None,
+                on_error="discard",
                 options={},
                 condition="True",
                 routes={"true": "fork", "false": "fork"},
@@ -2025,6 +2027,7 @@ class TestComposerRuntimeAgreement:
                     name="fork_gate",
                     input="gate_in",
                     condition="True",
+                    on_error="discard",
                     routes={"true": "fork", "false": "fork"},
                     fork_to=["path_a", "path_b"],
                 )
@@ -2914,7 +2917,7 @@ class TestComposerRuntimeRouteTargetAgreement:
                     plugin=None,
                     input="g1",
                     on_success=None,
-                    on_error=None,
+                    on_error="discard",
                     options={},
                     condition="row['value'] != ''",
                     routes={"true": "main", "false": "missing_route_sink"},
@@ -2962,6 +2965,7 @@ class TestComposerRuntimeRouteTargetAgreement:
                     name="g1",
                     input="g1",
                     condition="row['value'] != ''",
+                    on_error="discard",
                     routes={"true": "main", "false": "missing_route_sink"},
                 ),
             ],
@@ -3512,6 +3516,7 @@ class TestComposerRuntimeRunStatusAgreement:
             name="tier_gate",
             input="source_out",
             condition="row['tier'] == 'high'",
+            on_error="discard",
             routes={"true": "high_priority", "false": "low_priority"},
         )
         high_sink = CollectSink(name="high_priority")
@@ -5097,7 +5102,7 @@ class TestComposerRuntimeGateRouteParityAgreement:
                 plugin=None,
                 input="g1",
                 on_success=None,
-                on_error=None,
+                on_error="discard",
                 options={},
                 condition=condition,
                 routes=routes,
@@ -5131,6 +5136,7 @@ class TestComposerRuntimeGateRouteParityAgreement:
                 name="g1",
                 input="g1",
                 condition='row["x"] > 0',
+                on_error="discard",
                 routes={"high": "main", "low": "main"},
             )
 
@@ -5147,6 +5153,7 @@ class TestComposerRuntimeGateRouteParityAgreement:
                 name="g1",
                 input="g1",
                 condition='row["x"] + 1',
+                on_error="discard",
                 routes={"a": "main"},
             )
 
@@ -5165,6 +5172,7 @@ class TestComposerRuntimeGateRouteParityAgreement:
             name="g1",
             input="g1",
             condition='"high" if row["x"] > 0 else "low"',
+            on_error="discard",
             routes={"high": "main", "low": "main"},
         )
 
@@ -5182,6 +5190,7 @@ class TestComposerRuntimeGateRouteParityAgreement:
             name="g1",
             input="g1",
             condition='row["x"] > 0',
+            on_error="discard",
             routes={"true": "main", "false": "main"},
         )
 
@@ -5335,6 +5344,7 @@ class TestComposerRuntimeQueueAgreement:
                     "name": "fork_rows",
                     "input": "fork_input",
                     "condition": "True",
+                    "on_error": "discard",
                     "routes": {"true": "fork", "false": "discard"},
                     "fork_to": fork_to,
                 }
@@ -5497,6 +5507,7 @@ gates:
   - name: fork_rows
     input: fork_input
     condition: "True"
+    on_error: discard
     routes: {'true': fork, 'false': discard}
     fork_to: [queued_path, other_path]
 coalesce:
@@ -5731,6 +5742,7 @@ class TestComposerRuntimeRowUnionAgreement:
                 "name": "nested_fork",
                 "input": "control_staged",
                 "condition": "True",
+                "on_error": "discard",
                 "routes": {"true": "fork", "false": "control_scored"},
                 "fork_to": ["inner_left", "inner_right"],
             }
@@ -5855,7 +5867,7 @@ class TestComposerRuntimeCoalesceUnionTypeAgreement:
                 plugin=None,
                 input="gate_in",
                 on_success=None,
-                on_error=None,
+                on_error="discard",
                 options={},
                 condition="True",
                 routes={"true": "fork", "false": "fork"},
@@ -5979,6 +5991,7 @@ class TestComposerRuntimeCoalesceUnionTypeAgreement:
                     name="fork_gate",
                     input="gate_in",
                     condition="True",
+                    on_error="discard",
                     routes={"true": "fork", "false": "fork"},
                     fork_to=["branch_label", "branch_price"],
                 )
@@ -6250,7 +6263,7 @@ class TestComposerRuntimeCoalescePolicyDefaultAgreement:
                 plugin=None,
                 input="gate_in",
                 on_success=None,
-                on_error=None,
+                on_error="discard",
                 options={},
                 condition="True",
                 routes={"true": "fork", "false": "fork"},
@@ -6640,7 +6653,7 @@ class TestComposerRuntimeCoalesceGuaranteedExtrasAgreement:
                 plugin=None,
                 input="gate_in",
                 on_success=None,
-                on_error=None,
+                on_error="discard",
                 options={},
                 condition="True",
                 routes={"true": "fork", "false": "fork"},
@@ -6753,6 +6766,7 @@ class TestComposerRuntimeCoalesceGuaranteedExtrasAgreement:
                     name="fork_gate",
                     input="gate_in",
                     condition="True",
+                    on_error="discard",
                     routes={"true": "fork", "false": "fork"},
                     fork_to=["branch_a", "branch_b"],
                 )
@@ -7078,6 +7092,7 @@ class TestComposerRuntimeAbstainingCoalesceBranchAgreement:
                     "name": "fork_gate",
                     "input": "gate_in",
                     "condition": "True",
+                    "on_error": "discard",
                     "routes": {"true": "fork", "false": "fork"},
                     "fork_to": ["branch_a", "branch_b"],
                 }
@@ -7240,7 +7255,7 @@ class TestComposerRuntimeCensusAgreement:
             plugin=None,
             input=input_name,
             on_success=None,
-            on_error=None,
+            on_error="discard",
             options={},
             condition="True",
             routes={"true": "fork", "false": "discard"},
@@ -7488,7 +7503,7 @@ class TestComposerRuntimeCensusAgreement:
             plugin=None,
             input="g_in",
             on_success=None,
-            on_error=None,
+            on_error="discard",
             options={},
             condition="row['value'] == 'x'",
             routes={"true": "main", "false": "discard"},
@@ -9571,6 +9586,7 @@ class TestComposerRuntimeCertainUnionTypeConflictAgreement:
                     "name": "fork_gate",
                     "input": "raw",
                     "condition": "True",
+                    "on_error": "discard",
                     "routes": {"true": "fork", "false": "out"},
                     "fork_to": ["path_a", "path_b"],
                 }

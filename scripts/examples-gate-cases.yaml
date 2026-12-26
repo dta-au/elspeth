@@ -530,7 +530,7 @@ cases:
     configs: [examples/boolean_routing/settings.yaml]
     expectation_source: "AGENTS.md L33: 10 rows"
     audit:
-      - {db: examples/boolean_routing/runs/audit.db, runs: 1, status: [completed], source_rows: 10}
+      - {db: examples/boolean_routing/runs/audit.db, runs: 1, status: [completed], source_rows: 10, sinks: {gate_errors: 0}}
 
   - id: checkpoint_resume
     example: checkpoint_resume
@@ -566,7 +566,7 @@ cases:
     configs: [examples/deep_routing/settings.yaml]
     expectation_source: "AGENTS.md L37, L71: 20 rows, PARTIAL/exit 1, 2 blocked rows quarantined"
     audit:
-      - {db: examples/deep_routing/runs/audit.db, runs: 1, status: [completed_with_failures], source_rows: 20, sinks: {quarantine: 2}}
+      - {db: examples/deep_routing/runs/audit.db, runs: 1, status: [completed_with_failures], source_rows: 20, sinks: {quarantine: 2, gate_errors: 0}}
 
   - id: error_routing
     example: error_routing
@@ -584,7 +584,7 @@ cases:
     configs: [examples/explicit_routing/settings.yaml]
     expectation_source: "AGENTS.md L39: 10 rows"
     audit:
-      - {db: examples/explicit_routing/runs/audit.db, runs: 1, status: [completed], source_rows: 10}
+      - {db: examples/explicit_routing/runs/audit.db, runs: 1, status: [completed], source_rows: 10, sinks: {gate_errors: 0}}
 
   - id: fork_coalesce
     example: fork_coalesce
@@ -917,7 +917,7 @@ cases:
     configs: [examples/threshold_gate/settings.yaml]
     expectation_source: "AGENTS.md L56: 8 rows"
     audit:
-      - {db: examples/threshold_gate/runs/audit.db, runs: 1, status: [completed], source_rows: 8}
+      - {db: examples/threshold_gate/runs/audit.db, runs: 1, status: [completed], source_rows: 8, sinks: {gate_errors: 0}}
 
   - id: threshold_gate_container
     example: threshold_gate_container

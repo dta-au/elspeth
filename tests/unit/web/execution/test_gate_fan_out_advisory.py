@@ -56,7 +56,7 @@ def _gate(
         plugin=None,
         input=input_field,
         on_success=None,
-        on_error=None,
+        on_error="discard",
         options={},
         condition=condition,
         routes={"true": "fork", "false": "fork"} if routes is None else routes,

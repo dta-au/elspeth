@@ -72,6 +72,7 @@ from elspeth.contracts.sink_effects import (
     SinkEffectRoutingContext,
     SinkEffectRuntimeBinding,
 )
+from elspeth.contracts.types import NodeID
 from elspeth.core.canonical import canonical_json as pipeline_canonical_json
 from elspeth.core.canonical import normalize_for_canonical
 from elspeth.core.clock import Clock
@@ -85,6 +86,7 @@ from elspeth.core.operations import _render_exception
 from elspeth.engine._error_hash import compute_error_hash
 from elspeth.engine.clock import DEFAULT_CLOCK
 from elspeth.engine.executors.declaration_dispatch import run_boundary_checks
+from elspeth.engine.executors.declared_input_miss import classify_declared_input_miss, declared_input_proof_entry
 from elspeth.engine.executors.refused_rows_effect import RefusedRowsEffect
 from elspeth.engine.executors.replay_sink_effect import VirtualReplaySinkEffect, durable_diversion_attributions
 from elspeth.engine.executors.sink_effects import (
@@ -220,17 +222,35 @@ class _MemberDiversion:
         )
 
 
-class _UnpromisedRow(NamedTuple):
-    """A row on its way to an output without the promise of a schema: its source or another output refused it."""
+class _OutputRow(NamedTuple):
+    """A row as an output gets it."""
 
     token: TokenInfo
     row: dict[str, object]
 
 
+_BoundaryViolation = DeclarationContractViolation | AggregateDeclarationContractViolation | PluginContractViolation
+
+
+@dataclass(frozen=True, slots=True)
+class _RowCheck:
+    """What one check of a write's rows against the output's declarations found.
+
+    ``refused`` holds the rows that do not fit, each with its reason. A finding
+    that is no fault of a row is in ``ends_run``; then no row is refused.
+    """
+
+    refused: Mapping[str, _MemberDiversion]
+    ends_run: _BoundaryViolation | None = None
+
+    def __post_init__(self) -> None:
+        freeze_fields(self, "refused")
+
+
 class _FallbackRow(NamedTuple):
     """A row its output refused, as it goes to the fallback, with its state at that output."""
 
-    enriched: _UnpromisedRow
+    enriched: _OutputRow
     caller_index: int
     primary_state: NodeState
 
@@ -312,6 +332,7 @@ class SinkExecutor:
         check_coordination_latch: Callable[[], None] | None = None,
         make_shutdown_error: Callable[[], BaseException] | None = None,
         sink_effect_bindings: Mapping[str, SinkEffectRuntimeBinding] | None = None,
+        declared_input_proof: Mapping[NodeID, frozenset[str]] = MappingProxyType({}),
     ) -> None:
         """Initialize executor.
 
@@ -322,6 +343,10 @@ class SinkExecutor:
             run_id: Run identifier for artifact registration
             coordination_token: The run's current leader token (ADR-048).
                 Every durable sink effect requires this token and its owning factory.
+            declared_input_proof: The build's declared-input proof
+                (``ExecutionGraph.get_declared_input_proof``): node_id -> the
+                required fields that every row on a live edge provably carries.
+                A sink that requires a field must have an entry.
         """
         self._execution = execution
         self._data_flow = data_flow
@@ -341,6 +366,7 @@ class SinkExecutor:
         self._check_coordination_latch = check_coordination_latch
         self._make_shutdown_error = make_shutdown_error
         self._sink_effect_bindings = MappingProxyType(dict(sink_effect_bindings or {}))
+        self._declared_input_proof = declared_input_proof
 
     def _http_factory_for_sink(self, sink_name: str, sink: SinkProtocol, ctx: PluginContext) -> SinkEffectHTTPPostFactory | None:
         binding = self._sink_effect_bindings.get(sink_name)
@@ -431,37 +457,22 @@ class SinkExecutor:
             )
 
     @staticmethod
-    def _validate_sink_input(
+    def _require_fields_at_commit(
         sink: SinkProtocol,
         rows: list[dict[str, object]],
         *,
-        skip_schema: bool = False,
         contracts: list[SchemaContract] | None = None,
     ) -> None:
-        """Validate rows against a sink's input schema and required fields.
+        """Refuse the run when a required field that the check saw is gone at the write.
 
         Args:
-            sink: Sink to validate against.
-            rows: Row dicts to validate.
-            skip_schema: If True, skip input_schema.model_validate() and only
-                check required fields. Used for failsink validation where the
-                executor injects enrichment fields (__diversion_*) that are
-                outside the failsink's declared schema.
+            sink: Sink the rows are about to be written to.
+            rows: The rows that ``_check_rows`` found to fit.
             contracts: Optional per-row SchemaContracts for context-aware error
                 messages. When provided, a missing-field error annotates any
                 field that is optional in the row's contract, pointing at
                 coalesce merge as the likely root cause.
         """
-        if not skip_schema:
-            for row in rows:
-                try:
-                    sink.input_schema.model_validate(row)
-                except ValidationError as e:
-                    raise PluginContractViolation(
-                        f"Sink '{sink.name}' input validation failed: {safe_validation_error_text(e, sink.input_schema)}. "
-                        "This indicates an upstream transform/source schema bug."
-                    ) from e
-
         if sink.declared_required_fields:
             # TWO-LAYER SINK INVARIANT ARCHITECTURE (ADR-010 §H2 landing scope F3).
             #
@@ -492,7 +503,7 @@ class SinkExecutor:
             # would be a refactor bug — assert it loudly rather than silently masking.
             if contracts is not None and len(contracts) != len(rows):
                 raise OrchestrationInvariantError(
-                    f"Sink '{sink.name}' _validate_sink_input received {len(rows)} rows "
+                    f"Sink '{sink.name}' _require_fields_at_commit received {len(rows)} rows "
                     f"but {len(contracts)} contracts. These must be paired 1:1."
                 )
             for row_index, row in enumerate(rows):
@@ -627,12 +638,11 @@ class SinkExecutor:
         phase: str,
         violation: (DeclarationContractViolation | AggregateDeclarationContractViolation | PluginContractViolation),
     ) -> None:
-        """Record FAILED token_outcomes for sink boundary failures before write.
+        """Record FAILED token_outcomes for a finding before the write that ends the run.
 
-        ``PluginContractViolation`` covers both ``SinkTransactionalInvariantError``
-        (its subclass) and the bare violation raised by sink input-schema
-        validation (elspeth-82d4c5146c): the run still crashes. Callers pass
-        only the fresh open members this attempt terminalizes.
+        Such a finding is no fault of a row (``_check_rows``), so it holds for
+        every row of the write. Callers pass only the fresh open members this
+        attempt terminalizes.
         """
         base_context = dict(violation.to_audit_dict())
         failing_token_id = base_context["token_id"] if "token_id" in base_context else None
@@ -665,61 +675,118 @@ class SinkExecutor:
                     f"Original violation: {violation!s}"
                 ) from record_failure
 
-    def _run_sink_boundary_checks(
+    def _proven_fields(self, sink: SinkProtocol, *, sink_node_id: str) -> frozenset[str]:
+        """The required fields that the build proved present on every row that reaches this output on a live edge."""
+        if not sink.declared_required_fields:
+            return frozenset()
+        return declared_input_proof_entry(
+            self._declared_input_proof,
+            node_id=NodeID(sink_node_id),
+            declared=sink.declared_required_fields,
+            component=f"Sink '{sink.name}'",
+        )
+
+    def _check_rows(
+        self,
+        sink: SinkProtocol,
+        *,
+        sink_name: str,
+        sink_node_id: str,
+        rows: Sequence[_OutputRow],
+        promised: frozenset[str] | None,
+        check_schema: bool = True,
+    ) -> _RowCheck:
+        """Check each row once against what the output declares: required fields (ADR-017), then the input schema.
+
+        A row that does not fit is refused alone and goes the output's
+        ``on_write_failure`` way. A value of a wrong type is a data error and
+        costs its row, whoever promised the type.
+
+        Three findings are no fault of a row and end the run:
+
+        - a required field that the build proved present is missing: a source or
+          a transform promised it, so our code lost it. This is the rule of the
+          transform and batch seams (``classify_declared_input_miss``);
+        - a name this sink declares (schema field, required field, or a column
+          option such as a custom ``headers`` key) is the header spelling of a
+          field the row carries (operator ruling 2026-09-25). It would never
+          meet that field, and refusing every row would hide a wrong setting.
+          The build refused every case a participating, closed upstream proves;
+        - any other boundary contract is violated.
+
+        The check depends on the row and the settings only and records nothing,
+        so a resume repeats it with the same result.
+
+        Args:
+            sink_name: The output's name in the settings. A reason names it, since
+                two outputs can use one plugin.
+            promised: The fields the build proved present. None for rows that
+                come without a promise: their source, a step or another output
+                refused them.
+            check_schema: False for a failure output, which exists to take rows
+                that did not fit and gets fields its schema does not name.
+        """
+        refused: dict[str, _MemberDiversion] = {}
+        # Resolved through each token's own contract — the one a lookup of the
+        # row would use — on the failsink path too, whose enriched rows carry
+        # no contract of their own but keep every field of the token's.
+        declared = DeclaredSpellings.of(reads=sink.declared_read_fields, creates=())
+        has_contracts = any(contract.applies_to(sink) for contract in registered_declaration_contracts_for_site(DispatchSite.BOUNDARY))
+        outputs = BoundaryOutputs()
+        for token, row in rows:
+            contract = token.row_data.contract
+            if not declared.is_empty:
+                spellings = declared.in_row(row_keys=frozenset(row), forwarded_keys=(), contract=contract)
+                if spellings:
+                    return _RowCheck({}, HeaderSpelledDeclarationViolation(component=f"Sink '{sink.name}'", spellings=spellings))
+            if has_contracts:
+                try:
+                    run_boundary_checks(
+                        inputs=BoundaryInputs(
+                            plugin=sink,
+                            node_id=sink_node_id,
+                            run_id=self._run_id,
+                            row_id=token.row_id,
+                            token_id=token.token_id,
+                            static_contract=sink.declared_required_fields,
+                            row_data=row,
+                            row_contract=None if promised is None else contract,
+                        ),
+                        outputs=outputs,
+                    )
+                except SinkRequiredFieldsViolation as violation:
+                    missing = sink.declared_required_fields - row.keys()
+                    if (
+                        classify_declared_input_miss(missing=missing, proven=promised or frozenset(), payload_keys=frozenset(row))
+                        != "absent"
+                    ):
+                        return _RowCheck({}, violation)
+                    refused[token.token_id] = _MemberDiversion.before_the_sink(
+                        f"Output '{sink_name}' does not take this row: it lacks the required field(s) {', '.join(sorted(missing))}",
+                        missing_fields=violation,
+                    )
+                    continue
+                except (DeclarationContractViolation, AggregateDeclarationContractViolation) as violation:
+                    return _RowCheck({}, violation)
+            if check_schema:
+                try:
+                    sink.input_schema.model_validate(row)
+                except ValidationError as exc:
+                    refused[token.token_id] = _MemberDiversion.before_the_sink(
+                        f"Output '{sink_name}' does not take this row: {safe_validation_error_text(exc, sink.input_schema)}"
+                    )
+        return _RowCheck(refused)
+
+    def _bind_original_headers(
         self,
         *,
         sink: SinkProtocol,
         rows: list[dict[str, object]],
         tokens: list[TokenInfo],
-        run_id: str,
         node_id: str,
-        row_contracts: Sequence[SchemaContract | None] | None,
         run_mode: RunMode,
     ) -> None:
-        """Run Layer 1 boundary contracts once per row before sink validation.
-
-        The field-name spelling rule's runtime residual runs first (operator
-        ruling 2026-09-25): a name this sink declares — schema field, required
-        field, or a column option such as a custom ``headers`` key — that is the
-        header spelling of a field the row carries would never meet it:
-        silently inert when optional, a Tier-1 "missing required field" when
-        required, a crash at write for a custom header key. It is the root cause
-        of what the contracts below would report about the same name, so it
-        speaks first. The build refused every case a participating, closed
-        upstream proves; this settles the rest on the row. It also covers
-        failsink rows: the diversion enrichment adds ``__diversion_*`` keys, which
-        no declaration spells. The sink seam routes no contract violation, so
-        callers terminalize this attempt's fresh members; effect-bound members
-        are left to their effect's recovery.
-        """
-        declared_spellings = DeclaredSpellings.of(reads=sink.declared_read_fields, creates=())
-        # Resolved through each token's own contract — the one a lookup of the
-        # row would use — on the failsink path too, whose enriched rows carry
-        # no contract of their own but keep every field of the token's.
-        if len(tokens) != len(rows) or (row_contracts is not None and len(row_contracts) != len(rows)):
-            raise OrchestrationInvariantError("sink boundary rows, tokens and supplied contracts must align")
-        if not declared_spellings.is_empty:
-            for token, row in zip(tokens, rows, strict=True):
-                spellings = declared_spellings.in_row(row_keys=frozenset(row), forwarded_keys=(), contract=token.row_data.contract)
-                if spellings:
-                    raise HeaderSpelledDeclarationViolation(component=f"Sink '{sink.name}'", spellings=spellings)
-        if any(contract.applies_to(sink) for contract in registered_declaration_contracts_for_site(DispatchSite.BOUNDARY)):
-            outputs = BoundaryOutputs()
-            for row_index, (token, row) in enumerate(zip(tokens, rows, strict=True)):
-                row_contract = None if row_contracts is None else row_contracts[row_index]
-                run_boundary_checks(
-                    inputs=BoundaryInputs(
-                        plugin=sink,
-                        node_id=node_id,
-                        run_id=run_id,
-                        row_id=token.row_id,
-                        token_id=token.token_id,
-                        static_contract=sink.declared_required_fields,
-                        row_data=row,
-                        row_contract=row_contract,
-                    ),
-                    outputs=outputs,
-                )
+        """Give a sink that writes original headers the names of the fields in these rows."""
         # Batch joins can normalize disagreeing spellings. Bind each member's
         # own contract, including only the diverted members for a failsink.
         if run_mode is RunMode.LIVE and sink.needs_resume_field_resolution:
@@ -949,13 +1016,15 @@ class SinkExecutor:
         join_group_id_by_token: Mapping[str, str | None],
         error_hash_by_token: Mapping[str, str | None],
         refusals: Mapping[str, _MemberDiversion] | None,
+        ends_run: _BoundaryViolation | None,
         ctx: PluginContext,
     ) -> _EffectPrimaryWrite:
         """Publish one primary batch through the durable effect coordinator.
 
-        ``refusals`` is set for source-rejected rows that this output refuses
-        by what it declares, one reason per row. They are recorded as diverted
-        and the output never sees them.
+        ``refusals`` is set for rows that this output refuses by what it
+        declares, one reason per row. They are recorded as diverted and the
+        output never sees them. ``ends_run`` is the finding of the same check
+        that is no fault of a row: it is recorded for every row and raised.
 
         ``pending_outcome`` supplies the batch's common outcome and path.
         Each member's error reference comes from ``error_hash_by_token``, so
@@ -976,17 +1045,11 @@ class SinkExecutor:
 
         row_contracts = [token.row_data.contract for token in tokens]
         try:
+            if ends_run is not None:
+                raise ends_run
             if refusals is None:
-                self._run_sink_boundary_checks(
-                    sink=sink,
-                    rows=rows,
-                    tokens=tokens,
-                    run_id=self._run_id,
-                    node_id=sink_node_id,
-                    row_contracts=row_contracts,
-                    run_mode=ctx.run_mode,
-                )
-                self._validate_sink_input(sink, rows, contracts=row_contracts)
+                self._bind_original_headers(sink=sink, rows=rows, tokens=tokens, node_id=sink_node_id, run_mode=ctx.run_mode)
+                self._require_fields_at_commit(sink, rows, contracts=row_contracts)
         except (DeclarationContractViolation, AggregateDeclarationContractViolation, PluginContractViolation) as violation:
             failing = [
                 (token, state) for token, state in all_states if type(state) is NodeStateOpen and token.token_id not in durable_member_ids
@@ -1411,10 +1474,13 @@ class SinkExecutor:
                 raise AuditIntegrityError(
                     f"Sink effect lineage audit integrity violation: member {token.token_id!r} has non-canonical sink-boundary input"
                 ) from exc
-            fallback_rows.append(_FallbackRow(_UnpromisedRow(token, row), index, primary_state))
+            fallback_rows.append(_FallbackRow(_OutputRow(token, row), index, primary_state))
 
         enriched = [entry.enriched for entry in fallback_rows]
-        refused = self._rows_without_required_fields(failsink, sink_node_id=failsink_node_id, rows=enriched)
+        check = self._check_rows(
+            failsink, sink_name=failsink_name, sink_node_id=failsink_node_id, rows=enriched, promised=None, check_schema=False
+        )
+        refused = dict(check.refused)
         self._let_refused_rows_go(failsink, rows=enriched, refused=refused)
         self._close_refusing_states(
             failsink_name=failsink_name,
@@ -1437,6 +1503,7 @@ class SinkExecutor:
                 failsink_effect_mode=failsink_effect_mode,
                 primary_effect_id_by_token=primary_effect_id_by_token,
                 fallback_rows=writable,
+                ends_run=check.ends_run,
                 diversion_error_hashes=diversion_error_hashes,
                 step_in_pipeline=step_in_pipeline,
                 ctx=ctx,
@@ -1518,71 +1585,8 @@ class SinkExecutor:
             else:
                 raise AuditIntegrityError("a refused row's primary anchor is not OPEN or FAILED")
 
-    def _rows_without_required_fields(
-        self, sink: SinkProtocol, *, sink_node_id: str, rows: Sequence[_UnpromisedRow]
-    ) -> dict[str, _MemberDiversion]:
-        """Name, per row, the fields the sink requires and the row lacks (ADR-017).
-
-        A row that its source or another output refused can lack a field because
-        of what made it be refused, so the violation reaches only that row.
-
-        A required field that the row carries under its normalized name is not
-        missing: the setting spells it as in the header. That is no fault of the
-        row, and the boundary checks refuse it for the run.
-        """
-        refused: dict[str, _MemberDiversion] = {}
-        if not sink.declared_required_fields:
-            return refused
-        declared = DeclaredSpellings.of(reads=sink.declared_read_fields, creates=())
-        for token, row in rows:
-            if declared.in_row(row_keys=frozenset(row), forwarded_keys=(), contract=token.row_data.contract):
-                continue
-            try:
-                run_boundary_checks(
-                    inputs=BoundaryInputs(
-                        plugin=sink,
-                        node_id=sink_node_id,
-                        run_id=self._run_id,
-                        row_id=token.row_id,
-                        token_id=token.token_id,
-                        static_contract=sink.declared_required_fields,
-                        row_data=row,
-                        row_contract=None,
-                    ),
-                    outputs=BoundaryOutputs(),
-                )
-            except SinkRequiredFieldsViolation as violation:
-                missing = ", ".join(sorted(sink.declared_required_fields - row.keys()))
-                refused[token.token_id] = _MemberDiversion.before_the_sink(
-                    f"Sink '{sink.name}' does not take this row: it lacks the required field(s) {missing}", missing_fields=violation
-                )
-        return refused
-
-    def _refused_rejected_rows(self, sink: SinkProtocol, *, sink_node_id: str, tokens: Sequence[TokenInfo]) -> dict[str, _MemberDiversion]:
-        """Name the source-rejected rows that do not fit what this output declares, each with its reason.
-
-        A row its source rejected has no promised fields or types, so a
-        mismatch is no fault of the source or of a transform. It reaches only
-        that row, which goes the output's ``on_write_failure`` way.
-        """
-        rejected = [_UnpromisedRow(token, token.row_data.to_dict()) for token in tokens]
-        refused = self._rows_without_required_fields(sink, sink_node_id=sink_node_id, rows=rejected)
-        declared = DeclaredSpellings.of(reads=sink.declared_read_fields, creates=())
-        for token, row in rejected:
-            if token.token_id in refused or declared.in_row(row_keys=frozenset(row), forwarded_keys=(), contract=token.row_data.contract):
-                # Refused already, or a setting that spells a field as in the header: the boundary checks refuse that for the run.
-                continue
-            try:
-                sink.input_schema.model_validate(row)
-            except ValidationError as exc:
-                refused[token.token_id] = _MemberDiversion.before_the_sink(
-                    f"Sink '{sink.name}' does not take this row: {safe_validation_error_text(exc, sink.input_schema)}"
-                )
-        self._let_refused_rows_go(sink, rows=rejected, refused=refused)
-        return refused
-
     @staticmethod
-    def _let_refused_rows_go(sink: SinkProtocol, *, rows: Sequence[_UnpromisedRow], refused: Mapping[str, _MemberDiversion]) -> None:
+    def _let_refused_rows_go(sink: SinkProtocol, *, rows: Sequence[_OutputRow], refused: Mapping[str, _MemberDiversion]) -> None:
         """Ask the output to give up rows it never saw; one that must keep every row raises, as for a row it refuses itself."""
         sink._reset_diversion_log()
         sink._log_diversions(
@@ -1594,22 +1598,22 @@ class SinkExecutor:
         )
         sink._reset_diversion_log()
 
-    def _discard_refused_rejected_rows(
+    def _discard_refused_rows(
         self,
         *,
         refusals: Mapping[str, _MemberDiversion],
         sink_node_id: str,
         step_in_pipeline: int,
-        tokens: Sequence[TokenInfo],
+        rows: Sequence[_OutputRow],
         on_token_written: Callable[[TokenInfo], None] | None,
     ) -> DiversionCounts:
-        """Discard source-rejected rows that this output refuses.
+        """Discard the rows that this output refuses by what it declares.
 
-        Why the source rejected a row stays on its state there; what the output
-        needs goes on its state here.
+        What the output needs goes on the row's state here. If the source had
+        rejected the row already, its reason stays on the state there.
         """
         states = self._reuse_or_open_states(
-            rows=[_UnpromisedRow(token, token.row_data.to_dict()) for token in tokens],
+            rows=rows,
             sink_node_id=sink_node_id,
             step_in_pipeline=step_in_pipeline,
         )
@@ -1622,7 +1626,7 @@ class SinkExecutor:
     def _reuse_or_open_states(
         self,
         *,
-        rows: Sequence[_UnpromisedRow],
+        rows: Sequence[_OutputRow],
         sink_node_id: str,
         step_in_pipeline: int,
     ) -> list[tuple[TokenInfo, NodeState]]:
@@ -1630,7 +1634,7 @@ class SinkExecutor:
         if self._factory is None:
             raise OrchestrationInvariantError("sink state recovery requires the owning RecorderFactory")
         states: list[tuple[TokenInfo, NodeState]] = []
-        fresh: list[_UnpromisedRow] = []
+        fresh: list[_OutputRow] = []
         for entry in rows:
             token = entry.token
             earlier = [state for state in self._factory.query.get_node_states_for_token(token.token_id) if state.node_id == sink_node_id]
@@ -1658,6 +1662,7 @@ class SinkExecutor:
         failsink_effect_mode: str,
         primary_effect_id_by_token: Mapping[str, str],
         fallback_rows: Sequence[_FallbackRow],
+        ends_run: _BoundaryViolation | None,
         diversion_error_hashes: Mapping[int, str],
         step_in_pipeline: int,
         ctx: PluginContext,
@@ -1675,16 +1680,12 @@ class SinkExecutor:
             role=SinkEffectRole.FAILSINK,
         )
         try:
-            self._run_sink_boundary_checks(
-                sink=failsink,
-                rows=enriched_rows,
-                tokens=diverted_tokens,
-                run_id=self._run_id,
-                node_id=failsink_node_id,
-                row_contracts=None,
-                run_mode=ctx.run_mode,
+            if ends_run is not None:
+                raise ends_run
+            self._bind_original_headers(
+                sink=failsink, rows=enriched_rows, tokens=diverted_tokens, node_id=failsink_node_id, run_mode=ctx.run_mode
             )
-            self._validate_sink_input(failsink, enriched_rows, skip_schema=True)
+            self._require_fields_at_commit(failsink, enriched_rows)
         except (DeclarationContractViolation, AggregateDeclarationContractViolation, PluginContractViolation) as violation:
             # Terminalize fresh open failsink members. Durable members retain
             # their recovery witnesses. The state at the refusing output is
@@ -1965,6 +1966,8 @@ class SinkExecutor:
         - Invariant 4: "Completed sink node_state implies a terminal token_outcome"
 
         Flow:
+        - Check each row once against what the sink declares. A row that does
+          not fit is refused alone; the sink never sees it.
         - Open or recover node states for all primary members.
         - Execute/reconcile the primary effect and persist its partition.
         - Finalize accepted members; route diverted members to a linked effect
@@ -2028,19 +2031,31 @@ class SinkExecutor:
             raise OrchestrationInvariantError(f"Sink '{sink.name}' executed without node_id - orchestrator bug")
         sink_node_id: str = sink.node_id
 
-        refusals: dict[str, _MemberDiversion] = {}
-        if pending_outcome.path is TerminalPath.QUARANTINED_AT_SOURCE:
-            refusals = self._refused_rejected_rows(sink, sink_node_id=sink_node_id, tokens=tokens)
-        refused_tokens = [token for token in tokens if token.token_id in refusals]
-        tokens = [token for token in tokens if token.token_id not in refusals]
-        kept_ids = {token.token_id for token in tokens}
+        rows = [_OutputRow(token, token.row_data.to_dict()) for token in tokens]
+        # The build's proof speaks of live edges. A failed row comes over an
+        # error edge, as it was before the source or the step refused it.
+        arrives_live = pending_outcome.outcome is TerminalOutcome.SUCCESS
+        check = self._check_rows(
+            sink,
+            sink_name=sink_name,
+            sink_node_id=sink_node_id,
+            rows=rows,
+            promised=self._proven_fields(sink, sink_node_id=sink_node_id) if arrives_live else None,
+        )
+        refusals = check.refused
+        if refusals:
+            self._let_refused_rows_go(sink, rows=rows, refused=refusals)
+        refused_rows = [entry for entry in rows if entry.token.token_id in refusals]
+        kept_rows = [entry for entry in rows if entry.token.token_id not in refusals]
+        kept_ids = {token.token_id for token, _row in kept_rows}
 
-        def write_group(group: list[TokenInfo], group_refusals: Mapping[str, _MemberDiversion] | None) -> tuple[Artifact, DiversionCounts]:
+        def write_group(group: list[_OutputRow], group_refusals: Mapping[str, _MemberDiversion] | None) -> tuple[Artifact, DiversionCounts]:
             other_group = kept_ids if group_refusals is not None else refusals.keys()
             return self._write_group(
                 sink=sink,
-                tokens=group,
+                entries=group,
                 refusals=group_refusals,
+                ends_run=check.ends_run,
                 ctx=ctx,
                 step_in_pipeline=step_in_pipeline,
                 sink_name=sink_name,
@@ -2058,19 +2073,19 @@ class SinkExecutor:
 
         artifact: Artifact | None = None
         written = DiversionCounts()
-        if tokens:
-            artifact, written = write_group(tokens, None)
+        if kept_rows:
+            artifact, written = write_group(kept_rows, None)
         refused = DiversionCounts()
-        if refused_tokens and failsink is None:
-            refused = self._discard_refused_rejected_rows(
+        if refused_rows and failsink is None:
+            refused = self._discard_refused_rows(
                 refusals=refusals,
                 sink_node_id=sink_node_id,
                 step_in_pipeline=step_in_pipeline,
-                tokens=refused_tokens,
+                rows=refused_rows,
                 on_token_written=on_token_written,
             )
-        elif refused_tokens:
-            _, refused = write_group(refused_tokens, refusals)
+        elif refused_rows:
+            _, refused = write_group(refused_rows, refusals)
         return artifact, DiversionCounts(
             failsink_mode=written.failsink_mode + refused.failsink_mode, discard_mode=written.discard_mode + refused.discard_mode
         )
@@ -2079,8 +2094,9 @@ class SinkExecutor:
         self,
         *,
         sink: SinkProtocol,
-        tokens: list[TokenInfo],
+        entries: Sequence[_OutputRow],
         refusals: Mapping[str, _MemberDiversion] | None,
+        ends_run: _BoundaryViolation | None,
         ctx: PluginContext,
         step_in_pipeline: int,
         sink_name: str,
@@ -2100,8 +2116,9 @@ class SinkExecutor:
         ``refusals`` is set when the output refuses every one of these rows by
         what it declares; nothing is published for them.
         """
-        # Extract exact member payloads for effect identity and preparation.
-        rows = [t.row_data.to_dict() for t in tokens]
+        tokens = [entry.token for entry in entries]
+        # The exact member payloads for effect identity and preparation.
+        rows = [entry.row for entry in entries]
 
         # Scope the sink row contract to the primary operation. The caller's
         # context may be reused by later operations with different row shapes.
@@ -2131,6 +2148,7 @@ class SinkExecutor:
             join_group_id_by_token=join_group_id_by_token,
             error_hash_by_token=error_hash_by_token,
             refusals=refusals,
+            ends_run=ends_run,
             ctx=primary_ctx,
         )
         diversions = effect_write.diversions

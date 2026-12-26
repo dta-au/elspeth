@@ -27,7 +27,7 @@ def test_primary_executor_contract_preserves_finalized_member(tmp_path: Path) ->
     from elspeth.contracts.errors import SinkRequiredFieldsViolation
     from elspeth.core.landscape.database import LandscapeDB
     from tests.fixtures.base_classes import as_sink
-    from tests.fixtures.sink_effects import DuplicateObservableTarget
+    from tests.fixtures.sink_effects import DuplicateObservableTarget, required_fields_promised_to
     from tests.integration.pipeline.test_sink_effect_recovery import (
         _PENDING_SUCCESS,
         _executor_for,
@@ -40,7 +40,7 @@ def test_primary_executor_contract_preserves_finalized_member(tmp_path: Path) ->
         factory, run_id, sink_id, tokens, ctx = _primary_setup(db, [{"value": 1, "must_exist": True}, {"value": 2}, {"value": 3}])
         sink = _RequiredFieldsPrimarySink(DuplicateObservableTarget(), name="primary")
         sink.node_id = sink_id
-        _executor_for(factory, run_id).write(
+        _executor_for(factory, run_id, declared_input_proof=required_fields_promised_to(sink)).write(
             as_sink(sink),
             tokens[:1],
             ctx,
@@ -58,7 +58,7 @@ def test_primary_executor_contract_preserves_finalized_member(tmp_path: Path) ->
         before_operations = factory.execution.get_operations_for_run(run_id)
 
         with pytest.raises(SinkRequiredFieldsViolation, match="must_exist"):
-            _executor_for(factory, run_id).write(
+            _executor_for(factory, run_id, declared_input_proof=required_fields_promised_to(sink)).write(
                 as_sink(sink),
                 tokens,
                 ctx,
@@ -91,7 +91,7 @@ def test_primary_boundary_preserves_published_interrupted_member(tmp_path: Path)
     from elspeth.core.landscape.database import LandscapeDB
     from elspeth.engine.executors.sink_effects import SinkEffectExecutionSeam, SinkEffectInjectedFault
     from tests.fixtures.base_classes import as_sink
-    from tests.fixtures.sink_effects import DuplicateObservableTarget
+    from tests.fixtures.sink_effects import DuplicateObservableTarget, required_fields_promised_to
     from tests.integration.pipeline.test_sink_effect_recovery import (
         _PENDING_SUCCESS,
         _executor_for,
@@ -107,7 +107,12 @@ def test_primary_boundary_preserves_published_interrupted_member(tmp_path: Path)
         sink = _RequiredFieldsPrimarySink(target, name="primary")
         sink.node_id = sink_id
         with pytest.raises(SinkEffectInjectedFault):
-            _executor_for(factory, run_id, fault_hook=_fail_once(SinkEffectExecutionSeam.AFTER_RETURN_BEFORE_FINALIZE)).write(
+            _executor_for(
+                factory,
+                run_id,
+                declared_input_proof=required_fields_promised_to(sink),
+                fault_hook=_fail_once(SinkEffectExecutionSeam.AFTER_RETURN_BEFORE_FINALIZE),
+            ).write(
                 as_sink(sink),
                 tokens[:1],
                 ctx,
@@ -120,7 +125,7 @@ def test_primary_boundary_preserves_published_interrupted_member(tmp_path: Path)
             )
         assert target.publication_count == 1
         before_operations = factory.execution.get_operations_for_run(run_id)
-        recovered = _executor_for(factory, run_id)
+        recovered = _executor_for(factory, run_id, declared_input_proof=required_fields_promised_to(sink))
         with pytest.raises(SinkRequiredFieldsViolation, match="must_exist"):
             recovered.write(
                 as_sink(sink),
@@ -146,7 +151,7 @@ def test_primary_boundary_preserves_published_interrupted_member(tmp_path: Path)
         added = [operation for operation in factory.execution.get_operations_for_run(run_id) if operation.operation_id not in before_ids]
         assert len(added) == 1 and added[0].operation_type == "sink_write" and added[0].status == "failed"
 
-        _executor_for(factory, run_id).write(
+        _executor_for(factory, run_id, declared_input_proof=required_fields_promised_to(sink)).write(
             as_sink(sink),
             tokens[:1],
             ctx,
@@ -174,7 +179,7 @@ def test_primary_boundary_fails_open_nonmember_interrupted_before_reservation(tm
     from elspeth.core.landscape.database import LandscapeDB
     from elspeth.engine.executors.sink_effects import SinkEffectExecutionSeam, SinkEffectInjectedFault
     from tests.fixtures.base_classes import as_sink
-    from tests.fixtures.sink_effects import DuplicateObservableTarget
+    from tests.fixtures.sink_effects import DuplicateObservableTarget, required_fields_promised_to
     from tests.integration.pipeline.test_sink_effect_recovery import (
         _PENDING_SUCCESS,
         _executor_for,
@@ -190,7 +195,7 @@ def test_primary_boundary_fails_open_nonmember_interrupted_before_reservation(tm
         sink.node_id = sink_id
 
         def write(batch: list[TokenInfo], hook: Callable[[SinkEffectExecutionSeam], None] | None = None) -> None:
-            _executor_for(factory, run_id, fault_hook=hook).write(
+            _executor_for(factory, run_id, declared_input_proof=required_fields_promised_to(sink), fault_hook=hook).write(
                 as_sink(sink),
                 batch,
                 ctx,
@@ -231,7 +236,7 @@ def test_primary_boundary_preserves_diverted_member_before_its_fallback_write(tm
     from elspeth.core.landscape.database import LandscapeDB
     from elspeth.engine.executors.sink_effects import SinkEffectExecutionSeam, SinkEffectInjectedFault
     from tests.fixtures.base_classes import as_sink
-    from tests.fixtures.sink_effects import DuplicateObservableTarget
+    from tests.fixtures.sink_effects import DuplicateObservableTarget, required_fields_promised_to
     from tests.integration.pipeline import test_sink_effect_recovery as recovery
 
     db = LandscapeDB(f"sqlite:///{tmp_path / 'primary-divert-anchor.db'}")
@@ -245,7 +250,7 @@ def test_primary_boundary_preserves_diverted_member_before_its_fallback_write(tm
         failsink.node_id = failsink_id
 
         def write(batch: list[TokenInfo], hook: Callable[[SinkEffectExecutionSeam], None] | None = None) -> None:
-            recovery._executor_for(factory, run_id, fault_hook=hook).write(
+            recovery._executor_for(factory, run_id, declared_input_proof=required_fields_promised_to(primary), fault_hook=hook).write(
                 as_sink(primary),
                 batch,
                 ctx,

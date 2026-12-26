@@ -383,6 +383,7 @@ class TestWorkQueueConservation:
                 name="fork_gate",
                 input="route_in",
                 condition="True",
+                on_error="discard",
                 routes={"true": "fork", "false": "sink_b"},
                 fork_to=["sink_a", "sink_b"],
             )
@@ -611,6 +612,7 @@ class TestIterationGuardProperties:
                 name="fork_gate",
                 input="route_in",
                 condition="True",
+                on_error="discard",
                 routes={"true": "fork", "false": "sink_b"},
                 fork_to=["sink_a", "sink_b"],
             )
@@ -700,6 +702,7 @@ class TestTokenIdentityProperties:
                 name="fork_gate",
                 input="route_in",
                 condition="True",
+                on_error="discard",
                 routes={"true": "fork", "false": "sink_b"},
                 fork_to=["sink_a", "sink_b"],
             )
@@ -929,6 +932,7 @@ class TestWorkQueueEdgeCases:
                 name="fork_gate",
                 input="gate_in",
                 condition="True",
+                on_error="discard",
                 routes={"true": "fork", "false": "default"},
                 fork_to=["path_a", "path_b"],
             )

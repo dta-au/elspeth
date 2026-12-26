@@ -742,6 +742,7 @@ class TestOrchestrator:
             name="threshold",
             input="source_out",
             condition="row['value'] > 50",
+            on_error="discard",
             routes={"true": "high", "false": "default"},
         )
 
@@ -782,6 +783,7 @@ class TestOrchestrator:
             name="fork_gate",
             input="transform_out",
             condition="True",
+            on_error="discard",
             routes={"true": "fork", "false": "output"},
             fork_to=["path_a", "path_b"],
         )
@@ -789,6 +791,7 @@ class TestOrchestrator:
             name="terminal_gate",
             input="merge_paths",
             condition="True",
+            on_error="discard",
             routes={"true": "output", "false": "output"},
         )
         coalesce = CoalesceSettings(
@@ -862,6 +865,7 @@ class TestOrchestrator:
             name="fork_gate",
             input="transform_out",
             condition="True",
+            on_error="discard",
             routes={"true": "fork", "false": "output"},
             fork_to=["path_a", "path_b"],
         )
@@ -869,6 +873,7 @@ class TestOrchestrator:
             name="terminal_gate",
             input="merge_paths",
             condition="True",
+            on_error="discard",
             routes={"true": "output", "false": "output"},
         )
         coalesce = CoalesceSettings(

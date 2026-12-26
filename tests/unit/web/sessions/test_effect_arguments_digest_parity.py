@@ -107,6 +107,7 @@ async def test_approval_receipt_matches_rebound_proposal_with_ordered_branches(t
         {
             "id": "split",
             "node_type": "gate",
+            "on_error": "discard",
             "input": "rows",
             "condition": "True",
             "routes": {"true": "fork", "false": "fork"},

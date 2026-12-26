@@ -66,6 +66,7 @@ gates:
   fork_to:
     - control_branch
     - treatment_branch
+  on_error: discard
 
 transforms:
 # Control arm: the incumbent prompt. Score is the baseline quality as-is.

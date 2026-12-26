@@ -27,6 +27,28 @@ or an image.
 
 ### Upgrade notes
 
+- **Add `on_error` to every gate.** ELSPETH refuses a pipeline without it
+  before anything runs. Search for `^gates:` across settings files, then run
+  `elspeth validate --settings <file>` to name each gate missing the field.
+  Name a sink to keep the row's original values, or choose `discard` to
+  send it to no output. The audit trail keeps the outcome and reason.
+
+  ```yaml
+  gates:
+    - name: amount_threshold
+      input: gate_in
+      condition: "row['amount'] > 1000"
+      routes: {"true": high_values, "false": output}
+      on_error: gate_errors  # Added here. Define gate_errors under sinks.
+  ```
+
+  Web import refuses a YAML file with a missing gate choice. The message
+  names `gates.item.on_error` and gives both choices.
+
+- **Only the settings file you name is read.** A `<name>.local.yaml` and a `dynaconf_hooks.py` beside it were used without
+  a message, and so were `DYNACONF_*` variables. A file named in a `*_FOR_DYNACONF` variable was merged or took its
+  place. Move such values into the settings file or into `ELSPETH_*` variables. A marker that names a setting of the
+  library itself, such as `@jinja {{ this.current_env }}`, is no longer filled in.
 - **A run started from the Web may give other values than before, namely the
   ones its pipeline declares.** A Web run now follows the declared order of
   branches and sources, as the command line does. Before, they were sorted by
@@ -50,8 +72,8 @@ or an image.
   sorted order.** A shared review and a copy imported from it now keep the
   declared order. A copy that was imported before has them sorted by name.
   Import it again from a new link, or put its branches and sources in order.
-- **Check the order in a Composer MCP session file of an earlier release.** The
-  file has its sources, branches and routes sorted by name, and it is read in
+- **If a Composer MCP session file of an earlier release loads, check its
+  order.** It has its sources, branches and routes sorted by name and is read in
   the order it has. Put them in order after loading it. The same can hold for a
   long pipeline that the model read in parts and then submitted again.
 - **Start `elspeth` from the folder that holds your `.env`, or name the file
@@ -559,6 +581,17 @@ or an image.
 - A stored planner contract card written by a 0.8.21 release candidate is refused; start a new session.
 - In an admitted Sessions store, a session with a source data-contract card from 0.8.19 or 0.8.20 stays readable but
   cannot be used further; start a new session.
+- **A row that does not fit the schema of its output no longer ends the run.** Such a run ended with exit code 4 and
+  wrote nothing. Now the row goes to the `on_write_failure` output, or is dropped if that says `discard`, and the other
+  rows are written. Read the closing line and the exit code. If at least one row was written where it was meant to go, a
+  run with dropped rows is `completed_with_failures` with exit code 1, and one whose refused rows all went to the
+  `on_write_failure` output is `completed` with exit code 0 if nothing else failed. If every row was refused by its output, the run is
+  `failed` with exit code 2, also if the `on_write_failure` output took them all. If each row must be kept, set
+  `on_write_failure` to an output with `schema: {mode: observed}`, or `require_all_rows: true` on a CSV output, which
+  still ends the run at the first refused row.
+- **A run can now end with exit code 1 where it ended with 0.** This concerns a row that failed at a step, that the
+  `on_error` output refused, and that the `on_write_failure` output of that one took. It counts as failed, and no longer
+  as sent to a fallback output, so the run is `completed_with_failures`.
 - A source file without a column named in `guaranteed_fields` no longer ends `elspeth run` with exit code 4. Its rows go
   where the source's `on_validation_failure` says. If that leaves no row, the run ends with exit code 0 and an empty
   output. A script that relied on exit code 4 must read `discarded_by_source` in the `run_completed` event, or check the
@@ -667,6 +700,13 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
   retires or reserves anything, so no run has to wait for it.
 
 ### Changed
+
+- **Breaking change.** Every gate requires `on_error`. Without it, one row
+  that a gate could not judge used to end the whole run. A condition that
+  fails on a row or returns an unknown route or null now sends only that
+  row to `on_error`. That includes a blank cell in the column that the
+  condition reads, and a value that no route names. Other rows continue. If
+  some succeed, the run ends `completed_with_failures` (exit code 1).
 
 - An output write makes at most one checkpoint, however many rows it holds.
   Before, `checkpoint.frequency: every_row` made one after every row and
@@ -818,6 +858,8 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
   reply, and a proposal it makes can be accepted. If another tab saves the
   pipeline while the message runs, the message ends in HTTP 409
   (`stale_compose_state`) and the other tab's pipeline stays.
+- A relative `--settings` path reads the file under the directory where you start the command. If a file of the same
+  relative path lay beside the installed command or in a folder above it, that file's values were used without a message.
 - A run started from the Web keeps the order in which its pipeline declares sources and branches, also after another
   server took it over. It sorted them by name, so a union merge could keep the value of another branch, and the sources
   could be read in another order, without a message. The command line was not affected. See the upgrade notes.
@@ -826,11 +868,31 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
 - A Composer MCP session file and a long pipeline that the model reads in parts keep the order of sources, branches and
   routes. Both had the order of the names, so the loaded or resubmitted pipeline could compute other values.
 - The check of a gate over a CSV file reads the file as its source does, for example with another delimiter.
-  It refuses only a gate that is certain to fail the run.
+  It refuses a condition that cannot be evaluated for any row at the gate, even if another branch delivers rows.
+  Other evaluation failures on sampled rows produce a warning.
 - A text file that contains a link runs without a step that fetches the page. The check of the source refused such a pipeline.
+- The closing line of a run that took no row now says `Run EMPTY` as the audit record does, and why: the source discarded
+  all it read, or it gave none. The exit code stays 0. In the JSON events only the count `discarded_by_source` is new.
+- A row that does not fit what its output declares no longer ends the run. A null, a wrong type, an extra field or a missing
+  field costs that row: it goes the `on_write_failure` way of the output, the audit record names the field and the error
+  type, and the other rows are written. A message about a row that does not fit a step no longer calls it a schema bug.
+- A row that failed at a transform, a gate or a batch counts as failed wherever it ends. If its `on_error` output refused it
+  and a fallback took it, the run could end `completed` with exit code 0. The closing line, the JSON events, the web page
+  and the MCP reports now count it as failed. The lists of failed rows by step also hold a row that failed at a transform or
+  a batch and that its `on_error` output refused. They still leave out a row that failed at a gate.
 - A row that lacks one of a source's `guaranteed_fields` no longer ends the run: only that row is rejected, and it goes where
   `on_validation_failure` says. A `text` or `blob_rows` source with a guarantee that no row can meet is refused before the run.
+- With PostgreSQL and the `psycopg2` driver (an audit database URL that begins with `postgresql://` or `postgresql+psycopg2://`),
+  a run no longer fails when one output takes more than 1,000 rows in one write. It ended with exit code 4 before that write
+  reached the output, and so did its resume. The `psycopg` driver was not affected.
+- An output whose options hold a list or mapping of more than 512 entries, such as a schema that declares every column of a
+  wide table, takes its rows. The run ended with exit code 4 at the first write, after every earlier step had run.
 - The closing line of `elspeth run` and `elspeth resume`, and their JSON output, count the records that a source discarded.
+- A `.json` file with one record per line inside an object is no longer stored on upload, or reported to the model, as JSON Lines.
+  A pipeline built on that report lost records.
+- A text file over 8 KB is no longer refused on upload with "Detected content type 'application/octet-stream'" when the
+  first 8,192 bytes end inside a character, such as an accented letter.
+- The model looks up a validation error by its code. By the text of the message it could get the explanation of another error.
 - A message in a fork of a conversation with a refused plugin option no longer ends with an error; a fork that failed this way can continue.
   The tool rows of a conversation can be listed after such a refusal and in a draft with more than 64 findings.
 - On shared network storage, a file named in row data that shows late fails only
@@ -1448,6 +1510,8 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
 - An import refuses, with status 400 and the name of the component, a pipeline decision review whose term is not
   registered, and a review block on a sink. Such a pipeline was saved, and the session then refused to load or to
   change it.
+- A gate, web request identity or prompt shield decision stays on its own kind of step: a Composer change that makes
+  another kind of step out of that one is taken only without the decision's `interpretation_requirements` entry.
 - An upload whose file name holds a NUL character is refused with the answer for an invalid file name. It ended as a
   server error.
 - `elspeth-composer` names the extras it needs, `mcp` and `webui`, when one of them is not installed. The guide named

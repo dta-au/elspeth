@@ -27,6 +27,7 @@ from elspeth.plugins.sinks.json_sink import JSONSink
 from elspeth.plugins.sinks.text_sink import TextSink
 from tests.fixtures.base_classes import create_observed_contract, inject_write_failure
 from tests.fixtures.landscape import leader_coordination_token, make_factory, register_test_node
+from tests.fixtures.sink_effects import required_fields_promised_to
 
 
 def _tokens(
@@ -150,6 +151,7 @@ def _write(
         worker_id="worker-a",
         sink_effect_fault_hook=fault_hook,
         coordination_token=leader_coordination_token(factory, run_id),
+        declared_input_proof=required_fields_promised_to(sink),
     ).write(
         sink,
         tokens,

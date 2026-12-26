@@ -257,7 +257,7 @@ def _fork_coalesce_summary(required: list[str] | None) -> ValidationSummary:
             plugin=None,
             input="rows",
             on_success=None,
-            on_error=None,
+            on_error="discard",
             options={},
             condition="'all'",
             routes={"all": "fork"},

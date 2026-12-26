@@ -279,6 +279,7 @@ def _build_interruptible_coalesce_config(
         name="fork_gate",
         input="fork_input",
         condition="True",
+        on_error="discard",
         routes={"true": "fork", "false": "fork"},
         fork_to=["agg_branch", "direct_branch"],
     )

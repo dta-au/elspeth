@@ -307,6 +307,7 @@ def _taught_gate(gate_id: str, connection: str, branches: list[str]) -> dict[str
     return {
         "id": gate_id,
         "node_type": "gate",
+        "on_error": "discard",
         "input": connection,
         "condition": "True",
         "routes": {"true": "fork", "false": "fork"},
@@ -438,6 +439,7 @@ def _aggregation_alternative(name: str, nodes: dict[str, dict[str, Any]]) -> lis
         relay = {
             "id": "relay_batch_1",
             "node_type": "gate",
+            "on_error": "discard",
             "input": branches[1],
             "condition": "True",
             "routes": {"true": "batch_1_rows", "false": "batch_1_rows"},

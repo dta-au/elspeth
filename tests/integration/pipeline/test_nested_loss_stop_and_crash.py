@@ -136,6 +136,7 @@ gates:
   - name: outer_fork
     input: fork_input
     condition: "True"
+    on_error: discard
     routes: {{"true": fork, "false": discard}}
     fork_to: [outer_a, outer_b]
 """
@@ -195,6 +196,7 @@ _INNER_FORK = """
   - name: inner_fork
     input: outer_a
     condition: "True"
+    on_error: discard
     routes: {{"true": fork, "false": discard}}
     fork_to: [inner_a1, inner_a2]
 transforms:"""
@@ -507,6 +509,7 @@ _THIRD_LEVEL = (
   - name: deep_fork
     input: inner_a1
     condition: "True"
+    on_error: discard
     routes: {{"true": fork, "false": discard}}
     fork_to: [deep_x1, deep_x2]
 transforms:"""
@@ -545,11 +548,13 @@ _FOUR_LEAVES = (
   - name: deep_fork_x
     input: inner_a1
     condition: "True"
+    on_error: discard
     routes: {{"true": fork, "false": discard}}
     fork_to: [deep_x1, deep_x2]
   - name: deep_fork_y
     input: inner_a2
     condition: "True"
+    on_error: discard
     routes: {{"true": fork, "false": discard}}
     fork_to: [deep_y1, deep_y2]
 transforms:"""

@@ -125,6 +125,7 @@ def _writes_for(pairs: list[tuple[TokenInfo, PendingOutcome | None]], open_write
             sink_id_map={"output": "node-1"},
             edge_map={},
             sink_step=5,
+            declared_input_proof={},
         )
         calls = sink_executor_cls.return_value.write.call_args_list
     assert pending_tokens == {"output": []}
@@ -323,6 +324,7 @@ class TestSinkNameValidation:
                 sink_id_map={"output": "node-1"},
                 edge_map={},
                 sink_step=5,
+                declared_input_proof={},
             )
 
     def test_empty_token_list_skips_sink(self) -> None:
@@ -349,6 +351,7 @@ class TestSinkNameValidation:
             sink_id_map={},
             edge_map={},
             sink_step=5,
+            declared_input_proof={},
         )
 
 
@@ -389,6 +392,7 @@ class TestPendingTokenConsumption:
                 sink_id_map={"output": "node-1"},
                 edge_map={},
                 sink_step=5,
+                declared_input_proof={},
             )
 
         assert pending_tokens == {"output": []}
@@ -442,6 +446,7 @@ class TestPendingTokenConsumption:
                     sink_id_map={"output": "node-1"},
                     edge_map={},
                     sink_step=5,
+                    declared_input_proof={},
                     on_token_written_factory=lambda _sink_node_id: _FailingFlushCallback(),
                 )
 
@@ -488,17 +493,18 @@ def test_sink_effect_mode_partition_must_cover_runtime_sinks_before_executor_con
             sink_id_map={"output": "node-output", "failsink": "node-failsink"},
             edge_map=edge_map,
             sink_step=5,
+            declared_input_proof={},
         )
 
     sink_executor_cls.assert_not_called()
 
 
 def test_flush_threads_live_coordination_worker_into_sink_effects() -> None:
-    from elspeth.engine.executors.sink import DiversionCounts
 
     coordinator = SinkFlushCoordinator(span_factory=object(), checkpoints=object())
     processor = SimpleNamespace(
         coordination_token=SimpleNamespace(worker_id="worker:run-1:process-unique"),
+        declared_input_proof={},
         resolve_sink_step=lambda: 5,
         work_prevented=WorkPrevented(),
     )
@@ -510,7 +516,7 @@ def test_flush_threads_live_coordination_worker_into_sink_effects() -> None:
         processor=processor,
     )
 
-    with patch.object(coordinator, "write_pending_to_sinks", return_value=DiversionCounts()) as write_pending:
+    with patch.object(coordinator, "write_pending_to_sinks") as write_pending:
         coordinator.flush_and_write_sinks(
             factory=_recorder_factory_fake(),  # type: ignore[arg-type]
             run_id="run-1",
@@ -572,6 +578,7 @@ def test_a_stop_between_two_writes_counts_the_rows_that_the_first_one_discarded(
                 sink_id_map={"first": "node-1", "second": "node-2"},
                 edge_map={},
                 sink_step=5,
+                declared_input_proof={},
             )
 
     report = stopped.value

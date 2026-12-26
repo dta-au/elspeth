@@ -87,8 +87,8 @@ def _pipelines(draw: st.DrawFn) -> CompositionState:
             },
             "nodes": [
                 node("rows", "queue"),
-                node("pick", "gate", condition="row['kind']", routes={route: f"to_{route}" for route in routes}),
-                node("fork", "gate", condition="True", routes={"true": "fork", "false": "out"}, fork_to=branches),
+                node("pick", "gate", on_error="discard", condition="row['kind']", routes={route: f"to_{route}" for route in routes}),
+                node("fork", "gate", on_error="discard", condition="True", routes={"true": "fork", "false": "out"}, fork_to=branches),
                 node("work", "transform", plugin="value_transform", on_success="done", on_error="discard", options=draw(_MAPPINGS)),
                 node("merge", "coalesce", on_success="out", branches=joined, policy="require_all", merge="union"),
                 node("union", "row_union", on_success="out", branches=joined),

@@ -12,7 +12,8 @@ while the repo is tested directly.
 from __future__ import annotations
 
 import inspect
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, ClassVar
@@ -20,7 +21,7 @@ from typing import Any, ClassVar
 import pytest
 from _pytest.mark import ParameterSet
 from sqlalchemy import select
-from sqlalchemy.engine import Connection
+from sqlalchemy.engine import Connection, Engine
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.sql import Select, Update
 
@@ -70,6 +71,7 @@ from elspeth.core.landscape.run_coordination_repository import fenced_leader_tra
 from elspeth.core.landscape.scheduler.work_items import item_from_mapping
 from elspeth.core.landscape.scheduler_repository import TokenSchedulerRepository
 from elspeth.core.landscape.schema import (
+    batch_members_table,
     node_states_table,
     payload_acquisitions_table,
     routing_events_table,
@@ -178,6 +180,14 @@ def _complete_many(repo: ExecutionRepository, completions: Any, *, conn: Connect
     with repo._db.write_connection() as active_conn:
         verify_and_extend_leader_fence(active_conn, token=leader, window_seconds=300, verb="test_complete_many")
         repo.node_states.complete_node_states_completed_many(completions, conn=active_conn)
+
+
+@dataclass(frozen=True)
+class _ReturnedRows:
+    rows: list[Any]
+
+    def all(self) -> list[Any]:
+        return self.rows
 
 
 @dataclass(frozen=True)
@@ -490,8 +500,6 @@ class TestCompleteNodeStateCrashPaths:
         original_connection = repo._db.write_connection
         observed_select_sizes: list[int] = []
 
-        from contextlib import contextmanager
-
         @contextmanager
         def bounded_state_select_connection():
             with original_connection() as conn:
@@ -574,8 +582,6 @@ class TestCompleteNodeStateCrashPaths:
         else:
             original_connection = repo._db.write_connection
 
-            from contextlib import contextmanager
-
             @contextmanager
             def observed_write_connection():
                 with original_connection() as conn:
@@ -600,7 +606,7 @@ class TestCompleteNodeStateCrashPaths:
         ]
 
     def test_batch_begin_rowcount_mismatch_rolls_back_inserted_open_states(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """Rowcount mismatches must abort inside the write transaction."""
+        """A row that the database does not return must abort inside the write transaction."""
         db, repo, fac, tok = _make_repo_with_token()
         fac.data_flow.create_row_with_token(
             "source-0",
@@ -614,23 +620,21 @@ class TestCompleteNodeStateCrashPaths:
         )
         original_connection = run_coordination_repository.begin_write
 
-        from contextlib import contextmanager
-
         @contextmanager
-        def rowcount_mismatch_connection(engine):
+        def one_row_missing_connection(engine):
             with original_connection(engine) as conn:
                 original_execute = conn.execute
 
                 def patched_execute(stmt, *args: Any, **kwargs: Any):
                     result = original_execute(stmt, *args, **kwargs)
                     if stmt.is_insert and stmt.table is node_states_table:
-                        return _RowcountResult(rowcount=1)
+                        return _ReturnedRows(result.all()[:1])
                     return result
 
                 conn.execute = patched_execute
                 yield conn
 
-        monkeypatch.setattr(run_coordination_repository, "begin_write", rowcount_mismatch_connection)
+        monkeypatch.setattr(run_coordination_repository, "begin_write", one_row_missing_connection)
 
         with pytest.raises(LandscapeRecordError, match="affected 1 rows for 2 states"):
             repo.begin_node_states_many(
@@ -944,8 +948,6 @@ class TestRecordRoutingEventsRowcount:
 
         # Fake the connection's execute to return rowcount=0 for INSERTs
         original_connection = run_coordination_repository.begin_write
-
-        from contextlib import contextmanager
 
         @contextmanager
         def mock_connection(engine, **options: Any):
@@ -1349,6 +1351,40 @@ class TestRetryBatch:
         assert members[0].ordinal == 0
         assert members[1].token_id == "tok-2"
         assert members[1].ordinal == 1
+
+    def test_retry_batch_that_lacks_a_member_leaves_no_batch(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """A member that the database does not return ends the retry inside its transaction."""
+        db, repo, fac, tok = _make_repo_with_token()
+        fac.data_flow.create_token("row-1", token_id="tok-2", coordination_token=leader_coordination_token(fac, "run-1"))
+        batch = repo.create_batch("agg-1", coordination_token=_leader_token(repo))
+        _add_batch_member(repo, batch.batch_id, tok, 0)
+        _add_batch_member(repo, batch.batch_id, "tok-2", 1)
+        repo.complete_batch(
+            batch.batch_id, BatchStatus.FAILED, trigger_type=TriggerType.COUNT, trigger_reason="err", coordination_token=_leader_token(repo)
+        )
+        begin_write = run_coordination_repository.begin_write
+
+        @contextmanager
+        def one_member_missing(engine: Engine) -> Iterator[Connection]:
+            with begin_write(engine) as conn:
+                execute = conn.execute
+
+                def patched_execute(stmt: Any, *args: Any, **kwargs: Any) -> Any:
+                    result = execute(stmt, *args, **kwargs)
+                    if stmt.is_insert and stmt.table is batch_members_table:
+                        return _ReturnedRows(result.all()[:1])
+                    return result
+
+                monkeypatch.setattr(conn, "execute", patched_execute)
+                yield conn
+
+        monkeypatch.setattr(run_coordination_repository, "begin_write", one_member_missing)
+
+        with pytest.raises(AuditIntegrityError, match="member INSERT affected 1 rows for 2 members"):
+            repo.retry_batch(batch.batch_id, coordination_token=_leader_token(repo))
+
+        with db.read_only_connection() as conn:
+            assert conn.execute(select(batch_members_table.c.batch_id).distinct()).scalars().all() == [batch.batch_id]
 
     def test_retry_batch_idempotent(self) -> None:
         """Calling retry_batch twice returns the same retry batch (no duplicates)."""
@@ -3460,8 +3496,6 @@ class TestAggregationReceiptProbeOutcome:
 
     @staticmethod
     def _stub_db(execute_result: object = None, raise_on_execute: Exception | None = None) -> object:
-        from contextlib import contextmanager
-
         class _StubResult:
             def one_or_none(self) -> object:
                 return execute_result

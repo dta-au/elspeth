@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Any
 
 from elspeth.web.composer.error_codes import NON_EMITTING_REGISTERED_ERROR_CODES
-from elspeth.web.interpretation_state import RAW_HTML_CLEANUP_USER_TERM
+from elspeth.web.interpretation_state import PROMPT_SHIELD_USER_TERM, RAW_HTML_CLEANUP_USER_TERM
 from tests.unit.web.composer.test_fork_relay_real_config import _gate, _separate_fork_gates
 from tests.unit.web.composer.test_set_pipeline_candidate import _linear_args, _structured_llm_args
 from tests.unit.web.composer.test_set_pipeline_review_finalization import _wire_pending_tone_review
@@ -30,9 +30,8 @@ type Build = Callable[[Path], Args]
 class RepairCase:
     """``rejected`` emits ``code``; ``repaired`` changes only what ``taught`` says.
 
-    ``stored`` marks a code that a proposal reaches only when the plugin's own
-    option check cannot run (a prompt held in a file). Those cases validate the
-    same options as saved state instead.
+    A ``stored`` case validates saved state when proposal admission would
+    refuse the input before the validator sees it.
     """
 
     id: str
@@ -101,6 +100,7 @@ def _route(gate_id: str = "route", **fields: Any) -> Args:
     return {
         "id": gate_id,
         "node_type": "gate",
+        "on_error": "discard",
         "input": "rows",
         "condition": "row['text'] == 'a'",
         "routes": {"true": "main", "false": "main"},
@@ -310,6 +310,11 @@ def _case(code: str, rejected: Build, repaired: Build, *taught: str, name: str |
     return RepairCase(code if name is None else f"{code}-{name}", code, rejected, repaired, taught, stored)
 
 
+_SHIELD_ROW = {
+    "kind": "pipeline_decision",
+    "user_term": PROMPT_SHIELD_USER_TERM,
+    "draft": "Add a prompt shield before the model reads the page.",
+}
 _LINEAR = _graph(_step("copy", "rows", "main"))
 _GATED = _graph(_route())
 _LEFT_UNION_FIELDS = {"mode": "flexible", "fields": ["x: int"]}
@@ -377,6 +382,20 @@ CASES: tuple[RepairCase, ...] = (
         _graph(_step("copy", "rows", None)),
         _LINEAR,
         "Set the transform's on_success to the next connection or sink name",
+    ),
+    *(
+        _case(
+            "gate_missing_on_error",
+            _graph(_route(on_error=None)),
+            _graph(_route(on_error=choice)),
+            "Keep the gate's id, input, condition, routes and any fork_to, and add on_error",
+            "a declared sink name when these rows matter",
+            "'discard' to send them to no output",
+            "Ask the user",
+            name=choice,
+            stored=True,
+        )
+        for choice in ("discard", "main")
     ),
     _case("gate_missing_condition", _graph(_route(condition=None)), _GATED, "Set condition to a row expression"),
     _case(
@@ -1136,9 +1155,9 @@ CASES: tuple[RepairCase, ...] = (
     ),
     _case(
         "interpretation_requirements_invalid",
-        _llm(_set(interpretation_requirements=[{"kind": "vague_term", "user_term": "", "draft": "x"}])),
-        _llm(),
-        "omit interpretation_requirements entirely",
+        _llm(_set(interpretation_requirements=[_SHIELD_ROW | {"draft": ""}])),
+        _llm(_set(interpretation_requirements=[_SHIELD_ROW])),
+        "Correct the malformed entry and send it again: each entry is an object {kind, user_term, draft} with non-empty string values",
     ),
     # --- more shared names ---
     _case(

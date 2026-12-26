@@ -42,7 +42,13 @@ def _rows(root: Path) -> PayloadPipeline:
     pipeline.source_rows(*({"value": value} for value in range(_ROWS)))
     pipeline.transform("first", "call_or_fail", source="rows", on_success="called", on_error="failed")
     pipeline.config["gates"] = [
-        {"name": "split", "input": "called", "condition": "row['value'] % 2 == 0", "routes": {"true": "even", "false": "out"}}
+        {
+            "name": "split",
+            "input": "called",
+            "condition": "row['value'] % 2 == 0",
+            "on_error": "discard",
+            "routes": {"true": "even", "false": "out"},
+        }
     ]
     pipeline.transform("second", "call_or_fail", source="even", on_success="out")
     return pipeline
@@ -69,6 +75,7 @@ def _groups(root: Path) -> PayloadPipeline:
             "name": "spread",
             "input": "gathered",
             "condition": "True",
+            "on_error": "discard",
             "routes": {"true": "fork", "false": "out"},
             "fork_to": ["left", "right"],
         }

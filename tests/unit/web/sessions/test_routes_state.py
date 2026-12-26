@@ -3555,7 +3555,7 @@ sinks:
                         "plugin": None,
                         "input": "gate_in",
                         "on_success": None,
-                        "on_error": None,
+                        "on_error": "discard",
                         "options": {},
                         "condition": "True",
                         "routes": {},
@@ -4166,6 +4166,7 @@ gates:
   - name: threshold
     input: gate_in
     condition: row['amount'] > 500
+    on_error: discard
     routes:
       true: high
       false: standard

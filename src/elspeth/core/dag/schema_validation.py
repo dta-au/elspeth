@@ -1625,12 +1625,13 @@ class DeclaredInputDisposition:
     because it errs toward PROVING, the direction that turns a routed row fact
     into a run abort: a node with NO live predecessor proves nothing (the empty
     intersection is the universe, not ∅). DIVERT predecessors are excluded
-    from both halves (``_live_predecessors``) because no row travels a DIVERT
-    edge into a node that enforces a declaration: the builder lands DIVERT
-    edges on sinks, and on a closer only under spec §7 rule 9, where the edge
-    is a structural audit marker — the failing token settles as a lost member
-    before the closer (engine/token_traversal.py) — so the only rows a
-    collector buffers arrived over its live edges.
+    from both halves (``_live_predecessors``). On a closer such an edge exists
+    only under spec §7 rule 9, where it is a structural audit marker — the
+    failing token settles as a lost member before the closer
+    (engine/token_traversal.py) — so the only rows a collector buffers arrived
+    over its live edges. A sink does receive failed rows over DIVERT edges, and
+    nothing is proven for them: ``SinkExecutor.write`` applies the proof only
+    to rows that did not fail.
     """
 
     certain_missing: tuple[tuple[str, tuple[str, ...]], ...]
@@ -1666,18 +1667,16 @@ def declared_input_disposition(
     return DeclaredInputDisposition(certain_missing=tuple(certain_missing), proven=proven)
 
 
-_DECLARED_INPUT_PROOF_NODE_TYPES = frozenset({NodeType.TRANSFORM, NodeType.AGGREGATION, NodeType.COLLECTOR})
-
-
 def compute_declared_input_proof(graph: ExecutionGraph) -> dict[NodeID, frozenset[str]]:
     """The build's declared-input PROOF for every node that enforces an input declaration.
 
     One entry per TRANSFORM (its ``declared_input_fields``, enforced by the
-    executor preflight) and per AGGREGATION/COLLECTOR (its
-    ``batch_required_input_fields``, enforced by ``validate_batch_inputs``) —
-    including nodes that declare nothing, whose entry is the empty set, so a
-    node missing from the map is a wiring defect the runtime refuses rather
-    than a node that proves nothing.
+    executor preflight), per AGGREGATION/COLLECTOR (its
+    ``batch_required_input_fields``, enforced by ``validate_batch_inputs``) and
+    per SINK (its ``declared_required_fields``, enforced by
+    ``SinkExecutor._check_rows``) — including nodes that declare nothing, whose
+    entry is the empty set, so a node missing from the map is a wiring defect
+    the runtime refuses rather than a node that proves nothing.
 
     The runtime classifies a declared-input miss by this map (ADR-013
     Amendment 2026-09-27): a miss of a PROVEN field is our bug (Tier 1); a
@@ -1691,9 +1690,14 @@ def compute_declared_input_proof(graph: ExecutionGraph) -> dict[NodeID, frozense
     proof: dict[NodeID, frozenset[str]] = {}
     for node_id, data in graph._graph.nodes(data=True):
         info = data["info"]
-        if info.node_type not in _DECLARED_INPUT_PROOF_NODE_TYPES:
+        if info.node_type == NodeType.TRANSFORM:
+            declared = info.declared_input_fields
+        elif info.node_type in (NodeType.AGGREGATION, NodeType.COLLECTOR):
+            declared = info.batch_required_input_fields
+        elif info.node_type == NodeType.SINK:
+            declared = info.declared_required_fields
+        else:
             continue
-        declared = info.declared_input_fields if info.node_type == NodeType.TRANSFORM else info.batch_required_input_fields
         proof[NodeID(str(node_id))] = declared_input_disposition(graph, str(node_id), declared, cache).proven if declared else frozenset()
     return proof
 

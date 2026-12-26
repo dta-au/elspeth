@@ -7,13 +7,14 @@ from collections import Counter
 from pathlib import Path
 
 import pytest
+from pydantic import ValidationError
 
 from elspeth.cli_helpers import instantiate_plugins_from_config
 from elspeth.config_loading import load_settings_from_yaml_string
 from elspeth.contracts.enums import NodeStateStatus, RoutingMode, RunStatus, TerminalOutcome, TerminalPath
 from elspeth.contracts.types import GateName
 from elspeth.core.dag import ExecutionGraph
-from elspeth.core.expression_parser import ExpressionEvaluationError
+from elspeth.core.expression_parser import ExpressionEvaluationError, ExpressionParser
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.factory import RecorderFactory
 from elspeth.core.payload_store import FilesystemPayloadStore
@@ -26,7 +27,10 @@ from tests.integration._helpers import (
     run_pipeline,
 )
 
-_OMIT_POLICY = object()
+_MISSING_POLICY = (
+    "Gate 'threshold' is missing required field 'on_error'. Set on_error to a sink name "
+    "that receives the rows the gate cannot route, or to 'discard' to send them to no output."
+)
 
 
 def _read_jsonl(path: Path) -> list[dict[str, object]]:
@@ -38,7 +42,7 @@ def _read_jsonl(path: Path) -> list[dict[str, object]]:
 def _run_real_csv_gate_pipeline(
     tmp_path: Path,
     *,
-    on_error: str | object = _OMIT_POLICY,
+    on_error: str | None,
     condition: str = "row['id'] == '2' or row['amount'] > 500",
     csv_text: str = "id,amount\n1,not-a-number\n2,750.00\n",
 ):
@@ -47,7 +51,7 @@ def _run_real_csv_gate_pipeline(
     high_path = tmp_path / "high.jsonl"
     standard_path = tmp_path / "standard.jsonl"
     error_path = tmp_path / "gate-errors.jsonl"
-    policy_line = "" if on_error is _OMIT_POLICY else f"    on_error: {on_error}\n"
+    policy_line = "" if on_error is None else f"    on_error: {on_error}\n"
     error_sink = ""
     if on_error == "gate_errors":
         error_sink = f"""
@@ -124,7 +128,7 @@ sinks:
 def _gate_yaml(
     rows: list[dict[str, object]],
     *,
-    on_error: str | object = _OMIT_POLICY,
+    on_error: str | None,
 ) -> str:
     gate: dict[str, object] = {
         "name": "threshold",
@@ -132,7 +136,7 @@ def _gate_yaml(
         "condition": "row['amount'] > 500",
         "routes": {"true": "high_value", "false": "standard"},
     }
-    if on_error is not _OMIT_POLICY:
+    if on_error is not None:
         gate["on_error"] = on_error
     sinks = {
         "high_value": {"plugin": "collect_sink", "config": {"name": "high_value"}},
@@ -277,25 +281,14 @@ def test_gate_on_error_discard_fails_only_bad_row_and_continues(
     ]
 
 
-def test_gate_without_on_error_preserves_fail_fast_execution(
-    tmp_path,
-    monkeypatch,
-) -> None:
-    settings = load_settings_from_yaml_string(
-        _gate_yaml(
-            [
-                {"id": 1, "amount": "not-a-number"},
-                {"id": 2, "amount": 750},
-            ]
-        )
-    )
-    config, graph, db, store = _pipeline_from_settings(settings, tmp_path, monkeypatch)
+def test_gate_without_on_error_is_refused_at_load(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    yaml_text = _gate_yaml([{"id": 1, "amount": "not-a-number"}, {"id": 2, "amount": 750}], on_error=None)
+    with pytest.raises(ValidationError) as refused:
+        load_settings_from_yaml_string(yaml_text)
 
-    with pytest.raises(ExpressionEvaluationError, match="cannot compare str and int"):
-        run_pipeline(config, graph, db, store)
-
-    assert config.sinks["high_value"].rows_written == []
-    assert config.sinks["standard"].rows_written == []
+    assert _MISSING_POLICY in str(refused.value)
+    assert list(tmp_path.iterdir()) == []
 
 
 def test_real_csv_string_gate_error_routes_bad_row_and_later_row_continues(tmp_path: Path) -> None:
@@ -344,12 +337,12 @@ def test_real_csv_exact_numeric_gate_routes_every_string_type_error_without_abor
     ]
 
 
-def test_real_csv_string_gate_error_without_policy_aborts_before_later_row(tmp_path: Path) -> None:
-    with pytest.raises(ExpressionEvaluationError, match="cannot compare str and int"):
-        _run_real_csv_gate_pipeline(tmp_path)
+def test_real_csv_gate_without_policy_is_refused_before_output(tmp_path: Path) -> None:
+    with pytest.raises(ValidationError) as refused:
+        _run_real_csv_gate_pipeline(tmp_path, on_error=None)
 
-    assert _read_jsonl(tmp_path / "high.jsonl") == []
-    assert _read_jsonl(tmp_path / "standard.jsonl") == []
+    assert _MISSING_POLICY in str(refused.value)
+    assert list(tmp_path.iterdir()) == [tmp_path / "rows.csv"]
 
 
 _FORMAT_KEY_SENTINEL = "CUSTOMER_PRIVATE_739"
@@ -391,10 +384,11 @@ def test_real_csv_format_key_miss_routes_as_missing_key_without_the_key(tmp_path
         assert _FORMAT_KEY_SENTINEL not in store.retrieve(event.reason_ref).decode()
 
 
-def test_real_csv_format_key_miss_without_policy_aborts_without_the_key(tmp_path: Path) -> None:
+def test_expression_format_key_miss_omits_the_key() -> None:
     with pytest.raises(ExpressionEvaluationError) as exc_info:
-        _run_real_csv_gate_pipeline(tmp_path, condition=_FORMAT_KEY_CONDITION, csv_text=_FORMAT_KEY_CSV)
+        ExpressionParser(_FORMAT_KEY_CONDITION).evaluate({"amount": f"%({_FORMAT_KEY_SENTINEL})s"})
 
+    assert _FORMAT_KEY_SENTINEL not in str(exc_info.value)
     assert str(exc_info.value) == "%-format key not found in dict (Mod operation)"
     assert exc_info.value.kind == "missing_key"
     assert exc_info.value.__cause__ is None

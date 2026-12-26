@@ -121,6 +121,10 @@ Interpretation:
 - `completed = 1` means the token has a terminal outcome.
 - `outcome = success` means the producer reported successful terminal handling.
 - `outcome = failure` means the producer reported failed terminal handling.
+- For gates, `gate_discarded` means a successful route to `discard`.
+  `gate_error_discarded` means the gate could not choose a route and
+  `on_error: discard` dropped the row. Check the failed gate state for the
+  reason. A named error sink gives `on_error_routed` instead.
 - `outcome = transient` means the path is non-terminal or consumed by another
   producer, such as batch/coalesce handling.
 - `path` explains the producer-declared terminal path.

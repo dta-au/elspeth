@@ -70,6 +70,7 @@ gates:
   fork_to:
     - control_branch
     - treatment_branch
+  on_error: discard
 
 # Screening lives INSIDE the control branch, between its transform and the
 # barrier — `score` is computed by `tag_control` and does not exist before
@@ -80,6 +81,8 @@ gates:
   routes:
     'true': control_gated
     'false': discard
+  # The control transform multiplies the required integer quality by 1.0.
+  on_error: discard
 
 transforms:
 - name: tag_control

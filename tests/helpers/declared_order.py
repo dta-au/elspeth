@@ -46,13 +46,15 @@ def reversed_names(inputs: Path, outputs: Path, *, sources: tuple[str, ...] = ("
         return SourceSpec(plugin="csv", on_success="inbound", options=options, on_validation_failure="discard")
 
     def fork(node_id: str, takes: str, branches: tuple[str, ...]) -> NodeSpec:
-        return _node(node_id, "gate", input=takes, condition="True", routes={"true": "fork", "false": "main"}, fork_to=branches)
+        return _node(
+            node_id, "gate", on_error="discard", input=takes, condition="True", routes={"true": "fork", "false": "main"}, fork_to=branches
+        )
 
     return CompositionState(
         sources={name: source(name) for name in sources},
         nodes=(
             _node("inbound", "queue", input="inbound"),
-            _node("pick", "gate", input="inbound", condition="row['kind']", routes={"z": "to_merge", "a": "to_union"}),
+            _node("pick", "gate", on_error="discard", input="inbound", condition="row['kind']", routes={"z": "to_merge", "a": "to_union"}),
             fork("fork_merge", "to_merge", ("b", "a")),
             _step("from_b", "b", "b2"),
             _step("from_a", "a", "a2"),

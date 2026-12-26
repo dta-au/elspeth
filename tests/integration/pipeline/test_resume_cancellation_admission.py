@@ -137,6 +137,7 @@ gates:
   - name: keep
     input: buffered
     condition: "row['id'] > 0"
+    on_error: discard
     routes: {{"true": kept, "false": discard}}
 transforms:
   - name: lift

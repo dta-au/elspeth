@@ -2473,21 +2473,9 @@ def pipeline_decision_artifact_hash(
 def _gate_condition_authored_artifact_hash(node: NodeSpec) -> str:
     """Material-scoped hash for the planner-authored gate-semantics review.
 
-    The review accepts a gate criterion the PLANNER chose rather than one the
-    user stated verbatim. The hash binds to exactly the three fabrication axes
-    the doctrine names:
-
-    - the ``condition`` expression, which carries both the threshold VALUE and
-      any category LITERAL compared against;
-    - the ``routes`` mapping, whose every destination is material — an inverted
-      route is the precise failure the "never invert stated routes" rule guards,
-      and it changes no other field;
-    - ``fork_to``, because a fork gate's route direction lives there rather than
-      in ``routes``; omitting it would leave that axis unpinned for fork gates.
-
-    ``options`` and ``on_error`` are deliberately excluded: neither changes the
-    criterion the reviewer adjudicated, so editing them should leave an accepted
-    review intact (the minimum-projection doctrine on this function).
+    The condition, route destinations and fork targets determine which rows
+    go where. The review also binds ``on_error`` because it determines whether
+    unroutable rows reach an output. Only ``options`` stays outside the review.
 
     Route insertion order is NOT material — ``stable_hash`` canonicalises the
     mapping by key, so re-ordering the routes cannot drift an accepted review.
@@ -2504,6 +2492,7 @@ class _GateDecisionMatter(TypedDict):
     condition: str | None
     routes: dict[str, str] | None
     fork_to: list[str] | None
+    on_error: str | None
 
 
 class _WebRequestIdentityMatter(TypedDict):
@@ -2524,6 +2513,7 @@ def _gate_condition_authored_matter(node: NodeSpec) -> _GateDecisionMatter:
     return {
         "review_kind": "gate_condition_authored",
         "gate_node_id": node.id,
+        "on_error": node.on_error,
         "condition": node.condition,
         "routes": dict(node.routes) if node.routes is not None else None,
         "fork_to": list(node.fork_to) if node.fork_to is not None else None,
@@ -2541,7 +2531,7 @@ def _gate_condition_authored_matter(node: NodeSpec) -> _GateDecisionMatter:
     "abuse_contact/scraping_reason fields are missing or non-string; never substitutes a default for a "
     "present-but-malformed field",
     test_ref="tests/unit/web/test_interpretation_state.py::test_web_scrape_http_identity_artifact_hash_rejects_malformed_http_mapping",
-    test_fingerprint="57fc3b74a14f0820f42cc7735a67a824da839a868c12c6ae960772b83678d154",
+    test_fingerprint="e78273a816e376e45a84a7978a02212f6a467c3542bcc791c68c6cff17023abc",
 )
 def _web_scrape_http_identity_matter(node: NodeSpec) -> _WebRequestIdentityMatter:
     """What the web_scrape HTTP identity review is about."""
@@ -2611,6 +2601,7 @@ DecisionFactName = Literal[
     "condition",
     "route",
     "fork_to",
+    "on_error",
     "abuse_contact",
     "scraping_reason",
     "allowed_hosts",
@@ -2655,10 +2646,13 @@ def pipeline_decision_facts(node: NodeSpec, all_nodes: Sequence[NodeSpec], *, us
             raise DecisionValuesMissingError(component_id=node.id, missing="condition")
         if not gate["routes"]:
             raise DecisionValuesMissingError(component_id=node.id, missing="routes for its rows")
+        if gate["on_error"] is None or not gate["on_error"].strip():
+            raise DecisionValuesMissingError(component_id=node.id, missing="place for the rows it cannot route (on_error)")
         return (
             DecisionFact("condition", gate["condition"]),
             *(DecisionFact("route", target, label) for label, target in sorted(gate["routes"].items())),
             *(DecisionFact("fork_to", target) for target in gate["fork_to"] or ()),
+            DecisionFact("on_error", gate["on_error"]),
         )
     if user_term == WEB_SCRAPE_HTTP_IDENTITY_USER_TERM:
         try:
@@ -3920,8 +3914,10 @@ _DECISION_STEP_WORDS: Final[Mapping[str, str]] = MappingProxyType(
 def _refuse_unfit_decision_rows(previous: CompositionState, proposed: CompositionState) -> None:
     """Refuse a decision row a write brings in under another name, or on a step it is not about.
 
-    A misplaced row that already stood on the component is left alone: it must
-    not stop the writes that repair the draft.
+    A row that stood on a step it was not about before this write is left
+    alone: it must not stop the writes that repair the draft. A row that stood
+    on its own kind of step is judged again, so the write that makes another
+    kind of step out of that one cannot take the row along.
     """
     decision = InterpretationKind.PIPELINE_DECISION.value
     for source_name, source in proposed.sources.items():
@@ -3934,7 +3930,8 @@ def _refuse_unfit_decision_rows(previous: CompositionState, proposed: Compositio
                 )
     previous_nodes = {node.id: node for node in previous.nodes}
     for node in proposed.nodes:
-        stood = _validated_review_index(previous_nodes[node.id].options) if node.id in previous_nodes else {}
+        earlier = previous_nodes[node.id] if node.id in previous_nodes else None
+        stood = _validated_review_index(earlier.options) if earlier is not None else {}
         for identity, row in _validated_review_index(node.options).items():
             if row["kind"] != decision:
                 continue
@@ -3942,13 +3939,14 @@ def _refuse_unfit_decision_rows(previous: CompositionState, proposed: Compositio
             term_error = composer_pipeline_decision_user_term_error(user_term=user_term, context=f"node {node.id!r}")
             if term_error is not None:
                 raise ValueError(term_error)
-            if identity in stood:
+            if user_term not in STANDING_PIPELINE_DECISION_USER_TERMS or _decision_applies(node, user_term=user_term):
                 continue
-            if user_term in STANDING_PIPELINE_DECISION_USER_TERMS and not _decision_applies(node, user_term=user_term):
-                raise ValueError(
-                    f"the decision {user_term!r} is about {_DECISION_STEP_WORDS[user_term]}, and node {node.id!r} is none; "
-                    "move the row to that step or remove it"
-                )
+            if earlier is not None and identity in stood and not _decision_applies(earlier, user_term=user_term):
+                continue
+            raise ValueError(
+                f"the decision {user_term!r} is about {_DECISION_STEP_WORDS[user_term]}, and node {node.id!r} is none; "
+                "move the row to that step or remove it"
+            )
 
 
 def _open_decision_row(node_id: str, user_term: str) -> InterpretationRequirement:

@@ -145,11 +145,13 @@ gates:
   - name: outer_fork
     input: outer_fork_input
     condition: "True"
+    on_error: discard
     routes: {{"true": fork, "false": discard}}
     fork_to: [outer_a, outer_b]
   - name: inner_fork
     input: outer_a
     condition: "True"
+    on_error: discard
     routes: {{"true": fork, "false": discard}}
     fork_to: [inner_a1, inner_a2]
 coalesce:
@@ -220,11 +222,13 @@ gates:
   - name: outer_fork
     input: outer_fork_input
     condition: "True"
+    on_error: discard
     routes: {{"true": fork, "false": discard}}
     fork_to: [outer_a, outer_b]
   - name: inner_fork
     input: outer_a
     condition: "True"
+    on_error: discard
     routes: {{"true": fork, "false": discard}}
     fork_to: [inner_a1, inner_a2]
 coalesce:
@@ -301,11 +305,13 @@ gates:
   - name: outer_fork
     input: outer_fork_input
     condition: "True"
+    on_error: discard
     routes: {{"true": fork, "false": discard}}
     fork_to: [outer_a, outer_b]
   - name: inner_fork
     input: outer_a
     condition: "True"
+    on_error: discard
     routes: {{"true": fork, "false": discard}}
     fork_to: [inner_a1, inner_a2]
 transforms:
@@ -405,11 +411,13 @@ gates:
   - name: outer_fork
     input: outer_fork_input
     condition: "True"
+    on_error: discard
     routes: {{"true": fork, "false": discard}}
     fork_to: [outer_a, outer_b]
   - name: inner_fork
     input: outer_a
     condition: "True"
+    on_error: discard
     routes: {{"true": fork, "false": discard}}
     fork_to: [inner_a1, inner_a2]
 transforms:
@@ -508,11 +516,13 @@ gates:
   - name: outer_fork
     input: outer_fork_input
     condition: "True"
+    on_error: discard
     routes: {{"true": fork, "false": discard}}
     fork_to: [outer_a, outer_b]
   - name: inner_fork
     input: outer_a
     condition: "True"
+    on_error: discard
     routes: {{"true": fork, "false": discard}}
     fork_to: [inner_a1, inner_a2, inner_a3]
 transforms:

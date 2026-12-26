@@ -61,7 +61,9 @@ def _run(db: LandscapeDB, root: Path, *, fail_at: int | None, retried: bool) -> 
     output, other = CollectSink(name="output"), CollectSink(name="other")
     transform = _StoresAside()
     transform.fail_at, transform.retried = fail_at, retried
-    gate = GateSettings(name="linear_gate", input="gate_in", condition="True", routes={"true": "transform_in", "false": "other"})
+    gate = GateSettings(
+        name="linear_gate", input="gate_in", condition="True", on_error="discard", routes={"true": "transform_in", "false": "other"}
+    )
     wired = wire_transforms([as_transform(transform)], source_connection="transform_in", final_sink="output")
     sinks = {"output": as_sink(output), "other": as_sink(other)}
     config = PipelineConfig(sources={"primary": as_source(source)}, transforms=[as_transform(transform)], sinks=sinks, gates=[gate])

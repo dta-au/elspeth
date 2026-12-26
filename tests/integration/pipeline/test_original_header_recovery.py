@@ -537,7 +537,7 @@ def test_existing_append_target_resumes_with_mapped_headers_before_first_write(
         if cut == "before_transform":
             patcher.setattr(TransformExecutor, "execute_transform", interrupt)
         else:
-            patcher.setattr(SinkExecutor, "_run_sink_boundary_checks", interrupt)
+            patcher.setattr(SinkExecutor, "_check_rows", interrupt)
         result = CliRunner().invoke(app, ["--no-dotenv", "run", "-s", str(settings), "--execute"])
     assert result.exit_code != 0 and "interrupted before first sink write" in result.output, (result.output, result.exception)
     assert target.read_text() == original

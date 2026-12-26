@@ -42,6 +42,7 @@ gates:
   fork_to:
     - replica_a
     - replica_b
+  on_error: discard
 
 row_unions:
 # List form: each branch name is its own input connection. Declared order is

@@ -231,7 +231,7 @@ table.tbl{border-collapse:collapse;width:100%;font-size:16px}
   <div class="pipe">
     <div class="node src"><small>Source</small>8 transactions</div><span class="arrow">→</span>
     <div class="node gt"><small>Gate</small>amount &gt; 1000?</div><span class="arrow">→</span>
-    <div class="stack"><div class="node sk"><small>Sink</small>high_values.csv</div><div class="node sk"><small>Sink</small>normal.csv</div></div>
+    <div class="stack"><div class="node sk"><small>Sink</small>high_values.csv</div><div class="node sk"><small>Sink</small>normal.csv</div><div class="node sk"><small>Sink</small>gate_errors.csv</div></div>
   </div>
   <aside class="notes"><p>This is the tutorial's own welcome copy, so it is the same wording participants will meet in the product. Give the concrete example on screen: 8 transactions come in; a rule sends the ones over $1000 to one file and the rest to another. That is a pipeline. Everything in the hour is a variation on it.</p></aside>
 </section>
@@ -280,7 +280,7 @@ table.tbl{border-collapse:collapse;width:100%;font-size:16px}
       </div>
       <div style="display:flex;flex-direction:column;background:var(--color-surface-inspector)">
         <div class="tabs"><span class="tab on">Graph</span><span class="tab">Spec</span><span class="tab">YAML</span><span class="tab">Run</span><span style="margin-left:auto;font-size:12px;color:var(--color-text-muted);padding:6px 10px">Plugin catalog · Focus graph</span></div>
-        <div class="body" style="flex:1;display:grid;place-items:center"><div class="pipe"><div class="node src"><small>Source</small>transactions</div><span class="arrow">→</span><div class="node gt"><small>Gate</small>amount_threshold</div><span class="arrow">→</span><div class="stack"><div class="node sk"><small>Sink</small>high_values</div><div class="node sk"><small>Sink</small>output</div></div></div></div>
+        <div class="body" style="flex:1;display:grid;place-items:center"><div class="pipe"><div class="node src"><small>Source</small>transactions</div><span class="arrow">→</span><div class="node gt"><small>Gate</small>amount_threshold</div><span class="arrow">→</span><div class="stack"><div class="node sk"><small>Sink</small>high_values</div><div class="node sk"><small>Sink</small>output</div><div class="node sk"><small>Sink</small>gate_errors</div></div></div></div>
       </div>
     </div>
     <div class="bar" style="border-top:1px solid var(--color-border);border-bottom:0"><span>Validation: <b style="color:var(--color-success)">Passed</b></span><span>Audit: <b style="color:var(--color-success)">Ready</b></span><span style="margin-left:auto" class="btn">Save for review</span><span class="btn">Import YAML</span><span class="btn danger">Run pipeline</span></div>
@@ -328,7 +328,7 @@ table.tbl{border-collapse:collapse;width:100%;font-size:16px}
 <section class="slide section-title" data-seg="3">
   <div class="kicker"><span class="seg">Segment 3 · 11–24 min</span><span class="mode hands">Hands-on</span></div>
   <h1>Your first pipeline</h1>
-  <p>Input: 8 transactions (<code>id, name, amount, category</code>).<br>Rule: amount &gt; 1000 → <code>high_values.csv</code>; everything else → <code>normal.csv</code>.</p>
+  <p>Input: 8 transactions (<code>id, name, amount, category</code>).<br>Rule: amount &gt; 1000 → <code>high_values.csv</code>; amount ≤ 1000 → <code>normal.csv</code>.</p>
   <p style="font-size:18px">Bonus outcome: afterwards, ask "why did Bob's $1500 go to high_values?" and get an answer.</p>
   <aside class="notes"><p>Everyone builds the threshold-gate pipeline from your-first-pipeline.md Option B. Build alongside on the projector, half a step ahead.</p></aside>
 </section>
@@ -349,6 +349,7 @@ table.tbl{border-collapse:collapse;width:100%;font-size:16px}
 Build a pipeline that routes rows with
 amount &gt; 1000 to a high_values CSV output
 and all other rows to a normal CSV output.
+Send rows the gate cannot route to a gate_errors CSV output.
 Validate it before running.</pre><p class="mini">Prompt from <code>docs/guides/your-first-pipeline.md</code>, Option B.</p></div>
   </div>
   <aside class="notes"><p>Circulate. Common stumbles: (1) someone types before uploading — ask them to attach the file and clarify the request; (2) a "Source data" / "Data contract" card appears — that is Segment 4's topic, tell them to read it and Acknowledge; (3) the disclosure dialog on Run — read it out: "This run leaves the composer and uses your stored credentials".</p></aside>
@@ -359,8 +360,8 @@ Validate it before running.</pre><p class="mini">Prompt from <code>docs/guides/y
   <h2>Reading a proposal card when one is pending</h2>
   <div class="cols">
     <div class="pcard" style="align-self:start"><div class="hd"><span>Proposed: set_pipeline</span><span class="chip">audit 8c1d4b7e</span></div>
-      <div style="font-size:14px;margin-bottom:6px">Route transactions by amount into two CSV outputs.</div>
-      <div style="font-size:14px"><b>Why:</b> the request names a threshold of 1000 and two outputs.<br><b>Affects:</b> transactions (source), amount_threshold (gate), high_values, output (sinks)</div>
+      <div style="font-size:14px;margin-bottom:6px">Route by amount and keep gate errors separately.</div>
+      <div style="font-size:14px"><b>Why:</b> the request names a threshold of 1000 and three outputs.<br><b>Affects:</b> transactions (source), amount_threshold (gate), high_values, output, gate_errors (sinks)</div>
       <details style="font-size:13px;margin:8px 0"><summary>View arguments (JSON)</summary></details>
       <span class="btn primary">Accept</span> <span class="btn">Reject</span></div>
     <div class="col"><ul>
@@ -379,10 +380,10 @@ Validate it before running.</pre><p class="mini">Prompt from <code>docs/guides/y
   <div class="kicker"><span class="seg">Segment 3 · Your first pipeline</span><span class="mode hands">Hands-on</span></div>
   <h2>The graph</h2>
   <div class="cols">
-    <div><div class="pipe" style="margin-top:10px"><div class="node src"><small>Source</small>transactions</div><span class="arrow">→</span><div class="node gt"><small>Gate</small>amount_threshold</div><span class="arrow">→</span><div class="stack"><div class="node sk"><small>Sink</small>high_values</div><div class="node sk"><small>Sink</small>output</div></div></div>
+    <div><div class="pipe" style="margin-top:10px"><div class="node src"><small>Source</small>transactions</div><span class="arrow">→</span><div class="node gt"><small>Gate</small>amount_threshold</div><span class="arrow">→</span><div class="stack"><div class="node sk"><small>Sink</small>high_values</div><div class="node sk"><small>Sink</small>output</div><div class="node sk"><small>Sink</small>gate_errors</div></div></div>
       <div class="card paper" style="font-size:14px"><b>amount_threshold config</b> <span class="tb tb-gate">gate</span><div class="hr"></div><b>Settings</b><br>Condition &nbsp; <code>row['amount'] &gt; 1000</code><br><details><summary>Connections &amp; schema</summary></details></div></div>
     <div class="col"><ul>
-      <li><code>Graph</code> tab: one source, one gate, two sinks</li>
+      <li><code>Graph</code> tab: one source, one gate, three sinks</li>
       <li>Click a node → <code>&lt;id&gt; config</code>, <code>Settings</code>, <code>Connections &amp; schema</code></li>
       <li>Node label ends with its state: "passed validation" / "has warnings" / "has validation errors" / "not yet validated"</li>
       <li><code>Focus graph</code> (<kbd>Ctrl+Shift+G</kbd>) for full screen</li>
@@ -398,11 +399,11 @@ Validate it before running.</pre><p class="mini">Prompt from <code>docs/guides/y
     <div class="card paper" style="font-size:15px;align-self:start"><b>amount_threshold</b> &nbsp;<span class="tb tb-gate">gate</span><div class="hr"></div>
       <div class="row"><span>Reads from</span><code>gate_in</code></div>
       <div class="row"><span>Routes</span><span><code>'true'</code> → high_values · <code>'false'</code> → output</span></div>
-      <div class="row"><span>On error</span><span>dropped (recorded in the audit trail)</span></div></div>
+      <div class="row"><span>On error</span><span>gate_errors</span></div></div>
     <div class="col"><ul>
       <li><code>Spec</code> tab: <code>Sources</code> / <code>Nodes</code> / <code>Outputs</code>, each with a one-sentence description</li>
       <li>Routing in plain English: "Reads from", "Then", "Routes", "Rows failing validation"</li>
-      <li>"dropped (recorded in the audit trail)" — even a discard is evidence</li>
+      <li>Every gate needs <code>on_error</code>. Here <code>gate_errors</code> keeps any row the gate cannot route.</li>
     </ul></div>
   </div>
   <aside class="notes"><p>The Spec tab is what a reviewer who does not read YAML reads. Point at the Routes line on the gate.</p></aside>
@@ -425,7 +426,9 @@ gates:
   input: gate_in
   condition: row['amount'] &gt; 1000
   routes: {'true': high_values, 'false': output}
+  on_error: gate_errors
 sinks:
+  gate_errors: {plugin: csv, on_write_failure: discard, options: {…}}
   output:      {plugin: csv, on_write_failure: discard, options: {…}}
   high_values: {plugin: csv, on_write_failure: discard, options: {…}}</pre>
     <div class="col"><ul>
@@ -471,7 +474,7 @@ sinks:
       <li><code>Runs (n)</code> opens the history drawer</li>
     </ul></div>
   </div>
-  <aside class="notes"><p>Ask them to find the count 4 / 4 across the two sinks. Then: "The content hash is how you prove, later, that the file an auditor holds is the file this run wrote."</p></aside>
+  <aside class="notes"><p>Ask them to find the count 4 / 4 across the two successful routes. Then: "The content hash is how you prove, later, that the file an auditor holds is the file this run wrote."</p></aside>
 </section>
 
 <section class="slide" data-seg="4">
@@ -480,7 +483,7 @@ sinks:
   <p style="font-size:20px"><span class="tb tb-source">source</span> &nbsp;<span class="tb tb-transform">transform</span> &nbsp;<span class="tb tb-gate">gate</span> &nbsp;<span class="tb tb-sink">sink</span> &nbsp;<span class="tb tb-aggregation">aggregation</span> &nbsp;<span class="tb tb-coalesce">coalesce</span></p>
   <ul>
     <li>Structure: <strong>source</strong>, <strong>transform</strong>, <strong>gate</strong>, <strong>sink</strong> (the user's output), <strong>edge</strong> / connection, <strong>node</strong></li>
-    <li><strong>Discard</strong> vs <strong>quarantine</strong>: <code>discard</code> drops the row but records it; a production pipeline routes failures to a quarantine sink for review instead</li>
+    <li><strong>Discard</strong> vs <strong>quarantine</strong>: <code>discard</code> sends the row to no output but records it; a production pipeline routes failures to a quarantine sink for review instead</li>
     <li>The word <strong>fork</strong> will mean two things later — a pipeline branch, and forking a chat message. Always say which.</li>
   </ul>
   <aside class="notes"><p>The tutorial's own caveat, verbatim: "This worked example sets validation failures to 'discard' … A production pipeline routes non-conformant rows to a quarantine sink for review instead of dropping them."</p></aside>

@@ -137,7 +137,7 @@ elspeth run --settings examples/threshold_gate/settings.yaml --execute</pre>
         Check the files and audit trail
        </h3>
        <p>
-        Open <code>examples/threshold_gate/output/</code>. Alice’s amount of 500 belongs in <code>normal.csv</code>. Bob’s 1,500 belongs in <code>high_values.csv</code>.
+        Open <code>examples/threshold_gate/output/</code>. Alice’s amount of 500 belongs in <code>normal.csv</code>. Bob’s 1,500 belongs in <code>high_values.csv</code>. The gate can judge every sample row, so none go to <code>gate_errors.csv</code>.
        </p>
        <p>Open the latest run in the terminal inspector. Select a node to see its details, then press <kbd>q</kbd> to exit.</p>
        <pre class="copyable">elspeth explain --run latest --database examples/threshold_gate/runs/audit.db</pre>

@@ -13,7 +13,8 @@ both halves the runtime relies on:
 
 These tests pin the predicate (presence needs no closedness term — an OPEN
 participating upstream proves), its two conservative edges (no predecessor,
-any DIVERT in-edge), the per-kind map (transforms and the batch seams), and
+any DIVERT in-edge), the per-kind map (transforms, the batch seams and
+outputs), and
 that the builder publishes it after the rule-9 DIVERT edges.
 """
 
@@ -159,7 +160,23 @@ class TestComputeDeclaredInputProof:
 
         proof = schema_validation.compute_declared_input_proof(graph)
 
-        assert proof == {"t": frozenset({"b"}), "t_empty": frozenset(), "agg": frozenset({"b"})}
+        assert proof == {"t": frozenset({"b"}), "t_empty": frozenset(), "agg": frozenset({"b"}), "sink": frozenset()}
+
+    @pytest.mark.parametrize(
+        ("source_schema", "proven"),
+        [
+            pytest.param({"mode": "flexible", "fields": ["b: str"]}, frozenset({"b"}), id="promised"),
+            pytest.param(_OBSERVED, frozenset(), id="not-promised"),
+        ],
+    )
+    def test_an_output_has_an_entry_for_the_fields_it_requires(self, source_schema: dict[str, object], proven: frozenset[str]) -> None:
+        """The error edge brings failed rows and takes nothing from the promise over the live edge."""
+        graph = _consumer_graph(source_schema)
+        graph.add_node("out", node_type=NodeType.SINK, plugin_name="json", config={}, declared_required_fields=frozenset({"b"}))
+        graph.add_edge("src0", "out", label="on_success", mode=RoutingMode.MOVE)
+        graph.add_edge("t", "out", label="__error__", mode=RoutingMode.DIVERT)
+
+        assert schema_validation.compute_declared_input_proof(graph)["out"] == proven
 
     def test_batch_required_input_fields_is_batch_node_only(self) -> None:
         with pytest.raises(GraphValidationError, match="batch_required_input_fields is only meaningful"):
@@ -202,6 +219,7 @@ gates:
   - name: split
     input: fork_input
     condition: "True"
+    on_error: discard
     routes: {{"true": fork, "false": discard}}
     fork_to: [ctl, trt]
 transforms:
@@ -285,6 +303,7 @@ gates:
   - name: g
     input: rows
     condition: "True"
+    on_error: discard
     routes: {{'true': fork, 'false': out}}
     fork_to: [pa, pb]
 transforms:

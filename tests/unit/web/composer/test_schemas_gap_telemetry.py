@@ -246,7 +246,7 @@ class TestSchemasGapTelemetry:
                         "plugin": None,
                         "input": "rows",
                         "on_success": None,
-                        "on_error": None,
+                        "on_error": "discard",
                         "options": {},
                         "condition": "row['x'] > 0",
                         "routes": {"main": "row['x'] > 0"},

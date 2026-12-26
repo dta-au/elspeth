@@ -75,6 +75,7 @@ gates:
   - name: variant_fork
     input: routed
     condition: "True"
+    on_error: discard
     routes:
       'true': fork
       'false': output
@@ -299,6 +300,7 @@ row_unions:
   - name: nested_fork
     input: control_staged
     condition: "True"
+    on_error: discard
     routes:
       'true': fork
       'false': control_ready
@@ -379,6 +381,7 @@ row_unions:
   - name: nested_fork
     input: control_staged
     condition: "True"
+    on_error: discard
     routes:
       'true': fork
       'false': control_ready
@@ -458,6 +461,7 @@ row_unions:
   - name: downstream_fork
     input: after_union_out
     condition: "True"
+    on_error: discard
     routes:
       'true': fork
       'false': output
@@ -508,6 +512,7 @@ row_unions:
   - name: downstream_fork
     input: union_out
     condition: "True"
+    on_error: discard
     routes:
       'true': fork
       'false': output
@@ -541,6 +546,7 @@ transforms:
   - name: parallel_fork
     input: parallel_in
     condition: "True"
+    on_error: discard
     routes:
       'true': fork
       'false': output
@@ -619,6 +625,7 @@ gates:
   - name: fork_alpha
     input: routed_a
     condition: "True"
+    on_error: discard
     routes:
       'true': fork
       'false': output
@@ -626,6 +633,7 @@ gates:
   - name: fork_beta
     input: routed_b
     condition: "True"
+    on_error: discard
     routes:
       'true': fork
       'false': output
@@ -708,6 +716,7 @@ gates:
   - name: variant_fork
     input: routed
     condition: "True"
+    on_error: discard
     routes:
       'true': fork
       'false': output
@@ -969,15 +978,13 @@ _MID_GATE = """
   - name: mid_gate
     input: control_mid
     condition: "True"
+    on_error: discard
     routes:
       'true': control_gated
       'false': control_gated
 """
 
-_MID_GATE_DIVERT = _MID_GATE.replace(
-    '    condition: "True"',
-    '    on_error: errors\n    condition: "True"',
-)
+_MID_GATE_DIVERT = _MID_GATE.replace("on_error: discard", "on_error: errors")
 
 _MID_GATE_BRANCH_TRANSFORMS = """
 transforms:
@@ -1061,6 +1068,7 @@ class TestRowUnionDivertWarnings:
   - name: parallel_fork
     input: parallel_in
     condition: "True"
+    on_error: discard
     routes:
       'true': fork
       'false': output
@@ -1217,10 +1225,10 @@ coalesce:
             tail="",
             extra_sinks=_error_sink(tmp_path),
         ).replace(
-            "    input: routed\n    condition:",
-            "    input: routed\n    on_error: errors\n    condition:",
-            1,
+            '    input: routed\n    condition: "True"\n    on_error: discard',
+            '    input: routed\n    condition: "True"\n    on_error: errors',
         )
+        assert yaml_text.count('    condition: "True"\n    on_error: errors') == 1
 
         graph = _build_graph(yaml_text)
 
@@ -1268,6 +1276,7 @@ gates:
   - name: variant_fork
     input: routed
     condition: "True"
+    on_error: discard
     routes:
       'true': fork
       'false': output
@@ -1354,6 +1363,7 @@ gates:
   - name: outer_fork
     input: routed
     condition: "True"
+    on_error: discard
     routes:
       'true': fork
       'false': a_output
@@ -1361,6 +1371,7 @@ gates:
   - name: later_fork
     input: batch_out
     condition: "False"
+    on_error: discard
     routes:
       'true': fork
       'false': a_control_ready

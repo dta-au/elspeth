@@ -27,6 +27,7 @@ from elspeth.contracts.sink_effects import (
     SinkEffectPrepareRequest,
     SinkEffectReconcileResult,
 )
+from elspeth.contracts.types import NodeID
 from tests.fixtures.base_classes import _TestSinkBase
 
 
@@ -37,6 +38,15 @@ def reach_the_check_at_the_write(monkeypatch: pytest.MonkeyPatch) -> None:
     the first check works, so its tests have to say that it did not.
     """
     monkeypatch.setattr("elspeth.engine.executors.sink.run_boundary_checks", lambda *, inputs, outputs: None)
+
+
+def required_fields_promised_to(*sinks: Any) -> dict[NodeID, frozenset[str]]:
+    """The proof of a build in which a source or transform promises each sink every field it requires.
+
+    A required field that a row lacks is then lost by our code and ends the
+    run. Without the promise the sink refuses that row alone.
+    """
+    return {NodeID(sink.node_id): frozenset(sink.declared_required_fields) for sink in sinks}
 
 
 @dataclass(slots=True)

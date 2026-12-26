@@ -1032,6 +1032,11 @@ class RowProcessor:
             raise OrchestrationInvariantError(f"Node ID '{node_id}' missing from traversal step map")
         return self._node_step_map[node_id]
 
+    @property
+    def declared_input_proof(self) -> Mapping[NodeID, frozenset[str]]:
+        """The build's declared-input proof, which the sink writes need too."""
+        return self._traversal.declared_input_proof
+
     def resolve_sink_step(self) -> int:
         """Resolve the audit step index for sink writes.
 
