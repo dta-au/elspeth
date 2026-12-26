@@ -838,10 +838,11 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
   all it read, or it gave none. The exit code stays 0, and the JSON events are unchanged.
 - A row that does not fit what its output declares no longer ends the run. A null, a wrong type, an extra field or a missing
   field costs that row: it goes the `on_write_failure` way of the output, the audit record names the field and the error
-  type, and the other rows are written. A message about a row that does not fit a batch step no longer calls it a schema bug.
+  type, and the other rows are written. A message about a row that does not fit a step no longer calls it a schema bug.
 - A row that failed at a transform, a gate or a batch counts as failed wherever it ends. If its `on_error` output refused it
   and a fallback took it, the run could end `completed` with exit code 0. The closing line, the JSON events, the web page
-  and the MCP reports now count it as failed. The lists of failed rows by step hold each row that its `on_error` output refused.
+  and the MCP reports now count it as failed. The lists of failed rows by step also hold a row that failed at a transform or
+  a batch and that its `on_error` output refused. They still leave out a row that failed at a gate.
 - A row that lacks one of a source's `guaranteed_fields` no longer ends the run: only that row is rejected, and it goes where
   `on_validation_failure` says. A `text` or `blob_rows` source with a guarantee that no row can meet is refused before the run.
 - The closing line of `elspeth run` and `elspeth resume`, and their JSON output, count the records that a source discarded.
