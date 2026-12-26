@@ -17,14 +17,21 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from queue import Empty, SimpleQueue
 from time import monotonic
-from weakref import WeakKeyDictionary, WeakSet
+from types import TracebackType
+from weakref import WeakKeyDictionary
 
 from sqlalchemy import event
 from sqlalchemy.engine import Connection, Engine, ExceptionContext
 from sqlalchemy.exc import SQLAlchemyError
 
 from elspeth.contracts.coordination import DEFAULT_RUN_LIVENESS_WINDOW_SECONDS
-from elspeth.core.landscape.server_lock_waits import end_waits, longest_wait, longest_wait_of_run, name_sessions
+from elspeth.core.landscape.server_lock_waits import (
+    end_waits,
+    longest_wait_of_run,
+    name_sessions,
+    sessions_of_the_main_thread,
+    waiting_sessions,
+)
 
 __all__ = [
     "START_STOPS",
@@ -104,11 +111,9 @@ class RunLockWaits:
         self._interrupted = False
         self._gave_up = threading.Event()
         self._previous: RunLockWaits | None = None
-        #: The transactions that have asked for a lock and do not have it yet.
-        self.waiting: WeakSet[HeldLockWait] = WeakSet()
+        #: The transactions that have asked for a lock and do not have it yet. Each leaves the set however its wait ends.
+        self.waiting: set[HeldLockWait] = set()
         self._server: _ServerWatch | None = None
-        #: Since when this run has been refused a lock that is not its own, or None. Only for waits in this process.
-        self.held_since: float | None = None
         #: The write transactions of the run that are open now, and when the last one ended. On SQLite each has the write lock.
         self.writing: set[HeldLockWait] = set()
         self.wrote_until = 0.0
@@ -118,6 +123,13 @@ class RunLockWaits:
     @property
     def run_id(self) -> str:
         return self._run_id
+
+    @property
+    def held_since(self) -> float | None:
+        """Since when this run has been refused a lock that is not its own, or None. Only for waits in this process."""
+        # A copy: other threads begin and end their waits meanwhile.
+        refused = [wait.since for wait in tuple(self.waiting) if wait.refused]
+        return None if self.writing or not refused else max(min(refused), self.wrote_until)
 
     def tell(self, lock: str, waited: float) -> None:
         self.told = monotonic()
@@ -222,17 +234,23 @@ class RunLockWaits:
     def second_signal(self) -> bool:
         """End the waits of a stopped run, for whoever receives the signals of the process.
 
-        False means that the run waits for no lock, or that this was done
-        before: the signal then has its ordinary effect on the process.
+        False means that the main thread waits for no lock, or that this was
+        done before: the signal then has its ordinary effect on the process. A
+        wait of another thread, such as the heartbeat's, ends too, but it says
+        nothing about the work that the signal is to interrupt.
         """
         if self._interrupted or not self.stopping:
             return False
-        if self.waiting:
+        waits = tuple(self.waiting)
+        if waits:
             self.give_up()
-        elif self._server is None or not self._server.ends_a_wait():
-            return False
+        self._interrupted = any(wait.of_main_thread for wait in waits) or (self._server is not None and self._server.ends_a_wait())
+        return self._interrupted
+
+    def interrupting_signal(self) -> None:
+        """End the waits of a stopped run for a signal that interrupts the process whatever waits."""
+        self.second_signal()
         self._interrupted = True
-        return True
 
     @property
     def ended_in_server(self) -> bool:
@@ -264,7 +282,7 @@ class _ServerWatch:
         self._thread.join(timeout=_ANSWER_SECONDS)
 
     def ends_a_wait(self) -> bool:
-        """End a wait of the run in the server now. False: there is none, or the server does not answer."""
+        """End the waits of the run in the server now. False: the main thread has none there, or the server does not answer."""
         answer: SimpleQueue[bool] = SimpleQueue()
         self._requests.put(answer)
         try:
@@ -287,10 +305,13 @@ class _ServerWatch:
                     looked = monotonic()
                 if not self._run.gave_up and not self._run.stopping:
                     continue
-            waits = False
+            waits: frozenset[int] = frozenset()
+            of_main_thread = False
             try:
                 with self._engine.connect() as conn:
-                    waits = longest_wait(conn, self._name) is not None
+                    waits = waiting_sessions(conn, self._name)
+                    # Asked before the end of the wait: the main thread then gives its session back.
+                    of_main_thread = not waits.isdisjoint(sessions_of_the_main_thread(self._engine))
                     now = monotonic()
                     seen_since = None if not waits else seen_since or now
                     if waits and (asked is not None or (seen_since is not None and now - seen_since >= _AFTER_A_STOP_SECONDS)):
@@ -302,7 +323,7 @@ class _ServerWatch:
                 # The run's own statement finds a database that is away.
                 logger.debug("The lock waits of a stopped run could not be read: %s", type(exc).__name__)
             if asked is not None:
-                asked.put(waits)
+                asked.put(of_main_thread)
 
     def _tell_of_a_wait(self) -> None:
         """Say in the log what the run's own thread cannot say while it is inside the server."""
@@ -397,6 +418,10 @@ class HeldLockWait:
 
     A transaction that starts after a stop that ends the waits belongs to the
     orderly end of the run and keeps its caller's own limit.
+
+    The wait is over when the lock is granted, when a request ends with an
+    error, or at the end of a ``with`` block. A caller that calls only
+    :meth:`goes_on` or :meth:`may_repeat` needs such a block.
     """
 
     def __init__(self, engine: Engine, lock: str) -> None:
@@ -406,9 +431,23 @@ class HeldLockWait:
         self._run = None if run is None or run.limited or run.stopping else run
         self._stopped_since: float | None = None
         self._lock = lock
-        self._since = monotonic()
+        self.since = monotonic()
+        #: Whether somebody else held the lock at a request.
+        self.refused = False
+        self.of_main_thread = threading.current_thread() is threading.main_thread()
         self._reported: float | None = None
         self._granted = False
+
+    def __enter__(self) -> HeldLockWait:
+        return self
+
+    def __exit__(self, _type: type[BaseException] | None, _exc: BaseException | None, _traceback: TracebackType | None) -> None:
+        self.over()
+
+    def over(self) -> None:
+        """The caller no longer waits. For a signal and for a reader of the run's state the run then waits for nothing here."""
+        if self._registered is not None:
+            self._registered.waiting.discard(self)
 
     @contextmanager
     def asking(self) -> Iterator[None]:
@@ -419,14 +458,16 @@ class HeldLockWait:
             yield
         except KeyboardInterrupt:
             if self._granted or not self.interrupted():
+                self.over()
                 raise
+        except BaseException:
+            self.over()
+            raise
 
     def granted(self) -> None:
         """The caller has the lock. An interrupt from now on is one in its work."""
         self._granted = True
-        if self._registered is not None:
-            self._registered.waiting.discard(self)
-            self._registered.held_since = None
+        self.over()
 
     @contextmanager
     def writing(self) -> Iterator[None]:
@@ -484,7 +525,7 @@ class HeldLockWait:
         return True
 
     def _stopped(self) -> LockWaitStopped:
-        waited = monotonic() - self._since
+        waited = monotonic() - self.since
         return LockWaitStopped(f"Stopped after {waited:.0f} s of waiting for {self._lock}. The waiting transaction did not run.")
 
     def goes_on(self) -> bool:
@@ -495,10 +536,8 @@ class HeldLockWait:
         """
         if not self.may_repeat() or (run := self._run) is None:
             return False
-        now = monotonic()
-        if run.held_since is None and not run.writing:
-            run.held_since = max(self._since, run.wrote_until)
-        waited = now - self._since
+        self.refused = True
+        waited = monotonic() - self.since
         if self._reported is None or waited - self._reported >= _REPORT_SECONDS:
             self._reported = waited
             run.tell(self._lock, waited)

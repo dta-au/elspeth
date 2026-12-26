@@ -12,11 +12,12 @@ from pydantic import ValidationError
 from sqlalchemy import select, update
 from typer.testing import CliRunner
 
+from elspeth import cli, managed
 from elspeth.cli import app, bootstrap_and_run
 from elspeth.cli_payload import payload_policy
 from elspeth.contracts.enums import RunMode
 from elspeth.contracts.payload_identity import PayloadLedgerError
-from elspeth.core.config import PayloadStoreSettings
+from elspeth.core.config import LandscapeSettings, PayloadStoreSettings
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.factory import RecorderFactory
 from elspeth.core.landscape.schema import runs_table
@@ -271,6 +272,42 @@ def test_the_early_check_of_a_resume_leaves_a_database_that_a_secret_names_to_th
     secrets.assert_called_once()
     assert result.exit_code == 1, result.output
     assert "payloads_purged" not in result.stderr
+
+
+def test_the_early_check_of_a_resume_leaves_a_payload_folder_that_a_secret_names_to_the_resume(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A managed deployment has one payload folder. The settings file names another one until the secret is loaded."""
+    settings = _make_jsonl_settings(tmp_path)
+    run_id = bootstrap_and_run(settings).run_id
+    config = yaml.safe_load(settings.read_text())
+    folder = config["payload_store"]["base_path"]
+    config["payload_store"]["base_path"] = str(tmp_path / "another")
+    config["secrets"] = {
+        "source": "keyvault",
+        "vault_url": "https://example.vault.azure.net",
+        "mapping": {"ELSPETH_PAYLOAD_STORE__BASE_PATH": "payload-folder"},
+    }
+    settings.write_text(yaml.dump(config))
+    monkeypatch.setenv("ELSPETH_PAYLOAD_STORE__BASE_PATH", "")
+    monkeypatch.delenv("ELSPETH_PAYLOAD_STORE__BASE_PATH")
+
+    def load(_config: object) -> list[object]:
+        monkeypatch.setenv("ELSPETH_PAYLOAD_STORE__BASE_PATH", folder)
+        return []
+
+    admitted: list[str] = []
+
+    def admit(_landscape: LandscapeSettings, payloads: PayloadStoreSettings) -> None:
+        admitted.append(str(payloads.base_path))
+
+    monkeypatch.setattr(cli, "admit_pipeline_stores", admit)
+    monkeypatch.setattr(managed, "admit_pipeline_stores", admit)
+    with patch("elspeth.cli.load_secrets_from_config", side_effect=load) as secrets:
+        result = CliRunner().invoke(app, ["resume", run_id, "-s", str(settings), "--format", "json"])
+    secrets.assert_called_once()
+    assert result.exit_code == 1, result.output
+    assert set(admitted) == {folder}
 
 
 @pytest.mark.parametrize("flags", [[], ["--execute"]])

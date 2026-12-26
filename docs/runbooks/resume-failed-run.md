@@ -435,12 +435,15 @@ the process: Ctrl-C, or a stop of the web server. The run then waits for up to
 80 seconds more, so that its finished rows are written if the lock is released
 by then. After that nothing of the waiting write has run, and each write that
 ends the run asks once, for half a second or a little more. A second Ctrl-C
-skips the rest of the 80 seconds, and the command ends after about ten seconds.
-A third one ends the process at once. The run is recorded as interrupted if the
-database can be written by then, or as complete if only its last writes were
-missing. Otherwise its record keeps the status `running`, and you resume the run
-when the lock is released. An export of the audit record comes after the run's
-end: one Ctrl-C ends it, and `elspeth export-resume` finishes it.
+skips the rest of the 80 seconds, and the command usually ends within five
+seconds. A third one ends the process at once. The run is recorded as
+interrupted if the database can be written by then, or as complete if only its
+last writes were missing. Otherwise its record keeps the status `running`. You
+resume the run when the lock is released and the ended process no longer counts
+as working on the run, at most 80 seconds after it ended. A resume before that
+is refused with `Run is in progress under live leader`. An export of the audit
+record comes after the run's end: one Ctrl-C ends it, and
+`elspeth export-resume` finishes it.
 
 The cancel action of the web service does not end the wait of a run that has
 begun to read its rows. The run stays at "cancelling" until the lock is

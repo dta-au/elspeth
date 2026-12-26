@@ -1049,7 +1049,11 @@ class RunLifecycleCoordinator:
                     _check_combined_coordination_latch()
                     # The run is complete, and the export does not look for a stop. So the
                     # first Ctrl-C ends it, also while it waits for a lock.
-                    with interrupt_context(active_event, ends_waits=lock_waits.second_signal) if shutdown_event is None else nullcontext():
+                    with (
+                        interrupt_context(active_event, end_waits=lock_waits.interrupting_signal)
+                        if shutdown_event is None
+                        else nullcontext()
+                    ):
                         self.execute_export_phase(
                             factory,
                             run.run_id,

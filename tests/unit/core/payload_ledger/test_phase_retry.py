@@ -319,6 +319,23 @@ class PhaseRetryCases:
         assert deadline.end - float(deadline) == pytest.approx(2.5, abs=1.0)
         assert counts.exhausted.added == []
 
+    @pytest.mark.parametrize("way", ["saved", "stop", "limit"])
+    def test_a_step_that_no_longer_waits_is_no_wait_of_the_run(self, ledger_db: LandscapeDB, tmp_path: Path, way: str) -> None:
+        """However the wait ended, and while somebody still has its error."""
+        store = _store(ledger_db, tmp_path)
+        release, stop = Event(), Event()
+        waits = RunLockWaits(ledger_db.engine, run_id="a-run", stop=stop)
+        with waits.at_work(), hold_database(ledger_db, release), ThreadPoolExecutor(1) as pool:
+            if way == "limit":
+                waits.limit()
+            else:
+                pool.submit(lambda: (sleep(1.5), (release if way == "saved" else stop).set()))
+            expected = {"stop": LockWaitStopped, "limit": (PayloadContentionError, PayloadDeadlineError)}.get(way)
+            with nullcontext() if expected is None else pytest.raises(expected):
+                store.acquire(_DATA, deadline=OperationDeadline(monotonic() + 0.5))
+            assert not waits.waiting
+            assert waits.held_since is None
+
     def test_a_stop_ends_the_wait_for_a_held_lock(self, ledger_db: LandscapeDB, tmp_path: Path, counts: Counts) -> None:
         store = _store(ledger_db, tmp_path)
         stop = Event()

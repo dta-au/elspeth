@@ -295,7 +295,7 @@ class FollowerProcessor:
             return
         stop = threading.Event() if ctx.shutdown_event is None else ctx.shutdown_event
         waits = RunLockWaits(self._engine, run_id=self._token.run_id, stop=stop, check_authority=self._check_membership)
-        with interrupt_context(stop, ends_waits=waits.second_signal), waits.at_work(), waits.stopped_by(stop, tells=True):
+        with interrupt_context(stop, end_waits=waits.interrupting_signal), waits.at_work(), waits.stopped_by(stop, tells=True):
             yield
 
     def _check_membership(self) -> None:

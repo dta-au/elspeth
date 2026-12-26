@@ -141,8 +141,11 @@ def shutdown_handler_context(
 
 
 @contextmanager
-def interrupt_context(stop: threading.Event, *, ends_waits: Callable[[], bool]) -> Iterator[None]:
-    """Let the first SIGINT interrupt the process, and no wait for a lock keep it from that.
+def interrupt_context(stop: threading.Event, *, end_waits: Callable[[], None]) -> Iterator[None]:
+    """Let the first SIGINT interrupt the process, whatever waits for a lock.
+
+    ``end_waits`` is called first: the main thread may be inside a call of a
+    driver that only the end of its wait brings back.
 
     For work that a stop leaves as it is: a worker that has joined a run leaves
     its row to the run, and ``elspeth export-resume`` finishes an export. So the
@@ -150,11 +153,16 @@ def interrupt_context(stop: threading.Event, *, ends_waits: Callable[[], bool]) 
     ends is a KeyboardInterrupt for the caller too. SIGTERM keeps its own
     effect. Outside the main thread nothing is installed.
     """
+
+    def ends_them_and_interrupts() -> bool:
+        end_waits()
+        return False
+
     try:
         if threading.current_thread() is not threading.main_thread():
             yield
             return
-        signals = _ReceivedSignals(stop, ends_waits, stopped_already=True)
+        signals = _ReceivedSignals(stop, ends_them_and_interrupts, stopped_already=True)
         with _handled(signals, {signal.SIGINT: signals.interrupt}):
             yield
     except LockWaitStopped as stopped:
@@ -194,6 +202,9 @@ class _ReceivedSignals:
         self._stop = stop
         self._ends_waits = ends_waits
         self._received, self.arrivals = socket.socketpair()
+        # Not ``select.select``: it refuses a file number over 1,023.
+        self._to_read = select.poll()
+        self._to_read.register(self._received, select.POLLIN)
         # The interpreter writes to it from inside a signal.
         self.arrivals.setblocking(False)
         self._arrived = 1 if stopped_already else 0
@@ -208,7 +219,7 @@ class _ReceivedSignals:
         self.arrivals.send(bytes([_THE_HANDLER_RAN]))
         # No lock is taken here: the sleep lets the other thread run.
         give_up_at = time.monotonic() + _HANDLER_WAITS_SECONDS
-        while select.select([self._received], [], [], 0)[0] and time.monotonic() < give_up_at:
+        while self._to_read.poll(0) and time.monotonic() < give_up_at:
             time.sleep(_HANDLER_LOOKS_EVERY_SECONDS)
 
     def interrupt(self, _signum: int, _frame: FrameType | None) -> None:

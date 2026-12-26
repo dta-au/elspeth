@@ -10,14 +10,21 @@ from __future__ import annotations
 import re
 from hashlib import sha256
 from secrets import token_hex
-from threading import Lock
+from threading import Lock, current_thread, main_thread
 from typing import Any
 from weakref import WeakKeyDictionary
 
 from sqlalchemy import Connection, Engine, event, text
 from sqlalchemy.pool import ConnectionPoolEntry
 
-__all__ = ["end_waits", "let_a_run_name_its_sessions", "longest_wait", "longest_wait_of_run", "name_sessions"]
+__all__ = [
+    "end_waits",
+    "let_a_run_name_its_sessions",
+    "longest_wait_of_run",
+    "name_sessions",
+    "sessions_of_the_main_thread",
+    "waiting_sessions",
+]
 
 _NAMED = "elspeth_session_name"
 
@@ -41,7 +48,7 @@ _IS_ANOTHER = """ IS NOT TRUE)
 _WAITING = _WAITERS + " a.application_name = :name" + _AND_A_BLOCKER + " (o.application_name = :name)" + _IS_ANOTHER
 # To tell a user of a wait: those of the run, in whatever process.
 _RUN_WAITING = _WAITERS + " starts_with(a.application_name, :run)" + _AND_A_BLOCKER + " starts_with(o.application_name, :run)" + _IS_ANOTHER
-_LONGEST = "SELECT max(w.seconds) FROM (" + _WAITING + ") AS w"
+_WHO_WAITS = "SELECT w.pid FROM (" + _WAITING + ") AS w"
 _LONGEST_OF_RUN = "SELECT max(w.seconds) FROM (" + _RUN_WAITING + ") AS w"
 # CASE keeps the order: of two conditions the planner may run the cancelling one first, and for every row.
 _END = "SELECT count(*) FROM (" + _WAITING + ") AS w WHERE CASE WHEN w.seconds >= :at_least THEN pg_catalog.pg_cancel_backend(w.pid) END"
@@ -53,9 +60,12 @@ _LONGEST_RUN_ID = 63 - len(f"elspeth::{_PROCESS}")  # PostgreSQL keeps 63 bytes 
 
 
 class _Sessions:
-    """The name that the sessions of one engine have to have, once a run uses it."""
+    """The name that the sessions of one engine have to have, once a run uses it, and which of them the main thread uses."""
 
-    name: str | None = None
+    def __init__(self) -> None:
+        self.name: str | None = None
+        #: The number in the server of each session that the main thread has checked out, by the pool's entry.
+        self.of_main_thread: dict[int, int] = {}
 
 
 _SESSIONS: WeakKeyDictionary[Engine, _Sessions] = WeakKeyDictionary()
@@ -80,6 +90,8 @@ def let_a_run_name_its_sessions(engine: Engine) -> None:
 
     @event.listens_for(engine, "checkout")
     def name_the_session(connection: Any, record: ConnectionPoolEntry, _proxy: object) -> None:
+        if current_thread() is main_thread():
+            sessions.of_main_thread[id(record)] = connection.info.backend_pid
         # A session that was opened before the run began gets the name here too.
         if sessions.name is None or record.info.get(_NAMED) == sessions.name:
             return
@@ -95,6 +107,17 @@ def let_a_run_name_its_sessions(engine: Engine) -> None:
                 connection.autocommit = False
         record.info[_NAMED] = sessions.name
 
+    @event.listens_for(engine, "checkin")
+    def given_back(_connection: object, record: ConnectionPoolEntry) -> None:
+        sessions.of_main_thread.pop(id(record), None)
+
+
+def sessions_of_the_main_thread(engine: Engine) -> frozenset[int]:
+    """The numbers in the server of the sessions that the main thread uses now. A signal interrupts no other thread."""
+    with _GUARD:
+        sessions = _SESSIONS.get(engine)
+    return frozenset() if sessions is None else frozenset(tuple(sessions.of_main_thread.values()))
+
 
 def name_sessions(engine: Engine, run_id: str) -> str | None:
     """Name the PostgreSQL sessions of a run, from the next use of each. Return the name, or None for another database."""
@@ -106,10 +129,9 @@ def name_sessions(engine: Engine, run_id: str) -> str | None:
     return sessions.name
 
 
-def longest_wait(conn: Connection, name: str) -> float | None:
-    """For how many seconds a session of this name has waited for somebody else's lock, or None when none waits."""
-    seconds: float | None = conn.scalar(text(_LONGEST), {"name": name})
-    return seconds
+def waiting_sessions(conn: Connection, name: str) -> frozenset[int]:
+    """The numbers in the server of the sessions of this name that wait for somebody else's lock."""
+    return frozenset(conn.scalars(text(_WHO_WAITS), {"name": name}))
 
 
 def longest_wait_of_run(conn: Connection, run_id: str) -> float | None:

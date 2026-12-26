@@ -11975,7 +11975,7 @@ def _reserve_sink_effect_disjoint_receipts(units):
             # Reviewed: journal_holds acquires the payloads of one write together. A payload staged by this
             # writer is asked for its file before a publication; the owner's transaction asks the ledger.
             # The checks that write nothing go through one repeated transaction.
-            "09cc35ab8e64af311efb4267d9fd85e07bdef510537841c675c1195398897ac1",
+            "feca231338ec101f8fc6fd83ae6529c2b6f9b97b3109f7682aabb54829b2fb64",
         ),
         (
             "src/elspeth/core/payload_ledger/runtime.py",
@@ -18566,7 +18566,7 @@ _REVIEWED_REGISTRY_MODULES = {
     # they were, and a failure at or after the commit is still never repeated.
     # The payload guard classifies Aurora storage commits as their own route. The
     # rechecks at commit and confirmation and the last-statement exemption still apply.
-    _PAYLOAD_DURABILITY_PATH: "481997718d7442b3fd8a3780126371e651f733473bf96bf857c0cb36fe6f5a09",
+    _PAYLOAD_DURABILITY_PATH: "fa8272c93cfb162938b33f66b21d0d9ba00811277f3521a193a21c71e60f55c5",
     # Arbitration and purge preflight now share the same entry checks before checkout.
     # ca7eeb79… -> the value below: adds the classification of failures that precede COMMIT,
     # the bounded repeat of one whole transaction, its three counters and the confirmation
@@ -18597,7 +18597,7 @@ _REVIEWED_REGISTRY_MODULES = {
     # ab7272f2… -> the value below: a statement that the stop of the run cancelled while it waited in
     # the server counts as a held lock in transient_reason. The import and that branch are the whole
     # difference; the openers and "never repeat after COMMIT was sent" are unchanged.
-    _PAYLOAD_ARBITRATION_PATH: "2d9452d0438f50ae24c0edefa87eacbdbcbc19a889b335792db9bea571a58528",
+    _PAYLOAD_ARBITRATION_PATH: "91eb54b0f911a8585226c154bbc15b647c4c3f4f781c736195805fb3cb5c440f",
     # The rule for a session that no server judged, which the arbitration digest held until it moved
     # here. Reviewed: a connect error with no statement counts only when the failed connection reports
     # no backend, no password used and none asked for; psycopg2 reads that at connect, psycopg from
@@ -23536,7 +23536,7 @@ _PREPARATION_TRANSACTIONS = {
     # require_inherited) share one repeated transaction.
     (f"{_PAYLOAD_LEDGER_PREFIX}runtime.py", "RunPayloadStore._check"): (
         "_transaction",
-        "717be58718cf9de0cfe60e00737b20cf05225d875dd45e47668a257c5be2bc43",
+        "1da898a17fdb8b32d3d36dd5cf5273955fb189e9f90eef40c089b9919c78c84c",
     ),
     (f"{_PAYLOAD_LEDGER_PREFIX}store.py", "LedgerStore._claim"): (
         "durable_phase",

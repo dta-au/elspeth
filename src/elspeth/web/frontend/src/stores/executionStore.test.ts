@@ -1672,6 +1672,11 @@ describe("executionStore WebSocket lifecycle", () => {
     expect(useExecutionStore.getState().auditWaitSince).toBe(since);
     handlers.onWaiting(null);
     expect(useExecutionStore.getState().auditWaitSince).toBeNull();
+
+    // The run is still live, but this connection was replaced.
+    useExecutionStore.getState().connectWebSocket("run-1");
+    handlers.onWaiting(since);
+    expect(useExecutionStore.getState().auditWaitSince).toBeNull();
   });
 
   it("surfaces run-unavailable websocket closes without leaving reconnect state active", () => {

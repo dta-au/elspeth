@@ -24,7 +24,13 @@ from typer.testing import CliRunner
 from elspeth.core.landscape.schema import node_states_table, token_outcomes_table, token_work_items_table, transform_errors_table
 from elspeth.plugins.transforms.passthrough import PassThrough
 from tests.e2e.recovery.test_join_applies_settings_retry import JoinableRun, a_running_run_with_one_ready_row
-from tests.integration.pipeline.test_a_cancelled_run_waits_for_held_locks import SOON, Holder
+from tests.integration.pipeline.test_a_cancelled_run_waits_for_held_locks import (
+    _AS_IN_A_TERMINAL,
+    SAYS_WHEN_IT_BEATS,
+    SOON,
+    Holder,
+    another_beat,
+)
 from tests.integration.pipeline.test_run_waits_for_held_locks import _Holder
 
 _PROCESSING_YAML = """
@@ -108,13 +114,29 @@ app()
 
 
 def one_ctrl_c_ends_a_join_that_waits(
-    tmp_path: Path, joinable: JoinableRun, holder: Holder, waits: Callable[[str], bool], *, while_held: Callable[[], None] = lambda: None
+    tmp_path: Path,
+    joinable: JoinableRun,
+    holder: Holder,
+    waits: Callable[[str], bool],
+    *,
+    while_held: Callable[[], None] = lambda: None,
+    in_the_step: bool = False,
 ) -> None:
-    """The worker waits for a lock that nobody releases, to record its row. One Ctrl-C ends the command soon."""
+    """The worker waits for a lock that nobody releases, to record its row. One Ctrl-C ends the command soon.
+
+    ``in_the_step`` keeps the row in its step, so that only the heartbeat waits.
+    """
     said = tmp_path / "said.txt"
     with said.open("w") as output:
         command = subprocess.Popen(
-            [sys.executable, "-c", _PAUSES_IN_THE_STEP, str(tmp_path), joinable.run_id, str(joinable.settings_path)],
+            [
+                sys.executable,
+                "-c",
+                _AS_IN_A_TERMINAL + SAYS_WHEN_IT_BEATS + _PAUSES_IN_THE_STEP,
+                str(tmp_path),
+                joinable.run_id,
+                str(joinable.settings_path),
+            ],
             stdout=output,
             stderr=output,
             env={**os.environ, "PYTHONPATH": os.pathsep.join(sys.path)},
@@ -129,7 +151,8 @@ def one_ctrl_c_ends_a_join_that_waits(
     try:
         until((tmp_path / "reached").exists)
         holder.take(None)
-        (tmp_path / "go").touch()
+        if not in_the_step:
+            (tmp_path / "go").touch()
         until(lambda: waits(said.read_text()))
         command.send_signal(signal.SIGINT)
         started = time.monotonic()
@@ -154,10 +177,19 @@ def one_ctrl_c_ends_a_join_that_waits(
 
 
 @pytest.mark.timeout(180)
-def test_one_ctrl_c_ends_a_join_that_waits_for_a_held_lock(tmp_path: Path) -> None:
+@pytest.mark.parametrize("in_the_step", [False, True], ids=["the row waits", "only the heartbeat waits"])
+def test_one_ctrl_c_ends_a_join_that_waits_for_a_held_lock(tmp_path: Path, in_the_step: bool) -> None:
     joinable = a_running_run_with_one_ready_row(tmp_path, _PROCESSING_YAML)
     try:
         holder = _Holder(Path(str(joinable.db.engine.url.database)), at_most=150)
-        one_ctrl_c_ends_a_join_that_waits(tmp_path, joinable, holder, lambda said: "is waiting for the SQLite write lock" in said)
+        said = tmp_path / "said.txt"
+        beat = another_beat(said.read_text)
+        one_ctrl_c_ends_a_join_that_waits(
+            tmp_path,
+            joinable,
+            holder,
+            lambda now: beat() if in_the_step else "is waiting for the SQLite write lock" in now,
+            in_the_step=in_the_step,
+        )
     finally:
         joinable.db.close()

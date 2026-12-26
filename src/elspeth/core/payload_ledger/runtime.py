@@ -497,13 +497,13 @@ class RunPayloadStore:
 
     def _check[T](self, deadline: float, ledger_step: Callable[[Connection], T]) -> T:
         """Take the locks of one check, and take them again in a new transaction after a wait. It writes at most a later end."""
-        waits = PhaseWaits(self.db, deadline, "check")
-        while True:
-            try:
-                with _transaction(self.db, self._policy.limits, deadline) as conn:
-                    return ledger_step(conn)
-            except (PayloadDeadlineError, PayloadContentionError, DBAPIError) as exc:
-                waits.absorb(exc)
+        with PhaseWaits(self.db, deadline, "check") as waits:
+            while True:
+                try:
+                    with _transaction(self.db, self._policy.limits, deadline) as conn:
+                        return ledger_step(conn)
+                except (PayloadDeadlineError, PayloadContentionError, DBAPIError) as exc:
+                    waits.absorb(exc)
 
     def _check_pin(self, pin: UsePin, page: tuple[PinMember, ...], deadline: float) -> tuple[PayloadAssociation, ...]:
         """Require one page of the source pin, renew both holds, and return the roles that the source gave these members."""

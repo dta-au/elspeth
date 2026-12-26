@@ -8,7 +8,7 @@ An unknown result never authorizes an effect or a retry of the old decision.
 from __future__ import annotations
 
 from collections.abc import Callable, Iterator
-from contextlib import AbstractContextManager, contextmanager
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import dataclass
 from enum import Enum, auto
 from functools import partial
@@ -279,26 +279,27 @@ def _confirm(
         # Only a read with a budget of its own is repeated. It changes nothing,
         # and the commit it decides is never sent again.
         waits = reader.waits() if isinstance(reader, ConfirmationReader) else None
-        while True:
-            read = False
-            try:
-                with reader() as conn:
-                    if conn.engine is not engine or conn.get_transaction() is guard.transaction:
-                        raise PayloadDurabilityError("Expected an independent confirmation transaction")
-                    if _require_local(conn) is not guard.route:
-                        raise PayloadDurabilityError("Payload authority route changed during confirmation")
-                    # Require an actual lookup on this new transaction. A cached
-                    # success from the deciding transaction cannot acknowledge it.
-                    event.listen(conn, "after_cursor_execute", observe)
-                    try:
-                        matched = confirm(conn) is True and read
-                    finally:
-                        event.remove(conn, "after_cursor_execute", observe)
-                break
-            except (PayloadDeadlineError, PayloadContentionError, DBAPIError) as exc:
-                if waits is None:
-                    raise
-                waits.absorb(exc)
+        with nullcontext() if waits is None else waits:
+            while True:
+                read = False
+                try:
+                    with reader() as conn:
+                        if conn.engine is not engine or conn.get_transaction() is guard.transaction:
+                            raise PayloadDurabilityError("Expected an independent confirmation transaction")
+                        if _require_local(conn) is not guard.route:
+                            raise PayloadDurabilityError("Payload authority route changed during confirmation")
+                        # Require an actual lookup on this new transaction. A cached
+                        # success from the deciding transaction cannot acknowledge it.
+                        event.listen(conn, "after_cursor_execute", observe)
+                        try:
+                            matched = confirm(conn) is True and read
+                        finally:
+                            event.remove(conn, "after_cursor_execute", observe)
+                    break
+                except (PayloadDeadlineError, PayloadContentionError, DBAPIError) as exc:
+                    if waits is None:
+                        raise
+                    waits.absorb(exc)
     except PayloadDurabilityError as exc:
         # These messages print only known setting words, so an operator may read them.
         raise PayloadCommitUnknown(f"Payload authority confirmation unavailable: {exc}") from exc
@@ -346,12 +347,12 @@ def durable_phase[T](
     body of the same attempt returned. Work that follows the commit, such as
     journal delivery, belongs after this call.
     """
-    waits = PhaseWaits(db, deadline, phase)
-    while True:
-        try:
-            return _attempt(db, transaction, body, confirm)
-        except (PayloadDeadlineError, PayloadContentionError, DBAPIError) as exc:
-            waits.absorb(exc)
+    with PhaseWaits(db, deadline, phase) as waits:
+        while True:
+            try:
+                return _attempt(db, transaction, body, confirm)
+            except (PayloadDeadlineError, PayloadContentionError, DBAPIError) as exc:
+                waits.absorb(exc)
 
 
 def _attempt[T](

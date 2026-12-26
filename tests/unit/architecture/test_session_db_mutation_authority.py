@@ -6126,6 +6126,41 @@ _REVIEWED_NON_SESSION_CONNECTIONS: tuple[WriterIdentity, ...] = (
         None,
         connection_escape=True,
     ),
+    # Who waits for a lock of the audit database. The engine is the run's own
+    # there, or one that the page opens from the audit database's address. Each
+    # connection goes to one function of server_lock_waits.py, which reads the
+    # server's lists of sessions and locks and keeps nothing of it. The watcher
+    # of a stopped run also cancels the waiting statements of its own process.
+    WriterIdentity(
+        "src/elspeth/core/landscape/held_locks.py",
+        "_ServerWatch._tell_of_a_wait",
+        "<sessions-write-connection>",
+        "write_connection",
+        "9d4660c3e3df4c0f",
+        1,
+        None,
+        connection_escape=True,
+    ),
+    WriterIdentity(
+        "src/elspeth/core/landscape/held_locks.py",
+        "_ServerWatch._watch",
+        "<sessions-write-connection>",
+        "write_connection",
+        "e898d27123cfdaa4",
+        1,
+        None,
+        connection_escape=True,
+    ),
+    WriterIdentity(
+        "src/elspeth/web/execution/audit_waits.py",
+        "AuditWaits._seconds_waited",
+        "<sessions-write-connection>",
+        "write_connection",
+        "decec77049027286",
+        1,
+        None,
+        connection_escape=True,
+    ),
     # Export acquires distinct snapshot and heartbeat capacity from the run
     # database. Resume checks the same database for rows already ingested.
     WriterIdentity(
@@ -10985,7 +11020,7 @@ class _ProductionWriterCollector(ast.NodeVisitor):
                     # beside it and a parameter of _attempt got another name.
                     # _require_local itself is unchanged.
                     and hashlib.sha256(stable_ast_dump(peer.tree).encode()).hexdigest()
-                    == "574e1f749a99e01fa1b8db3694b4718de0da27d65d8278ca5388b0d4865d6b42"
+                    == "fab748ae06623eaa5ad42ef6afb7f7ae37914ea7971246641ee0ce3a11c5dc76"
                 )
             return (
                 peer.path == "src/elspeth/core/schema_shape.py"
@@ -22307,7 +22342,7 @@ def test_live_connection_domain_classification_is_exact() -> None:
         None,
         connection_escape=True,
     )
-    assert len(_REVIEWED_NON_SESSION_CONNECTIONS) == 70
+    assert len(_REVIEWED_NON_SESSION_CONNECTIONS) == 73
     assert export_read_transaction in _REVIEWED_NON_SESSION_CONNECTIONS
     expected_session_reachable: tuple[WriterIdentity, ...] = (
         WriterIdentity(

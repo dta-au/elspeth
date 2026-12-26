@@ -17,6 +17,7 @@ from datetime import UTC, datetime, timedelta
 from random import uniform
 from threading import local
 from time import monotonic, sleep
+from types import TracebackType
 from typing import Literal
 
 from opentelemetry import metrics
@@ -297,6 +298,12 @@ class PhaseWaits:
     def __post_init__(self) -> None:
         self._held = HeldLockWait(self.db.engine, _HELD)
 
+    def __enter__(self) -> PhaseWaits:
+        return self
+
+    def __exit__(self, _type: type[BaseException] | None, _exc: BaseException | None, _traceback: TracebackType | None) -> None:
+        self._held.over()
+
     def _exhausted(self, exc: PayloadDeadlineError | PayloadContentionError | DBAPIError) -> None:
         _PHASE_EXHAUSTED.add(1, {"phase": self.phase, "reason": self._reason})
         exc.add_note(
@@ -413,18 +420,18 @@ def repeat_while_held[T](db: LandscapeDB, step: Callable[[], T], *, policy: RunP
     nothing. A commit without an answer is not repeated: it ends as
     PayloadCommitUnknown. Outside a run the policy's time bounds the waits.
     """
-    waits = PhaseWaits(db, policy.deadline(), "start")
-    while True:
-        try:
-            return step()
-        except (PayloadDeadlineError, PayloadContentionError, DBAPIError) as exc:
+    with PhaseWaits(db, policy.deadline(), "start") as waits:
+        while True:
             try:
-                waits.absorb(exc)
-            except (PayloadDeadlineError, PayloadContentionError, DBAPIError):
-                # A step that began after the stop has only its own limit.
-                if stop_is_asked(db.engine):
-                    raise LockWaitStopped("Stopped while the start of the run waited for a held lock") from exc
-                raise
+                return step()
+            except (PayloadDeadlineError, PayloadContentionError, DBAPIError) as exc:
+                try:
+                    waits.absorb(exc)
+                except (PayloadDeadlineError, PayloadContentionError, DBAPIError):
+                    # A step that began after the stop has only its own limit.
+                    if stop_is_asked(db.engine):
+                        raise LockWaitStopped("Stopped while the start of the run waited for a held lock") from exc
+                    raise
 
 
 def is_repeated(engine: Engine, exc: DBAPIError) -> bool:

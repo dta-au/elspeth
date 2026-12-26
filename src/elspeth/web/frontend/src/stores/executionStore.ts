@@ -601,7 +601,7 @@ function projectRunList(
       activeRunSessionId: null,
       progress: null,
       wsDisconnected: false,
-    auditWaitSince: null,
+      auditWaitSince: null,
       wsStreamEnded: false,
     };
   }
@@ -1317,7 +1317,7 @@ export const useExecutionStore = create<ExecutionState>((set, get) => ({
         stopRunRecoveryPoll();
         set({
           wsDisconnected: false,
-    auditWaitSince: null,
+          auditWaitSince: null,
           wsStreamEnded: false,
           error: "Run is unavailable or you do not have access.",
         });

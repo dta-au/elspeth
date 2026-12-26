@@ -364,6 +364,33 @@ app()
 #: A test run in the background of a shell ignores SIGINT, and hands that down. A command in a terminal does not.
 _AS_IN_A_TERMINAL = "import signal\nsignal.signal(signal.SIGINT, signal.default_int_handler)\n"
 
+#: On SQLite a beat asks for five seconds, every fifteen, and says nothing of it.
+SAYS_WHEN_IT_BEATS = """
+from elspeth.engine.orchestrator.heartbeat import RunHeartbeatThread
+
+beat = RunHeartbeatThread._beat_once
+
+
+def beating(self):
+    print("the heartbeat asks", flush=True)
+    beat(self)
+
+
+RunHeartbeatThread._beat_once = beating
+"""
+
+
+def another_beat(said: Callable[[], str]) -> Callable[[], bool]:
+    """Whether a beat has begun since the first call."""
+    before: list[int] = []
+
+    def begun() -> bool:
+        count = said().count("the heartbeat asks")
+        before.append(count)
+        return count > before[0]
+
+    return begun
+
 
 class CommandThatWaits:
     """A real ``elspeth run`` with the shipped limits, stopped where ``script`` says, by default in its second row."""
@@ -412,11 +439,12 @@ class CommandThatWaits:
             assert self.process.poll() is None and time.monotonic() < deadline, self.said
             time.sleep(0.05)
 
-    def waits(self, seen: Callable[[], bool]) -> None:
-        """Take the lock before the second row and let the run come to it."""
+    def waits(self, seen: Callable[[], bool], *, in_the_step: bool = False) -> None:
+        """Take the lock before the second row and let the run come to it, or only its heartbeat."""
         self.until((self._folder / "reached").exists, 60)
         self._holder.take(None)
-        (self._folder / "go").touch()
+        if not in_the_step:
+            (self._folder / "go").touch()
         self.until(seen, 60)
 
     def press(self, times: int, *, apart: float) -> None:
@@ -455,6 +483,25 @@ def test_a_second_ctrl_c_ends_the_wait_of_a_command(tmp_path: Path, apart: float
     with CommandThatWaits(tmp_path, holder) as command:
         command.waits(lambda: "The run is waiting for the SQLite write lock" in command.said)
         two_ctrl_c_end_the_wait(command, holder, lambda: waits._status(tmp_path), apart=apart, released=released)
+
+
+def two_ctrl_c_end_the_step(command: CommandThatWaits, holder: Holder, status: Callable[[], list[str]]) -> None:
+    """Only the heartbeat waits, so the second Ctrl-C interrupts the step. The writes that end the run ask once for the lock."""
+    command.press(2, apart=1.0)
+    started = time.monotonic()
+    assert command.process.wait(60) == 3, command.said
+    assert time.monotonic() - started < SOON
+    assert not holder.release.is_set()
+    holder.end()
+    assert status() == [RunStatus.RUNNING.value], command.said
+
+
+@pytest.mark.timeout(180)
+def test_a_wait_of_the_heartbeat_alone_does_not_take_the_second_ctrl_c(tmp_path: Path) -> None:
+    holder = _Holder(tmp_path / "landscape.db", at_most=200)
+    with CommandThatWaits(tmp_path, holder, script=SAYS_WHEN_IT_BEATS + _STOPPED_AT_THE_SECOND_ROW) as command:
+        command.waits(another_beat(lambda: command.said), in_the_step=True)
+        two_ctrl_c_end_the_step(command, holder, lambda: waits._status(tmp_path))
 
 
 def test_a_third_ctrl_c_ends_the_command(tmp_path: Path) -> None:

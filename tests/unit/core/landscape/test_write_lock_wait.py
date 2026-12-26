@@ -12,7 +12,7 @@ import sqlite3
 import threading
 import time
 from collections.abc import Callable, Iterator
-from contextlib import AbstractContextManager, contextmanager
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -286,6 +286,110 @@ def test_a_run_knows_for_how_long_somebody_else_has_held_the_lock(engine: Tier1E
         seen.append(seconds_waited_in_this_process("a-run"))
     assert seen == [None, None]
     assert seconds_waited_in_this_process("a-run") is None
+
+
+class _AuthorityLost(Exception):
+    pass
+
+
+@pytest.mark.parametrize("way", ["granted", "own budget", "error in the work", "limit", "stop", "authority lost", "another error"])
+def test_a_wait_that_is_over_is_no_wait_of_the_run(engine: Tier1Engine, monkeypatch: pytest.MonkeyPatch, way: str) -> None:
+    """However it ended, and while somebody still has its error: a signal and the page of the run ask for the waits."""
+    monkeypatch.setattr(database, "DEFAULT_RUN_LIVENESS_WINDOW_SECONDS", 2 * _STANDING_MS / 1000)
+    stop = threading.Event()
+    asked: list[int] = []
+
+    def authority() -> None:
+        asked.append(1)
+        if way == "authority lost" and len(asked) == 3:
+            raise _AuthorityLost
+        if way == "stop" and len(asked) == 3:
+            stop.set()
+
+    waits = RunLockWaits(engine, run_id="a-run", stop=stop, check_authority=authority)
+    held_for = {"granted": 3, "error in the work": 3, "own budget": 0}.get(way, 12) * _STANDING_MS / 1000
+    expected = {
+        "error in the work": ValueError,
+        "limit": OperationalError,
+        "stop": LockWaitStopped,
+        "authority lost": _AuthorityLost,
+        "another error": MemoryError,
+    }.get(way)
+    if way == "another error":
+
+        def fails(_engine: object) -> None:
+            raise MemoryError
+
+        monkeypatch.setattr(database, "_maybe_serialize_shared_connection", fails)
+    with waits.at_work(), write_lock_held(engine, held_for):
+        if way == "limit":
+            waits.limit()
+        if way == "own budget":
+            time.sleep(0.1)
+        with (
+            nullcontext() if expected is None else pytest.raises(expected) as kept,
+            begin_write(engine, sqlite_busy_timeout_ms=(lambda: _STANDING_MS) if way == "own budget" else None),
+        ):
+            assert not waits.waiting
+            if way == "error in the work":
+                raise ValueError
+        assert (kept is None) == (expected is None)
+        assert not waits.waiting
+        assert waits.held_since is None
+        assert seconds_waited_in_this_process("a-run") is None
+
+
+@pytest.mark.parametrize("waiter", ["main thread", "another thread"])
+def test_only_a_wait_of_the_main_thread_takes_the_second_signal(engine: Tier1Engine, waiter: str) -> None:
+    """A wait of another thread ends beside it: nobody but the main thread is interrupted by a signal."""
+    stop = threading.Event()
+    waits = RunLockWaits(engine, run_id="a-run", stop=None)
+    answers: list[bool] = []
+    ended: list[type[BaseException]] = []
+
+    def write() -> None:
+        try:
+            with begin_write(engine):
+                pytest.fail("entered without the lock")
+        except LockWaitStopped as stopped:
+            ended.append(type(stopped))
+
+    def signalled() -> None:
+        while waits.held_since is None:
+            time.sleep(0.01)
+        stop.set()
+        answers.append(waits.second_signal())
+
+    with waits.at_work(), waits.stopped_by(stop), write_lock_held(engine, 2 * _HOLD_SECONDS):
+        started = time.monotonic()
+        other = threading.Thread(target=signalled if waiter == "main thread" else write)
+        other.start()
+        (write if waiter == "main thread" else signalled)()
+        other.join(10)
+        assert time.monotonic() - started < _HOLD_SECONDS
+    assert answers == [waiter == "main thread"]
+    assert ended == [LockWaitStopped]
+    assert waits.gave_up
+
+
+def test_a_wait_that_ended_with_an_error_does_not_take_the_second_signal(engine: Tier1Engine) -> None:
+    """The lock is free again, but somebody keeps the error of the wait."""
+    stop = threading.Event()
+    lost: list[bool] = []
+
+    def authority() -> None:
+        if lost:
+            raise _AuthorityLost
+
+    waits = RunLockWaits(engine, run_id="a-run", stop=None, check_authority=authority)
+    with waits.at_work(), waits.stopped_by(stop):
+        lost.append(True)
+        with write_lock_held(engine, 2 * _STANDING_MS / 1000), pytest.raises(_AuthorityLost) as kept, begin_write(engine):
+            pytest.fail("entered without the lock")
+        stop.set()
+        assert not waits.second_signal()
+        assert not waits.gave_up
+    assert kept.value.__traceback__ is not None
 
 
 @pytest.mark.parametrize("stopped", [False, True], ids=["no-stop", "stopped"])

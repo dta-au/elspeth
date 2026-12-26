@@ -737,9 +737,11 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
   without one cannot be resumed, and the report then says how many rows were
   in work and why a fresh run is needed. A second signal still ends the
   process at once, except while another program holds the database. A second
-  Ctrl-C then ends the wait, on SQLite and on PostgreSQL, and the command ends
-  after about ten seconds. The run is recorded as `interrupted` if the lock is
-  free by then. Otherwise its record stays `running`, as after a lost process.
+  Ctrl-C then ends the wait, on SQLite and on PostgreSQL, and the command
+  usually ends within five seconds. The run is recorded as `interrupted` if the
+  lock is free by then. Otherwise its record stays `running`, as after a lost
+  process, and a resume is accepted once the ended process no longer counts as
+  working on the run, at most 80 seconds later. The command says so.
   It is not recorded as `failed`. A third Ctrl-C ends the process. The same
   holds until the run has recorded its end: a stop that finds the finished run
   waiting for its last writes leaves them their time, and the run then ends as
