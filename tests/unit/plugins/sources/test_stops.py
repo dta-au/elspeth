@@ -40,8 +40,9 @@ class _Read:
         encoding = options.pop("encoding", "utf-8")
         nested = "csv_options" if file_format == "csv" else "json_options"
         cloud = {"encoding": encoding}
-        if plugin != "local" and "data_key" in options:
-            cloud["data_key"] = options.pop("data_key")
+        for nested_option in ("data_key", "delimiter"):
+            if plugin != "local" and nested_option in options:
+                cloud[nested_option] = options.pop(nested_option)
         if "columns" in options:
             cloud["has_header"] = False
         if plugin == "local":
@@ -117,9 +118,11 @@ _STOPS: dict[str, tuple[str, bytes, dict[str, Any], int, str]] = {
         2,
         "the text from line 3 on cannot be read as utf-16-le",
     ),
-    "JSON without the data key": ("json", b'{"other":[{"id":1}]}', {"data_key": "rows"}, 0, ""),
-    "bad byte in a JSON document": ("json", b'[{"id":"\xff"}]', {}, 0, ""),
-    "JSON that is no array": ("json", b'{"id":1}', {}, 0, ""),
+    "JSON without the data key": ("json", b'{"other":[{"id":1}]}', {"data_key": "rows"}, 0, "not found"),
+    "bad byte in a JSON document": ("json", b'[{"id":"\xff"}]', {}, 0, "the document is not valid utf-8 (invalid start byte)"),
+    "JSON that is no array": ("json", b'{"id":1}', {}, 0, "array"),
+    "JSON that is cut off": ("json", b'[{"id":1', {}, 0, "JSON"),
+    "a number that JSON does not have": ("json", b'[{"id":-Infinity}]', {}, 0, "JSON"),
 }
 
 
@@ -142,6 +145,54 @@ def test_the_source_says_where_it_stopped(tmp_path: Path, plugin: str, destinati
         assert rows[-1].quarantine_error == reason
         indexes = [row.source_row_index for row in rows]
         assert len(set(indexes)) == len(indexes)
+
+
+@pytest.mark.parametrize("plugin", PLUGINS)
+@pytest.mark.parametrize("data", [b'[{"id":"\xff"}]', b'[{"id":-Infinity}]', b'{"id":"hidden"}', b'[{"id":"hidden"'])
+def test_the_reason_holds_no_byte_and_no_value_of_a_json_document(tmp_path: Path, plugin: str, data: bytes) -> None:
+    _, reason = rows_and_reason(_read(tmp_path, plugin, data, "json").rows())
+
+    for value in ("0xff", "-Infinity", "hidden"):
+        assert value not in reason
+
+
+@pytest.mark.parametrize("plugin", ["local", "azure_blob"])
+def test_the_reason_gives_the_place_of_a_bad_byte_in_a_json_document(tmp_path: Path, plugin: str) -> None:
+    _, reason = rows_and_reason(_read(tmp_path, plugin, b'[{"id":"\xff"}]', "json").rows())
+
+    assert reason.startswith("JSON decode error at byte 8: ")
+
+
+# One stop for each kind of fault that the S3 source tells apart.
+_S3_JSON: dict[str, tuple[bytes, dict[str, Any], str]] = {
+    "no data key": (b'{"other":[]}', {"data_key": "rows"}, "JSON data_key was not found"),
+    "no array": (b'{"id":1}', {}, "JSON root must be an array"),
+    "a bad byte": (b'[{"id":"\xff"}]', {}, "JSON decode error: the document is not valid utf-8 (invalid start byte)"),
+    "a broken structure": (b'[{"id":hidden}]', {}, "JSON parse error: the document is not valid JSON"),
+    "an item over the limit": (b'[{"id":"' + b"x" * 100 + b'"}]', {"max_record_chars": 40}, "limit"),
+}
+
+
+@pytest.mark.parametrize("case", list(_S3_JSON))
+def test_the_s3_source_names_the_fault_of_a_json_document(tmp_path: Path, case: str) -> None:
+    data, options, named = _S3_JSON[case]
+
+    _, reason = rows_and_reason(_read(tmp_path, "aws_s3", data, "json", **options).rows())
+
+    assert named in reason
+    assert "configured bounds" not in reason
+
+
+@pytest.mark.parametrize("plugin", ["local", "aws_s3"])
+@pytest.mark.parametrize("mark", [b"\xef", b"\xef\xbb"])
+def test_half_a_byte_order_mark_is_no_empty_csv_file(tmp_path: Path, plugin: str, mark: bytes) -> None:
+    _, reason = rows_and_reason(_read(tmp_path, plugin, mark).rows())
+
+    assert "the header holds bytes that are not valid utf-8" in reason
+
+
+def test_a_whole_byte_order_mark_alone_is_an_empty_csv_file(tmp_path: Path) -> None:
+    assert list(_read(tmp_path, "local", b"\xef\xbb\xbf").rows()) == []
 
 
 def test_azure_reads_a_csv_without_a_byte_order_mark(tmp_path: Path) -> None:

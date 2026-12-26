@@ -1479,6 +1479,11 @@ class TestRunStatusResponseStatusInvariant:
         accounting = _accounting(source_rows=10, succeeded=10).model_copy(update={"sources_cut_short": [_NOT_READ]})
         assert self._build(status="completed_with_failures", accounting=accounting).status == "completed_with_failures"
 
+    def test_a_source_that_was_not_read_to_its_end_needs_a_succeeded_token_for_a_partial_run(self) -> None:
+        quarantined = _accounting(source_rows=1, succeeded=0, failed=1, quarantined=1)
+        with pytest.raises(pydantic.ValidationError, match=r"requires tokens\.succeeded > 0 if a source was not read to its end"):
+            self._build(status="completed_with_failures", accounting=quarantined.model_copy(update={"sources_cut_short": [_NOT_READ]}))
+
     def test_completed_with_failures_rejects_zero_succeeded(self) -> None:
         with pytest.raises(pydantic.ValidationError, match=r"completed_with_failures.*tokens.succeeded > 0"):
             self._build(status="completed_with_failures", accounting=_accounting(source_rows=6, succeeded=0, failed=6))

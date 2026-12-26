@@ -852,13 +852,16 @@ Some faults cost more than one record. The `csv`, `json`, `text`, `aws_s3` and
 - a file that the encoding refuses as a whole, such as `utf-16` without a
   byte-order mark (`azure_blob` reads a CSV file or JSON document without the
   mark as little-endian);
-- a UTF-16 or UTF-32 file that ends in half a character. A byte is missing or
-  one too many somewhere in the last record, and that record then holds
-  everything after the place;
+- a UTF-16 or UTF-32 file that ends in half a character, if that half belongs to
+  a record. A byte is missing or one too many somewhere in the last record, and
+  that record then holds everything after the place. A half character alone
+  after the last line end is one rejected record, and the file was read to its
+  end;
 - a CSV file in which no line end is found, because the `encoding` does not fit
   the file or its lines end with another character than a line feed or carriage
   return. The header then takes in the whole file. It is recognised by control
-  characters, line separators or unassigned characters in the column names;
+  characters, line separators or unassigned characters in the column names. The
+  configured delimiter does not count;
 - a UTF-16 or UTF-32 file with a last CSV record or JSON line that was rejected,
   has no line end after it, and holds the byte of a line end in another
   character. Ordinary characters such as `上` hold that byte too, so a rejected
@@ -3246,7 +3249,7 @@ compatibility record rather than relying on a structural probe alone.
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `enabled` | bool | `false` | Enable audit trail export after run |
+| `enabled` | bool | `false` | Enable audit trail export after a run that ends `completed`, `completed_with_failures` or `empty`. A `failed` run is not exported, because it can still be resumed |
 | `sink` | string | - | Sink name to export to (required when enabled) |
 | `format` | string | `csv` | Export format: `csv`, `json` |
 | `signing_mode` | string | required when enabled | `unsigned` or `hmac_sha256`; disabled export settings retain the `unsigned` model default, while every enabled export must state the decision |

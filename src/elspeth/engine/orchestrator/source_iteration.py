@@ -836,6 +836,7 @@ class SourceIterationDriver:
                         source_end = SourceEnd(None)
                 except SourceNotReadToEndError as early:
                     source_end = SourceEnd(early.stop)
+                    pending_source_item = early.last_row
 
                 # Deferred recording flags — field resolution after first iteration,
                 # schema contract after first VALID row. Always start false so
@@ -860,7 +861,7 @@ class SourceIterationDriver:
                 try:
                     source_row_index = 0
                     while True:
-                        if interrupted_by_shutdown or source_end is not None:
+                        if interrupted_by_shutdown or (source_end is not None and pending_source_item is None):
                             break
                         if pending_source_item is not None:
                             source_item = pending_source_item
@@ -893,7 +894,9 @@ class SourceIterationDriver:
                                 break
                             except SourceNotReadToEndError as early:
                                 source_end = SourceEnd(early.stop)
-                                break
+                                if early.last_row is None:
+                                    break
+                                source_item = early.last_row
 
                         current_source_row_index = source_row_index
                         source_row_index += 1
@@ -982,9 +985,10 @@ class SourceIterationDriver:
                             )
                             if check_coordination_latch is not None:
                                 check_coordination_latch()
-                            if shutdown_requested(shutdown_event):
+                            if source_end is None and shutdown_requested(shutdown_event):
                                 # The source is not advanced again; its unread
-                                # rows are work the stop prevented.
+                                # rows are work the stop prevented. A source
+                                # that ended with this row has none.
                                 interrupted_by_shutdown = True
                                 record_work_prevented(processor.work_prevented)
                                 break

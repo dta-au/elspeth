@@ -25,7 +25,11 @@ class SourceStop:
 
 @dataclass(frozen=True, slots=True)
 class SourceReading:
-    """Every row that one source gave, and the stop if it did not reach the end of its input."""
+    """Every row that one source gave, and the stop if it did not reach the end of its input.
+
+    The row of the stop, if there is one, is the last row and names the same
+    validation error.
+    """
 
     rows: tuple[SourceRow, ...]
     stop: SourceStop | None
@@ -41,12 +45,19 @@ class SourceNotReadToEndError(Exception):
     not call the run completed.
 
     ``reason`` names the place and the cause, and no value from the input.
+
+    ``last_row`` is the quarantined row of that refusal, unless it is
+    discarded. It is not yielded before: a stop of the run between the row and
+    the end would lose the end, and a source without an end cannot be resumed.
     """
 
-    def __init__(self, reason: str, *, error_id: str | None) -> None:
+    def __init__(self, reason: str, *, error_id: str | None, last_row: SourceRow | None = None) -> None:
         if error_id is None:
             raise ValueError("SourceNotReadToEndError requires a refusal that was recorded in the audit trail")
+        if last_row is not None and not last_row.is_quarantined:
+            raise ValueError("SourceNotReadToEndError carries only the quarantined row of its refusal")
         self.stop = SourceStop(reason=reason, error_id=error_id)
+        self.last_row = last_row
         super().__init__(reason)
 
 

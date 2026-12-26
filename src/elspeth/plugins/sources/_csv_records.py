@@ -55,7 +55,7 @@ class CSVRecordReader(Iterator[list[str]]):
         lf_only: bool = False,
         max_record_chars: int = MAX_RECORD_CHARS,
     ) -> None:
-        self._delimiter = delimiter
+        self.delimiter = delimiter
         self._lf_only = lf_only
         self._max_record_chars = max_record_chars
         self._skip_lf = False
@@ -170,7 +170,7 @@ class CSVRecordReader(Iterator[list[str]]):
             if collecting:
                 raw.append(token)
             elif skip:
-                self._skipped_no_text = self._skipped_no_text or holds_what_is_no_text(token)
+                self._skipped_no_text = self._skipped_no_text or holds_what_is_no_text(token, besides=self.delimiter)
             elif not self._dropped_line_end:
                 self._dropped_line_end = hides_line_end(token)
             if state == "quoted":
@@ -182,14 +182,14 @@ class CSVRecordReader(Iterator[list[str]]):
                 state = "quoted"
                 if not escaped:
                     continue
-            elif token == self._delimiter:
+            elif token == self.delimiter:
                 if collecting:
                     fields.append(field.getvalue())
                     field = io.StringIO()
                 state = "start"
                 continue
             elif state == "closing":
-                raise csv.Error(f"'{self._delimiter}' expected after '\"'")
+                raise csv.Error(f"'{self.delimiter}' expected after '\"'")
             else:
                 state = "plain"
 

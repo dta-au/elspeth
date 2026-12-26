@@ -12,7 +12,7 @@ import math
 import re
 import tempfile
 import time
-from collections.abc import Callable, Generator, Mapping
+from collections.abc import Callable, Mapping
 from collections.abc import Iterator as ABCIterator
 from dataclasses import dataclass
 from decimal import Decimal
@@ -73,6 +73,9 @@ from elspeth.plugins.sources._early_end import (
     header_is_the_whole_file,
     misread_reason,
     no_line_end_reason,
+    record_fault,
+    refuse_record,
+    rest_in_last_line,
     rest_in_last_record,
 )
 from elspeth.plugins.sources._schema_admission import admit_source_row
@@ -963,7 +966,7 @@ class AWSS3Source(BaseSource):
     name = "aws_s3"
     determinism = Determinism.IO_READ
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:964ce38d00110654"
+    source_file_hash: str | None = "sha256:5680afae30ce59ed"
     config_model = AWSS3SourceConfig
     web_config_authority = WebConfigAuthority.OPERATOR_PROFILED
 
@@ -1224,7 +1227,7 @@ class AWSS3Source(BaseSource):
         evidence: StopEvidence | None = None,
         *,
         source_row_index: int = 0,
-    ) -> Generator[SourceRow, None, SourceNotReadToEndError]:
+    ) -> SourceNotReadToEndError:
         """Record why the rest of the object cannot be read.
 
         ``source_row_index`` must be the next index this load has not yet
@@ -1256,23 +1259,21 @@ class AWSS3Source(BaseSource):
                     if raw_headers != []:
                         break
             except csv.Error as exc:
-                return (yield from self._end_early(ctx, csv_stop_reason(reader, exc)))
+                return self._end_early(ctx, csv_stop_reason(reader, exc))
             except UnicodeDecodeError:
-                return (yield from self._end_early(ctx, f"CSV decode error: the codec refuses the object as {encoding}"))
+                return self._end_early(ctx, f"CSV decode error: the codec refuses the object as {encoding}")
             if raw_headers is _ROW_EXHAUSTED:
                 # Read to its end: there is nothing in it.
                 message = "CSV parse error: empty file contains no header row"
-                yield from self._quarantine_parse_row(ctx, {**self._audit_object_identity(), "error": message}, message, 0)
-                return None
+                empty = {**self._audit_object_identity(), "error": message}
+                return (yield from self._refuse(ctx, empty, message, source_row_index=0, rest=None))
             if reader.record_is_undecodable:
-                return (
-                    yield from self._end_early(
-                        ctx, f"CSV decode error at {reader.record_lines}: the header holds bytes that are not valid {encoding}"
-                    )
+                return self._end_early(
+                    ctx, f"CSV decode error at {reader.record_lines}: the header holds bytes that are not valid {encoding}"
                 )
             if header_is_the_whole_file(reader, raw_headers):
                 evidence: dict[str, str | int] = {"__raw_header_preview__": reader.raw_record[:200]}
-                return (yield from self._end_early(ctx, no_line_end_reason(encoding, reader.start_line), evidence))
+                return self._end_early(ctx, no_line_end_reason(encoding, reader.start_line), evidence)
             try:
                 self._field_resolution = resolve_field_names(
                     raw_headers=raw_headers,
@@ -1280,7 +1281,7 @@ class AWSS3Source(BaseSource):
                     columns=None,
                 )
             except ExternalHeaderError:
-                return (yield from self._end_early(ctx, csv_header_names_reason(reader)))
+                return self._end_early(ctx, csv_header_names_reason(reader))
             headers = self._field_resolution.final_headers
         elif self._columns is not None:
             self._field_resolution = resolve_field_names(
@@ -1311,8 +1312,6 @@ class AWSS3Source(BaseSource):
                 self._contract_builder = ContractBuilder(initial_contract)
 
         row_count = 0
-        # Set while the record just read may hold the rest of the object; a valid row clears it.
-        rest: str | None = None
         while True:
             try:
                 values = next(reader, _ROW_EXHAUSTED)
@@ -1323,9 +1322,11 @@ class AWSS3Source(BaseSource):
                 evidence = {"__row_number__": str(row_count)}
                 if reader.at_end and pieces.ends_in_half_a_character:
                     reason = misread_reason(encoding, reader.start_line)
-                    return (yield from self._end_early(ctx, reason, evidence, source_row_index=row_count - 1))
+                    return self._end_early(ctx, reason, evidence, source_row_index=row_count - 1)
                 rest = rest_in_last_record(reader, codec=pieces.line_codec.codec, encoding=encoding)
-                yield from self._quarantine_parse_row(ctx, evidence, str(exc), row_count - 1)
+                stop = yield from self._refuse(ctx, evidence, str(exc), source_row_index=row_count - 1, rest=rest)
+                if stop is not None:
+                    return stop
                 continue
             # A CSV record may span physical lines and a csv.Error or
             # decode failure leaves the reader state untrustworthy, so the
@@ -1337,10 +1338,8 @@ class AWSS3Source(BaseSource):
                     if isinstance(exc, csv.Error)
                     else f"CSV decode error at line {reader.line_num + 1}: the codec refuses the text as {encoding}"
                 )
-                return (yield from self._end_early(ctx, reason, {"__row_number__": str(row_count)}, source_row_index=row_count - 1))
+                return self._end_early(ctx, reason, {"__row_number__": str(row_count)}, source_row_index=row_count - 1)
             if values is _ROW_EXHAUSTED:
-                if rest is not None:
-                    return (yield from self._end_early(ctx, rest, {"__row_number__": str(row_count)}, source_row_index=row_count))
                 return None
             if not values:
                 continue
@@ -1355,27 +1354,23 @@ class AWSS3Source(BaseSource):
                 }
                 if is_misread_to_the_end(raw_bytes, pieces.line_codec.codec):
                     reason = misread_reason(encoding, reader.start_line)
-                    return (yield from self._end_early(ctx, reason, evidence, source_row_index=row_count - 1))
-                yield from self._quarantine_parse_row(
-                    ctx,
-                    evidence,
-                    f"CSV decode error at {reader.record_lines}: the record holds bytes that are not valid {encoding}",
-                    row_count - 1,
-                )
+                    return self._end_early(ctx, reason, evidence, source_row_index=row_count - 1)
+                message = f"CSV decode error at {reader.record_lines}: the record holds bytes that are not valid {encoding}"
+                stop = yield from self._refuse(ctx, evidence, message, source_row_index=row_count - 1, rest=rest)
+                if stop is not None:
+                    return stop
                 continue
             if len(values) != len(headers):
-                yield from self._quarantine_parse_row(
-                    ctx,
-                    {"__row_number__": str(row_count), "__field_count__": len(values)},
-                    f"CSV parse error: expected {len(headers)} fields, got {len(values)}",
-                    row_count - 1,
-                )
+                evidence = {"__row_number__": str(row_count), "__field_count__": len(values)}
+                message = f"CSV parse error: expected {len(headers)} fields, got {len(values)}"
+                stop = yield from self._refuse(ctx, evidence, message, source_row_index=row_count - 1, rest=rest)
+                if stop is not None:
+                    return stop
                 continue
             row = dict(zip(headers, values, strict=True))
-            for source_row in self._validate_and_yield(row, ctx, source_row_index=row_count - 1):
-                if not source_row.is_quarantined:
-                    rest = None
-                yield source_row
+            stop = yield from self._validate_and_yield(row, ctx, source_row_index=row_count - 1, rest=rest)
+            if stop is not None:
+                return stop
 
     def _load_jsonl(self, handle: BinaryIO, ctx: SourceContext) -> LoadedRows:
         # BYTE_ESCAPE_ERRORS keeps an undecodable code unit on its own line for
@@ -1394,9 +1389,6 @@ class AWSS3Source(BaseSource):
         )
         lines = _BoundedDecodedLineIterator(stream, self._max_record_chars)
         line_number = 0
-        # The line that may hold the rest of the object: the last one, if it was refused.
-        rest_from: int | None = None
-        wide = code_unit_bytes(line_codec.codec) > 1
         try:
             while True:
                 try:
@@ -1409,69 +1401,59 @@ class AWSS3Source(BaseSource):
                     text_ended = lines.skip_rest_of_line()
                     line_number += 1
                     if text_ended and ends_in_half_a_character:
-                        return (
-                            yield from self._end_early(
-                                ctx,
-                                misread_reason(encoding, line_number),
-                                {"__line_number__": line_number},
-                                source_row_index=line_number - 1,
-                            )
-                        )
-                    if text_ended and wide and lines.skipped_line_end:
-                        rest_from = line_number
-                    yield from self._quarantine_parse_row(
-                        ctx,
-                        {"__line_number__": line_number},
-                        "JSONL record exceeds configured character limit",
-                        line_number - 1,
-                    )
-                    continue
-                except UnicodeDecodeError:
-                    line_number += 1
-                    return (
-                        yield from self._end_early(
+                        return self._end_early(
                             ctx,
-                            f"JSONL decode error at line {line_number}: the codec refuses the text as {encoding}",
+                            misread_reason(encoding, line_number),
                             {"__line_number__": line_number},
                             source_row_index=line_number - 1,
                         )
+                    wide = code_unit_bytes(line_codec.codec) > 1
+                    rest = no_line_end_reason(encoding, line_number) if text_ended and wide and lines.skipped_line_end else None
+                    message = "JSONL record exceeds configured character limit"
+                    stop = yield from self._refuse(
+                        ctx, {"__line_number__": line_number}, message, source_row_index=line_number - 1, rest=rest
+                    )
+                    if stop is not None:
+                        return stop
+                    continue
+                except UnicodeDecodeError:
+                    line_number += 1
+                    return self._end_early(
+                        ctx,
+                        f"JSONL decode error at line {line_number}: the codec refuses the text as {encoding}",
+                        {"__line_number__": line_number},
+                        source_row_index=line_number - 1,
                     )
                 if raw_line is _ROW_EXHAUSTED:
-                    if rest_from is not None:
-                        reason = no_line_end_reason(encoding, rest_from)
-                        return (yield from self._end_early(ctx, reason, {"__line_number__": rest_from}, source_row_index=line_number))
                     return None
                 line_number += 1
                 line = raw_line.strip()
                 if not line:
                     continue
-                if wide and not raw_line.endswith(("\n", "\r")) and hides_line_end(raw_line):
-                    rest_from = line_number
+                rest = rest_in_last_line(raw_line, line_number, codec=line_codec.codec, encoding=encoding)
                 if contains_escaped_bytes(raw_line):
                     raw_bytes = escaped_line_to_bytes(raw_line.rstrip("\r\n"), line_codec, line_number=line_number)
                     evidence: dict[str, str | int] = {"__raw_bytes_hex__": raw_bytes.hex(), "__line_number__": line_number}
                     if is_misread_to_the_end(raw_bytes, line_codec.codec):
                         reason = misread_reason(encoding, line_number)
-                        return (yield from self._end_early(ctx, reason, evidence, source_row_index=line_number - 1))
-                    yield from self._quarantine_parse_row(
-                        ctx,
-                        evidence,
-                        f"JSON parse error at line {line_number}: invalid {encoding} encoding",
-                        line_number - 1,
-                    )
+                        return self._end_early(ctx, reason, evidence, source_row_index=line_number - 1)
+                    message = f"JSON parse error at line {line_number}: invalid {encoding} encoding"
+                    stop = yield from self._refuse(ctx, evidence, message, source_row_index=line_number - 1, rest=rest)
+                    if stop is not None:
+                        return stop
                     continue
                 try:
                     row = json.loads(line, parse_constant=reject_nonfinite_constant)
                 except (json.JSONDecodeError, ValueError):
-                    yield from self._quarantine_parse_row(
-                        ctx,
-                        {"__raw_line__": line, "__line_number__": str(line_number)},
-                        f"JSON parse error at line {line_number}",
-                        line_number - 1,
-                    )
+                    evidence = {"__raw_line__": line, "__line_number__": str(line_number)}
+                    message = f"JSON parse error at line {line_number}"
+                    stop = yield from self._refuse(ctx, evidence, message, source_row_index=line_number - 1, rest=rest)
+                    if stop is not None:
+                        return stop
                     continue
-                rest_from = None
-                yield from self._validate_and_yield(row, ctx, source_row_index=line_number - 1)
+                stop = yield from self._validate_and_yield(row, ctx, source_row_index=line_number - 1, rest=rest)
+                if stop is not None:
+                    return stop
         finally:
             if not stream.closed:
                 stream.detach()
@@ -1495,15 +1477,21 @@ class AWSS3Source(BaseSource):
             while True:
                 try:
                     row = next(items, _ROW_EXHAUSTED)
-                except (ijson.JSONError, UnicodeDecodeError, _RecordLimitExceeded, _JSONBoundaryError):
+                except (ijson.JSONError, UnicodeDecodeError, _RecordLimitExceeded, _JSONBoundaryError) as exc:
                     # Items are streamed, so the document can prove invalid
                     # after earlier items were already emitted. Those rows
                     # stand; the file error takes the next unused index and
                     # says so, rather than colliding with row 0.
-                    message = "JSON object could not be parsed within configured bounds"
+                    if isinstance(exc, UnicodeDecodeError):
+                        message = f"JSON decode error: the document is not valid {self._json_options.encoding} ({exc.reason})"
+                    elif isinstance(exc, ijson.JSONError):
+                        # The parser's own text quotes the document.
+                        message = "JSON parse error: the document is not valid JSON"
+                    else:
+                        message = str(exc)
                     if source_row_index:
                         message = f"{message}; {source_row_index} rows were already emitted from this document before it proved invalid"
-                    return (yield from self._end_early(ctx, message, source_row_index=source_row_index))
+                    return self._end_early(ctx, message, source_row_index=source_row_index)
                 if row is _ROW_EXHAUSTED:
                     return None
                 yield from self._validate_and_yield(row, ctx, source_row_index=source_row_index)
@@ -1511,27 +1499,6 @@ class AWSS3Source(BaseSource):
         finally:
             if not stream.closed:
                 stream.detach()
-
-    def _quarantine_parse_row(
-        self,
-        ctx: SourceContext,
-        raw_row: Any,
-        message: str,
-        source_row_index: int,
-    ) -> ABCIterator[SourceRow]:
-        ctx.record_validation_error(
-            row=raw_row,
-            error=message,
-            schema_mode="parse",
-            destination=self._on_validation_failure,
-        )
-        if self._on_validation_failure != "discard":
-            yield SourceRow.quarantined(
-                row=raw_row,
-                error=message,
-                destination=self._on_validation_failure,
-                source_row_index=source_row_index,
-            )
 
     def _prepare_normalized_row_keys(self, row: Any) -> tuple[Mapping[str, JsonValue], FieldResolution]:
         try:
@@ -1590,7 +1557,29 @@ class AWSS3Source(BaseSource):
         except FieldMappingCollisionError as exc:
             raise ExternalHeaderError(str(exc)) from exc
 
-    def _validate_and_yield(self, row: Any, ctx: SourceContext, *, source_row_index: int) -> ABCIterator[SourceRow]:
+    def _refuse(
+        self,
+        ctx: SourceContext,
+        row: Any,
+        error: str,
+        schema_mode: str = "parse",
+        *,
+        source_row_index: int,
+        rest: str | None,
+        resolution: FieldResolution | None = None,
+    ) -> LoadedRows:
+        return refuse_record(
+            ctx,
+            row=row,
+            error=error,
+            destination=self._on_validation_failure,
+            source_row_index=source_row_index,
+            rest=rest,
+            schema_mode=schema_mode,
+            header_contract=resolution.quarantine_headers(row) if resolution is not None else None,
+        )
+
+    def _validate_and_yield(self, row: Any, ctx: SourceContext, *, source_row_index: int, rest: str | None = None) -> LoadedRows:
         prospective_resolution: FieldResolution | None
         try:
             if self._format in ("json", "jsonl"):
@@ -1599,43 +1588,33 @@ class AWSS3Source(BaseSource):
                 row_to_validate = row
                 prospective_resolution = self._field_resolution
         except ExternalHeaderError as exc:
-            message = f"Field normalization failed: {exc}"
-            ctx.record_validation_error(
-                row=row,
-                error=message,
-                schema_mode="field_normalization",
-                destination=self._on_validation_failure,
-            )
-            if self._on_validation_failure != "discard":
-                yield SourceRow.quarantined(
-                    row=row,
-                    error=message,
-                    destination=self._on_validation_failure,
+            message = f"Field normalization failed: {record_fault(exc, rest=rest)}"
+            return (
+                yield from self._refuse(
+                    ctx,
+                    row,
+                    message,
+                    "field_normalization",
                     source_row_index=source_row_index,
+                    rest=rest,
                 )
-            return
+            )
 
         try:
             validated = self._schema_class.model_validate(row_to_validate)
         except ValidationError as exc:
             message = safe_validation_error_text(exc, self._schema_class)
-            ctx.record_validation_error(
-                row=row_to_validate,
-                error=message,
-                schema_mode=self._schema_config.mode,
-                destination=self._on_validation_failure,
-            )
-            if self._on_validation_failure != "discard":
-                yield SourceRow.quarantined(
-                    row=row_to_validate,
-                    error=message,
-                    header_contract=prospective_resolution.quarantine_headers(row_to_validate)
-                    if prospective_resolution is not None
-                    else None,
-                    destination=self._on_validation_failure,
+            return (
+                yield from self._refuse(
+                    ctx,
+                    row_to_validate,
+                    message,
+                    self._schema_config.mode,
                     source_row_index=source_row_index,
+                    rest=rest,
+                    resolution=prospective_resolution,
                 )
-            return
+            )
         try:
             admitted = admit_source_row(
                 validated,
@@ -1651,46 +1630,35 @@ class AWSS3Source(BaseSource):
         except ContractRowRejected as exc:
             # The text names fields and types, never a value.
             validated_row = validated.to_row()
-            ctx.record_validation_error(
-                row=validated_row,
-                error=str(exc),
-                schema_mode=self._schema_config.mode,
-                destination=self._on_validation_failure,
-            )
-            if self._on_validation_failure != "discard":
-                yield SourceRow.quarantined(
-                    row=validated_row,
-                    header_contract=prospective_resolution.quarantine_headers(validated_row)
-                    if prospective_resolution is not None
-                    else None,
-                    error=str(exc),
-                    destination=self._on_validation_failure,
+            return (
+                yield from self._refuse(
+                    ctx,
+                    validated_row,
+                    record_fault(exc, rest=rest),
+                    self._schema_config.mode,
                     source_row_index=source_row_index,
+                    rest=rest,
+                    resolution=prospective_resolution,
                 )
-            return
+            )
         except ContractFieldLimitExceeded as exc:
-            ctx.record_validation_error(
-                row=row_to_validate,
-                error=str(exc),
-                schema_mode=self._schema_config.mode,
-                destination=self._on_validation_failure,
-            )
-            if self._on_validation_failure != "discard":
-                yield SourceRow.quarantined(
-                    row=row_to_validate,
-                    error=str(exc),
-                    header_contract=prospective_resolution.quarantine_headers(row_to_validate)
-                    if prospective_resolution is not None
-                    else None,
-                    destination=self._on_validation_failure,
+            return (
+                yield from self._refuse(
+                    ctx,
+                    row_to_validate,
+                    record_fault(exc, rest=rest),
+                    self._schema_config.mode,
                     source_row_index=source_row_index,
+                    rest=rest,
+                    resolution=prospective_resolution,
                 )
-            return
+            )
         self._contract_builder = admitted.builder
         self.set_schema_contract(admitted.contract)
         self._field_resolution = admitted.resolution
         self._first_valid_row_processed = True
         yield admitted.source_row
+        return None
 
     def get_field_resolution(self) -> tuple[Mapping[str, str], str | None] | None:
         if self._field_resolution is None:

@@ -592,6 +592,8 @@ def _check_status_accounting_invariant(status: str, accounting: RunAccounting | 
         # Mirrors terminal_clean_indicator in contracts/run_result.py:
         # quarantine is a clean terminal outcome, so an all-quarantined run
         # (succeeded == 0) is legal COMPLETED_WITH_FAILURES, not FAILED.
+        if accounting.sources_cut_short and accounting.tokens.succeeded <= 0:
+            raise ValueError("status='completed_with_failures' requires tokens.succeeded > 0 if a source was not read to its end")
         if accounting.tokens.succeeded <= 0 and accounting.routing.quarantined <= 0:
             raise ValueError(
                 "status='completed_with_failures' requires a clean terminal indicator (tokens.succeeded > 0 or routing.quarantined > 0)"

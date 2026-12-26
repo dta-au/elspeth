@@ -55,6 +55,7 @@ _GOOD_HEADERS = {
     "a zero-width joiner": "id,na\u200dme",
     "a character that holds the byte of a line feed": "id,name\u4e0a",
     "a line break in a quoted name": 'id,"first\r\nname"',
+    "a private-use character": "id,code\ue000",
 }
 
 
@@ -66,6 +67,11 @@ def test_a_file_with_only_a_header_has_no_rows(tmp_path: Path, plugin: str, enco
 
     assert list(source.rows()) == []
     assert source.errors == []
+
+
+@pytest.mark.parametrize("plugin", PLUGINS)
+def test_the_configured_delimiter_in_a_header_is_no_sign_of_a_misread_file(tmp_path: Path, plugin: str) -> None:
+    assert list(_read(tmp_path, plugin, b'id\x1f"first\x1fname"', destination="discard", delimiter="\x1f").rows()) == []
 
 
 @pytest.mark.parametrize("plugin", PLUGINS)
@@ -90,6 +96,10 @@ def test_a_strange_title_with_a_line_end_is_skipped(tmp_path: Path) -> None:
     rows = list(_read(tmp_path, "local", "ti\u2028tle\nid,name\n1,a\n".encode(), skip_rows=1).rows())
 
     assert [row.row for row in rows] == [{"id": "1", "name": "a"}]
+
+
+def test_the_configured_delimiter_in_a_skipped_line_is_no_sign_of_a_misread_file(tmp_path: Path) -> None:
+    assert list(_read(tmp_path, "local", b"a\x1fb", destination="discard", delimiter="\x1f", skip_rows=1).rows()) == []
 
 
 @pytest.mark.parametrize("content", ["Report\tof May", 'title\n"two\r\nlines"', "one\ntwo\nthree\n", "one\ntwo\nthree"])
@@ -135,6 +145,13 @@ _LAST_RECORDS: dict[str, tuple[str, bytes, dict[str, Any], int, int]] = {
         2,
         4,
     ),
+    "a later part of JSON lines in the other byte order, after a code unit that is no character": (
+        "jsonl",
+        _JSON.encode("utf-16-le") + b"\x00\xd8" + '{"id":3}\n{"id":4}\n'.encode("utf-16-be"),
+        {"encoding": "utf-16-le"},
+        2,
+        3,
+    ),
     "JSON lines in the other byte order": ("jsonl", _JSON.encode("utf-16-le"), {"encoding": "utf-16-be"}, 0, 1),
     "a later part of JSON lines in the other byte order": (
         "jsonl",
@@ -155,13 +172,12 @@ def test_a_refused_last_record_that_hides_a_line_end_is_a_stop(tmp_path: Path, p
 
     rows, reason = rows_and_reason(source.rows())
 
-    # The record keeps its own refusal; the stop follows it.
-    assert [row.is_quarantined for row in rows] == [False] * good + [True, True] * (destination == "quarantine")
+    # One record gives one refusal, and that one says both why it was refused and why it was the last.
+    assert [row.is_quarantined for row in rows] == [False] * good + [True] * (destination == "quarantine")
     assert reason.startswith(_NO_LINE_END.format(line=line))
-    assert len(source.errors) == 2
-    assert source.errors[-1] == reason
-    indexes = [row.source_row_index for row in rows]
-    assert len(set(indexes)) == len(indexes)
+    assert f"the encoding setting ({options['encoding']}) may not fit the file. That record was refused: " in reason
+    assert source.errors == [reason]
+    assert [row.source_row_index for row in rows] == list(range(len(rows)))
 
 
 @pytest.mark.parametrize("plugin", PLUGINS)
@@ -172,8 +188,54 @@ def test_a_last_record_that_the_schema_refuses_and_hides_a_line_end_is_a_stop(tm
 
     rows, reason = rows_and_reason(_read(tmp_path, plugin, data, encoding="utf-16-le", schema=schema).rows())
 
-    assert [row.is_quarantined for row in rows] == [False, True, True]
+    assert [row.is_quarantined for row in rows] == [False, True]
     assert reason.startswith(_NO_LINE_END.format(line=3))
+    assert rows[-1].quarantine_error == reason
+
+
+@pytest.mark.parametrize("plugin", PLUGINS)
+def test_a_last_json_line_that_the_schema_refuses_and_hides_a_line_end_is_a_stop(tmp_path: Path, plugin: str) -> None:
+    """It is valid JSON: the misread part stands inside a text."""
+    data = '{"id":1}\n{"id":"'.encode("utf-16-le") + "2\n3\n".encode("utf-16-be") + '"}'.encode("utf-16-le")
+    schema = {"mode": "fixed", "fields": ["id: int"]}
+
+    rows, reason = rows_and_reason(_read(tmp_path, plugin, data, "jsonl", encoding="utf-16-le", schema=schema).rows())
+
+    assert [row.is_quarantined for row in rows] == [False, True]
+    assert reason.startswith(_NO_LINE_END.format(line=2))
+
+
+@pytest.mark.parametrize("plugin", PLUGINS)
+@pytest.mark.parametrize(
+    ("lines", "fault"),
+    [
+        ('{"Secret Customer":1,"secret_customer":2,"\u4e0a":3}', "it is no object with usable field names"),
+        ('{"secret_customer":1}\n{"secret_customer":"\u4e0a"}', "its fields or their types do not fit the rows before it"),
+        (
+            '{"id":"a"}\n{"id":"\u4e0a",' + ",".join(f'"secret_{number}":1' for number in range(1_024)) + "}",
+            "its fields or their types do not fit the rows before it",
+        ),
+    ],
+    ids=["two spellings of one name", "another type than before", "more fields than a contract can hold"],
+)
+def test_the_field_names_of_a_refused_last_json_line_stay_out_of_the_reason(tmp_path: Path, plugin: str, lines: str, fault: str) -> None:
+    _, reason = rows_and_reason(_read(tmp_path, plugin, lines.encode("utf-16-le"), "jsonl", encoding="utf-16-le").rows())
+
+    assert reason.endswith(fault)
+    assert "secret" not in reason.lower()
+
+
+@pytest.mark.parametrize("plugin", PLUGINS)
+def test_a_last_record_that_the_contract_refuses_and_hides_a_line_end_is_a_stop(tmp_path: Path, plugin: str) -> None:
+    schema = {"mode": "observed", "guaranteed_fields": ["other"]}
+
+    rows, reason = rows_and_reason(
+        _read(tmp_path, plugin, "id,name\n1,\u4e0a".encode("utf-16-le"), encoding="utf-16-le", schema=schema).rows()
+    )
+
+    assert [row.is_quarantined for row in rows] == [True]
+    assert reason.startswith(_NO_LINE_END.format(line=2))
+    assert reason.endswith("its fields or their types do not fit the rows before it")
 
 
 @pytest.mark.parametrize("limit_first", [True, False])
@@ -185,7 +247,7 @@ def test_an_s3_json_line_over_the_limit_that_hides_a_line_end_is_a_stop(tmp_path
         _read(tmp_path, "aws_s3", text.encode("utf-16-le"), "jsonl", encoding="utf-16-be", max_record_chars=40).rows()
     )
 
-    assert [row.is_quarantined for row in rows] == [True, True]
+    assert [row.is_quarantined for row in rows] == [True]
     assert reason.startswith(_NO_LINE_END.format(line=1))
 
 

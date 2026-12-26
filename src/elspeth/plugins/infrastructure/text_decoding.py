@@ -161,17 +161,19 @@ def hides_line_end(text: str) -> bool:
 
 # Unicode categories of characters that no column name holds, but that misread
 # text and foreign line ends give: controls, line separators and what is no
-# character. Spaces of any kind and joiners belong to other categories.
-_NO_TEXT_CATEGORIES = frozenset({"Cc", "Zl", "Zp", "Cn", "Co", "Cs"})
+# character. Spaces of any kind and joiners belong to other categories, and a
+# private-use character is one that somebody chose.
+_NO_TEXT_CATEGORIES = frozenset({"Cc", "Zl", "Zp", "Cn", "Cs"})
 
 
-def holds_what_is_no_text(text: str) -> bool:
+def holds_what_is_no_text(text: str, *, besides: str) -> bool:
     """Whether ``text`` holds a character that shows a misread file or a foreign line end.
 
     Of the controls, a tab only shows another delimiter, and a line feed or
-    carriage return stood in quotes: neither counts.
+    carriage return stood in quotes: neither counts. Nor do the characters
+    ``besides``, such as the configured delimiter.
     """
-    return any(category(character) in _NO_TEXT_CATEGORIES for character in text if character not in "\t\r\n")
+    return any(category(character) in _NO_TEXT_CATEGORIES for character in text if character not in "\t\r\n" and character not in besides)
 
 
 DECODE_CHUNK_BYTES = 64 * 1024
@@ -213,7 +215,11 @@ class EscapedTextPieces(Iterator[str]):
             self.line_codec = line_byte_codec_from_head(chunk, self._read_encoding)
         self._size += len(chunk)
         self._finished = chunk == b""
-        return self._decoder.decode(chunk, final=self._finished)
+        text = self._decoder.decode(chunk, final=self._finished)
+        if self._finished:
+            # Half a byte-order mark: the utf-8-sig decoder keeps it and says nothing.
+            text += "".join(chr(0xDC00 + byte) for byte in self._decoder.getstate()[0])
+        return text
 
 
 def _escaping_decoder(read_encoding: str) -> codecs.IncrementalDecoder:

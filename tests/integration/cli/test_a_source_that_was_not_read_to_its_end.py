@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 import pytest
 import yaml
@@ -19,7 +20,9 @@ from sqlalchemy import create_engine, text
 from typer.testing import CliRunner
 
 from elspeth.cli import app
+from elspeth.contracts.source_end import SourceReading
 from elspeth.core.landscape.database import LandscapeDB
+from elspeth.engine.orchestrator import source_replay
 from elspeth.web.execution.accounting import load_run_accounting_from_db
 from elspeth.web.execution.schemas import _check_status_accounting_invariant
 
@@ -102,7 +105,7 @@ def _settings(root: Path, sources: dict[str, Any], **extra: Any) -> Path:
         "landscape": {"url": f"sqlite:///{root / 'audit.db'}"},
         "payload_store": {"base_path": str(root / "payloads")},
     }
-    settings.write_text(yaml.safe_dump(document | extra), encoding="utf-8")
+    settings.write_text(yaml.safe_dump(document | extra, sort_keys=False), encoding="utf-8")
     return settings
 
 
@@ -198,6 +201,11 @@ def test_the_other_source_is_read_and_the_run_is_partial(tmp_path: Path, order: 
     assert len(_rows(tmp_path)) == 50
     assert "source 'cut' was not read to its end: " in _closing_lines(result)
     assert "source 'whole'" not in _closing_lines(result)
+    # The rows show that the sources were read in the order of the case.
+    assert _query(
+        tmp_path,
+        "SELECT s.source_name FROM rows r JOIN run_sources s USING (source_node_id) WHERE ingest_sequence IN (0, 49) ORDER BY ingest_sequence",
+    ) == [(name,) for name in order]
     assert dict(_query(tmp_path, "SELECT source_name, lifecycle_state FROM run_sources")) == {"cut": "cut_short", "whole": "exhausted"}
 
 
@@ -233,6 +241,54 @@ def test_the_json_events_name_the_source_and_the_reason(tmp_path: Path) -> None:
     (stopped,) = summary["sources_cut_short"]
     assert stopped["source_name"] == "primary"
     assert "starts at line 12" in stopped["reason"]
+    # The last event is what a caller keeps.
+    assert events[-1]["event"] == "execution_result"
+    assert events[-1]["sources_cut_short"] == [stopped]
+
+
+_EXPORT = {
+    "enabled": True,
+    "sink": "trail",
+    "format": "json",
+    "compartment_id": "cut-short",
+    "signing_mode": "unsigned",
+    "signer_key_id": "UNSIGNED",
+    "total_record_limit": 10_000,
+    "total_byte_limit": 10_000_000,
+    "chunk_limit": 100,
+    "per_chunk_record_limit": 1_000,
+    "per_chunk_byte_limit": 1_000_000,
+    "spool_root": ".elspeth/audit-export-spool/cut-short",
+    "content_store": {
+        "content_store_id": "cut-short-v1",
+        "namespace": "cut-short",
+        "root": ".elspeth/audit-export-content-store/cut-short",
+        "policy_version": "v1",
+        "retention_days": 1,
+        "durability": "fsync",
+    },
+}
+
+
+@pytest.mark.parametrize(("case", "exit_code"), [("a quote that is never closed", 1), ("a bad byte in the header", 2)])
+def test_the_audit_export_of_the_run_does_not_change_how_it_ended(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str, exit_code: int
+) -> None:
+    """Only a run that ended for good is exported; a failed one can still be resumed."""
+    monkeypatch.chdir(tmp_path)
+    plugin, content, options, _, named = _CASES[case]
+    trail = {"path": "trail.json", "format": "json", "mode": "write", "schema": {"mode": "observed"}}
+    settings = _settings(tmp_path, {"primary": _source(tmp_path, "in", plugin, content, options)})
+    document = yaml.safe_load(settings.read_text(encoding="utf-8"))
+    document["sinks"]["trail"] = {"plugin": "json", "on_write_failure": "discard", "options": trail}
+    document["landscape"]["export"] = _EXPORT
+    settings.write_text(yaml.safe_dump(document), encoding="utf-8")
+
+    result = _run(settings)
+
+    assert result.exit_code == exit_code, result.output
+    assert named in _closing_lines(result)
+    assert (tmp_path / "trail.json").exists() is (exit_code == 1)
 
 
 @pytest.mark.parametrize(
@@ -270,6 +326,30 @@ def test_a_repeated_run_stops_at_the_same_place(tmp_path: Path, mode: str, rejec
     sentence = _closing_lines(first).split("  source ")[1]
     assert sentence in _closing_lines(repeated)
     assert _query(tmp_path, "SELECT lifecycle_state FROM run_sources") == [("cut_short",)] * 2
+
+
+def test_verify_gives_the_refused_record_together_with_the_end(tmp_path: Path) -> None:
+    """They belong together by the identity of the refusal in the new run, not of the one it is compared with."""
+    sources = {"primary": _source(tmp_path, "in", "csv", _csv_with('11,"open,x\n'), {}, rejects="rejects")}
+    _run(_settings(tmp_path, sources))
+    ((run_id, first_error),) = _query(tmp_path, "SELECT run_id, cut_short_error_id FROM run_sources")
+    settings = _settings(tmp_path, sources, run_mode="verify", replay_from=run_id, concurrency={"max_workers": 1})
+
+    readings: list[SourceReading] = []
+    read = source_replay._verified_reading
+
+    def keep(*args: Any) -> SourceReading:
+        readings.append(read(*args))
+        return readings[-1]
+
+    with patch.object(source_replay, "_verified_reading", keep):
+        assert _run(settings).exit_code == 1
+
+    ((new_error,),) = _query(tmp_path, f"SELECT cut_short_error_id FROM run_sources WHERE run_id != '{run_id}'")
+    assert new_error != first_error
+    (reading,) = readings
+    assert reading.stop is not None
+    assert reading.rows[-1].validation_error_id == reading.stop.error_id == new_error
 
 
 def test_the_reason_is_the_recorded_one_also_if_the_clock_stepped_back(tmp_path: Path) -> None:

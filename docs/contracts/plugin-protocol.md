@@ -316,12 +316,14 @@ def load(self, ctx: PluginContext) -> Iterator[SourceRow]:
     Iterator exhausts when source has no more data.
 
     If the rest of the input cannot be read, the source records why with
-    ctx.record_validation_error() as its LAST record, yields that refusal
-    unless it is discarded, locks its contract and raises
-    SourceNotReadToEndError(reason, error_id=token.error_id) with the same
-    text and the ID from the token of that record. Returning instead
-    would say that the input was read to its end. The reason is shown to the
-    user: it names the place and the cause, and no value from the input.
+    ctx.record_validation_error() as its LAST record, locks its contract and
+    raises SourceNotReadToEndError(reason, error_id=token.error_id,
+    last_row=...) with the same text and the ID from the token of that
+    record. last_row is the SourceRow.quarantined() of that refusal, or None
+    if it is discarded. It is not yielded before: a stop of the run between
+    the two would lose the end. Returning instead would say that the input
+    was read to its end. The reason is shown to the user: it names the place
+    and the cause, and no value from the input.
 
     Returns:
         Iterator yielding SourceRow instances - either SourceRow.valid() for

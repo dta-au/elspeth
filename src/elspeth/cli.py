@@ -2363,6 +2363,7 @@ def _execute_pipeline_with_instances(
                 "run_id": result.run_id,
                 "status": result.status,  # RunStatus enum (str subclass)
                 "rows_processed": result.rows_processed,
+                "sources_cut_short": result.to_dict()["sources_cut_short"],
             }
             return {**execution, **_failure_fields(failures)}
     finally:

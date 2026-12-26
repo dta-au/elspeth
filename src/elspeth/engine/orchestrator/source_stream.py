@@ -23,9 +23,13 @@ class SourceEnd:
 
 def rows_then_end(reading: SourceReading) -> Iterator[SourceRow]:
     """Give kept rows again, and end as the source ended when they were read."""
-    yield from reading.rows
-    if reading.stop is not None:
-        raise SourceNotReadToEndError(reading.stop.reason, error_id=reading.stop.error_id)
+    rows, stop = reading.rows, reading.stop
+    if stop is None:
+        yield from rows
+        return
+    last_row = rows[-1] if rows and rows[-1].validation_error_id == stop.error_id else None
+    yield from rows if last_row is None else rows[:-1]
+    raise SourceNotReadToEndError(stop.reason, error_id=stop.error_id, last_row=last_row)
 
 
 @contextmanager

@@ -70,7 +70,7 @@ class TextSource(BaseSource):
     name = "text"
     determinism = Determinism.IO_READ
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:4d551bd9b33bc701"
+    source_file_hash: str | None = "sha256:976c4edd32830da1"
     config_model = TextSourceConfig
     _on_validation_failure: str
 
@@ -207,7 +207,7 @@ class TextSource(BaseSource):
             # the error handler (utf-16/utf-32 without a BOM raise at the start
             # of the stream, before any line is read).
             error_line = line_num + 1
-            reason = f"Text parse error at line {error_line}: invalid {self._encoding} encoding ({exc})"
+            reason = f"Text parse error at line {error_line}: invalid {self._encoding} encoding ({exc.reason})"
             rest_unread = {"__line_number__": error_line}, reason, error_line - 1
 
         if skipped_blank_lines > 0:
@@ -229,14 +229,12 @@ class TextSource(BaseSource):
         # Recorded last, after the blank lines: the run names the last refusal.
         if rest_unread is not None:
             evidence, reason, source_row_index = rest_unread
-            raise (
-                yield from end_early(
-                    ctx,
-                    row={"file_path": str(self._path), **evidence},
-                    reason=reason,
-                    destination=self._on_validation_failure,
-                    source_row_index=source_row_index,
-                )
+            raise end_early(
+                ctx,
+                row={"file_path": str(self._path), **evidence},
+                reason=reason,
+                destination=self._on_validation_failure,
+                source_row_index=source_row_index,
             )
 
     @classmethod

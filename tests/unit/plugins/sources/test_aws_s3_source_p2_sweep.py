@@ -61,7 +61,7 @@ class TestJSONMidDocumentFailure:
         assert len(rows) == 1
         assert rows[0].is_quarantined
         assert rows[0].source_row_index == 0
-        assert rows[0].quarantine_error == "JSON object could not be parsed within configured bounds"
+        assert rows[0].quarantine_error == "JSON parse error: the document is not valid JSON"
 
 
 class TestRecordsAfterUnreadableRecord:

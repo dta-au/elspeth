@@ -14,7 +14,7 @@ import hashlib
 import io
 import json
 import time
-from collections.abc import Generator, Iterator, Mapping
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, Self
 
@@ -53,7 +53,6 @@ from elspeth.plugins.infrastructure.text_decoding import (
     contains_escaped_bytes,
     decoding_codec,
     escaped_line_to_bytes,
-    hides_line_end,
     is_misread_to_the_end,
     line_byte_codec_from_head,
 )
@@ -65,8 +64,12 @@ from elspeth.plugins.sources._early_end import (
     csv_stop_reason,
     end_early,
     header_is_the_whole_file,
+    json_document_fault,
     misread_reason,
     no_line_end_reason,
+    record_fault,
+    refuse_record,
+    rest_in_last_line,
     rest_in_last_record,
 )
 from elspeth.plugins.sources._schema_admission import admit_source_row
@@ -409,7 +412,7 @@ class AzureBlobSource(BaseSource):
     name = "azure_blob"
     determinism = Determinism.IO_READ
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:7562ea52d67e87e3"
+    source_file_hash: str | None = "sha256:deb4b14cb6b348f4"
     config_model = AzureBlobSourceConfig
 
     usage_when_to_use: str = (
@@ -710,7 +713,7 @@ class AzureBlobSource(BaseSource):
 
     def _end_early(
         self, ctx: SourceContext, reason: str, evidence: StopEvidence | None = None, *, source_row_index: int = 0
-    ) -> Generator[SourceRow, None, SourceNotReadToEndError]:
+    ) -> SourceNotReadToEndError:
         """Record why the rest of the blob cannot be read."""
         return end_early(
             ctx,
@@ -745,7 +748,7 @@ class AzureBlobSource(BaseSource):
         try:
             text_data = blob_data.decode(decoding_codec(encoding), errors=BYTE_ESCAPE_ERRORS)
         except UnicodeDecodeError as e:
-            return (yield from self._end_early(ctx, f"Failed to decode CSV blob as {encoding}: {e}"))
+            return self._end_early(ctx, f"CSV decode error: the codec refuses the blob as {encoding} ({e.reason})")
         # Header-level quarantine previews must never carry lone surrogates.
         blob_preview = "".join("\ufffd" if contains_escaped_bytes(char) else char for char in text_data[:200])
 
@@ -763,12 +766,10 @@ class AzureBlobSource(BaseSource):
                 raw_headers = next(reader, _ROW_EXHAUSTED)
             except csv.Error as e:
                 # Without column names no row can be read.
-                return (
-                    yield from self._end_early(
-                        ctx,
-                        f"{csv_stop_reason(reader, e)} (in the blob header)",
-                        {"__raw_blob_preview__": blob_preview, "__encoding__": encoding},
-                    )
+                return self._end_early(
+                    ctx,
+                    f"{csv_stop_reason(reader, e)} (in the blob header)",
+                    {"__raw_blob_preview__": blob_preview, "__encoding__": encoding},
                 )
 
             if raw_headers is _ROW_EXHAUSTED:
@@ -778,34 +779,17 @@ class AzureBlobSource(BaseSource):
                     "__encoding__": encoding,
                 }
                 error_msg = "CSV parse error: empty file contains no header row"
-                ctx.record_validation_error(
-                    row=raw_row,
-                    error=error_msg,
-                    schema_mode="parse",
-                    destination=self._on_validation_failure,
-                )
-                if self._on_validation_failure != "discard":
-                    yield SourceRow.quarantined(
-                        row=raw_row,
-                        error=error_msg,
-                        destination=self._on_validation_failure,
-                        source_row_index=0,
-                    )
-                return None
+                return (yield from self._refuse(ctx, raw_row, error_msg, source_row_index=0, rest=None))
 
             if reader.record_is_undecodable:
-                return (
-                    yield from self._end_early(
-                        ctx, f"CSV decode error at {reader.record_lines}: the header holds bytes that are not valid {encoding}"
-                    )
+                return self._end_early(
+                    ctx, f"CSV decode error at {reader.record_lines}: the header holds bytes that are not valid {encoding}"
                 )
             if header_is_the_whole_file(reader, raw_headers):
-                return (
-                    yield from self._end_early(
-                        ctx,
-                        no_line_end_reason(encoding, reader.start_line),
-                        {"__raw_blob_preview__": blob_preview, "__encoding__": encoding},
-                    )
+                return self._end_early(
+                    ctx,
+                    no_line_end_reason(encoding, reader.start_line),
+                    {"__raw_blob_preview__": blob_preview, "__encoding__": encoding},
                 )
 
             # External-header faults (normalization collision, empty/duplicate headers)
@@ -820,12 +804,10 @@ class AzureBlobSource(BaseSource):
                 )
             except ExternalHeaderError as e:
                 # The error text holds column names: evidence, not a reason to print.
-                return (
-                    yield from self._end_early(
-                        ctx,
-                        csv_header_names_reason(reader),
-                        {"__raw_blob_preview__": blob_preview, "__encoding__": encoding, "__header_error__": str(e)},
-                    )
+                return self._end_early(
+                    ctx,
+                    csv_header_names_reason(reader),
+                    {"__raw_blob_preview__": blob_preview, "__encoding__": encoding, "__header_error__": str(e)},
                 )
             headers = self._field_resolution.final_headers
         elif self._columns is not None:
@@ -872,8 +854,6 @@ class AzureBlobSource(BaseSource):
                 self._contract_builder = ContractBuilder(initial_contract)
 
         row_count = 0
-        # Set while the record just read may hold the rest of the blob; a valid row clears it.
-        rest: str | None = None
         while True:
             try:
                 # next(..., sentinel) makes end-of-file ordinary control flow;
@@ -890,42 +870,28 @@ class AzureBlobSource(BaseSource):
                 }
                 if reader.at_end and len(blob_data) % code_unit_bytes(line_codec.codec):
                     reason = misread_reason(encoding, reader.start_line)
-                    return (yield from self._end_early(ctx, reason, raw_row, source_row_index=row_count - 1))
+                    return self._end_early(ctx, reason, raw_row, source_row_index=row_count - 1)
                 rest = rest_in_last_record(reader, codec=line_codec.codec, encoding=encoding)
                 error_msg = f"CSV parse error at line {physical_line}: {e}."
-                ctx.record_validation_error(
-                    row=raw_row,
-                    error=error_msg,
-                    schema_mode="parse",
-                    destination=self._on_validation_failure,
-                )
-                if self._on_validation_failure != "discard":
-                    yield SourceRow.quarantined(
-                        row=raw_row,
-                        error=error_msg,
-                        destination=self._on_validation_failure,
-                        source_row_index=row_count - 1,
-                    )
+                stop = yield from self._refuse(ctx, raw_row, error_msg, source_row_index=row_count - 1, rest=rest)
+                if stop is not None:
+                    return stop
                 continue
             except csv.Error as e:
                 # The parser cannot say where this record ends.
                 row_count += 1
-                return (
-                    yield from self._end_early(
-                        ctx,
-                        csv_stop_reason(reader, e),
-                        {
-                            "__raw_line__": "(unparseable due to csv.Error)",
-                            "__line_number__": str(reader.start_line),
-                            "__row_number__": str(row_count),
-                        },
-                        source_row_index=row_count - 1,
-                    )
+                return self._end_early(
+                    ctx,
+                    csv_stop_reason(reader, e),
+                    {
+                        "__raw_line__": "(unparseable due to csv.Error)",
+                        "__line_number__": str(reader.start_line),
+                        "__row_number__": str(row_count),
+                    },
+                    source_row_index=row_count - 1,
                 )
 
             if values is _ROW_EXHAUSTED:
-                if rest is not None:
-                    return (yield from self._end_early(ctx, rest, {"__row_number__": str(row_count)}, source_row_index=row_count))
                 return None
 
             # Skip blank lines
@@ -947,21 +913,11 @@ class AzureBlobSource(BaseSource):
                 }
                 if is_misread_to_the_end(raw_bytes, line_codec.codec):
                     reason = misread_reason(encoding, reader.start_line)
-                    return (yield from self._end_early(ctx, reason, raw_row, source_row_index=row_count - 1))
+                    return self._end_early(ctx, reason, raw_row, source_row_index=row_count - 1)
                 error_msg = f"CSV decode error at {reader.record_lines}: the record holds bytes that are not valid {encoding}"
-                ctx.record_validation_error(
-                    row=raw_row,
-                    error=error_msg,
-                    schema_mode="parse",
-                    destination=self._on_validation_failure,
-                )
-                if self._on_validation_failure != "discard":
-                    yield SourceRow.quarantined(
-                        row=raw_row,
-                        error=error_msg,
-                        destination=self._on_validation_failure,
-                        source_row_index=row_count - 1,
-                    )
+                stop = yield from self._refuse(ctx, raw_row, error_msg, source_row_index=row_count - 1, rest=rest)
+                if stop is not None:
+                    return stop
                 continue
 
             # Column count validation — quarantine malformed rows individually
@@ -972,27 +928,16 @@ class AzureBlobSource(BaseSource):
                     "__row_number__": str(row_count),
                 }
                 error_msg = f"CSV parse error at line {physical_line}: expected {expected_count} fields, got {len(values)}"
-                ctx.record_validation_error(
-                    row=raw_row,
-                    error=error_msg,
-                    schema_mode="parse",
-                    destination=self._on_validation_failure,
-                )
-                if self._on_validation_failure != "discard":
-                    yield SourceRow.quarantined(
-                        row=raw_row,
-                        error=error_msg,
-                        destination=self._on_validation_failure,
-                        source_row_index=row_count - 1,
-                    )
+                stop = yield from self._refuse(ctx, raw_row, error_msg, source_row_index=row_count - 1, rest=rest)
+                if stop is not None:
+                    return stop
                 continue
 
             # Build row dict from the decoded string cells.
             row = dict(zip(headers, values, strict=True))
-            for source_row in self._validate_and_yield(row, ctx, source_row_index=row_count - 1):
-                if not source_row.is_quarantined:
-                    rest = None
-                yield source_row
+            stop = yield from self._validate_and_yield(row, ctx, source_row_index=row_count - 1, rest=rest)
+            if stop is not None:
+                return stop
 
     def _load_json_array(self, blob_data: bytes, ctx: SourceContext) -> LoadedRows:
         """Load rows from JSON array blob data.
@@ -1014,7 +959,7 @@ class AzureBlobSource(BaseSource):
         try:
             text_data = blob_data.decode(decoding_codec(encoding))
         except UnicodeDecodeError as e:
-            return (yield from self._end_early(ctx, f"Failed to decode blob as {encoding}: {e}"))
+            return self._end_early(ctx, json_document_fault(e, encoding))
 
         try:
             # Bound nesting before decoding: a deep document either makes the
@@ -1022,20 +967,20 @@ class AzureBlobSource(BaseSource):
             # the schema walker and audit hashing. Both must quarantine here.
             check_json_depth(text_data, max_depth=MAX_JSON_DEPTH)
             data = json.loads(text_data, parse_constant=reject_nonfinite_constant)
-        except (json.JSONDecodeError, ValueError) as e:
-            return (yield from self._end_early(ctx, f"Invalid JSON in blob: {e}"))
+        except ValueError as e:
+            return self._end_early(ctx, json_document_fault(e, encoding))
 
         # Extract from nested key if specified
         if data_key:
             if not isinstance(data, dict):
                 error_msg = f"Cannot extract data_key '{data_key}': expected JSON object, got {type(data).__name__}"
-                return (yield from self._end_early(ctx, error_msg))
+                return self._end_early(ctx, error_msg)
             if data_key not in data:
-                return (yield from self._end_early(ctx, f"data_key '{data_key}' not found in JSON object"))
+                return self._end_early(ctx, f"data_key '{data_key}' not found in JSON object")
             data = data[data_key]
 
         if not isinstance(data, list):
-            return (yield from self._end_early(ctx, f"Expected JSON array, got {type(data).__name__}"))
+            return self._end_early(ctx, f"Expected JSON array, got {type(data).__name__}")
 
         for source_row_index, row in enumerate(data):
             yield from self._validate_and_yield(row, ctx, source_row_index=source_row_index)
@@ -1057,9 +1002,6 @@ class AzureBlobSource(BaseSource):
         non_empty_count = 0
         line_codec = line_byte_codec_from_head(blob_data[:4], decoding_codec(encoding))
         line_num = 0
-        # The line that may hold the rest of the blob: the last one, if it was refused.
-        rest_from: int | None = None
-        wide = code_unit_bytes(line_codec.codec) > 1
         try:
             text_stream = io.TextIOWrapper(
                 io.BytesIO(blob_data),
@@ -1073,8 +1015,7 @@ class AzureBlobSource(BaseSource):
                     continue
 
                 non_empty_count += 1
-                if wide and not raw_line.endswith(("\n", "\r")) and hides_line_end(raw_line):
-                    rest_from = line_num
+                rest = rest_in_last_line(raw_line, line_num, codec=line_codec.codec, encoding=encoding)
 
                 if contains_escaped_bytes(raw_line):
                     raw_bytes = escaped_line_to_bytes(raw_line.rstrip("\r\n"), line_codec, line_number=line_num)
@@ -1084,21 +1025,11 @@ class AzureBlobSource(BaseSource):
                     }
                     if is_misread_to_the_end(raw_bytes, line_codec.codec):
                         reason = misread_reason(encoding, line_num)
-                        return (yield from self._end_early(ctx, reason, raw_row, source_row_index=line_num - 1))
+                        return self._end_early(ctx, reason, raw_row, source_row_index=line_num - 1)
                     error_msg = f"JSON parse error at line {line_num}: invalid {encoding} encoding"
-                    ctx.record_validation_error(
-                        row=raw_row,
-                        error=error_msg,
-                        schema_mode="parse",
-                        destination=self._on_validation_failure,
-                    )
-                    if self._on_validation_failure != "discard":
-                        yield SourceRow.quarantined(
-                            row=raw_row,
-                            error=error_msg,
-                            destination=self._on_validation_failure,
-                            source_row_index=line_num - 1,
-                        )
+                    stop = yield from self._refuse(ctx, raw_row, error_msg, source_row_index=line_num - 1, rest=rest)
+                    if stop is not None:
+                        return stop
                     continue
 
                 # Catch JSON parse errors at the trust boundary
@@ -1112,38 +1043,23 @@ class AzureBlobSource(BaseSource):
                     raw_row = {"__raw_line__": line, "__line_number__": str(line_num)}
                     error_msg = f"JSON parse error at line {line_num}: {e}"
 
-                    ctx.record_validation_error(
-                        row=raw_row,
-                        error=error_msg,
-                        schema_mode="parse",  # Distinct from schema validation
-                        destination=self._on_validation_failure,
-                    )
-
-                    if self._on_validation_failure != "discard":
-                        yield SourceRow.quarantined(
-                            row=raw_row,
-                            error=error_msg,
-                            destination=self._on_validation_failure,
-                            source_row_index=line_num - 1,
-                        )
+                    stop = yield from self._refuse(ctx, raw_row, error_msg, source_row_index=line_num - 1, rest=rest)
+                    if stop is not None:
+                        return stop
                     continue
 
-                rest_from = None
-                yield from self._validate_and_yield(row, ctx, source_row_index=line_num - 1)
-            if rest_from is not None:
-                reason = no_line_end_reason(encoding, rest_from)
-                return (yield from self._end_early(ctx, reason, {"__line_number__": rest_from}, source_row_index=line_num))
+                stop = yield from self._validate_and_yield(row, ctx, source_row_index=line_num - 1, rest=rest)
+                if stop is not None:
+                    return stop
         except UnicodeDecodeError as e:
             # A codec can still refuse the stream outright, bypassing the error
             # handler (utf-16/utf-32 without a BOM).
             error_line = line_num + 1
-            return (
-                yield from self._end_early(
-                    ctx,
-                    f"JSON parse error at line {error_line}: invalid {encoding} encoding ({e})",
-                    {"__line_number__": error_line},
-                    source_row_index=error_line - 1,
-                )
+            return self._end_early(
+                ctx,
+                f"JSON parse error at line {error_line}: invalid {encoding} encoding ({e.reason})",
+                {"__line_number__": error_line},
+                source_row_index=error_line - 1,
             )
         return None
 
@@ -1218,7 +1134,29 @@ class AzureBlobSource(BaseSource):
         except FieldMappingCollisionError as exc:
             raise ExternalHeaderError(str(exc)) from exc
 
-    def _validate_and_yield(self, row: Any, ctx: SourceContext, *, source_row_index: int) -> Iterator[SourceRow]:
+    def _refuse(
+        self,
+        ctx: SourceContext,
+        row: Any,
+        error: str,
+        schema_mode: str = "parse",
+        *,
+        source_row_index: int,
+        rest: str | None,
+        resolution: FieldResolution | None = None,
+    ) -> LoadedRows:
+        return refuse_record(
+            ctx,
+            row=row,
+            error=error,
+            destination=self._on_validation_failure,
+            source_row_index=source_row_index,
+            rest=rest,
+            schema_mode=schema_mode,
+            header_contract=resolution.quarantine_headers(row) if resolution is not None else None,
+        )
+
+    def _validate_and_yield(self, row: Any, ctx: SourceContext, *, source_row_index: int, rest: str | None = None) -> LoadedRows:
         """Validate a row and yield if valid, otherwise quarantine.
 
         For FLEXIBLE/OBSERVED schemas, the first valid row triggers type inference and
@@ -1246,21 +1184,17 @@ class AzureBlobSource(BaseSource):
             # field_mapping keys/values or a normalization-algorithm bug — remain
             # plain ValueError and must crash, so they are NOT caught here. This
             # mirrors the CSV header path's ExternalHeaderError/ValueError split.
-            error_msg = f"Field normalization failed: {e}"
-            ctx.record_validation_error(
-                row=row,
-                error=error_msg,
-                schema_mode="field_normalization",
-                destination=self._on_validation_failure,
-            )
-            if self._on_validation_failure != "discard":
-                yield SourceRow.quarantined(
-                    row=row,
-                    error=error_msg,
-                    destination=self._on_validation_failure,
+            error_msg = f"Field normalization failed: {record_fault(e, rest=rest)}"
+            return (
+                yield from self._refuse(
+                    ctx,
+                    row,
+                    error_msg,
+                    "field_normalization",
                     source_row_index=source_row_index,
+                    rest=rest,
                 )
-            return
+            )
 
         try:
             # Validate and potentially coerce row data
@@ -1272,23 +1206,17 @@ class AzureBlobSource(BaseSource):
             # Input-free text: str(e) echoes the offending Tier-3 value
             # into audit surfaces (elspeth-a300402c58).
             error_text = safe_validation_error_text(e, self._schema_class)
-            ctx.record_validation_error(
-                row=row_to_validate,
-                error=error_text,
-                schema_mode=self._schema_config.mode,
-                destination=self._on_validation_failure,
-            )
-            if self._on_validation_failure != "discard":
-                yield SourceRow.quarantined(
-                    row=row_to_validate,
-                    error=error_text,
-                    header_contract=prospective_resolution.quarantine_headers(row_to_validate)
-                    if prospective_resolution is not None
-                    else None,
-                    destination=self._on_validation_failure,
+            return (
+                yield from self._refuse(
+                    ctx,
+                    row_to_validate,
+                    error_text,
+                    self._schema_config.mode,
                     source_row_index=source_row_index,
+                    rest=rest,
+                    resolution=prospective_resolution,
                 )
-            return
+            )
 
         # Schema growth, the contract and the raw-name resolution are published
         # together below, and only for a row every check accepted.
@@ -1308,46 +1236,35 @@ class AzureBlobSource(BaseSource):
             # Type drift on an established field. The text names fields and
             # types, never a value.
             validated_row = validated.to_row()
-            ctx.record_validation_error(
-                row=validated_row,
-                error=str(e),
-                schema_mode=self._schema_config.mode,
-                destination=self._on_validation_failure,
-            )
-            if self._on_validation_failure != "discard":
-                yield SourceRow.quarantined(
-                    row=validated_row,
-                    header_contract=prospective_resolution.quarantine_headers(validated_row)
-                    if prospective_resolution is not None
-                    else None,
-                    error=str(e),
-                    destination=self._on_validation_failure,
+            return (
+                yield from self._refuse(
+                    ctx,
+                    validated_row,
+                    record_fault(e, rest=rest),
+                    self._schema_config.mode,
                     source_row_index=source_row_index,
+                    rest=rest,
+                    resolution=prospective_resolution,
                 )
-            return
+            )
         except ContractFieldLimitExceeded as e:
-            ctx.record_validation_error(
-                row=row_to_validate,
-                error=str(e),
-                schema_mode=self._schema_config.mode,
-                destination=self._on_validation_failure,
-            )
-            if self._on_validation_failure != "discard":
-                yield SourceRow.quarantined(
-                    row=row_to_validate,
-                    error=str(e),
-                    header_contract=prospective_resolution.quarantine_headers(row_to_validate)
-                    if prospective_resolution is not None
-                    else None,
-                    destination=self._on_validation_failure,
+            return (
+                yield from self._refuse(
+                    ctx,
+                    row_to_validate,
+                    record_fault(e, rest=rest),
+                    self._schema_config.mode,
                     source_row_index=source_row_index,
+                    rest=rest,
+                    resolution=prospective_resolution,
                 )
-            return
+            )
         self._contract_builder = admitted.builder
         self.set_schema_contract(admitted.contract)
         self._field_resolution = admitted.resolution
         self._first_valid_row_processed = True
         yield admitted.source_row
+        return None
 
     def close(self) -> None:
         """Release the owned Azure clients, transport and credential exactly once."""

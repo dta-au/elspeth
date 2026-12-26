@@ -2711,6 +2711,7 @@ OTHER_TEXT: dict[str, tuple[str, ...]] = {
         "source_name",
         "plugin_name",
         "lifecycle_state",
+        "cut_short_error_id",
         "config_hash",
         "schema_json",
         "schema_contract_json",

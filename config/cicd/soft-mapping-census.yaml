@@ -423,7 +423,7 @@ files:
   src/elspeth/plugins/sources/dataverse.py:
     dict[str, Any]: 7
   src/elspeth/plugins/sources/json_source.py:
-    Mapping[str, object]: 2
+    Mapping[str, object]: 1
     dict[str, Any]: 2
   src/elspeth/plugins/sources/llm/config.py:
     dict[str, Any]: 5
@@ -1061,9 +1061,9 @@ files:
     dict[str, object]: 1
 totals:
   Mapping[str, Any]: 730
-  Mapping[str, object]: 320
+  Mapping[str, object]: 319
   MutableMapping[str, Any]: 9
   boundary: 67
   dict[str, Any]: 882
   dict[str, object]: 385
-  soft: 2326
+  soft: 2325

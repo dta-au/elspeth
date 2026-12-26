@@ -96,16 +96,24 @@ def capture_source_snapshot_rows(
             if admit_work(ctx.shutdown_event) is None:
                 raise WorkAdmissionRefused("shutdown requested at source snapshot exhaustion") from None
             return
+        except SourceNotReadToEndError as end:
+            if end.last_row is None:
+                raise
+            last_row = _with_its_refusal(end.last_row, ctx)
+            raise SourceNotReadToEndError(end.stop.reason, error_id=end.stop.error_id, last_row=last_row) from None
         if type(source_row) is not SourceRow:
             raise TypeError("source snapshot requires SourceRow values")
-        if source_row.is_quarantined:
-            if source_row.quarantine_substitutions:
-                raise OrchestrationInvariantError("Source plugins cannot supply snapshot substitutions")
-            error_id = ctx.pop_pending_quarantine_validation_error_id(source_row.row)
-            if error_id is None:
-                raise OrchestrationInvariantError("quarantined source snapshot emission has no recorded validation error")
-            source_row = replace(source_row, validation_error_id=error_id)
-        yield source_row
+        yield _with_its_refusal(source_row, ctx) if source_row.is_quarantined else source_row
+
+
+def _with_its_refusal(source_row: SourceRow, ctx: PluginContext) -> SourceRow:
+    """Name the recorded validation error in a quarantined row that a source just gave."""
+    if source_row.quarantine_substitutions:
+        raise OrchestrationInvariantError("Source plugins cannot supply snapshot substitutions")
+    error_id = ctx.pop_pending_quarantine_validation_error_id(source_row.row)
+    if error_id is None:
+        raise OrchestrationInvariantError("quarantined source snapshot emission has no recorded validation error")
+    return replace(source_row, validation_error_id=error_id)
 
 
 def encode_source_snapshot(rows: Iterable[SourceRow], *, source_name: str, max_bytes: int) -> bytes:
@@ -165,6 +173,8 @@ def _rows_until_stop(rows: Iterable[SourceRow], stops: list[SourceStop]) -> Iter
     try:
         yield from rows
     except SourceNotReadToEndError as end:
+        if end.last_row is not None:
+            yield end.last_row
         stops.append(end.stop)
 
 

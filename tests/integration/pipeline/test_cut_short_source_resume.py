@@ -9,6 +9,7 @@ from __future__ import annotations
 import threading
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 import pytest
 from sqlalchemy import insert, select, update
@@ -23,6 +24,7 @@ from elspeth.core.landscape import LandscapeDB
 from elspeth.core.landscape.schema import run_sources_table, validation_errors_table
 from elspeth.core.payload_store import FilesystemPayloadStore
 from elspeth.engine.orchestrator import Orchestrator, PipelineConfig
+from elspeth.engine.orchestrator.quarantine_router import QuarantineRouter
 from elspeth.plugins.infrastructure.results import TransformResult
 from elspeth.plugins.sources.csv_source import CSVSource
 from elspeth.plugins.sources.json_source import JSONSource
@@ -132,6 +134,34 @@ def test_a_restarted_run_ends_with_the_same_status_and_sentence(tmp_path: Path, 
     assert [row["query"] for row in restarted.sinks["output"].results] == _NAMES
     if on_validation_failure == "quarantine":
         assert len(restarted.sinks["quarantine"].results) == len(whole.sinks["quarantine"].results) == 1
+
+
+@pytest.mark.parametrize("copied", [True, False], ids=["stored copy", "read directly"])
+@pytest.mark.parametrize("file_format", ["csv", "jsonl"])
+def test_a_stop_during_the_last_refused_row_does_not_lose_the_end(tmp_path: Path, file_format: str, copied: bool) -> None:
+    """The refusal says that no more rows come. A source without an end could not be resumed."""
+    pipeline = _Pipeline(tmp_path / "run", file_format, "quarantine")
+    pipeline.options["snapshot_for_resume"] = copied
+    stop = threading.Event()
+    route = QuarantineRouter.route
+
+    def route_then_stop(*args: Any, **kwargs: Any) -> Any:
+        routed = route(*args, **kwargs)
+        stop.set()
+        return routed
+
+    config = pipeline.config(PassTransform())
+    with patch.object(QuarantineRouter, "route", route_then_stop):
+        result = pipeline.orchestrator.run(
+            config, graph=build_production_graph(config), payload_store=pipeline.payloads, shutdown_event=stop
+        )
+
+    assert stop.is_set()
+    assert pipeline.lifecycle() == "cut_short"
+    assert result.status is RunStatus.COMPLETED_WITH_FAILURES
+    assert pipeline.named in result.sources_cut_short[0].reason
+    assert [row["query"] for row in pipeline.sinks["output"].results] == _NAMES
+    assert len(pipeline.sinks["quarantine"].results) == 1
 
 
 @pytest.mark.parametrize("damage", ["read to its end", "another refusal"])

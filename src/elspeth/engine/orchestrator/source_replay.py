@@ -54,7 +54,7 @@ from elspeth.core.replay_payload_store import SOURCE_PAGE, require_published_ref
 from elspeth.engine.orchestrator.quarantine_router import _bound_quarantine_error
 from elspeth.engine.orchestrator.schema_reconstruction import reconstruct_schema_from_json
 from elspeth.engine.orchestrator.source_read_verification import source_load_input_data, source_read_verification_policy
-from elspeth.engine.orchestrator.source_stream import managed_source_rows
+from elspeth.engine.orchestrator.source_stream import managed_source_rows, rows_then_end
 
 if TYPE_CHECKING:
     from elspeth.contracts import SourceProtocol
@@ -153,13 +153,12 @@ def replay_source_rows(audited: AuditedSource, ctx: PluginContext) -> Iterator[S
         if error.destination != "discard" and ctx.pop_pending_quarantine_validation_error_id(original) != token.error_id:
             raise OrchestrationInvariantError("Source replay quarantine validation error was not recorded")
         replay_error_ids[error.error_id] = token.error_id
-    for row in audited.rows:
-        if row.validation_error_id is not None:
-            yield replace(row, validation_error_id=replay_error_ids[row.validation_error_id])
-        else:
-            yield row
-    if audited.stop is not None:
-        raise SourceNotReadToEndError(audited.stop.reason, error_id=replay_error_ids[audited.stop.error_id])
+    rows = tuple(
+        replace(row, validation_error_id=replay_error_ids[row.validation_error_id]) if row.validation_error_id is not None else row
+        for row in audited.rows
+    )
+    stop = None if audited.stop is None else replace(audited.stop, error_id=replay_error_ids[audited.stop.error_id])
+    yield from rows_then_end(SourceReading(rows, stop))
 
 
 def _verified_reading(source: SourceProtocol, ctx: PluginContext, audited: AuditedSource) -> SourceReading:
@@ -174,6 +173,8 @@ def _verified_reading(source: SourceProtocol, ctx: PluginContext, audited: Audit
             yield from stream
         except SourceNotReadToEndError as end:
             live_stop = end.stop
+            if end.last_row is not None:
+                yield replace(end.last_row, validation_error_id=ctx.pop_pending_quarantine_validation_error_id(end.last_row.row))
 
     with managed_source_rows(source.load(ctx)) as stream:
         for ordinal, (live, recorded) in enumerate(itertools.zip_longest(until_end(stream), audited.rows, fillvalue=missing)):
