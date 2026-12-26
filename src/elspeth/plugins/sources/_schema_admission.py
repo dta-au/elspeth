@@ -26,12 +26,15 @@ def refuse_unmeetable_guarantees(schema_config: SchemaConfig, *, source_name: st
 
     For a source with a closed field list: it writes every field of its rows
     itself. A guarantee of any other field is a wrong configuration, not a
-    property of the data, so it is refused before a pipeline is built.
+    property of the data, so it is refused before a pipeline is built. The
+    message uses the author's word: a schema with ``fields`` can guarantee only
+    the required ones among them, and one without has only ``guaranteed_fields``.
     """
     unmeetable = schema_config.get_effective_guaranteed_fields() - source_written_fields
     if unmeetable:
+        word = "guaranteed" if schema_config.fields is None else "required"
         raise ValueError(
-            f"The {source_name} source can never provide the guaranteed field(s) {', '.join(map(repr, sorted(unmeetable)))}; "
+            f"The {source_name} source can never provide the {word} field(s) {', '.join(map(repr, sorted(unmeetable)))}; "
             f"every row has only {', '.join(map(repr, sorted(source_written_fields)))}. "
             "Remove these fields from the schema, or use a source whose data has them."
         )

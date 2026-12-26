@@ -233,17 +233,24 @@ def test_an_llm_source_that_drops_its_own_field_ends_the_run(
 
 @pytest.mark.parametrize("command", [("validate",), ("run", "--execute")], ids=["validate", "run"])
 @pytest.mark.parametrize(
-    "schema",
+    ("schema", "named"),
     [
-        pytest.param({"mode": "observed", "guaranteed_fields": ["other"]}, id="observed"),
-        pytest.param({"mode": "flexible", "fields": ["line: str", "other: str"]}, id="flexible"),
+        pytest.param({"mode": "observed", "guaranteed_fields": ["other"]}, "guaranteed field(s) 'other'", id="observed"),
+        pytest.param({"mode": "flexible", "fields": ["line: str", "other: str"]}, "required field(s) 'other'", id="flexible"),
+        pytest.param(
+            {"mode": "flexible", "fields": ["line: str", "other: str", "extra: str?"], "guaranteed_fields": ["other"]},
+            "required field(s) 'other'",
+            id="declared-and-guaranteed",
+        ),
     ],
 )
-def test_a_guarantee_that_a_text_source_can_never_meet_is_refused(tmp_path: Path, command: tuple[str, ...], schema: dict[str, Any]) -> None:
+def test_a_guarantee_that_a_text_source_can_never_meet_is_refused(
+    tmp_path: Path, command: tuple[str, ...], schema: dict[str, Any], named: str
+) -> None:
     result = _command(command[0], _text_settings(tmp_path, schema), *command[1:])
 
     assert result.exit_code == 1, result.output
-    assert "text source can never provide the guaranteed field(s) 'other'; every row has only 'line'" in _message(result)
+    assert f"text source can never provide the {named}; every row has only 'line'" in _message(result)
     assert not (tmp_path / "audit.db").exists()
 
 

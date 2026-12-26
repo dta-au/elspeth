@@ -78,7 +78,7 @@ class PowerAutomateSource(BaseSource, CanonicalJSONSourceReadCapability):
     name = "power_automate"
     plugin_version = "1.0.0"
     determinism = Determinism.EXTERNAL_CALL
-    source_file_hash: str | None = "sha256:cfe8b477fa6b7b9e"
+    source_file_hash: str | None = "sha256:22438b746f5dab36"
     config_model = PowerAutomateSourceConfig
     _normalizes_external_names = True
     observed_value_type: ClassVar[str | None] = None
@@ -298,8 +298,9 @@ class PowerAutomateSource(BaseSource, CanonicalJSONSourceReadCapability):
                 infer_sparse=True,
                 source_row_index=source_row_index,
             )
-        except ContractRowRejected:
-            return self._reject_candidate(candidate, ctx, source_row_index=source_row_index, code="row_contract_invalid")
+        except ContractRowRejected as rejected:
+            # The text names fields and types, never a value of the row.
+            return self._reject_candidate(candidate, ctx, source_row_index=source_row_index, code=f"row_contract_invalid: {rejected}")
         except ContractFieldLimitExceeded:
             return self._reject_candidate(candidate, ctx, source_row_index=source_row_index, code="row_field_limit")
         self._contract_builder = admitted.builder

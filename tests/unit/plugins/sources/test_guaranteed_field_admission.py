@@ -102,14 +102,18 @@ def test_a_csv_column_that_is_not_there_costs_every_row(tmp_path: Path, adapter:
     assert [row.quarantine_error for row in emitted] == [None if complete else _MISSING] * 2
 
 
-def test_a_power_automate_row_is_rejected_with_its_code(client: Any) -> None:
+def test_a_power_automate_row_is_rejected_with_its_code_and_the_field(client: Any) -> None:
     flow.responses(client, flow.page([{"id": 1}, {"id": 2, "Colour": "red"}, {"id": 3}, {"id": 4, "Colour": None}]))
     source = flow.source(schema={"mode": "observed", "guaranteed_fields": ["colour"]})
 
     emitted = list(source.load(flow.context()))
 
     assert [row.is_quarantined for row in emitted] == [True, False, True, False]
-    assert [row.quarantine_error for row in emitted if row.is_quarantined] == ["row_contract_invalid"] * 2
+    assert [row.quarantine_error for row in emitted if row.is_quarantined] == [
+        "row_contract_invalid: Required field 'colour' (colour) is missing",
+        # The second row made the outside name known.
+        "row_contract_invalid: Required field 'Colour' (colour) is missing",
+    ]
     assert {field.normalized_name for field in source.require_schema_contract().fields} == {"id", "colour"}
 
 
