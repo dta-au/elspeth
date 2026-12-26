@@ -26,6 +26,7 @@ from elspeth.contracts.aws_s3 import S3ProfiledAuditIdentities
 from elspeth.contracts.aws_textract import TextractProfiledAuditIdentities
 from elspeth.contracts.blobs_inline import BlobContentResolutionError
 from elspeth.contracts.freeze import deep_thaw, freeze_fields
+from elspeth.contracts.hashing import declared_json
 from elspeth.contracts.plugin_policy_audit import WebPluginPolicyEvidence
 from elspeth.contracts.secrets import (
     AdmittedSecretSite,
@@ -205,16 +206,6 @@ class CancelledExecutionEnvelope:
 
     def __post_init__(self) -> None:
         freeze_fields(self, "audit_safe_config")
-
-
-def write_run_document(document: object) -> str:
-    """The text of the stored run document, every mapping in the order it is given.
-
-    The pipeline in it is read back and run after a takeover, and the order in
-    which it declares its sources and branches is part of it. The run row keeps
-    a digest of this text, so its writer and its reader both write it here.
-    """
-    return json.dumps(document, separators=(",", ":"), allow_nan=False)
 
 
 def read_cancelled_execution_envelope(execution_input: RunExecutionInput) -> CancelledExecutionEnvelope:
@@ -438,7 +429,7 @@ def capture_execution_envelope(
     document["plugin_snapshot"]["available"] = sorted(
         document["plugin_snapshot"]["available"], key=lambda plugin: (plugin["kind"], plugin["name"])
     )
-    return ExecutionEnvelope(write_run_document(document))
+    return ExecutionEnvelope(declared_json(document))
 
 
 def _credential_is_away(

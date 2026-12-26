@@ -6,9 +6,10 @@ the engine another pipeline, without an error. Three rules, none of which names
 a field:
 
 * the product writes YAML at one place, ``render_pipeline_yaml``;
-* the stored run document gets its text from ``write_run_document`` alone;
-* between a saved pipeline and the engine, sorted JSON is written only where
-  the text is hashed or is a comment, never read back as a pipeline.
+* a stored text that is read back as a pipeline, which is the run document and
+  the snapshot of a shared review, is written by ``declared_json`` alone;
+* on the way from a saved pipeline to the engine or to the recipient of a share,
+  sorted JSON is written only where nothing reads it back as a pipeline.
 
 These rules see how text is written, not what it holds.
 ``test_the_engine_gets_the_declared_document.py`` compares the documents.
@@ -26,27 +27,41 @@ from tests.helpers.tree_gate import iter_gate_sources
 
 _ROOT = Path(__file__).resolve().parents[3] / "src" / "elspeth"
 _YAML_WRITERS = frozenset({"dump", "dump_all", "safe_dump", "safe_dump_all", "serialize", "serialize_all", "emit"})
-_WAY_TO_THE_ENGINE = ("config_loading.py", "core/config.py", "web/composer/yaml_generator.py", "web/execution/")
+_WAY_OF_A_PIPELINE = (
+    "config_loading.py",
+    "core/config.py",
+    "web/composer/yaml_generator.py",
+    "web/execution/",
+    "web/sessions/shared_imports.py",
+    "web/shareable_reviews/",
+)
+#: The names under which a stored pipeline text is written: the run document and the snapshot of a share.
+_STORED_TEXTS = frozenset({"envelope_json", "snapshot_bytes"})
 
-#: Sorted JSON on the way to the engine, and why its order cannot reach a run.
+#: Sorted JSON on that way, and why its order cannot reach a pipeline.
 _SORTED_JSON = {
     ("web/execution/envelope.py", "_digest_json"): "hashed",
     ("web/execution/preflight.py", "runtime_preflight_settings_hash"): "hashed",
     ("web/execution/diagnostics.py", "_summarize_error_payload_for_llm"): "measured",
     ("web/execution/fanout_guard.py", "annotate_pipeline_yaml_with_fanout_guard"): "a YAML comment",
     ("web/execution/secret_guard.py", "annotate_pipeline_yaml_with_secret_guard"): "a YAML comment",
+    ("web/shareable_reviews/service.py", "_file_manifest_fingerprint"): "hashed",
+    ("web/shareable_reviews/signer.py", "to_canonical_json"): "the signed token, which holds no pipeline",
 }
 
 _Site = tuple[str, str]
 
 
-def _calls(tree: ast.AST, function: str = "") -> Iterator[tuple[str, ast.Call]]:
-    """Every call with the innermost function it stands in."""
+def _nodes(tree: ast.AST, function: str = "") -> Iterator[tuple[str, ast.AST]]:
+    """Every node with the innermost function it stands in."""
     for child in ast.iter_child_nodes(tree):
         inside = child.name if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)) else function
-        if isinstance(child, ast.Call):
-            yield inside, child
-        yield from _calls(child, inside)
+        yield inside, child
+        yield from _nodes(child, inside)
+
+
+def _calls(tree: ast.AST) -> Iterator[tuple[str, ast.Call]]:
+    return ((inside, node) for inside, node in _nodes(tree) if isinstance(node, ast.Call))
 
 
 def _yaml_writers(path: str, tree: ast.Module) -> set[_Site]:
@@ -73,25 +88,33 @@ def _called(call: ast.Call) -> str:
     return call.func.attr if isinstance(call.func, ast.Attribute) else call.func.id if isinstance(call.func, ast.Name) else ""
 
 
-def _run_document_texts_not_from_the_writer(path: str, tree: ast.Module) -> set[_Site]:
-    """Run document texts that are computed at the spot by anything but ``write_run_document``.
+def _writes_declared_json(text: ast.expr) -> bool:
+    """Whether ``text`` comes from ``declared_json``, or calls nothing and so passes on a text written elsewhere."""
+    if isinstance(text, ast.Call) and isinstance(text.func, ast.Attribute) and text.func.attr == "encode":
+        return _writes_declared_json(text.func.value)
+    if isinstance(text, ast.Call):
+        return _called(text) in ("declared_json", "to_json")
+    return not any(isinstance(node, ast.Call) for node in ast.walk(text))
 
-    A name or attribute passes on a text that was written elsewhere.
-    """
+
+def _stored_texts_not_from_the_writer(path: str, tree: ast.Module) -> set[_Site]:
+    """Stored pipeline texts that are computed on the spot by anything but ``declared_json``."""
     found = set()
-    for inside, call in _calls(tree):
-        texts = [keyword.value for keyword in call.keywords if keyword.arg in ("envelope_json", "serialized")]
-        if _called(call) == "ExecutionEnvelope":
-            texts += call.args
-        for text in texts:
-            passed_on = isinstance(text, (ast.Name, ast.Attribute))
-            if not passed_on and not (isinstance(text, ast.Call) and _called(text) in ("write_run_document", "to_json")):
-                found.add((path, inside))
+    for inside, node in _nodes(tree):
+        texts: list[ast.expr] = []
+        if isinstance(node, ast.Call):
+            texts = [keyword.value for keyword in node.keywords if keyword.arg in _STORED_TEXTS]
+            if _called(node) == "ExecutionEnvelope":
+                texts = [*node.args, *(keyword.value for keyword in node.keywords)]
+        elif isinstance(node, ast.Assign) and any(isinstance(name, ast.Name) and name.id in _STORED_TEXTS for name in node.targets):
+            texts = [node.value]
+        if not all(map(_writes_declared_json, texts)):
+            found.add((path, inside))
     return found
 
 
 def _sorted_json(path: str, tree: ast.Module) -> set[_Site]:
-    if not path.startswith(_WAY_TO_THE_ENGINE):
+    if not path.startswith(_WAY_OF_A_PIPELINE):
         return set()
     return {
         (path, inside)
@@ -116,8 +139,8 @@ def test_pipeline_yaml_has_one_writer() -> None:
     assert _over_the_product(_yaml_writers) == {("core/config.py", "render_pipeline_yaml")}
 
 
-def test_the_stored_run_document_has_one_writer() -> None:
-    assert _over_the_product(_run_document_texts_not_from_the_writer) == set()
+def test_a_stored_pipeline_text_has_one_writer() -> None:
+    assert _over_the_product(_stored_texts_not_from_the_writer) == set()
 
 
 def test_sorted_json_on_the_way_to_the_engine_is_never_read_back_as_a_pipeline() -> None:
@@ -130,9 +153,10 @@ def test_sorted_json_on_the_way_to_the_engine_is_never_read_back_as_a_pipeline()
         (_yaml_writers, "import yaml\ndef f(d): return yaml.dump(d)"),
         (_yaml_writers, "import yaml as y\ndef f(d): return y.safe_dump(d, sort_keys=False)"),
         (_yaml_writers, "from yaml import safe_dump as w\ndef f(d): return w(d)"),
-        (_run_document_texts_not_from_the_writer, "def f(d): return ExecutionEnvelope(json.dumps(d, sort_keys=True))"),
-        (_run_document_texts_not_from_the_writer, "def f(r): return RunExecutionInput(envelope_json=json.dumps(r.envelope))"),
-        (_run_document_texts_not_from_the_writer, "def f(r): return replace(r, envelope_json=canonical_json(r.envelope))"),
+        (_stored_texts_not_from_the_writer, "def f(d): return ExecutionEnvelope(json.dumps(d, sort_keys=True))"),
+        (_stored_texts_not_from_the_writer, "def f(r): return RunExecutionInput(envelope_json=json.dumps(r.envelope))"),
+        (_stored_texts_not_from_the_writer, "def f(r): return replace(r, envelope_json=canonical_json(r.envelope))"),
+        (_stored_texts_not_from_the_writer, "def f(d): snapshot_bytes = canonical_json(d).encode('utf-8')"),
         (_sorted_json, "def f(d): return json.dumps(d, sort_keys=True)"),
         (_sorted_json, "async def f(d, s): return json.dumps(d, sort_keys=s)"),
         (_sorted_json, "class C:\n    def f(self, d): return canonical_json(d)"),
@@ -148,8 +172,8 @@ def test_a_new_place_is_found(rule: object, source: str) -> None:
     [
         (_yaml_writers, "import yaml, json\ndef f(d): json.dump(d, o); return yaml.safe_load(d)"),
         (
-            _run_document_texts_not_from_the_writer,
-            "def f(d, t): ExecutionEnvelope(write_run_document(d)); ExecutionEnvelope(t.envelope_json)",
+            _stored_texts_not_from_the_writer,
+            "def f(d, t): snapshot_bytes = declared_json(d).encode(); ExecutionEnvelope(declared_json(d)); ExecutionEnvelope(t.envelope_json)",
         ),
         (_sorted_json, "def f(d): return json.dumps(d), json.dumps(d, sort_keys=False)"),
     ],

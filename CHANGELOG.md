@@ -42,6 +42,10 @@ or an image.
   - several sources, if the order of their rows matters. The sources were read
     in the order of their names. `nodes.sequence_in_pipeline` holds the order
     that a run used.
+- **Share a pipeline again if its branches or sources are not in alphabetical
+  order.** A shared review and a copy imported from it now keep the declared
+  order. A copy that was imported before has the order of the names. Import it
+  again from a new link, or put its branches and sources in order.
 - **Start `elspeth` from the folder that holds your `.env`, or name the file
   with `--env-file`.** The command line loads the `.env` of the folder it is
   started in and searches no other folder. If your `.env` is in a folder
@@ -790,6 +794,8 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
 - A run started from the Web keeps the order in which its pipeline declares sources and branches, also after another
   server took it over. It sorted them by name, so a union merge could keep the value of another branch, and the sources
   could be read in another order, without a message. The command line was not concerned. See the upgrade notes.
+- A shared review shows sources and branches in the order in which the pipeline declares them, and an imported copy keeps
+  that order. Both had the order of the names, so the copy could compute other values than the original.
 - A message in a fork of a conversation with a refused plugin option no longer ends with an error; a fork that failed this way can continue.
   The tool rows of a conversation can be listed after such a refusal and in a draft with more than 64 findings.
 - On shared network storage, a file named in row data that shows late fails only

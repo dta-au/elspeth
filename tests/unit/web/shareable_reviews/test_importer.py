@@ -22,6 +22,7 @@ from typing import Any
 from uuid import UUID, uuid4
 
 import pytest
+import yaml
 from fastapi import FastAPI
 from sqlalchemy import select
 from structlog.testing import capture_logs
@@ -54,6 +55,7 @@ from elspeth.web.shareable_reviews import importer as importer_module
 from elspeth.web.shareable_reviews.routes import create_shareable_reviews_router
 from elspeth.web.shareable_reviews.signer import ShareTokenSigner
 from tests.fixtures.identities import wire_test_pipeline_user_authority
+from tests.helpers.declared_order import lost_orders, reversed_names
 from tests.integration.web.conftest import _lifespan_test_client, _save_composition_state_with_compose_authority
 from tests.unit.web._sync_asgi_client import SyncASGITestClient
 
@@ -1310,3 +1312,41 @@ async def test_second_cancellation_waits_for_session_archive() -> None:
         assert raised.value.args == ("first cancellation",)
         assert archive_completed.is_set()
         assert archived == [session_id]
+
+
+def test_a_shared_pipeline_keeps_its_declared_order_for_the_viewer_and_in_the_copy(
+    client: SyncASGITestClient, actor: _Actor, tmp_path: Path
+) -> None:
+    """The last branch of a union merge wins and sources are read in turn, so a sorted copy would compute other values."""
+    session_id = _new_session(client, actor, _TOM)
+    inputs = tmp_path / "inputs"
+    inputs.mkdir()
+    declared = reversed_names(inputs, client.app.state.settings.data_dir / "outputs" / str(session_id)).to_dict()
+    for name, source in declared["sources"].items():
+        blob = _upload(client, session_id, f"{name}.csv", (inputs / f"{name}.csv").read_bytes(), "text/csv")
+        source["options"] = {"path": blob["storage_path"], "blob_ref": blob["id"], "schema": {"mode": "observed"}}
+    for node in declared["nodes"]:
+        if node["plugin"] is not None:
+            node |= {"plugin": "passthrough", "options": {"schema": {"mode": "observed"}}}
+    _save_state(client, session_id, declared)
+    actor.identity_id = _TOM
+    shown_to_owner = yaml.safe_load(client.get(f"/api/sessions/{session_id}/state/yaml").json()["yaml"])
+    assert list(shown_to_owner["sources"]) == ["zeta", "alpha"]
+    assert list(shown_to_owner["coalesce"][0]["branches"]) == ["b", "a"]
+
+    token = _share(client, session_id)["token"]
+    actor.identity_id = _CHRIS
+    seen = client.get(f"/api/sessions/shared/{token}")
+    assert seen.status_code == 200, seen.text
+    imported = _import(client, actor, token)
+    assert imported.status_code == 201, imported.text
+    copied = _current_state(client, imported.json()["session_id"])
+
+    # The import names the recipient's own copy of each file, so these two options are new.
+    for source in declared["sources"].values():
+        del source["options"]["path"], source["options"]["blob_ref"]
+    assert lost_orders(shown_to_owner, yaml.safe_load(seen.json()["yaml"])) == []
+    assert lost_orders(declared["sources"], seen.json()["composition_snapshot"]["sources"]) == []
+    assert lost_orders(declared["nodes"], seen.json()["composition_snapshot"]["nodes"]) == []
+    assert lost_orders(declared["sources"], deep_thaw(copied.sources)) == []
+    assert lost_orders(declared["nodes"], deep_thaw(copied.nodes)) == []

@@ -18,6 +18,7 @@ from hypothesis import given
 from hypothesis import strategies as st
 
 from elspeth.contracts.freeze import deep_thaw
+from elspeth.contracts.hashing import declared_json
 from elspeth.core.config import load_bounded_pipeline_yaml
 from elspeth.web.composer.state import CompositionState
 from elspeth.web.composer.yaml_generator import generate_yaml
@@ -29,7 +30,6 @@ from elspeth.web.execution.envelope import (
     capture_execution_envelope,
     restore_execution_envelope,
     validate_run_execution_input,
-    write_run_document,
 )
 from elspeth.web.execution.preflight import resolve_runtime_yaml_paths
 from elspeth.web.execution.protocol import FrozenRunSettings
@@ -123,10 +123,8 @@ def _after_a_takeover(document: dict[str, Any]) -> tuple[Any, Any]:
     envelope = capture_execution_envelope(frozen, **principal, **identity, **policy)
     admitted = json.loads(envelope.to_json())
     # The column holds the parsed document, and the reader writes its text again: the digest must still hold.
-    assert write_run_document(admitted) == envelope.to_json()
-    restored = restore_execution_envelope(
-        write_run_document(admitted), current_snapshot=_SNAPSHOT, **principal, **identity, **policy
-    ).settings
+    assert declared_json(admitted) == envelope.to_json()
+    restored = restore_execution_envelope(declared_json(admitted), current_snapshot=_SNAPSHOT, **principal, **identity, **policy).settings
     return deep_thaw(restored.executable_config), deep_thaw(restored.audit_safe_config)
 
 
