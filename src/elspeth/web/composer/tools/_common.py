@@ -109,7 +109,7 @@ from elspeth.web.composer.state import (
     aggregation_trigger_error_detail,
 )
 from elspeth.web.composer.state import _serialize_composition_edge as _serialize_edge
-from elspeth.web.composer.state_comparison import is_reordered, reordered_branches, same_value
+from elspeth.web.composer.state_comparison import is_reordered, nodes_by_id, reordered_branches, same_value
 from elspeth.web.composer.tool_result_envelope import APPLIED_COMPONENT_KEYS, ValidationGuidance
 from elspeth.web.execution.schemas import ValidationResult
 from elspeth.web.interpretation_state import (
@@ -1206,12 +1206,18 @@ def diff_states(
 
     # Identities get the same text proof as in the state writer.
     reordered_nodes = reordered_branches(baseline, current)
-    baseline_nodes = {_restore_text(n.id, "node.id"): n for n in baseline.nodes}
-    current_nodes = {_restore_text(n.id, "node.id"): n for n in current.nodes}
+    baseline_nodes = {_restore_text(nid, "node.id"): nodes for nid, nodes in nodes_by_id(baseline).items()}
+    current_nodes = {_restore_text(nid, "node.id"): nodes for nid, nodes in nodes_by_id(current).items()}
     for nid in current_nodes:
         if nid not in baseline_nodes:
             changes["nodes"]["added"].append(nid)
-        elif nid in reordered_nodes or _differs(baseline_nodes[nid], current_nodes[nid], _serialize_composition_node):
+        elif (
+            nid in reordered_nodes
+            or len(baseline_nodes[nid]) != len(current_nodes[nid])
+            or any(
+                _differs(old, new, _serialize_composition_node) for old, new in zip(baseline_nodes[nid], current_nodes[nid], strict=True)
+            )
+        ):
             changes["nodes"]["modified"].append(nid)
     for nid in baseline_nodes:
         if nid not in current_nodes:

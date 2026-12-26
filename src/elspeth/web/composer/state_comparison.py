@@ -6,11 +6,12 @@ and ``1`` is not ``true``. Python's ``==`` sees neither.
 
 from __future__ import annotations
 
+from collections import defaultdict
 from collections.abc import Iterable
 from types import MappingProxyType
 
 from elspeth.web.composer.authority_hashing import ORDERED_BRANCH_NODE_TYPES
-from elspeth.web.composer.state import CompositionState
+from elspeth.web.composer.state import CompositionState, NodeSpec
 
 
 def same_value(old: object, new: object) -> bool:
@@ -33,16 +34,25 @@ def is_reordered(old: Iterable[str], new: Iterable[str]) -> bool:
     return list(after) != kept + sorted(after.keys() - before.keys())
 
 
+def nodes_by_id(state: CompositionState) -> dict[str, list[NodeSpec]]:
+    """The nodes of each id in their sequence; only an invalid draft has two nodes with one id."""
+    nodes: defaultdict[str, list[NodeSpec]] = defaultdict(list)
+    for node in state.nodes:
+        nodes[node.id].append(node)
+    return dict(nodes)
+
+
 def reordered_branches(old: CompositionState, new: CompositionState) -> dict[str, tuple[str, ...]]:
     """The branches in their declared order, by merge, where that order changed."""
-    before = {node.id: node.branches for node in old.nodes}
-    after = {node.id: node for node in new.nodes}
+    before = nodes_by_id(old)
     return {
         node_id: tuple(node.branches)
-        for node_id, node in after.items()
+        for node_id, nodes in nodes_by_id(new).items()
+        if node_id in before
+        for earlier, node in zip(before[node_id], nodes, strict=False)
         if node.node_type in ORDERED_BRANCH_NODE_TYPES
-        and node_id in before
         and type(node.branches) is MappingProxyType
-        and type(branches := before[node_id]) is MappingProxyType
-        and is_reordered(branches, node.branches)
+        and type(earlier.branches) is MappingProxyType
+        and earlier.branches  # an empty map is replaced as a whole
+        and is_reordered(earlier.branches, node.branches)
     }

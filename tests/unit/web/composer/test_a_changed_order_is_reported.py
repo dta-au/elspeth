@@ -187,6 +187,38 @@ def test_a_draft_with_one_name_twice_does_not_differ_from_itself() -> None:
     assert (diff["total_changes"], _changed_fields(draft, draft)) == (0, ())
 
 
+@pytest.mark.parametrize(
+    ("place", "edit"),
+    [
+        (0, {"branches": {"b": "b_out", "a": "a_out"}}),
+        (1, {"branches": {"b": "b_out", "a": "a_out"}}),
+        (0, {"on_success": "rest"}),
+        (1, {"on_success": "rest"}),
+    ],
+)
+def test_an_edit_of_either_of_two_nodes_with_one_id_is_reported(place: int, edit: dict[str, Any]) -> None:
+    merge = _node("merge", "coalesce", ("a", "b"), {})
+
+    def draft(*merges: dict[str, Any]) -> CompositionState:
+        return CompositionState.from_dict({**_draft().to_dict(), "nodes": list(merges)})
+
+    before = draft(merge, merge)
+    after = draft(*({**merge, **edit} if index == place else merge for index in range(2)))
+    for old, new in ((before, after), (before, draft(merge)), (draft(merge), before)):
+        diff = diff_states(old, new, baseline_validation=_NO_FINDINGS, current_validation=_NO_FINDINGS)
+        assert (diff["nodes"]["modified"], diff["total_changes"]) == (["merge"], 1)
+
+
+def test_an_empty_branch_map_that_is_filled_is_reported_once() -> None:
+    def draft(branches: dict[str, str]) -> CompositionState:
+        state = _draft().to_dict()
+        state["nodes"][1]["branches"] = branches
+        return CompositionState.from_dict(state)
+
+    changes = pipeline_state_changes(draft({}), draft({"z": "z_out", "a": "a_out"}))["changes"]
+    assert [(change["path"], list(change["value"])) for change in changes] == [(["nodes", "merge", "branches"], ["z", "a"])]
+
+
 def test_a_step_added_between_others_does_not_reorder_them() -> None:
     diff, _, _ = _reported(_draft(nodes=("step", "union")), _draft())
     assert (diff["nodes"]["added"], diff["total_changes"], "order_changed" in diff) == (["merge"], 1, False)
