@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Any, Final, cast
 
-from elspeth.contracts.composer_provider_request import FunctionTool
+from elspeth.contracts.composer_provider_request import FunctionTool, ProviderMessage
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.core.canonical import stable_hash
 from elspeth.web.composer.authority_hashing import canonical_json_and_hash
@@ -185,7 +185,7 @@ class PlannerCapabilityManifest:
 
 def build_planner_capability_manifest(
     *,
-    messages: Sequence[Mapping[str, Any]],
+    messages: Sequence[ProviderMessage],
     tools: Sequence[FunctionTool],
     canonical_schema: Mapping[str, Any],
     capability_schema: Mapping[str, Any] | None = None,

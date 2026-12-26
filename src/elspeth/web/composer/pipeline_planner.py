@@ -28,7 +28,7 @@ from uuid import UUID, uuid4
 import rfc8785
 import structlog
 from jsonschema.exceptions import ValidationError
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, JsonValue
 from pydantic import ValidationError as PydanticValidationError
 from sqlalchemy import Engine
 
@@ -68,7 +68,7 @@ from elspeth.contracts.composer_planner_audit import (
     ComposerPlannerInformationClass,
 )
 from elspeth.contracts.composer_progress import ComposerProgressSink, ProviderSizeReason
-from elspeth.contracts.composer_provider_request import FunctionTool, ProviderMessage
+from elspeth.contracts.composer_provider_request import FunctionTool, ProviderAssistantMessage, ProviderMessage, ProviderToolCall
 from elspeth.contracts.composer_result_origin import ToolResultOrigin, ToolResultVariant
 from elspeth.contracts.composer_state import CompositionStatePayload
 from elspeth.contracts.errors import AuditIntegrityError, FrameworkBugError
@@ -167,6 +167,7 @@ from elspeth.web.composer.planner_authoring_aids import (
     SchemaContractProjectionUnsupported,
     _PlannerAuthoringAids,
     _SchemaContractEvidenceEntry,
+    _SchemaContractEvidenceOmission,
     build_planner_authoring_aids,
     build_schema_contract_evidence,
     discovery_digest_detail_tools,
@@ -333,6 +334,51 @@ class _PlannerInformationWire(TypedDict):
     discoverable_classes: list[str]
     unresolved: list[str]
     discovery_usage: str
+
+
+class _PlannerSchemaOmissions(TypedDict):
+    omitted: list[_SchemaContractEvidenceOmission]
+    omissions_withheld_count: int
+
+
+class _RetainedOperationHistory(TypedDict):
+    availability: Literal["available", "unavailable", "unknown"]
+    has_more: bool
+    outcomes: list[JsonValue]
+    scope: str
+    interpretation: NotRequired[str]
+
+
+class _ParkedGraphRecord(TypedDict):
+    park_id: str
+    state_id: str
+    version: int
+
+
+class _GraphRecoveryRecord(TypedDict):
+    turn_start_state_id: str | None
+    turn_start_version: int
+    current_state_id: str | None
+    current_version: int
+    malformed_head: Literal[False]
+    parked_graphs: list[_ParkedGraphRecord]
+
+
+class _PlannerRequest(TypedDict):
+    intent: str
+    current_state: CompositionStatePayload
+    schema_contract_evidence: _PlannerSchemaOmissions
+    information_manifest: _PlannerInformationWire
+    instruction: str
+    conversation_context: NotRequired[PlannerConversationContextDict]
+    graph_recovery_context: NotRequired[_GraphRecoveryRecord]
+    retained_operation_history: _RetainedOperationHistory
+
+
+class _RenderedPlannerRequest(TypedDict):
+    """A rendered request read back to exchange its conversation context; every other key passes through unread."""
+
+    conversation_context: PlannerConversationContextDict
 
 
 @dataclass(frozen=True, slots=True)
@@ -1985,7 +2031,7 @@ def _unadmitted_prose(response: Any) -> str:
     return content
 
 
-def _visible_reply_evidence(response: Any) -> tuple[dict[str, Any], tuple[str, ...]]:
+def _visible_reply_evidence(response: Any) -> tuple[ProviderAssistantMessage, tuple[str, ...]]:
     """Project visible provider fields as evidence, without admitting execution."""
     gaps: list[str] = []
     choices = _provider_field(response, "choices")
@@ -1996,10 +2042,10 @@ def _visible_reply_evidence(response: Any) -> tuple[dict[str, Any], tuple[str, .
     if content is not None and type(content) is not str:
         content = None
         gaps.append("visible_content_shape_unavailable")
-    result: dict[str, Any] = {"role": "assistant", "content": content}
+    result: ProviderAssistantMessage = {"role": "assistant", "content": content}
     raw_calls = _provider_field(message, "tool_calls")
     if raw_calls is not None:
-        calls: list[dict[str, Any]] = []
+        calls: list[ProviderToolCall] = []
         identities: set[str] = set()
         if type(raw_calls) not in {list, tuple}:
             gaps.append("visible_tool_call_shape_unavailable")
@@ -3285,7 +3331,7 @@ async def _complete_planner_provider(
 _PLANNER_REQUEST_INDEX: Final[int] = 2
 
 
-def _planner_request_message(payload: Mapping[str, Any]) -> UserMessage:
+def _planner_request_message(payload: _PlannerRequest | _RenderedPlannerRequest) -> UserMessage:
     """Render the planner request message with the prompt-guard content parts of its canonical JSON."""
     request_text = canonical_json(payload)
     return UserMessage(
@@ -3318,7 +3364,7 @@ def _hatch_transcript_message(transcript: AdvisorVisibleTranscript) -> UserMessa
     )
 
 
-def _planner_request_size(messages: Sequence[Mapping[str, Any]], tools: Sequence[FunctionTool]) -> int:
+def _planner_request_size(messages: Sequence[ProviderMessage], tools: Sequence[FunctionTool]) -> int:
     """Wire bytes of a planner request as sent: what ``max_request_bytes`` bounds (see :func:`request_wire_bytes`)."""
     return detached_request_wire_bytes(messages, tools)
 
@@ -3439,18 +3485,19 @@ def _fit_planner_context_budget(
     history_index_by_key: dict[str, int] = {}
     # The request as rendered and sent, not the caller's live mappings: a
     # re-render must change only the conversation context.
-    request_payload: dict[str, Any] = {}
+    request_payload: _RenderedPlannerRequest | None = None
     if request_conversation_context is not None:
         request_message = messages[_PLANNER_REQUEST_INDEX]
         if not isinstance(request_message, UserMessage):
             raise FrameworkBugError("planner request must be a user message")
-        request_payload = canonical_json_loads(request_message.content)
+        parsed_request = canonical_json_loads(request_message.content)
         if (
-            type(request_payload) is not dict
-            or "conversation_context" not in request_payload
-            or request_payload["conversation_context"] != request_conversation_context.to_dict()
+            type(parsed_request) is not dict
+            or "conversation_context" not in parsed_request
+            or parsed_request["conversation_context"] != request_conversation_context.to_dict()
         ):
             raise FrameworkBugError("planner request message does not carry the conversation context the context budget labels")
+        request_payload = cast(_RenderedPlannerRequest, parsed_request)
         entries = sorted(
             [
                 *(
@@ -3581,10 +3628,10 @@ def _fit_planner_context_budget(
     applied = list(messages)
     # History keys exist only when the request carries a conversation context.
     shed_history = frozenset(index for key, index in history_index_by_key.items() if key in shed)
-    if request_conversation_context is not None and shed_history:
-        applied[_PLANNER_REQUEST_INDEX] = _planner_request_message(
-            {**request_payload, "conversation_context": request_conversation_context.without(shed_history).to_dict()}
-        )
+    if request_conversation_context is not None and shed_history and request_payload is not None:
+        fitted_request = request_payload.copy()
+        fitted_request["conversation_context"] = request_conversation_context.without(shed_history).to_dict()
+        applied[_PLANNER_REQUEST_INDEX] = _planner_request_message(fitted_request)
     shed_events = frozenset(index for key, index in hatch_index_by_key.items() if key in shed)
     if hatch_transcript is not None and hatch_transcript_index is not None and shed_events:
         applied[hatch_transcript_index] = _hatch_transcript_message(hatch_transcript.without_events(shed_events))
@@ -3877,7 +3924,7 @@ async def _plan_pipeline_inner(
         canonical_bytes_used=schema_contract_evidence["canonical_bytes_used"],
         schemas=schema_contract_evidence["schemas"],
     )
-    provider_request: dict[str, Any] = {
+    provider_request: _PlannerRequest = {
         "intent": intent,
         "current_state": provider_current_state,
         "schema_contract_evidence": {
@@ -3889,12 +3936,14 @@ async def _plan_pipeline_inner(
             unresolved_keys=frozenset(pending_information),
         ),
         "instruction": PLANNER_TERMINAL_INSTRUCTION,
+        "retained_operation_history": json.loads(retained_operation_context_message(retained_operation_context))[
+            "retained_operation_history"
+        ],
     }
     if conversation_context is not None:
         provider_request["conversation_context"] = conversation_context.to_dict()
     if recovery_context is not None:
         provider_request["graph_recovery_context"] = json.loads(recovery_context_message(recovery_context))
-    provider_request.update(json.loads(retained_operation_context_message(retained_operation_context)))
 
     transcript_owner = turn_evidence.transcript if turn_evidence is not None else AdvisorTranscriptOwner(request=intent)
     messages: list[ComposerMessage] = [
@@ -4059,7 +4108,7 @@ async def _plan_pipeline_inner(
             else None
         )
         manifest = build_planner_capability_manifest(
-            messages=marked_messages,
+            messages=transport_messages,
             tools=marked_tools,
             canonical_schema=canonical_set_pipeline_schema(),
             capability_schema=canonical_set_pipeline_schema(),
@@ -4068,7 +4117,7 @@ async def _plan_pipeline_inner(
         # The final guard. The context budget fed this measure to its decision,
         # so it is reached only when the planner's byte budget is set below
         # the context budget's ceiling.
-        request_size = _planner_request_size(marked_messages, marked_tools)
+        request_size = _planner_request_size(transport_messages, marked_tools)
         # The exact wire bytes of the request sent, retained in the audit record.
         context_budget = replace(context_budget, request_wire_bytes=request_size)
         if request_size > budget_policy.max_request_bytes:
@@ -4787,7 +4836,7 @@ async def _plan_pipeline_inner(
         )
         transcript = project_hatch_transcript(transcript, hatch_offer)
         hatch_transcript = transcript
-        hatch_request = dict(provider_request)
+        hatch_request = provider_request.copy()
         if (
             conversation_context is not None
             and not conversation_context.prior_assistant_messages

@@ -565,16 +565,16 @@ owed:
       - {file: src/elspeth/web/composer/redaction.py, context: 'redact_source_storage_path', position: 'param:state_dict', form: 'dict[str, Any]', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/redaction.py, context: 'redact_source_storage_path', position: 'return', form: 'dict[str, Any]', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/tools/generation.py, context: '_execute_preview_pipeline', position: 'annassign:summary', form: 'dict[str, Any]', boundary: false, count: 1}
+  - data: The retained failure outcomes of a session, as their closed model writes them into the planner's request.
+    closes_with: The typing of the retained failure outcomes.
+    sites:
+      - {file: src/elspeth/web/composer/pipeline_planner.py, context: '_RetainedOperationHistory', position: 'annassign:outcomes', form: 'erasure:JsonValue', boundary: false, count: 1}
   - data: The messages, tools or arguments of a model request.
     closes_with: The typing of the model request.
     sites:
       - {file: src/elspeth/web/composer/boot_probe.py, context: 'ComposerProbeRequest', position: 'annassign:kwargs', form: 'Mapping[str, Any]', boundary: false, count: 1}
-      - {file: src/elspeth/web/composer/capability_skill.py, context: 'build_planner_capability_manifest', position: 'param:messages', form: 'Mapping[str, Any]', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/context_budget_apply.py, context: 'detached_request_wire_bytes', position: 'param:messages', form: 'Mapping[str, object]', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/llm_response_parsing.py, context: 'build_llm_call_record', position: 'param:messages', form: 'dict[str, Any]', boundary: false, count: 1}
-      - {file: src/elspeth/web/composer/pipeline_planner.py, context: '_fit_planner_context_budget', position: 'annassign:request_payload', form: 'dict[str, Any]', boundary: false, count: 1}
-      - {file: src/elspeth/web/composer/pipeline_planner.py, context: '_plan_pipeline_inner', position: 'annassign:provider_request', form: 'dict[str, Any]', boundary: false, count: 1}
-      - {file: src/elspeth/web/composer/pipeline_planner.py, context: '_planner_request_size', position: 'param:messages', form: 'Mapping[str, Any]', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/prompt_guard.py, context: '_request', position: 'param:messages', form: 'Mapping[str, Any]', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/prompt_guard.py, context: 'enforce_prompt_guard', position: 'param:messages', form: 'Mapping[str, Any]', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/prompts.py, context: 'build_run_diagnostics_messages', position: 'param:snapshot', form: 'Mapping[str, object]', boundary: false, count: 1}
@@ -603,10 +603,6 @@ owed:
       - {file: src/elspeth/web/composer/pipeline_planner.py, context: '_allowlisted_candidate_feedback', position: 'param:plugin_contract_resolver', form: 'Mapping[str, Any]', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/pipeline_planner.py, context: '_plan_pipeline_inner', position: 'annassign:selected_schema_contracts', form: 'dict[str, Any]', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/pipeline_planner.py, context: '_plan_pipeline_inner._violated_plugin_contract', position: 'return', form: 'Mapping[str, Any]', boundary: false, count: 1}
-      - {file: src/elspeth/web/composer/pipeline_planner.py, context: '_planner_request_message', position: 'param:payload', form: 'Mapping[str, Any]', boundary: false, count: 1}
-      - {file: src/elspeth/web/composer/pipeline_planner.py, context: '_visible_reply_evidence', position: 'annassign:calls', form: 'dict[str, Any]', boundary: false, count: 1}
-      - {file: src/elspeth/web/composer/pipeline_planner.py, context: '_visible_reply_evidence', position: 'annassign:result', form: 'dict[str, Any]', boundary: false, count: 1}
-      - {file: src/elspeth/web/composer/pipeline_planner.py, context: '_visible_reply_evidence', position: 'return', form: 'dict[str, Any]', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/planner_authoring_aids.py, context: 'PlannerPluginContract', position: 'annassign:json_schema', form: 'Mapping[str, object]', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/planner_authoring_aids.py, context: 'PlannerPluginContract', position: 'annassign:knob_schema', form: 'Mapping[str, object]', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/planner_authoring_aids.py, context: 'PlannerPluginContract.to_dict', position: 'return', form: 'dict[str, object]', boundary: false, count: 1}
