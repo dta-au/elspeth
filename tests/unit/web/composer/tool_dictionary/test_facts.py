@@ -105,6 +105,11 @@ def test_a_default_that_is_not_null_has_no_known_presence(default: Any) -> None:
         _presence(model.model_json_schema())
 
 
+def test_a_null_default_can_be_absent_even_if_the_type_forbids_null() -> None:
+    model = create_model("Answer", count=(int, Field(default=None)), total=(int, ...))
+    assert _presence(model.model_json_schema()) == {("count",): Presence.OPTIONAL, ("total",): Presence.ALWAYS}
+
+
 def test_carried_positions_are_the_whole_nested_envelope(live: RegistrarSnapshot) -> None:
     for name in ("set_metadata", "inspect_prompt_targets"):
         for fact in surface_facts(live, _record(live, name)):
