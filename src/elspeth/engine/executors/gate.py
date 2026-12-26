@@ -29,6 +29,7 @@ from elspeth.contracts.errors import OrchestrationInvariantError
 from elspeth.contracts.node_state_context import GateEvaluationContext
 from elspeth.contracts.pending_decision import PendingDecisionKind, PendingDecisionRef
 from elspeth.contracts.plugin_context import PluginContext, plugin_context_scope
+from elspeth.contracts.schema_contract import PipelineRow
 from elspeth.contracts.types import NodeID, StepResolver
 from elspeth.core.config import GateSettings
 from elspeth.core.expression_parser import (
@@ -67,6 +68,25 @@ def _classify_handled_gate_evaluation_error(exc: ExpressionEvaluationError) -> s
     evaluation message: the reason is a closed set a reviewer can group by.
     """
     return _HANDLED_GATE_EVALUATION_ERRORS[exc.kind]
+
+
+def _route_label(result: bool | str) -> str:
+    if isinstance(result, bool):
+        return "true" if result else "false"
+    return result
+
+
+def _evaluate_condition(parser: ExpressionParser, row: PipelineRow, routes: Mapping[str, str]) -> bool | str | ExpressionEvaluationError:
+    """Return a result that names a route, or why this row has none, without any row value."""
+    try:
+        result = parser.evaluate(row)
+    except ExpressionEvaluationError as exc:
+        return ExpressionEvaluationError(_classify_handled_gate_evaluation_error(exc), kind=exc.kind)
+    if not isinstance(result, (bool, str)):
+        return ExpressionEvaluationError(_INVALID_ROUTE_TYPE, kind="invalid_value")
+    if _route_label(result) not in routes:
+        return ExpressionEvaluationError(_UNKNOWN_ROUTE, kind="invalid_value")
+    return result
 
 
 @dataclass(frozen=True, slots=True)
@@ -306,30 +326,13 @@ class GateExecutor:
             ) as guard,
         ):
             start = time.perf_counter()
-            error_message: str | None = None
-            try:
-                parser = self._get_condition_parser(gate_config=gate_config, node_id=node_id)
-                # Pass PipelineRow directly - it implements __getitem__ and .get()
-                # This preserves dual-name access (normalized and original field names)
-                eval_result = parser.evaluate(token.row_data)
-            except ExpressionEvaluationError as exc:
-                self._spans.mark_error(gate_span, exc)
-                error_message = _classify_handled_gate_evaluation_error(exc)
-            else:
-                if isinstance(eval_result, bool):
-                    route_label = "true" if eval_result else "false"
-                elif isinstance(eval_result, str):
-                    route_label = eval_result
-                else:
-                    error_message = _INVALID_ROUTE_TYPE
-
-                if error_message is None and route_label not in gate_config.routes:
-                    error_message = _UNKNOWN_ROUTE
-                if error_message is not None:
-                    self._spans.mark_error(gate_span, ExpressionEvaluationError(error_message, kind="invalid_value"))
-
+            parser = self._get_condition_parser(gate_config=gate_config, node_id=node_id)
+            # Pass PipelineRow directly: it preserves dual-name access (normalized and original field names).
+            eval_result = _evaluate_condition(parser, token.row_data, gate_config.routes)
             duration_ms = (time.perf_counter() - start) * 1000
-            if error_message is not None:
+            if isinstance(eval_result, ExpressionEvaluationError):
+                self._spans.mark_error(gate_span, eval_result)
+                error_message = str(eval_result)
                 on_error = gate_config.on_error
                 failure = FailureInfo(
                     exception_type=ExpressionEvaluationError.__name__,
@@ -340,9 +343,8 @@ class GateExecutor:
                     "error_type": failure.exception_type,
                     "error": error_message,
                 }
-                route_label = error_edge_label(gate_config.name)
                 action = RoutingAction.route(
-                    route_label,
+                    error_edge_label(gate_config.name),
                     mode=RoutingMode.DIVERT,
                     reason=error_reason,
                 )
@@ -394,6 +396,7 @@ class GateExecutor:
                 )
 
             # Build routing action and process based on destination
+            route_label = _route_label(eval_result)
             reason: ConfigGateReason = {"condition": gate_config.condition, "result": route_label}
             destination = self._resolve_route_destination(node_id=node_id, route_label=route_label)
             dispatch = self._dispatch_resolved_destination(
