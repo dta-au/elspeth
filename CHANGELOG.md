@@ -893,6 +893,8 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
 - A failed query of the disk is no longer taken for "there is no file". An appending text, CSV or JSONL output could replace
   its file without the earlier rows, and `collision_policy` could take a used name for a free one. A JSON source called its
   file missing. The run now ends with the error of the disk.
+- A run whose source has an option under a credential-like name, such as a renamed column `customer_key`, can be replayed and
+  verified. The replay said that the configuration differs.
 - The closing line of `elspeth run` and `elspeth resume`, and their JSON output, count the records that a source discarded.
 - A `.json` file with one record per line inside an object is no longer stored on upload, or reported to the model, as JSON Lines.
   A pipeline built on that report lost records.
