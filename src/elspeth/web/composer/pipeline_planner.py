@@ -540,7 +540,8 @@ class PlannerDiscoveryPolicy:
         )
 
 
-def _requests_since_start(arguments: UnparsedObject) -> bool:
+def _requests_since_start(call_arguments: ReceivedToolArguments | AdmittedArguments) -> bool:
+    arguments = call_arguments.value if isinstance(call_arguments, ReceivedToolArguments) else call_arguments.values
     return "since_start" in arguments and arguments["since_start"] is True
 
 
@@ -551,7 +552,7 @@ def _tool_information_keys(
     if name == "get_pipeline_state":
         if "field_path" in arguments and arguments["field_path"] is not None:
             return ("pipeline.field:" + canonical_json(dict(arguments)),)
-        if _requests_since_start(arguments):
+        if _requests_since_start(call_arguments):
             return ("pipeline.diff",)
         component = arguments["component"] if "component" in arguments else None
         if component is None:
@@ -1813,8 +1814,9 @@ class _ParsedToolCall:
     # name outside the sent palette).
     strict_sent: bool | None = None
     wire_conformant: bool | None = None
-    # A failed decoder retains unadmitted wire arguments solely for in-memory
-    # replay. It must be audited as a rejection and never dispatched.
+    # A failed decoder retains the unadmitted wire arguments for the in-memory
+    # replay and for the identity of a retry. The call must be audited as a
+    # rejection and never dispatched.
     wire_error: ToolArgumentError | None = None
 
     def __post_init__(self) -> None:
@@ -5575,7 +5577,7 @@ async def _plan_pipeline_inner(
             ),
             offer: ToolOffer = reply.offer,
         ) -> tuple[_ParsedToolCall, AdmittedDiscoveryResult | ArgumentErrorResponse, str, AdmittedArguments | None]:
-            since_start = call.name == "get_pipeline_state" and _requests_since_start(call.arguments.value)
+            since_start = call.name == "get_pipeline_state" and _requests_since_start(call.arguments)
             discovery_context = (
                 replace(request_context, baseline=turn_evidence.effects.initial_state if turn_evidence is not None else None)
                 if since_start
