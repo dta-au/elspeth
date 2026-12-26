@@ -382,7 +382,13 @@ def restore_owned_composition_state_authority(
     never be rewritten, so an authority that predates a normalisation is
     quarantined, not migrated (elspeth-da00e1c1cb).
     """
-    from elspeth.web.composer.state import CompositionNormalizationMismatchError, CompositionOptionalNullError, CompositionState
+    from elspeth.web.composer.state import (
+        CompositionNormalizationMismatchError,
+        CompositionOptionalNullError,
+        CompositionState,
+        _restore_array,
+        _restore_object,
+    )
 
     if type(version) is not int or version < 1:
         raise AuditIntegrityError("owned composition-state version must be a positive exact integer")
@@ -411,9 +417,11 @@ def restore_owned_composition_state_authority(
             state = CompositionState.from_dict({**state_payload, "version": version})
         except CompositionOptionalNullError as exc:
             # The preflight established the record containers, not their values.
-            sources = cast(dict[str, CompositionObjectPayload], state_payload["sources"])
-            nodes = cast(list[CompositionObjectPayload], state_payload["nodes"])
-            outputs = cast(list[CompositionObjectPayload], state_payload["outputs"])
+            sources = {
+                name: _restore_object(source, "source") for name, source in _restore_object(state_payload["sources"], "sources").items()
+            }
+            nodes = [_restore_object(node, "node") for node in _restore_array(state_payload["nodes"], "nodes")]
+            outputs = [_restore_object(output, "output") for output in _restore_array(state_payload["outputs"], "outputs")]
             stripped = {
                 **state_payload,
                 "sources": dict(

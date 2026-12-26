@@ -21,10 +21,11 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, TypedDict
+from types import ModuleType
+from typing import TypedDict
 
 if importlib.util.find_spec("fcntl") is None:  # pragma: no cover - Windows fallback
-    fcntl_module: Any = None
+    fcntl_module: ModuleType | None = None
 else:
     import fcntl as fcntl_module
 
