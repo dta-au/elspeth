@@ -865,7 +865,7 @@ Show the user one assumption for review before it becomes part of the pipeline. 
 | `user_term` | string | **Yes** | Label of the assumption. A `pipeline_decision` takes one of `drop_raw_html_fields`, `gate_condition_authored`, `prompt_injection_shield_recommendation` or `web_scrape_http_identity`. |
 | `llm_draft` | string | No | Omit it when the component already holds a draft; otherwise the text must equal that draft. Omit it for `source_data_contract`. |
 
-**Returns:** `event_id`, `message` and `_kind`: `interpretation_review_pending` and `interpretation_review_pending_idempotent` mean that a card waits for the user; `interpretation_review_suppressed_by_opt_out` means that this session shows no cards and the work goes on.
+**Returns:** `event_id`, `message` and `_kind`: `interpretation_review_pending` and `interpretation_review_pending_idempotent` mean that a card waits for the user; `interpretation_review_suppressed_by_opt_out` means that this session asks for no reviews, the server settled this one and the work goes on. In such a session `web_scrape_http_identity` and `prompt_injection_shield_recommendation` still wait for the user, as does a prompt that is read from a file.
 
 **When to use:** When the user's review is what still stands in the way. Prompt template reviews appear by themselves and are never requested here.
 

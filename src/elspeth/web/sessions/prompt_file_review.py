@@ -16,11 +16,13 @@ from uuid import UUID
 
 from elspeth.contracts.blobs import ALLOWED_MIME_TYPES, BlobRecord
 from elspeth.contracts.blobs_inline import is_widened_blob_ref
+from elspeth.contracts.composer_interpretation import InterpretationKind
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.freeze import deep_thaw, freeze_fields
 from elspeth.contracts.hashing import stable_hash
 from elspeth.web.interpretation_state import (
     INTERPRETATION_REQUIREMENTS_KEY,
+    OPT_OUT_PIPELINE_DECISION_USER_TERMS,
     PROMPT_TEMPLATE_PARTS_KEY,
     InterpretationRequirement,
     PromptPart,
@@ -33,6 +35,16 @@ if TYPE_CHECKING:
     # protocol imports this module at runtime; the annotation alone needs it.
     from elspeth.web.sessions.protocol import CompositionStateRecord
 
+# The kinds a session that asks for no reviews always settles without the user
+# (see ``review_follows_opt_out``). A kind that is not named here keeps its card.
+_OPT_OUT_KINDS = frozenset(
+    {
+        InterpretationKind.VAGUE_TERM,
+        InterpretationKind.INVENTED_SOURCE,
+        InterpretationKind.LLM_MODEL_CHOICE,
+        InterpretationKind.SOURCE_DATA_CONTRACT,
+    }
+)
 PROMPT_REVIEW_DOMAIN = "elspeth.file-prompt-review.v1"
 PROMPT_FILE_CHANGED_MESSAGE = "This prompt file changed since it was reviewed; review it again."
 # The prompt text a card shows.  A structured node's surface also carries the
@@ -304,6 +316,21 @@ def node_binds_prompt_file(state: CompositionStateRecord, node_id: str) -> bool:
     """
     node = next((item for item in state.nodes or () if item["id"] == node_id), None)
     return node is not None and bool(prompt_file_binding_paths(node["options"]))
+
+
+def review_follows_opt_out(state: CompositionStateRecord, *, node_id: str, kind: InterpretationKind, user_term: str) -> bool:
+    """Whether a session that asks for no reviews settles this review without the user.
+
+    Three reviews keep their card in every session: a prompt read from a file,
+    the identity of web requests, and an LLM step without a prompt shield. A
+    vague term on a step that reads its prompt from a file follows the opt-out.
+    The planner of a review and the writer that checks it both ask here.
+    """
+    if kind is InterpretationKind.LLM_PROMPT_TEMPLATE:
+        return not node_binds_prompt_file(state, node_id)
+    if kind is InterpretationKind.PIPELINE_DECISION:
+        return user_term in OPT_OUT_PIPELINE_DECISION_USER_TERMS
+    return kind in _OPT_OUT_KINDS
 
 
 def resolve_prompt_review_snapshot(

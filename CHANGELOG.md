@@ -855,9 +855,11 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
 
 - In a session where you chose "stop asking", a Composer message goes on from
   the reviews the server decides during that message. The message ends with its
-  reply, and a proposal it makes can be accepted. If another tab saves the
-  pipeline while the message runs, the message ends in HTTP 409
-  (`stale_compose_state`) and the other tab's pipeline stays.
+  reply, and a proposal it makes can be accepted. A change from another tab is
+  refused while the message runs; one saved between sending and starting stays,
+  and the message ends in HTTP 409 (`stale_compose_state`).
+- After "stop asking", the identity of web requests and an LLM step without a
+  prompt shield still wait for your decision, as a prompt read from a file does.
 - A relative `--settings` path reads the file under the directory where you start the command. If a file of the same
   relative path lay beside the installed command or in a folder above it, that file's values were used without a message.
 - A run started from the Web keeps the order in which its pipeline declares sources and branches, also after another

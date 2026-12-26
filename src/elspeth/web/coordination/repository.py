@@ -1489,6 +1489,7 @@ class _RepositoryInterpretationMutations:
             pending_sites=tuple(pending_sites),
             review_disabled=review_disabled,
             opt_out_marker_exists=marker_exists,
+            reviewed_live_state=validator.read_reviewed_state(connection, live_state) if review_disabled else None,
             superseded_events=tuple(self._event_record(row) for row in superseded_rows),
         )
         if policy is PendingInterpretationPolicy.PIPELINE_CANDIDATE:
@@ -1573,14 +1574,14 @@ class _RepositoryInterpretationMutations:
         if decision.choice is None or decision.interpretation_source is None:
             raise SessionDerivedCustodyError
         appended_state = decision.appended_state
-        from elspeth.web.sessions.prompt_file_review import node_binds_prompt_file
+        from elspeth.web.sessions.prompt_file_review import node_binds_prompt_file, review_follows_opt_out
 
-        # Re-derived here, not trusted from the planner: a file-backed prompt
-        # card ignores the opt-out and must stay pending for a person, while
-        # a vague term on that node still follows the opt-out.
+        # Re-derived here, not trusted from the planner: a review that keeps
+        # its card in every session must stay pending for a person.
         node_reads_file = node_binds_prompt_file(snapshot.live_state, command.affected_node_id)
-        file_card = command.kind is InterpretationKind.LLM_PROMPT_TEMPLATE and node_reads_file
-        opt_out_applies = snapshot.review_disabled and not file_card
+        opt_out_applies = snapshot.review_disabled and review_follows_opt_out(
+            snapshot.live_state, node_id=command.affected_node_id, kind=command.kind, user_term=command.user_term
+        )
         if decision.choice is InterpretationChoice.PENDING:
             if opt_out_applies or decision.interpretation_source is not InterpretationSource.USER_APPROVED:
                 raise SessionDerivedCustodyError
@@ -1604,6 +1605,7 @@ class _RepositoryInterpretationMutations:
                 or decision.hash_domain_version != "v2"
                 or not decision.ensure_opt_out_marker
                 or appended_state is None
+                or snapshot.reviewed_live_state is None
             ):
                 raise SessionDerivedCustodyError
             if command.kind is InterpretationKind.VAGUE_TERM and node_reads_file:
@@ -1623,7 +1625,7 @@ class _RepositoryInterpretationMutations:
                 or appended_state.data.edges != snapshot.live_state.edges
                 or appended_state.data.outputs != snapshot.live_state.outputs
                 or appended_state.data.metadata_ != snapshot.live_state.metadata_
-                or appended_state.data.composer_meta != snapshot.live_state.composer_meta
+                or appended_state.data.composer_meta != snapshot.reviewed_live_state.composer_meta
             ):
                 raise SessionDerivedCustodyError
         else:

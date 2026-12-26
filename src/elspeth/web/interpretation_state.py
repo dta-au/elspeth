@@ -114,6 +114,15 @@ STANDING_PIPELINE_DECISION_USER_TERMS: Final[frozenset[str]] = frozenset(
         PROMPT_SHIELD_USER_TERM,
     }
 )
+# The only decisions a session that asks for no reviews settles without the
+# user (see ``prompt_file_review.review_follows_opt_out``). A decision that is
+# not named here keeps its card in every session.
+OPT_OUT_PIPELINE_DECISION_USER_TERMS: Final[frozenset[str]] = frozenset(
+    {
+        GATE_CONDITION_AUTHORED_USER_TERM,
+        RAW_HTML_CLEANUP_USER_TERM,
+    }
+)
 # The draft of a review row for which the LLM wrote no text.
 NO_LLM_TEXT_DRAFT: Final[str] = "(no text from the LLM)"
 

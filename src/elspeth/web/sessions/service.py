@@ -5401,6 +5401,7 @@ class SessionServiceImpl:
             )
             validator = _SessionPendingInterpretationValidator(
                 validation_inputs=validation_inputs,
+                read_reviewed_state=self._apply_graph_review_on_connection,
                 runtime_preflight=self._runtime_preflight,
                 inline_blob_snapshot=inline_blob_snapshot,
                 expected_anchor=expected_anchor if inline_blob_snapshot is not None else None,

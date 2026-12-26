@@ -12,6 +12,7 @@ and the advisor's verdict are scripted.
 
 from __future__ import annotations
 
+import ast
 import json
 from collections.abc import Awaitable, Callable
 from dataclasses import replace
@@ -22,7 +23,16 @@ from uuid import uuid4
 import pytest
 from httpx import ASGITransport, AsyncClient
 from tests.helpers.composer_operations import message_body
+from tests.helpers.session_fences import acquire_compose_context
 from tests.unit.web.composer._helpers import _clean_advisor_checkpoint, _make_llm_response
+from tests.unit.web.sessions.routes.composer.test_decision_cards_follow_the_draft import (
+    DECIDED_GATE,
+    ROW,
+    _decide,
+    _only_source_and_output,
+    _open_cards,
+    _scrape,
+)
 from tests.unit.web.sessions.routes.composer.test_explicit_approve_accept_review_cards import (
     NODE,
     _accept,
@@ -35,14 +45,47 @@ from tests.unit.web.sessions.test_routes import _settled_composer_response_async
 from elspeth.contracts.composer_interpretation import InterpretationChoice, InterpretationKind
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.session_operation import SessionOperationContext
+from elspeth.web.composer import interpretation_surfacing
 from elspeth.web.composer.advisor_audit import AdvisorCheckpointPassRecord, persist_advisor_checkpoint_pass
 from elspeth.web.composer.advisor_checkpoint import AdvisorCheckpointVerdict
 from elspeth.web.composer.state import CompositionState
-from elspeth.web.interpretation_state import interpretation_sites
+from elspeth.web.coordination.repository import SessionOperationConflictError
+from elspeth.web.interpretation_state import (
+    GATE_CONDITION_AUTHORED_USER_TERM,
+    PROMPT_SHIELD_USER_TERM,
+    RAW_HTML_CLEANUP_USER_TERM,
+    REGISTERED_PIPELINE_DECISION_USER_TERMS,
+    WEB_SCRAPE_HTTP_IDENTITY_USER_TERM,
+    interpretation_sites,
+)
+from elspeth.web.sessions import prompt_file_review
 from elspeth.web.sessions.converters import state_from_record
 from elspeth.web.sessions.protocol import CompositionStateData
 
 Call = tuple[str, dict[str, Any]]
+# What a session that asks for no reviews settles without the user. A new kind
+# or decision has to be placed here by a person before it can be settled so.
+SETTLED_WITHOUT_THE_USER = {
+    (InterpretationKind.VAGUE_TERM, ""): True,
+    (InterpretationKind.INVENTED_SOURCE, ""): True,
+    (InterpretationKind.LLM_MODEL_CHOICE, ""): True,
+    (InterpretationKind.SOURCE_DATA_CONTRACT, ""): True,
+    (InterpretationKind.LLM_PROMPT_TEMPLATE, "written into the step"): True,
+    (InterpretationKind.LLM_PROMPT_TEMPLATE, "read from a file"): False,
+    (InterpretationKind.PIPELINE_DECISION, GATE_CONDITION_AUTHORED_USER_TERM): True,
+    (InterpretationKind.PIPELINE_DECISION, RAW_HTML_CLEANUP_USER_TERM): True,
+    (InterpretationKind.PIPELINE_DECISION, WEB_SCRAPE_HTTP_IDENTITY_USER_TERM): False,
+    (InterpretationKind.PIPELINE_DECISION, PROMPT_SHIELD_USER_TERM): False,
+}
+SURFACERS = (
+    "surface_reviews_on_held_draft",
+    "surface_pending_interpretation_reviews_for_state",
+    "surface_pending_interpretation_reviews",
+    "settle_automatic_decisions",
+    "_auto_surface_prompt_template_reviews",
+    "_auto_surface_prompt_template_reviews_for_state",
+    "_surface_pending_interpretation_reviews_under_writer",
+)
 REPLY = "The step judges each row."
 DRAFT = "modern, useful, engaging, and clear for the public."
 PLAIN: Call = ("patch_node_options", {"node_id": NODE, "patch": {"prompt_template": "Rate this row: {{ row.text }}"}})
@@ -62,6 +105,10 @@ VAGUE: Call = (
     },
 )
 ASK: Call = ("request_interpretation_review", {"affected_node_id": NODE, "kind": "vague_term", "user_term": "cool"})
+ASK_SHIELD: Call = (
+    "request_interpretation_review",
+    {"affected_node_id": NODE, "kind": "pipeline_decision", "user_term": PROMPT_SHIELD_USER_TERM},
+)
 RENAME: Call = ("set_metadata", {"patch": {"name": "Rated rows"}})
 
 
@@ -205,6 +252,124 @@ async def test_open_cards_are_settled_when_the_user_only_asks_something_after_sw
     assert answer.status_code == 200, answer.text
     assert await _owed(harness) == []
     assert (await _message(harness)).status_code == 200
+
+
+async def _session_with_a_decision(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, term: str) -> tuple[_Harness, Call]:
+    """A session, and the write with which the LLM asks for the decision ``term``."""
+    if term != PROMPT_SHIELD_USER_TERM:
+        harness = await _session(tmp_path, monkeypatch, seed=_only_source_and_output)
+        step = DECIDED_GATE if term == GATE_CONDITION_AUTHORED_USER_TERM else _scrape("ops@example.org", row=True)
+        return harness, ("upsert_node", step)
+    harness = await _session(tmp_path, monkeypatch)
+    head = state_from_record(await harness.service.get_current_state(harness.session_id))
+    [node] = [node for node in head.nodes if node.id == NODE]
+    stored = deep_thaw(node.options)["interpretation_requirements"]
+    rows = [{key: row[key] for key in ("kind", "user_term", "draft")} for row in stored]
+    patch = {"interpretation_requirements": [*rows, {**ROW, "user_term": term, "draft": "The source is trusted."}]}
+    return harness, ("patch_node_options", {"node_id": NODE, "patch": patch})
+
+
+async def _owed_decisions(harness: _Harness) -> list[str]:
+    head = await harness.service.get_current_state(harness.session_id)
+    sites = interpretation_sites(state_from_record(head))
+    return [site.user_term for site in sites if site.kind is InterpretationKind.PIPELINE_DECISION]
+
+
+def test_every_kind_and_every_registered_decision_has_its_place() -> None:
+    assert {kind for kind, _case in SETTLED_WITHOUT_THE_USER} == set(InterpretationKind)
+    decisions = {case for kind, case in SETTLED_WITHOUT_THE_USER if kind is InterpretationKind.PIPELINE_DECISION}
+    assert decisions == REGISTERED_PIPELINE_DECISION_USER_TERMS
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("kind", "case"), SETTLED_WITHOUT_THE_USER, ids=lambda value: str(value).replace(" ", "_"))
+async def test_only_what_is_placed_so_is_settled_without_the_user(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: InterpretationKind, case: str
+) -> None:
+    harness = await _session(tmp_path, monkeypatch)
+    head = await harness.service.get_current_state(harness.session_id)
+    monkeypatch.setattr(prompt_file_review, "node_binds_prompt_file", lambda _state, _node_id: case == "read from a file")
+
+    settled = prompt_file_review.review_follows_opt_out(head, node_id=NODE, kind=kind, user_term=case)
+
+    assert settled is SETTLED_WITHOUT_THE_USER[kind, case]
+    if kind is InterpretationKind.PIPELINE_DECISION:
+        assert not prompt_file_review.review_follows_opt_out(head, node_id=NODE, kind=kind, user_term="a new decision")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("card_open", [True, False], ids=["card_open_before", "asked_for_first_now"])
+async def test_card_that_stays_and_reviews_that_are_settled_meet_in_one_turn(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, card_open: bool
+) -> None:
+    harness, write = await _session_with_a_decision(tmp_path, monkeypatch, PROMPT_SHIELD_USER_TERM)
+    if card_open:
+        assert (await _message(harness, write)).status_code == 200
+        await _stop_asking(harness)
+        answer = await _message(harness, PLAIN, ASK_SHIELD)
+    else:
+        await _stop_asking(harness)
+        answer = await _message(harness, write, PLAIN, ASK_SHIELD)
+
+    assert answer.status_code == 200, answer.text
+    assert REPLY in answer.json()["message"]["content"]
+    assert await _owed(harness) == [(NODE, InterpretationKind.PIPELINE_DECISION)]
+    [card] = await _open_cards(harness)
+    assert card["user_term"] == PROMPT_SHIELD_USER_TERM
+    assert "llm_prompt_template" in {kind for _step, kind, _draft in await _decided(harness)}
+    assert (await _decide(harness, card["id"])).status_code == 200
+    assert await _owed(harness) == []
+    assert (await _message(harness)).status_code == 200
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("card_open", [True, False], ids=["card_open_before", "asked_for_afterwards"])
+@pytest.mark.parametrize("term", [WEB_SCRAPE_HTTP_IDENTITY_USER_TERM, PROMPT_SHIELD_USER_TERM])
+async def test_web_identity_and_missing_shield_wait_for_the_user_also_with_reviews_off(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, term: str, card_open: bool
+) -> None:
+    harness, write = await _session_with_a_decision(tmp_path, monkeypatch, term)
+    if card_open:
+        assert (await _message(harness, write)).status_code == 200
+        assert [card["user_term"] for card in await _open_cards(harness)] == [term]
+        await _stop_asking(harness)
+        answer = await _message(harness)
+    else:
+        await _stop_asking(harness)
+        answer = await _message(harness, write)
+
+    assert answer.status_code == 200, answer.text
+    assert await _owed_decisions(harness) == [term]
+    [card] = await _open_cards(harness)
+    assert card["user_term"] == term
+    assert (await _message(harness, RENAME)).status_code == 200
+    assert [(card["id"], card["user_term"]) for card in await _open_cards(harness)] == [(card["id"], term)]
+    assert "pipeline_decision" not in {kind for _step, kind, _draft in await _decided(harness)}
+
+    accepted = await _decide(harness, card["id"])
+
+    assert accepted.status_code == 200, accepted.text
+    assert await _owed(harness) == []
+    assert (await _message(harness)).status_code == 200
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("card_open", [True, False], ids=["card_open_before", "asked_for_afterwards"])
+async def test_gate_condition_is_settled_with_reviews_off(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, card_open: bool) -> None:
+    harness, write = await _session_with_a_decision(tmp_path, monkeypatch, GATE_CONDITION_AUTHORED_USER_TERM)
+    if card_open:
+        assert (await _message(harness, write)).status_code == 200
+        assert len(await _open_cards(harness)) == 1
+        await _stop_asking(harness)
+        answer = await _message(harness)
+    else:
+        await _stop_asking(harness)
+        answer = await _message(harness, write)
+
+    assert answer.status_code == 200, answer.text
+    assert await _owed(harness) == []
+    assert await _open_cards(harness) == []
+    assert [step for step, _kind, _draft in await _decided(harness)] == [DECIDED_GATE["id"]]
 
 
 @pytest.mark.asyncio
@@ -356,6 +521,55 @@ async def test_provider_failure_after_the_open_cards_were_settled_is_reported_as
     assert "audit_integrity_error" not in failed.text
     assert await _owed(harness) == []
     assert (await _message(harness)).status_code == 200
+
+
+def _calls_that_drop_the_draft() -> list[str]:
+    """The callers of a surfacer that do not take what it returns."""
+    root = Path(prompt_file_review.__file__).parents[1]
+    found = []
+    for path in sorted(root.rglob("*.py")):
+        for statement in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+            if not (isinstance(statement, ast.Expr) and isinstance(statement.value, ast.Await)):
+                continue
+            call = statement.value.value
+            if not isinstance(call, ast.Call):
+                continue
+            name = call.func.attr if isinstance(call.func, ast.Attribute) else call.func.id if isinstance(call.func, ast.Name) else ""
+            if name in SURFACERS:
+                found.append(f"{path.relative_to(root)}:{name}")
+    return found
+
+
+def test_only_routes_that_hold_no_draft_drop_what_a_surfacer_returns() -> None:
+    for name in SURFACERS:
+        assert name in vars(interpretation_surfacing) or name in vars(interpretation_surfacing.InterpretationSurfacing)
+    # The validate route surfaces a missing card in two arms, the revert route
+    # repairs the state it has just written; neither goes on with a draft.
+    assert _calls_that_drop_the_draft() == [
+        "execution/routes.py:surface_pending_interpretation_reviews",
+        "execution/routes.py:surface_pending_interpretation_reviews",
+        "sessions/routes/composer/state.py:surface_pending_interpretation_reviews_for_state",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_other_tab_cannot_write_while_the_turn_runs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    refused: list[str] = []
+
+    async def _write_with_a_hold_of_its_own(harness: _Harness, _turn: SessionOperationContext) -> None:
+        with pytest.raises(SessionOperationConflictError) as refusal:
+            async with acquire_compose_context(harness.service, harness.session_id) as own:
+                await _other_tab_writes(harness, own)
+        refused.append(type(refusal.value).__name__)
+
+    harness = await _session(tmp_path, monkeypatch, during_review=_write_with_a_hold_of_its_own)
+    await _stop_asking(harness)
+
+    answer = await _message(harness, PLAIN)
+
+    assert answer.status_code == 200, answer.text
+    assert refused
+    assert (await harness.service.get_current_state(harness.session_id)).metadata_["name"] != "Other tab"
 
 
 async def _other_tab_writes(harness: _Harness, context: SessionOperationContext) -> None:
