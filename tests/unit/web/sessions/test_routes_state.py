@@ -2964,6 +2964,8 @@ sinks:
             pytest.param("!!bool perhaps", _UNREADABLE_YAML_VALUE, id="truth value that is none"),
             pytest.param("!!timestamp soon", _UNREADABLE_YAML_VALUE, id="time that is a word"),
             pytest.param("!!int ''", _UNREADABLE_YAML_VALUE, id="number that is empty"),
+            pytest.param("!!timestamp {=: '2024-01-31'}", "YAML parse failed: ConstructorError", id="time that is a mapping"),
+            pytest.param("!!set [a]", "YAML parse failed: ConstructorError", id="set that is a list"),
             pytest.param("2024-01-31", "sources.source.options.note must be a JSON value, got date", id="date that exists"),
             pytest.param("[" * 60 + "1" + "]" * 60, _TOO_DEEP, id="lists nested too deeply"),
             pytest.param("{a: " * 260 + "1" + "}" * 260, _TOO_DEEP, id="mappings nested too deeply"),

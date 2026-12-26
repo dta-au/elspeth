@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 from collections.abc import Mapping, Sequence
 from dataclasses import replace
+from datetime import date
 from math import isfinite
 from typing import Any, Literal, cast
 
@@ -255,6 +256,9 @@ class _UniqueKeySafeLoader(yaml.SafeLoader):
     """SafeLoader that rejects duplicate keys at every mapping depth."""
 
     def construct_mapping(self, node: yaml.nodes.MappingNode, deep: bool = False) -> dict[Any, Any]:
+        # A tag can put any node here, as in ``!!set [a]``.
+        if type(node) is not yaml.nodes.MappingNode:
+            raise yaml.constructor.ConstructorError(None, None, "expected a mapping node", node.start_mark)
         self.flatten_mapping(node)
         mapping: dict[Any, Any] = {}
         for key_node, value_node in node.value:
@@ -272,6 +276,15 @@ class _UniqueKeySafeLoader(yaml.SafeLoader):
                 raise _DuplicateYamlKeyError(key, key_node.start_mark.line + 1)
             mapping[key] = self.construct_object(value_node, deep=deep)  # type: ignore[no-untyped-call]
         return mapping
+
+    def construct_yaml_timestamp(self, node: yaml.nodes.ScalarNode) -> date:
+        # PyYAML also takes a mapping with the key ``=`` for the value of a scalar, and only this constructor then fails on it.
+        if type(node) is not yaml.nodes.ScalarNode:
+            raise yaml.constructor.ConstructorError(None, None, "expected a scalar node for a date or time", node.start_mark)
+        return super().construct_yaml_timestamp(node)
+
+
+_UniqueKeySafeLoader.add_constructor("tag:yaml.org,2002:timestamp", _UniqueKeySafeLoader.construct_yaml_timestamp)
 
 
 @trust_boundary(
