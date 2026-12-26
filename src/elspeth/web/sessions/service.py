@@ -474,6 +474,7 @@ if TYPE_CHECKING:
     from elspeth.web.composer.audit_storage import ComposerOperationFailureFacts
     from elspeth.web.composer.diagnostic_evidence import ComposerDiagnosticEvidence
     from elspeth.web.composer.state import CompositionState, ValidationSummary
+    from elspeth.web.execution.completion_gates import CompletionGatesDict
     from elspeth.web.execution.envelope import RunExecutionInput
     from elspeth.web.plugin_policy.profiles import OperatorProfileRegistry
 
@@ -2236,6 +2237,11 @@ class SessionServiceImpl:
                     )
 
                     inserted_state_ids: list[UUID] = []
+                    head_gates_meta = (
+                        self._effective_gates_meta_of_head(conn, session_id=session_id, head_id=current_state_id)
+                        if current_state_id is not None and any(row.composition_state_payload is not None for row in redacted_tool_rows)
+                        else {}
+                    )
                     for offset, tool_row in enumerate(redacted_tool_rows, start=1):
                         state_id: str | None = None
                         if tool_row.composition_state_payload is not None:
@@ -2254,7 +2260,11 @@ class SessionServiceImpl:
                             state_id = self._insert_composition_checkpoint(
                                 conn,
                                 session_id=session_id,
-                                state=payload.data,
+                                # A change to the draft is no review: the
+                                # advisor's word on the head goes along.
+                                state=replace(payload.data, composer_meta={**(payload.data.composer_meta or {}), **head_gates_meta})
+                                if head_gates_meta
+                                else payload.data,
                                 derived_from_state_id=payload.derived_from_state_id,
                                 provenance="tool_call",
                                 created_at=now,
@@ -7804,6 +7814,22 @@ class SessionServiceImpl:
         except (ValueError, TypeError, KeyError, RecursionError) as exc:
             raise AuditIntegrityError("Saved composition state row cannot be hydrated") from exc
         return self._apply_graph_review_on_connection(conn, stored)
+
+    def _effective_gates_meta_of_head(self, conn: Connection, *, session_id: str, head_id: str) -> dict[str, CompletionGatesDict]:
+        """Return the head's completion gates as metadata; empty where no review was ever recorded."""
+        from elspeth.web.execution.completion_gates import (
+            COMPLETION_GATES_META_KEY,
+            completion_gates_meta_from_facts,
+            parse_completion_gates,
+        )
+
+        row = conn.execute(
+            select(composition_states_table).where(
+                composition_states_table.c.id == head_id, composition_states_table.c.session_id == session_id
+            )
+        ).one()
+        facts = parse_completion_gates(self._effective_state_record_on_connection(conn, row).composer_meta)
+        return {} if facts is None else {COMPLETION_GATES_META_KEY: completion_gates_meta_from_facts(facts)}
 
     def _apply_graph_review_on_connection(self, conn: Connection, stored: CompositionStateRecord) -> CompositionStateRecord:
         from elspeth.web.execution.completion_gates import project_committed_graph_review
