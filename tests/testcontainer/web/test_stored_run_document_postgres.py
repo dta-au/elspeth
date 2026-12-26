@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 from collections.abc import Iterator
 from pathlib import Path
@@ -12,7 +13,7 @@ import pytest
 import yaml
 from sqlalchemy import text
 from tests.fixtures.identities import ensure_test_identity, grant_test_pipeline_user
-from tests.helpers.declared_order import lost_orders, reversed_names
+from tests.helpers.declared_order import OTHER_SCRIPTS, lost_orders, reversed_names
 from tests.helpers.postgres_target import postgres_test_target
 from tests.integration.web.conftest import _save_composition_state_with_compose_authority
 from tests.testcontainer.web.test_cross_process_run_reconciliation_postgres import _service
@@ -84,6 +85,8 @@ def test_the_run_document_comes_back_with_its_order_and_its_digest(postgres_url:
             run = await sessions.create_run(session.id, state.id, session_operation_context=execute, execution_input=admitted)
             assert await sessions.get_run_execution_input(run.id) == admitted
             assert ExecutionEnvelope(admitted.envelope_json).digest == admitted.canonical_input_digest
+            assert OTHER_SCRIPTS in admitted.envelope_json
+            assert hashlib.sha256(admitted.envelope_json.encode("utf-8")).hexdigest() == admitted.canonical_input_digest
             with engine.connect() as connection:
                 column = connection.execute(
                     text("SELECT envelope::text FROM run_execution_inputs WHERE run_id = :run_id"), {"run_id": str(run.id)}

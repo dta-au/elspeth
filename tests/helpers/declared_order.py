@@ -1,8 +1,9 @@
 """A pipeline whose every ordered mapping is declared in reverse alphabetical order, and a reader for lost orders.
 
 A writer that sorts mapping keys changes this pipeline in three visible ways:
-the value a union merge keeps, the order of a row union's rows, and the source
-that is read first.
+the value a union merge keeps, the source that is read first, and the branch
+order that the audit database records for a row union. The rows of a row union
+do not show it: their order follows the list ``fork_to``.
 """
 
 from __future__ import annotations
@@ -16,6 +17,8 @@ from elspeth.web.composer.state import CompositionState, NodeSpec, OutputSpec, P
 
 PLUGINS = ("transform:value_transform",)
 _OBSERVED = {"mode": "observed"}
+#: Text outside ASCII, for the bytes and the digest of a stored document.
+OTHER_SCRIPTS = "né 日本 😀"
 
 
 def _node(node_id: str, node_type: Any, **fields: Any) -> NodeSpec:
@@ -25,8 +28,8 @@ def _node(node_id: str, node_type: Any, **fields: Any) -> NodeSpec:
     return NodeSpec(id=node_id, node_type=node_type, **{**absent, "options": {}, **fields})
 
 
-def _step(node_id: str, takes: str, gives: str, target: str = "v") -> NodeSpec:
-    options = {"schema": _OBSERVED, "operations": [{"target": target, "expression": f"'{node_id}'"}]}
+def _step(node_id: str, takes: str, gives: str, target: str = "v", value: str | None = None) -> NodeSpec:
+    options = {"schema": _OBSERVED, "operations": [{"target": target, "expression": f"'{value or node_id}'"}]}
     return _node(node_id, "transform", plugin="value_transform", input=takes, on_success=gives, on_error="discard", options=options)
 
 
@@ -58,7 +61,7 @@ def reversed_names(inputs: Path, outputs: Path, *, sources: tuple[str, ...] = ("
             _step("from_d", "d", "d2"),
             _step("from_c", "c", "c2"),
             _node("union", "row_union", input="d2", on_success="released", branches={"d": "d2", "c": "c2"}),
-            _step("after_union", "released", "main", "last_step"),
+            _step("after_union", "released", "main", "last_step", OTHER_SCRIPTS),
         ),
         edges=(),
         outputs=(
@@ -69,7 +72,7 @@ def reversed_names(inputs: Path, outputs: Path, *, sources: tuple[str, ...] = ("
                 on_write_failure="discard",
             ),
         ),
-        metadata=PipelineMetadata(name="Reversed names", description="Every mapping in reverse alphabetical order"),
+        metadata=PipelineMetadata(name="Reversed names", description=f"Every mapping in reverse alphabetical order, {OTHER_SCRIPTS}"),
         version=1,
     )
 
