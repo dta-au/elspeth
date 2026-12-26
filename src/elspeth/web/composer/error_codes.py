@@ -531,7 +531,10 @@ EXACT_VALIDATION_EXPLANATION_FACTS: Final = MappingProxyType(
         "csv_fixed_schema_omits_observed_columns": "A fixed source schema omits observed fields and the configured validation failure route discards those rows.",
         "csv_source_blob_header_mismatch": "The bound CSV header has no matching column for a required field, and the source discards rows that fail validation.",
         "csv_source_field_resolution_error": "CSV inspection, header normalization, or field mapping failed, or the source schema declaration could not be parsed.",
-        "declared_input_type_mismatch_against_source_schema": "A transform or output declares a concrete non-string type for a field that flows unchanged from an observed-mode CSV source.",
+        "declared_input_type_mismatch_against_source_schema": (
+            "A transform or output declares a concrete non-string type for a field that flows unchanged from an observed-mode CSV source. "
+            "With severity blocking no row can get through; with severity warning other rows may."
+        ),
         "gate_expression_preview_memory_exhaustion": "Evaluating the gate expression during source preview exhausted its memory budget.",
         "gate_expression_type_mismatch_against_source_schema": (
             "The gate condition can fail for observed CSV rows. Blocking means no row can get through the gate. "

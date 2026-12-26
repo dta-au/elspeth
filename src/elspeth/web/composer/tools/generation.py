@@ -3930,7 +3930,6 @@ def _no_row_gets_past(
     """
     if len(state.sources) != 1:
         return False
-    whole_row_steps = _pass_through_transform_plugin_names()
     parsers: dict[str, ExpressionParser] = {}
     readers: dict[str, list[NodeSpec]] = {}
     for node in state.nodes:
@@ -3962,16 +3961,13 @@ def _no_row_gets_past(
                 pending.extend((target, row) for target in (_all_gate_targets(reader) if targets is None else targets))
                 continue
             published = published_success_connection(reader)
-            keeps_the_row = reader.node_type in ("coalesce", "row_union") or (
-                reader.node_type == "transform" and reader.plugin in whole_row_steps
-            )
-            if published is None or not keeps_the_row:
+            if published is None:
                 return True
-            pending.append((published, row if _copies_every_row(reader) else None))
+            pending.append((published, row if reader.plugin == "passthrough" else None))
         return False
 
     if sample.is_every_row:
-        return bool(sample.rows) and not any(may_get_past(row) for row in sample.rows)
+        return not any(may_get_past(row) for row in sample.rows)
     return source.on_validation_failure == "discard" and not may_get_past(None)
 
 
@@ -3987,24 +3983,14 @@ def _gate_targets(gate: NodeSpec, row: PipelineRow, parser: ExpressionParser) ->
         return None
     try:
         result = parser.evaluate(row)
-    except ExpressionEvaluationError as exc:
-        return None if exc.kind == "unexpected_error" else ()
-    except MemoryError:
-        return None
+    except (ExpressionEvaluationError, MemoryError) as exc:
+        # Only a failure that the values of the row cause is certain to come in the run too.
+        return () if type(exc) is ExpressionEvaluationError and exc.kind != "unexpected_error" else None
     label = ("true" if result else "false") if type(result) is bool else result
     routes = gate.routes or {}
     if type(label) is not str or label not in routes:
         return None
     return tuple(gate.fork_to or ()) if routes[label] == "fork" else (routes[label],)
-
-
-def _copies_every_row(node: NodeSpec) -> bool:
-    return (
-        node.node_type == "transform"
-        and node.plugin == "passthrough"
-        and "schema" in node.options
-        and deep_thaw(node.options["schema"]) in ({"mode": "observed"}, {"mode": "observed", "guaranteed_fields": []})
-    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -4045,9 +4031,9 @@ def _declared_input_type_diagnostics_for_observed_csv(
     inferred_types: Mapping[str, str] | None,
     rows: tuple[PipelineRow, ...],
     budget: _DeclaredInputTypeProofBudget,
-) -> list[Mapping[str, Any]]:
+) -> list[_DiagnosticPayload]:
     """Check declared transform and output inputs against runtime CSV names."""
-    diagnostics: list[Mapping[str, Any]] = []
+    diagnostics: list[_DiagnosticPayload] = []
 
     def _declared_concrete_fields(options: Mapping[str, Any], *, owner: str) -> _DeclaredConcreteFields:
         # ``options`` is composer/user-authored config re-read from persisted
@@ -4078,8 +4064,8 @@ def _declared_input_type_diagnostics_for_observed_csv(
         plugin: str | None,
         field_def: FieldDefinition,
         severity: Literal["blocking", "warning"],
-        extra_evidence: Mapping[str, Any],
-    ) -> Mapping[str, Any]:
+        extra_evidence: Mapping[str, str],
+    ) -> _DiagnosticPayload:
         inferred_type = _sample_type(rows[0], field_def.name, inferred_types)
         emit = _blocking_diagnostic if severity == "blocking" else _warning_diagnostic
         return emit(
@@ -4090,7 +4076,7 @@ def _declared_input_type_diagnostics_for_observed_csv(
                 + (
                     _UNCHANGED_ROWS_WARNING
                     if severity == "warning"
-                    else f" '{field_def.name}' arrives as str and every row would fail this consumer's input validation at runtime."
+                    else f" '{field_def.name}' arrives as str, so each row that arrives fails this consumer's input validation at runtime."
                 )
             ),
             suggested_repair=(
@@ -4538,18 +4524,22 @@ def _compute_proof_diagnostics_for_source(
                 rows=rows,
                 inferred_types=facts.inferred_types,
             )
-            diagnostics.extend(_with_run_verdict(batch_findings, state=state, source=source, sample=sample))
-            diagnostics.extend(
-                _declared_input_type_diagnostics_for_observed_csv(
-                    state,
-                    source_name,
-                    walks,
-                    blob_id=blob_id,
-                    rows=rows,
-                    inferred_types=facts.inferred_types,
-                    budget=declared_input_type_budget,
-                )
+            blockers_left = declared_input_type_budget.diagnostics_remaining
+            declared_findings = _declared_input_type_diagnostics_for_observed_csv(
+                state,
+                source_name,
+                walks,
+                blob_id=blob_id,
+                rows=rows,
+                inferred_types=facts.inferred_types,
+                budget=declared_input_type_budget,
             )
+            findings = _with_run_verdict([*batch_findings, *declared_findings], state=state, source=source, sample=sample)
+            if not any(finding["severity"] == "blocking" for finding in findings):
+                # The limit is one of blockers, so what became a warning does not count.
+                declared_input_type_budget.diagnostics_remaining = blockers_left
+                declared_input_type_budget.exhausted = declared_input_type_budget.checks_remaining == 0
+            diagnostics.extend(findings)
 
     # 3. Warn about links in text when no compatible HTTP fetcher is downstream.
     #    Each line is valid text. Only the request tells us whether to fetch the page.

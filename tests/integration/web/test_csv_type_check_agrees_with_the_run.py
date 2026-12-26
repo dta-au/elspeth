@@ -76,6 +76,13 @@ _LATE = "row['status'] == 'late'"
 _SOME_ROWS_GET_THROUGH = [
     pytest.param((_split(_NEVER, "typed"), _stats("typed")), {}, "completed", ["1", "2", "3"], id="batch step, no row"),
     pytest.param((_split(_LATE, "typed"), _stats("typed")), {}, "completed_with_failures", ["1", "2"], id="batch step, one row"),
+    pytest.param((_split(_NEVER, "typed"), _typed("typed")), {}, "completed", ["1", "2", "3"], id="step, no row"),
+    pytest.param((_split(_LATE, "typed"), _typed("typed")), {}, "completed_with_failures", ["1", "2"], id="step, one row"),
+    pytest.param((_split(_NEVER, "matched"),), {"matched": _NUMBER}, "completed", ["1", "2", "3"], id="output, no row"),
+    pytest.param((_split(_LATE, "matched"),), {"matched": _NUMBER}, "completed_with_failures", ["1", "2"], id="output, one row"),
+    pytest.param(
+        (_FORK, _copy("copy", "a", "other"), _typed("b")), {}, "completed_with_failures", ["1", "2", "3"], id="a copy goes another way"
+    ),
 ]
 
 
@@ -96,6 +103,36 @@ _NO_ROW_GETS_THROUGH = [
     pytest.param(_FILE, (_stats(),), {}, _BATCH, id="batch step"),
     pytest.param(_LONG, (_stats(),), {}, _BATCH, id="batch step, more rows than the sample"),
     pytest.param(_FILE, (_split("row['id'] != ''", "typed"), _stats("typed")), {}, _BATCH, id="batch step, a gate sends it every row"),
+    pytest.param(_FILE, (_typed(),), {}, _DECLARED, id="step"),
+    pytest.param(_LONG, (_copy("copy", "rows", "copied"), _typed("copied")), {}, _DECLARED, id="step behind a copy, more rows"),
+    pytest.param(_FILE, (_split("row['id'] != ''", "typed"), _typed("typed")), {}, _DECLARED, id="step, a gate sends it every row"),
+    pytest.param(_FILE, (_copy("copy", "rows", "matched"),), {"matched": _NUMBER}, _DECLARED, id="output"),
+    pytest.param(
+        _LONG,
+        (
+            _FORK,
+            _copy("copy_a", "a", "a_out"),
+            _copy("copy_b", "b", "b_out"),
+            _node("merged", "coalesce", "a_out", branches={"a": "a_out", "b": "b_out"}, policy="require_all", merge="union"),
+            _typed("merged"),
+        ),
+        {},
+        _DECLARED,
+        id="step behind a merge of copies",
+    ),
+    pytest.param(
+        _LONG,
+        (
+            _FORK,
+            _copy("copy_a", "a", "a_out"),
+            _copy("copy_b", "b", "b_out"),
+            _node("merged", "row_union", "a_out", on_success="all_copies", branches={"a": "a_out", "b": "b_out"}),
+            _typed("all_copies"),
+        ),
+        {},
+        _DECLARED,
+        id="step behind a union of copies",
+    ),
 ]
 
 
