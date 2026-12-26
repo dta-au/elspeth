@@ -327,6 +327,8 @@ or an image.
   The Web API still exchanges JSON.
 - **Start new standalone Composer MCP sessions in a fresh scratch directory.**
   Keep earlier `*.events.jsonl` files with the release that recorded them.
+  The integrity check refuses an earlier file that has a successful
+  `set_pipeline` call, because its record has no ordered arguments.
   The [sidecar verifier](docs/guides/composer-mcp-lifecycle.md#tool-call-records)
   requires the result form on each record. It refuses an earlier or mixed
   history. The Web Sessions database is separate from these files.
@@ -853,6 +855,8 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
 
 ### Fixed
 
+- The Composer MCP server's record of a `set_pipeline` call keeps the order of the sources and of the branches of a merge,
+  as the Web record does. Before, two calls that differ only in that order had the same record.
 - A relative `--settings` path reads the file under the directory where you start the command. If a file of the same
   relative path lay beside the installed command or in a folder above it, that file's values were used without a message.
 - A run started from the Web keeps the order in which its pipeline declares sources and branches, also after another

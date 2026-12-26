@@ -937,3 +937,12 @@ reasons:
     count: 1
     reason: >-
       Overrides PluginContext.record_validation_error, which takes any rejected value. The sample reads no field of it.
+  - file: src/elspeth/web/composer/audit.py
+    context: canonical_arguments
+    position: param:arguments
+    form: Mapping[str, Any]
+    boundary: false
+    count: 1
+    reason: >-
+      The arguments of any tool call as the model or the MCP client sent them. They are recorded before the tool parses
+      them, so no parsed form exists: projected for set_pipeline, serialised and hashed.
