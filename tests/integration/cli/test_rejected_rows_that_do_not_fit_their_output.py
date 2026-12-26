@@ -3,7 +3,8 @@
 ``bad`` takes the rejected rows and declares ``id: int``. The one with a text
 as ``id`` and the one without ``id`` go the way that ``on_write_failure`` of
 ``bad`` names: to ``fallback``, or they are discarded. The third fits and is
-written. An accepted row that does not fit still ends the run.
+written. An accepted row that does not fit goes the same way
+(``test_a_row_that_does_not_fit_its_output.py``).
 """
 
 from __future__ import annotations
@@ -306,25 +307,6 @@ def test_an_output_that_must_keep_every_row_ends_the_run_and_drops_none(tmp_path
     assert _status(root) == "failed", result.output
     assert "require_all_rows=true" in result.output
     assert "sink_discarded" not in _errors_by_end(root)
-
-
-@pytest.mark.parametrize("fallback", [True, False], ids=["fallback", "discard"])
-def test_an_accepted_row_that_does_not_fit_still_ends_the_run(tmp_path: Path, fallback: bool) -> None:
-    """Its source promised these types, or the settings are wrong: no fault of one row."""
-    root = tmp_path / "run"
-    settings = _settings(root, "csv", fallback={"mode": "observed"} if fallback else None)
-    # The first row decides the types that an observed source accepts.
-    (root / "in.jsonl").write_text(json.dumps(_WRONG_TYPE) + "\n", encoding="utf-8")
-    config = yaml.safe_load(settings.read_text(encoding="utf-8"))
-    config["sources"]["rows"]["on_success"] = "bad"
-    config["sources"]["rows"]["options"] |= {"schema": {"mode": "observed"}, "on_validation_failure": "out"}
-    settings.write_text(yaml.safe_dump(config, sort_keys=False), encoding="utf-8")
-
-    result = runner.invoke(app, ["run", "--settings", str(settings), "--execute"])
-
-    assert _status(root) == "failed", result.output
-    assert "upstream transform/source schema bug" in result.output
-    assert _fallback_rows(root) == []
 
 
 def test_a_field_in_header_spelling_is_a_wrong_setting_and_no_misfit(tmp_path: Path) -> None:

@@ -1137,11 +1137,16 @@ EXPECTED_EVIDENCE_REGISTRY_SHA256 = "ce864e47072455449fc0498e7f0d5e39bf7f0fe25dd
 # reopen-resume full history (94c5f274... -> 966d2c1e..., measured by the
 # production harness). Nothing else in the registry changes. Previous registry
 # pin 081ac647...
+# The header of the JSON sink says what happens to a row of a wrong type: its
+# digest moves in its node records and in the reopen-resume full history
+# (966d2c1e... -> 7d9f0d6c..., measured by the production harness; with the
+# former sink source the former digest holds). Nothing else in the registry
+# changes. Previous registry pin a46248f2...
 # Every gate names its on_error: 27 cases gain "on_error":"discard" in the
 # recorded gate settings. The gate node keys, the settings digest of the run and
 # the projection digests derived from them move; with those mapped back, every
-# case equals its previous run. Previous registry pin a46248f2...
-EXPECTED_CASE_REGISTRY_SHA256 = "87479ad89f685d108aade76b5ceb4f22994b550a27accb3b79bfaaf062d8819b"
+# case equals its previous run. Previous registry pin 696da74e...
+EXPECTED_CASE_REGISTRY_SHA256 = "083880a09c09adddc7dc16eac2aabb0058406e58b592ae66509c175132d86f04"
 B2_COALESCE_POSITIVE_CASE_IDS = (
     "require-all-union",
     "require-all-nested",

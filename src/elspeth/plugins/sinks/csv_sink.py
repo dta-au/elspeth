@@ -2,8 +2,8 @@
 
 Writes rows to CSV files with content hashing for audit integrity.
 
-IMPORTANT: Sinks use allow_coercion=False to enforce that transforms
-output correct types. Wrong types = upstream bug = crash.
+Sinks use allow_coercion=False: a row with a wrong type is refused, never
+converted, and goes the output's on_write_failure way.
 """
 
 from __future__ import annotations
@@ -304,7 +304,7 @@ class CSVSink(BaseSink, SinkEffectAuditContextCapability, ReplanningSinkEffectCa
     name = "csv"
     determinism = Determinism.IO_WRITE
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:bbed5c7676f21224"
+    source_file_hash: str | None = "sha256:56288e3f1d9a3cb7"
     config_model = CSVSinkConfig
     effect_protocol_version = SINK_EFFECT_PROTOCOL_VERSION
     effect_call_type = CallType.FILESYSTEM
@@ -539,12 +539,12 @@ class CSVSink(BaseSink, SinkEffectAuditContextCapability, ReplanningSinkEffectCa
         # DictWriter's default extrasaction='raise' enforces the lock - any row
         # with fields not in the established fieldnames will error.
 
-        # CRITICAL: allow_coercion=False - wrong types are bugs, not data to fix
+        # allow_coercion=False: a row with a wrong type is refused, never converted
         # Sinks receive PIPELINE DATA (already validated by source)
         self._schema_class: type[PluginSchema] = create_schema_from_config(
             self._schema_config,
             "CSVRowSchema",
-            allow_coercion=False,  # Sinks reject wrong types (upstream bug)
+            allow_coercion=False,
         )
 
         # Set input_schema for protocol compliance

@@ -160,7 +160,7 @@ SELECT calls 3 0
 SELECT checkpoints 2 0
 SELECT collector_group_failures 1 0
 SELECT group_losses 2 0
-SELECT node_states 9 6
+SELECT node_states 10 6
 SELECT nodes 7 1
 SELECT operations 15 0
 SELECT payload_associations 9 0
@@ -189,7 +189,7 @@ SELECT sink_effect_members 18 0
 SELECT sink_effect_streams 11 0
 SELECT sink_effects 57 0
 SELECT token_lineage_frames 2 0
-SELECT token_outcomes 6 0
+SELECT token_outcomes 5 0
 SELECT token_parents 1 0
 SELECT token_work_items 5 8
 SELECT tokens 5 1
@@ -277,7 +277,7 @@ SELECT coalesce_effects 0 3
 SELECT collector_group_failures 1 0
 SELECT group_losses 2 0
 SELECT group_records 0 2
-SELECT node_states 9 13
+SELECT node_states 10 13
 SELECT nodes 7 6
 SELECT operations 15 0
 SELECT payload_associations 9 6
@@ -306,7 +306,7 @@ SELECT sink_effect_members 18 0
 SELECT sink_effect_streams 11 0
 SELECT sink_effects 57 0
 SELECT token_lineage_frames 7 14
-SELECT token_outcomes 6 2
+SELECT token_outcomes 5 2
 SELECT token_parents 4 0
 SELECT token_work_items 8 33
 SELECT tokens 7 11
@@ -384,7 +384,7 @@ UPDATE token_work_items 1 11
                 "SELECT checkpoints": (2, 0),
                 "SELECT collector_group_failures": (1, 0),
                 "SELECT group_losses": (2, 0),
-                "SELECT node_states": (10, 6),
+                "SELECT node_states": (11, 6),
                 "SELECT nodes": (7, 1),
                 "SELECT operations": (15, 0),
                 "SELECT payload_associations": (9, 0),
@@ -414,7 +414,7 @@ UPDATE token_work_items 1 11
                 "SELECT sink_effect_streams": (11, 0),
                 "SELECT sink_effects": (57, 0),
                 "SELECT token_lineage_frames": (2, 0),
-                "SELECT token_outcomes": (6, 0),
+                "SELECT token_outcomes": (5, 0),
                 "SELECT token_parents": (1, 0),
                 "SELECT token_work_items": (5, 8),
                 "SELECT tokens": (6, 1),
@@ -498,7 +498,7 @@ UPDATE token_work_items 1 11
                 "SELECT collector_group_failures": (1, 0),
                 "SELECT group_losses": (2, 0),
                 "SELECT group_records": (0, 2),
-                "SELECT node_states": (10, 14),
+                "SELECT node_states": (11, 14),
                 "SELECT nodes": (7, 6),
                 "SELECT operations": (15, 0),
                 "SELECT payload_associations": (9, 6),
@@ -528,7 +528,7 @@ UPDATE token_work_items 1 11
                 "SELECT sink_effect_streams": (11, 0),
                 "SELECT sink_effects": (57, 0),
                 "SELECT token_lineage_frames": (7, 14),
-                "SELECT token_outcomes": (6, 2),
+                "SELECT token_outcomes": (5, 2),
                 "SELECT token_parents": (4, 0),
                 "SELECT token_work_items": (8, 33),
                 "SELECT tokens": (8, 14),

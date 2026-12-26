@@ -92,6 +92,11 @@ def create_console_formatters(prefix: str = "Run") -> dict[type, Callable[..., N
         fallback_summary = f" | ⤷{event.sent_to_fallback:,} sent to a fallback output" if event.sent_to_fallback else ""
         # A row that its source discarded was never processed.
         discarded_summary = f" | {event.discarded_by_source:,} discarded by the source" if event.discarded_by_source else ""
+        if event.status is RunCompletionStatus.COMPLETED and event.total_rows == 0:
+            # The audit record calls this run empty: say so, and why.
+            symbol, cause = ("⚠", "no row was taken") if event.discarded_by_source else ("✓", "the source gave none")
+            typer.echo(f"\n{symbol} {prefix} EMPTY: 0 rows processed, {cause}{discarded_summary} | {event.duration_seconds:.2f}s total")
+            return
         results = event.succeeded + event.failed + event.sent_to_fallback
         unit_summary = ""
         if event.rows_split_or_combined and results != event.total_rows:

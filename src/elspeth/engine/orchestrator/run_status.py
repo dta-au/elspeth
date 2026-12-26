@@ -216,13 +216,14 @@ def derive_terminal_status_from_audit(
     # Collector failures are group verdicts, not token outcomes. The durable
     # marker also covers a failed group with no arrived members.
     counters.collector_groups_failed = factory.run_status_projection.count_failed_collector_groups(run_id)
-    # The stored outcome of a row that its output refused does not say that its
-    # source had rejected it. The live count keeps such a row as failed and
-    # quarantined (``reconcile_sink_write_diversions``), and so does this one.
-    # The outcome of a discarded row is a failure, which the loop below counts.
-    refused = factory.run_status_projection.count_refused_rejected_rows(run_id)
+    # The stored outcome of a row that its output refused does not say that it
+    # had failed before, at its source or at a step. The live count keeps such a
+    # row as failed, and as quarantined if its source had rejected it
+    # (``reconcile_sink_write_diversions``), and so does this one. The outcome
+    # of a discarded row is a failure, which the loop below counts.
+    refused = factory.run_status_projection.count_refused_failed_rows(run_id)
     counters.rows_failed += refused.on_fallback
-    counters.rows_quarantined += refused.on_fallback + refused.discarded
+    counters.rows_quarantined += refused.rejected_by_source
     for outcome_record in outcomes:
         if not outcome_record.completed:
             if outcome_record.path is TerminalPath.ABANDONED:
@@ -272,7 +273,7 @@ def derive_terminal_status_from_audit(
         apply_counter_increments(counters, effect)
         if effect.counts_routed_destination:
             counters.routed_destinations[_require_routed_sink_name(outcome_record, pair)] += 1
-    # Counted as failed and quarantined above, so not a second time here.
+    # Counted as failed above, so not a second time here.
     counters.rows_sent_to_fallback -= refused.on_fallback
     terminal_status = derive_terminal_run_status(
         rows_processed=counters.rows_processed,

@@ -55,9 +55,9 @@ if node_id is None:
 
 - Types are trustworthy (source validated and/or coerced them)
 - Values might still cause operation failures (division by zero, invalid date formats, etc.)
-- Transforms/sinks **expect conformance** - if types are wrong, that's an upstream plugin bug
-- **No coercion** at transform/sink level - if a transform receives `"42"` when it expected `int`, that's a bug in the source or upstream transform
-- Types are only as trustworthy as the schema that checked them. A field a fixed schema declares was type-checked at the source; a field an `observed` schema, or a schema that leaves the field untyped, carries was not, so its type is row data. Either way the row is **rejected, not coerced and not raised on**: a transform returns `TransformResult.error(...)` and the row leaves through its `on_error`; at a batch node (aggregation or collector) one such row fails the WHOLE batch. The reason names the field, the expected and found type and the row index, never the value. A raised `TypeError` does not reject a row: nothing in the engine converts it, so it aborts the run
+- Transforms/sinks **expect conformance** and check it: a value of the wrong type costs its row, whoever promised the type (see the last point)
+- **No coercion** at transform/sink level - if a transform receives `"42"` when it expected `int`, the row is rejected and the value is not converted. If a plugin upstream promised an `int`, fix that plugin
+- Types are only as trustworthy as the schema that checked them. A field a fixed schema declares was type-checked at the source; a field an `observed` schema, or a schema that leaves the field untyped, carries was not, so its type is row data. Either way the row is **rejected, not coerced and not raised on**: a transform returns `TransformResult.error(...)` and the row leaves through its `on_error`; at a batch node (aggregation or collector) one such row fails the WHOLE batch; at a sink the row goes the sink's `on_write_failure` way. The reason names the field, the expected and found type and the row index, never the value. A raised `TypeError` does not reject a row: nothing in the engine converts it, so it aborts the run
 
 **Why plugins don't coerce:**
 
@@ -248,7 +248,7 @@ The recorded call remains intact.
 | **Source** | ✅ Yes | Normalizes external data at ingestion boundary |
 | **Transform (on row data)** | ❌ No | Receives validated data; wrong types = upstream bug. Rejected by a RETURNED `TransformResult.error(...)`; the row routes via `on_error`. Never raised |
 | **Transform (on external call response)** | ✅ Yes | External response is Tier 3 - validate/coerce immediately |
-| **Sink** | ❌ No | Receives validated data; wrong types = upstream bug |
+| **Sink** | ❌ No | A row that does not fit the sink's schema is refused, not converted; it goes the sink's `on_write_failure` way and the run goes on |
 | **Gate** | ❌ No | Every gate requires `on_error` (sink name or `discard`). If the condition fails or returns no matching route, only that row goes there. |
 | **Aggregation** | ❌ No | Receives validated data. A wrongly-typed row is rejected by a RETURNED error, which fails the WHOLE batch: every buffered row routes via the aggregation's `on_error` (a sink, or `discard`). Never raised |
 

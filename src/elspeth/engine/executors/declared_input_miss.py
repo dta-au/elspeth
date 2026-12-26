@@ -1,4 +1,4 @@
-"""One classifier for a declared-input miss, shared by the transform and batch input seams.
+"""One classifier for a declared-input miss, shared by the transform, batch and sink input seams.
 
 ADR-013 Amendment 2026-09-27 (elspeth-5887fb7928 R2). A node's input
 declaration names fields every arriving row must carry. The build settles
@@ -20,17 +20,19 @@ cases:
 - ``absent``: every missing field is unproven and absent from the payload.
   The declaration was derived from options the build could not settle against
   the upstream, so the miss is a fact about this row. Routed via ``on_error``
-  (``DeclaredInputFieldAbsentViolation``, reason ``missing_field``).
+  (``DeclaredInputFieldAbsentViolation``, reason ``missing_field``), or at a
+  sink via ``on_write_failure``.
 
 The test is over the WHOLE missing set: a row with any proven or divergent
 field among its misses is Tier 1 on the full set, never split into a routed
 and an aborting part.
 
-The two seams feed it the same inputs — the missing set against the row's
-effective fields (contract names ∩ payload keys,
+The transform and batch seams feed it the same inputs — the missing set against
+the row's effective fields (contract names ∩ payload keys,
 ``contracts.declaration_contracts.derive_effective_input_fields``), the node's
 proof entry and the payload's own keys — so a miss has one disposition
-whichever seam sees it.
+whichever seam sees it. A sink writes the payload, so its missing set is taken
+against the payload alone (ADR-017) and is never ``divergent``.
 """
 
 from __future__ import annotations
@@ -94,7 +96,7 @@ def declared_input_proof_entry(
     if node_id not in proof:
         raise OrchestrationInvariantError(
             f"{component} (node {node_id!r}) declares input fields {sorted(declared)} but the build's declared-input "
-            "proof has no entry for it; the proof is published for every transform, aggregation and collector node "
+            "proof has no entry for it; the proof is published for every transform, aggregation, collector and sink node "
             "of the executed graph."
         )
     proven = proof[node_id]

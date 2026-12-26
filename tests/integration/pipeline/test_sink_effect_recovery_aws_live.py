@@ -919,6 +919,7 @@ def test_ts14_scheduler_callback_loss_repairs_without_republishing_s3_effect(
                 sink_id_map={SinkName(_SINK_NAME): NodeID(sink_id)},
                 edge_map={},
                 sink_step=1,
+                declared_input_proof={},
                 scheduler_terminalizer=lost_terminalizer,
                 worker_id=leader.worker_id,
             )

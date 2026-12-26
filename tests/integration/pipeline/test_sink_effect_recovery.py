@@ -5,11 +5,12 @@ from __future__ import annotations
 import cProfile
 import json
 import pstats
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import replace
 from datetime import UTC, datetime
 from hashlib import sha256
 from pathlib import Path
+from types import MappingProxyType
 
 import pytest
 from sqlalchemy import select, update
@@ -70,6 +71,7 @@ from tests.fixtures.sink_effects import (
     PartitioningObservableSink,
     ReaffirmingObservableSink,
     reach_the_check_at_the_write,
+    required_fields_promised_to,
 )
 from tests.fixtures.stores import MockPayloadStore
 
@@ -259,6 +261,7 @@ def test_ts14_resume_terminalizes_callback_loss_without_republishing_sink_effect
                 sink_id_map={SinkName("output"): NodeID(sink_id)},
                 edge_map={},
                 sink_step=1,
+                declared_input_proof={},
                 scheduler_terminalizer=lost_terminalizer,
                 worker_id=leader.worker_id,
                 coordination_token=leader,
@@ -1279,6 +1282,7 @@ def _executor_for(
     run_id: str,
     *,
     fault_hook: Callable[[SinkEffectExecutionSeam], None] | None = None,
+    declared_input_proof: Mapping[NodeID, frozenset[str]] = MappingProxyType({}),
 ) -> SinkExecutor:
     return SinkExecutor(
         factory.execution,
@@ -1289,6 +1293,7 @@ def _executor_for(
         worker_id="worker-a",
         sink_effect_fault_hook=fault_hook,
         coordination_token=leader_coordination_token(factory, run_id),
+        declared_input_proof=declared_input_proof,
     )
 
 
@@ -2244,7 +2249,7 @@ def test_primary_validation_rejection_terminalizes_states_and_outcomes(tmp_path:
         sink.node_id = sink_id
 
         with pytest.raises(SinkTransactionalInvariantError, match="must_exist"):
-            _executor_for(factory, run_id).write(
+            _executor_for(factory, run_id, declared_input_proof=required_fields_promised_to(sink)).write(
                 sink,  # type: ignore[arg-type]
                 tokens,
                 ctx,
