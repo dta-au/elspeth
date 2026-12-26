@@ -2,7 +2,7 @@
 
 Verifies the byte-prefix heuristics for data-oriented formats:
 - JSON (object and array)
-- JSONL (multiple { lines)
+- JSONL (one object per line)
 - CSV (comma and tab delimited)
 - Plain text (valid UTF-8, no markers)
 - Binary (null bytes or invalid UTF-8)
@@ -10,6 +10,8 @@ Verifies the byte-prefix heuristics for data-oriented formats:
 """
 
 from __future__ import annotations
+
+import pytest
 
 from elspeth.web.blobs.sniff import detect_mime_type
 
@@ -31,7 +33,7 @@ class TestJsonDetection:
 
 
 class TestJsonlDetection:
-    """JSONL: multiple lines starting with {."""
+    """JSONL: one object per line."""
 
     def test_jsonl_two_lines(self) -> None:
         content = b'{"a": 1}\n{"b": 2}\n'
@@ -44,6 +46,34 @@ class TestJsonlDetection:
     def test_single_json_object_not_jsonl(self) -> None:
         """One { line is JSON, not JSONL."""
         assert detect_mime_type(b'{"only": "one"}') == "application/json"
+
+    @pytest.mark.parametrize("codec", ["utf-8", "utf-8-sig", "utf-16"])
+    @pytest.mark.parametrize(
+        ("text", "mime_type"),
+        [
+            pytest.param('{"rows":[\n{"id":1},\n{"id":2}\n]}', "application/json", id="wrapped-one-record-per-line"),
+            pytest.param('{"rows":[\n{"id":1}\n]}', "application/json", id="wrapped-one-record"),
+            pytest.param('{"id":1}\r{"id":2}\r', "application/x-jsonlines", id="lines-ended-by-carriage-return"),
+            pytest.param('{"id":0},\n{"id":1}\n{"id":2}', "application/x-jsonlines", id="lines-first-with-a-comma"),
+            pytest.param('{"id":0\n{"id":1}\n\n{"id":2}', "application/x-jsonlines", id="lines-first-damaged"),
+            pytest.param('{"id":' + "9" * 4_400 + '}\n{"id":1}', "application/x-jsonlines", id="lines-first-number-refused"),
+            pytest.param('{"id":' + "[" * 100_000 + '\n{"id":1}', "application/json", id="first-line-nested-without-end"),
+        ],
+    )
+    def test_json_lines_are_told_from_a_wrapped_document(self, text: str, mime_type: str, codec: str) -> None:
+        assert detect_mime_type(text.encode(codec)) == mime_type
+
+    @pytest.mark.parametrize("codec", ["utf-8", "utf-8-sig", "utf-16"])
+    @pytest.mark.parametrize(
+        ("template", "mime_type"),
+        [
+            ('{"text":"%s"}\n{"id":2}', "application/x-jsonlines"),
+            ('{"rows":[{"text":"%s"},\n{"id":2}]}', "application/json"),
+            ('{"text":"%s"}', "application/json"),
+        ],
+    )
+    def test_a_first_line_longer_than_the_sample_is_read_to_its_end(self, template: str, mime_type: str, codec: str) -> None:
+        assert detect_mime_type((template % ("x" * 9_000)).encode(codec)) == mime_type
 
 
 class TestCsvDetection:

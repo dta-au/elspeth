@@ -27,6 +27,12 @@ from __future__ import annotations
 
 import csv
 import io
+import json
+import re
+from collections.abc import Callable
+from functools import partial
+from itertools import islice
+from typing import Final, Literal
 
 # Minimum field (column) count to classify content as CSV. At 2 fields
 # (1 delimiter per line), natural-language prose with a single comma
@@ -52,13 +58,63 @@ _BOM_CODECS: tuple[tuple[bytes, str], ...] = (
     (b"\xff\xfe", "utf-16-le"),
 )
 
+JsonLayout = Literal["document", "lines"]
+
+# Shape only: a number or constant that the source refuses costs its own row there.
+_JSON_SHAPE: Final = json.JSONDecoder(strict=False, parse_int=str, parse_float=str)
+_LINE_END: Final = re.compile(r"\r\n|\r|\n")
+_JSON_LINES_COMPARED: Final = 100
+
+
+def _object_at_start(line: str) -> tuple[int, str | None]:
+    """The length of the JSON object that ``line`` begins with, or why it begins with none."""
+    if not line.startswith("{"):
+        return 0, "no object"
+    try:
+        _, length = _JSON_SHAPE.raw_decode(line)
+    except (ValueError, RecursionError) as exc:
+        return 0, str(exc)
+    return length, None
+
+
+def json_layout(text: str, *, truncated: bool) -> JsonLayout | None:
+    """Tell one JSON document from one JSON object per line; ``None`` when a cut text does not show it.
+
+    ``lines`` is certain: no JSON document goes on after its first object, or
+    has two objects under each other without a comma. A line that starts with a
+    brace proves nothing, because the records of a wrapped document can stand
+    one to a line too. Read as lines, it loses each record with a comma after it.
+    """
+    text = text.lstrip()
+    line_end = _LINE_END.search(text)
+    first, rest = (text, "") if line_end is None else (text[: line_end.start()], text[line_end.end() :])
+    if not first.startswith("{"):
+        return "document"
+    if not rest or rest.isspace():
+        return None if truncated else "document"
+    if _object_at_start(first)[1] is None:
+        return "lines"
+    # The first line may be a damaged record, which costs only itself.
+    follows_an_object = False
+    lines = (line.strip() for line in io.StringIO(rest, newline=None))
+    for line in islice(filter(None, lines), _JSON_LINES_COMPARED):
+        is_an_object = _object_at_start(line) == (len(line), None)
+        if is_an_object and follows_an_object:
+            return "lines"
+        follows_an_object = is_an_object
+    return "document"
+
+
+def _whole_text(content: bytes, start: int, codec: str) -> str:
+    return content[start:].decode(codec, errors="replace")
+
 
 def detect_mime_type(content: bytes) -> str | None:
     """Detect MIME type from content bytes. Returns None if uncertain.
 
     Only detects data-oriented formats relevant to ELSPETH:
     - JSON (starts with ``[`` or ``{`` after whitespace)
-    - JSONL (multiple lines starting with ``{``)
+    - JSONL (one JSON object per line, see :func:`json_layout`)
     - CSV (2+ lines with consistent field counts >= 3, RFC 4180-aware)
     - Plain text (valid UTF-8 / UTF-16 / UTF-32 with no binary bytes)
 
@@ -78,6 +134,7 @@ def detect_mime_type(content: bytes) -> str | None:
         return None
 
     sample = content[:_SAMPLE_BYTES]
+    truncated = len(content) > len(sample)
 
     # Multi-byte BOM dispatch — recognised codecs supply their own
     # textual semantics.  A BOM whose following bytes do not decode is
@@ -91,7 +148,7 @@ def detect_mime_type(content: bytes) -> str | None:
                 text = sample[len(bom) :].decode(codec, errors="strict")
             except UnicodeDecodeError:
                 return "application/octet-stream"
-            return _detect_from_text(text)
+            return _detect_from_text(text, truncated=truncated, whole=partial(_whole_text, content, len(bom), codec))
 
     # UTF-8 BOM: strip and fall through to the standard UTF-8 path.
     if sample.startswith(b"\xef\xbb\xbf"):
@@ -109,14 +166,15 @@ def detect_mime_type(content: bytes) -> str | None:
     except UnicodeDecodeError:
         return "application/octet-stream"
 
-    return _detect_from_text(text)
+    return _detect_from_text(text, truncated=truncated, whole=partial(_whole_text, content, 0, "utf-8-sig"))
 
 
-def _detect_from_text(text: str) -> str | None:
+def _detect_from_text(text: str, *, truncated: bool, whole: Callable[[], str]) -> str | None:
     """Apply data-format heuristics to already-decoded text.
 
     Shared between the UTF-8 and BOM'd-encoding paths so both see
-    identical CSV/JSON/JSONL/plain-text classification logic.
+    identical CSV/JSON/JSONL/plain-text classification logic. ``whole`` gives
+    the text of the whole upload, for JSON whose first line fills the sample.
     """
     stripped = text.lstrip()
     if not stripped:
@@ -126,12 +184,8 @@ def _detect_from_text(text: str) -> str | None:
     if stripped[0] == "[":
         return "application/json"
     if stripped[0] == "{":
-        # Could be JSON object or JSONL — check if multiple lines start with {
-        lines = stripped.split("\n", 3)
-        json_lines = sum(1 for line in lines if line.strip().startswith("{"))
-        if json_lines > 1:
-            return "application/x-jsonlines"
-        return "application/json"
+        layout = json_layout(stripped, truncated=truncated) or json_layout(whole(), truncated=False)
+        return "application/x-jsonlines" if layout == "lines" else "application/json"
 
     # CSV heuristic: require 2+ non-empty lines with consistent field
     # counts and at least 3 fields per row.  Uses csv.reader so that

@@ -88,8 +88,12 @@ async def validate_and_run(
     nodes: tuple[NodeSpec, ...] = (),
     output_names: tuple[str, ...] = ("rows",),
     on_validation_failure: str = "discard",
+    upload: bool = False,
 ) -> SourceRunOutcome:
-    """Bind ``content`` to a source that feeds the connection ``rows``, and follow the pipeline to the end of its run."""
+    """Bind ``content`` to a source that feeds the connection ``rows``, and follow the pipeline to the end of its run.
+
+    With ``upload`` the file goes through the upload route, which must store it as ``mime_type``.
+    """
     app = create_app(settings=_settings(tmp_path))
     app.state.auth_provider.create_user("check-user", "check-pass-123", display_name="Check User")
     wire_test_pipeline_user_authority(app, identity_id="check-user", engine=app.state.session_engine)
@@ -103,16 +107,26 @@ async def validate_and_run(
         created = await client.post("/api/sessions", headers=headers, json={"title": "Source check against its run"})
         assert created.status_code == 201, created.text
         session_id = UUID(created.json()["id"])
-        async with acquire_operation_context(app.state.session_service, session_id, SessionOperationKind.CREATE) as create_context:
-            blob = await app.state.blob_service.create_blob(
-                session_id,
-                filename,
-                content,
-                mime_type,
-                created_by="user",
-                session_operation_context=create_context,
-                origin=UserRequest(),
+        blob_service = app.state.blob_service
+        if upload:
+            uploaded = await client.post(
+                f"/api/sessions/{session_id}/blobs", headers=headers, files={"file": (filename, content, "application/json")}
             )
+            assert uploaded.status_code == 201, uploaded.text
+            async with acquire_operation_context(app.state.session_service, session_id, SessionOperationKind.BLOB_READ) as read_context:
+                blob = await blob_service.get_blob(UUID(uploaded.json()["id"]), session_operation_context=read_context)
+            assert blob.mime_type == mime_type
+        else:
+            async with acquire_operation_context(app.state.session_service, session_id, SessionOperationKind.CREATE) as create_context:
+                blob = await blob_service.create_blob(
+                    session_id,
+                    filename,
+                    content,
+                    mime_type,
+                    created_by="user",
+                    session_operation_context=create_context,
+                    origin=UserRequest(),
+                )
         output_dir = tmp_path / "outputs" / str(session_id)
         state = CompositionState(
             sources={
