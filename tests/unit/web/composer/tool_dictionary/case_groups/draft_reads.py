@@ -1,6 +1,6 @@
 """Reads of the current draft."""
 
-from tests.unit.web.composer.tool_dictionary.case_groups.base import COMMON, WEB, CaseGroup
+from tests.unit.web.composer.tool_dictionary.case_groups.base import COMMON, PLANNER, SENIOR, WEB, CaseGroup
 
 GROUP = CaseGroup(
     tools=(
@@ -17,6 +17,7 @@ GROUP = CaseGroup(
     variants={
         ("inspect_prompt_targets", "multipart"): COMMON,
         ("inspect_prompt_targets", "missing"): COMMON,
+        ("inspect_prompt_targets", "excluded"): (*PLANNER, *SENIOR),
         ("inspect_prompt_targets", "extra"): COMMON,
         ("inspect_prompt_targets", "root-repair"): WEB,
         ("inspect_prompt_targets", "empty"): ("discovery",),

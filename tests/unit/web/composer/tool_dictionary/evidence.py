@@ -44,6 +44,8 @@ class Step:
     after: Mapping[str, Any]
     resources: Mapping[str, Any]
     evidence: Mapping[str, Any]
+    # The request left the arguments out. Then ``received`` is None, as it is for a request that sent null.
+    left_out: bool = False
 
     @property
     def unread(self) -> bool:
@@ -150,7 +152,7 @@ def _step(row: Mapping[str, Any]) -> Step:
     admitted = row["admitted_arguments_json"]
     return Step(
         row["call_id"],
-        json.loads(row["received_arguments_json"]),
+        None if row["received_arguments_json"] is None else json.loads(row["received_arguments_json"]),
         None if admitted is None else json.loads(admitted),
         row["actual"],
         row["wire"],
@@ -158,6 +160,7 @@ def _step(row: Mapping[str, Any]) -> Step:
         row["state"]["after"],
         row["resources"],
         row["evidence"],
+        row["received_arguments_json"] is None,
     )
 
 

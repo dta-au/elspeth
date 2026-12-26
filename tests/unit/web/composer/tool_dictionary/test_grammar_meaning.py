@@ -198,7 +198,7 @@ def test_same_taught_predicate_routes_stores_and_checks_generated_output(grammar
         edge_map={(gate, label): f"edge_{label}" for label in routes},
         route_resolution_map={(gate, label): RouteDestination.processing_node(NodeID(dest)) for label, dest in routes.items()},
     )
-    config = GateSettings(name="g", input="rows", condition=_CATEGORY, routes=routes)
+    config = GateSettings(name="g", input="rows", condition=_CATEGORY, routes=routes, on_error="discard")
     outcome = executor.execute_config_gate(config, "cg_1", _make_token(row, make_contract(row)), make_context(), attempt_offset=0)
     assert outcome.next_node_id == NodeID("accepted" if allowed else "rejected")
 

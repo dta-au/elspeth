@@ -4,23 +4,23 @@ cases:
   - id: read
     recipe: observe_case
     runs:
-      - variants: [direct.default, direct.schema-raising, direct.schema-returning, direct.audited, discovery, web.none, planner.none, mcp]
+      - variants: [direct.default, direct.schema-raising, direct.schema-returning, direct.audited, discovery, web.none, planner.none, senior.none, mcp]
         calls:
           - {sends: '{}', outcome: admitted}
-      - variants: [web.openai_strict, planner.openai_strict]
+      - variants: [web.openai_strict, planner.openai_strict, senior.openai_strict]
         calls:
           - {sends: '{"_elspeth_no_arguments":true}', outcome: admitted}
   - id: extra
     recipe: observe_case
     runs:
-      - variants: [direct.default, direct.schema-raising, direct.schema-returning, direct.audited, web.none, planner.none, mcp]
+      - variants: [direct.default, direct.schema-raising, direct.schema-returning, direct.audited, web.none, planner.none, senior.none, mcp]
         calls:
           - {sends: '{"extra":true}', outcome: refused, code: 'schema_validation'}
       - variants: [discovery]
         calls:
           - {sends: '{"extra":true}', outcome: refused, code: 'schema_validation'}
           - {sends: '{}', outcome: admitted}
-      - variants: [web.openai_strict, planner.openai_strict]
+      - variants: [web.openai_strict, planner.openai_strict, senior.openai_strict]
         calls:
           - {sends: '{"extra":true}', outcome: refused, code: 'invalid_wire_envelope'}
   - id: array
@@ -36,7 +36,7 @@ cases:
       - variants: [web.none, web.openai_strict]
         calls:
           - {sends: '[]', outcome: refused, code: 'wire_not_object'}
-      - variants: [planner.none, planner.openai_strict]
+      - variants: [planner.none, planner.openai_strict, senior.none, senior.openai_strict]
         calls:
           - {sends: '[]', outcome: refused, code: 'malformed_response'}
       - variants: [mcp]
@@ -45,13 +45,13 @@ cases:
   - id: unmarked
     recipe: observe_case
     runs:
-      - variants: [web.openai_strict, planner.openai_strict]
+      - variants: [web.openai_strict, planner.openai_strict, senior.openai_strict]
         calls:
           - {sends: '{}', outcome: refused, code: 'invalid_wire_envelope'}
   - id: text-marker
     recipe: observe_case
     runs:
-      - variants: [web.openai_strict, planner.openai_strict]
+      - variants: [web.openai_strict, planner.openai_strict, senior.openai_strict]
         calls:
           - {sends: '{"_elspeth_no_arguments":"yes"}', outcome: refused, code: 'invalid_wire_envelope'}
   - id: false-marker
@@ -63,41 +63,41 @@ cases:
       - variants: [web.openai_strict]
         calls:
           - {sends: '{"_elspeth_no_arguments":false}', outcome: refused, code: 'invalid_wire_envelope'}
-      - variants: [planner.none]
+      - variants: [planner.none, senior.none]
         calls:
           - {sends: '{"_elspeth_no_arguments":false}', outcome: refused, code: 'schema_validation'}
           - {sends: '{}', outcome: admitted}
-      - variants: [planner.openai_strict]
+      - variants: [planner.openai_strict, senior.openai_strict]
         calls:
           - {sends: '{"_elspeth_no_arguments":false}', outcome: refused, code: 'invalid_wire_envelope'}
           - {sends: '{"_elspeth_no_arguments":true}', outcome: admitted}
   - id: true-marker
     recipe: observe_case
     runs:
-      - variants: [web.none, planner.none]
+      - variants: [web.none, planner.none, senior.none]
         calls:
           - {sends: '{"_elspeth_no_arguments":true}', outcome: refused, code: 'schema_validation'}
   - id: marked-extra
     recipe: observe_case
     runs:
-      - variants: [web.openai_strict, planner.openai_strict]
+      - variants: [web.openai_strict, planner.openai_strict, senior.openai_strict]
         calls:
           - {sends: '{"_elspeth_no_arguments":true,"extra":true}', outcome: refused, code: 'invalid_wire_envelope'}
   - id: repeat
     recipe: observe_case
     runs:
-      - variants: [direct.default, direct.schema-raising, direct.schema-returning, direct.audited, discovery, web.none, planner.none, mcp]
+      - variants: [direct.default, direct.schema-raising, direct.schema-returning, direct.audited, discovery, web.none, planner.none, senior.none, mcp]
         calls:
           - {sends: '{}', outcome: admitted}
           - {sends: '{}', outcome: admitted}
-      - variants: [web.openai_strict, planner.openai_strict]
+      - variants: [web.openai_strict, planner.openai_strict, senior.openai_strict]
         calls:
           - {sends: '{"_elspeth_no_arguments":true}', outcome: admitted}
           - {sends: '{"_elspeth_no_arguments":true}', outcome: admitted}
   - id: root-repair
     recipe: observe_case
     runs:
-      - variants: [web.none, planner.none, mcp]
+      - variants: [web.none, planner.none, senior.none, mcp]
         calls:
           - {sends: '{"extra":true}', outcome: refused, code: 'schema_validation'}
           - {sends: '{}', outcome: admitted}
@@ -105,16 +105,37 @@ cases:
         calls:
           - {sends: '{"extra":true}', outcome: refused, code: 'invalid_wire_envelope'}
           - {sends: '{"_elspeth_no_arguments":true}', outcome: admitted}
-      - variants: [planner.openai_strict]
+      - variants: [planner.openai_strict, senior.openai_strict]
         calls:
           - {sends: '{}', outcome: refused, code: 'invalid_wire_envelope'}
           - {sends: '{"_elspeth_no_arguments":true}', outcome: admitted}
   - id: omitted
     recipe: observe_case
     runs:
-      - variants: [planner.none, planner.openai_strict]
+      - variants: [planner.none, planner.openai_strict, senior.none, senior.openai_strict]
         calls:
           - {sends: '{}', outcome: refused, code: 'tool_not_offered'}
+  - id: explicit
+    recipe: observe_case
+    runs:
+      - variants: [staged.none]
+        calls:
+          - {sends: '{}', outcome: admitted}
+      - variants: [staged.openai_strict]
+        calls:
+          - {sends: '{"_elspeth_no_arguments":true}', outcome: admitted}
+  - id: null-arguments
+    recipe: observe_case
+    runs:
+      - variants: [mcp]
+        calls:
+          - {sends: 'null', outcome: admitted}
+  - id: left-out
+    recipe: observe_case
+    runs:
+      - variants: [mcp]
+        calls:
+          - {leaves_out: arguments, outcome: admitted}
 claims:
   - id: arguments.none
     kind: arguments
@@ -122,9 +143,12 @@ claims:
       kind: implementation
     rule: >-
       The tool takes no arguments. It admits an empty object and refuses a call that names an argument, or
-      whose arguments are not an object. A strict provider sends the one marker that stands for a call without
-      arguments, and nothing beside it. On the plain wire that marker is an argument like any other and is
-      refused. The record says of every call whether it kept the form that was offered.
+      whose arguments are not an object. Over MCP a request that sends null for the arguments, or leaves them
+      out, counts as one with an empty object. A strict provider sends the one marker that stands for a call
+      without arguments, and nothing beside it. On the Web and in the planner the record of a call says
+      whether the call kept the form that was offered. Two calls have no such note: one outside the offer,
+      whose form nobody reads, and in the planner one whose arguments are not an object, of which no record is
+      kept.
     implementation_owners:
       - module: elspeth.web.composer.tools._common
         qualname: EmptyToolArgumentsModel
@@ -138,6 +162,11 @@ claims:
     replaces:
       - namespace: get_expression_grammar
         claim_id: qualification.complete
+    constraints:
+      - layers: [semantic, model, wire.none, wire.openai_strict]
+        at: [/additionalProperties, /type]
+      - layers: [wire.openai_strict]
+        at: [/properties/_elspeth_no_arguments/enum, /properties/_elspeth_no_arguments/type, /required/_elspeth_no_arguments]
     cases:
       - id: read
       - id: extra
@@ -147,6 +176,21 @@ claims:
       - id: false-marker
       - id: true-marker
       - id: marked-extra
+      - id: null-arguments
+      - id: left-out
+  - id: arguments.marker
+    kind: arguments
+    basis:
+      kind: implementation
+    rule: >-
+      On the plain wire of the Web and the planner the marker of the strict wire is an argument like any
+      other, and the tool refuses it.
+    implementation_owner:
+      module: elspeth.web.composer.tools.wire_projection
+      qualname: decode_wire_arguments
+    assertion: marker_is_an_argument
+    cases:
+      - id: true-marker
   - id: arguments.unchanged
     kind: arguments
     basis:
@@ -182,6 +226,10 @@ claims:
             reason: >-
               The planner discards such a reply and answers no call. The shared claim framing.q1b_i holds
               that.
+          - variants: [senior.none, senior.openai_strict]
+            reason: >-
+              Such a reply of the senior model ends planning. The shared claim planner.senior_reply holds
+              that.
           - variants: [mcp]
             reason: >-
               The protocol library answers it. The claim refusal.mcp_frame holds that.
@@ -190,9 +238,10 @@ claims:
     basis:
       kind: implementation
     rule: >-
-      Neither a successful nor a refused call changes the draft, a proposal, a file or a review. The Web and
-      the planner keep the last three in the session store, and their runs count them before and after each
-      call. A plain Python call and the MCP server have no such store.
+      No call changes the draft, a proposal, a file or a review, whether it is answered or refused. The Web
+      and the planner keep the last three in the session store. The session of their runs holds one of each,
+      and each run compares their number and their content before and after each call. A plain Python call and
+      the MCP server have no such store.
     implementation_owner:
       module: elspeth.web.composer.tools.generation
       qualname: _handle_get_expression_grammar
@@ -270,8 +319,13 @@ claims:
     basis:
       kind: implementation
     rule: >-
-      Every audited call whose arguments could be read leaves one record with these arguments, its outcome and
-      the version of the draft. A plain Python call leaves none.
+      Every audited call that reaches the server as a call leaves one record with its arguments, its outcome
+      and the version of the draft. A call that ran keeps the arguments that the tool received. A refused call
+      keeps them as they were sent, an array under _decoded_non_object. Where they broke the strict wire, or
+      came over MCP, a marker stands in their place: with the number of the fields in the planner and over
+      MCP, without it on the Web. Of a call outside the offer the record keeps the marker tool_not_offered
+      alone. No record is written of a call whose arguments are not an object in the planner and over MCP, nor
+      of a plain Python call.
     implementation_owners:
       - module: elspeth.web.composer.audit
         qualname: finish_success
@@ -285,14 +339,22 @@ claims:
     cases:
       - id: read
       - id: extra
+      - id: array
+        silent:
+          - variants: [planner.none, planner.openai_strict, senior.none, senior.openai_strict, mcp]
+            reason: >-
+              No record is written of such a call. The rule says so, and the checker refuses a run that has
+              one.
   - id: evidence.attempt
     kind: evidence
     basis:
       kind: implementation
     rule: >-
-      The planner's record of its attempt names what a call asked for as soon as the wire form of the call
-      could be read, also if the tool then refuses the call. Of a call that could not be read it names
-      nothing. Only an answered call can bring new information.
+      The planner's record of its attempt, and that of the senior model's, names what a call asked for as soon
+      as the wire form of the call could be read, also if the tool then refuses the call. Of a call that could
+      not be read it names nothing. A call brings no new information, because the request carries the
+      reference already. Only the case of the repeated read arranges a request without it, and there the first
+      read brings it.
     implementation_owners:
       - module: elspeth.web.composer.pipeline_planner
         qualname: planner_discovery_information_keys
@@ -353,7 +415,7 @@ claims:
           - variants: [direct.default, direct.schema-raising, direct.schema-returning, direct.audited, discovery, web.none, web.openai_strict, mcp]
             reason: >-
               Only the planner keeps a record of its attempts.
-          - variants: [planner.none]
+          - variants: [planner.none, senior.none]
             reason: >-
               The form of this call is right on the plain wire, so that it could be read.
       - id: false-marker
@@ -361,7 +423,7 @@ claims:
           - variants: [web.none, web.openai_strict]
             reason: >-
               Only the planner keeps a record of its attempts.
-          - variants: [planner.none]
+          - variants: [planner.none, senior.none]
             reason: >-
               The form of this call is right on the plain wire, so that it could be read.
       - id: array
@@ -411,7 +473,8 @@ claims:
     basis:
       kind: implementation
     rule: >-
-      The tool is answered in its turn. It never waits for approval, so that no approval can replay it.
+      The tool is answered in its turn, also while the user approves each change. It never waits for approval,
+      so that no approval can replay it.
     implementation_owner:
       module: elspeth.web.composer.tool_batch
       qualname: run_tool_batch
@@ -419,9 +482,10 @@ claims:
     cases:
       - id: read
         silent:
-          - variants: [direct.default, direct.schema-raising, direct.schema-returning, direct.audited, discovery, planner.none, planner.openai_strict, mcp]
+          - variants: [direct.default, direct.schema-raising, direct.schema-returning, direct.audited, discovery, planner.none, planner.openai_strict, senior.none, senior.openai_strict, mcp]
             reason: >-
               Only a Web turn makes proposals.
+      - id: explicit
   - id: reach.omitted
     kind: reach
     basis:
@@ -476,7 +540,8 @@ claims:
       kind: implementation
     rule: >-
       Over MCP a call whose arguments are not an object never becomes a tool call. The protocol library
-      answers it with its own code -32602. Nothing runs and nothing is recorded.
+      answers it with its own code -32602. Nothing runs and nothing is recorded, and the next call of the
+      session is recorded as ever.
     implementation_owner:
       module: elspeth.composer_mcp.server
       qualname: create_server
@@ -484,6 +549,6 @@ claims:
     cases:
       - id: array
         silent:
-          - variants: [direct.default, direct.schema-raising, direct.schema-returning, direct.audited, discovery, web.none, web.openai_strict, planner.none, planner.openai_strict]
+          - variants: [direct.default, direct.schema-raising, direct.schema-returning, direct.audited, discovery, web.none, web.openai_strict, planner.none, planner.openai_strict, senior.none, senior.openai_strict]
             reason: >-
               The claim speaks of MCP alone.

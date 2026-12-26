@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
@@ -14,7 +15,7 @@ from elspeth.web.composer.tool_dictionary.eligibility import EntryPath
 from elspeth.web.composer.tool_dictionary.owners import ToolId
 from elspeth.web.composer.tool_dictionary.records import FloorAssessment, ProofCell, Scenario
 from tests.unit.web.composer.tool_dictionary import binder, facts
-from tests.unit.web.composer.tool_dictionary.claim_samples import altered, assess_sample, sample_entry, sample_record
+from tests.unit.web.composer.tool_dictionary.claim_samples import altered, assess_sample, rewritten, sample_entry, sample_record
 from tests.unit.web.composer.tool_dictionary.discovery_cases import discovery_observation, run_discovery_case
 from tests.unit.web.composer.tool_dictionary.evidence import Run, decode_runs
 from tests.unit.web.composer.tool_dictionary.metadata_cases import EDITS, NAME, REFUSALS
@@ -138,6 +139,17 @@ def _data(**fields: Any) -> Callable[[dict[str, Any]], None]:
     return lambda step: step["actual"]["members"]["data"].update(fields)
 
 
+def _record_tells_a_difference(step: dict[str, Any]) -> None:
+    body = json.loads(step["evidence"]["settled"]["canonical"])
+    body["validation_delta"]["resolved_errors"] = body["validation"]["errors"][:1]
+    rewritten(step["evidence"], "settled", json.dumps(body))
+
+
+def _record_tells_more(step: dict[str, Any]) -> None:
+    body = json.loads(step["evidence"]["settled"]["canonical"])
+    rewritten(step["evidence"], "settled", json.dumps({**body, "note": "Nobody was told."}))
+
+
 _ALTERATIONS: dict[str, tuple[str, str, Callable[[dict[str, Any]], None]]] = {
     "edit-lost": ("rename", "direct.default", _metadata(name="Orders")),
     "other-field-changed": ("rename", "direct.default", _metadata(description="")),
@@ -149,6 +161,8 @@ _ALTERATIONS: dict[str, tuple[str, str, Callable[[dict[str, Any]], None]]] = {
     "message-missing": ("empty", "direct.default", lambda step: step["actual"]["members"]["data"].pop("message")),
     "hint-sent": ("rename", "direct.default", lambda step: step["actual"]["members"].update(post_call_hints=[{"text": "x"}])),
     "preflight-sent": ("rename", "direct.default", lambda step: step["actual"]["members"].update(runtime_preflight={"is_valid": True})),
+    "record-tells-another-difference": ("rename", "direct.audited", _record_tells_a_difference),
+    "record-tells-more": ("rename", "direct.audited", _record_tells_more),
     "delta-dropped": ("rename", "direct.default", lambda step: step["actual"]["members"].pop("prior_validation")),
     "draft-changed-by-a-refusal": ("blank-name", "direct.default", lambda step: step["after"].update(version=99)),
     "blank-name-without-its-code": ("blank-name", "direct.default", lambda step: step["actual"].update(code="schema_validation")),

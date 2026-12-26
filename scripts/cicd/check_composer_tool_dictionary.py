@@ -1,4 +1,8 @@
-"""Check the Composer tool inventory, its observation files and its public page against an explicit base."""
+"""Check the Composer tool inventory, its observation files and its public page against an explicit base.
+
+This runs no tool and no test. It reads whether each test that a claim names exists. That pytest runs these tests, and that
+the approved files show what the tools do today, is shown by tests, which this check requires by name.
+"""
 
 from __future__ import annotations
 
@@ -13,9 +17,9 @@ import yaml
 
 from elspeth.web.composer.tool_dictionary.owners import ToolId
 from elspeth.web.composer.tool_dictionary.yaml_contracts import (
+    TURN_CLAIMS,
     WITNESS_ROOT,
     Backlog,
-    ClaimSelector,
     EntryDocument,
     ReviewedClaim,
     SharedDocument,
@@ -260,7 +264,7 @@ def compare_shared_base(repo: Path, merge_base: str, current: SharedDocument) ->
     """Hold the shared claims to the base. They speak for every tool, and no backlog names them.
 
     A shared claim keeps its meaning. To correct or retire one, give the new rule its own name and let it name the
-    old claim of the same kind that it replaces. A claim about a whole Web answer may be new, because it can hold no
+    old claim of the same kind that it replaces. A claim about a whole answer may be new, because it can hold no
     difference between paths and only adds a demand. Any other shared claim needs such a predecessor.
     """
     raw = _base_blob(repo, merge_base, SHARED_PATH)
@@ -279,7 +283,7 @@ def compare_shared_base(repo: Path, merge_base: str, current: SharedDocument) ->
     replaced: set[str] = set()
     for name in sorted(after.keys() - before.keys()):
         old = {replacement.old.claim_id for replacement in after[name].replaces}
-        if not old and after[name].applies is ClaimSelector.WEB_TURN:
+        if not old and after[name].applies in TURN_CLAIMS:
             continue
         if not old or not old <= before.keys() - after.keys():
             raise ValueError(f"new shared claim must replace a removed one: {name}")
@@ -307,7 +311,7 @@ def main(argv: list[str] | None = None) -> int:
     from elspeth.web.composer.tool_dictionary.checker import check_inventory
     from elspeth.web.composer.tool_dictionary.records import InventoryVerdict, evaluate_inventory
     from elspeth.web.composer.tool_dictionary.yaml_contracts import parse_backlog, parse_entry, parse_shared
-    from scripts.cicd.composer_tool_page import PAGE_PATH, render_block, with_block
+    from scripts.cicd.composer_tool_page import PAGE_PATH, open_questions, render_block, with_block
 
     entries_dir = root / "config/cicd/composer-tool-contracts"
     try:
@@ -345,7 +349,7 @@ def main(argv: list[str] | None = None) -> int:
             heirs = tuple(claim for claim in claims if isinstance(claim, ReviewedClaim) and claim.id in item.new)
             check_succession(snapshot, record, item.old, tuple(base_runs), heirs, approved_runs(root, item.tool))
         page = (root / PAGE_PATH).read_text(encoding="utf-8")
-        generated = with_block(page, render_block(records, verdicts))
+        generated = with_block(page, render_block(records, verdicts, open_questions(entries)))
         if args.write_page:
             (root / PAGE_PATH).write_text(generated, encoding="utf-8")
         elif generated != page:

@@ -78,7 +78,7 @@ def _used_by_all_three() -> None:
     schema = SchemaConfig.from_dict({"mode": "observed"})
 
     def gate(expression: str) -> None:
-        GateSettings(name="g", input="rows", condition=expression, routes={"true": "a", "false": "b"})
+        GateSettings(name="g", input="rows", condition=expression, routes={"true": "a", "false": "b"}, on_error="discard")
 
     def transform(expression: str) -> None:
         ValueTransformConfig(operations=[{"target": "out", "expression": expression}], schema_config=schema)

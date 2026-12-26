@@ -12,12 +12,22 @@ from pathlib import Path
 import pytest
 
 from elspeth.web.composer.tool_dictionary.owners import ToolId
-from elspeth.web.composer.tool_dictionary.yaml_contracts import WITNESS_ROOT
+from elspeth.web.composer.tool_dictionary.yaml_contracts import WITNESS_ROOT, parse_entry
+from tests.unit.web.composer.tool_dictionary.capture import audit_observations
 from tests.unit.web.composer.tool_dictionary.observations import assert_observed
 from tests.unit.web.composer.tool_dictionary.reference_suite import observe_case
 from tests.unit.web.composer.tool_dictionary.snapshot import snapshot_live_registrars
 
-_APPROVED = tuple(sorted((Path(__file__).parents[5] / WITNESS_ROOT).glob("*/*.json")))
+_REPO = Path(__file__).parents[5]
+_APPROVED = tuple(sorted((_REPO / WITNESS_ROOT).glob("*/*.json")))
+
+
+def test_every_file_that_the_claims_name_is_held_to_the_tool() -> None:
+    entries = tuple(
+        parse_entry(path) for path in sorted((_REPO / "config/cicd/composer-tool-contracts").glob("*.yaml")) if path.stem != "shared"
+    )
+    named = {(ref.tool.value, ref.case_id) for ref in audit_observations(_REPO, entries)}
+    assert named and {(path.parent.name, path.stem) for path in _APPROVED} == named
 
 
 @pytest.mark.asyncio

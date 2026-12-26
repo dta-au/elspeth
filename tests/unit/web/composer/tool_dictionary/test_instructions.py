@@ -72,7 +72,8 @@ def test_an_instruction_is_read_from_the_refusal(answer: dict[str, Any], sent: A
 @pytest.mark.parametrize(("tool", "path"), [(_GRAMMAR, "web"), (_GRAMMAR, "planner"), (_METADATA, "web")])
 async def test_the_call_that_a_refusal_asks_for_is_admitted(live: RegistrarSnapshot, tmp_path: Path, tool: ToolId, path: str) -> None:
     runs = await _runs(live, tmp_path, tool, path)
-    assert {run.ref.variant_id for run in runs} == {f"{path}.none", f"{path}.openai_strict"}
+    stages = ("planner", "senior") if path == "planner" else (path,)
+    assert {run.ref.variant_id for run in runs} == {f"{stage}.{wire}" for stage in stages for wire in ("none", "openai_strict")}
     assert all(_follow(live, run) is Facet.SHOWN for run in runs)
     # A run whose next call is another one contradicts the claim that the instruction is the way on.
     for run in runs:
@@ -88,10 +89,12 @@ async def test_an_instruction_for_the_other_wire_does_not_pass(
 ) -> None:
     plain = "This tool takes no arguments. Call it with {}."
     monkeypatch.setattr(tool_error_payloads, "wire_argument_repair_message", lambda tool: plain)
-    (strict,) = (run for run in await _runs(live, tmp_path, _GRAMMAR, path) if run.strict)
-    assert strict.steps[1].received == {}
-    with pytest.raises(AssertionError, match="the call that the refusal asks for was refused"):
-        _follow(live, strict)
+    runs = [run for run in await _runs(live, tmp_path, _GRAMMAR, path) if run.strict]
+    assert len(runs) == (2 if path == "planner" else 1)
+    for strict in runs:
+        assert strict.steps[1].received == {}
+        with pytest.raises(AssertionError, match="the call that the refusal asks for was refused"):
+            _follow(live, strict)
 
 
 @pytest.mark.parametrize(

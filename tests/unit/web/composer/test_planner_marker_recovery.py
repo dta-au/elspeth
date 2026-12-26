@@ -155,6 +155,33 @@ async def test_six_identical_argument_rejections_stop_before_global_budget(tmp_p
 
 
 @pytest.mark.asyncio
+async def test_six_identical_argument_rejections_hand_over_to_the_senior_model(tmp_path: Path, tool_context: ToolContext) -> None:
+    completion = _ScriptedCompletion(
+        *[_response(("list_sources", {"bad": 1})) for _ in range(6)],
+        _response(("list_sinks", {})),
+        _response(("emit_pipeline_proposal", {"pipeline": _pipeline(tmp_path)})),
+    )
+    recorder = BufferingRecorder()
+    await _plan(
+        tmp_path=tmp_path,
+        tool_context=tool_context,
+        completion=completion,
+        recorder=recorder,
+        budget=_budget(max_total_provider_calls=12),
+        model_overrides={
+            "max_discovery_turns": 10,
+            "escape_hatch_model": "openrouter/advisor-under-test",
+            "escape_hatch_provider": "openrouter",
+        },
+    )
+
+    assert [request["model"] == "openrouter/advisor-under-test" for request in completion.requests] == [False] * 6 + [True] * 2
+    assert [attempt.planner_code for attempt in recorder.planner_attempts] == [None] * 5 + ["discovery_cycle", None, None]
+    # A read of the senior model runs, and the senior model goes on with its answer.
+    assert [(row.tool_name, row.status.value) for row in recorder.invocations[6:7]] == [("list_sinks", "success")]
+
+
+@pytest.mark.asyncio
 async def test_successful_sibling_breaks_consecutive_argument_rejections(tmp_path: Path, tool_context: ToolContext) -> None:
     completion = _ScriptedCompletion(
         _response(("list_sources", {})),

@@ -32,10 +32,10 @@ from elspeth.web.composer.tool_dictionary.records import (
     mcp_session_arguments_record,
 )
 from elspeth.web.composer.tool_dictionary.yaml_contracts import (
+    TURN_CLAIMS,
     Backlog,
     BacklogMember,
     Basis,
-    ClaimSelector,
     EntryDocument,
     FindingBasis,
     ImplementationBasis,
@@ -85,7 +85,7 @@ def test_live_universe_and_inventory() -> None:
     audit = next(record for record in records if record.tool.value == "get_audit_info")
     assert len(audit.members) == 7
     shared = parse_shared(ENTRIES / "shared.yaml").claims
-    assert [claim.id for claim in shared if claim.applies is not ClaimSelector.WEB_TURN] == ["framing.q1b_i"]
+    assert [claim.id for claim in shared if claim.applies not in TURN_CLAIMS] == ["framing.q1b_i"]
 
 
 @pytest.mark.parametrize("family", ("declared", "async_names", "mcp", "planner"))
@@ -447,6 +447,12 @@ def test_f13_exception_without_captured_witness_refused(tmp_path: Path) -> None:
         ("basis: {kind: implementation}", ImplementationBasis(None)),
         ("basis: {kind: implementation, teaching: Returns the reference.}", ImplementationBasis("Returns the reference.")),
         ("basis: {kind: finding, question: 'Which path is right?'}", FindingBasis("Which path is right?")),
+        (
+            "basis: {kind: finding, question: 'Which path is right?', because: A run showed another one.}",
+            FindingBasis("Which path is right?", "A run showed another one."),
+        ),
+        ("basis: {kind: finding, because: A run showed another one.}", None),
+        ("basis: {kind: finding, question: 'Which path is right?', because: ' '}", None),
         ("ruling: reviewed", None),
         ("ruling: reviewed\n    basis: {kind: implementation}", None),
         ("basis: {kind: ruling, says: One contract on every path.}", None),

@@ -67,7 +67,8 @@ async def test_planner_shows_the_filled_envelope_unchanged(
 ) -> None:
     _fill(monkeypatch, draft=False)
     answers = _answers(tuple(run.observation() for run in await run_planner_case(live, tmp_path, _TOOL, "read")))
-    assert len(answers) == 2
+    # Each wire at both stages.
+    assert len(answers) == 4
     for answer in answers:
         _assert_carried(answer, shown_envelope("planner"))
 

@@ -6,6 +6,7 @@ import json
 from collections.abc import Callable, Mapping
 from copy import deepcopy
 from dataclasses import replace
+from hashlib import sha256
 from pathlib import Path
 from typing import Any
 
@@ -24,7 +25,7 @@ from elspeth.web.composer.tool_dictionary.yaml_contracts import (
     StatedRun,
     parse_shared,
 )
-from tests.unit.web.composer.tool_dictionary.binder import RULES, assess_tool, silent_runs
+from tests.unit.web.composer.tool_dictionary.binder import RULES, assess_tool, live_constraints, silent_runs
 from tests.unit.web.composer.tool_dictionary.evidence import Run, Step
 
 _SHARED = parse_shared(Path(__file__).parents[5] / "config/cicd/composer-tool-contracts/shared.yaml")
@@ -36,7 +37,10 @@ def sample_claim(tool: ToolId, assertion: str, cases: tuple[str, ...], runs: tup
     rows = []
     for case in cases:
         named = tuple(
-            StatedRun(run.ref.variant_id, tuple(StatedCall(json.dumps(step.received), step.refusal) for step in run.steps))
+            StatedRun(
+                run.ref.variant_id,
+                tuple(StatedCall(None if step.left_out else json.dumps(step.received), step.refusal) for step in run.steps),
+            )
             for run in runs
             if run.ref.case_id == case
         )
@@ -74,9 +78,29 @@ def excused(live: RegistrarSnapshot, runs: tuple[Run, ...], entry: EntryDocument
     return replace(entry, claims=tuple(claims))
 
 
+def constrained(live: RegistrarSnapshot, entry: EntryDocument) -> EntryDocument:
+    """State the constraints as the live schemas have them. Only a real claim file writes them out by hand."""
+    stated = live_constraints(live, sample_record(live, entry))
+    claims = (
+        replace(claim, constraints=stated) if isinstance(claim, ReviewedClaim) and claim.assertion_id == "constraint" else claim
+        for claim in entry.claims
+    )
+    return replace(entry, claims=tuple(claims))
+
+
 def assess_sample(live: RegistrarSnapshot, runs: tuple[Run, ...], entry: EntryDocument) -> FloorAssessment:
-    entry = excused(live, runs, entry)
+    entry = excused(live, runs, constrained(live, entry))
     return assess_tool(live, sample_record(live, entry), entry, _SHARED, runs)
+
+
+def rewritten(evidence: dict[str, Any], name: str, canonical: str) -> None:
+    """Give a receipt another text and write it into the reloaded record too, as the recorder would have done."""
+    key = {"received": "arguments", "settled": "result"}[name]
+    digest = sha256(canonical.encode()).hexdigest()
+    evidence[name].update(canonical=canonical, digest=digest)
+    for item in (evidence["received"], evidence["settled"]):
+        if item["availability"] == "present":
+            item["reloaded_json"] = json.dumps({**json.loads(item["reloaded_json"]), f"{key}_canonical": canonical, f"{key}_hash": digest})
 
 
 def altered(runs: tuple[Run, ...], case: str, variant: str, change: Callable[[dict[str, Any]], None], *, call: int = 0) -> tuple[Run, ...]:
@@ -95,9 +119,11 @@ def altered(runs: tuple[Run, ...], case: str, variant: str, change: Callable[[di
                 "after": first.after,
                 "resources": first.resources,
                 "evidence": first.evidence,
+                "left_out": first.left_out,
             }
             change(step)
             run = replace(run, steps=(*run.steps[:call], Step(**step), *run.steps[call + 1 :]))
         found.append(run)
-    assert found != list(runs)
+    # Python takes 1, 1.0 and True for equal, and a change from one to the other is a change here.
+    assert repr(found) != repr(list(runs))
     return tuple(found)

@@ -18,6 +18,8 @@ from elspeth.web.composer.tool_dictionary.records import ClaimRef, ObservationRe
 from elspeth.web.composer.yaml_importer import _UniqueKeySafeLoader
 
 WITNESS_ROOT = "tests/fixtures/composer_tool_contracts/observed"
+# The tool's own schema, that of its argument model, and the wire schema of either dialect.
+CONSTRAINT_LAYERS = frozenset({"semantic", "model", "wire.none", "wire.openai_strict"})
 _JSON: TypeAdapter[JsonValue] = TypeAdapter(JsonValue)
 
 
@@ -34,9 +36,12 @@ class Replacement:
 
 @dataclass(frozen=True, slots=True)
 class StatedCall:
-    """One call as its arguments are sent, and what has to come of it: the code of its refusal, or ``None`` if it is admitted."""
+    """One call as its arguments are sent, and what has to come of it: the code of its refusal, or ``None`` if it is admitted.
 
-    sends: str
+    ``sends`` is ``None`` for a request that leaves the arguments out. That is not the same as sending ``null``.
+    """
+
+    sends: str | None
     refused: str | None
 
 
@@ -74,13 +79,18 @@ class ExceptionDefinition:
     retirement_condition: str
 
 
-NAMED_TEST = re.compile(r"tests/[\w/]+\.py::\w+")
+NAMED_TEST = re.compile(r"tests/[\w/]+\.py(?:::Test\w+)?::\w+")
 
 
 class ClaimSelector(StrEnum):
     GRAPH_MUTATIONS = "graph_mutations"
     WEB_PLANNER_FRAMING = "web_planner_framing"
     WEB_TURN = "web_turn"
+    PLANNER_TURN = "planner_turn"
+
+
+# Claims about a whole answer of the Web or of the planner. No single call shows them, so that named tests hold them.
+TURN_CLAIMS = frozenset({ClaimSelector.WEB_TURN, ClaimSelector.PLANNER_TURN})
 
 
 @dataclass(frozen=True, slots=True)
@@ -100,9 +110,13 @@ class ImplementationBasis:
 
 @dataclass(frozen=True, slots=True)
 class FindingBasis:
-    """Nothing settles the rule yet. Such a claim proves nothing."""
+    """Nothing settles the rule yet. Such a claim proves nothing. The public page shows both texts.
+
+    ``because`` says why a reviewed claim was taken back. A question that takes the place of one has to say it.
+    """
 
     question: str
+    because: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -135,6 +149,8 @@ class ReviewedClaim:
     cases: tuple[ReviewedCase, ...]
     exceptions: tuple[ExceptionDefinition, ...]
     applies: ClaimSelector | None = None
+    # What the schemas of the tool forbid, written out as (layer, place). The live schemas have to say the same.
+    constraints: tuple[tuple[str, str], ...] = ()
 
 
 type Claim = InventoryClaim | ReviewedClaim
@@ -241,10 +257,26 @@ def _variants(value: JsonValue) -> tuple[str, ...]:
     return variants
 
 
+def _constraints(value: JsonValue) -> tuple[tuple[str, str], ...]:
+    found: list[tuple[str, str]] = []
+    for item in _sequence(value):
+        row = _object(item, frozenset({"layers", "at"}), frozenset({"layers", "at"}))
+        layers, places = ([_string(part) for part in _sequence(row[name])] for name in ("layers", "at"))
+        if not layers or not places or not set(layers) <= CONSTRAINT_LAYERS or any(not place.startswith("/") for place in places):
+            raise ValueError(f"a constraint names known layers and a place in their schema: {layers} {places}")
+        found.extend((layer, place) for layer in layers for place in places)
+    if not found or len(set(found)) != len(found):
+        raise ValueError("constraints are stated once each")
+    return tuple(sorted(found))
+
+
 def _call(value: JsonValue) -> StatedCall:
-    row = _object(value, frozenset({"sends", "outcome", "code"}), frozenset({"sends", "outcome"}))
-    sends, outcome = _string(row["sends"]), _string(row["outcome"])
-    json.loads(sends, object_pairs_hook=_unique_json_object, parse_constant=_refuse_json_constant)
+    row = _object(value, frozenset({"sends", "leaves_out", "outcome", "code"}), frozenset({"outcome"}))
+    if ("sends" in row) is ("leaves_out" in row) or ("leaves_out" in row and row["leaves_out"] != "arguments"):
+        raise ValueError("a call sends its arguments or leaves them out")
+    sends, outcome = _string(row["sends"]) if "sends" in row else None, _string(row["outcome"])
+    if sends is not None:
+        json.loads(sends, object_pairs_hook=_unique_json_object, parse_constant=_refuse_json_constant)
     if outcome == "admitted" and "code" not in row:
         return StatedCall(sends, None)
     if outcome == "refused" and "code" in row:
@@ -355,14 +387,14 @@ def _exception(
 
 def _basis(value: JsonValue) -> Basis:
     """What a tool's claim rests on: exactly one of a ruling, its implementation owner, or an open question."""
-    row = _object(value, frozenset({"kind", "date", "says", "teaching", "question"}), frozenset({"kind"}))
+    row = _object(value, frozenset({"kind", "date", "says", "teaching", "question", "because"}), frozenset({"kind"}))
     kind, fields = _string(row["kind"]), row.keys() - {"kind"}
     if kind == "ruling" and fields == {"date", "says"}:
         return RulingBasis(date.fromisoformat(_string(row["date"])), _string(row["says"]))
     if kind == "implementation" and fields <= {"teaching"}:
         return ImplementationBasis(_string(row["teaching"]) if "teaching" in row else None)
-    if kind == "finding" and fields == {"question"}:
-        return FindingBasis(_string(row["question"]))
+    if kind == "finding" and {"question"} <= fields <= {"question", "because"}:
+        return FindingBasis(_string(row["question"]), _string(row["because"]) if "because" in row else None)
     raise ValueError(f"claim basis has the wrong fields: {kind}: {sorted(fields)}")
 
 
@@ -419,6 +451,7 @@ def parse_entry_text(
                     "cases",
                     "exceptions",
                     "applies",
+                    "constraints",
                 }
             ),
             frozenset({"id", "kind"}),
@@ -477,8 +510,8 @@ def parse_entry_text(
             applies = None
         if (namespace.value == "shared") != (applies is not None):
             raise ValueError("only shared claims use the closed selector")
-        if applies is ClaimSelector.WEB_TURN and not names_a_test(_string(row["assertion"])):
-            raise ValueError(f"a claim about a whole Web answer is held by a named test, not by a tool's runs: {claim_id}")
+        if applies in TURN_CLAIMS and not names_a_test(_string(row["assertion"])):
+            raise ValueError(f"a claim about a whole answer is held by a named test, not by a tool's runs: {claim_id}")
         claims.append(
             ReviewedClaim(
                 claim_id,
@@ -491,6 +524,7 @@ def parse_entry_text(
                 cases,
                 exceptions,
                 applies,
+                _constraints(row["constraints"]) if "constraints" in row else (),
             )
         )
     if len(claims) != len({claim.id for claim in claims}):

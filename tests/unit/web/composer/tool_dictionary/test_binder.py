@@ -47,6 +47,7 @@ from tests.unit.web.composer.tool_dictionary.observations import REVISION, case_
 from tests.unit.web.composer.tool_dictionary.planner_cases import run_planner_case
 from tests.unit.web.composer.tool_dictionary.reference_cases import direct_observations, run_direct_case
 from tests.unit.web.composer.tool_dictionary.snapshot import snapshot_live_registrars
+from tests.unit.web.composer.tool_dictionary.web_cases import run_web_case
 
 _REPO = Path(__file__).parents[5]
 
@@ -121,8 +122,15 @@ def test_a_constraint_needs_its_own_refused_call_and_an_admitted_one(
 def _reloaded(step: dict[str, Any], **changes: Any) -> None:
     settled = step["evidence"]["settled"]
     settled["reloaded_json"] = json.dumps({**json.loads(settled["reloaded_json"]), **changes})
+    # The receipt and the answer repeat two of its values.
+    if "status" in changes:
+        settled["status"] = changes["status"]
+    if "wire_conformant" in changes:
+        step["wire"]["wire_conformant"] = changes["wire_conformant"]
 
 
+# A part that a path never has, or one that is gone, is found before any claim is asked.
+_FAULT = r"(contradicts [a-z_.]+|is not complete)"
 _ALTERATIONS: dict[str, tuple[str, str, Callable[[dict[str, Any]], None]]] = {
     "reference-shortened": ("read", "direct.default", lambda s: s["actual"]["members"]["data"].update(grammar="Use Python.")),
     "second-data-key": ("read", "direct.default", lambda s: s["actual"]["members"]["data"].update(more=1)),
@@ -148,7 +156,7 @@ _ALTERATIONS: dict[str, tuple[str, str, Callable[[dict[str, Any]], None]]] = {
 @pytest.mark.parametrize("name", _ALTERATIONS)
 def test_an_approved_run_that_contradicts_a_claim_is_an_error(live: RegistrarSnapshot, runs: tuple[Run, ...], name: str) -> None:
     case, variant, change = _ALTERATIONS[name]
-    with pytest.raises(ValueError, match=rf"contradicts [a-z_.]+: get_expression_grammar/{case}/{variant}: "):
+    with pytest.raises(ValueError, match=rf"{_FAULT}: get_expression_grammar/{case}/{variant}: "):
         _assess(live, altered(runs, case, variant, change))
 
 
@@ -165,6 +173,54 @@ def test_a_tool_that_loses_its_cache_contradicts_the_claim_that_names_the_cache(
     monkeypatch.setattr(facts, "is_cacheable_discovery_tool", lambda name: False)
     with pytest.raises(ValueError, match=r"contradicts .*the claim promises \('cache', 'no-credit'\)"):
         _assess(live, repeats, entry)
+
+
+@pytest.mark.parametrize("fault", ["credited-again", "never-credited", "credit-not-declared"])
+def test_a_credit_that_the_claim_does_not_promise_contradicts_it(
+    live: RegistrarSnapshot, monkeypatch: pytest.MonkeyPatch, fault: str
+) -> None:
+    approved = (_REPO / WITNESS_ROOT / _TOOL.value / "repeat.json").read_bytes()
+    repeats = tuple(run for run in decode_runs(approved, _TOOL, "repeat") if run.ref.variant_id == "planner.none")
+    entry = _entry(repeats, {"repeated_read": ("repeat",)})
+    _assess(live, repeats, entry)
+    asked = ["expression.grammar"]
+    if fault == "credited-again":
+        repeats = altered(repeats, "repeat", "planner.none", lambda step: step["resources"].update(information=[asked, asked]), call=1)
+    elif fault == "never-credited":
+        repeats = altered(repeats, "repeat", "planner.none", lambda step: step["resources"].update(information=[asked, []]))
+    else:
+        for call in (0, 1):
+            repeats = altered(repeats, "repeat", "planner.none", lambda step: step["resources"].update(information=None), call=call)
+        monkeypatch.setattr(facts, "_tool_information_keys", lambda *args, **kwargs: ())
+    with pytest.raises(ValueError, match=rf"{_FAULT}: get_expression_grammar/repeat/planner\.none"):
+        _assess(live, repeats, entry)
+
+
+def test_a_read_in_the_usual_state_that_brings_new_information_contradicts_the_attempt_claim(live: RegistrarSnapshot) -> None:
+    approved = (_REPO / WITNESS_ROOT / _TOOL.value / "read.json").read_bytes()
+    reads = tuple(run for run in decode_runs(approved, _TOOL, "read") if run.ref.variant_id.startswith("planner."))
+    entry = _entry(reads, {"attempt_recorded": ("read",)})
+    _assess(live, reads, entry)
+    credited = altered(reads, "read", "planner.none", lambda step: step["resources"].update(information=[["expression.grammar"]] * 2))
+    with pytest.raises(ValueError, match=r"contradicts [a-z_.]+: get_expression_grammar/read/planner\.none"):
+        _assess(live, credited, entry)
+
+
+@pytest.mark.parametrize("key", ["success", "version", "data", "affected_nodes"])
+def test_a_wire_answer_that_differs_from_its_record_contradicts_the_envelope_claim(live: RegistrarSnapshot, key: str) -> None:
+    approved = (_REPO / WITNESS_ROOT / _TOOL.value / "read.json").read_bytes()
+    reads = tuple(run for run in decode_runs(approved, _TOOL, "read") if run.has_wire)
+    entry = _entry(reads, {"carried_unchanged": ("read",)})
+    _assess(live, reads, entry)
+
+    def other(step: dict[str, Any]) -> None:
+        (block,) = (block for block in step["wire"]["blocks"] if block["call_id"] == step["call_id"] and block["role"] in ("tool", "text"))
+        body = json.loads(block["text"])
+        block["text"] = json.dumps({**body, key: {"success": 1, "version": 9, "data": {}, "affected_nodes": ["a"]}[key]})
+
+    for run in reads:
+        with pytest.raises(ValueError, match=rf"contradicts [a-z_.]+: get_expression_grammar/read/{run.ref.variant_id}: .*{key}"):
+            _assess(live, altered(reads, "read", run.ref.variant_id, other), entry)
 
 
 def test_leaving_a_contradicting_run_out_of_the_claim_does_not_hide_it(live: RegistrarSnapshot, runs: tuple[Run, ...]) -> None:
@@ -339,16 +395,21 @@ async def test_the_attempt_record_says_that_a_call_could_not_be_read(live: Regis
 
 
 @pytest.mark.asyncio
-async def test_a_path_with_a_session_store_has_to_count_what_it_holds(live: RegistrarSnapshot, tmp_path: Path) -> None:
-    observed = tuple(run.observation() for run in await run_planner_case(live, tmp_path, _TOOL, "read"))
-    planner = decode_runs(case_bytes(_TOOL, "read", REVISION, observed), _TOOL, "read")
+@pytest.mark.parametrize("path", ["planner", "web"])
+async def test_a_path_with_a_session_store_has_to_count_what_it_holds(live: RegistrarSnapshot, tmp_path: Path, path: str) -> None:
+    made = await (run_planner_case(live, tmp_path, _TOOL, "read") if path == "planner" else run_web_case(live, _TOOL, "read"))
+    planner = decode_runs(case_bytes(_TOOL, "read", REVISION, tuple(run.observation() for run in made)), _TOOL, "read")
     entry = _entry(planner, {"reads_only": ("read",)})
     _assess(live, planner, entry)
     for name in ("pending_proposals", "blob_writes", "review_writes"):
-        assert [step.resources[name] for run in planner for step in run.steps] == [[0, 0], [0, 0]]
-        for pair, says in ((None, f"nobody counted {name}"), ([0, 1], name)):
-            changed = altered(planner, "read", "planner.none", lambda step, name=name, pair=pair: step["resources"].update({name: pair}))
-            with pytest.raises(ValueError, match=rf"contradicts effects\.reads_only: .*{says}"):
+        assert {tuple(step.resources[name]) for run in planner for step in run.steps} == {(1, 1)}
+        for pair, says in (
+            (None, "is not complete"),
+            ([1, 2], r"contradicts effects\.reads_only"),
+            ([0, 0], r"contradicts effects\.reads_only"),
+        ):
+            changed = altered(planner, "read", f"{path}.none", lambda step, name=name, pair=pair: step["resources"].update({name: pair}))
+            with pytest.raises(ValueError, match=rf"{says}: .*{name}"):
                 _assess(live, changed, entry)
 
 
@@ -362,7 +423,7 @@ async def test_a_planner_reply_that_starts_to_answer_makes_the_shared_exception_
 
     def answer(step: dict[str, Any]) -> None:
         block = {"role": "tool", "call_id": step["call_id"], "text": '{"error": "Send one object."}'}
-        step["wire"] = {"availability": "present", "blocks": [block], "sdk_is_error": None}
+        step["wire"] = {"availability": "present", "blocks": [block], "sdk_is_error": None, "strict_stamp": None, "wire_conformant": None}
 
     with pytest.raises(ValueError, match="stale divergence witness"):
         _assess(live, altered(discarded, "array", "planner.none", answer), entry)
@@ -380,13 +441,13 @@ async def test_the_protocol_refuses_arguments_that_are_no_object_before_any_tool
     (claim,) = entry.claims
     assert ClaimRef(_TOOL, claim.id) not in result.outstanding
     receipt = {"availability": "present", "reloaded_json": "{}"}
-    changes: tuple[Callable[[dict[str, Any]], None], ...] = (
-        lambda step: step["actual"].update(code="-32603"),
-        lambda step: step["after"].update(version=99),
-        lambda step: step["evidence"].update(settled=receipt),
+    changes: tuple[tuple[Callable[[dict[str, Any]], None], str], ...] = (
+        (lambda step: step["actual"].update(code="-32603"), f"contradicts {claim.id}"),
+        (lambda step: step["after"].update(version=99), f"contradicts {claim.id}"),
+        (lambda step: step["evidence"].update(settled=receipt), f"contradicts {claim.id}"),
     )
-    for change in changes:
-        with pytest.raises(ValueError, match=f"contradicts {claim.id}"):
+    for change, fault in changes:
+        with pytest.raises(ValueError, match=fault):
             _assess(live, altered(refused, "array", "mcp", change), entry)
 
 
@@ -549,6 +610,25 @@ def test_a_claim_names_a_test_that_the_ordinary_run_takes(tmp_path: Path, source
         return
     with pytest.raises(ValueError, match="names a test that is not run: shared/sample"):
         check_named_tests(tmp_path, "shared/sample", _TIMED_TEST)
+
+
+def test_a_claim_may_name_a_test_in_a_class(tmp_path: Path) -> None:
+    path = tmp_path / _TIMED_TEST.partition("::")[0]
+    path.parent.mkdir(parents=True)
+    name = f"{_TIMED_TEST.partition('::')[0]}::TestTimes::test_timed"
+    source = "import pytest\n\nclass TestTimes:\n    def test_timed(self): ...\n"
+    path.write_text(source, encoding="utf-8")
+    check_named_tests(tmp_path, "shared/sample", f"Held by {name}.")
+    for changed, fault in (
+        (source.replace("class", "@pytest.mark.skip\nclass"), "is not run"),
+        (source.replace("    def", "    pytestmark = pytest.mark.slow\n\n    def"), "is not run"),
+        (source.replace("    def test_timed", "    def test_other"), "does not exist"),
+        (source.replace("TestTimes", "TestOthers"), "does not exist"),
+    ):
+        assert changed != source
+        path.write_text(changed, encoding="utf-8")
+        with pytest.raises(ValueError, match=fault):
+            check_named_tests(tmp_path, "shared/sample", f"Held by {name}.")
 
 
 def test_the_marks_left_out_are_those_of_the_project() -> None:

@@ -13,6 +13,7 @@ from elspeth.web.composer.tool_dictionary.checker import RegistrarSnapshot
 from elspeth.web.composer.tool_dictionary.owners import ToolId
 from tests.unit.web.composer.tool_dictionary.mcp_cases import (
     McpDifference,
+    _recorded_tools,
     assert_mcp_frame_meaning,
     assert_mcp_meaning,
     run_mcp_calls,
@@ -89,7 +90,8 @@ async def test_mcp_request_with_a_list_for_arguments_is_refused_by_the_protocol(
     tool = ToolId("get_expression_grammar")
     variant = await run_mcp_frame(live, tmp_path, tool, "[]")
     assert_mcp_frame_meaning(variant)
-    assert not list(tmp_path.rglob("*.jsonl"))
+    # The recipe itself compares the session's file of records before and after. Only its control call is added.
+    assert _recorded_tools(tmp_path) == ["load_session", "get_expression_grammar", "save_session"]
     (step,) = variant.steps
     changed = replace(variant, steps=(replace(step, actual=replace(step.actual, code="-32603")),))
     with pytest.raises(AssertionError):

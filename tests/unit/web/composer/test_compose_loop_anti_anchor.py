@@ -699,3 +699,33 @@ async def test_two_identical_failures_do_not_inject_hint() -> None:
     third_call_messages = scripted.messages[2]
     hint_messages = [m for m in third_call_messages if isinstance(m, dict) and "[ELSPETH-SYSTEM-HINT]" in str(m.get("content", ""))]
     assert hint_messages == [], "hint must not fire below the 3-failure threshold"
+
+
+@pytest.mark.asyncio
+async def test_a_valid_change_beside_an_advisor_call_that_gives_up_is_refused_and_not_counted() -> None:
+    """The change itself is right. Its place in the answer is refused, so that three such answers bring no hint."""
+    service, session_id = _composer_service_with_session(catalog=_mock_catalog(), settings=_make_settings())
+    state = _empty_state()
+    gives_up = {"trigger": "cannot_complete", "problem_summary": "No input.", "recent_errors": [], "attempted_actions": []}
+
+    def answer(number: int) -> _AdmittedLLMCompletion:
+        calls = [(f"change_{number}", "set_metadata", {"patch": {"name": "Right"}}), (f"advice_{number}", "request_advisor_hint", gives_up)]
+        message = _FakeMessage(
+            None, [_FakeToolCall(id=call_id, function=_FakeFunction(name, json.dumps(sent))) for call_id, name, sent in calls]
+        )
+        return _admit_composer_llm_completion(_FakeLLMResponse([_FakeChoice(message)]))
+
+    scripted = _ScriptedCompletion([answer(1), answer(2), answer(3), _make_text_only_response("I give up.")])
+    with (
+        _review_terminal_reply(service, "I give up."),
+        patch.object(service._provider_gateway, "_call_llm", new=scripted.respond),
+        patch("elspeth.web.composer.tool_batch.execute_tool") as executed,
+    ):
+        result = await service.compose("Build something", [], state, session_id=session_id)
+
+    executed.assert_not_called()
+    assert result.state == state and len(result.tool_invocations) == 6
+    answers = [json.loads(message["content"]) for message in scripted.messages[3] if message["role"] == "tool"]
+    assert [(body["success"], body["error_code"]) for body in answers] == [(False, "model_validation")] * 6
+    assert all("cannot_complete must be the only tool call in its batch" in body["error"] for body in answers)
+    assert not any("[ELSPETH-SYSTEM-HINT]" in str(message["content"]) for message in scripted.messages[3])

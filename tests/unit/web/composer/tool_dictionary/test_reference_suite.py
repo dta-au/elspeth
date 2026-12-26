@@ -29,8 +29,11 @@ def test_reference_cases_are_closed_and_unique() -> None:
             "text-marker",
             "marked-extra",
             "omitted",
+            "explicit",
+            "null-arguments",
+            "left-out",
         ),
-        "inspect_prompt_targets": ("multipart", "missing", "extra", "root-repair", "empty", "malformed"),
+        "inspect_prompt_targets": ("multipart", "missing", "excluded", "extra", "root-repair", "empty", "malformed"),
         "set_metadata": (
             "rename",
             "extra",
@@ -52,6 +55,7 @@ def test_reference_cases_are_closed_and_unique() -> None:
             "root-repair",
             "waiting",
             "waiting-moved",
+            "excluded",
             "approval-accept",
             "approval-reject",
             "approval-stale",
@@ -91,6 +95,8 @@ async def test_composite_reference_order_and_repeatability(tmp_path: Path) -> No
         "web.openai_strict",
         "planner.none",
         "planner.openai_strict",
+        "senior.none",
+        "senior.openai_strict",
         "mcp",
     )
     assert tuple(item.ref for item in variants) == tuple(ObservationRef(tool, "extra", variant) for variant in expected)
@@ -113,4 +119,4 @@ async def test_every_named_variant_of_a_case_is_run(tmp_path: Path) -> None:
     """A case may name one dialect of a path alone."""
     tool = ToolId("get_expression_grammar")
     variants = await observe_case(snapshot_live_registrars(), tmp_path, tool, "true-marker")
-    assert tuple(item.ref.variant_id for item in variants) == ("web.none", "planner.none")
+    assert tuple(item.ref.variant_id for item in variants) == ("web.none", "planner.none", "senior.none")

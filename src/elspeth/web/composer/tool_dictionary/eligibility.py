@@ -152,14 +152,17 @@ def eligibility_for(snapshot: RegistrarSnapshot, name: str) -> ToolEligibility:
     ):
         for dialect, palette in ((ToolContractDialect.NONE, none), (ToolContractDialect.OPENAI_STRICT, strict)):
             surface = SurfaceKey(EntryMember(path, dialect), AdmissionMode.ADAPTER, Lifecycle.CALL, OfferProfile.FULL, carrier)
-            add(surface, SurfaceCapability.LISTED, name in palette, listing)
-            add(surface, SurfaceCapability.OFFERED, name in palette, listing)
             callable_here = (
                 name in snapshot.flat or name in snapshot.planner[1:]
                 if path is EntryPath.WEB
                 else name in snapshot.planner_discovery or name in snapshot.planner
             )
-            add(surface, SurfaceCapability.CALLABLE, callable_here, dispatch)
+            # When the planner gives up, a senior model gets the same tools once more. It ends where the planner asks again.
+            senior = replace(surface, offer_profile=OfferProfile.SENIOR, carrier=Carrier.SENIOR_HATCH)
+            for stage in (surface, senior) if path is EntryPath.PLANNER else (surface,):
+                add(stage, SurfaceCapability.LISTED, name in palette, listing)
+                add(stage, SurfaceCapability.OFFERED, name in palette, listing)
+                add(stage, SurfaceCapability.CALLABLE, callable_here, dispatch)
             if path is EntryPath.WEB and declared:
                 add(replace(surface, lifecycle=Lifecycle.STAGE), SurfaceCapability.STAGEABLE, name in snapshot.proposal, owners.PROPOSAL)
     mcp = replace(adapter, member=EntryMember(EntryPath.MCP, None), carrier=Carrier.MCP_CALL)

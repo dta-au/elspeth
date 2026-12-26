@@ -907,6 +907,7 @@ _SHARED_REPLACES = "    replaces:\n      - namespace: shared\n        claim_id: 
         ("schema_version: 1\nnamespace: shared\nclaims: []\n", "shared claims removed without a replacement"),
         (_SHARED_CLAIM + _SHARED_SUCCESSOR.partition("claims:\n")[2], "new shared claim must replace a removed one: framing.answered"),
         (_SHARED_CLAIM + _SHARED_TURN, None),
+        (_SHARED_CLAIM + _SHARED_TURN.replace("web_turn", "planner_turn"), None),
         (_SHARED_TURN_ALONE, "shared claims removed without a replacement"),
         (_SHARED_TURN_ALONE + _SHARED_REPLACES, "shared claim cannot replace a claim of another kind: turn.offered"),
         (_SHARED_CLAIM + _SHARED_TURN + _SHARED_REPLACES, "new shared claim must replace a removed one: turn.offered"),
@@ -924,6 +925,7 @@ _SHARED_REPLACES = "    replaces:\n      - namespace: shared\n        claim_id: 
         "deleted",
         "second",
         "turn",
+        "planner-turn",
         "turn-instead",
         "turn-replaces",
         "turn-replaces-beside",
@@ -951,8 +953,14 @@ def test_g4_shared_claims_are_held_to_the_base(tmp_path: Path, current: str, mes
             _SHARED_TURN_ALONE + _SHARED_TURN.replace("turn.offered", "turn.answered") + _SHARED_REPLACES,
             "shared claim cannot replace a claim of another kind: turn.answered",
         ),
+        (
+            _SHARED_CLAIM
+            + _SHARED_TURN.replace("turn.offered", "turn.answered").replace("web_turn", "planner_turn")
+            + _SHARED_REPLACES.replace("framing.q1b_i", "turn.offered"),
+            "shared claim cannot replace a claim of another kind: turn.answered",
+        ),
     ],
-    ids=["replaced", "added-instead", "takes-the-framing"],
+    ids=["replaced", "added-instead", "takes-the-framing", "moves-to-the-planner"],
 )
 def test_g4_a_claim_about_a_whole_answer_succeeds_only_its_own_kind(tmp_path: Path, current: str, message: str | None) -> None:
     _hold_to_base(tmp_path, _SHARED_CLAIM + _SHARED_TURN, current, message)
@@ -973,9 +981,10 @@ def _hold_to_base(tmp_path: Path, before: str, current: str, message: str | None
         compare_shared_base(repo, base, parse_shared(path))
 
 
+@pytest.mark.parametrize("selector", ["web_turn", "planner_turn"])
 @pytest.mark.parametrize("change", ["no-test", "with-case"])
-def test_g4_a_claim_about_a_whole_answer_is_held_by_a_named_test(change: str) -> None:
-    text = _SHARED_CLAIM + _SHARED_TURN
+def test_g4_a_claim_about_a_whole_answer_is_held_by_a_named_test(change: str, selector: str) -> None:
+    text = _SHARED_CLAIM + _SHARED_TURN.replace("web_turn", selector)
     assert len(parse_entry_text(text, "shared").claims) == 2
     if change == "no-test":
         text = text.replace(_TURN_TEST, "offered_calls_run")

@@ -19,6 +19,7 @@ from tests.unit.web.composer.tool_dictionary.claim_rules import (
     Ground,
     Shown,
     argument_refusal,
+    assert_refused_outside_the_offer,
     decided,
     never_filled,
     result_rule,
@@ -247,7 +248,9 @@ def refused_outside_writes(run: Run, cell: ProofCell, ground: Ground) -> Facet |
     if cell.scenario is not Scenario.EXCLUDED:
         return None
     if cell.surface.member.path is EntryPath.PLANNER:
-        assert ground.tool not in (*ground.snapshot.planner_none, *ground.snapshot.planner_strict)
+        for step in run.steps:
+            assert step.actual["kind"] == "raised" and step.actual["code"] == "tool_not_offered"
+            assert_refused_outside_the_offer(run, step, ground)
         return Facet.SHOWN
     assert cell.surface.member.path is EntryPath.DISCOVERY
     for step in run.steps:

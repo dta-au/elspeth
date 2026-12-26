@@ -9,15 +9,17 @@ DIRECT = ("direct.default", "direct.schema-raising", "direct.schema-returning", 
 PYTHON = (*DIRECT, "discovery")
 WEB = ("web.none", "web.openai_strict")
 PLANNER = ("planner.none", "planner.openai_strict")
-STRICT = ("web.openai_strict", "planner.openai_strict")
+# The planner's last stage: a senior model gets the same tools once more, and ends where the planner would ask again.
+SENIOR = ("senior.none", "senior.openai_strict")
+STRICT = ("web.openai_strict", "planner.openai_strict", "senior.openai_strict")
 # The paths where a model reads the tool's own schema. Null is there a value like any other.
 PLAIN = (*DIRECT, "web.none", "mcp")
-# The same call while the user approves each edit first. The draft stays as it is.
+# The same call while the user approves each edit first. An edit leaves the draft as it is, and a read is answered.
 STAGED = ("staged.none", "staged.openai_strict")
 # Every path that calls a write. The discovery executor and the planner refuse one.
 CALLS = (*DIRECT, *WEB, "mcp")
 COMMON = (*PYTHON, *WEB, "mcp")
-FULL = (*PYTHON, *WEB, *PLANNER, "mcp")
+FULL = (*PYTHON, *WEB, *PLANNER, *SENIOR, "mcp")
 
 type CaseKey = tuple[str, str]
 
