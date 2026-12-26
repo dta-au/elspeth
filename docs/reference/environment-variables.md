@@ -65,11 +65,13 @@ options of the step, with this fingerprint in the place of each credential.
 A run is therefore resumed with the options, the passwords and the fingerprint
 key that it started with. With another password or key, or with a key for a run
 that started without one, the resume is refused and names the steps concerned;
-put the old values back and it goes on. A run does not depend on the key if its
-options hold no text under a credential-like name, such as `api_key` or
-`customer_key`, no database URL with a password and no web address with a
-credential in its query. Without a key, in developer mode, the id says only that
-a credential is there.
+put the old values back and it goes on. Replay and verify of a finished run need
+the same passwords and the same key too: with another one they end with exit
+code 4 and "Replay execution settings differ", and with the old values they run.
+A run does not depend on the key if its options hold no text under a
+credential-like name, such as `api_key` or `customer_key`, no database URL with a
+password and no web address with a credential in its query. Without a key, in
+developer mode, the id says only that a credential is there.
 
 ### ELSPETH_SIGNING_KEY
 
