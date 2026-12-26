@@ -382,9 +382,10 @@ def _control_coverage_finding(coverage: ControlCoverageFinding) -> PluginPolicyF
     on_error edge writes rows to a sink without passing the control, so it is
     an independent output path.
 
-    There is exactly ONE authoring repair. A transform's ``on_error`` may only
-    name a sink or the literal ``discard`` (``core/dag/builder.py:1108``,
-    mirrored at ``web/composer/state.py:1060``), and ``on_error`` is mandatory
+    The repair to name is ``discard``. A transform's ``on_error`` may name a
+    sink, the literal ``discard`` or, on a branch, the ``coalesce`` or
+    ``row_union`` that closes it, where the row ends as with ``discard``
+    (rule 9 in ``core/dag/builder.py``). ``on_error`` is mandatory
     (``transform_missing_on_error``) — so no control transform can sit on an
     error branch. Do NOT offer interposing the control on the error branch: the
     graph rejects that edge (``transform_on_error_unknown_sink`` at the composer

@@ -604,7 +604,9 @@ _LOAD_SITES: dict[str, tuple[frozenset[str], Disposition]] = {
     "web/sessions/pending_interpretation.py:_find_node_spec_from_state_record": (
         frozenset({"state_from_committed_record"}),
         Behind(
-            (_EVENT_WRITER, _RESOLVE), "reads the workflow of a decision inside the event writer or the resolve, each refused before commit"
+            (_EVENT_WRITER, _RESOLVE),
+            "reads the workflow of a decision inside the event writer, the resolve, the sweep of open reviews at a new head "
+            "or the replay of an accepted proposal, each refused before commit",
         ),
     ),
     "web/sessions/pending_interpretation.py:_source_data_contract_demand_from_state_record": (

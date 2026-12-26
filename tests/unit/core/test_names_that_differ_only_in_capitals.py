@@ -210,11 +210,49 @@ def test_variables_that_name_different_settings_are_all_used(tmp_path: Path, mon
     assert settings.retry.max_attempts == 9
 
 
-def test_two_spellings_inside_one_variable_are_refused(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    sources = {"Two": _source("two.csv"), "two": _source("three.csv")}
-    monkeypatch.setenv("ELSPETH_SOURCES", f"@json {json.dumps(sources)}")
-    with pytest.raises(ValueError, match=_refusal("sources", ("Two", "two"))):
+@pytest.mark.parametrize("form", ["@json ", "@merge "])
+@pytest.mark.parametrize(
+    ("section", "names"),
+    [("sources", ("Two", "two")), ("sources", ("Orders", "orders")), ("sinks", ("MAIN", "main")), ("sinks", ("Main", "main"))],
+    ids=["not in the file", "in the file", "outputs", "outputs, one in mixed case"],
+)
+def test_two_spellings_inside_one_variable_are_refused(
+    section: str, names: tuple[str, str], form: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv(f"ELSPETH_{section.upper()}", form + json.dumps({name: _source(PRIVATE) for name in names}))
+    with pytest.raises(ValueError, match=_refusal(section, names)):
         load_settings(_file(_document(), tmp_path))
+
+
+def test_two_spellings_below_the_name_of_a_variable_are_refused_with_their_place(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("ELSPETH_SOURCES__ORDERS", '{On_Success="rows", on_success="other"}')
+    with pytest.raises(ValueError, match=_refusal("sources.orders", ("On_Success", "on_success"))):
+        load_settings(_file(_document(), tmp_path))
+
+
+def test_the_value_of_a_variable_is_used_as_before(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    variables = {
+        "ELSPETH_SOURCES": f"@json {json.dumps({'Two': _source('two.csv')})}",
+        "ELSPETH_SOURCES__ORDERS__OPTIONS": '@merge {"columns": {"Name": "a", "name": "b"}}',
+        "ELSPETH_SINKS__MAIN__OPTIONS__PATH": "@format {env[OUTPUT_NAME]}.jsonl",
+        "ELSPETH_QUEUES": "@del",
+        "ELSPETH_CHECKPOINT__ENABLED": "False",
+        "OUTPUT_NAME": "other",
+    }
+    for name, value in variables.items():
+        monkeypatch.setenv(name, value)
+    settings = load_settings(_file(_document(queues={"waiting": {}}), tmp_path))
+    assert settings.sources["two"].options == {"path": "two.csv"}
+    assert settings.sources["orders"].options == {"path": "one.csv", "columns": {"Name": "a", "name": "b"}}
+    assert settings.sinks["main"].options["path"] == "other.jsonl"
+    assert (settings.queues, settings.checkpoint.enabled) == ({}, False)
+
+
+def test_a_variable_that_cannot_be_read_keeps_its_error(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("ELSPETH_SOURCES", f'@json {{"{PRIVATE}": ')
+    with pytest.raises(json.JSONDecodeError) as refused:
+        load_settings(_file(_document(), tmp_path))
+    assert PRIVATE not in str(refused.value)
 
 
 def test_a_variable_may_hold_secrets_that_differ_in_capitals(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

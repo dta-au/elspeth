@@ -32,11 +32,13 @@ from elspeth.core.config import (
     _reject_file_backed_template_options_for_in_memory_loader,
     load_bounded_pipeline_yaml,
 )
-from elspeth.core.dynaconf_normalization import USER_DATA_KEYS
+from elspeth.core.dynaconf_normalization import USER_DATA_KEYS, DynaconfKeyNormalizer
 
 _EXACT_ENV_SECRET = re.compile(r"\$\{[A-Za-z_][A-Za-z0-9_]*\}\Z")
 
 if TYPE_CHECKING:
+    from dynaconf.base import Settings
+
     from elspeth.plugins.infrastructure.power_automate_nonlive import PowerAutomateArchive, PowerAutomateNonliveConstruction
 
 
@@ -86,11 +88,14 @@ def _section_value(key: object, value: object) -> object:
     return value if str(key).lower() in ElspethSettings.model_fields else None
 
 
-def _refuse_two_variables_for_one_setting() -> None:
-    """Refuse two ELSPETH_ variables that Dynaconf would join before the settings are compared.
+def _refuse_two_variables_for_one_setting(dynaconf_settings: Settings) -> None:
+    """Refuse names in the ELSPETH_ variables that Dynaconf would join before the settings are compared.
 
+    They stand in the names of two variables, or both in the value of one.
     Names below options, routes and branches may differ only in capitals.
     """
+    from dynaconf.utils.parse_conf import Merge, boolean_fix, parse_conf_data
+
     variables: dict[tuple[str, ...], str] = {}
     for variable in sorted(os.environ):
         parts = variable.removeprefix("ELSPETH_").replace("__", ".").split(".")
@@ -101,6 +106,13 @@ def _refuse_two_variables_for_one_setting() -> None:
         if setting in variables:
             raise ValueError(f"The environment variables {variables[setting]!r} and {variable!r} name the same setting; remove one of them")
         variables[setting] = variable
+        value = parse_conf_data(boolean_fix(os.environ[variable]), tomlfy=True, box_settings=dynaconf_settings)
+        if isinstance(value, Merge):
+            value = value.value
+        for part in reversed(parts):
+            value = {part: value}
+        # Dynaconf joins any two spellings of an output's name, so they are compared like all others.
+        DynaconfKeyNormalizer(sink_name_collection_keys=frozenset()).normalize(value)
 
 
 def load_nonlive_settings_from_config_dict(
@@ -485,7 +497,7 @@ def load_settings(
         normalized = _lowercase_schema_keys({key: _section_value(key, value) for key, value in document.items()})
         sections = {key.upper(): value for key, value in normalized.items() if key in known_fields}
         dynaconf_settings.update(sections, loader_identifier=str(config_path))
-    _refuse_two_variables_for_one_setting()
+    _refuse_two_variables_for_one_setting(dynaconf_settings)
     env_loader.load_from_env(dynaconf_settings, prefix="ELSPETH")
     normalized = _lowercase_schema_keys({key: _section_value(key, value) for key, value in dynaconf_settings.as_dict().items()})
     raw_config = {key: value for key, value in normalized.items() if key in known_fields}

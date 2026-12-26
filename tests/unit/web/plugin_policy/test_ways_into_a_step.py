@@ -582,16 +582,28 @@ def test_the_check_before_a_run_counts_an_output_written_in_capitals(tmp_path: P
     assert _errors_before_a_run(_answers_sent_to("discard", "gate_route", "DISCARD"), tmp_path) == ["model"]
 
 
+type FailsAt = Literal["llm", "step", "gate"]
+
+
 def _failed_rows_to_the_closer(
-    kind: JoinKind, closer: str, *, inside: bool = True, outputs: tuple[str, ...] = ("main",)
+    kind: JoinKind, closer: str, *, inside: bool = True, outputs: tuple[str, ...] = ("main",), at: FailsAt = "llm"
 ) -> CompositionState:
-    """The LLM step stands on a branch of the join or before the fork, and its ``on_error`` names the join."""
-    model = replace(_llm("a", "a_out") if inside else _llm("rows", "answers"), on_error=closer)
+    """The LLM step stands on a branch of the join or before the fork.
+
+    Its own ``on_error`` names the join, or that of a step or gate behind it on the branch.
+    """
+    behind: tuple[NodeSpec, ...] = ()
+    if at == "llm":
+        model = replace(_llm("a", "a_out") if inside else _llm("rows", "answers"), on_error=closer)
+    else:
+        model = _llm("a", "answers")
+        later = _plain("later", "answers", "a_out") if at == "step" else _gate("answers", routes={"true": "a_out", "false": "discard"})
+        behind = (replace(later, id="later", on_error=closer),)
     fork = _gate("rows" if inside else "answers", fork_to=("a", "b"), routes={"true": "fork", "false": "fork"})
     other = (_plain("plain_b", "b", "b_out"),) if inside else (_plain("plain_a", "a", "a_out"), _plain("plain_b", "b", "b_out"))
     join = replace(_join(kind, {"a": "a_out", "b": "b_out"}, "a"), id=closer)
     after = _safety(closer if kind == "coalesce" else "joined", "main")
-    return _draft({"source": "rows"}, model, fork, join, after, *other, outputs=outputs)
+    return _draft({"source": "rows"}, model, fork, join, after, *behind, *other, outputs=outputs)
 
 
 def _errors_of_a_ready_draft(state: CompositionState, data_dir: Path) -> list[str]:
@@ -624,21 +636,33 @@ def _ways_into(node_id: str, state: CompositionState) -> list[str | None]:
 
 
 @JOINS
+@pytest.mark.parametrize("at", ["llm", "step", "gate"])
 @pytest.mark.parametrize("closer", ["stop", "union"])
 def test_failed_rows_that_end_at_the_closer_of_their_branch_need_no_control(
-    kind: JoinKind, closer: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    kind: JoinKind, closer: str, at: FailsAt, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("ELSPETH_FINGERPRINT_KEY", "synthetic-fingerprint-key")
-    state = _failed_rows_to_the_closer(kind, closer)
+    state = _failed_rows_to_the_closer(kind, closer, at=at)
 
     assert control_coverage_findings(state, SAFETY) == ()
     assert _errors_of_a_ready_draft(state, tmp_path) == []
-    assert _ways_into(closer, state) == ["model", "plain_b"]
+    assert _ways_into(closer, state) == ["model" if at == "llm" else "later", "plain_b"]
     assert _ways_into("safety", state) == [closer]
     # The answers themselves still need it, and so do failed rows that reach an output.
     unsafe = tuple(replace(node, plugin="passthrough", options=OBSERVED) if node.id == "safety" else node for node in state.nodes)
     assert control_coverage_findings(replace(state, nodes=unsafe), SAFETY) != ()
-    assert control_coverage_findings(_failed_rows_to_the_closer(kind, closer, outputs=("main", closer)), SAFETY) != ()
+    assert control_coverage_findings(_failed_rows_to_the_closer(kind, closer, outputs=("main", closer), at=at), SAFETY) != ()
+
+
+@JOINS
+@pytest.mark.parametrize("blank_in", ["on_error", "id"])
+def test_the_name_of_the_closer_counts_without_blanks_around_it(kind: JoinKind, blank_in: str) -> None:
+    state = _failed_rows_to_the_closer(kind, "union")
+    changed = {"on_error": ("model", {"on_error": " union\n"}), "id": ("union", {"id": " union\n"})}
+    node_id, fields = changed[blank_in]
+    nodes = tuple(replace(node, **fields) if node.id == node_id else node for node in state.nodes)
+
+    assert control_coverage_findings(replace(state, nodes=nodes), SAFETY) == ()
 
 
 @JOINS

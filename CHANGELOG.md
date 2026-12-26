@@ -45,10 +45,10 @@ or an image.
   Web import refuses a YAML file with a missing gate choice. The message
   names `gates.item.on_error` and gives both choices.
 - **Names that differ only in capitals are refused.** Two sources `Orders` and `orders`, two outputs, two queues or two
-  settings that a run reads as one name stop the file or pipeline before it starts, and so do two such `ELSPETH_*`
-  variables. The message names both; rename or remove one. Earlier releases kept only the later of the two without a
-  message, and a file with two such queues ran. Check earlier runs of such a pipeline: rows of one source may be
-  missing, or rows may be in the other output's file.
+  settings that a run reads as one name stop the file or pipeline before it starts, and so do two such names in
+  `ELSPETH_*` variables. The message names both; rename or remove one. Earlier releases kept only the later of the two
+  without a message, and a file with two such queues ran. Check earlier runs of such a pipeline: rows of one source may
+  be missing, or rows may be in the other output's file.
 - **The YAML import refuses a pipeline that could not be opened afterwards.** Source, output and queue names, also those
   from an older export, must be in lower case, in the form the message shows. The present draft stays. Correct the file
   and import it again. Shared pipelines and library entries follow the same rule.
