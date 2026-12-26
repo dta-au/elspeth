@@ -834,8 +834,6 @@ files:
     dict[str, Any]: 2
   src/elspeth/web/composer/capability_skill.py:
     Mapping[str, Any]: 7
-  src/elspeth/web/composer/composition_completion.py:
-    Mapping[str, Any]: 2
   src/elspeth/web/composer/context_budget_apply.py:
     Mapping[str, object]: 1
   src/elspeth/web/composer/context_budget_history.py:
@@ -925,8 +923,7 @@ files:
     Mapping[str, Any]: 7
     dict[str, Any]: 1
   src/elspeth/web/composer/source_inspection.py:
-    Mapping[str, Any]: 3
-    boundary: 2
+    Mapping[str, Any]: 1
     dict[str, Any]: 5
   src/elspeth/web/composer/state.py:
     Mapping[str, Any]: 17
@@ -966,9 +963,9 @@ files:
   src/elspeth/web/composer/tools/declarations.py:
     Mapping[str, Any]: 1
   src/elspeth/web/composer/tools/generation.py:
-    Mapping[str, Any]: 20
+    Mapping[str, Any]: 2
     boundary: 4
-    dict[str, Any]: 2
+    dict[str, Any]: 1
     dict[str, object]: 2
   src/elspeth/web/composer/tools/mutation_responses.py:
     Mapping[str, object]: 1
@@ -1182,14 +1179,14 @@ files:
     dict[str, object]: 1
 totals:
   JsonSchemaNode: 3
-  Mapping[str, Any]: 675
+  Mapping[str, Any]: 653
   Mapping[str, object]: 340
   MutableMapping[str, Any]: 9
   PluginOptions: 0
   UnparsedObject: 0
-  boundary: 68
-  dict[str, Any]: 827
+  boundary: 66
+  dict[str, Any]: 826
   dict[str, object]: 390
   mapping[str, JsonValue]: 222
   mapping[str, wider Any]: 18
-  soft: 2262
+  soft: 2239

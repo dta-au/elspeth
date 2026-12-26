@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from types import MappingProxyType
-from typing import Annotated, Literal, Self, cast
+from typing import Annotated, Literal, Required, Self, TypedDict, cast
 
 from pydantic import (
     BaseModel,
@@ -201,6 +201,90 @@ class PreviewEdgeContract(_ResponseRecord):
     satisfied: bool
 
 
+class ProofEvidencePayload(TypedDict, total=False):
+    """What one proof diagnostic points at; :class:`ProofEvidence` admits the same keys.
+
+    A key is left out when it does not apply. A builder writes lists; the proof
+    outcome holds them frozen, as tuples.
+    """
+
+    source: Required[Literal["blob", "pipeline"]]
+    blob_id: str
+    source_name: str
+    node_id: str
+    output_name: str
+    node_type: str
+    plugin: str | None
+    field: str | None
+    fields: Sequence[str]
+    declared_type: str
+    observed_type: str
+    inferred_sample_type: str
+    source_runtime_type: str
+    source_schema_mode: str
+    source_plugin: str
+    error_class: str
+    observed_header_count: int
+    observed_headers_redacted: bool
+    declared_required_fields: Sequence[str]
+    missing_column_count: int
+    observed_column_count: int
+    observed_columns_redacted: bool
+    sample_row_index: int
+    url_candidates: Sequence[str]
+    duplicate_header_class_count: int
+    duplicate_header_column_count: int
+    duplicate_header_positions: Sequence[int]
+    header_values_redacted: bool
+    blob_source_count: int
+    max_blob_sources: int
+    max_declared_input_type_checks: int
+    max_declared_input_type_diagnostics: int
+    selected_record_count: int
+    sample_extra_record_count: int
+    all_rows_inspected: bool
+
+
+class ProofDiagnosticPayload(TypedDict):
+    """One finding of the source proof, as its detector builds it and the preview answers it."""
+
+    code: str
+    severity: Literal["blocking", "warning", "info"]
+    message: str
+    suggested_repair: str | None
+    evidence_locator: ProofEvidencePayload
+
+
+class StructuralCheckPayload(TypedDict):
+    """One failing tolerant-preflight check projected into the preview block."""
+
+    name: str
+    detail: str
+    outcome_code: str | None
+    affected_nodes: list[str]
+
+
+class StructuralErrorPayload(TypedDict):
+    """One error of the tolerant preflight, with the fields of the validation error."""
+
+    component_id: str | None
+    component_type: str | None
+    message: str
+    suggestion: str | None
+    error_code: str | None
+
+
+class StructuralPreviewPayload(TypedDict):
+    """The additive ``data["structural_preview"]`` payload (elspeth-229e9e8195)."""
+
+    is_valid: bool
+    confidence: Literal["equivalent", "provisional"]
+    masking_applied: bool
+    failing_checks: list[StructuralCheckPayload]
+    errors: list[StructuralErrorPayload]
+    note: str
+
+
 class ProofEvidence(_ResponseRecord):
     source: Literal["blob", "pipeline"]
     blob_id: str | None = None
@@ -261,6 +345,17 @@ class ProofDiagnostic(_ResponseRecord):
     message: str
     suggested_repair: str | None
     evidence_locator: ProofEvidence
+
+    def to_payload(self) -> ProofDiagnosticPayload:
+        """Return the admitted diagnostic in the form its detector built."""
+        return {
+            "code": self.code,
+            "severity": self.severity,
+            "message": self.message,
+            "suggested_repair": self.suggested_repair,
+            # Admitted above field by field; the dump leaves out what was not supplied.
+            "evidence_locator": cast(ProofEvidencePayload, self.evidence_locator.model_dump()),
+        }
 
 
 class PreviewSource(_ResponseRecord):

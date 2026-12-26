@@ -171,11 +171,6 @@ owed:
     sites:
       - {file: src/elspeth/web/composer/tools/_generation_schema_response.py, context: '_encode', position: 'cast', form: 'erasure:JsonValue', boundary: false, count: 2}
       - {file: src/elspeth/web/composer/tools/_generation_schema_response.py, context: '_encode', position: 'return', form: 'mapping[str, JsonValue]', boundary: false, count: 1}
-  - data: The identifier of a stored file.
-    closes_with: The typing of the reads of the draft.
-    sites:
-      - {file: src/elspeth/web/composer/tools/generation.py, context: '_csv_source_field_resolution_error_diagnostic', position: 'param:blob_id', form: 'erasure:object', boundary: false, count: 1}
-      - {file: src/elspeth/web/composer/tools/generation.py, context: '_csv_source_schema_config_error_diagnostic', position: 'param:blob_id', form: 'erasure:object', boundary: false, count: 1}
   - data: The structure response of the pipeline state tool.
     closes_with: The typing of the reads of the draft.
     sites:
@@ -533,31 +528,10 @@ owed:
   - data: The composition state or a part of it, read back by the Composer.
     closes_with: The typing of the reads of the draft.
     sites:
-      - {file: src/elspeth/web/composer/composition_completion.py, context: '_ProofRepairOutcome', position: 'annassign:blocking_diagnostics', form: 'Mapping[str, Any]', boundary: false, count: 1}
-      - {file: src/elspeth/web/composer/composition_completion.py, context: '_proof_repair_exhausted_validation', position: 'param:blocking_diagnostics', form: 'Mapping[str, Any]', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/redaction.py, context: 'redact_source_storage_path', position: 'annassign:redacted_sources', form: 'dict[str, Any]', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/redaction.py, context: 'redact_source_storage_path', position: 'param:state_dict', form: 'dict[str, Any]', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/redaction.py, context: 'redact_source_storage_path', position: 'return', form: 'dict[str, Any]', boundary: false, count: 1}
-      - {file: src/elspeth/web/composer/tools/generation.py, context: 'ProofEvaluated', position: 'annassign:diagnostics', form: 'Mapping[str, Any]', boundary: false, count: 1}
-      - {file: src/elspeth/web/composer/tools/generation.py, context: 'ProofUnavailable', position: 'annassign:diagnostics', form: 'Mapping[str, Any]', boundary: false, count: 1}
-      - {file: src/elspeth/web/composer/tools/generation.py, context: '_BlockingDiagnosticPayload', position: 'annassign:evidence_locator', form: 'Mapping[str, Any]', boundary: false, count: 1}
-      - {file: src/elspeth/web/composer/tools/generation.py, context: '_StructuralPreviewBlockDict', position: 'annassign:errors', form: 'dict[str, Any]', boundary: false, count: 1}
-      - {file: src/elspeth/web/composer/tools/generation.py, context: '_attribute_proof_diagnostic_to_source', position: 'param:diagnostic', form: 'Mapping[str, Any]', boundary: false, count: 1}
-      - {file: src/elspeth/web/composer/tools/generation.py, context: '_attribute_proof_diagnostic_to_source', position: 'return', form: 'Mapping[str, Any]', boundary: false, count: 1}
-      - {file: src/elspeth/web/composer/tools/generation.py, context: '_blocking_diagnostic', position: 'param:evidence_locator', form: 'Mapping[str, Any]', boundary: false, count: 1}
-      - {file: src/elspeth/web/composer/tools/generation.py, context: '_compute_proof_diagnostics_for_source', position: 'annassign:declared', form: 'Mapping[str, Any]', boundary: false, count: 1}
-      - {file: src/elspeth/web/composer/tools/generation.py, context: '_compute_proof_diagnostics_for_source', position: 'annassign:diagnostics', form: 'Mapping[str, Any]', boundary: false, count: 1}
-      - {file: src/elspeth/web/composer/tools/generation.py, context: '_compute_proof_diagnostics_for_source', position: 'return', form: 'Mapping[str, Any]', boundary: false, count: 1}
-      - {file: src/elspeth/web/composer/tools/generation.py, context: '_declared_input_type_diagnostics_for_observed_csv', position: 'annassign:diagnostics', form: 'Mapping[str, Any]', boundary: false, count: 1}
-      - {file: src/elspeth/web/composer/tools/generation.py, context: '_declared_input_type_diagnostics_for_observed_csv', position: 'return', form: 'Mapping[str, Any]', boundary: false, count: 1}
-      - {file: src/elspeth/web/composer/tools/generation.py, context: '_declared_input_type_diagnostics_for_observed_csv._mismatch_diagnostic', position: 'param:extra_evidence', form: 'Mapping[str, Any]', boundary: false, count: 1}
-      - {file: src/elspeth/web/composer/tools/generation.py, context: '_declared_input_type_diagnostics_for_observed_csv._mismatch_diagnostic', position: 'return', form: 'Mapping[str, Any]', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/tools/generation.py, context: '_execute_preview_pipeline', position: 'annassign:summary', form: 'dict[str, Any]', boundary: false, count: 1}
-      - {file: src/elspeth/web/composer/tools/generation.py, context: '_gate_expression_type_diagnostics_for_observed_csv', position: 'annassign:diagnostics', form: 'Mapping[str, Any]', boundary: false, count: 1}
-      - {file: src/elspeth/web/composer/tools/generation.py, context: '_gate_expression_type_diagnostics_for_observed_csv', position: 'return', form: 'Mapping[str, Any]', boundary: false, count: 1}
-      - {file: src/elspeth/web/composer/tools/generation.py, context: '_numeric_aggregation_diagnostics_for_observed_csv', position: 'annassign:diagnostics', form: 'Mapping[str, Any]', boundary: false, count: 1}
-      - {file: src/elspeth/web/composer/tools/generation.py, context: '_numeric_aggregation_diagnostics_for_observed_csv', position: 'return', form: 'Mapping[str, Any]', boundary: false, count: 1}
-      - {file: src/elspeth/web/composer/tools/generation.py, context: 'compute_proof_diagnostics', position: 'annassign:diagnostics', form: 'Mapping[str, Any]', boundary: false, count: 1}
   - data: The messages, tools or arguments of a model request.
     closes_with: The typing of the model request.
     sites:
@@ -659,8 +633,6 @@ owed:
   - data: A file reading or a file change of a composer tool.
     closes_with: The typing of file reads and file changes.
     sites:
-      - {file: src/elspeth/web/composer/source_inspection.py, context: 'derive_extra_column_risk', position: 'param:declared_fields', form: 'Mapping[str, Any]', boundary: false, count: 1}
-      - {file: src/elspeth/web/composer/source_inspection.py, context: 'derive_required_header_mismatch_risk', position: 'param:declared_fields', form: 'Mapping[str, Any]', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/source_inspection.py, context: 'facts_from_dict', position: 'param:d', form: 'Mapping[str, Any]', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/source_inspection.py, context: 'facts_to_dict', position: 'return', form: 'dict[str, Any]', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/tools/blobs.py, context: '_apply_inline_blob_marker', position: 'param:marker', form: 'dict[str, Any]', boundary: false, count: 1}
