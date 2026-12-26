@@ -1464,6 +1464,16 @@ class ComposerAsyncWorker:
                         ),
                         cancellation_observations=cancellations,
                     )
+                except SessionOperationRecordDamagedError as damage:
+                    # The writer above has ended, and nobody can settle a turn
+                    # of this session before the record is repaired by hand.
+                    # The turn stays as it is stored, and the next pass sets it
+                    # aside. The server goes on.
+                    self._complete_reconciled_projection(original_projection, (damage, *cancellations))
+                    original_work.assert_completed()
+                    self._adoption_recovery_pending.remove(key)
+                    del self._adoption_recovery_cancellations[key]
+                    raise
                 except (SessionOperationConflictError, asyncio.CancelledError) as acquisition_failure:
                     last_failure = acquisition_failure
                     if isinstance(acquisition_failure, asyncio.CancelledError):

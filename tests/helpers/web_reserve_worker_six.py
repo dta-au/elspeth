@@ -97,7 +97,7 @@ def code_for(tree, owners):
 GRAMMARS = {
     "_run_started": "3bac6518c02e38c7556a14d4b2db4d98d07fe26f623486fd93d158f8af13804f",
     "_run_started_under_lease": "daf38d630a65beb59e65af3a81a44ee074492814371c532a285113ad897c2b68",
-    "_reconcile_failed_adoption": "275bf719b88e638c990f9da7217588ed581cdfdee326dba3813d547dd4f41ce4",
+    "_reconcile_failed_adoption": "6953a8c18c62561cbf0d9f21f28dc2120f7aabe380856736a6b4896e7b26ba18",
     "_reserve_failed_terminal_projection": "2eac0f1a376009eea11cac52de3d2d70f6fad279400b87162b3a162dcdcbbe66",
     "_settle_failure": "ae4a49d8b16a30aa398d1dc69088ffff43b36d27e4059db27cef13faf9931ca8",
     "_recover_failed_adoption": "cc360dcce49988785bb88b1b30241f9d099e19654599b0f784b1856f33fb469e",

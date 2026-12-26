@@ -1205,6 +1205,9 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
 - A run in the Web interface that failed keeps its own error when the session
   database gives no answer at the run's end. The error of that wait used to
   take its place, also in the server log.
+- A Composer turn whose session has a damaged lease record no longer makes the
+  web server stop itself. That one turn stays as it is stored and is reported
+  in the server log; the other sessions go on.
 - A stop that ends a lock wait inside a row gives the row back to the queue,
   and a resume begins it again at once. The attempt that was cut off is
   recorded like that of any row a stop hands back: status `failed` with the
