@@ -39,7 +39,15 @@ from sqlalchemy.pool import StaticPool
 from elspeth.contracts.composer_audit import ComposerToolInvocation, ComposerToolStatus, ToolArgumentErrorCategory
 from elspeth.contracts.composer_effect_receipts import UserRequest
 from elspeth.contracts.composer_llm_audit import ComposerLLMCall, ComposerLLMCallStatus, ToolContractDialect
-from elspeth.contracts.composer_messages import ComposerMessage, SystemMessage, ToolResultMessage, UserMessage, lower_for_provider
+from elspeth.contracts.composer_messages import (
+    AssistantMessage,
+    ComposerMessage,
+    SystemMessage,
+    ToolCallRecord,
+    ToolResultMessage,
+    UserMessage,
+    lower_for_provider,
+)
 from elspeth.contracts.composer_planner_audit import (
     ComposerPlannerAttemptLedTo,
     ComposerPlannerAttemptOutcome,
@@ -1763,14 +1771,30 @@ def test_planner_retained_history_keys() -> None:
 
 def test_planner_transport_preserves_manifest_and_size() -> None:
     from elspeth.web.composer.capability_skill import build_planner_capability_manifest
+    from elspeth.web.composer.prompt_guard_rendering import json_content_parts
 
-    projection = lower_for_provider([SystemMessage(load_pipeline_capability_core(), cache_control=True), UserMessage(_origin().content)])
+    result = json.dumps({"success": True, "data": []})
+    projection = lower_for_provider(
+        [
+            SystemMessage(load_pipeline_capability_core(), cache_control=True),
+            UserMessage(_origin().content),
+            AssistantMessage(None, (ToolCallRecord("call-1", "list_sources", "{}"),)),
+            ToolResultMessage(
+                "call-1",
+                result,
+                json_content_parts(result),
+                ToolResultOrigin("list_sources", ToolResultVariant.COMPLETED),
+                cache_control=True,
+            ),
+        ]
+    )
     marked_messages = json.loads(canonical_json(projection.messages))
     tools = planner_tool_definitions(dialect=ToolContractDialect.NONE)
     schema = canonical_set_pipeline_schema()
     manifest = build_planner_capability_manifest(messages=marked_messages, tools=tools, canonical_schema=schema)
     size = pipeline_planner._planner_request_size(marked_messages, tools)
     transport_messages = projection.evidence.for_transport(marked_messages)
+    assert [row["role"] for row in transport_messages] == ["system", "user", "assistant", "tool"]
     assert build_planner_capability_manifest(messages=transport_messages, tools=tools, canonical_schema=schema) == manifest
     assert pipeline_planner._planner_request_size(transport_messages, tools) == size
 
