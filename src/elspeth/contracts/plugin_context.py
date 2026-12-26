@@ -17,7 +17,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
-from elspeth.contracts.audit import TokenRef
+from elspeth.contracts.audit import TokenRef, ValidationErrorSchemaMode
 from elspeth.contracts.call_data import RawCallPayload
 from elspeth.contracts.call_governance import LLMCallGovernance
 from elspeth.contracts.config.runtime import RuntimeRetryConfig
@@ -585,7 +585,7 @@ class PluginContext:
         self,
         row: Any,
         error: str,
-        schema_mode: str,
+        schema_mode: ValidationErrorSchemaMode,
         destination: str,
         *,
         contract_violation: ContractViolation | None = None,
@@ -600,7 +600,7 @@ class PluginContext:
             row: The row data that failed validation (may be non-dict for
                  malformed external data like JSON arrays containing primitives)
             error: Description of the validation failure
-            schema_mode: "fixed", "flexible", "observed", or "parse" (parse = file-level parse error)
+            schema_mode: Schema mode or source processing stage that rejected the row.
             destination: Sink name where row is routed, or "discard"
             contract_violation: Optional contract violation details for structured auditing
 

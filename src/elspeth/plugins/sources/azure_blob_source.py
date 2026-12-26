@@ -22,6 +22,7 @@ import structlog
 from pydantic import BaseModel, Field, JsonValue, ValidationError, field_validator, model_validator
 
 from elspeth.contracts import CallStatus, CallType, Determinism, PluginSchema, SourceRow
+from elspeth.contracts.audit import ValidationErrorSchemaMode
 from elspeth.contracts.contexts import SourceContext
 from elspeth.contracts.contract_builder import ContractBuilder, ContractFieldLimitExceeded, ContractRowRejected
 from elspeth.contracts.enums import RunMode
@@ -394,7 +395,7 @@ class AzureBlobSource(BaseSource):
     name = "azure_blob"
     determinism = Determinism.IO_READ
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:986d12b990e193fd"
+    source_file_hash: str | None = "sha256:76368d9107631e3b"
     config_model = AzureBlobSourceConfig
 
     usage_when_to_use: str = (
@@ -991,7 +992,7 @@ class AzureBlobSource(BaseSource):
         encoding = self._json_options.encoding
         data_key = self._json_options.data_key
 
-        def _record_file_level_error(error_msg: str, schema_mode: str) -> Iterator[SourceRow]:
+        def _record_file_level_error(error_msg: str, schema_mode: ValidationErrorSchemaMode) -> Iterator[SourceRow]:
             raw_row = {
                 "container": self._container,
                 "blob_path": self._blob_path,

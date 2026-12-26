@@ -6,6 +6,7 @@ import codecs
 import io
 from typing import override
 
+from elspeth.contracts.audit import ValidationErrorSchemaMode
 from elspeth.contracts.errors import ContractViolation
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.plugin_context import PluginContext, ValidationErrorToken
@@ -40,7 +41,7 @@ class _SampleContext(PluginContext):
         self,
         row: object,
         error: str,
-        schema_mode: str,
+        schema_mode: ValidationErrorSchemaMode,
         destination: str,
         *,
         contract_violation: ContractViolation | None = None,
