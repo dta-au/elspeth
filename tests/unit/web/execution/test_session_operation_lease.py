@@ -3084,7 +3084,10 @@ def _expected_recovery_refusal_handler(name: str) -> ast.ExceptHandler:
 # secret-value validation scope right after the obligation check, before
 # recover_run's own I/O. The refusal is a bare call that raises or returns
 # None, in the same place as the session-mismatch raise that follows it.
-_RECOVERY_REVIEWED_SHAPE = "ca068de549a7db84b04d39f37e949dc7afe7f3207496ecafaddd2d0d182cc77f"
+# Repinned 2026-12-26 after review: where the owner's account is not active, a
+# bare call that only logs takes what the recovery-required write decided,
+# before the return.
+_RECOVERY_REVIEWED_SHAPE = "4bfd9c19b48c70325b40bfea9aaa9982026538200ca37b6503589bfdbe2dd64a"
 
 
 def _exact_recovery_lease_owner_edges(
@@ -3607,7 +3610,8 @@ def _exact_recovery_lease_owner_edges(
             "Attribute[_create_loss_watcher].value/Call[self._create_loss_watcher].func/Assign.value": 1,
             "Attribute[_execution_obligation].value/Call[self._execution_obligation].func/Assign.value": 1,
             "Attribute[_join_loss_watcher].value/Call[self._join_loss_watcher].func/Await.value/Assign.value": 1,
-            "Attribute[_mark_recovery_required_unless_settled].value/Call[self._mark_recovery_required_unless_settled].func/Await.value/Expr.value": 4,
+            "Attribute[_mark_recovery_required_unless_settled].value/Call[self._mark_recovery_required_unless_settled].func/Await.value/Expr.value": 2,
+            "Attribute[_mark_recovery_required_unless_settled].value/Call[self._mark_recovery_required_unless_settled].func/Await.value/Call[_log_run_not_continued_for_its_owner].args[1]/Expr.value": 2,
             "Attribute[_materialize_durable_cancellation].value/Call[self._materialize_durable_cancellation].func/Await.value/Expr.value": 1,
             "Attribute[_principal_is_active].value/Assign.value": 2,
             "Attribute[_restore_admitted_run].value/Call[self._restore_admitted_run].func/Await.value/Assign.value": 2,

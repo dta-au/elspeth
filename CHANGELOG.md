@@ -821,6 +821,15 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
   `on_error`. Before, its reply was lost as soon as it read the pipeline.
 - The YAML import refuses a whole number beyond ±9007199254740991 and text that is not valid Unicode, and names the field;
   before, the pipeline was saved but could not be opened. Put a long ID in quotes.
+- When a store gives a Web run's worker no answer and the run goes on later, the log says `run_worker_ended_early` (a warning,
+  without the text of the database statement). It says `run_pipeline_failed` only for a run that has failed.
+- While the server reads and scans a large YAML import or a pipeline copied from the library, it answers other requests.
+  Before, they waited.
+- The YAML import refuses a date or time that does not exist, a number with thousands of digits and nesting beyond the
+  64 levels that a run reads, and says so. Before, it ended in a server error.
+- Loading an open chat again jumps to its newest message. Before, "Jump to latest" showed for about a second meanwhile.
+- With workflow governance, the log says `run_not_continued_for_its_owner` when a run waits because its owner's account is
+  not active or its session was archived. Before, nothing said why the run stood still.
 - A web run with thousands of LLM calls could finish its work and stay
   `running`; the server then stopped and could not start again (measured at
   6,000 calls, one millisecond from the database). Such a run now ends, and can
@@ -877,6 +886,7 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
 - `elspeth abandon` ends a run whose recorded release or latest checkpoint is
   damaged, so that its session can start a new run. When the run's own row is
   damaged, it refuses and names the reason.
+- When a session's lease record in the store is damaged while its run works, only that run ends; the server goes on.
 - A session that waits for a damaged run says so when a new run or its deletion
   is refused, and points to a new session. A request to stop such a run is
   answered in the same words; it is kept, and takes effect after the repair.

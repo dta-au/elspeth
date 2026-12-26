@@ -416,7 +416,7 @@ def _stored_value_is_undecodable(error: Exception, dialect: Dialect) -> BaseExce
 
 
 @contextmanager
-def _lease_row_read(conn: Connection, session_id: str) -> Iterator[None]:
+def _lease_row_read(dialect: Dialect, session_id: str) -> Iterator[None]:
     """Around the read of one session's lease row: a stored value that cannot be decoded is that record's damage, and is typed here.
 
     Nothing but that one read and the look at what it returned goes inside: a
@@ -426,7 +426,7 @@ def _lease_row_read(conn: Connection, session_id: str) -> Iterator[None]:
     try:
         yield
     except Exception as error:
-        damage = _stored_value_is_undecodable(error, conn.dialect)
+        damage = _stored_value_is_undecodable(error, dialect)
         if damage is None:
             raise
         _report_damaged_record(session_id, type(damage).__name__)
@@ -463,7 +463,7 @@ _DAMAGED_RECORDS_LOCK = Lock()
 def read_lease_row(conn: Connection, session_id: str, *, for_update: bool = False) -> Row[Any] | None:
     """One session's lease row for a reader outside the lease's own statements, through the same typed read."""
     statement = select(session_operation_fences_table).where(session_operation_fences_table.c.session_id == session_id)
-    with _lease_row_read(conn, session_id):
+    with _lease_row_read(conn.dialect, session_id):
         return _lease_row_as_written(conn.execute(statement.with_for_update() if for_update else statement).one_or_none())
 
 
@@ -1426,8 +1426,10 @@ class _RepositoryInterpretationMutations:
                     ),
                 )
             )
-        superseded_rows = connection.execute(
-            select(interpretation_events_table)
+        # Every edit of a step can leave one replaced review here, each with its
+        # whole draft: only the newest one of this term is ever read in full.
+        superseded_terms = connection.execute(
+            select(interpretation_events_table.c.id, interpretation_events_table.c.user_term)
             .where(
                 interpretation_events_table.c.session_id == state._session_id,
                 interpretation_events_table.c.affected_node_id == command.affected_node_id,
@@ -1437,6 +1439,15 @@ class _RepositoryInterpretationMutations:
             )
             .order_by(interpretation_events_table.c.created_at.desc(), interpretation_events_table.c.id.desc())
         ).all()
+        # A user-approved review always has its term: the schema refuses NULL for it.
+        if any(type(row.user_term) is not str for row in superseded_terms):
+            raise AuditIntegrityError("create_pending_interpretation_event: superseded review has malformed user_term")
+        superseded_id = next((row.id for row in superseded_terms if row.user_term.strip() == command_term), None)
+        superseded_rows = (
+            connection.execute(select(interpretation_events_table).where(interpretation_events_table.c.id == superseded_id)).all()
+            if superseded_id is not None
+            else []
+        )
         review_disabled = bool(
             connection.execute(
                 select(sessions_table.c.interpretation_review_disabled).where(sessions_table.c.id == state._session_id)
@@ -5407,7 +5418,7 @@ class _SessionOperationAuthorityRepository:
         raise NotImplementedError(f"{type(self).__name__} must provide a locked same-session transaction")
 
     def _select_fence(self, conn: Connection, *, session_id: str) -> Row[Any] | None:
-        with _lease_row_read(conn, session_id):
+        with _lease_row_read(conn.dialect, session_id):
             return _lease_row_as_written(
                 conn.execute(
                     select(session_operation_fences_table).where(session_operation_fences_table.c.session_id == session_id)
@@ -5731,14 +5742,13 @@ class _SessionOperationAuthorityRepository:
         """
         if type(session_id) is not UUID:
             raise ValueError("session_id must be a UUID")
-        with self._engine.connect() as conn:
-            row = conn.execute(
-                select(
-                    session_operation_fences_table.c.operation_id,
-                    session_operation_fences_table.c.lease_token,
-                    session_operation_fences_table.c.released_at,
-                ).where(session_operation_fences_table.c.session_id == str(session_id))
-            ).one_or_none()
+        session_id_text = str(session_id)
+        with self._engine.connect() as conn, _lease_row_read(self._engine.dialect, session_id_text):
+            row = _lease_row_as_written(
+                conn.execute(
+                    select(session_operation_fences_table).where(session_operation_fences_table.c.session_id == session_id_text)
+                ).one_or_none()
+            )
         if row is None or row.released_at is not None:
             return None
         return OperationIdentity(row.operation_id, row.lease_token)
@@ -6029,9 +6039,7 @@ class _SessionOperationAuthorityRepository:
         execution_release: bool = False,
     ) -> None:
         fence = context.fence
-        row = conn.execute(
-            select(session_operation_fences_table).where(session_operation_fences_table.c.session_id == fence.session_id)
-        ).one_or_none()
+        row = read_lease_row(conn, fence.session_id)
         if row is None:
             reason = FenceLossReason.MISSING
         elif row.operation_epoch != fence.operation_epoch:
@@ -6525,9 +6533,7 @@ class _SessionOperationAuthorityRepository:
         lease_expires_at: datetime,
         database_now: datetime,
     ) -> SessionOperationContext:
-        row = conn.execute(
-            select(session_operation_fences_table).where(session_operation_fences_table.c.session_id == child_session_id)
-        ).one_or_none()
+        row = read_lease_row(conn, child_session_id)
         if row is None or row.operation_kind != SessionOperationKind.SESSION_FORK.value or row.operation_epoch < 2:
             raise AuditIntegrityError("bound fork child has no SESSION_FORK authority")
         row_expiry = _ensure_utc(row.lease_expires_at)
@@ -6896,7 +6902,7 @@ class PostgresSessionOperationRepository(_SessionOperationAuthorityRepository):
             yield conn
 
     def _select_fence(self, conn: Connection, *, session_id: str) -> Row[Any] | None:
-        with _lease_row_read(conn, session_id):
+        with _lease_row_read(conn.dialect, session_id):
             return _lease_row_as_written(
                 conn.execute(
                     select(session_operation_fences_table)

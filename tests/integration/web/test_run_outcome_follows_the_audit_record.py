@@ -62,6 +62,8 @@ def _wait_out_the_store(monkeypatch: pytest.MonkeyPatch) -> None:
 
 #: The engine of every audit database that the application's workers opened in this test. Some are closed again.
 _WORKER_ENGINES: list[Engine] = []
+#: What refuses their connections now. It holds for a database that a worker opens meanwhile, too.
+_REFUSALS: list[Callable[..., None]] = []
 
 
 def _record_worker_databases(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -71,6 +73,8 @@ def _record_worker_databases(monkeypatch: pytest.MonkeyPatch) -> None:
     def record(*args: Any, **kwargs: Any) -> landscape_database.LandscapeDB:
         database = opened(*args, **kwargs)
         _WORKER_ENGINES.append(database.engine)
+        for refuse in _REFUSALS:
+            event.listen(database.engine, "checkout", refuse)
         return database
 
     monkeypatch.setattr(service_module, "open_landscape_db", record)
@@ -84,14 +88,16 @@ def _worker_without_a_connection(refused: Callable[[], bool] = lambda: True) -> 
         if refused():
             raise PoolTimeoutError("QueuePool limit reached, connection timed out")
 
-    engines = tuple(_WORKER_ENGINES)
-    for engine in engines:
+    for engine in tuple(_WORKER_ENGINES):
         event.listen(engine, "checkout", refuse)
+    _REFUSALS.append(refuse)
     try:
         yield
     finally:
-        for engine in engines:
-            event.remove(engine, "checkout", refuse)
+        _REFUSALS.remove(refuse)
+        for engine in tuple(_WORKER_ENGINES):
+            if event.contains(engine, "checkout", refuse):
+                event.remove(engine, "checkout", refuse)
 
 
 def _audit_path(run: _HeldRun) -> Path:
@@ -174,6 +180,11 @@ def told(run: _HeldRun, message: str) -> str:
     """What the page says of a run that ended here, with what the output file really holds."""
     rows_written = run.output_file.exists() and _output_ids(run) != []
     return f"{message} {WRITTEN_AGAIN if rows_written else NOTHING_WRITTEN}"
+
+
+def _told(logs: list[Any], run: _HeldRun, event: str) -> list[Any]:
+    """The lines of this event about the run."""
+    return [entry for entry in logs if entry["event"] == event and entry.get("run_id") == run.run_id]
 
 
 def _early_requests(run: _HeldRun, monkeypatch: pytest.MonkeyPatch) -> list[str]:
@@ -297,9 +308,11 @@ async def test_a_worker_that_cannot_read_the_audit_record_records_nothing_and_lo
             } == {"page": "running", "audit record": "running", "terminal writes": [], "terminal events": [], "output finalisations": []}
     told = [entry["event"] for entry in logs if "run_id" in entry and entry["run_id"] == run.run_id]
     assert [
-        event for event in told if event in {"run_pipeline_failed", "run_audit_record_not_read", "run_worker_failure_left_to_recovery"}
+        event
+        for event in told
+        if event in {"run_worker_ended_early", "run_pipeline_failed", "run_audit_record_not_read", "run_worker_failure_left_to_recovery"}
     ] == [
-        "run_pipeline_failed",
+        "run_worker_ended_early",
         "run_audit_record_not_read",
         "run_worker_failure_left_to_recovery",
     ]
@@ -334,7 +347,7 @@ async def test_a_worker_that_finds_its_runs_own_record_damaged_records_nothing_a
             monkeypatch.setattr(run.app.state.execution_service._early_recovery_passes, "request", lambda _run_id: None)
             monkeypatch.setattr(service_module, "read_audit_run_status", read_after_the_damage)
             with _worker_without_a_connection():
-                held_until = asyncio.create_task(run.until(lambda: "run_pipeline_failed" in {entry["event"] for entry in logs}))
+                held_until = asyncio.create_task(run.until(lambda: "run_worker_ended_early" in {entry["event"] for entry in logs}))
                 run.release.set()
                 await held_until
             await run.until(run.thread_has_left_the_run)
@@ -366,15 +379,20 @@ async def test_a_worker_that_finds_its_runs_own_record_damaged_records_nothing_a
     unread = [(entry["exc_class"], entry["unanswered"]) for entry in logs if entry["event"] == "run_audit_record_not_read"]
     assert unread == [("ValueError", False)]
     told_of_the_run = [entry["event"] for entry in logs if "run_id" in entry and entry["run_id"] == run.run_id]
-    assert told_of_the_run.count("run_pipeline_failed") == 1
+    assert (told_of_the_run.count("run_worker_ended_early"), told_of_the_run.count("run_pipeline_failed")) == (1, 0)
 
 
 @pytest.mark.integration
+@pytest.mark.parametrize("left_open_before", [False, True], ids=["the first worker", "a later worker with the same error"])
 @_bounded
 async def test_a_worker_that_finds_the_audit_store_itself_damaged_records_its_run_as_failed(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, left_open_before: bool
 ) -> None:
-    """A store that is no database any more is an answer: a run left on it would fail every recovery pass. Its own error is still told."""
+    """A store that is no database any more is an answer: a run left on it would fail every recovery pass.
+
+    Its own error is still told, once, and so is the run's failure: also when
+    an earlier worker left the run open with the same error.
+    """
     no_database = tmp_path / "no-database.db"
     no_database.write_bytes(b"this is not a database file" * 200)
     with structlog.testing.capture_logs() as logs:
@@ -384,16 +402,28 @@ async def test_a_worker_that_finds_the_audit_store_itself_damaged_records_its_ru
             def read_a_damaged_store(settings: Any, run_id: str) -> Any:
                 return read(settings.model_copy(update={"landscape_url": f"sqlite:///{no_database}"}), run_id)
 
+            if left_open_before:
+                # The first worker's error is told, and the run is left.
+                await _leave_the_run_to_driven_passes(run, monkeypatch)
+                assert len(_told(logs, run, "run_worker_ended_early")) == 1
             monkeypatch.setattr(service_module, "read_audit_run_status", read_a_damaged_store)
             with _worker_without_a_connection():
-                held_until = asyncio.create_task(run.until(lambda: "run_pipeline_failed" in {entry["event"] for entry in logs}))
-                run.release.set()
-                await held_until
+                if left_open_before:
+                    # The takeover meets the same error, and this time the run has failed.
+                    await _coordinator(run).recover()
+                    await run.until(lambda: "run_audit_record_not_read" in {entry["event"] for entry in logs})
+                else:
+                    held_until = asyncio.create_task(run.until(lambda: "run_worker_ended_early" in {entry["event"] for entry in logs}))
+                    run.release.set()
+                    await held_until
             await run.until(lambda: run.stored_status() != "running")
             assert (run.stored_status(), run.output_finalisations) == ("failed", [False])
     told = [entry["event"] for entry in logs if "run_id" in entry and entry["run_id"] == run.run_id]
-    assert told.count("run_pipeline_failed") == 1
-    assert told.index("run_pipeline_failed") < told.index("run_audit_record_not_read")
+    (failed,) = _told(logs, run, "run_pipeline_failed")
+    (ended_early,) = _told(logs, run, "run_worker_ended_early")
+    # The error once, however many workers met it, and once more as the run's failure.
+    assert failed["exc_class_chain"] == ended_early["exc_class_chain"]
+    assert told.index("run_worker_ended_early") < told.index("run_audit_record_not_read") < told.index("run_pipeline_failed")
     assert [entry["unanswered"] for entry in logs if entry["event"] == "run_audit_record_not_read"] == [False]
 
 

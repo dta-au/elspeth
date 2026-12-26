@@ -162,4 +162,5 @@ async def test_a_run_whose_worker_cannot_read_the_kept_input_waits_for_the_store
             store_is_back.set()
             final = await ended(second, run)
     assert (final.status, final.error) == ("completed", None)
-    assert [entry["event"] for entry in logs if entry["event"] == "run_pipeline_failed"] == ["run_pipeline_failed"]
+    told = [entry["event"] for entry in logs if entry["event"] in {"run_worker_ended_early", "run_pipeline_failed"}]
+    assert told == ["run_worker_ended_early"]  # Once, however often the store was away, and never as the run's failure.

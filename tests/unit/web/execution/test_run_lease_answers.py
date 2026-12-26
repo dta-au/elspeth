@@ -28,6 +28,7 @@ from structlog.testing import capture_logs
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.session_operation import SessionOperationKind
 from elspeth.web import async_workers
+from elspeth.web.coordination import lifecycle
 from elspeth.web.coordination.contracts import FenceLossReason, SessionOperationFenceLost
 from elspeth.web.coordination.lifecycle import _LEASE_END_CLOCK_SLACK_SECONDS, release_ended_run_leases
 from elspeth.web.coordination.repository import (
@@ -509,6 +510,24 @@ async def test_an_answer_that_is_damage_beside_a_look_nobody_answers_is_recorded
         assert [failure for failure in registry._failures if failure is raised.value] == [raised.value]
         assert _recovery_requested(registry)
         _witness_all(execution_fixture, registry)
+        assert not registry.has_pending_physical_owners()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("damage", ["a text that is no time", "a token that is no UTF-8"])
+async def test_a_look_that_finds_only_this_sessions_record_damaged_gives_up_only_this_lease(
+    store: _Store, execution_fixture: ExecutionTestCustody, damage: str
+) -> None:
+    async with _registry(execution_fixture) as registry:
+        lease = await _start(execution_fixture, registry, store, lease_seconds=3)
+        store.refused["release"] = 10**6
+        ended_run_leases.damage_the_record(store.engine, str(store.session_id), damage)
+        with capture_logs() as logs:
+            await lease.close()
+        await _the_loop_has_run()
+        assert str(lease.disposition) == "given_up"
+        assert registry._failures == [] and not _recovery_requested(registry)
+        assert _reports_of_the_store(logs) == [("session_operation.execution_lease_given_up", "error", "close", "answered")]
         assert not registry.has_pending_physical_owners()
 
 
@@ -1152,6 +1171,42 @@ async def test_a_close_in_a_session_whose_lease_record_cannot_be_read_gives_up_t
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("before_the_close", ["still damaged", "repaired", "a store that answers nobody", "a successor"])
+@pytest.mark.parametrize("damage", ["a text that is no time", "a token that is no UTF-8"])
+async def test_a_renewal_that_finds_its_lease_record_damaged_loses_that_lease_only(
+    store: _Store, execution_fixture: ExecutionTestCustody, damage: str, before_the_close: str
+) -> None:
+    """The renewal meets the damage while the run works. That ends this run's lease, whatever its close then meets, and never the server."""
+    cause = ended_run_leases.DAMAGED_RECORDS[damage][1]
+    async with _registry(execution_fixture) as registry:
+        # Renewed each second.
+        lease = await _start(execution_fixture, registry, store, lease_seconds=3)
+        with store.engine.connect() as connection:
+            written = dict(connection.execute(select(session_operation_fences_table)).mappings().one())
+        work = lease.create_task(asyncio.sleep(3600))
+        with capture_logs() as logs:
+            ended_run_leases.damage_the_record(store.engine, str(store.session_id), damage)
+            loss = await lease.wait_until_lost()
+            assert isinstance(loss, SessionOperationRecordDamagedError)
+            if before_the_close == "a store that answers nobody":
+                store.answers_nobody = True
+            elif before_the_close != "still damaged":
+                if before_the_close == "a successor":
+                    written["operation_epoch"] += 1
+                with store.engine.begin() as connection:
+                    connection.execute(update(session_operation_fences_table).values(written))
+            await lease.close()
+            store.answers_nobody = False
+            await _the_loop_has_run()
+        assert work.cancelled()
+        assert str(lease.disposition) == "lost"
+        assert registry._failures == [] and not _recovery_requested(registry)
+        assert not registry.has_pending_physical_owners()
+        assert _damaged_record_lines(logs) == [("warning", str(store.session_id), cause)]
+        await _a_start_in_another_session_is_served(execution_fixture, registry, store)
+
+
+@pytest.mark.asyncio
 async def test_a_whole_recovery_pass_goes_on_to_its_candidates_past_a_row_the_store_answers_with_an_error(
     store: _Store, execution_fixture: ExecutionTestCustody, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1308,17 +1363,67 @@ async def test_the_service_keeps_from_the_pass_what_its_own_process_still_holds(
 
 
 @pytest.mark.asyncio
-async def test_a_given_up_lease_is_reported_once_however_many_follow(store: _Store, execution_fixture: ExecutionTestCustody) -> None:
-    """A store that can be read and refuses its writes gives up every start; the loud line comes at most once a minute."""
+async def test_a_given_up_lease_is_reported_with_its_session_and_once_a_minute_for_each(
+    store: _Store, execution_fixture: ExecutionTestCustody, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A store that can be read and refuses its writes gives up every start; no other session hides behind the first."""
+    first, other = store.session_id, uuid4()
+    with store.engine.begin() as connection:
+        _make_session(connection, session_id=str(other))
+        seed_session_operation_fence(connection, other, owner_instance_id="seed")
+
+    async def give_up(session_id: UUID) -> None:
+        store.session_id = session_id
+        with pytest.raises(OperationalError):
+            await _start(execution_fixture, registry, store, lease_seconds=2)
+
     async with _registry(execution_fixture) as registry:
         store.refused["acquire"] = 10_000
         with capture_logs() as logs:
-            for _ in range(2):
-                with pytest.raises(OperationalError):
-                    await _start(execution_fixture, registry, store, lease_seconds=2)
+            for session_id in (first, first, other):
+                await give_up(session_id)
+            # The minute is over for the first session.
+            monkeypatch.setattr(lifecycle, "_GIVEN_UP_REPORT_SECONDS", 0.0)
+            await give_up(first)
+            monkeypatch.setattr(lifecycle, "_GIVEN_UP_REPORT_SECONDS", 60.0)
+            await give_up(first)
+            monkeypatch.setattr(lifecycle, "_GIVEN_UP_REPORT_SECONDS", 0.0)
+            await give_up(other)
         reports = [entry for entry in logs if entry["event"] == "session_operation.execution_lease_given_up"]
-        assert [(entry["log_level"], entry["at"], entry["given_up_since_last_report"]) for entry in reports] == [("error", "start", 1)]
+        assert [(entry["log_level"], entry["at"], entry["session_id"], entry["given_up_since_last_report"]) for entry in reports] == [
+            ("error", "start", str(first), 1),
+            ("error", "start", str(other), 1),
+            ("error", "start", str(first), 2),
+            # Given up within its minute, and said once that is over and another session reports.
+            ("error", "earlier", str(first), 1),
+            ("error", "start", str(other), 1),
+        ]
+        assert registry._given_up_reports.keys() == {other}
         assert registry._failures == [] and not _recovery_requested(registry)
+
+
+@pytest.mark.asyncio
+async def test_a_sessions_given_up_leases_are_all_counted_when_another_session_reports_first(
+    execution_fixture: ExecutionTestCustody,
+) -> None:
+    """A session's minute is over and another one reports: what the first still has to say is said then, and its entry goes."""
+    first, other = uuid4(), uuid4()
+    async with _registry(execution_fixture) as registry:
+        told = [
+            registry.take_given_up_report(session_id, now, every_seconds=60.0)
+            for session_id, now in (
+                (first, 0.0),
+                (first, 10.0),
+                (other, 61.0),
+                (first, 62.0),
+                (first, 63.0),
+                (first, 122.0),
+                (other, 300.0),
+            )
+        ]
+        assert told == [{first: 1}, {}, {first: 1, other: 1}, {first: 1}, {}, {first: 2}, {other: 1}]
+        # Nothing stays of a session whose minute is over.
+        assert registry._given_up_reports.keys() == {other}
 
 
 # ---- no free worker -----------------------------------------------------------------------------

@@ -135,6 +135,8 @@ _RENEWAL_FINISHED_RETAINED = 1_024
 # this soon (or after the ordinary interval, when that is shorter), until the
 # lease's own end. Any other renewal error loses the lease at once.
 _RENEWAL_RETRY_PAUSE_SECONDS = 1.0
+# The first failed attempt in a row is logged, then every attempt that this many pauses follow: about one a minute.
+_RENEWAL_RETRIES_FOR_EACH_LINE = 60
 # SQLite stamps lease expiry with CURRENT_TIMESTAMP, which has whole-second
 # resolution, so its expiry can fall up to a second before the monotonic
 # reading plus the lease length. The lease's own end reserves that second.
@@ -461,8 +463,9 @@ CLOSE_RELEASE_AFTER_RENEWAL_FAILURE = CloseReleaseAfterRenewalFailure(
 )
 
 
-# A lease that is given up is reported loudly, but at most this often: a store
-# whose lease statements get no answer would otherwise report every start.
+# A lease that is given up is reported loudly, but at most this often for one
+# session: a store whose lease statements get no answer would otherwise report
+# every start of that session.
 _GIVEN_UP_REPORT_SECONDS = 60.0
 # What the store answers to a statement of a lease that holds its session no
 # longer: it ran out, it is released already, or a later operation has the session.
@@ -599,6 +602,9 @@ async def _look_at_the_store(obligation: ExecutionAcquisitionObligation, cancell
         )
         return _LOOK_DECIDES_NOTHING
     except Exception as own_fault:
+        if _is_record_damage(own_fault):
+            # The row was read: the store works, and only this session's record is damaged.
+            return _LOOK_ANSWERED
         # Not the store's answer: a fault of this process, recorded like any other.
         registry.record_failure(own_fault)
         return _LOOK_DECIDES_NOTHING
@@ -642,15 +648,25 @@ def _is_record_damage(error: BaseException) -> bool:
 def _report_given_up(
     obligation: ExecutionAcquisitionObligation, *, at: Literal["start", "close"], error: BaseException, look: _StoreLook
 ) -> None:
-    unreported = obligation.registry.take_given_up_report(time.monotonic(), every_seconds=_GIVEN_UP_REPORT_SECONDS)
-    if unreported:
+    unreported = obligation.registry.take_given_up_report(obligation.session_id, time.monotonic(), every_seconds=_GIVEN_UP_REPORT_SECONDS)
+    for session_id, count in unreported.items():
+        if session_id != obligation.session_id:
+            slog.error(
+                "session_operation.execution_lease_given_up",
+                session_id=str(session_id),
+                at="earlier",
+                given_up_since_last_report=count,
+                operator_action="the last line about this session names the cause",
+            )
+            continue
         # exc_info is deliberately omitted: SQLAlchemy cause chains carry the
         # database URL.
         slog.error(
             "session_operation.execution_lease_given_up",
+            session_id=str(session_id),
             at=at,
             exc_class=type(error).__name__,
-            given_up_since_last_report=unreported,
+            given_up_since_last_report=count,
             look="answered" if look.answered else "unanswered",
             operator_action=(
                 "check the session store: it can be read, but a run's lease statement got no usable answer"
@@ -1553,6 +1569,8 @@ class SessionOperationLease:
         return expired
 
     def _log_renewal_retry(self, error: Exception, *, consecutive_failures: int) -> None:
+        if (consecutive_failures - 1) % _RENEWAL_RETRIES_FOR_EACH_LINE:
+            return
         # exc_info is deliberately omitted: SQLAlchemy cause chains carry the
         # database URL.
         slog.warning(
@@ -1837,7 +1855,10 @@ class SessionOperationLease:
                 and (release_error is release.statement_error or isinstance(release_error, WORKER_ADMISSION_REFUSED))
             )
             renewal_decidable = isinstance(renewal_error, (SessionOperationFenceLost, SQLAlchemyError, WORKER_ADMISSION_REFUSED))
-            own_errors = [] if pure_loss else [(release_error, release_decidable), (renewal_error, renewal_decidable)]
+            # A renewal that met a damaged record needs no decision: it was answered,
+            # about this session alone, and reported there. This lease is lost by it.
+            unsettled_renewal_error = None if renewal_error is not None and _is_record_damage(renewal_error) else renewal_error
+            own_errors = [] if pure_loss else [(release_error, release_decidable), (unsettled_renewal_error, renewal_decidable)]
             decided = [error for error, decidable in own_errors if error is not None and decidable]
             undecidable = [error for error, decidable in own_errors if error is not None and not decidable]
             # Any other failure or a cancellation beside them is this process's own

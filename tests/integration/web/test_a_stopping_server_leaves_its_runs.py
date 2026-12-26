@@ -583,7 +583,7 @@ async def test_a_run_still_waiting_for_a_worker_is_left_and_run_by_the_next_serv
                 assert _stored(engine, queued_id) == ("completed", ["completed"])
                 assert sorted(_output_ids(queued_output)) == ["1", "2", "3"]
     events = [entry["event"] for entry in logs if "run_id" in entry and entry["run_id"] == queued_id]
-    assert "run_left_to_the_next_process" in events and "run_pipeline_failed" not in events
+    assert "run_left_to_the_next_process" in events and not {"run_worker_ended_early", "run_pipeline_failed"} & set(events)
 
 
 @pytest.mark.integration

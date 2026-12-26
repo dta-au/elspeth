@@ -566,6 +566,16 @@ reasons:
       Thawed copy of the owned PluginAssistanceExample.before (Mapping[str, object]), an open plugin configuration
       sketch whose keys depend on the plugin. It replaces the removed dict[str, Any] return and Any parameter of
       _serialize_plugin_assistance_example.
+  - file: src/elspeth/web/composer/yaml_importer.py
+    context: _reject_too_deep_or_too_long
+    position: param:document
+    form: erasure:object
+    boundary: false
+    count: 1
+    reason: >-
+      The value that yaml.load returned for an imported pipeline, before anything has checked it. The function reads
+      only exact dict, list, tuple, set and int types, returns nothing and raises RuntimeYamlImportError for nesting or
+      whole numbers that a run or an export cannot hold; the typed reading of the document follows it.
   - file: src/elspeth/web/execution/envelope.py
     context: _exact_env_reference_as_marker
     position: param:held

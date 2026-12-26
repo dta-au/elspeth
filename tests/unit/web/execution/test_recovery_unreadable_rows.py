@@ -112,6 +112,28 @@ async def test_a_row_the_store_cannot_hand_out_sets_only_its_own_run_aside(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("saga_state", ["start_intent", "terminal"])
+@pytest.mark.parametrize(
+    ("status", "error_type"),
+    [pytest.param("'no status'", "AuditIntegrityError", id="unknown"), pytest.param(NOT_UTF_8, "OperationalError", id="not UTF-8")],
+)
+async def test_a_damaged_status_is_reported_whatever_the_saga_says(stored: _Stored, saga_state: str, status: str, error_type: str) -> None:
+    """Without a status that the list knows, no other column may keep the run out of it."""
+    stored.write("runs", "saga_state", "id", f"'{saga_state}'")
+    stored.write("runs", "status", "id", status)
+    with capture_logs() as logs:
+        for _pass in range(2):
+            assert await stored.coordinator.recover() == frozenset()
+        assert _reports(logs) == [("run_recovery_record_damaged", str(stored.broken.id), error_type)]
+        assert stored.visited == [str(stored.sound.id)] * 2
+        # Repaired: the run is sound again and has nothing left to recover.
+        stored.write("runs", "finished_at", "id", "started_at")
+        stored.write("runs", "status", "id", "'completed'")
+        await stored.coordinator.recover()
+    assert stored.coordinator._execution.set_damaged_runs.call_args.args == ({},)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("column", ["id", "session_id"])
 @pytest.mark.parametrize("value", ["'private text'", NOT_UTF_8, "x'fd'"], ids=["no id", "not UTF-8", "no text"])
 async def test_run_rows_without_a_valid_id_are_counted_once_and_hold_up_no_other_run(

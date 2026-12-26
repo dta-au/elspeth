@@ -5583,15 +5583,14 @@ _REVIEWED_READ_CONNECTIONS: tuple[WriterIdentity, ...] = (
         authority="SessionOperationAuthority",
         connection_escape=False,
     ),
-    # One select of a session's lease row (operation id, lease token,
-    # released_at) on a connection of its own, closed before the method
-    # returns; it takes no lock and writes nothing.
+    # One select of a session's lease row on a connection of its own, closed
+    # before the method returns; it takes no lock and writes nothing.
     WriterIdentity(
         path="src/elspeth/web/coordination/repository.py",
         symbol="_SessionOperationAuthorityRepository.unreleased_holder",
         table="<sessions-write-connection>",
         operation="write_connection",
-        fingerprint="6902da74aec36a9d",
+        fingerprint="f6039bb53c7f61b9",
         ordinal=1,
         authority="SessionOperationAuthority",
         connection_escape=False,
@@ -5993,7 +5992,7 @@ _REVIEWED_READ_CONNECTIONS: tuple[WriterIdentity, ...] = (
         symbol="SessionServiceImpl.list_interpretation_events._sync",
         table="<sessions-write-connection>",
         operation="write_connection",
-        fingerprint="7f5a11e9c45d2b5c",
+        fingerprint="94a8053935ac20ee",
         ordinal=1,
         authority=None,
         connection_escape=False,

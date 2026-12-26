@@ -175,6 +175,11 @@ async def test_a_worker_without_an_answer_from_the_audit_store_leaves_its_run_to
     assert ended == ("completed", "completed", ["completed"])
     assert written == ["1", "2", "3"]
     assert (len(away), refused_thread) == (outages, [])
+    # Nothing failed, so no line says so, and the store's own error is told by its class, not with its text.
+    assert not [entry for entry in logs if entry["event"] == "run_pipeline_failed"]
+    ended_early = [entry for entry in logs if entry["event"] == "run_worker_ended_early"]
+    assert [(entry["log_level"], entry["exc_class"], entry["exc_message"]) for entry in ended_early] == [("warning", "TimeoutError", None)]
+    assert ended_early[0]["traceback_frames"]
     left = [entry for entry in logs if entry["event"] == "run_worker_failure_left_to_recovery"]
     # Left once for each outage, and said once: the same cause is not logged again.
     assert requests == [run.run_id] * outages
@@ -216,7 +221,8 @@ async def test_an_audit_store_held_in_the_middle_of_a_run_costs_it_only_time(
     assert written == ["1", "2", "3"]
     assert (paid, attempts) == ([1, 2, 3], (3, 3))
     assert requests == []
-    assert [entry for entry in logs if entry["event"] == "run_worker_failure_left_to_recovery"] == []
+    left_or_failed = {"run_worker_failure_left_to_recovery", "run_worker_ended_early", "run_pipeline_failed"}
+    assert [entry["event"] for entry in logs if entry["event"] in left_or_failed] == []
 
 
 @pytest.mark.integration

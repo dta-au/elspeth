@@ -1206,6 +1206,23 @@ def _log_failure_before_recording(event: str, *, run_id: str, exc: BaseException
     )
 
 
+def _log_worker_ended_early(*, run_id: str, exc: BaseException, failed_node_id: str | None) -> None:
+    """Keep the error of a worker whose run is most likely continued: not the run's failure, so no error.
+
+    A database error's text is its statement, which tells an operator nothing
+    here: the class and the frames say what got no answer.
+    """
+    slog.warning(
+        "run_worker_ended_early",
+        run_id=run_id,
+        exc_class=type(exc).__name__,
+        exc_class_chain=_exception_class_chain(exc),
+        exc_message=None if isinstance(exc, SQLAlchemyError) else _operator_exc_message(exc),
+        failed_node_id=failed_node_id,
+        traceback_frames=_structural_traceback_frames(exc),
+    )
+
+
 def _operator_failure_diagnostic(
     *,
     class_chain: Sequence[str],
@@ -1613,6 +1630,21 @@ class WorkerRecoveryRefusalResult(Enum):
     DECLINED = "declined"
 
 
+def _log_run_not_continued_for_its_owner(run_id: UUID, decided: WorkerRecoveryRefusalResult) -> None:
+    """The one trace of a run whose owner may not run anything now, and that was set aside for it: no later pass looks at it again."""
+    if decided is not WorkerRecoveryRefusalResult.DECLINED:
+        # The run has its ending, or the next pass looks again.
+        return
+    slog.warning(
+        "run_not_continued_for_its_owner",
+        run_id=str(run_id),
+        operator_action=(
+            "the account of the run's owner is not active, or its session was archived; the run is not continued. "
+            "Once the account is active again, its user can stop the run and start it anew"
+        ),
+    )
+
+
 class ExecutionServiceImpl:
     """Pipeline execution service with ThreadPoolExecutor backend.
 
@@ -1704,8 +1736,9 @@ class ExecutionServiceImpl:
         # failure that showed it; replaced as a whole.
         self._damaged_runs: Mapping[str, str] = {}
         # Runs whose worker failed without an ending, with the failure that was
-        # logged. Each recovery pass may start such a run again.
-        self._left_open: dict[str, tuple[str, ...]] = {}
+        # logged, and whether as the run's failure. Each recovery pass may
+        # start such a run again.
+        self._left_open: dict[str, tuple[tuple[str, ...], bool]] = {}
         self._lease_completion_futures: set[Future[None]] = set()
         # Runs whose worker reached the engine and then left them to recovery,
         # by the obligation that still holds their session lease. The worker
@@ -3824,8 +3857,11 @@ class ExecutionServiceImpl:
             if session.archived_at is not None or (
                 not self._trained_operator_mode and (active is None or not await run_sync_in_worker(active, session.user_id))
             ):
-                await self._mark_recovery_required_unless_settled(
-                    run.id, session_operation_lease, RecoveryRequiredReason.COMPATIBILITY_MISMATCH
+                _log_run_not_continued_for_its_owner(
+                    run.id,
+                    await self._mark_recovery_required_unless_settled(
+                        run.id, session_operation_lease, RecoveryRequiredReason.COMPATIBILITY_MISMATCH
+                    ),
                 )
                 return False
             try:
@@ -3868,8 +3904,11 @@ class ExecutionServiceImpl:
             if session.archived_at is not None or (
                 not self._trained_operator_mode and (active is None or not await run_sync_in_worker(active, session.user_id))
             ):
-                await self._mark_recovery_required_unless_settled(
-                    run.id, session_operation_lease, RecoveryRequiredReason.COMPATIBILITY_MISMATCH
+                _log_run_not_continued_for_its_owner(
+                    run.id,
+                    await self._mark_recovery_required_unless_settled(
+                        run.id, session_operation_lease, RecoveryRequiredReason.COMPATIBILITY_MISMATCH
+                    ),
                 )
                 return False
         if restored is None:
@@ -6118,9 +6157,19 @@ class ExecutionServiceImpl:
             # of them can cost the run its own error. A signal that finds no
             # audit record to ask is the event loop shutting down. A run that
             # was left open may fail again in each pass, and is logged once for that.
+            # An error that says nothing about how the run would go on is the
+            # worker's, and the run's only once its audit record ends it below.
             class_chain = tuple(_exception_class_chain(exc))
-            logged = self._left_open.get(run_id) == class_chain
-            if exc is not diagnosed_failure and (may_have_an_audit_record or not exc_is_signal) and not logged:
+            earlier_chain, failure_logged = self._left_open.get(run_id, ((), False))
+            logged = earlier_chain == class_chain
+            only_the_worker_ended = self._waits_for_its_repair(exc)
+            tells_failure = (
+                exc is not diagnosed_failure and (may_have_an_audit_record or not exc_is_signal) and not (logged and failure_logged)
+            )
+            if tells_failure and only_the_worker_ended:
+                if not logged:
+                    _log_worker_ended_early(run_id=run_id, exc=exc, failed_node_id=failed_node_id)
+            elif tells_failure:
                 _log_failure_before_recording("run_pipeline_failed", run_id=run_id, exc=exc, failed_node_id=failed_node_id)
             # Only a run that recovery started reads kept inputs, and it does so
             # before the engine has it: there may be no audit record to ask yet.
@@ -6138,7 +6187,7 @@ class ExecutionServiceImpl:
                         handed_to_engine=handed_to_engine,
                         operator_action="none; the next recovery pass settles or continues this run",
                     )
-                self._left_open[run_id] = class_chain
+                self._left_open[run_id] = (class_chain, not only_the_worker_ended or (logged and failure_logged))
                 if handed_to_engine:
                     # A failure before the engine waits for the periodic pass:
                     # asking at once would repeat the same setup at once.
@@ -6147,12 +6196,14 @@ class ExecutionServiceImpl:
                 # damaged, or that a store gave no answer, waits: it does not
                 # use up its continuations. Only hand-overs that never moved the
                 # engine seat are counted, so this needs no look at how far this one came.
-                if self._takeover_got_no_answer is not None and self._waits_for_its_repair(exc):
+                if self._takeover_got_no_answer is not None and only_the_worker_ended:
                     # Before the lease is released, so before a pass can take the run again.
                     self._loop.call_soon_threadsafe(self._takeover_got_no_answer, run_id)
                 if exc_is_signal or exc is diagnosed_failure:
                     raise
                 return None
+            if tells_failure and only_the_worker_ended:
+                _log_failure_before_recording("run_pipeline_failed", run_id=run_id, exc=exc, failed_node_id=failed_node_id)
             # A run that failed in the engine has ended, also when the server
             # stops; one that failed in its set-up may have met that stop.
             bridged_run.ended = handed_to_engine and may_have_an_audit_record
