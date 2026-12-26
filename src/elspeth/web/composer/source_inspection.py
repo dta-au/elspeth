@@ -1399,7 +1399,7 @@ def derive_extra_column_risk(
     # against declared names verbatim. Case-folding here hid exactly the
     # mismatch this check exists to flag — the runtime never folds case.
     declared = {name for field in declared_fields if (name := _declared_field_name(field)) is not None}
-    resolved_headers = _runtime_resolved_observed_headers(facts, field_mapping=field_mapping)
+    resolved_headers = runtime_resolved_observed_headers(facts, field_mapping=field_mapping)
     missing = tuple(h for h in resolved_headers if h not in declared)
     return missing
 
@@ -1429,11 +1429,11 @@ def derive_required_header_mismatch_risk(
     # observed headers against declared names verbatim, exactly as the
     # source's model_validate will. Case-folding here reported "no risk" for
     # a declaration that discards 100% of rows.
-    observed = set(_runtime_resolved_observed_headers(facts, field_mapping=field_mapping))
+    observed = set(runtime_resolved_observed_headers(facts, field_mapping=field_mapping))
     return tuple(name for name in required_names if name not in observed)
 
 
-def _runtime_resolved_observed_headers(
+def runtime_resolved_observed_headers(
     facts: SourceInspectionFacts,
     *,
     field_mapping: Mapping[str, str] | None,

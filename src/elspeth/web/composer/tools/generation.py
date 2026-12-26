@@ -68,6 +68,7 @@ from elspeth.web.composer.source_inspection import (
     inspect_blob_content,
     inspect_csv_source_content,
     inspect_json_source_content,
+    runtime_resolved_observed_headers,
 )
 from elspeth.web.composer.state import (
     _LLM_SYSTEM_PROMPT_MISSING_EXPLANATION,
@@ -4332,6 +4333,17 @@ def _compute_proof_diagnostics_for_source(
             )
             return diagnostics
 
+    # The source resolves its columns before it reads a row, whatever its schema says.
+    field_mapping: dict[str, str] | None = None
+    field_resolution_failed = False
+    if source.plugin == "csv":
+        try:
+            field_mapping = _csv_source_field_mapping(source.options)
+            runtime_resolved_observed_headers(facts, field_mapping=field_mapping)
+        except ValueError as exc:
+            diagnostics.append(_csv_source_field_resolution_error_diagnostic(blob_id=blob_id, facts=facts, exc=exc))
+            field_resolution_failed = True
+
     # 1. Fixed CSV schema omits observed columns + discard => silent all-row drop.
     if facts.source_kind in {"csv", "json", "jsonl"}:
         # ``source.options`` is composer/user-authored configuration re-read
@@ -4348,7 +4360,7 @@ def _compute_proof_diagnostics_for_source(
         # (quarantine-equivalent: record what we found, skip the dependent
         # schema-mismatch analysis for this blob) rather than being allowed to
         # escape and crash the preview_pipeline tool. This mirrors the
-        # ``_csv_source_field_mapping`` try/except below. The typed
+        # ``_csv_source_field_mapping`` try/except above. The typed
         # ``SchemaConfig`` it returns replaces the prior raw-dict probing of
         # mode/fields; declared field specs are bridged back into the spec form
         # ``derive_*_risk`` consumes via ``to_dict()`` so the typed field
@@ -4370,38 +4382,9 @@ def _compute_proof_diagnostics_for_source(
             schema_config = None
         if schema_config is not None and schema_config.mode in {"fixed", "flexible"}:
             declared: tuple[Mapping[str, Any], ...] = tuple(schema_config.to_dict()["fields"] or ())
-            field_mapping: dict[str, str] | None = None
-            field_resolution_failed = False
-            if source.plugin == "csv":
-                try:
-                    field_mapping = _csv_source_field_mapping(source.options)
-                except ValueError as exc:
-                    diagnostics.append(
-                        _csv_source_field_resolution_error_diagnostic(
-                            blob_id=blob_id,
-                            facts=facts,
-                            exc=exc,
-                        )
-                    )
-                    field_resolution_failed = True
-
             missing_declared: tuple[str, ...] = ()
             if not field_resolution_failed and source.plugin == "csv":
-                try:
-                    missing_declared = derive_required_header_mismatch_risk(
-                        facts,
-                        declared,
-                        field_mapping=field_mapping,
-                    )
-                except ValueError as exc:
-                    diagnostics.append(
-                        _csv_source_field_resolution_error_diagnostic(
-                            blob_id=blob_id,
-                            facts=facts,
-                            exc=exc,
-                        )
-                    )
-                    field_resolution_failed = True
+                missing_declared = derive_required_header_mismatch_risk(facts, declared, field_mapping=field_mapping)
             if missing_declared and source.on_validation_failure == "discard":
                 observed_header_count = len(facts.observed_headers or ())
                 diagnostics.append(
@@ -4436,20 +4419,7 @@ def _compute_proof_diagnostics_for_source(
             elif schema_config.mode == "fixed" and not field_resolution_failed:
                 missing: tuple[str, ...] = ()
                 if source.plugin == "csv":
-                    try:
-                        missing = derive_extra_column_risk(
-                            facts,
-                            declared,
-                            field_mapping=field_mapping,
-                        )
-                    except ValueError as exc:
-                        diagnostics.append(
-                            _csv_source_field_resolution_error_diagnostic(
-                                blob_id=blob_id,
-                                facts=facts,
-                                exc=exc,
-                            )
-                        )
+                    missing = derive_extra_column_risk(facts, declared, field_mapping=field_mapping)
                     if missing and source.on_validation_failure == "discard":
                         diagnostics.append(
                             _blocking_diagnostic(

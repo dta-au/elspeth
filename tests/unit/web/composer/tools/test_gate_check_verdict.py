@@ -700,7 +700,8 @@ def test_a_text_source_over_a_csv_file_is_not_read_as_csv() -> None:
 
 
 def test_a_source_that_cannot_read_the_file_gives_no_finding() -> None:
-    assert _found(_ONE_BAD_ROW, _gate(_FIRST_LETTER), options={"field_mapping": {"absent": "x"}}) == []
+    mapping = {"field_mapping": {"absent": "x"}}
+    assert _found(_ONE_BAD_ROW, _gate(_FIRST_LETTER), options=mapping, also_blocks=("csv_source_field_resolution_error",)) == []
 
 
 def test_the_text_explains_why_no_row_gets_through_without_offering_on_error() -> None:
