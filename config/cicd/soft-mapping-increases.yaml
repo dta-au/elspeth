@@ -270,10 +270,6 @@ owed:
     sites:
       - {file: src/elspeth/web/composer/tools/transforms.py, context: '_apply_guarded_node_option_patch', position: 'annassign:data', form: 'mapping[str, JsonValue]', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/tools/transforms.py, context: '_execute_upsert_node', position: 'annassign:data', form: 'mapping[str, JsonValue]', boundary: false, count: 1}
-  - data: The text edits of a node option patch, already admitted.
-    closes_with: The typing of source, output and node edits.
-    sites:
-      - {file: src/elspeth/web/composer/tools/transforms.py, context: '_apply_exact_substring_edits', position: 'param:edits', form: 'erasure:nested Any', boundary: false, count: 1}
   - data: The shared fields of the planner's plugin contract.
     closes_with: The typing of the planner texts.
     sites:
@@ -291,11 +287,6 @@ owed:
       - {file: src/elspeth/web/composer/tool_batch.py, context: '_preserve_candidate_review_requirements', position: 'annassign:normalized_sources', form: 'mapping[str, JsonValue]', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/tool_batch.py, context: '_preserve_candidate_review_requirements.with_reviews', position: 'return', form: 'mapping[str, JsonValue]', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/tool_batch.py, context: '_prevalidation_feedback_seed', position: 'param:candidate_data', form: 'erasure:Any', boundary: true, count: 1}
-      - {file: src/elspeth/web/composer/tool_batch.py, context: 'run_tool_batch', position: 'annassign:candidate', form: 'erasure:Any', boundary: false, count: 1}
-      - {file: src/elspeth/web/composer/tool_batch.py, context: 'run_tool_batch._append_tool_outcome', position: 'param:_tool_call', form: 'erasure:Any', boundary: false, count: 1}
-      - {file: src/elspeth/web/composer/tool_batch.py, context: 'run_tool_batch._append_tool_outcome', position: 'param:response', form: 'erasure:Any', boundary: false, count: 1}
-      - {file: src/elspeth/web/composer/tool_batch.py, context: 'run_tool_batch._do_dispatch', position: 'return', form: 'erasure:Any', boundary: false, count: 1}
-      - {file: src/elspeth/web/composer/tool_batch.py, context: 'run_tool_batch._version_after', position: 'param:_result', form: 'erasure:Any', boundary: false, count: 1}
   - data: The plugin schemas ELSPETH adds to a tool result.
     closes_with: The typing of the pipeline candidate.
     sites:
@@ -733,6 +724,7 @@ owed:
       - {file: src/elspeth/web/composer/redaction.py, context: 'redact_arg_error_response', position: 'return', form: 'dict[str, object]', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/tool_batch.py, context: '_prevalidation_feedback_seed', position: 'return', form: 'Mapping[str, Any]', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/tool_batch.py, context: 'run_tool_batch', position: 'annassign:pre_call_timeout_payload', form: 'dict[str, Any]', boundary: false, count: 1}
+      - {file: src/elspeth/web/composer/tool_batch.py, context: 'run_tool_batch._append_tool_outcome', position: 'param:response', form: 'Mapping[str, Any]', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/tool_batch.py, context: 'run_tool_batch._arg_error_payload_factory', position: 'return', form: 'Mapping[str, Any]', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/tools/_common.py, context: 'ToolResult', position: 'annassign:data', form: 'Mapping[str, object]', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/tools/sessions.py, context: '_build_set_pipeline_candidate', position: 'annassign:data', form: 'dict[str, Any]', boundary: false, count: 1}
@@ -793,9 +785,6 @@ owed:
       - {file: src/elspeth/composer_mcp/session.py, context: '<module>', position: 'annassign:fcntl_module', form: 'erasure:Any', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/pipeline_planner.py, context: '_log_schema_precheck_rejection', position: 'param:errors', form: 'erasure:nested Any', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/pipeline_planner.py, context: '_structural_schema_violations', position: 'param:errors', form: 'erasure:nested Any', boundary: false, count: 1}
-      - {file: src/elspeth/web/composer/provider_errors.py, context: 'chained_provider_status', position: 'annassign:lower_status', form: 'erasure:object', boundary: false, count: 1}
-      - {file: src/elspeth/web/composer/provider_errors.py, context: 'chained_provider_status', position: 'annassign:wrapper_status', form: 'erasure:object', boundary: false, count: 1}
-      - {file: src/elspeth/web/composer/provider_errors.py, context: 'classify_provider_failure', position: 'annassign:status', form: 'erasure:object', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/redaction.py, context: 'walk_model_schema', position: 'param:model', form: 'erasure:Any', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/state.py, context: 'ValidationProbeCache.__exit__', position: 'param:*exc_info', form: 'erasure:object', boundary: false, count: 1}
   - data: Interpretation review rows that ELSPETH wrote, in an older field set.
@@ -847,10 +836,6 @@ owed:
     sites:
       - {file: src/elspeth/web/execution/diagnostics.py, context: '_node_state_error_envelope', position: 'param:payload', form: 'erasure:nested Any', boundary: true, count: 1}
       - {file: src/elspeth/web/execution/diagnostics.py, context: '_summarize_error_payload_for_llm', position: 'param:error_payload', form: 'erasure:nested Any', boundary: true, count: 1}
-  - data: The identity of a splice error, one of two fixed tuples.
-    closes_with: The typing of source, output and node edits.
-    sites:
-      - {file: src/elspeth/web/composer/tools/transforms.py, context: '_splice_error_identity', position: 'return', form: 'erasure:nested Any', boundary: false, count: 1}
   - data: The knob fields of a plugin schema. KnobField decides the keys.
     closes_with: The typing of the reads of the draft.
     sites:
@@ -875,8 +860,6 @@ owed:
   - data: The name of a plugin, text or nothing.
     closes_with: The typing of source, output and node edits.
     sites:
-      - {file: src/elspeth/web/composer/tools/_common.py, context: '_plugin_selection_violation', position: 'param:name', form: 'erasure:object', boundary: false, count: 1}
-      - {file: src/elspeth/web/composer/tools/_common.py, context: '_validate_plugin_name', position: 'param:name', form: 'erasure:object', boundary: false, count: 1}
       - {file: src/elspeth/web/plugin_policy/models.py, context: 'PluginId.for_name', position: 'param:name', form: 'erasure:object', boundary: false, count: 1}
   - data: The name of a stream, text or nothing.
     closes_with: The typing of source, output and node edits.
@@ -939,10 +922,6 @@ owed:
       - {file: src/elspeth/web/composer/tools/_common.py, context: '_SetPipelineNodePayload', position: 'annassign:trigger', form: 'mapping[str, JsonValue]', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/tools/state_responses.py, context: '_require_tool_trigger', position: 'param:trigger', form: 'mapping[str, JsonValue]', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/yaml_generator.py, context: 'LoweredAggregationEntry', position: 'annassign:trigger', form: 'mapping[str, JsonValue]', boundary: false, count: 1}
-  - data: The two keys plugin_type and name of a get_plugin_schema call.
-    closes_with: The typing of the reads of received arguments.
-    sites:
-      - {file: src/elspeth/web/composer/tool_batch.py, context: 'run_tool_batch', position: 'read', form: 'key read', boundary: false, count: 2}
   - data: The validation result of the runtime check, dumped from ValidationResult.
     closes_with: 'The tool contracts: each tool gets its own argument and result model.'
     sites:

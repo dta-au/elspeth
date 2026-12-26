@@ -932,7 +932,7 @@ files:
   src/elspeth/web/composer/stored_tool_invocation.py:
     mapping[str, JsonValue]: 7
   src/elspeth/web/composer/tool_batch.py:
-    Mapping[str, Any]: 2
+    Mapping[str, Any]: 3
     dict[str, Any]: 1
     mapping[str, JsonValue]: 6
   src/elspeth/web/composer/tool_dictionary/yaml_contracts.py:
@@ -1181,7 +1181,7 @@ files:
     dict[str, object]: 1
 totals:
   JsonSchemaNode: 3
-  Mapping[str, Any]: 652
+  Mapping[str, Any]: 653
   Mapping[str, object]: 345
   MutableMapping[str, Any]: 9
   PluginOptions: 3
@@ -1191,4 +1191,4 @@ totals:
   dict[str, object]: 386
   mapping[str, JsonValue]: 222
   mapping[str, wider Any]: 18
-  soft: 2234
+  soft: 2235
