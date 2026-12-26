@@ -20,7 +20,7 @@ def _text(kind: ExpressionEvaluationKind, field: str | None = "price", absent_fi
 # turns a test red (without pinning a whole paragraph byte for byte).
 _DISTINGUISHING_PHRASE: dict[str, str] = {
     "incompatible_types": "explicit numeric type",
-    "missing_key": "shorter than the header",
+    "missing_key": "looks up a key",
     "index_out_of_range": "length first",
     "division_by_zero": "divisor",
     "arithmetic_overflow": "too large to represent",
@@ -86,14 +86,20 @@ def test_no_kind_carries_another_kinds_instruction(kind: ExpressionEvaluationKin
     assert _DISTINGUISHING_PHRASE[other] not in f"{message} {repair}"
 
 
-def test_missing_key_names_both_causes_and_inspect_source() -> None:
-    message, repair = _text("missing_key")
+def test_missing_key_of_a_field_no_row_carries_points_at_the_name() -> None:
+    message, repair = _text("missing_key", absent_fields=("prcie",))
+    assert "'prcie'" in message and "not a column of the source" in message
     assert "inspect_source" in repair
-    assert "field name" in repair.lower()
-    assert "not a column of the source" in message
-    assert "shorter than the header" in message
-    assert "first rows of the file" in message  # the check is over a sample
-    assert "row.get(" in repair  # an exit when the names are right but rows are short
+    assert "runtime_headers" in repair
+    # The source drops rows that are shorter than the header: that is no cause here.
+    assert "short" not in f"{message} {repair}"
+
+
+def test_missing_key_inside_the_condition_does_not_blame_a_field() -> None:
+    # A dictionary written in the condition, or a %-format, can lack a key although every field is there.
+    message, repair = _text("missing_key")
+    assert "not a column" not in message
+    assert "inspect_source" not in repair
 
 
 def test_division_by_zero_points_at_the_divisor() -> None:
@@ -124,7 +130,7 @@ def test_incompatible_types_with_an_absent_field_checks_the_name_before_typing()
     assert "inspect_source" in repair
     # The name check comes first, and the typing repair is conditional, not certain.
     assert repair.index("inspect_source") < repair.index("explicit numeric type")
-    assert "Only if the names are right" in repair
+    assert "Only if every name is right" in repair
 
 
 def test_incompatible_types_without_an_absent_field_is_the_unconditional_typing_repair() -> None:
@@ -145,19 +151,14 @@ def test_unknown_kind_is_refused_not_defaulted() -> None:
         _gate_evaluation_failure_text(unknown, node_id="g", condition="c", field=None, absent_fields=())
 
 
-@pytest.mark.parametrize(
-    ("kind", "absent_fields"),
-    (("missing_key", ()), ("incompatible_types", ("order_amount",))),
-)
-def test_a_runtime_name_the_raw_keyed_sample_lacks_has_a_way_out(kind: ExpressionEvaluationKind, absent_fields: tuple[str, ...]) -> None:
-    # The preview keys sampled rows by the RAW header spelling; a gate written with
-    # the normalized runtime name is blocked although it is correct at runtime. The
-    # text must say so and leave the model a move that is not "rename to the raw name".
+@pytest.mark.parametrize("kind", _ALL_KINDS)
+@pytest.mark.parametrize("absent_fields", [(), ("order_amount",)])
+def test_no_text_calls_the_check_itself_wrong(kind: ExpressionEvaluationKind, absent_fields: tuple[str, ...]) -> None:
     message, repair = _text(kind, absent_fields=absent_fields)
     text = f"{message} {repair}"
-    assert "raw header spelling" in text
-    assert "runtime_headers" in text
-    assert "tell the user" in repair
+    assert "raw header spelling" not in text
+    assert "cannot judge" not in text
+    assert "tell the user" not in text
 
 
 def test_incompatible_types_does_not_claim_typing_is_the_only_cause() -> None:
@@ -165,5 +166,3 @@ def test_incompatible_types_does_not_claim_typing_is_the_only_cause() -> None:
     # no numeric declaration cures them: the repair must also point inside the condition.
     _, repair = _text("incompatible_types")
     assert "the incompatibility is elsewhere in the condition" in repair
-    _, repair_absent = _text("incompatible_types", absent_fields=("price",))
-    assert "merely short" in repair_absent

@@ -772,6 +772,8 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
 
 ### Fixed
 
+- The check of a gate over a CSV file reads the file as its source does, for example with another delimiter.
+  It refuses only a gate that is certain to fail the run.
 - A text file that contains a link runs without a step that fetches the page. The check of the source refused such a pipeline.
 - A message in a fork of a conversation with a refused plugin option no longer ends with an error; a fork that failed this way can continue.
   The tool rows of a conversation can be listed after such a refusal and in a draft with more than 64 findings.

@@ -3,9 +3,7 @@
 from __future__ import annotations
 
 import ast
-import csv
 import hmac
-import io
 import re
 from collections import Counter
 from collections.abc import Callable, Iterable, Mapping
@@ -24,6 +22,7 @@ from elspeth.contracts.freeze import deep_thaw, freeze_fields
 from elspeth.contracts.plugin_assistance import ComposerHint, ComposerHintWire, PluginAssistanceExample
 from elspeth.contracts.plugin_protocols import SinkProtocol, SourceProtocol, TransformProtocol
 from elspeth.contracts.schema import FieldDefinition, get_aggregation_contract_options, get_raw_schema_config
+from elspeth.contracts.schema_contract import PipelineRow
 from elspeth.contracts.session_operation import SessionOperationContext
 from elspeth.contracts.trust_boundary import observation_boundary, trust_boundary
 from elspeth.contracts.value_source import get_catalog_values
@@ -48,6 +47,7 @@ from elspeth.web.blobs.protocol import BlobIntegrityError
 from elspeth.web.catalog.protocol import PluginKind
 from elspeth.web.composer._producer_resolver import ProducerEntry, ProducerResolver, is_source_producer_id, source_producer_id
 from elspeth.web.composer._validation_probe import prepare_validation_probe_options
+from elspeth.web.composer.csv_source_sample import CSVSourceSample, sample_csv_source
 from elspeth.web.composer.error_codes import EXACT_VALIDATION_EXPLANATION_FACTS as EXACT_VALIDATION_EXPLANATION_FACTS
 from elspeth.web.composer.hint_requirements import validate_hint_requirements
 from elspeth.web.composer.redaction import _JsonInteger, _OmittableString
@@ -3124,63 +3124,6 @@ def _source_schema_mode(source: SourceSpec) -> str | None:
     return mode.strip().lower()
 
 
-def _csv_record_is_terminated(record_text: str, record: list[str], *, delimiter: str) -> bool:
-    """Whether ``record_text`` (the final record of a cut prefix) is a whole record.
-
-    A trailing newline can still belong to an open quoted field. Re-parsing the
-    record with one more newline appended leaves it unchanged only when the
-    record really ended at that newline (the same test ``source_inspection``
-    applies to its sample tail). Works on structure only; no value is inspected.
-    """
-    if not record_text.endswith(("\r", "\n")):
-        return False
-    return next(csv.reader(io.StringIO(record_text + "\n", newline=""), delimiter=delimiter)) == record
-
-
-def _sample_csv_rows(
-    content: bytes,
-    *,
-    filename: str,
-    total_size_bytes: int,
-    max_rows: int = 100,
-) -> tuple[dict[str, str], ...]:
-    """Bounded rows from the head of an observed CSV, never including a cut record.
-
-    ``content`` is a prefix of a blob of ``total_size_bytes``. When the byte cut
-    (``len(sample) < total_size_bytes``) lands inside a record, that record
-    lacks its trailing fields, and a correct gate condition would fail on it.
-    It is therefore excluded; a blob that was not cut keeps its final record
-    even without a terminator. A prefix too short to hold a complete header
-    yields no rows.
-    """
-    sample = content[: 8 * 1024]
-    cut = total_size_bytes > len(sample)
-    text = sample.decode("utf-8", errors="replace")
-    delimiter = "\t" if filename.lower().endswith(".tsv") else ","
-    stream = io.StringIO(text, newline="")
-    reader = csv.reader(stream, delimiter=delimiter)
-    header: list[str] | None = None
-    rows: list[dict[str, str]] = []
-    record_start = 0
-    for record in reader:
-        record_end = stream.tell()
-        record_text = text[record_start:record_end]
-        record_start = record_end
-        if cut and record_end == len(text) and not _csv_record_is_terminated(record_text, record, delimiter=delimiter):
-            break
-        if header is None:
-            header = record
-            continue
-        if not record:
-            continue
-        if len(rows) >= max_rows:
-            break
-        # Short rows lack their trailing keys and extra values have no key, as
-        # with ``csv.DictReader``'s defaults.
-        rows.append(dict(zip(header, record, strict=False)))
-    return tuple(rows)
-
-
 def _row_fields_referenced_by_condition(condition: str) -> tuple[str, ...]:
     tree = ast.parse(condition, mode="eval")
     fields: list[str] = []
@@ -3208,39 +3151,45 @@ def _row_fields_referenced_by_condition(condition: str) -> tuple[str, ...]:
     return tuple(dict.fromkeys(fields))
 
 
+@dataclass(frozen=True, slots=True)
+class _GateSampleFailure:
+    """A sampled row on which a gate's condition could not be evaluated."""
+
+    row_index: int
+    kind: ExpressionEvaluationKind
+
+
 def _gate_expression_type_diagnostics_for_observed_csv(
     state: CompositionState,
     source_name: str,
     source: SourceSpec,
     *,
     blob_id: str,
-    filename: str,
     content: bytes,
     total_size_bytes: int,
 ) -> list[Mapping[str, Any]]:
-    """Evaluate provably field-preserving source-fed gates against sampled rows.
-
-    Observed CSV sources emit raw strings because there are no declared field
-    types to coerce against. A gate such as ``row['amount'] >= 1000`` is
-    syntactically valid but fails at runtime when the evaluator compares
-    ``str`` with ``int``. This preview proof step uses the same expression
-    evaluator against bounded raw rows and reports the type mismatch without
-    surfacing row values.
-    """
-    if _source_schema_mode(source) != "observed":
+    """Check sampled source rows and block only evaluation failures certain to end the run."""
+    if source.plugin != "csv" or _source_schema_mode(source) != "observed":
+        return []
+    if not any(node.node_type == "gate" for node in state.nodes):
         return []
 
-    rows = _sample_csv_rows(content, filename=filename, total_size_bytes=total_size_bytes)
-    if not rows:
+    sample = sample_csv_source(source, content=content, total_size_bytes=total_size_bytes)
+    if not sample.rows:
         return []
 
+    rows = sample.rows
+    resolver = _proof_producer_resolver(state)
+    parsers = {
+        node.condition: ExpressionParser(node.condition)
+        for node in state.nodes
+        if node.node_type == "gate" and node.condition is not None and _validate_gate_expression(node.condition) is None
+    }
+    paths = _SampledRowPaths(state, source.on_success, rows, parsers)
     diagnostics: list[Mapping[str, Any]] = []
-    gate_nodes = (node for node in state.nodes if node.node_type == "gate" and node.condition is not None)
-    for node in gate_nodes:
+    for node in state.nodes:
         condition = node.condition
-        if condition is None:
-            continue
-        if _validate_gate_expression(condition) is not None:
+        if node.node_type != "gate" or condition is None or condition not in parsers:
             continue
         fields = _row_fields_referenced_by_condition(condition)
         if not fields or not all(
@@ -3248,12 +3197,13 @@ def _gate_expression_type_diagnostics_for_observed_csv(
                 state,
                 node.input,
                 source_name=source_name,
-                field_name=field_name,
+                field_name=rows[0].contract.find_name(field_name) or field_name,
+                resolver=resolver,
             )
             for field_name in fields
         ):
             continue
-        parser = ExpressionParser(condition)
+        parser = parsers[condition]
         field = fields[0] if fields else None
         if parser.has_string_amplification_risk():
             # THREAT-001: str repetition / printf-formatting over observed
@@ -3286,40 +3236,12 @@ def _gate_expression_type_diagnostics_for_observed_csv(
                 )
             )
             continue
+        failures: list[_GateSampleFailure] = []
         for row_index, row in enumerate(rows):
             try:
                 parser.evaluate(row)
             except ExpressionEvaluationError as exc:
-                # Names this condition reads that the failing row does not
-                # carry: names only, no value. Tells a misspelt (or short-row)
-                # ``row.get('typo')`` from a real string-vs-number mismatch.
-                absent_fields = tuple(name for name in fields if name not in row)
-                message, suggested_repair = _gate_evaluation_failure_text(
-                    exc.kind,
-                    node_id=node.id,
-                    condition=condition,
-                    # Only a single-field condition can name the field to type;
-                    # with several, ``fields[0]`` may be a string-compared one.
-                    field=field if len(fields) == 1 else None,
-                    absent_fields=absent_fields,
-                )
-                diagnostics.append(
-                    _blocking_diagnostic(
-                        code="gate_expression_type_mismatch_against_source_schema",
-                        message=message,
-                        suggested_repair=suggested_repair,
-                        evidence_locator={
-                            "source": "blob",
-                            "blob_id": str(blob_id),
-                            "node_id": node.id,
-                            "field": field,
-                            "fields": list(fields),
-                            "sample_row_index": row_index,
-                            "source_schema_mode": "observed",
-                        },
-                    )
-                )
-                break
+                failures.append(_GateSampleFailure(row_index=row_index, kind=exc.kind))
             except MemoryError:
                 # Belt-and-braces behind the amplification predicate: a
                 # resource event must not receive the schema-typing repair.
@@ -3349,7 +3271,86 @@ def _gate_expression_type_diagnostics_for_observed_csv(
                     )
                 )
                 break
+        else:
+            if not failures:
+                continue
+            blocking_failure = _blocking_gate_failure(
+                failures,
+                node=node,
+                sample=sample,
+                single_source=len(state.sources) == 1,
+                paths=paths,
+            )
+            blocking = blocking_failure is not None
+            failure = blocking_failure or failures[0]
+            message, suggested_repair = _gate_failure_text_with_verdict(
+                failure.kind,
+                node=node,
+                condition=condition,
+                # The name to declare in a schema is the runtime name; with several fields the one to type is unknown.
+                field=(rows[0].contract.find_name(fields[0]) or fields[0]) if len(fields) == 1 else None,
+                absent_fields=tuple(name for name in fields if name not in rows[failure.row_index]),
+                blocking=blocking,
+                every_sampled_row_fails=len(failures) == len(rows),
+            )
+            code = "gate_expression_type_mismatch_against_source_schema"
+            locator = {
+                "source": "blob",
+                "blob_id": str(blob_id),
+                "node_id": node.id,
+                "field": field,
+                "fields": list(fields),
+                "sample_row_index": failure.row_index,
+                "source_schema_mode": "observed",
+            }
+            if blocking:
+                diagnostics.append(
+                    _blocking_diagnostic(code=code, message=message, suggested_repair=suggested_repair, evidence_locator=locator)
+                )
+            else:
+                diagnostics.append(
+                    {
+                        "code": code,
+                        "severity": "warning",
+                        "message": message,
+                        "suggested_repair": suggested_repair,
+                        "evidence_locator": locator,
+                    }
+                )
     return diagnostics
+
+
+def _gate_failure_text_with_verdict(
+    kind: ExpressionEvaluationKind,
+    *,
+    node: NodeSpec,
+    condition: str,
+    field: str | None,
+    absent_fields: tuple[str, ...],
+    blocking: bool,
+    every_sampled_row_fails: bool,
+) -> tuple[str, str]:
+    message, repair = _gate_evaluation_failure_text(kind, node_id=node.id, condition=condition, field=field, absent_fields=absent_fields)
+    if node.on_error is None:
+        if blocking:
+            message += f" Gate '{node.id}' has no on_error, so the first such row ends the whole run."
+        else:
+            message += (
+                " Whether such a row reaches the gate is not certain; if one does, it ends the whole run, "
+                "as the gate has no on_error. This finding does not stop the run."
+            )
+        if not every_sampled_row_fails:
+            repair += " If such rows are expected, set the gate's on_error to an output or to 'discard'."
+    elif blocking:
+        message += " No row of the source gets through, so the run cannot succeed."
+    elif every_sampled_row_fails:
+        message += (
+            " It fails on every sampled row. Rows that fail here leave through on_error. Whether the run succeeds without them "
+            "is not certain, so this finding does not stop the run."
+        )
+    else:
+        message += " Rows that fail here leave through on_error; this finding does not stop the run."
+    return message, repair
 
 
 _GATE_EVALUATION_WITHHELD_NOTE: Final[str] = (
@@ -3390,17 +3391,11 @@ def _gate_evaluation_failure_text(
             if absent_fields:
                 names = ", ".join(repr(name) for name in absent_fields)
                 return (
-                    f"{subject} fails against sampled observed CSV rows before runtime. It reads {names}, which the "
-                    "sampled row it failed on does not carry; row.get() of an absent field yields None, and None "
-                    "cannot be compared, so a misspelt field name is reported as a type failure. Otherwise observed CSV source values "
-                    f"are strings unless the source schema declares explicit field types. {_GATE_EVALUATION_WITHHELD_NOTE}",
-                    f"First compare {names} with the source's observed field names (call inspect_source) and "
-                    "correct a misspelt name in the gate condition. This check keys each sampled row by the file's raw "
-                    "header spelling, while the runtime row keys are the normalized names (runtime_headers); if the "
-                    "condition already uses a runtime name, tell the user the preview cannot judge it rather than "
-                    "renaming it to the raw spelling. If the names are right and the sampled row is merely short, "
-                    "guard the read, for example row.get('<field>') is not None and <condition>. Only if the "
-                    "names are right, the rows are complete and the field is "
+                    f"{subject} reads {names}, which the sampled row does not carry. "
+                    "row.get() of an absent field yields None, so a comparison can fail with incompatible types. "
+                    f"{_GATE_EVALUATION_WITHHELD_NOTE}",
+                    f"Compare {names} with the source's field names (call inspect_source; runtime_headers are the names in the run, before the source's field_mapping) "
+                    "and correct a misspelt name in the gate condition. Only if every name is right and the field is "
                     "meant to be numeric, patch the source schema to declare it with an explicit numeric type, for "
                     "example schema.mode='fixed' or 'flexible' with schema.fields including <field>: int, then "
                     "re-run preview_pipeline.",
@@ -3417,18 +3412,21 @@ def _gate_evaluation_failure_text(
                 "the one that mixes types.",
             )
         case "missing_key":
+            if absent_fields:
+                names = ", ".join(repr(name) for name in absent_fields)
+                description = (
+                    "which is not a column of the source, neither by its runtime name nor by its header"
+                    if len(absent_fields) == 1
+                    else "none of which is a column of the source by runtime name or header"
+                )
+                return (
+                    f"{subject} looks up a key that is not there. It reads {names}, {description}. {_GATE_EVALUATION_WITHHELD_NOTE}",
+                    f"Compare {names} with the source's field names (call inspect_source and check runtime_headers, then apply the source's field_mapping). "
+                    "Correct the name in the gate condition or the source's field_mapping, then re-run preview_pipeline.",
+                )
             return (
-                f"{subject} reads a field that a sampled observed CSV row does not carry. Either the name is not "
-                "a column of the source, or that row is shorter than the header, or the name is a normalized "
-                "runtime name (this check keys each sampled row by the file's raw header spelling); the check "
-                f"covers only the first rows of the file. It is not a field-typing mismatch. {_GATE_EVALUATION_WITHHELD_NOTE}",
-                "Compare every field name the condition reads with the source's observed field names "
-                "(call inspect_source) and correct a misspelt name in the gate condition or the source "
-                "column mapping. If the names are right, some data rows are short: fix the source data or guard "
-                "the read, for example row.get('<field>') is not None and <condition>, then re-run preview_pipeline. "
-                "If the condition already uses a runtime name from runtime_headers, the preview cannot judge it: "
-                "do not rename it to the raw spelling, and tell the user the preview check is blocking a name "
-                "that is correct at runtime.",
+                f"{subject} looks up a key that is not there. {_GATE_EVALUATION_WITHHELD_NOTE}",
+                "Check the keys of the mapping in the condition, then re-run preview_pipeline.",
             )
         case "index_out_of_range":
             return (
@@ -3572,11 +3570,135 @@ def _value_transform_preserves_field(node: NodeSpec, field_name: str) -> bool:
     return True
 
 
+def _proof_producer_resolver(state: CompositionState) -> ProducerResolver:
+    return ProducerResolver.build(
+        source=None,
+        sources=state.sources,
+        nodes=state.nodes,
+        sink_names=frozenset(output.name for output in state.outputs),
+    )
+
+
+def _gate_targets(node: NodeSpec, row: PipelineRow, parsers: Mapping[str, ExpressionParser]) -> tuple[str, ...] | ExpressionEvaluationKind:
+    """The connections the gate sends the row to, none when that is not known, or why its condition fails."""
+    if node.condition is None or node.condition not in parsers or node.routes is None:
+        return ()
+    parser = parsers[node.condition]
+    if parser.has_string_amplification_risk():
+        return ()
+    try:
+        result = parser.evaluate(row)
+    except ExpressionEvaluationError as exc:
+        return exc.kind
+    except MemoryError:
+        return "unexpected_error"
+    if type(result) is bool:
+        label = "true" if result else "false"
+    elif type(result) is str:
+        label = result
+    else:
+        return ()
+    if label not in node.routes:
+        return ()
+    target = node.routes[label]
+    if target == "fork":
+        return tuple(node.fork_to or ())
+    return (target,)
+
+
+@dataclass(frozen=True, slots=True)
+class _RowPath:
+    """What is certain about one sampled row in the run.
+
+    ``fails_at`` names the gates that the row reaches unchanged and whose
+    condition fails on it. ``may_pass``: the row, or a copy of it, may go on
+    to an output.
+    """
+
+    fails_at: frozenset[str]
+    may_pass: bool
+
+
+class _SampledRowPaths:
+    """Follows sampled rows from their source as the run does, through gates, queues and copying steps."""
+
+    def __init__(self, state: CompositionState, start: str, rows: tuple[PipelineRow, ...], parsers: Mapping[str, ExpressionParser]) -> None:
+        self._start = start
+        self._rows = rows
+        self._parsers = parsers
+        self._readers: dict[str, list[NodeSpec]] = {}
+        for node in state.nodes:
+            # A queue's id is the connection its producers write to and its reader reads from.
+            if node.node_type != "queue":
+                self._readers.setdefault(node.input, []).append(node)
+        self._paths: dict[int, _RowPath] = {}
+
+    def path(self, row_index: int) -> _RowPath:
+        if row_index not in self._paths:
+            self._paths[row_index] = self._follow(self._rows[row_index])
+        return self._paths[row_index]
+
+    def _follow(self, row: PipelineRow) -> _RowPath:
+        fails_at: set[str] = set()
+        may_pass = False
+        seen: set[str] = set()
+        pending = [self._start]
+        while pending:
+            connection = pending.pop()
+            if connection in seen:
+                continue
+            seen.add(connection)
+            readers = self._readers[connection] if connection in self._readers else []
+            targets: tuple[str, ...] | ExpressionEvaluationKind = ()
+            if len(readers) == 1 and readers[0].node_type == "gate":
+                targets = _gate_targets(readers[0], row, self._parsers)
+            elif len(readers) == 1 and _copies_every_row(readers[0]) and readers[0].on_success is not None:
+                targets = (readers[0].on_success,)
+            if type(targets) is tuple and targets:
+                pending.extend(targets)
+            elif type(targets) is tuple or targets == "unexpected_error":
+                # An output, a step that may keep or change the row, or an error (memory, for example) that the run may not repeat.
+                may_pass = True
+            else:
+                fails_at.add(readers[0].id)
+        return _RowPath(fails_at=frozenset(fails_at), may_pass=may_pass)
+
+
+def _copies_every_row(node: NodeSpec) -> bool:
+    return (
+        node.node_type == "transform"
+        and node.plugin == "passthrough"
+        and "schema" in node.options
+        and node.options["schema"] == {"mode": "observed"}
+    )
+
+
+def _blocking_gate_failure(
+    failures: list[_GateSampleFailure],
+    *,
+    node: NodeSpec,
+    sample: CSVSourceSample,
+    single_source: bool,
+    paths: _SampledRowPaths,
+) -> _GateSampleFailure | None:
+    """Return the failure that makes the run certain to fail, or None.
+
+    Without on_error the first failing row that arrives ends the run. With it,
+    only the failing rows leave: the run fails when no row can get through.
+    """
+    if node.on_error is not None and not (
+        single_source and sample.is_every_row and not any(paths.path(row_index).may_pass for row_index in range(len(sample.rows)))
+    ):
+        return None
+    return next((failure for failure in failures if node.id in paths.path(failure.row_index).fails_at), None)
+
+
 def _field_preservation_walker(
     state: CompositionState,
     *,
     source_name: str,
     field_name: str,
+    resolver: ProducerResolver | None = None,
 ) -> tuple[ProducerResolver, Callable[..., bool], Callable[..., bool]]:
     """Build the shared field-preservation walk over one composition.
 
@@ -3589,12 +3711,8 @@ def _field_preservation_walker(
     overwrite, delete, or synthesize the field, so the proof step abstains
     instead of emitting a false positive.
     """
-    resolver = ProducerResolver.build(
-        source=None,
-        sources=state.sources,
-        nodes=state.nodes,
-        sink_names=frozenset(output.name for output in state.outputs),
-    )
+    if resolver is None:
+        resolver = _proof_producer_resolver(state)
     target_source_id = source_producer_id(source_name)
     # One producer has one field-preservation answer for this walker (the
     # source and field are fixed above).  Queue fan-in can make the same
@@ -3678,12 +3796,14 @@ def _source_field_reaches_connection_without_type_change(
     *,
     source_name: str,
     field_name: str,
+    resolver: ProducerResolver | None = None,
 ) -> bool:
     """Return True when a source field flows to a connection unchanged."""
     _resolver, _producer_preserves, connection_preserves = _field_preservation_walker(
         state,
         source_name=source_name,
         field_name=field_name,
+        resolver=resolver,
     )
     return connection_preserves(connection_name, visiting=frozenset())
 
@@ -4088,9 +4208,9 @@ def _compute_proof_diagnostics_for_source(
       * ``text_source_url_without_web_scrape`` — warns when a text source
         contains URL candidates and no compatible HTTP fetch transform
         is wired downstream from that source.
-      * ``gate_expression_type_mismatch_against_source_schema`` — observed
-        CSV source values are still strings, and a gate reached through a
-        provably field-preserving path fails against sampled rows before runtime.
+      * ``gate_expression_type_mismatch_against_source_schema`` — a gate
+        condition fails on sampled observed CSV rows. This blocks only
+        when routing and on_error make run failure certain.
       * ``aggregation_numeric_value_field_type_mismatch_against_source_schema`` —
         observed CSV strings flow unchanged into a numeric aggregation
         ``value_field`` before runtime can reject the batch.
@@ -4396,7 +4516,7 @@ def _compute_proof_diagnostics_for_source(
                             }
                         )
 
-    # 2. Observed CSV + numeric gate predicate => preview/runtime agreement gap.
+    # 2. Check gates and declared input types against the observed CSV source.
     if facts.source_kind == "csv":
         diagnostics.extend(
             _gate_expression_type_diagnostics_for_observed_csv(
@@ -4404,7 +4524,6 @@ def _compute_proof_diagnostics_for_source(
                 source_name,
                 source,
                 blob_id=str(blob_id),
-                filename=blob["filename"],
                 content=content,
                 total_size_bytes=total_size_bytes,
             )

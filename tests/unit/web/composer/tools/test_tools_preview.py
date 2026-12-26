@@ -3726,7 +3726,8 @@ class TestPreviewProofStep:
     def test_observed_csv_gate_wrapped_memory_error_is_not_schema_typing_repair(self) -> None:
         """MemoryError inside the evaluator is wrapped by ExpressionParser.evaluate
         as kind=unexpected_error (it is not in TIER_1_ERRORS), so it reaches the
-        ExpressionEvaluationError arm: it must not be told to declare a numeric type."""
+        ExpressionEvaluationError arm: it must not be told to declare a numeric type,
+        and memory that ran out here says nothing certain about the run."""
         from unittest.mock import patch
 
         from elspeth.core.expression_parser import _ExpressionEvaluator
@@ -3739,7 +3740,7 @@ class TestPreviewProofStep:
         )
         assert mismatch
         diag = mismatch[0]
-        assert diag["severity"] == "blocking"
+        assert diag["severity"] == "warning"
         text = f"{diag['message']} {diag['suggested_repair']}".lower()
         assert "numeric" not in text
         assert ": int" not in text
@@ -3784,14 +3785,15 @@ class TestPreviewProofStep:
         assert "inspect_source" in repair
         assert repair.index("inspect_source") < repair.index("explicit numeric type")
 
-    def test_observed_csv_gate_get_on_a_short_row_checks_the_name_before_typing(self) -> None:
-        """The field exists in the header but the failing row is short: row.get() is None
-        there. The model is sent to the observed fields first, not straight to a type."""
+    def test_observed_csv_gate_is_not_judged_by_a_short_row(self) -> None:
+        """The source drops a row with too few cells, so no gate ever sees it."""
         from sqlalchemy import update
 
         from elspeth.web.blobs.service import content_hash as _content_hash
         from elspeth.web.sessions.models import blobs_table
 
+        assert self._preview_gate_against_observed_csv("len(row['price']) > 0") == []
+        codes_without_it = self.last_blocking_codes
         content = b"order_id,customer,price\nO-1,ann,9\nO-2,bob\n"
         self.csv_storage_path.write_bytes(content)
         with self.engine.begin() as conn:
@@ -3801,13 +3803,9 @@ class TestPreviewProofStep:
                 .values(size_bytes=len(content), content_hash=_content_hash(content))
             )
 
-        mismatch = self._preview_gate_against_observed_csv("len(row.get('price')) > 0")
-        assert mismatch
-        diag = mismatch[0]
-        assert diag["evidence_locator"]["sample_row_index"] == 1
-        assert "'price'" in diag["message"] and "does not carry" in diag["message"]
-        repair = diag["suggested_repair"]
-        assert repair.index("inspect_source") < repair.index("explicit numeric type")
+        for condition in ("len(row.get('price')) > 0", "row['price'] != ''"):
+            assert self._preview_gate_against_observed_csv(condition) == []
+            assert self.last_blocking_codes == codes_without_it
 
     def test_observed_csv_gate_typing_repair_does_not_name_a_string_compared_field(self) -> None:
         """With several fields in the condition, ``fields[0]`` need not be the numeric one:
