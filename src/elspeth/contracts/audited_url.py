@@ -59,7 +59,8 @@ SENSITIVE_HEADER_WORDS = frozenset(
 
 SENSITIVE_QUERY_PARAM_WORDS = SENSITIVE_HEADER_WORDS | frozenset({"sig", "signature", "pwd", "pass", "sid"})
 
-_AZURE_FUNCTIONS_HOST = "azurewebsites.net"
+# The public cloud, Azure Government and Azure operated by 21Vianet.
+_AZURE_FUNCTIONS_HOSTS = frozenset({"azurewebsites.net", "azurewebsites.us", "chinacloudsites.cn"})
 _FUNCTION_KEY_VALUE = re.compile(r"[A-Za-z0-9+/_-]{54}==")
 
 # Query redaction is an audit-safety boundary, not an unbounded parser. These
@@ -109,7 +110,7 @@ class QueryFieldJudge:
         if host is None:
             return cls(function_host=False)
         normalized = host.casefold().removesuffix(".")
-        return cls(function_host=normalized == _AZURE_FUNCTIONS_HOST or normalized.endswith(f".{_AZURE_FUNCTIONS_HOST}"))
+        return cls(function_host=any(normalized == name or normalized.endswith(f".{name}") for name in _AZURE_FUNCTIONS_HOSTS))
 
     @classmethod
     def for_address(cls, url: str) -> QueryFieldJudge:

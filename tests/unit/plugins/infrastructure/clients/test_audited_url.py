@@ -127,13 +127,27 @@ def test_an_unreadable_host_is_not_a_function_host() -> None:
         ("deep.app.azurewebsites.net", "code"),
         ("app.azurewebsites.net", "%63ode"),
         ("app.azurewebsites.net", "CODE"),
+        ("azurewebsites.us", "code"),
+        ("app.azurewebsites.us", "code"),
+        ("chinacloudsites.cn", "code"),
+        ("app.chinacloudsites.cn", "code"),
     ],
 )
 def test_code_is_hidden_on_a_function_host(authority: str, name: str) -> None:
     _assert_hidden(f"https://{authority}/api/f?{name}=x")
 
 
-@pytest.mark.parametrize("authority", ["notazurewebsites.net", "azurewebsites.net.example.org"])
+@pytest.mark.parametrize(
+    "authority",
+    [
+        "notazurewebsites.net",
+        "azurewebsites.net.example.org",
+        "notazurewebsites.us",
+        "azurewebsites.us.example.org",
+        "notchinacloudsites.cn",
+        "chinacloudsites.cn.example.org",
+    ],
+)
 def test_code_is_readable_on_another_host(authority: str) -> None:
     _assert_readable(f"https://{authority}/api/f?code=x")
 
