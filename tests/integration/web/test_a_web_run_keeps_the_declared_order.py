@@ -47,8 +47,7 @@ def deployment(tmp_path: Path) -> ActivationTarget:
 def at_the_engine(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, dict[str, Any]]]:
     """How the engine was entered, and the settings it was given."""
     entered: list[tuple[str, dict[str, Any]]] = []
-    for entry in ("run", "resume"):
-        real = getattr(Orchestrator, entry)
+    for entry, real in (("run", Orchestrator.run), ("resume", Orchestrator.resume)):
 
         def recorded(*args: Any, _entry: str = entry, _real: Any = real, **kwargs: Any) -> Any:
             (settings,) = (value for value in (*args, *kwargs.values()) if isinstance(value, ElspethSettings))

@@ -30,15 +30,18 @@ or an image.
 - **A run started from the Web may give other values than before, namely the
   ones its pipeline declares.** A Web run now follows the declared order of
   branches and sources, as the command line does. It used the order of their
-  names. Nothing changes if the names are in alphabetical order. Look at these
-  pipelines, and start their runs again if you need the declared result:
+  names. Nothing changes if the names are in alphabetical order. Look at runs
+  of these pipelines, and start them again if you need the declared result:
   - a coalesce with `merge: union` where several branches write the same field
     and `union_collision_policy` is `last_wins` (the default) or `first_wins`.
-    The last (or first) branch by name won, and now the declared one wins;
+    The last (or first) branch by name won, and now the declared one wins. In
+    the audit database, `node_states.context_after_json` holds the order that a
+    merge used in `union_field_collisions`, and the branch that won in
+    `union_field_origins`. Compare the order with the pipeline. A field is
+    listed also when all branches wrote the same value;
   - several sources, if the order of their rows matters. The sources were read
-    in the order of their names.
-
-  The saved pipelines are right as they are. Change nothing in them.
+    in the order of their names. `nodes.sequence_in_pipeline` holds the order
+    that a run used.
 - **Start `elspeth` from the folder that holds your `.env`, or name the file
   with `--env-file`.** The command line loads the `.env` of the folder it is
   started in and searches no other folder. If your `.env` is in a folder
