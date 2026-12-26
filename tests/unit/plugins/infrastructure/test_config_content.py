@@ -40,8 +40,10 @@ class TestRejectDuplicateJsonObjectMembers:
 class TestRejectNonfiniteConstant:
     @pytest.mark.parametrize("constant", ["NaN", "Infinity", "-Infinity"])
     def test_nonfinite_constant_is_refused(self, constant: str) -> None:
-        with pytest.raises(ValueError, match=f"Non-standard JSON constant '{constant}' not allowed"):
+        with pytest.raises(ValueError, match="Non-standard JSON constant not allowed") as refused:
             json.loads(f"[{constant}]", parse_constant=reject_nonfinite_constant)
+        # A source shows this text for a whole document, so it reads the same for each of them.
+        assert str(refused.value).endswith("not NaN/Infinity.")
 
     def test_standard_constants_still_parse(self) -> None:
         assert json.loads("[null, true, false, 1.5]", parse_constant=reject_nonfinite_constant) == [None, True, False, 1.5]
