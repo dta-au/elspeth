@@ -882,6 +882,8 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
   reached the output, and so did its resume. The `psycopg` driver was not affected.
 - An output whose options hold a list or mapping of more than 512 entries, such as a schema that declares every column of a
   wide table, takes its rows. The run ended with exit code 4 at the first write, after every earlier step had run.
+- An output whose own options hold a credential, such as a database URL with a password or an Azure connection string, takes
+  its rows. So does an output with a column title for a name like `customer_key`. The run ended with exit code 4 at the first write.
 - The closing line of `elspeth run` and `elspeth resume`, and their JSON output, count the records that a source discarded.
 - A `.json` file with one record per line inside an object is no longer stored on upload, or reported to the model, as JSON Lines.
   A pipeline built on that report lost records.

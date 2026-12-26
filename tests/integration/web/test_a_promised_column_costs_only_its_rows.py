@@ -127,8 +127,8 @@ class _Session:
         )
         assert status == 200, accepted
 
-    async def finished_run(self) -> dict[str, Any]:
-        status, started = await self.request("POST", f"/api/sessions/{self.session_id}/execute")
+    async def finished_run(self, **approvals: str) -> dict[str, Any]:
+        status, started = await self.request("POST", f"/api/sessions/{self.session_id}/execute", json=approvals or None)
         assert status == 202, started
         deadline = time.monotonic() + 60
         while time.monotonic() < deadline:
@@ -141,8 +141,8 @@ class _Session:
 
 
 @asynccontextmanager
-async def _session(work_dir: Path) -> AsyncIterator[_Session]:
-    app = create_app(settings=_settings(work_dir).model_copy(update={"plugin_allowlist": ("transform:passthrough",)}))
+async def _session(work_dir: Path, **settings: Any) -> AsyncIterator[_Session]:
+    app = create_app(settings=_settings(work_dir).model_copy(update={"plugin_allowlist": ("transform:passthrough",)} | settings))
     app.state.auth_provider.create_user("alice", "alicepass123", display_name="Alice")
     wire_test_pipeline_user_authority(app, identity_id="alice", engine=app.state.session_engine)
     async with (

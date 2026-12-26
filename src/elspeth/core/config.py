@@ -3128,6 +3128,38 @@ def sanitize_node_config_for_audit(
     return sanitized
 
 
+def _mark_secret_fields(options: Mapping[str, object]) -> dict[str, object]:
+    """Replace the value of each secret field by a marker that it is there."""
+
+    def marked(value: object) -> object:
+        if type(value) is dict:
+            return _mark_secret_fields(value)
+        return [marked(item) for item in value] if type(value) is list else value
+
+    result: dict[str, object] = {}
+    for key, value in options.items():
+        if is_secret_field(key) and value not in (None, "", {}, []):
+            result[f"{key}_redacted"] = True
+        else:
+            result[key] = marked(value)
+    return result
+
+
+def sink_effect_target_config(options: Mapping[str, object], *, plugin_name: str) -> dict[str, object]:
+    """Return the options of an output as the identity of its effects reads them.
+
+    The identity says which target a write belongs to. It reads neither a
+    credential nor its fingerprint: with a new fingerprint key a resumed run
+    must still find what it wrote. The node of the output records the
+    fingerprint.
+    """
+    target = _mark_secret_fields(deep_thaw(options))
+    url = target["url"] if plugin_name == "database" else None
+    if type(url) is str:
+        target["url"], _fingerprint, _had_password = _sanitize_dsn(url, fail_if_no_key=False)
+    return target
+
+
 def _fingerprint_config_for_audit(
     config_dict: dict[str, Any],
 ) -> dict[str, Any]:

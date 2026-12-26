@@ -136,10 +136,10 @@ files:
   src/elspeth/core/checkpoint/serialization.py:
     dict[str, object]: 2
   src/elspeth/core/config.py:
-    Mapping[str, object]: 4
+    Mapping[str, object]: 6
     boundary: 3
     dict[str, Any]: 17
-    dict[str, object]: 3
+    dict[str, object]: 6
   src/elspeth/core/dag/builder.py:
     Mapping[str, Any]: 1
   src/elspeth/core/dag/schema_factory.py:
@@ -1061,9 +1061,9 @@ files:
     dict[str, object]: 1
 totals:
   Mapping[str, Any]: 730
-  Mapping[str, object]: 320
+  Mapping[str, object]: 322
   MutableMapping[str, Any]: 9
   boundary: 67
   dict[str, Any]: 882
-  dict[str, object]: 385
-  soft: 2326
+  dict[str, object]: 388
+  soft: 2331

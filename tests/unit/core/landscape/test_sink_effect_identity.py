@@ -9,6 +9,7 @@ from hashlib import sha256
 from types import SimpleNamespace
 
 import pytest
+import yaml
 from rfc8785 import CanonicalizationError, IntegerDomainError
 
 from elspeth.contracts.enums import FrameKind
@@ -27,6 +28,7 @@ from elspeth.contracts.sink_effects import (
     SinkEffectRole,
     _create_restricted_audit_export_snapshot_reader,
 )
+from elspeth.core.config import sink_effect_target_config
 from elspeth.core.landscape.execution import sink_effect_identity
 from elspeth.core.landscape.execution.sink_effect_identity import (
     MAX_LINEAGE_DEPTH,
@@ -39,6 +41,7 @@ from elspeth.core.landscape.execution.sink_effect_identity import (
     compute_sink_effect_target_hash,
     resolve_sink_effect_members,
 )
+from elspeth.plugins.infrastructure.manager import PluginManager
 
 
 @dataclass(frozen=True)
@@ -652,6 +655,54 @@ def test_the_size_of_the_settings_is_no_credential_and_hides_none(large: object)
         compute_sink_effect_target_hash({"fields": large, "url": "https://user:pass@example.com/x"})
     with pytest.raises(ValueError, match="target_config must be credential-free"):
         compute_sink_effect_target_hash({"fields": [large, {"password": "hunter2hunter2"}]})
+
+
+def _example_options() -> dict[str, dict[str, object]]:
+    """The options each registered output shows as its example, with an address in the place of a deployment's own."""
+    manager = PluginManager()
+    manager.register_builtin_plugins()
+    options = {sink.name: next(iter(yaml.safe_load(sink.example_use or "")["sinks"].values()))["options"] for sink in manager.get_sinks()}
+    options["database"]["url"] = "postgresql+psycopg://writer@records.example.org:5432/results?sslmode=require"
+    return options
+
+
+def test_the_options_of_every_output_without_a_credential_are_read_as_they_are() -> None:
+    options = _example_options()
+    assert {"azure_blob", "csv", "database", "dataverse", "json"} <= options.keys()
+    for plugin, example in options.items():
+        assert sink_effect_target_config(example, plugin_name=plugin) == example, plugin
+
+
+_SECRET = "only-in-the-settings-Zq7"
+
+
+@pytest.mark.parametrize(
+    ("plugin", "changed"),
+    [
+        ("azure_blob", {"connection_string": f"AccountName=a;AccountKey={_SECRET}"}),
+        ("azure_blob", {"sas_token": f"sv=1&sig={_SECRET}"}),
+        ("azure_blob", {"client_secret": _SECRET}),
+        ("dataverse", {"auth": {"method": "service_principal", "client_secret": _SECRET}}),
+        ("database", {"url": f"postgresql+psycopg://writer:{_SECRET}@records.example.org/results"}),
+        ("database", {"url": f"postgresql+psycopg://records.example.org/results?user=writer&password={_SECRET}"}),
+        ("csv", {"headers": {"customer_key": _SECRET}}),
+        ("dataverse", {"lookups": {"customer_key": {"target_entity": "accounts", "target_field": _SECRET}}}),
+    ],
+    ids=["connection_string", "sas_token", "client_secret", "nested_client_secret", "url", "url_query", "column_title", "lookup"],
+)
+def test_the_identity_holds_neither_a_credential_nor_its_fingerprint(
+    monkeypatch: pytest.MonkeyPatch, plugin: str, changed: dict[str, object]
+) -> None:
+    options = _example_options()[plugin]
+    hashes = set()
+    # An empty key counts as none.
+    for key in ("one-key", "another-key", ""):
+        monkeypatch.setenv("ELSPETH_FINGERPRINT_KEY", key)
+        target = sink_effect_target_config({**options, **changed}, plugin_name=plugin)
+        assert _SECRET not in canonical_json(target)
+        hashes.add(compute_sink_effect_target_hash(target))
+    assert len(hashes) == 1
+    assert hashes != {compute_sink_effect_target_hash(options)}
 
 
 _GOOD_PIPELINE_INPUT: dict[str, object] = {
