@@ -16,6 +16,7 @@ from elspeth.web.composer.redaction import SetPipelineArgumentsModel, redact_sou
 from elspeth.web.composer.response_contracts import AdmittedResponse, ResponseContract
 from elspeth.web.composer.state import CompositionState, EdgeSpec, EdgeType, NodeSpec, NodeType, OutputSpec, PipelineMetadata, SourceSpec
 from elspeth.web.composer.state import _serialize_composition_edge as _serialize_edge
+from elspeth.web.composer.state_comparison import is_reordered, reordered_branches
 from elspeth.web.composer.tools._common import (
     _FULL_STATE_COMPONENT_ALIASES,
     _serialize_node,
@@ -457,6 +458,9 @@ def _authoring_sources(value: object) -> Mapping[str, AuthoringSource]:
     return MappingProxyType({name: _authoring_source(item, named=True) for name, item in _mapping(value).items()})
 
 
+_CHANGE_ROOTS = ("sources", "nodes", "edges", "outputs", "metadata", "sources_order", "nodes_order", "edges_order", "outputs_order")
+
+
 def _field_change(value: object) -> StateFieldSet | StateFieldRemoval:
     if type(value) is StateFieldSet:
         _require(type(value.path) is tuple)
@@ -468,7 +472,7 @@ def _field_change(value: object) -> StateFieldSet | StateFieldRemoval:
     else:
         wire = _mapping(value)
     path = tuple(_text(item) for item in _array(wire["path"]))
-    _require(bool(path) and path[0] in ("sources", "nodes", "edges", "outputs", "metadata", "nodes_order", "edges_order", "outputs_order"))
+    _require(bool(path) and path[0] in _CHANGE_ROOTS)
     operation = _text(wire["operation"])
     if operation == "set":
         _require(set(wire) == {"operation", "path", "value"})
@@ -529,6 +533,10 @@ def pipeline_state_changes(baseline: CompositionState, current: CompositionState
             changes.append(StateFieldSet(path, new))
 
     compare(_changes_projection(baseline), _changes_projection(current), ())
+    if is_reordered(baseline.sources, current.sources):
+        changes.append(StateFieldSet(("sources_order",), list(current.sources)))
+    for node_id, branches in reordered_branches(baseline, current).items():
+        changes.append(StateFieldSet(("nodes", node_id, "branches_order"), list(branches)))
     return state_changes_payload(StateChangesResponse(baseline.version, tuple(changes)))
 
 

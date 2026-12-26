@@ -79,7 +79,8 @@ the existing choice.
 
 Use `get_pipeline_state(since_start=true)` for the net changes since this turn
 began: exact values, components keyed by identity, their order reported
-separately. A whole-graph read too large to return becomes a structural `view`
+separately (`sources_order` and a merge's `branches_order` only when it
+changed). A whole-graph read too large to return becomes a structural `view`
 without option values or descriptions, or is refused
 (`inspection_response_too_large`) when diagnostics fill the response: name a
 component or a `field_path` instead. Read an exact value with `field_path`;

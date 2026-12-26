@@ -85,7 +85,8 @@ and is answered with
 
 Read the current graph, or set `since_start=true` to receive net field changes
 from the graph at the start of this turn. Changes use component identities as
-keys and report component ordering separately. `since_start` cannot be combined
+keys and report component ordering separately: `sources_order`, and
+`branches_order` of a merge, only when that order changed. `since_start` cannot be combined
 with `component` and requires a turn-start baseline.
 
 An oversized whole-graph read returns a structural `view` without option values
@@ -279,7 +280,7 @@ Compare the working pipeline with the newest validated state other than itself.
 
 **Parameters:** None
 
-**Returns:** `baseline_kind` (`last_validated`, or `request_start` when no validated state is used), `from_version`, `sources_changed`, `metadata_changed`, `total_changes`, `warnings_introduced`, `warnings_resolved`, and `added` / `removed` / `modified` lists under `nodes`, `edges`, `outputs` and, when they changed, `sources`. Without a baseline the call fails with `error` and `error_code`.
+**Returns:** `baseline_kind` (`last_validated`, or `request_start` when no validated state is used), `from_version`, `sources_changed`, `metadata_changed`, `total_changes`, `warnings_introduced`, `warnings_resolved`, and `added` / `removed` / `modified` lists under `nodes`, `edges`, `outputs` and, when they changed, `sources`. `order_changed` names the collections that stand in another order. A merge whose branches stand in another order is `modified`. Without a baseline the call fails with `error` and `error_code`.
 
 **When to use:** To tell the user what changed.
 

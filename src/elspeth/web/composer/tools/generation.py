@@ -5267,7 +5267,8 @@ _DIFF_PIPELINE_DECLARATION = ToolDeclaration(
     "`data`: `from_version` (baseline), `sources_changed`, "
     "`metadata_changed`, `total_changes`, `warnings_introduced`, "
     "`warnings_resolved`, and per-collection `added` / `removed` / `modified` "
-    "lists under `nodes`, `edges`, `outputs`, and — only when `sources_changed` — `sources`. Without a "
+    "lists under `nodes`, `edges`, `outputs`, and — only when `sources_changed` — `sources`. "
+    "`order_changed` names collections in another order. Without a "
     "baseline it fails with `error` and "
     "`error_code` only.",
     json_schema={"type": "object", "properties": {}, "required": [], "additionalProperties": False},

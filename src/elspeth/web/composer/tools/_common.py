@@ -109,6 +109,7 @@ from elspeth.web.composer.state import (
     aggregation_trigger_error_detail,
 )
 from elspeth.web.composer.state import _serialize_composition_edge as _serialize_edge
+from elspeth.web.composer.state_comparison import is_reordered, reordered_branches, same_value
 from elspeth.web.composer.tool_result_envelope import APPLIED_COMPONENT_KEYS, ValidationGuidance
 from elspeth.web.execution.schemas import ValidationResult
 from elspeth.web.interpretation_state import (
@@ -1134,6 +1135,7 @@ class _StateDiffBody(TypedDict):
     outputs: _StateDiffCollectionChanges
     baseline_kind: NotRequired[Literal["request_start", "last_validated"]]
     sources: NotRequired[_StateDiffCollectionChanges]
+    order_changed: NotRequired[list[str]]
 
 
 class _StateDiffPayload(_StateDiffBody):
@@ -1152,8 +1154,9 @@ def diff_states(
 ) -> _StateDiffPayload:
     """Compare two composition states and return a structured change summary.
 
-    Reports added, removed, and modified sources/nodes/edges/outputs, plus
-    metadata changes. Used by the diff_pipeline tool.
+    Reports added, removed, and modified sources/nodes/edges/outputs, the
+    collections in another order, and metadata changes. A merge whose branches
+    are in another order is a modified node. Used by the diff_pipeline tool.
 
     Args:
         baseline_validation: Pre-computed validation for the baseline state.
@@ -1177,28 +1180,35 @@ def diff_states(
     if baseline_kind is not None:
         changes["baseline_kind"] = baseline_kind
 
-    if baseline.sources != current.sources:
+    baseline_names = set(baseline.sources)
+    current_names = set(current.sources)
+    modified_sources = sorted(
+        name
+        for name in baseline_names & current_names
+        if not same_value(_serialize_composition_source(baseline.sources[name]), _serialize_composition_source(current.sources[name]))
+    )
+    if baseline_names != current_names or modified_sources:
         changes["sources_changed"] = True
-        baseline_names = set(baseline.sources)
-        current_names = set(current.sources)
         changes["sources"] = {
             "added": sorted(current_names - baseline_names),
             "removed": sorted(baseline_names - current_names),
-            "modified": sorted(name for name in baseline_names & current_names if baseline.sources[name] != current.sources[name]),
+            "modified": modified_sources,
         }
 
     # Metadata
     if baseline.metadata != current.metadata:
         changes["metadata_changed"] = True
 
-    # Only identity leaves are needed here. Use the same text proof as the
-    # state writer without projecting the options of every component.
+    # Identities get the same text proof as in the state writer.
+    reordered_nodes = reordered_branches(baseline, current)
     baseline_nodes = {_restore_text(n.id, "node.id"): n for n in baseline.nodes}
     current_nodes = {_restore_text(n.id, "node.id"): n for n in current.nodes}
     for nid in current_nodes:
         if nid not in baseline_nodes:
             changes["nodes"]["added"].append(nid)
-        elif current_nodes[nid] != baseline_nodes[nid]:
+        elif nid in reordered_nodes or not same_value(
+            _serialize_composition_node(baseline_nodes[nid]), _serialize_composition_node(current_nodes[nid])
+        ):
             changes["nodes"]["modified"].append(nid)
     for nid in baseline_nodes:
         if nid not in current_nodes:
@@ -1210,7 +1220,7 @@ def diff_states(
     for eid in current_edges:
         if eid not in baseline_edges:
             changes["edges"]["added"].append(eid)
-        elif current_edges[eid] != baseline_edges[eid]:
+        elif not same_value(_serialize_edge(baseline_edges[eid]), _serialize_edge(current_edges[eid])):
             changes["edges"]["modified"].append(eid)
     for eid in baseline_edges:
         if eid not in current_edges:
@@ -1222,11 +1232,25 @@ def diff_states(
     for name in current_outputs:
         if name not in baseline_outputs:
             changes["outputs"]["added"].append(name)
-        elif current_outputs[name] != baseline_outputs[name]:
+        elif not same_value(_serialize_composition_output(baseline_outputs[name]), _serialize_composition_output(current_outputs[name])):
             changes["outputs"]["modified"].append(name)
     for name in baseline_outputs:
         if name not in current_outputs:
             changes["outputs"]["removed"].append(name)
+
+    reordered = [
+        collection
+        for collection, old, new in (
+            ("sources", baseline.sources, current.sources),
+            ("nodes", baseline_nodes, current_nodes),
+            ("edges", baseline_edges, current_edges),
+            ("outputs", baseline_outputs, current_outputs),
+        )
+        # An added name is a change of its own, wherever it stands.
+        if is_reordered(old, [name for name in new if name in old])
+    ]
+    if reordered:
+        changes["order_changed"] = reordered
 
     # Validation delta — reuse pre-computed validations when available
     if baseline_validation is None:
@@ -1243,7 +1267,7 @@ def diff_states(
         len(group["added"]) + len(group["removed"]) + len(group["modified"])
         for group in (changes["nodes"], changes["edges"], changes["outputs"])
     )
-    total += int(changes["sources_changed"]) + int(changes["metadata_changed"])
+    total += int(changes["sources_changed"]) + int(changes["metadata_changed"]) + len(reordered)
 
     return {
         **changes,
