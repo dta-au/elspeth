@@ -662,6 +662,12 @@ async def test_failed_pipeline_dispatch_has_no_recovery_or_terminal_authority() 
         (ComposerToolStatus.FAILED, {"success": True, "data": {"status": "APPROVAL_REQUIRED"}}, None, None),
         (ComposerToolStatus.FAILED, [], None, None),
         (ComposerToolStatus.SUCCESS, [], None, "the model ended the turn without calling any build/edit tool."),
+        (
+            ComposerToolStatus.SUCCESS,
+            {"success": True},
+            None,
+            "set_pipeline succeeded without mutating CompositionState (version stayed 1).",
+        ),
         (ComposerToolStatus.SUCCESS, {"success": 1}, None, "the model ended the turn without calling any build/edit tool."),
         (
             ComposerToolStatus.SUCCESS,

@@ -1356,7 +1356,6 @@ def last_mutation_was_pending_proposal(tool_invocations: tuple[ComposerToolInvoc
 @dataclass(frozen=True, slots=True)
 class _CompletedInvocationFacts:
     succeeded: bool
-    approval_required: bool
     refusal_detail: str | None
 
 
@@ -1364,11 +1363,6 @@ def _completed_invocation_facts(invocation: ComposerToolInvocation) -> _Complete
     if invocation.status in (ComposerToolStatus.SUCCESS, ComposerToolStatus.FAILED) and invocation.result_canonical is not None:
         payload = canonical_json_loads(invocation.result_canonical)
         succeeded = type(payload) is dict and "success" in payload and payload["success"] is True
-        match payload:
-            case {"success": True, "data": {"status": "APPROVAL_REQUIRED"}}:
-                approval_required = True
-            case _:
-                approval_required = False
         refusal_detail = None
         if (
             invocation.status is ComposerToolStatus.FAILED
@@ -1377,7 +1371,7 @@ def _completed_invocation_facts(invocation: ComposerToolInvocation) -> _Complete
             and payload["success"] is False
         ):
             refusal_detail = _tool_failure_detail(payload)
-        return _CompletedInvocationFacts(succeeded, approval_required, refusal_detail)
+        return _CompletedInvocationFacts(succeeded, refusal_detail)
     return None
 
 
@@ -1398,10 +1392,7 @@ def failed_composition_blocker(tool_invocations: tuple[ComposerToolInvocation, .
     for invocation in reversed(tool_invocations):
         if is_discovery_tool(invocation.tool_name):
             continue
-        facts = _completed_invocation_facts(invocation)
-        if facts is not None and facts.approval_required and invocation.status is ComposerToolStatus.SUCCESS:
-            continue
-        blocker = _failed_invocation_blocker(invocation, facts)
+        blocker = _failed_invocation_blocker(invocation, _completed_invocation_facts(invocation))
         if blocker is not None:
             return blocker
     return None

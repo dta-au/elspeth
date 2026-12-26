@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import time
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from contextvars import ContextVar, Token
 from dataclasses import dataclass
 from types import MappingProxyType
@@ -15,7 +15,6 @@ from opentelemetry import metrics
 from elspeth.contracts import errors as contract_errors
 from elspeth.contracts.composer_llm_audit import ComposerLLMCall, ComposerLLMCallStatus
 from elspeth.contracts.literal_values import literal_values
-from elspeth.contracts.open_mappings import UnparsedObject
 from elspeth.web.composer.visible_tool_event import VISIBLE_RESPONSE_GAP_KIND, validate_visible_response_gap
 
 ComposerTelemetrySurface = Literal["freeform"]
@@ -152,7 +151,7 @@ def record_settled_composer_audit_message(
     *,
     role: str,
     writer_principal: str,
-    tool_calls: Sequence[UnparsedObject] | None,
+    tool_calls: Sequence[Mapping[str, object]] | None,
 ) -> None:
     """Project one exact freeform LLM sidecar after its row commits.
 
@@ -164,7 +163,7 @@ def record_settled_composer_audit_message(
 
     if role != "audit" or writer_principal != "compose_loop" or type(tool_calls) not in {list, tuple}:
         return
-    exact_tool_calls = cast("list[UnparsedObject] | tuple[UnparsedObject, ...]", tool_calls)
+    exact_tool_calls = cast("list[Mapping[str, object]] | tuple[Mapping[str, object], ...]", tool_calls)
     if len(exact_tool_calls) not in {1, 2}:
         return
     envelope = exact_tool_calls[0]
@@ -180,7 +179,7 @@ def record_settled_composer_audit_message(
     raw_call = envelope["call"]
     if type(raw_call) not in {dict, MappingProxyType}:
         return
-    exact_call = cast("UnparsedObject", raw_call)
+    exact_call = cast("Mapping[str, object]", raw_call)
     if "status" not in exact_call or "latency_ms" not in exact_call:
         return
     raw_status = exact_call["status"]

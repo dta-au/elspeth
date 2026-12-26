@@ -50,16 +50,19 @@ def test_all_registered_models_have_a_canonical_projection() -> None:
 
 
 def test_admitted_arguments_wire_text_and_fresh_containers() -> None:
+    class Item(BaseModel):
+        count: int
+
     class Arguments(BaseModel):
         sent: int = 1
         omitted: int = 2
-        nested: list[dict[str, int]]
+        nested: list[Item]
 
-    admitted = project_admitted_arguments(Arguments(sent=1, nested=[{"count": 3}]))
+    admitted = project_admitted_arguments(Arguments(sent=1, nested=[Item(count=3)]))
     first = admitted.to_dict()
     second = admitted.to_dict()
     assert json.dumps(first) == (
-        '{"values": {"sent": 1, "omitted": 2, "nested": [{"count": 3}]}, "supplied_paths": [["sent"], ["nested"]]}'
+        '{"values": {"sent": 1, "omitted": 2, "nested": [{"count": 3}]}, "supplied_paths": [["sent"], ["nested"], ["nested", 0, "count"]]}'
     )
     assert first == second and first is not second
     assert first["values"] is not second["values"]
