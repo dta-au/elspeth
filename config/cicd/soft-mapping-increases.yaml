@@ -946,3 +946,56 @@ reasons:
     reason: >-
       The arguments of any tool call as the model or the MCP client sent them. They are recorded before the tool parses
       them, so no parsed form exists: projected for set_pipeline, serialised and hashed.
+  - file: src/elspeth/web/composer/tools/sources.py
+    context: _file_implied_options
+    position: param:caller_options
+    form: Mapping[str, Any]
+    boundary: false
+    count: 1
+    reason: >-
+      The options as the model sent them in the tool call, before the plugin's configuration class parses them.
+      Only the presence of a key and a null value are read.
+  - file: src/elspeth/web/composer/tools/sources.py
+    context: _data_key_advice
+    position: param:options
+    form: Mapping[str, Any]
+    boundary: false
+    count: 1
+    reason: >-
+      Still a soft type over owned data, owed to typed source options. These are the merged options of the source, which the
+      plugin's configuration class has just refused.
+  - file: src/elspeth/web/composer/tools/sources.py
+    context: _json_format_error
+    position: param:options
+    form: Mapping[str, Any]
+    boundary: false
+    count: 1
+    reason: >-
+      Still a soft type over owned data, owed to typed source options. SourceSpec.options is a plain mapping; the function
+      parses it with JSONSourceConfig.from_dict.
+  - file: src/elspeth/web/composer/tools/sources.py
+    context: _patched_json_format_error
+    position: param:options
+    form: Mapping[str, Any]
+    boundary: false
+    count: 1
+    reason: >-
+      Still a soft type over owned data, owed to typed source options. The patched options of a bound source, which
+      _json_format_error parses.
+  - file: src/elspeth/web/composer/source_rebind_fit.py
+    context: _json_value
+    position: return
+    form: erasure:object
+    boundary: false
+    count: 1
+    reason: >-
+      The value parsed from the text of a user's file, which can be any JSON value. The callers only compare it with a
+      sentinel, None or the list class.
+  - file: src/elspeth/web/composer/source_rebind_fit.py
+    context: _json_document
+    position: return
+    form: erasure:object
+    boundary: false
+    count: 1
+    reason: >-
+      The value parsed from the whole of a user's file, which can be any JSON value; read as in _json_value.

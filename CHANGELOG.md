@@ -855,6 +855,8 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
 
 ### Fixed
 
+- A file stored as JSON Lines is read by line, also under a name such as `orders.json`. If the file shows that the
+  `format` in use loses its rows, the call is refused and says what to send. Before, such a run could end without rows.
 - The Composer MCP server's record of a `set_pipeline` call keeps the order of the sources and of the branches of a merge,
   as the Web record does. Before, two calls that differ only in that order had the same record.
 - A relative `--settings` path reads the file under the directory where you start the command. If a file of the same
