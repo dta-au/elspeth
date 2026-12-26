@@ -13,9 +13,11 @@ a field:
   sorted JSON is written only where nothing reads it back as a pipeline.
 
 These rules see how text is written, not what it holds. The second one follows a
-text through the local names of one function, not through a parameter, an
-attribute or an enclosing function. A mapping that is built again in sorted order
-is no text, and the ways into a saved pipeline are not looked at.
+text through the local names of one function that ``=``, an annotated assignment
+or ``:=`` binds. It does not follow a tuple target, ``with``, ``for``, ``+=``, an
+attribute, a parameter or an enclosing function, and it does not see a stored
+text passed in a ``**`` mapping. A mapping that is built again in sorted order is
+no text, and the ways into a saved pipeline are not looked at.
 ``test_the_engine_gets_the_declared_document.py`` compares the documents.
 """
 
@@ -32,8 +34,10 @@ from tests.helpers.tree_gate import iter_gate_sources
 _ROOT = Path(__file__).resolve().parents[3] / "src" / "elspeth"
 _YAML_WRITERS = frozenset({"dump", "dump_all", "safe_dump", "safe_dump_all", "serialize", "serialize_all", "emit"})
 _WAY_OF_A_PIPELINE = (
+    "composer_mcp/session.py",
     "config_loading.py",
     "core/config.py",
+    "web/composer/tools/state_inspection.py",
     "web/composer/yaml_generator.py",
     "web/coordination/repository.py",
     "web/execution/",
@@ -46,6 +50,7 @@ _STORED_TEXTS = frozenset({"envelope_json", "snapshot_bytes"})
 
 #: Sorted JSON on that way, and why its order cannot reach a pipeline.
 _SORTED_JSON = {
+    ("composer_mcp/session.py", "_read_session_snapshot"): "a check, whose text is thrown away",
     ("web/execution/envelope.py", "_digest_json"): "hashed",
     ("web/execution/preflight.py", "runtime_preflight_settings_hash"): "hashed",
     ("web/execution/diagnostics.py", "_summarize_error_payload_for_llm"): "measured",
@@ -127,23 +132,28 @@ def _writes_declared_json(text: ast.expr, local: dict[str, list[ast.expr]]) -> b
     return not any(isinstance(node, ast.Call) for node in ast.walk(text))
 
 
+def _assigned(node: ast.AST) -> list[tuple[str, ast.expr]]:
+    """The names that a plain or annotated assignment or ``:=`` gives a value, with that value."""
+    if isinstance(node, ast.Assign):
+        return [(target.id, node.value) for target in node.targets if isinstance(target, ast.Name)]
+    if isinstance(node, (ast.AnnAssign, ast.NamedExpr)) and isinstance(node.target, ast.Name) and node.value is not None:
+        return [(node.target.id, node.value)]
+    return []
+
+
 def _stored_texts_not_from_the_writer(path: str, tree: ast.Module) -> set[_Site]:
     """Stored pipeline texts that are computed on the spot by anything but ``declared_json``."""
     local: dict[str, dict[str, list[ast.expr]]] = {}
     for inside, node in _nodes(tree):
-        if isinstance(node, ast.Assign):
-            for target in node.targets:
-                if isinstance(target, ast.Name):
-                    local.setdefault(inside, {}).setdefault(target.id, []).append(node.value)
+        for name, value in _assigned(node):
+            local.setdefault(inside, {}).setdefault(name, []).append(value)
     found = set()
     for inside, node in _nodes(tree):
-        texts: list[ast.expr] = []
+        texts = [value for name, value in _assigned(node) if name in _STORED_TEXTS]
         if isinstance(node, ast.Call):
             texts = [keyword.value for keyword in node.keywords if keyword.arg in _STORED_TEXTS]
             if _called(node) == "ExecutionEnvelope":
                 texts = [*node.args, *(keyword.value for keyword in node.keywords)]
-        elif isinstance(node, ast.Assign) and any(isinstance(name, ast.Name) and name.id in _STORED_TEXTS for name in node.targets):
-            texts = [node.value]
         if not all(_writes_declared_json(text, local.get(inside, {})) for text in texts):
             found.add((path, inside))
     return found
@@ -196,6 +206,8 @@ def test_sorted_json_on_the_way_to_the_engine_is_never_read_back_as_a_pipeline()
             _stored_texts_not_from_the_writer,
             "def f(r):\n    text = json.dumps(r.envelope)\n    return RunExecutionInput(envelope_json=text)",
         ),
+        (_stored_texts_not_from_the_writer, "def f(r):\n    text: str = json.dumps(r.envelope)\n    return ExecutionEnvelope(text)"),
+        (_stored_texts_not_from_the_writer, "def f(r):\n    if text := json.dumps(r.envelope):\n        return ExecutionEnvelope(text)"),
         (_stored_texts_not_from_the_writer, "def f(d):\n    a = canonical_json(d)\n    b = a.encode()\n    snapshot_bytes = b"),
         (_sorted_json, "def f(d): return json.dumps(d, sort_keys=True)"),
         (_sorted_json, "async def f(d, s): return json.dumps(d, sort_keys=s)"),
