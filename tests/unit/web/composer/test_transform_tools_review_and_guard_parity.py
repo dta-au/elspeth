@@ -224,8 +224,8 @@ def test_graph_mutation_maps_a_reconciliation_failure_to_a_repairable_rejection(
     del reviewed_node
     reviewed = build_state()
 
-    def _raise(previous: CompositionState, proposed: CompositionState) -> CompositionState:
-        del previous, proposed
+    def _raise(previous: CompositionState, proposed: CompositionState, *, turn_start: CompositionState | None) -> CompositionState:
+        del previous, proposed, turn_start
         raise ValueError("duplicate review identity 'gate_condition_authored:x'")
 
     monkeypatch.setattr(transforms, "reconcile_authoritative_reviews", _raise)

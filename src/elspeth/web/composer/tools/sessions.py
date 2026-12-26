@@ -40,6 +40,7 @@ from elspeth.web.composer.protocol import (
     INTERPRETATION_RATE_CAP_PER_SESSION_DAY_EXPECTATION,
     INTERPRETATION_RATE_CAP_PER_TERM_EXPECTATION,
     LLM_PROMPT_REVIEW_DRAFT_EXPECTATION,
+    PIPELINE_DECISION_NAME_EXPECTATION,
     REQUEST_INTERPRETATION_REVIEW_KIND_EXPECTATION,
     REQUEST_INTERPRETATION_REVIEW_KIND_VALUES,
     REQUEST_INTERPRETATION_REVIEW_KINDS,
@@ -197,6 +198,7 @@ from elspeth.web.interpretation_state import (
     composition_review_contract_error,
     current_source_data_contract_demand,
     interpretation_sites,
+    is_registered_decision_term,
     parse_interpretation_requirements,
     prompt_review_draft_from_options,
     reconcile_authoritative_reviews,
@@ -2244,7 +2246,7 @@ def _build_set_pipeline_candidate(
         message, error_code = invariant_error
         return _failure_result(state, message, error_code=error_code, rejected_component=None)
     try:
-        new_state = reconcile_authoritative_reviews(state, new_state)
+        new_state = reconcile_authoritative_reviews(state, new_state, turn_start=context.turn_start_state)
     except UnknownInterpretationRequirementError as exc:
         # Only the proposed-node renderer stamps component_id. Unattributed
         # failures must not disclose an inventory from an unknown custodian.
@@ -3804,6 +3806,13 @@ async def _handle_request_interpretation_review(
     # bad submitted draft reports as a content error, not a site error).
     if parsed.llm_draft is not None:
         _validate_review_draft_content(parsed.kind, parsed.llm_draft)
+    if parsed.kind is InterpretationKind.PIPELINE_DECISION and not is_registered_decision_term(parsed.user_term):
+        raise ToolArgumentError(
+            code="semantic_rule",
+            argument="user_term",
+            expected=PIPELINE_DECISION_NAME_EXPECTATION,
+            actual_type="invalid value",
+        )
     # Tier-3 boundary check on the LLM-supplied component/kind pair. Missing
     # component, wrong component kind, and absent review metadata all raise
     # ARG_ERROR so the LLM can retry after fixing composition state. This must

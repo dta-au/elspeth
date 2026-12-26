@@ -866,7 +866,8 @@ def test_graph_late_review_refusal_preserves_private_changes_and_saved_review_an
     anchors, before = _node(state, reviewed_node).options, state.to_dict()
     observed = []
 
-    def reconcile(previous: CompositionState, proposed: CompositionState) -> CompositionState:
+    def reconcile(previous: CompositionState, proposed: CompositionState, *, turn_start: CompositionState | None) -> CompositionState:
+        assert turn_start is None
         assert previous is state and proposed is not previous and proposed.version > previous.version
         assert proposed.nodes != previous.nodes or proposed.edges != previous.edges
         if tool == "upsert_edge":

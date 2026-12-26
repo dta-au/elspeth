@@ -2784,6 +2784,28 @@
   line-height: 1.45;
 }
 
+/* Decision card body: the values as they stand, then the LLM's words. */
+.ack-card-decision-matter {
+  flex-basis: 100%;
+}
+
+.ack-card-decision-facts {
+  margin: 0;
+}
+
+.ack-card-decision-facts dt {
+  font-weight: 600;
+}
+
+.ack-card-decision-facts dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.ack-card-decision-facts code {
+  white-space: pre-wrap;
+}
+
 /* Data-contract card body (source_data_contract): the demanded columns the
    pipeline counts on from this source, with per-field sample warnings and
    the quarantine-consequence note. */

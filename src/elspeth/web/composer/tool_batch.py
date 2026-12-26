@@ -1066,7 +1066,8 @@ async def run_tool_batch(
     assistant_message = completion.message
     raw_assistant_content = assistant_message.content
     assistant_tool_calls = completion.tool_batch.calls
-    diff_baseline = ctx.turn_evidence.effects.initial_state if ctx.turn_evidence is not None else None
+    request_start_state = ctx.turn_evidence.effects.initial_state if ctx.turn_evidence is not None else None
+    diff_baseline = request_start_state
     diff_baseline_kind: Literal["request_start", "last_validated"] = "request_start"
     diff_baseline_resolved = False
     if ctx.turn_evidence is not None and ctx.turn_evidence.diff_baseline is not None:
@@ -1911,6 +1912,8 @@ async def run_tool_batch(
                     secret_service=ctx.custody.secret_service,
                     secret_wiring_policy=ctx.custody.secret_wiring_policy,
                     user_id=user_id,
+                    baseline=request_start_state,
+                    baseline_kind="request_start",
                     current_validation=candidate_prior_validation,
                     max_blob_storage_per_session_bytes=ctx.custody.max_blob_storage_per_session_bytes,
                     user_message_id=user_message_id,
@@ -2047,6 +2050,8 @@ async def run_tool_batch(
                             secret_service=ctx.custody.secret_service,
                             secret_wiring_policy=ctx.custody.secret_wiring_policy,
                             user_id=user_id,
+                            baseline=request_start_state,
+                            baseline_kind="request_start",
                             current_validation=candidate_prior_validation,
                             max_blob_storage_per_session_bytes=ctx.custody.max_blob_storage_per_session_bytes,
                             user_message_id=user_message_id,
@@ -2358,8 +2363,8 @@ async def run_tool_batch(
                         ctx.policy_catalog,
                         plugin_snapshot=ctx.plugin_snapshot,
                         admission=capture,
-                        baseline=diff_baseline,
-                        baseline_kind=diff_baseline_kind,
+                        baseline=request_start_state,
+                        baseline_kind="request_start",
                         data_dir=ctx.custody.data_dir,
                         session_engine=ctx.custody.session_engine,
                         session_id=session_id,
@@ -3403,9 +3408,8 @@ async def run_tool_batch(
                 if ctx.turn_evidence is not None:
                     ctx.turn_evidence.diff_baseline = (diff_baseline, diff_baseline_kind)
             call_baseline, call_baseline_kind = diff_baseline, diff_baseline_kind
-            if _tool_name == "get_pipeline_state" and ctx.turn_evidence is not None:
-                call_baseline = ctx.turn_evidence.effects.initial_state
-                call_baseline_kind = "request_start"
+            if _tool_name != "diff_pipeline":
+                call_baseline, call_baseline_kind = request_start_state, "request_start"
             if (
                 _tool_name == "diff_pipeline"
                 and ctx.turn_evidence is not None

@@ -16,7 +16,10 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from difflib import get_close_matches
 from hashlib import sha256
+from types import MappingProxyType
 from typing import Any, ClassVar, Final, Literal, NotRequired, TypedDict, final
+
+from pydantic import JsonValue
 
 from elspeth.contracts.blobs_inline import is_widened_blob_ref
 from elspeth.contracts.composer_interpretation import InterpretationKind
@@ -60,7 +63,7 @@ from elspeth.web.plugin_policy.coverage import (
 from elspeth.web.plugin_policy.coverage import (
     build_output_stream_graph as _output_stream_graph,
 )
-from elspeth.web.plugin_policy.coverage import node_has_blocking_control, node_has_capability
+from elspeth.web.plugin_policy.coverage import node_has_blocking_control, node_has_capability, transform_plugin_has_capability
 from elspeth.web.validation import INTERPRETATION_PLACEHOLDER_RE
 
 INTERPRETATION_REQUIREMENTS_KEY = "interpretation_requirements"
@@ -101,8 +104,31 @@ PROMPT_SHIELD_USER_TERM: Final[str] = "prompt_injection_shield_recommendation"
 # binds on ``node_type == "gate"``.
 GATE_CONDITION_AUTHORED_USER_TERM: Final[str] = "gate_condition_authored"
 
+# Decisions that stay owed while their step stands, also when a write leaves
+# out the row (see ``_decisions_left_out``). The raw-HTML cleanup is not here:
+# its missing row is a review site of its own (``interpretation_sites``).
+STANDING_PIPELINE_DECISION_USER_TERMS: Final[frozenset[str]] = frozenset(
+    {
+        GATE_CONDITION_AUTHORED_USER_TERM,
+        WEB_SCRAPE_HTTP_IDENTITY_USER_TERM,
+        PROMPT_SHIELD_USER_TERM,
+    }
+)
+# The draft of a review row for which the LLM wrote no text.
+NO_LLM_TEXT_DRAFT: Final[str] = "(no text from the LLM)"
+
 COMPOSER_AUTHORED_PIPELINE_DECISION_USER_TERMS: Final[frozenset[str]] = REGISTERED_PIPELINE_DECISION_USER_TERMS
 SERVER_STAGED_PIPELINE_DECISION_USER_TERMS: Final[frozenset[str]] = frozenset()
+
+
+def is_registered_decision_term(user_term: str) -> bool:
+    """Whether ``user_term`` names a reviewable pipeline decision, character for character.
+
+    Every way a decision review enters or is read back asks this one question:
+    the tools, the review request, YAML import, and each reader of a stored
+    draft, proposal or review event. No other spelling is taken or corrected.
+    """
+    return user_term in REGISTERED_PIPELINE_DECISION_USER_TERMS
 
 
 def is_server_staged_review(kind: object, user_term: object) -> bool:
@@ -122,11 +148,10 @@ def composer_pipeline_decision_user_term_error(*, user_term: str, context: str) 
     repair remains actionable without leaking or teaching server-only terms.
     """
 
-    normalized = user_term.strip()
-    if normalized in COMPOSER_AUTHORED_PIPELINE_DECISION_USER_TERMS:
+    if is_registered_decision_term(user_term):
         return None
     allowed = sorted(COMPOSER_AUTHORED_PIPELINE_DECISION_USER_TERMS)
-    closest = get_close_matches(normalized, allowed, n=1, cutoff=0.5)
+    closest = get_close_matches(user_term.strip(), allowed, n=1, cutoff=0.5)
     closest_guidance = f"; closest registered term: {closest[0]!r}" if closest else ""
     return (
         f"{context}: pipeline_decision user_term is not registered for composer authoring. "
@@ -478,7 +503,7 @@ class UnregisteredStoredDecisionReviewError(EarlierReleaseStoredDataError):
 
 def refuse_unregistered_stored_decision_review(*, kind: InterpretationKind, user_term: str, component_id: str | None) -> None:
     """Refuse one stored review (an event row) whose decision term is not registered."""
-    if kind is InterpretationKind.PIPELINE_DECISION and user_term.strip() not in REGISTERED_PIPELINE_DECISION_USER_TERMS:
+    if kind is InterpretationKind.PIPELINE_DECISION and not is_registered_decision_term(user_term):
         raise UnregisteredStoredDecisionReviewError(component_id=component_id, user_term=user_term)
 
 
@@ -527,7 +552,7 @@ def stored_decision_review_refs(options: object, *, component_id: str | None) ->
 def refuse_unregistered_stored_decision_review_refs(refs: Sequence[StoredDecisionReviewRef]) -> None:
     """Refuse the first stored decision review whose term the registry does not hold."""
     for ref in refs:
-        if ref.user_term.strip() not in REGISTERED_PIPELINE_DECISION_USER_TERMS:
+        if not is_registered_decision_term(ref.user_term):
             raise UnregisteredStoredDecisionReviewError(component_id=ref.component_id, user_term=ref.user_term)
 
 
@@ -632,8 +657,7 @@ def validate_pipeline_decision_semantics(
     the gate facts would silently skip the gate arm.
     """
 
-    normalized_term = user_term.strip()
-    if normalized_term not in REGISTERED_PIPELINE_DECISION_USER_TERMS:
+    if not is_registered_decision_term(user_term):
         # The resolve-side artifact-hash registry raises on unknown terms, so
         # accepting a novel term here mints an interpretation event that can
         # never be resolved — the session wedges at the run gate.
@@ -679,6 +703,14 @@ def validate_pipeline_decision_semantics(
             value = http[field_name] if field_name in http else None
             if not isinstance(value, str) or not value.strip():
                 raise ValueError(f"{context}: web-scrape HTTP identity decision requires non-empty http.{field_name} on node {node_id!r}")
+        return
+
+    if user_term == PROMPT_SHIELD_USER_TERM:
+        if not transform_plugin_has_capability(plugin, PluginCapability.LLM):
+            raise ValueError(
+                f"{context}: prompt-shield decision must stand on the LLM step that runs without the shield; "
+                f"node {node_id!r} is no LLM step"
+            )
         return
 
     if not _is_raw_html_cleanup_decision(user_term=user_term):
@@ -2463,15 +2495,39 @@ def _gate_condition_authored_artifact_hash(node: NodeSpec) -> str:
 
     if node.node_type != "gate":
         raise ValueError(f"pipeline_decision_artifact_hash: gate_condition_authored requires a gate node, got {node.node_type!r}")
-    return stable_hash(
-        {
-            "review_kind": "gate_condition_authored",
-            "gate_node_id": node.id,
-            "condition": node.condition,
-            "routes": dict(node.routes) if node.routes is not None else None,
-            "fork_to": list(node.fork_to) if node.fork_to is not None else None,
-        }
-    )
+    return stable_hash(_gate_condition_authored_matter(node))
+
+
+class _GateDecisionMatter(TypedDict):
+    review_kind: Literal["gate_condition_authored"]
+    gate_node_id: str
+    condition: str | None
+    routes: dict[str, str] | None
+    fork_to: list[str] | None
+
+
+class _WebRequestIdentityMatter(TypedDict):
+    review_kind: Literal["web_scrape_http_identity"]
+    node_id: str
+    abuse_contact: str
+    scraping_reason: str
+    allowed_hosts: JsonValue
+
+
+class _PromptShieldMatter(TypedDict):
+    review_kind: Literal["prompt_shield_recommendation"]
+    llm_node_id: str
+    upstream_paths: list[list[tuple[str, str | None]]]
+
+
+def _gate_condition_authored_matter(node: NodeSpec) -> _GateDecisionMatter:
+    return {
+        "review_kind": "gate_condition_authored",
+        "gate_node_id": node.id,
+        "condition": node.condition,
+        "routes": dict(node.routes) if node.routes is not None else None,
+        "fork_to": list(node.fork_to) if node.fork_to is not None else None,
+    }
 
 
 @trust_boundary(
@@ -2487,8 +2543,8 @@ def _gate_condition_authored_artifact_hash(node: NodeSpec) -> str:
     test_ref="tests/unit/web/test_interpretation_state.py::test_web_scrape_http_identity_artifact_hash_rejects_malformed_http_mapping",
     test_fingerprint="57fc3b74a14f0820f42cc7735a67a824da839a868c12c6ae960772b83678d154",
 )
-def _web_scrape_http_identity_artifact_hash(node: NodeSpec) -> str:
-    """Material-scoped hash for the web_scrape HTTP identity review."""
+def _web_scrape_http_identity_matter(node: NodeSpec) -> _WebRequestIdentityMatter:
+    """What the web_scrape HTTP identity review is about."""
 
     if node.plugin != "web_scrape":
         raise ValueError(f"pipeline_decision_artifact_hash: web_scrape_http_identity requires a web_scrape node, got {node.plugin!r}")
@@ -2502,15 +2558,30 @@ def _web_scrape_http_identity_artifact_hash(node: NodeSpec) -> str:
         raise ValueError("pipeline_decision_artifact_hash: web_scrape_http_identity requires http.abuse_contact")
     if not isinstance(scraping_reason, str) or not scraping_reason.strip():
         raise ValueError("pipeline_decision_artifact_hash: web_scrape_http_identity requires http.scraping_reason")
-    return stable_hash(
-        {
-            "review_kind": "web_scrape_http_identity",
-            "node_id": node.id,
-            "abuse_contact": abuse_contact,
-            "scraping_reason": scraping_reason,
-            "allowed_hosts": allowed_hosts,
-        }
-    )
+    return {
+        "review_kind": "web_scrape_http_identity",
+        "node_id": node.id,
+        "abuse_contact": abuse_contact,
+        "scraping_reason": scraping_reason,
+        "allowed_hosts": allowed_hosts,
+    }
+
+
+def _web_scrape_http_identity_artifact_hash(node: NodeSpec) -> str:
+    """Material-scoped hash for the web_scrape HTTP identity review."""
+    return stable_hash(_web_scrape_http_identity_matter(node))
+
+
+def _prompt_shield_matter(node: NodeSpec, all_nodes: Sequence[NodeSpec]) -> _PromptShieldMatter:
+    """What the prompt-shield review is about; see :func:`_prompt_shield_artifact_hash`."""
+    graph = _output_stream_graph(all_nodes)
+    paths = _prompt_shield_upstream_paths(node.input, graph, frozenset())
+    sorted_paths = sorted(paths, key=lambda path: tuple((pid, plugin or "") for pid, plugin in path))
+    return {
+        "review_kind": "prompt_shield_recommendation",
+        "llm_node_id": node.id,
+        "upstream_paths": [list(path) for path in sorted_paths],
+    }
 
 
 def _prompt_shield_artifact_hash(node: NodeSpec, all_nodes: Sequence[NodeSpec]) -> str:
@@ -2533,16 +2604,89 @@ def _prompt_shield_artifact_hash(node: NodeSpec, all_nodes: Sequence[NodeSpec]) 
     review intact.
     """
 
-    graph = _output_stream_graph(all_nodes)
-    paths = _prompt_shield_upstream_paths(node.input, graph, frozenset())
-    sorted_paths = sorted(paths, key=lambda path: tuple((pid, plugin or "") for pid, plugin in path))
-    return stable_hash(
-        {
-            "review_kind": "prompt_shield_recommendation",
-            "llm_node_id": node.id,
-            "upstream_paths": [list(path) for path in sorted_paths],
-        }
-    )
+    return stable_hash(_prompt_shield_matter(node, all_nodes))
+
+
+DecisionFactName = Literal[
+    "condition",
+    "route",
+    "fork_to",
+    "abuse_contact",
+    "scraping_reason",
+    "allowed_hosts",
+    "llm_step",
+    "step_before",
+]
+
+
+@final
+@dataclass(frozen=True, slots=True)
+class DecisionFact:
+    """One value a decision is about, as it stands in the draft."""
+
+    name: DecisionFactName
+    value: str
+    label: str | None = None
+
+
+class DecisionValuesMissingError(ValueError):
+    """A step does not state the values its open decision is about.
+
+    ``missing`` names them in words for the user. Such a decision has nothing
+    to show, so it can be neither displayed as complete nor accepted.
+    """
+
+    def __init__(self, *, component_id: str, missing: str) -> None:
+        super().__init__(f"step {component_id!r} has no {missing}")
+        self.component_id = component_id
+        self.missing = missing
+
+
+def pipeline_decision_facts(node: NodeSpec, all_nodes: Sequence[NodeSpec], *, user_term: str) -> tuple[DecisionFact, ...]:
+    """The values a standing decision binds, read from the same matter its hash is made of.
+
+    The card shows them and the accept route asks for them, so a card can be
+    accepted only when it had every value to show. Raises
+    :class:`DecisionValuesMissingError` when the step does not state them.
+    """
+    if user_term == GATE_CONDITION_AUTHORED_USER_TERM:
+        gate = _gate_condition_authored_matter(node)
+        if gate["condition"] is None or not gate["condition"].strip():
+            raise DecisionValuesMissingError(component_id=node.id, missing="condition")
+        if not gate["routes"]:
+            raise DecisionValuesMissingError(component_id=node.id, missing="routes for its rows")
+        return (
+            DecisionFact("condition", gate["condition"]),
+            *(DecisionFact("route", target, label) for label, target in sorted(gate["routes"].items())),
+            *(DecisionFact("fork_to", target) for target in gate["fork_to"] or ()),
+        )
+    if user_term == WEB_SCRAPE_HTTP_IDENTITY_USER_TERM:
+        try:
+            identity = _web_scrape_http_identity_matter(node)
+        except ValueError as exc:
+            raise DecisionValuesMissingError(component_id=node.id, missing="contact address and reason for its web requests") from exc
+        allowed_hosts = identity["allowed_hosts"]
+        if isinstance(allowed_hosts, str):
+            hosts = [allowed_hosts]
+        elif isinstance(allowed_hosts, list | tuple):
+            hosts = [str(host) for host in allowed_hosts]
+        else:
+            hosts = []
+        if not hosts:
+            raise DecisionValuesMissingError(component_id=node.id, missing="allowed hosts for its web requests")
+        return (
+            DecisionFact("abuse_contact", identity["abuse_contact"]),
+            DecisionFact("scraping_reason", identity["scraping_reason"]),
+            *(DecisionFact("allowed_hosts", host) for host in hosts),
+        )
+    if user_term == PROMPT_SHIELD_USER_TERM:
+        shield = _prompt_shield_matter(node, all_nodes)
+        steps = dict.fromkeys((step_id, plugin) for path in shield["upstream_paths"] for step_id, plugin in path)
+        return (
+            DecisionFact("llm_step", shield["llm_node_id"]),
+            *(DecisionFact("step_before", step_id, plugin) for step_id, plugin in steps),
+        )
+    raise ValueError(f"no standing decision has user_term {user_term!r}")
 
 
 _ShieldPath = tuple[tuple[str, str | None], ...]
@@ -3737,10 +3881,181 @@ def _wording_edit_reopens_its_prompt_review(candidate: NodeSpec) -> bool:
     return "queries" not in candidate.options or vague_term_query_override_error(candidate.options["queries"]) is None
 
 
+def _decision_applies(node: NodeSpec, *, user_term: str) -> bool:
+    """Whether ``node`` is the kind of step a standing decision is about."""
+    if user_term == GATE_CONDITION_AUTHORED_USER_TERM:
+        return node.node_type == "gate"
+    if user_term == WEB_SCRAPE_HTTP_IDENTITY_USER_TERM:
+        return node.plugin == "web_scrape"
+    if user_term == PROMPT_SHIELD_USER_TERM:
+        return node_has_capability(node, PluginCapability.LLM)
+    raise ValueError(f"no standing decision has user_term {user_term!r}")
+
+
+def _decision_matter_hash(node: NodeSpec, all_nodes: Sequence[NodeSpec], *, user_term: str) -> str | None:
+    """The hash of what the decision is about, or ``None`` when the step does not state it yet."""
+    try:
+        return _node_review_artifact(node, all_nodes, kind=InterpretationKind.PIPELINE_DECISION, user_term=user_term)
+    except ValueError:
+        return None
+
+
+def _standing_decision_rows(node: NodeSpec) -> tuple[InterpretationRequirement, ...]:
+    return tuple(
+        row
+        for row in _validated_review_index(node.options).values()
+        if row["kind"] == InterpretationKind.PIPELINE_DECISION.value and row["user_term"].strip() in STANDING_PIPELINE_DECISION_USER_TERMS
+    )
+
+
+_DECISION_STEP_WORDS: Final[Mapping[str, str]] = MappingProxyType(
+    {
+        GATE_CONDITION_AUTHORED_USER_TERM: "a gate",
+        WEB_SCRAPE_HTTP_IDENTITY_USER_TERM: "a web_scrape step",
+        PROMPT_SHIELD_USER_TERM: "an LLM step",
+    }
+)
+
+
+def _refuse_unfit_decision_rows(previous: CompositionState, proposed: CompositionState) -> None:
+    """Refuse a decision row a write brings in under another name, or on a step it is not about.
+
+    A misplaced row that already stood on the component is left alone: it must
+    not stop the writes that repair the draft.
+    """
+    decision = InterpretationKind.PIPELINE_DECISION.value
+    for source_name, source in proposed.sources.items():
+        before = previous.sources[source_name] if source_name in previous.sources else None
+        stood = _validated_review_index(before.options) if before is not None else {}
+        for identity, row in _validated_review_index(source.options).items():
+            if row["kind"] == decision and identity not in stood:
+                raise ValueError(
+                    f"a pipeline_decision is about a step, and {source_component_id(source_name)!r} is a source; remove the row"
+                )
+    previous_nodes = {node.id: node for node in previous.nodes}
+    for node in proposed.nodes:
+        stood = _validated_review_index(previous_nodes[node.id].options) if node.id in previous_nodes else {}
+        for identity, row in _validated_review_index(node.options).items():
+            if row["kind"] != decision:
+                continue
+            user_term = row["user_term"]
+            term_error = composer_pipeline_decision_user_term_error(user_term=user_term, context=f"node {node.id!r}")
+            if term_error is not None:
+                raise ValueError(term_error)
+            if identity in stood:
+                continue
+            if user_term in STANDING_PIPELINE_DECISION_USER_TERMS and not _decision_applies(node, user_term=user_term):
+                raise ValueError(
+                    f"the decision {user_term!r} is about {_DECISION_STEP_WORDS[user_term]}, and node {node.id!r} is none; "
+                    "move the row to that step or remove it"
+                )
+
+
+def _open_decision_row(node_id: str, user_term: str) -> InterpretationRequirement:
+    return InterpretationRequirement(
+        id=f"{user_term}:{node_id}",
+        kind=InterpretationKind.PIPELINE_DECISION.value,
+        user_term=user_term,
+        status="pending",
+        draft=NO_LLM_TEXT_DRAFT,
+        event_id=None,
+        accepted_value=None,
+        accepted_artifact_hash=None,
+        resolved_prompt_template_hash=None,
+    )
+
+
+def _kept_decision_row(
+    earlier: NodeSpec,
+    earlier_nodes: Sequence[NodeSpec],
+    row: InterpretationRequirement,
+    node: NodeSpec,
+    nodes: Sequence[NodeSpec],
+) -> InterpretationRequirement:
+    """The row a step keeps when a write leaves it out: as it stood for equal matter, open for changed matter."""
+    user_term = row["user_term"].strip()
+    earlier_hash = _decision_matter_hash(earlier, earlier_nodes, user_term=user_term)
+    if row["status"] == "resolved":
+        _require_resolved_review_coherence(row)
+        if row["accepted_artifact_hash"] != earlier_hash:
+            raise InterpretationReviewIntegrityError(
+                f"resolved interpretation requirement {row['id']!r} hash drifted",
+                component_id=earlier.id,
+                component_type="transform",
+                kind=InterpretationKind.PIPELINE_DECISION,
+            )
+    if earlier_hash is None or earlier_hash != _decision_matter_hash(node, nodes, user_term=user_term):
+        return _open_decision_row(node.id, user_term)
+    return row
+
+
+def _decisions_left_out(
+    earlier_states: Sequence[CompositionState],
+    proposed: CompositionState,
+    proposed_graph: _OutputStreamGraph,
+) -> dict[str, list[InterpretationRequirement]]:
+    """The decision rows ``proposed`` owes and does not carry, by node id.
+
+    A write never settles a decision by leaving out its row. Against each
+    earlier state:
+
+    - a step that still stands keeps its row, open again when the decided
+      matter changed;
+    - where a decided step is gone, or is another kind of step now, every new
+      or changed step of that kind owes the decision. Nothing about ids,
+      names or values is compared to guess a successor: only a step whose
+      decided matter is what it was is left alone.
+
+    A shield decision is settled by an authorized shield on every path to its
+    LLM step. A row counts only under its own kind and term.
+    """
+    present = {(node.id, row["user_term"].strip()) for node in proposed.nodes for row in _standing_decision_rows(node)}
+    owed: dict[str, list[InterpretationRequirement]] = {}
+
+    def owe(node: NodeSpec, row: InterpretationRequirement) -> None:
+        user_term = row["user_term"].strip()
+        if (node.id, user_term) in present:
+            return
+        if user_term == PROMPT_SHIELD_USER_TERM and _llm_has_authorized_shield_upstream(node, proposed_graph):
+            return
+        present.add((node.id, user_term))
+        owed.setdefault(node.id, []).append(row)
+
+    proposed_by_id = {node.id: node for node in proposed.nodes}
+    for earlier in earlier_states:
+        lost_terms: list[str] = []
+        for earlier_node in earlier.nodes:
+            for row in _standing_decision_rows(earlier_node):
+                user_term = row["user_term"].strip()
+                if not _decision_applies(earlier_node, user_term=user_term):
+                    continue
+                node = proposed_by_id[earlier_node.id] if earlier_node.id in proposed_by_id else None
+                if node is None or not _decision_applies(node, user_term=user_term):
+                    if user_term not in lost_terms:
+                        lost_terms.append(user_term)
+                elif (node.id, user_term) not in present:
+                    owe(node, _kept_decision_row(earlier_node, earlier.nodes, row, node, proposed.nodes))
+        if not lost_terms:
+            continue
+        earlier_by_id = {node.id: node for node in earlier.nodes}
+        for user_term in lost_terms:
+            for node in proposed.nodes:
+                if not _decision_applies(node, user_term=user_term):
+                    continue
+                before = earlier_by_id[node.id] if node.id in earlier_by_id else None
+                if before is not None and _decision_applies(before, user_term=user_term):
+                    matter = _decision_matter_hash(node, proposed.nodes, user_term=user_term)
+                    if matter is not None and matter == _decision_matter_hash(before, earlier.nodes, user_term=user_term):
+                        continue
+                owe(node, _open_decision_row(node.id, user_term))
+    return owed
+
+
 def _reconcile_node_options(
     previous: NodeSpec | None,
     proposed: NodeSpec,
     *,
+    left_out_decisions: Sequence[InterpretationRequirement],
     previous_nodes: Sequence[NodeSpec],
     proposed_nodes: Sequence[NodeSpec],
     proposed_graph: _OutputStreamGraph,
@@ -3834,6 +4149,8 @@ def _reconcile_node_options(
             for row in reconciled
         )
 
+    # Decision rows stand beside the prompt reviews and take no part in them.
+    reconciled.extend(dict(row) for row in left_out_decisions)
     if reconciled:
         options[INTERPRETATION_REQUIREMENTS_KEY] = reconciled
     elif INTERPRETATION_REQUIREMENTS_KEY in options:
@@ -4039,8 +4356,15 @@ def _kept_unless_reconciled_differently[SpecT: (NodeSpec, SourceSpec)](spec: Spe
 def reconcile_authoritative_reviews(
     previous: CompositionState,
     proposed: CompositionState,
+    *,
+    turn_start: CompositionState | None,
 ) -> CompositionState:
     """Rehydrate only coherent, still-applicable server-owned review evidence.
+
+    A decision the write leaves out stays owed (:func:`_decisions_left_out`),
+    measured against ``previous`` and against ``turn_start``, the draft the
+    user last saw: between two writes of one turn the user has decided
+    nothing. ``turn_start`` is ``None`` only for a caller that has no turn.
 
     Every source and node is reconciled (and so validated) exactly as before.
     A component whose reconciled options reproduce its own options exactly is
@@ -4055,6 +4379,11 @@ def reconcile_authoritative_reviews(
     reconciled, never left behind.
     """
     refuse_unregistered_stored_decision_reviews(previous)
+    earlier_states = [previous]
+    if turn_start is not None and turn_start is not previous:
+        refuse_unregistered_stored_decision_reviews(turn_start)
+        earlier_states.append(turn_start)
+    _refuse_unfit_decision_rows(previous, proposed)
     previous_sources = previous.sources
     reconciled_sources: dict[str, SourceSpec] = {}
     for source_name, source in proposed.sources.items():
@@ -4066,11 +4395,13 @@ def reconcile_authoritative_reviews(
         reconciled_sources[source_name] = _kept_unless_reconciled_differently(source, source_options)
     previous_nodes = {node.id: node for node in previous.nodes}
     proposed_graph = _output_stream_graph(proposed.nodes)
+    left_out = _decisions_left_out(earlier_states, proposed, proposed_graph)
     reconciled_nodes: list[NodeSpec] = []
     for node in proposed.nodes:
         node_options = _reconcile_node_options(
             previous_nodes[node.id] if node.id in previous_nodes else None,
             node,
+            left_out_decisions=left_out[node.id] if node.id in left_out else (),
             previous_nodes=previous.nodes,
             proposed_nodes=proposed.nodes,
             proposed_graph=proposed_graph,

@@ -245,9 +245,7 @@ class UnresolvedInterpretationPlaceholderError(Exception):
         rendered_sites = "; ".join(_render_interpretation_site(site) for site in sites)
         message = (
             f"Unresolved interpretation review(s) — {rendered_sites}. "
-            f"Resolve via request_interpretation_review (compose loop) and "
-            f"the /interpretations/<event_id>/resolve endpoint before "
-            f"running the pipeline."
+            f"Open the session in the composer and decide on the open cards there, then run the pipeline again."
         )
         super().__init__(message)
 
