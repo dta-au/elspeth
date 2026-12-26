@@ -161,7 +161,7 @@ def _with_gate_error_output(plugin: str) -> dict[str, Any]:
 
 
 def test_the_choice_for_rows_a_gate_cannot_route_is_left_open() -> None:
-    """No prompt says where they go: discarding them, an existing output and one more output are all right."""
+    """Discard, an existing error output and a dedicated gate error output are all valid choices."""
     expected = topology_from_pipeline(_screened_gate_args())
     existing = _screened_gate_args()
     existing["nodes"][1]["on_error"] = "errors"
@@ -185,6 +185,62 @@ def test_only_the_gates_own_choice_is_left_open() -> None:
     also_for_the_source["source"]["on_validation_failure"] = "unroutable"
     for wrong in (transform_discards, unused_output, also_a_route, also_for_the_transform, also_for_the_source):
         assert not topologies_match(expected, topology_from_pipeline(wrong)).ok
+
+
+def test_gate_errors_sent_to_a_success_output_must_match_the_expected_edge() -> None:
+    discard = topology_from_pipeline(_screened_gate_args())
+    mixed = _screened_gate_args()
+    mixed["nodes"][1]["on_error"] = "a"
+    expected = topology_from_pipeline(mixed)
+    assert (2, 3, "on_error") in expected.edges  # g1 -> a
+    for shape in (mixed, _as_state(mixed)):
+        observed = topology_from_pipeline(shape)
+        assert not topologies_match(discard, observed).ok
+        assert topologies_match(expected, observed).ok
+
+
+def test_second_source_keeps_the_extra_output_in_the_topology() -> None:
+    expected = topology_from_pipeline(_screened_gate_args())
+    for field in ("on_success", "on_validation_failure"):
+        state = _as_state(_with_gate_error_output("csv"))
+        state["sources"]["second"] = {"plugin": "csv", field: "unroutable"}
+        assert not topologies_match(expected, topology_from_pipeline(state)).ok, field
+
+
+def test_each_other_reference_keeps_the_shared_output_in_the_comparison() -> None:
+    """With only the plugin changed, dropping the shared output would make the two graphs match."""
+    source_success = _as_state(_with_gate_error_output("csv"))
+    source_success["sources"]["second"] = {"plugin": "csv", "on_success": "unroutable"}
+    validation = _with_gate_error_output("csv")
+    validation["source"]["on_validation_failure"] = "unroutable"
+    node_success = _screened_gate_args()
+    node_success["nodes"][1]["routes"]["true"] = "branch"
+    node_success["nodes"].append(
+        {"id": "t2", "node_type": "transform", "plugin": "passthrough", "input": "branch", "on_success": "a", "on_error": "discard"}
+    )
+    fork = _with_gate_error_output("csv")
+    fork["nodes"][1]["routes"]["true"] = "fork"
+    fork["nodes"][1]["fork_to"] = ["a", "unroutable"]
+    write_failure = _with_gate_error_output("csv")
+    write_failure["outputs"][0]["on_write_failure"] = "unroutable"
+
+    for pipeline, target, discard_matches in (
+        (source_success, "unroutable", False),
+        (node_success, "a", False),
+        (_screened_gate_args(), "a", False),  # routes
+        (fork, "unroutable", False),
+        (validation, "unroutable", True),
+        (_screened_gate_args(), "errors", True),  # transform on_error
+        (write_failure, "unroutable", True),
+    ):
+        pipeline["nodes"][1]["on_error"] = target
+        expected = topology_from_pipeline(pipeline)
+        wrong = copy.deepcopy(pipeline)
+        output = next(o for o in wrong["outputs"] if o.get("sink_name", o.get("name")) == target)
+        output["plugin"] = "json"
+        assert not topologies_match(expected, topology_from_pipeline(wrong)).ok, pipeline
+        pipeline["nodes"][1]["on_error"] = "discard"
+        assert topologies_match(expected, topology_from_pipeline(pipeline)).ok is discard_matches, pipeline
 
 
 def test_swapped_route_wiring_between_two_gates_fails() -> None:
