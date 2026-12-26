@@ -401,7 +401,7 @@ def load_settings(
     from dynaconf.vendor.ruamel import yaml as dynaconf_yaml
 
     requested_path = config_path
-    config_path = config_path.resolve()
+    config_path = config_path.absolute()
     if not config_path.exists():
         raise FileNotFoundError(f"Config file not found: {requested_path}")
 
@@ -435,13 +435,16 @@ def load_settings(
     # search, automatic .local overlays, includes or global environment loader.
     dynaconf_settings = Settings(
         dynaconf_skip_loaders=True,
+        AUTO_CAST_FOR_DYNACONF=True,  # Unset, the library asks the process environment.
         MERGE_ENABLED_FOR_DYNACONF=True,
         DOTTED_LOOKUP_FOR_DYNACONF=True,
         NESTED_SEPARATOR_FOR_DYNACONF="__",
     )
     if _yaml_only:
         contents.seek(0)
-        dynaconf_settings.update(dynaconf_yaml.safe_load(contents), loader_identifier=str(config_path))
+        # Two spellings of one section are one key; the later one replaces the earlier.
+        sections = {str(key).upper(): value for key, value in dynaconf_yaml.safe_load(contents).items()}
+        dynaconf_settings.update(sections, loader_identifier=str(config_path))
     env_loader.load_from_env(dynaconf_settings, prefix="ELSPETH")
     raw_config = _lowercase_schema_keys(dynaconf_settings.as_dict())
 

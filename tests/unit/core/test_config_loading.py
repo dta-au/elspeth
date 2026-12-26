@@ -54,7 +54,7 @@ retry: {max_attempts: 5, initial_delay_seconds: 2}
         named_file.with_name(sibling).write_text("retry: {max_attempts: 9}")
         assert load_settings(named_file).retry.max_attempts == 5
 
-    def test_prompt_relative_to_symlink_target(self, named_file: Path) -> None:
+    def test_prompt_relative_to_the_link_of_a_linked_file(self, named_file: Path) -> None:
         from elspeth.config_loading import load_settings
 
         with named_file.open("a") as stream:
@@ -67,11 +67,11 @@ transforms:
     on_error: discard
     options: {provider: openrouter, model: test, system_prompt_file: prompt.txt}
 """)
-        named_file.with_name("prompt.txt").write_text("target prompt")
-        Path("prompt.txt").write_text("other prompt")
+        named_file.with_name("prompt.txt").write_text("prompt beside the target")
+        Path("prompt.txt").write_text("prompt beside the link")
         link = Path("linked.yaml")
         link.symlink_to(named_file)
-        assert load_settings(link).transforms[0].options["system_prompt"] == "target prompt"
+        assert load_settings(link).transforms[0].options["system_prompt"] == "prompt beside the link"
 
     @pytest.mark.parametrize(
         "variable",
@@ -145,6 +145,30 @@ transforms:
         monkeypatch.setenv("ELSPETH_RETRY", "{max_attempts=7}")
         retry = load_settings(named_file).retry
         assert (retry.max_attempts, retry.initial_delay_seconds) == (7, 2)
+
+    def test_later_spelling_of_a_section_replaces_the_earlier(self, named_file: Path) -> None:
+        from elspeth.config_loading import load_settings
+
+        with named_file.open("a") as stream:
+            stream.write("RETRY: {max_delay_seconds: 90}\n")
+        retry = load_settings(named_file).retry
+        assert (retry.max_attempts, retry.max_delay_seconds) == (3, 90)
+
+    def test_typed_values_do_not_depend_on_the_environment_of_the_library(self, named_file: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        from elspeth.config_loading import load_settings
+
+        named_file.write_text(
+            named_file.read_text().replace("on_success: output", "on_success: output, options: {count: '@int 7', limit: 1, word: on}")
+        )
+        monkeypatch.setenv("AUTO_CAST_FOR_DYNACONF", "false")
+        monkeypatch.setenv("ELSPETH_SOURCES__PRIMARY__OPTIONS__LIMIT", "@int 8")
+        assert load_settings(named_file).sources["primary"].options == {"count": 7, "word": "on", "limit": 8}
+
+    def test_missing_folder_on_the_way_is_a_missing_file(self, named_file: Path) -> None:
+        from elspeth.config_loading import load_settings
+
+        with pytest.raises(FileNotFoundError):
+            load_settings(Path("no-such-folder/..") / named_file)
 
     def test_missing_relative_path(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         from elspeth.config_loading import load_settings
