@@ -144,7 +144,10 @@ def test_row_stays_with_the_gate_when_another_step_takes_the_name_of_the_gate() 
 
 
 @pytest.mark.parametrize("decision", DECISIONS)
-@pytest.mark.parametrize("way", ["upsert_node", "set_pipeline", "another_plugin", "another_step"])
+@pytest.mark.parametrize(
+    "way",
+    ["upsert_node", "set_pipeline", "another_plugin", "another_step", "description_of_the_pipeline"],
+)
 def test_draft_that_already_holds_such_a_row_takes_other_changes(way: str, decision: str) -> None:
     before = _holding(decision)
     sent = _plain_with_row(decision)
@@ -156,6 +159,7 @@ def test_draft_that_already_holds_such_a_row_takes_other_changes(way: str, decis
             {**sent, "plugin": "truncate", "options": _with_row({**OBSERVED, "fields": {"text": 5}}, decision)},
         ),
         "another_step": ("upsert_node", {**PLAIN, "id": "second", "input": "kept"}),
+        "description_of_the_pipeline": ("set_metadata", {"patch": {"description": "Pass the rows on."}}),
     }[way]
 
     result, words = _call(before, write)

@@ -7,7 +7,9 @@ stored only in the review committed for that draft. Only a CLEAN review lifts it
 
 from __future__ import annotations
 
+from collections.abc import Awaitable, Callable
 from dataclasses import replace
+from hashlib import sha256
 from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock
@@ -19,19 +21,30 @@ from tests.helpers.composer_operations import message_body
 from tests.helpers.session_fences import acquire_compose_context
 from tests.unit.web.composer._helpers import _clean_advisor_checkpoint, _make_llm_response
 from tests.unit.web.sessions.routes.composer.test_automatic_decisions_in_a_turn import (
+    ASK_SHIELD,
     PLAIN,
     REPLY,
+    Call,
     _client,
     _message,
     _owed,
     _session,
+    _session_with_a_decision,
     _stop_asking,
 )
-from tests.unit.web.sessions.routes.composer.test_decision_cards_follow_the_draft import _open_cards
-from tests.unit.web.sessions.routes.composer.test_explicit_approve_accept_review_cards import _Harness
+from tests.unit.web.sessions.routes.composer.test_decision_cards_follow_the_draft import GATE, _open_cards, _whole_pipeline
+from tests.unit.web.sessions.routes.composer.test_decision_rows_when_a_step_changes_kind_in_a_turn import _accept
+from tests.unit.web.sessions.routes.composer.test_explicit_approve_accept_review_cards import (
+    NODE,
+    _Harness,
+    _only_pending_proposal,
+    _upload_prompt_file,
+)
 from tests.unit.web.sessions.test_routes import _settled_composer_response_async
 
+from elspeth.contracts.composer_interpretation import InterpretationKind
 from elspeth.contracts.errors import AuditIntegrityError
+from elspeth.web.blobs.prompt_text_routes import create_prompt_text_router
 from elspeth.web.composer.advisor_audit import AdvisorCheckpointPassRecord, persist_advisor_checkpoint_pass
 from elspeth.web.composer.advisor_checkpoint import AdvisorCheckpointVerdict
 from elspeth.web.composer.state import CompositionState
@@ -43,6 +56,7 @@ from elspeth.web.execution.completion_gates import (
     parse_completion_gates,
 )
 from elspeth.web.execution.schemas import ValidationResult
+from elspeth.web.interpretation_state import PROMPT_SHIELD_USER_TERM
 from elspeth.web.sessions.converters import state_from_record
 from elspeth.web.sessions.models import chat_messages_table
 from elspeth.web.sessions.pending_interpretation import _SessionPendingInterpretationPlanner
@@ -123,14 +137,24 @@ async def _block(harness: _Harness) -> AdvisorSignoffGateFact | None:
     return None if facts is None else facts.advisor_signoff
 
 
+async def _plain_prompt(_harness: _Harness) -> Call:
+    return PLAIN
+
+
 async def _blocked_with_an_open_card(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, answer: str
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    answer: str,
+    mode: str = "auto_commit",
+    change: Callable[[_Harness], Awaitable[Call | tuple[Call, ...]]] = _plain_prompt,
 ) -> tuple[_Harness, _Advisor, AdvisorSignoffGateFact]:
     """A draft with an open card, then a message that changes nothing and ends in a block."""
-    harness = await _session(tmp_path, monkeypatch)
+    harness = await _session(tmp_path, monkeypatch, mode)
     advisor = _Advisor(harness)
     monkeypatch.setattr(harness.composer._advisor_checkpoint, "_run_advisor_checkpoint", advisor)
-    assert (await _message(harness, PLAIN)).status_code == 200
+    assert (await _message(harness, await change(harness))).status_code == 200
+    for proposal in await harness.service.list_composition_proposals(harness.session_id, status="pending"):
+        assert (await _accept(harness, proposal)).status_code == 200
     before = await harness.service.get_current_state(harness.session_id)
     advisor.answer = answer
     await _ask_only(harness)
@@ -214,19 +238,107 @@ async def test_writer_refuses_a_decision_that_drops_the_block(tmp_path: Path, mo
     assert await _block(harness) == block
 
 
+async def _accept_prompt_card(harness: _Harness, card_id: str) -> Any:
+    path = f"/api/sessions/{harness.session_id}/interpretations/{card_id}"
+    async with _client(harness) as client:
+        shown = (await client.get(f"{path}/prompt")).json()
+        return await client.post(f"{path}/resolve", json={"choice": "accepted_as_drafted", "reviewed_anchor": shown["anchor"]})
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("answer", CASES)
 async def test_block_stays_when_the_user_accepts_the_card(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, answer: str) -> None:
     harness, _advisor, block = await _blocked_with_an_open_card(tmp_path, monkeypatch, answer)
     [card] = await _open_cards(harness)
-    path = f"/api/sessions/{harness.session_id}/interpretations/{card['id']}"
-    async with _client(harness) as client:
-        shown = (await client.get(f"{path}/prompt")).json()
-        accepted = await client.post(f"{path}/resolve", json={"choice": "accepted_as_drafted", "reviewed_anchor": shown["anchor"]})
+    accepted = await _accept_prompt_card(harness, card["id"])
 
     assert accepted.status_code == 200, accepted.text
     assert await _owed(harness) == []
     assert await _block(harness) == block
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reviews", ["off", "on"])
+@pytest.mark.parametrize("tool", ["set_metadata", "set_pipeline"])
+async def test_block_stays_when_the_user_accepts_a_proposal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tool: str, reviews: str
+) -> None:
+    harness, advisor, _was = await _blocked_with_an_open_card(tmp_path, monkeypatch, "flagged", "explicit_approve")
+    if reviews == "off":
+        await _stop_asking(harness)
+    advisor.answer = "flagged"
+    state = state_from_record(await harness.service.get_current_state(harness.session_id))
+    assert (await _message(harness, DESCRIBE if tool == "set_metadata" else _whole_pipeline(state, GATE))).status_code == 200
+    before = await harness.service.get_current_state(harness.session_id)
+    block = await _block(harness)
+    assert block is not None
+
+    accepted = await _accept(harness, await _only_pending_proposal(harness, tool))
+
+    assert accepted.status_code == 200, accepted.text
+    assert (await harness.service.get_current_state(harness.session_id)).version > before.version
+    assert await _block(harness) == block
+
+
+PROMPT_FILE = "Rate this row from a file: {{ row.text }}"
+
+
+async def _prompt_from_a_file(harness: _Harness) -> tuple[Call, ...]:
+    """The step reads its prompt from a file and has no other prompt text, which the editor would not show."""
+    blob_id = await _upload_prompt_file(harness, PROMPT_FILE.encode())
+    return (
+        ("patch_node_options", {"node_id": NODE, "patch": {"system_prompt": None}}),
+        ("wire_blob_inline_ref", {"field_path": f"node:{NODE}.options.prompt_template", "blob_id": str(blob_id)}),
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("card_open", [True, False], ids=["card_open", "approved_before"])
+async def test_block_stays_when_the_user_saves_the_prompt_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, card_open: bool) -> None:
+    harness, _advisor, block = await _blocked_with_an_open_card(tmp_path, monkeypatch, "flagged", change=_prompt_from_a_file)
+    harness.app.state.blob_service = harness.blob_service
+    harness.app.include_router(create_prompt_text_router())
+    [card] = await _open_cards(harness)
+    if not card_open:
+        assert (await _accept_prompt_card(harness, card["id"])).status_code == 200
+    before = await harness.service.get_current_state(harness.session_id)
+    head = state_from_record(before)
+    [node] = [node for node in head.nodes if node.id == NODE]
+    blob_id = node.options["prompt_template"]["blob_ref"]
+
+    async with _client(harness) as client:
+        saved = await client.put(
+            f"/api/sessions/{harness.session_id}/blobs/{blob_id}/prompt-text",
+            json={
+                "content": f"{PROMPT_FILE} Be brief.",
+                "expected_sha256": sha256(PROMPT_FILE.encode()).hexdigest(),
+                "node_id": NODE,
+                "field_path": "prompt_template",
+            },
+        )
+
+    assert saved.status_code == 200, saved.text
+    assert (await harness.service.get_current_state(harness.session_id)).version == before.version + 2
+    assert await _owed(harness) == []
+    assert await _block(harness) == block
+
+
+@pytest.mark.asyncio
+async def test_objection_beside_a_card_names_only_the_review_that_still_waits(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The answer of a withheld reply stands on the draft whose other reviews this turn has settled."""
+    harness, write = await _session_with_a_decision(tmp_path, monkeypatch, PROMPT_SHIELD_USER_TERM)
+    advisor = _Advisor(harness)
+    monkeypatch.setattr(harness.composer._advisor_checkpoint, "_run_advisor_checkpoint", advisor)
+    await _stop_asking(harness)
+    advisor.answer = "flagged"
+
+    answer = await _message(harness, write, PLAIN, ASK_SHIELD)
+
+    assert answer.status_code == 200, answer.text
+    assert await _block(harness) is not None
+    assert await _owed(harness) == [(NODE, InterpretationKind.PIPELINE_DECISION)]
+    [waiting] = answer.json()["state"]["validation_errors"]
+    assert PROMPT_SHIELD_USER_TERM in waiting["message"]
 
 
 @pytest.mark.asyncio

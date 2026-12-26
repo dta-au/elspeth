@@ -3405,22 +3405,26 @@ async def test_create_pending_after_session_opt_out_writes_surface_specific_audi
             "Drop the scraped raw HTML and fingerprint fields before saving the JSON output.",
         ),
     ]
+    head_id = state.id
     for index, (kind, affected_node_id, user_term, llm_draft) in enumerate(requests):
-        event = (
-            await service.create_pending_interpretation_event(
-                session_id=session_id,
-                composition_state_id=state.id,
-                affected_node_id=affected_node_id,
-                tool_call_id=f"call_after_opt_out_{index}",
-                user_term=user_term,
-                kind=kind,
-                llm_draft=llm_draft,
-                model_identifier="anthropic/claude-opus-4-7",
-                model_version="2026-05-01",
-                provider="anthropic",
-                composer_skill_hash="a" * 64,
-            )
-        ).event
+        written = await service.create_pending_interpretation_event(
+            session_id=session_id,
+            composition_state_id=head_id,
+            affected_node_id=affected_node_id,
+            tool_call_id=f"call_after_opt_out_{index}",
+            user_term=user_term,
+            kind=kind,
+            llm_draft=llm_draft,
+            model_identifier="anthropic/claude-opus-4-7",
+            model_version="2026-05-01",
+            provider="anthropic",
+            composer_skill_hash="a" * 64,
+        )
+        # Each decision writes a draft, and the next one is taken on that draft.
+        assert written.decided_on is not None
+        assert written.decided_on.id == head_id
+        head_id = (await service.get_current_state(session_id)).id
+        event = written.event
         assert event.id != marker.id
         assert event.choice is InterpretationChoice.OPTED_OUT
         assert event.interpretation_source is InterpretationSource.AUTO_INTERPRETED_OPT_OUT

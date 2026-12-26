@@ -860,8 +860,9 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
   and the message ends in HTTP 409 (`stale_compose_state`).
 - After "stop asking", the identity of web requests and an LLM step without a
   prompt shield still wait for your decision, as a prompt read from a file does.
-- The advisor's objection to a pipeline stays with every draft saved after it,
-  also when a message ends early, until a new review clears it.
+- The advisor's objection to a pipeline stays with every draft that a message, an
+  accepted proposal or an answered review saves after it, also when a message ends
+  early.
 - A relative `--settings` path reads the file under the directory where you start the command. If a file of the same
   relative path lay beside the installed command or in a folder above it, that file's values were used without a message.
 - A run started from the Web keeps the order in which its pipeline declares sources and branches, also after another

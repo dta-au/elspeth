@@ -50,6 +50,10 @@ async def _provider_fails(harness: _Harness, _monkeypatch: pytest.MonkeyPatch) -
     return await _message(harness, RENAME, RuntimeError("provider down"))
 
 
+async def _provider_fails_after_two_changes(harness: _Harness, _monkeypatch: pytest.MonkeyPatch) -> Any:
+    return await _message(harness, (RENAME, DESCRIBE), RuntimeError("provider down"))
+
+
 async def _time_runs_out(harness: _Harness, _monkeypatch: pytest.MonkeyPatch) -> Any:
     return await _message(harness, RENAME, TimeoutError())
 
@@ -114,6 +118,7 @@ async def _server_stops(harness: _Harness, monkeypatch: pytest.MonkeyPatch) -> A
 # How a turn ends after its change was saved, and the origin of the last draft it leaves.
 WAYS_TO_END = {
     "provider_fails": (_provider_fails, "tool_call"),
+    "provider_fails_after_two_changes": (_provider_fails_after_two_changes, "tool_call"),
     "time_runs_out": (_time_runs_out, "convergence_persist"),
     "changes_run_out": (_changes_run_out, "convergence_persist"),
     "tool_crashes": (_tool_crashes, "plugin_crash_persist"),

@@ -704,6 +704,14 @@ _LOAD_SITES: dict[str, tuple[frozenset[str], Disposition]] = {
         frozenset({"_row_to_state_record"}),
         Behind((_TURN,), _IN_TURN),
     ),
+    "web/sessions/service.py:SessionServiceImpl._effective_gates_meta_of_head": (
+        frozenset({"_effective_state_record_on_connection"}),
+        Behind(
+            (_TURN,),
+            "reads the gates of the head persist_compose_turn has just compared under its write lock, inside the admitted turn; "
+            "an unreadable row is an integrity failure",
+        ),
+    ),
     "web/sessions/service.py:SessionServiceImpl._effective_state_record_on_connection": (
         frozenset({"_row_to_state_record"}),
         Producer("builds the effective record for its caller"),

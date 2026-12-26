@@ -1201,6 +1201,7 @@ describe("sessionStore", () => {
           created_at: new Date().toISOString(),
         },
         state: null,
+        proposals: [],
       });
       const card: InterpretationEvent = {
         ...makePendingInterpretationEvent("evt-shield"),

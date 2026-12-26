@@ -18,7 +18,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 from httpx import ASGITransport, AsyncClient
@@ -89,6 +89,7 @@ SURFACERS = (
 REPLY = "The step judges each row."
 DRAFT = "modern, useful, engaging, and clear for the public."
 PLAIN: Call = ("patch_node_options", {"node_id": NODE, "patch": {"prompt_template": "Rate this row: {{ row.text }}"}})
+PLAIN_SECOND: Call = ("patch_node_options", {"node_id": "second", "patch": {"prompt_template": "Look again: {{ row.text }}"}})
 VAGUE: Call = (
     "patch_node_options",
     {
@@ -116,7 +117,7 @@ async def _session(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     mode: str = "auto_commit",
-    during_review: Callable[[_Harness, SessionOperationContext], Awaitable[None]] | None = None,
+    during_review: Callable[[_Harness, SessionOperationContext], Awaitable[Any]] | None = None,
     seed: Callable[[CompositionState], CompositionState] | None = None,
 ) -> _Harness:
     harness = await (_harness(tmp_path, monkeypatch, mode) if seed is None else _harness(tmp_path, monkeypatch, mode, seed=seed))
@@ -298,6 +299,22 @@ async def test_only_what_is_placed_so_is_settled_without_the_user(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("kind", "case"), [place for place in SETTLED_WITHOUT_THE_USER if place[0] is not InterpretationKind.LLM_PROMPT_TEMPLATE]
+)
+async def test_other_reviews_of_a_step_do_not_depend_on_where_its_prompt_is_read_from(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: InterpretationKind, case: str
+) -> None:
+    harness = await _session(tmp_path, monkeypatch)
+    head = await harness.service.get_current_state(harness.session_id)
+    monkeypatch.setattr(prompt_file_review, "node_binds_prompt_file", lambda _state, _node_id: True)
+
+    settled = prompt_file_review.review_follows_opt_out(head, node_id=NODE, kind=kind, user_term=case)
+
+    assert settled is SETTLED_WITHOUT_THE_USER[kind, case]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("card_open", [True, False], ids=["card_open_before", "asked_for_first_now"])
 async def test_card_that_stays_and_reviews_that_are_settled_meet_in_one_turn(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, card_open: bool
@@ -317,6 +334,8 @@ async def test_card_that_stays_and_reviews_that_are_settled_meet_in_one_turn(
     [card] = await _open_cards(harness)
     assert card["user_term"] == PROMPT_SHIELD_USER_TERM
     assert "llm_prompt_template" in {kind for _step, kind, _draft in await _decided(harness)}
+    [waiting] = answer.json()["state"]["validation_errors"]
+    assert PROMPT_SHIELD_USER_TERM in waiting["message"]
     assert (await _decide(harness, card["id"])).status_code == 200
     assert await _owed(harness) == []
     assert (await _message(harness)).status_code == 200
@@ -552,12 +571,34 @@ def test_only_routes_that_hold_no_draft_drop_what_a_surfacer_returns() -> None:
     ]
 
 
+def _with_a_second_llm_step(state: CompositionState) -> CompositionState:
+    [first] = state.nodes
+    options = {
+        key: value
+        for key, value in deep_thaw(first.options).items()
+        if key not in ("interpretation_requirements", "approved_prompt_artifact_hash")
+    }
+    return replace(state, nodes=(replace(first, on_success="rated"), replace(first, id="second", input="rated", options=options)))
+
+
 @pytest.mark.asyncio
-async def test_every_decision_names_the_draft_it_was_taken_on(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    harness = await _session(tmp_path, monkeypatch)
+@pytest.mark.parametrize(
+    ("seed", "calls"),
+    [
+        pytest.param(None, (VAGUE,), id="two_reviews_of_one_step"),
+        pytest.param(_with_a_second_llm_step, (PLAIN, PLAIN_SECOND), id="two_steps_with_a_prompt"),
+    ],
+)
+async def test_every_decision_names_the_draft_it_was_taken_on(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    seed: Callable[[CompositionState], CompositionState] | None,
+    calls: tuple[Call, ...],
+) -> None:
+    harness = await _session(tmp_path, monkeypatch, seed=seed)
     await _stop_asking(harness)
 
-    assert (await _message(harness, VAGUE)).status_code == 200
+    assert (await _message(harness, *calls)).status_code == 200
 
     events = await harness.service.list_interpretation_events(harness.session_id)
     named = [event.composition_state_id for event in events if event.choice is InterpretationChoice.OPTED_OUT and event.kind is not None]
@@ -615,9 +656,9 @@ async def test_other_tab_cannot_write_while_the_turn_runs(tmp_path: Path, monkey
     assert (await harness.service.get_current_state(harness.session_id)).metadata_["name"] != "Other tab"
 
 
-async def _other_tab_writes(harness: _Harness, context: SessionOperationContext) -> None:
+async def _other_tab_writes(harness: _Harness, context: SessionOperationContext) -> UUID:
     head = await harness.service.get_current_state(harness.session_id)
-    await harness.service.save_composition_state(
+    saved = await harness.service.save_composition_state(
         harness.session_id,
         CompositionStateData(
             sources=head.sources,
@@ -630,6 +671,7 @@ async def _other_tab_writes(harness: _Harness, context: SessionOperationContext)
         provenance="session_seed",
         session_operation_context=context,
     )
+    return saved.id
 
 
 @pytest.mark.asyncio
@@ -642,7 +684,7 @@ async def test_draft_another_tab_wrote_before_the_decision_is_kept(
     if reviews == "off":
         await _stop_asking(harness)
     persist = harness.service.persist_compose_turn_async
-    written: list[None] = []
+    written: list[UUID] = []
 
     async def _then_the_other_tab(**kwargs: Any) -> Any:
         outcome = await persist(**kwargs)
@@ -656,7 +698,8 @@ async def test_draft_another_tab_wrote_before_the_decision_is_kept(
 
     assert answer.status_code == 409, answer.text
     assert "stale_compose_state" in answer.text
-    assert (await harness.service.get_current_state(harness.session_id)).metadata_["name"] == "Other tab"
+    assert [(await harness.service.get_current_state(harness.session_id)).id] == written
+    assert await _decided(harness) == []
 
 
 @pytest.mark.asyncio

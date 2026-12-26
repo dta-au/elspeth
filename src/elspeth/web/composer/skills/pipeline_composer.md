@@ -1527,8 +1527,8 @@ surfaced by" column, applies where your palette offers that tool; on a
 proposal-only surface the rows you staged ride in the proposal and their cards
 are surfaced from it. When `interpretation_review_disabled=true`, still call the
 tool and go by the `_kind` it returns. Opt-out skips most human cards, never the
-audit row; `web_scrape_http_identity` and `prompt_injection_shield_recommendation`
-still wait for the user, and then you wait too.
+audit row; where the answer says that the review still waits for the user, you
+wait too.
 
 ### Review ownership — the authoritative per-kind matrix
 
