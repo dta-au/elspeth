@@ -812,8 +812,8 @@ allowed_dict_patterns:
   # the JSON-safe dict returned to the LLM tool channel.
   - "src/elspeth/web/composer/source_inspection.py:_facts_from_objects:objects (list)"
   - "src/elspeth/web/composer/source_inspection.py:facts_to_dict:return"
-  # The JSON object of a typed form of tool-call arguments, as it is written
-  # out. The tool's own schema decides its keys.
+  # The JSON object of a tool call's arguments or result, as a typed holder
+  # writes it out. The tool's own schema or response decides its keys.
   - "src/elspeth/web/composer/audit_storage.py:RecordedObject.to_wire:return"
   - "src/elspeth/web/composer/call_arguments.py:_HeldArguments.to_wire:return"
   - "src/elspeth/web/composer/received_arguments.py:ReceivedToolArguments.to_wire:return"

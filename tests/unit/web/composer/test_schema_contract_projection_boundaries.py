@@ -13,6 +13,7 @@ that direct call, kept separate from the exemplar-validation suite in
 
 from __future__ import annotations
 
+import operator
 from types import MappingProxyType
 
 import pytest
@@ -262,23 +263,25 @@ def test_planner_plugin_contract_is_deeply_frozen_and_thaws_only_on_export() -> 
 
     assert isinstance(contract.json_schema, MappingProxyType)
     with pytest.raises(TypeError):
-        contract.json_schema["type"] = "string"  # type: ignore[index]
+        operator.setitem(contract.json_schema, "type", "string")
     properties = contract.json_schema["properties"]
     assert isinstance(properties, MappingProxyType)
     with pytest.raises(TypeError):
-        properties["enabled"] = {"type": "string"}  # type: ignore[index]
+        operator.setitem(properties, "enabled", {"type": "string"})
     knob_fields = contract.knob_schema["fields"]
     assert isinstance(knob_fields, tuple)
-    visible_when = knob_fields[0]["visible_when"]  # type: ignore[index]
+    knob = knob_fields[0]
+    assert isinstance(knob, MappingProxyType)
+    visible_when = knob["visible_when"]
     assert isinstance(visible_when, MappingProxyType)
-    choices = knob_fields[0]["enum"]  # type: ignore[index]
+    choices = knob["enum"]
     assert isinstance(choices, tuple)
     with pytest.raises(TypeError):
-        knob_fields[0] = {"name": "replacement"}  # type: ignore[index]
+        operator.setitem(knob_fields, 0, {"name": "replacement"})
     with pytest.raises(TypeError):
-        choices[0] = "inactive"  # type: ignore[index]
+        operator.setitem(choices, 0, "inactive")
     with pytest.raises(TypeError):
-        visible_when["equals"] = "inactive"  # type: ignore[index]
+        operator.setitem(visible_when, "equals", "inactive")
     exported = contract.to_dict()
     exported["json_schema"]["type"] = "string"  # type: ignore[index]
     assert contract.schema_hash == original_hash

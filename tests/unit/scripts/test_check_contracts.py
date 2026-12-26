@@ -13,6 +13,7 @@ from unittest.mock import patch
 import pytest
 import yaml
 from scripts.check_contracts import (
+    ADAPTER_POSITION,
     BARE_JSON_FORM,
     BASE_POSITION,
     CALLABLE_FORM,
@@ -2601,6 +2602,35 @@ def test_an_owed_place_may_turn_out_to_stay_open(tmp_path: Path, ratchet_base: s
     _write_ratchet_policy(tmp_path, _ratchet_reason())
     moved = _ratchet_cli(tmp_path, "--census-base", base)
     assert moved.returncode == 0, moved.stdout + moved.stderr
+    assert f"Owed in the base, now open for a reason: {_RATCHET_FILE}: added param:value dict[str, Any] (1)" in moved.stdout
+    assert "Owed in the base" not in both.stdout
+
+
+@pytest.mark.parametrize("listed", ["owed", "reason"])
+@pytest.mark.parametrize("other", ["typed", "judged", "untouched"])
+def test_a_row_cannot_go_behind_another_place_of_its_file(tmp_path: Path, ratchet_base: str, listed: str, other: str) -> None:
+    """The number of the file stays the same when a second place leaves it. The lost row is named all the same."""
+    row = {"context": "existing", "position": "annassign:previous"}
+    reasons, owed = ([], [_owed_entry(**row)]) if listed == "owed" else ([_ratchet_reason(**row)], [])
+    _write_ratchet_policy(tmp_path, *reasons, unsorted=1, owed=owed)
+    base = _repin_ratchet_head(tmp_path, ratchet_base)
+
+    if other == "typed":
+        _write_ratchet_probe(tmp_path, _BASE_PROBE.replace("handler(value: dict[str, Any])", "handler(value: dict[str, int])"))
+        assert "handler(value: dict[str, int])" in (tmp_path / _RATCHET_FILE).read_text()
+        (tmp_path / "config/cicd/contracts-whitelist.yaml").write_text("allowed_dict_patterns: []\n")
+    judged = [_ratchet_reason(context="handler", reason="Another example.")] if other == "judged" else []
+    unsorted = 1 if other == "untouched" else 0
+    _write_ratchet_policy(tmp_path, *reasons, *judged, unsorted=unsorted, owed=owed)
+    assert _ratchet_cli(tmp_path, "--write-census").returncode == 0
+    kept = _ratchet_cli(tmp_path, "--census-base", base)
+    assert kept.returncode == 0, kept.stdout + kept.stderr
+    assert "Entry removed" not in kept.stdout
+
+    _write_ratchet_policy(tmp_path, *judged, unsorted=unsorted + 1)
+    lost = _ratchet_cli(tmp_path, "--census-base", base)
+    assert lost.returncode == 1, lost.stdout + lost.stderr
+    assert f"Entry removed, place still there: {_RATCHET_FILE}: existing annassign:previous dict[str, Any] (1 of 1)" in lost.stdout
 
 
 @pytest.mark.parametrize(("recorded", "message"), [(1, "above its number"), (3, "number too high"), (2, None)])
@@ -2681,6 +2711,28 @@ def test_a_place_that_moves_out_of_the_scope_is_reported(tmp_path: Path, ratchet
     _write_ratchet_policy(tmp_path, unsorted=0, scope=[_RATCHET_SCOPE, "src/elspeth/contracts/composer", moved], owed=[merged])
     settled = _ratchet_cli(tmp_path, "--census-base", ratchet_base)
     assert settled.returncode == 0, settled.stdout + settled.stderr
+
+
+@pytest.mark.parametrize(
+    ("position", "form", "expected"),
+    [("value", "object", 1), ("value", "dict[str, object]", 1), ("value", "int", 0), ("other", "dict[str, Any]", 0)],
+)
+def test_a_move_out_of_the_scope_is_seen_when_the_form_changes(
+    tmp_path: Path, ratchet_base: str, position: str, form: str, expected: int
+) -> None:
+    """Typing the place on the way is no debt. A renamed place shows in the list of additions only, as CONTRIBUTING.md says."""
+    moved = "src/elspeth/web/moved.py"
+    _write_ratchet_probe(tmp_path, f"from typing import Any\ndef handler({position}: {form}) -> None: ...\n", moved)
+    _write_ratchet_probe(tmp_path, _BASE_PROBE.replace("handler(value: dict[str, Any])", "handler()"))
+    (tmp_path / "config/cicd/contracts-whitelist.yaml").write_text(
+        f"allowed_dict_patterns:\n  - {moved}:handler:{position}\n" if form == "dict[str, Any]" else "allowed_dict_patterns: []\n"
+    )
+    _write_ratchet_policy(tmp_path, unsorted=1)
+    assert _ratchet_cli(tmp_path, "--write-census").returncode == 0
+    result = _ratchet_cli(tmp_path, "--census-base", ratchet_base)
+    assert result.returncode == expected, result.stdout + result.stderr
+    assert ("Moved out of the scope" in result.stdout) is bool(expected)
+    assert (f"+1 {moved}: handler param:{position} " in result.stdout) is (form != "int")
 
 
 @pytest.mark.parametrize("name", ["Any", "JsonValue"])
@@ -3012,12 +3064,15 @@ def test_every_scope_line_holds_its_files(tmp_path: Path, ratchet_base: str, lin
         ("Callable[[object], Any]", [CALLABLE_FORM, CALLABLE_FORM]),
         ("dict[str, Any]", []),
         ("dict[str, JsonValue]", []),
-        ("Callable[..., Any]", [CALLABLE_FORM]),
+        ("Callable[..., Any]", [CALLABLE_FORM, CALLABLE_FORM]),
         ("Callable[[list[JsonValue]], int] | None", [CALLABLE_FORM]),
         ("Callable[[Callable[[Any], int]], None]", [CALLABLE_FORM]),
         ("dict[str, Callable[[object], int]]", [CALLABLE_FORM]),
         ("Callable[[dict[str, Any]], int]", []),
-        ("Callable[..., int]", []),
+        ("Callable[..., int]", [CALLABLE_FORM]),
+        ("tuple[Callable[..., int], Callable[..., bool]]", [CALLABLE_FORM, CALLABLE_FORM]),
+        ("Callable[[tuple[int, ...]], int]", []),
+        ("tuple[int, ...]", []),
         ("type[Any]", []),
         ("Literal['Any']", []),
         ("dict[str, int] | None", []),
@@ -3087,6 +3142,18 @@ def test_a_class_that_is_an_open_mapping_is_a_site(tmp_path: Path, bases: str, f
     assert census_file(module) == []
     found = [(site.context, site.position, site.form) for site in census_file(module, include_erasure=True)]
     assert found == [("Outer.Inner", BASE_POSITION, form) for form in forms]
+
+
+@pytest.mark.parametrize(
+    ("made_for", "forms"),
+    [("JsonValue", [BARE_JSON_FORM]), ("dict[str, Any]", ["dict[str, Any]"]), ("list[Any]", [NESTED_FORM]), ("int", []), ("Spec", [])],
+)
+def test_a_type_adapter_for_an_open_type_is_a_site(tmp_path: Path, made_for: str, forms: list[str]) -> None:
+    module = tmp_path / "probe.py"
+    module.write_text(f"def read(raw: str) -> int:\n    return TypeAdapter({made_for}).validate_json(raw)\n")
+    assert census_file(module) == []
+    found = [(site.context, site.position, site.form) for site in census_file(module, include_erasure=True)]
+    assert found == [("read", ADAPTER_POSITION, form) for form in forms]
 
 
 @pytest.mark.parametrize(

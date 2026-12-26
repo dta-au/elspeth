@@ -1552,10 +1552,13 @@ BARE_JSON_FORM: Final = "erasure:JsonValue"
 """``JsonValue`` as data outside a mapping with text keys: ``JsonValue``, ``list[JsonValue]``."""
 
 CALLABLE_FORM: Final = "erasure:open callable"
-"""A callable that takes or returns ``Any``, ``object`` or ``JsonValue``: a value passed through it loses its type."""
+"""A callable that takes or returns ``Any``, ``object`` or ``JsonValue``, or takes ``...``: a value passed through it loses its type."""
 
 CAST_POSITION: Final = "cast"
 """The position of a ``cast`` to one of the open forms. It drops a type where no annotation is written."""
+
+ADAPTER_POSITION: Final = "adapter"
+"""The position of a ``TypeAdapter`` made for an open type: what it returns is open, with or without an annotation."""
 
 BASE_POSITION: Final = "base"
 """The position of an open mapping that a class inherits from."""
@@ -1808,7 +1811,7 @@ def _count_data_of(
     Unions and containers are entered. A mapping with a column of its own is
     not: it is a site of its own. ``Callable`` and ``type`` hold no data, and
     ``Literal`` no types. With ``in_callable`` only what a ``Callable`` takes
-    or returns is looked at. A recursive alias that is ``JsonValue`` under
+    or returns is looked at, and arguments written as ``...`` are open too. A recursive alias that is ``JsonValue`` under
     another name counts as ``JsonValue``.
     """
     expr = _unquoted(expr)
@@ -1830,7 +1833,10 @@ def _count_data_of(
     head = _annotation_name(expr.value)
     parts = expr.slice.elts if isinstance(expr.slice, ast.Tuple) else [expr.slice]
     if head == "Callable":
-        return sum(inside(part, callable_only=False) + inside(part) for part in parts) if in_callable else 0
+        if not in_callable:
+            return 0
+        unchecked = isinstance(parts[0], ast.Constant) and parts[0].value is ...
+        return unchecked + sum(inside(part, callable_only=False) + inside(part) for part in parts)
     if head in ("type", "Literal"):
         return 0
     if head in _SOFT_CONTAINERS and (not enter_mappings or (not in_callable and soft_mapping_form(expr) is not None)):
@@ -2045,6 +2051,8 @@ def census_file(
             record(node.lineno, context_of(node), f"annassign:{_annassign_target(node)}", node.annotation, boundary=False)
         elif include_erasure and isinstance(node, ast.Call) and _annotation_name(node.func) == "cast" and node.args:
             record(node.lineno, context_of(node), CAST_POSITION, node.args[0], boundary=False)
+        elif include_erasure and isinstance(node, ast.Call) and _annotation_name(node.func) == "TypeAdapter" and node.args:
+            record(node.lineno, context_of(node), ADAPTER_POSITION, node.args[0], boundary=False)
         elif include_erasure and isinstance(node, ast.ClassDef):
             own_context = context_of(node)
             context = f"{own_context}.{node.name}" if own_context != "<module>" else node.name
@@ -2528,23 +2536,22 @@ def check_places(live: Counter[CensusIdentity], policy: CensusPolicy) -> tuple[C
 def check_unsorted(unsorted: Counter[CensusIdentity], policy: CensusPolicy, base: CensusPolicy | None) -> list[str]:
     """Return one line per file whose number of unjudged places is not the recorded one, or was raised.
 
-    The number may only fall. A deleted reason or owed row leaves its place
-    unjudged, so it raises the number of its file and is named here.
+    The number may only fall. A row of the base that is gone while its place is
+    still there is named by itself: another place of the file that was typed in
+    the same change would keep the number.
     """
     recorded = policy.unsorted or {}
     live: Counter[str] = Counter()
     for site, count in unsorted.items():
         live[site.file] += count
-    judged = base.owed + base.reasoned if base is not None else Counter()
-    lines = []
+    judged = base.owed + base.reasoned if base is not None else Counter[CensusIdentity]()
+    lost = (judged - policy.owed - policy.reasoned) & unsorted
+    lines = [f"  Entry removed, place still there: {site.describe()} ({count} of {judged[site]})" for site, count in sorted(lost.items())]
     for file in sorted(live.keys() | recorded.keys()):
         limit = recorded.get(file, 0)
         if live[file] > limit:
             lines.append(f"  Not sorted, above its number: {file} (recorded {limit}, live {live[file]})")
-            places = [site for site in sorted(unsorted) if site.file == file]
-            lost = [site for site in places if judged[site] > policy.owed[site] + policy.reasoned[site]]
-            lines.extend(f"    Entry removed, place still there: {site.describe()}" for site in lost)
-            lines.extend(f"    {site.describe()}" for site in ([] if lost else places))
+            lines.extend(f"    {site.describe()}" for site in sorted(unsorted - lost) if site.file == file)
         elif live[file] < limit:
             lines.append(f"  Not sorted, number too high: {file} (recorded {limit}, live {live[file]}); lower it")
         if (
@@ -2568,15 +2575,24 @@ def check_scope(
         uncovered = [file for file in files if _scope_for(file, (prefix,)) is not None and _scope_for(file, policy.scopes) is None]
         if uncovered:
             lines.append(f"  Scope line removed: {prefix} ({len(uncovered)} files leave the scope, first {min(uncovered)})")
-    outside: dict[tuple[str, str, str, bool], list[str]] = defaultdict(list)
-    for site in sorted(added):
-        if _scope_for(site.file, policy.scopes) is None:
-            outside[site.context, site.position, site.form, site.boundary].append(site.file)
+    # The form may change with the move, so a place is known by its function and position.
+    outside: dict[tuple[str, str], set[str]] = defaultdict(set)
+    for site in added:
+        if site.form in LISTED_FORMS and _scope_for(site.file, policy.scopes) is None:
+            outside[site.context, site.position].add(site.file)
     for site in sorted(removed):
-        moved_to = outside.get((site.context, site.position, site.form, site.boundary))
+        moved_to = outside.get((site.context, site.position))
         if moved_to and site.form in LISTED_FORMS and _scope_for(site.file, base.scopes) is not None:
-            lines.append(f"  Moved out of the scope: {site.describe()} is now in {', '.join(moved_to)}; add that file to the scope")
+            lines.append(f"  Moved out of the scope: {site.describe()} is now in {', '.join(sorted(moved_to))}; add that file to the scope")
     return lines
+
+
+def _judgement_lines(policy: CensusPolicy, base: CensusPolicy | None) -> list[str]:
+    """Return one line per owed place of the base that now has a reason: owed fell by a judgement, not by a type."""
+    if base is None:
+        return []
+    judged = (base.owed - policy.owed) & (policy.reasoned - base.reasoned)
+    return [f"  Owed in the base, now open for a reason: {site.describe()} ({count})" for site, count in sorted(judged.items())]
 
 
 def check_renamed_imports(src_dir: Path) -> list[str]:
@@ -2689,6 +2705,7 @@ def check_census_ratchet(src_dir: Path, ref: str, policy_path: Path, alias_index
         *_census_delta_lines(added, removed, policy.scopes),
         *(f"  {rule}" for rule in (STORED_OBJECT_RULE, RATCHET_SCOPE_LIMIT, OPEN_TYPE_LIMIT)),
         *_accounting_lines(live, unsorted, policy),
+        *_judgement_lines(policy, base_policy),
     ]
     if base_policy is None or base_policy.unsorted is None:
         lines.append("  The base records no unsorted places, so a raised number is not seen against it.")

@@ -237,9 +237,10 @@ With `--census-base` the check also accounts for every open place in the `scope`
 folders of `config/cicd/soft-mapping-increases.yaml`. An open place is a soft
 mapping, a mapping of `JsonValue`, `Any`, `object` or `JsonValue` as data in any
 other annotation (`Any | None`, `list[JsonValue]`, a field of type `Any`), a
-callable that takes or returns one, a `cast` to one, or a class that inherits from
-one. Every open part of an annotation counts. An alias counts as what it stands
-for, and an alias that holds a list or a mapping of itself is JSON.
+callable that takes or returns one or takes `...`, a `cast` to one, a `TypeAdapter`
+for one, or a class that inherits from one. Every open part of an annotation counts.
+An alias counts as what it stands for, and an alias that holds a list or a mapping of
+itself is JSON.
 
 Each open place stands on exactly one list, with its live count:
 
@@ -251,10 +252,12 @@ The output prints the three numbers for each `scope` line. Do not call the owed
 number what is left while a place is not sorted. The unsorted number of a file may
 only fall. A new place needs a row under `owed` or `reasons`, also when another
 place of the file was typed in the same change. A row whose place is gone fails, and
-so does a deleted row whose place is still there. A `scope` line cannot be removed
-while files under it exist, and a place that moves to a file outside the scope is
-reported: add that file to the scope. `Any`, `object` and `JsonValue` may not be
-imported under another name.
+so does a deleted row whose place is still there. An owed place may get a reason
+instead of a type; the output names it. A `scope` line cannot be removed while files
+under it exist. A place that moves to a file outside the scope fails if its function
+and position keep their names: add that file to the scope. If they are renamed in the
+same change, only the list of additions shows it, marked `[outside scope]`. `Any`,
+`object` and `JsonValue` may not be imported under another name.
 
 A mapping whose keys ELSPETH does not own takes one of the three named types in
 `elspeth.contracts.open_mappings`: `PluginOptions`, `JsonSchemaNode` or
@@ -277,9 +280,12 @@ A holder such as `ReceivedToolArguments` says where an open object comes from, n
 which keys it has. In the `scope` folders each fixed key read out of `x.value` or
 `x.to_wire()`, directly or through one local, is therefore an open place too
 (position `read`, form `key read`), counted per function. Handing the whole object
-on needs no row. The check does not follow a copy (`dict(x.value)`) or a call. It
-also does not count `Callable[..., T]`, a `NewType`, or an alias defined under
-`if TYPE_CHECKING`.
+on needs no row. The check does not follow a copy (`dict(x.value)`) or a call.
+
+The check reads annotations by name, so some open types are not counted: a key read by
+a method (`x.text("key")`), a model with `extra="allow"`, a `NewType`, the bound or
+default of a type parameter, the parameters of a generic alias, a star import, and an
+alias that is not at module level or is written as text.
 
 Outside the `scope` folders a new soft site shows only in the pinned counts. The
 account runs with `--census-base`, so CI applies it and the commit hook does not.
