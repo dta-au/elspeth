@@ -497,9 +497,9 @@ def _failure_of(provider: GatewayLLMProvider, response: httpx.Response) -> LLMCl
 # What a status says when the gateway itself gave no code: tried again, and service away. 599 stands for a status that nobody knows.
 _FINAL, _AWAY, _THIS_REQUEST = (False, False), (True, True), (True, False)
 _BY_STATUS = {
-    **dict.fromkeys((400, 401, 403, 404, 408, 409, 413, 422, 500, 507, 520, 524, 529, 599), _FINAL),
-    **dict.fromkeys((429, 502, 503, 521, 522, 523), _AWAY),
-    504: _THIS_REQUEST,
+    **dict.fromkeys((400, 401, 403, 404, 408, 409, 413, 422, 500, 507, 520, 599), _FINAL),
+    **dict.fromkeys((429, 502, 503, 521, 522, 523, 529), _AWAY),
+    **dict.fromkeys((504, 524), _THIS_REQUEST),
 }
 _FOREIGN_BODIES: dict[str, dict[str, Any]] = {
     "page": {"html": "<html><body>private-page-text</body></html>"},
