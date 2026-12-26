@@ -115,7 +115,7 @@ from elspeth.web.composer.state import (
 from elspeth.web.composer.tool_offer import ToolOffer
 from elspeth.web.composer.tools._common import ToolContext, ToolResult
 from elspeth.web.composer.tools.generation import explain_validation_code
-from elspeth.web.composer.tools.schema_contract import canonical_set_pipeline_schema
+from elspeth.web.composer.tools.schema_contract import canonical_set_pipeline_schema, canonical_set_pipeline_validator
 from elspeth.web.composer.tools.sessions import build_set_pipeline_candidate, canonicalize_authored_node_review_requirements
 from elspeth.web.composer.visible_tool_event import visible_response_gap
 from elspeth.web.config import WebSettings
@@ -1223,7 +1223,12 @@ def test_planner_information_provider_payload(aids: tuple[str, ...], expected_ai
 
 
 def test_terminal_call_not_alone_feedback_exact_json() -> None:
-    assert canonical_json(pipeline_planner._terminal_call_not_alone_feedback()) == (
+    feedback = pipeline_planner._terminal_call_not_alone_feedback()
+    assert json.dumps(feedback) == (
+        '{"success": false, "error_code": "terminal_call_not_alone", "message": "emit_pipeline_proposal must be the only tool call '
+        'in its turn. No call in that turn was executed. Finish discovery in earlier turns, then call emit_pipeline_proposal alone."}'
+    )
+    assert canonical_json(feedback) == (
         '{"error_code":"terminal_call_not_alone","message":"emit_pipeline_proposal must be the only tool call in its turn. '
         'No call in that turn was executed. Finish discovery in earlier turns, then call emit_pipeline_proposal alone.","success":false}'
     )
@@ -4818,6 +4823,25 @@ def test_structural_schema_feedback_never_echoes_authored_keys_or_values(tmp_pat
     encoded = canonical_json(violations)
     assert canary not in encoded
     assert "PRIVATE_REJECTED_VALUE" not in encoded
+
+
+def test_required_schema_errors_name_their_fields_in_plain_json_containers() -> None:
+    validator = canonical_set_pipeline_validator()
+    assert json.loads(json.dumps(validator.schema)) == validator.schema
+
+    errors = [error for error in validator.iter_errors({"nodes": [{}]}) if error.validator == "required"]
+
+    assert {tuple(error.absolute_path) for error in errors} == {(), ("nodes", 0)}
+    assert all(type(error.validator_value) is list and type(error.instance) is dict for error in errors)
+    violations, withheld = pipeline_planner._structural_schema_violations(errors)
+    assert [violation["path"] for violation in violations] == [
+        "nodes/index/id",
+        "nodes/index/node_type",
+        "nodes/index/input",
+        "edges",
+        "outputs",
+    ]
+    assert withheld == 0
 
 
 def test_required_schema_feedback_deduplicates_missing_names_and_counts_omissions(tmp_path: Path) -> None:

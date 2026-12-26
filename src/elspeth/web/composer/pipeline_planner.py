@@ -709,16 +709,17 @@ def _resolved_discovery_information_keys(name: str, arguments: AdmittedArguments
 def _aid_supplied_information(authoring_aids: _PlannerAuthoringAids) -> frozenset[str]:
     """Return the manifest keys the authoring aids close with complete content.
 
-    The two aid sections signal "not supplied" differently, and a manifest
-    flip that ignored the asymmetry would lie in one arm or the other:
-    ``model_catalog`` is entirely absent when no llm surface is
-    policy-visible. Over budget, the builder omits the largest provider
-    lists first and keeps smaller lists that fit in ``models_by_provider``.
-    Each omitted list gets a ``models_omitted`` entry, and
-    ``omitted_provider_count`` counts those entries.
-    ``expression_grammar`` always rides and swaps ``grammar`` for a
-    ``grammar_omitted`` marker over budget. Every one of those arms must stay
-    DISCOVERABLE — the identifiers or syntax still require the palette tool.
+    ``build_planner_authoring_aids`` never writes ``model_catalog``: literal
+    model identifiers are left to discovery on every deployment. Aids that do
+    carry a catalog, as ``planner_model_catalog`` builds it, close
+    ``model.catalog`` only when it lists models and leaves no provider out.
+    That builder drops the largest provider lists first until the catalog fits
+    its budget, and ``omitted_provider_count`` counts them.
+
+    ``expression_grammar`` is always written. Over budget it holds
+    ``grammar_omitted`` in place of ``grammar`` and closes nothing. What is not
+    closed here must stay DISCOVERABLE: the identifiers or syntax still
+    require the palette tool.
     """
     supplied: set[str] = set()
     if "model_catalog" in authoring_aids:
