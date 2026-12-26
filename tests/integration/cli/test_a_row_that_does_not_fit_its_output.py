@@ -296,7 +296,7 @@ def test_a_failed_row_costs_only_itself_beside_rows_with_the_new_field(tmp_path:
 
     result = _run(settings)
 
-    assert _status(root) == ("completed_with_failures" if fallback is None else "completed"), result.output
+    assert (result.exit_code, _status(root)) == (1, "completed_with_failures"), result.output
     assert _ids(root) == [1, 3]
     assert _paths(root) == {"default_flow": 2, "sink_discarded" if fallback is None else "sink_fallback_to_failsink": 1}
 

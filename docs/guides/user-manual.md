@@ -156,7 +156,8 @@ fallback output` name every row that ended once, and `quarantined` is a part of
 
 - `⤷N sent to a fallback output` counts rows that an output refused and that
   the output named in its `on_write_failure` took. A row that was refused and
-  discarded is a failed one.
+  discarded is a failed one. So is a row that a source had rejected or a step
+  had failed, also if the output for such rows refused it and a fallback took it.
 - Where a pipeline forks, expands or batches rows, the counts are results and
   not rows: 12 rows in batches of 3 give 4 results. The line then ends with
   `rows were split or combined: the counts are results`.
