@@ -69,6 +69,16 @@ open_types:
     count: 1
     data: The options of one node, walked for inline file markers.
     reason: The plugin's config model decides the keys. The walk looks for one marker shape at any depth.
+  - file: src/elspeth/web/composer/_schema_response_grammar.py
+    type: JsonSchemaNode
+    count: 1
+    data: The config schema of a plugin, as it is sent back to the model.
+    reason: The JSON Schema standard decides the keys of a schema.
+  - file: src/elspeth/web/composer/tools/_generation_schema_response.py
+    type: JsonSchemaNode
+    count: 1
+    data: The config schema of a plugin, as one field of the plugin schema answer.
+    reason: The JSON Schema standard decides the keys of a schema.
 owed:
   - data: The arguments of a create_blob call that its model refused.
     closes_with: The typing of the reads of received arguments.
@@ -176,19 +186,11 @@ owed:
     closes_with: The typing of the reads of the draft.
     sites:
       - {file: src/elspeth/web/composer/_schema_response_grammar.py, context: 'KnobSchemaSnapshot.to_wire', position: 'return', form: 'mapping[str, JsonValue]', boundary: false, count: 1}
+      - {file: src/elspeth/web/composer/tools/_generation_schema_response.py, context: 'PluginSchemaWire', position: 'annassign:knob_schema', form: 'mapping[str, JsonValue]', boundary: false, count: 1}
   - data: The response of a discovery tool, kept for the turn.
     closes_with: The typing of the reads of the draft.
     sites:
       - {file: src/elspeth/web/composer/discovery_cache.py, context: 'CachedDiscoveryPayload', position: 'annassign:data', form: 'erasure:Any', boundary: false, count: 1}
-  - data: One plugin row of the inventory response.
-    closes_with: The typing of the reads of the draft.
-    sites:
-      - {file: src/elspeth/web/composer/inventory_response_contracts.py, context: '_plugin_wire', position: 'return', form: 'mapping[str, JsonValue]', boundary: false, count: 1}
-  - data: The plugin schema response.
-    closes_with: The typing of the reads of the draft.
-    sites:
-      - {file: src/elspeth/web/composer/tools/_generation_schema_response.py, context: '_encode', position: 'cast', form: 'erasure:JsonValue', boundary: false, count: 2}
-      - {file: src/elspeth/web/composer/tools/_generation_schema_response.py, context: '_encode', position: 'return', form: 'mapping[str, JsonValue]', boundary: false, count: 1}
   - data: The structure response of the pipeline state tool.
     closes_with: The typing of the reads of the draft.
     sites:
@@ -357,11 +359,6 @@ owed:
       - {file: src/elspeth/web/composer/tools/_common.py, context: '_ToolResultDataField', position: 'annassign:data', form: 'dict[str, object]', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/tools/_common.py, context: '_ToolResultDataField', position: 'annassign:data', form: 'erasure:nested Any', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/tools/_generation_responses.py, context: '_encode_example', position: 'return', form: 'erasure:JsonValue', boundary: false, count: 1}
-      - {file: src/elspeth/web/composer/tools/_generation_schema_response.py, context: 'AdmittedPluginSchemaResponse.to_wire', position: 'return', form: 'erasure:JsonValue', boundary: false, count: 1}
-      - {file: src/elspeth/web/composer/tools/blobs.py, context: '_encode_blob_content_response', position: 'return', form: 'erasure:JsonValue', boundary: false, count: 1}
-      - {file: src/elspeth/web/composer/tools/blobs.py, context: '_encode_blob_inventory_response', position: 'return', form: 'erasure:JsonValue', boundary: false, count: 1}
-      - {file: src/elspeth/web/composer/tools/blobs.py, context: '_encode_blob_metadata_response', position: 'return', form: 'erasure:JsonValue', boundary: false, count: 1}
-      - {file: src/elspeth/web/composer/tools/blobs.py, context: '_encode_composer_blobs_response', position: 'return', form: 'erasure:JsonValue', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/tools/generation.py, context: '_encode_audit_info', position: 'return', form: 'erasure:JsonValue', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/tools/generation.py, context: '_encode_expression_grammar', position: 'return', form: 'erasure:JsonValue', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/tools/mutation_responses.py, context: 'MutationResponseContract.admit', position: 'param:data', form: 'erasure:nested Any', boundary: false, count: 1}
@@ -369,8 +366,6 @@ owed:
       - {file: src/elspeth/web/composer/tools/secrets.py, context: '_encode_secret_inventory_item', position: 'return', form: 'erasure:JsonValue', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/tools/secrets.py, context: '_encode_secret_status', position: 'return', form: 'erasure:JsonValue', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/tools/state_inspection.py, context: '_select', position: 'param:data', form: 'erasure:Any', boundary: false, count: 1}
-      - {file: src/elspeth/web/composer/tools/state_responses.py, context: 'AdmittedPipelineStateResponse.to_wire', position: 'return', form: 'erasure:JsonValue', boundary: false, count: 1}
-      - {file: src/elspeth/web/composer/tools/state_responses.py, context: '_encode', position: 'return', form: 'erasure:JsonValue', boundary: false, count: 1}
   - data: The admission record inside the diagnostic evidence of a failed turn.
     closes_with: The typing of the audit records.
     sites:
@@ -853,14 +848,8 @@ owed:
   - data: The response of a composer tool, on its way to the model.
     closes_with: 'The tool contracts: each tool gets its own argument and result model.'
     sites:
-      - {file: src/elspeth/web/composer/_attachment_response.py, context: 'AdmittedAttachmentResponse.to_wire', position: 'cast', form: 'erasure:JsonValue', boundary: false, count: 1}
-      - {file: src/elspeth/web/composer/_attachment_response.py, context: 'AdmittedAttachmentResponse.to_wire', position: 'return', form: 'erasure:JsonValue', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/discovery_response.py, context: '_AdmittedDiscoveryFraming', position: 'annassign:data', form: 'erasure:JsonValue', boundary: false, count: 1}
-      - {file: src/elspeth/web/composer/inventory_response_contracts.py, context: 'encode_plugin_index', position: 'return', form: 'erasure:JsonValue', boundary: false, count: 1}
-      - {file: src/elspeth/web/composer/inventory_response_contracts.py, context: 'encode_plugin_inventory', position: 'return', form: 'erasure:JsonValue', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/response_contracts.py, context: 'AdmittedResponse.to_wire', position: 'return', form: 'erasure:JsonValue', boundary: false, count: 1}
-      - {file: src/elspeth/web/composer/response_contracts.py, context: 'SelectedResponseContract', position: 'annassign:encode', form: 'erasure:open callable', boundary: false, count: 1}
-      - {file: src/elspeth/web/composer/response_contracts.py, context: '_AdmittedResponse.to_wire', position: 'return', form: 'erasure:JsonValue', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/source_inspection.py, context: '_encode_inspection_response', position: 'cast', form: 'erasure:JsonValue', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/source_inspection.py, context: '_encode_inspection_response', position: 'return', form: 'erasure:JsonValue', boundary: false, count: 1}
   - data: The stored answer of a composer tool, read by fixed names.
@@ -1370,9 +1359,6 @@ reasons:
   - reason: 'The keywords of a plugin''s JSON Schema. The standard decides them: a known keyword is checked, an extension keyword passes as it is.'
     sites:
       - {file: src/elspeth/web/composer/_schema_response_grammar.py, context: 'JSONSchemaSnapshot', position: 'annassign:keywords', form: 'erasure:JsonValue', boundary: false, count: 1}
-  - reason: JSON Schema keywords written out from the admitted copy; the standard decides the keys.
-    sites:
-      - {file: src/elspeth/web/composer/_schema_response_grammar.py, context: 'JSONSchemaSnapshot.to_wire', position: 'return', form: 'mapping[str, JsonValue]', boundary: false, count: 1}
   - reason: Checker for one JSON Schema or knob keyword value; refuses all but an object or a list of text.
     sites:
       - {file: src/elspeth/web/composer/_schema_response_grammar.py, context: '_mapping', position: 'cast', form: 'dict[str, object]', boundary: false, count: 1}
@@ -1914,6 +1900,7 @@ reasons:
   - reason: The default value of one plugin option. The option's own type decides what it is.
     sites:
       - {file: src/elspeth/web/composer/inventory_response_contracts.py, context: 'InventoryConfigField', position: 'annassign:default', form: 'erasure:JsonValue', boundary: false, count: 1}
+      - {file: src/elspeth/web/composer/inventory_response_contracts.py, context: 'InventoryConfigFieldWire', position: 'annassign:default', form: 'erasure:JsonValue', boundary: false, count: 1}
   - reason: 'Checker of the plugin inventory: takes a record or its wire form, returns the owned value or refuses.'
     sites:
       - {file: src/elspeth/web/composer/inventory_response_contracts.py, context: '_boolean', position: 'param:value', form: 'erasure:object', boundary: false, count: 1}

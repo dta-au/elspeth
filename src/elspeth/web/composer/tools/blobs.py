@@ -75,7 +75,7 @@ from elspeth.web.blobs.service import (
     content_hash,
     sanitize_filename,
 )
-from elspeth.web.composer._attachment_response import READ_ATTACHMENT_RESPONSE_CONTRACT
+from elspeth.web.composer._attachment_response import READ_ATTACHMENT_RESPONSE_CONTRACT, AttachmentContentPayload
 from elspeth.web.composer._state_json import project_composition_json_object
 from elspeth.web.composer.protocol import ToolArgumentError
 from elspeth.web.composer.received_arguments import ReceivedToolArguments
@@ -215,6 +215,10 @@ class BlobInlineDescriptor(TypedDict):
     size_bytes: int
     content_hash: str
     filename: str
+
+
+class ComposerBlobsPayload(TypedDict):
+    blobs: list[BlobInlineDescriptor]
 
 
 class BlobMetadataPayload(TypedDict):
@@ -358,7 +362,7 @@ def _parse_composer_blobs_response(value: object) -> _ComposerBlobsResponse:
     return _ComposerBlobsResponse(blobs=tuple(_parse_blob_inline_response(item) for item in items))
 
 
-def _encode_blob_metadata_response(value: _BlobMetadataResponse) -> JsonValue:
+def _encode_blob_metadata_response(value: _BlobMetadataResponse) -> BlobMetadataPayload:
     return {
         "id": value.id,
         "filename": value.filename,
@@ -369,7 +373,7 @@ def _encode_blob_metadata_response(value: _BlobMetadataResponse) -> JsonValue:
     }
 
 
-def _encode_blob_content_response(value: _BlobContentResponse) -> JsonValue:
+def _encode_blob_content_response(value: _BlobContentResponse) -> BlobContentPayload:
     payload: BlobContentPayload = {
         "blob_id": value.blob_id,
         "filename": value.filename,
@@ -387,10 +391,11 @@ def _encode_blob_content_response(value: _BlobContentResponse) -> JsonValue:
     }
     if value.read_attachment_suggestion is not None:
         payload["read_attachment_suggestion"] = value.read_attachment_suggestion
-    return project_composition_json_object(payload, "blob content")
+    project_composition_json_object(payload, "blob content")
+    return payload
 
 
-def _encode_blob_inventory_response(value: tuple[_BlobInventoryItem, ...]) -> JsonValue:
+def _encode_blob_inventory_response(value: tuple[_BlobInventoryItem, ...]) -> list[BlobInventoryPayload]:
     return [
         {
             "id": item.id,
@@ -405,7 +410,7 @@ def _encode_blob_inventory_response(value: tuple[_BlobInventoryItem, ...]) -> Js
     ]
 
 
-def _encode_composer_blobs_response(value: _ComposerBlobsResponse) -> JsonValue:
+def _encode_composer_blobs_response(value: _ComposerBlobsResponse) -> ComposerBlobsPayload:
     return {
         "blobs": [
             {
@@ -444,57 +449,6 @@ class BlobCreatePayload(TypedDict):
     size_bytes: int
     content_hash: str
     originated_in: Literal["this_tool_call"]
-
-
-class AttachmentContentPayload(TypedDict):
-    """Closed common content/provenance fields shared by both text readers.
-
-    ``created_by`` and ``creation_modality`` are the read-back half of the
-    self-authorship marker on :class:`BlobCreatePayload` (elspeth-47eba5cced).
-    ``originated_in`` can only speak for the tool call that created the blob;
-    a later ``get_blob_content`` is a different call, and custody rewrites
-    have by then excised the planner's own inline bytes from the live
-    transcript.  Without these two fields the read-back result carried no
-    origin facts at all, so a planner reading back content it fabricated
-    earlier saw a discovery-shaped result and could narrate its own invention
-    as something the system produced.
-
-    Both are stored columns, not derived classifications: each is a closed
-    vocabulary (``BLOB_CREATORS`` / :class:`CreationModality`) mirrored by a
-    DB CHECK and re-checked on every read by ``_guard_blob_row_literals``.
-    They are typed ``str`` here to match :class:`BlobToolRecord`, whose
-    values that guard has already narrowed.
-
-    Read them as a PAIR.  ``creation_modality`` alone is not an authorship
-    statement: three unrelated paths write ``verbatim`` — the composer, for
-    content copied out of the user's own message; ``create_blob`` behind the
-    upload route; and the authority facet's ``reserve_pending_output_blob``
-    for pipeline output.  ``created_by`` is what separates them.
-    ``copy_blobs_for_fork`` preserves both fields and the five ``creating_*``
-    columns of its source.
-
-    Both fields report what the row RECORDS, which is not always what
-    happened: until dta-au/elspeth#365 the fork writer reset the modality to
-    ``verbatim`` and nulled the ``creating_*`` columns, so a fork copy made
-    before that fix of an LLM-generated blob still records as verbatim.
-    This read path cannot detect such a row — and it is the reason no derived
-    "the assistant authored this" flag is offered here: such a flag would
-    confidently deny authorship of content the assistant really did invent.
-    """
-
-    blob_id: str
-    filename: str
-    mime_type: str
-    content: str
-    truncated: bool
-    size_bytes: int
-    created_by: str
-    creation_modality: str
-    content_hash: str
-    total_chars: int
-    start_char: int
-    end_char: int
-    next_offset_chars: int | None
 
 
 class BlobContentPayload(AttachmentContentPayload):

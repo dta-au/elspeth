@@ -790,8 +790,9 @@ files:
   src/elspeth/web/composer/_producer_resolver.py:
     Mapping[str, Any]: 1
   src/elspeth/web/composer/_schema_response_grammar.py:
+    JsonSchemaNode: 1
     dict[str, object]: 1
-    mapping[str, JsonValue]: 2
+    mapping[str, JsonValue]: 1
   src/elspeth/web/composer/_state_json.py:
     mapping[str, JsonValue]: 6
   src/elspeth/web/composer/_validation_probe.py:
@@ -848,7 +849,6 @@ files:
     Mapping[str, Any]: 2
   src/elspeth/web/composer/inventory_response_contracts.py:
     Mapping[str, object]: 1
-    mapping[str, JsonValue]: 1
   src/elspeth/web/composer/llm_response_parsing.py:
     Mapping[str, Any]: 2
     dict[str, Any]: 1
@@ -939,6 +939,7 @@ files:
     dict[str, object]: 1
     mapping[str, JsonValue]: 1
   src/elspeth/web/composer/tools/_generation_schema_response.py:
+    JsonSchemaNode: 1
     mapping[str, JsonValue]: 1
   src/elspeth/web/composer/tools/_naming_disclosure.py:
     Mapping[str, Any]: 3
@@ -1162,7 +1163,7 @@ files:
   src/elspeth/web/shareable_reviews/service.py:
     mapping[str, JsonValue]: 1
 totals:
-  JsonSchemaNode: 3
+  JsonSchemaNode: 5
   Mapping[str, Any]: 639
   Mapping[str, object]: 346
   MutableMapping[str, Any]: 9
@@ -1171,6 +1172,6 @@ totals:
   boundary: 69
   dict[str, Any]: 798
   dict[str, object]: 375
-  mapping[str, JsonValue]: 215
+  mapping[str, JsonValue]: 213
   mapping[str, wider Any]: 18
-  soft: 2195
+  soft: 2197
