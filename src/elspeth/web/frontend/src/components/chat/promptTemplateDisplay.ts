@@ -568,7 +568,7 @@ export function promptSlotNotShownLabel(userTerm: string | null): string {
 }
 
 function definitionNotLoaded(userTerm: string | null): string {
-  return `The definition of ${termName(userTerm)} is not loaded, so this prompt cannot be approved. Reload the session to load it.`;
+  return `The definition of ${termName(userTerm)} is not loaded, so this prompt cannot be approved. Reload the session to load it. If this stays, ask Composer to write this prompt again.`;
 }
 
 function definitionMismatch(userTerm: string | null): string {

@@ -253,7 +253,7 @@ async function expectFailClosed(reason: string): Promise<void> {
 }
 
 const notLoaded = (term: string) =>
-  `The definition of “${term}” is not loaded, so this prompt cannot be approved. Reload the session to load it.`;
+  `The definition of “${term}” is not loaded, so this prompt cannot be approved. Reload the session to load it. If this stays, ask Composer to write this prompt again.`;
 const mismatched = (term: string) =>
   `The definition of “${term}” does not match this prompt review, so it cannot be approved. Reload the session to see the current review.`;
 const RENDER_MISMATCH =

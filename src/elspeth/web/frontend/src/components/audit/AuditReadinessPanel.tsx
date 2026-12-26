@@ -101,7 +101,8 @@ function isActionable(status: ReadinessStatus): boolean {
  *   | `warning`        | "{P} pending review ({R} resolved)"                       |
  *   | `ok`             | "all {N} resolved"                                        |
  *
- * Opt-out override (separate from backend status):
+ * A failed decision load replaces count-based summaries with a warning
+ * until a successful refresh. With current counts:
  *
  *   When `optedOutBySession[sessionId]` is true, the summary becomes
  *   "opted out for this session ({N} drafted, not reviewed)" regardless
@@ -121,6 +122,7 @@ function isActionable(status: ReadinessStatus): boolean {
  */
 interface LlmInterpretationsRenderInputs {
   status: ReadinessStatus;
+  decisionsFailed: boolean;
   pendingCount: number;
   resolvedCount: number;
   optedOut: boolean;
@@ -143,6 +145,7 @@ function formatLlmInterpretationsRow(
 ): LlmInterpretationsRenderOutput | null {
   const {
     status,
+    decisionsFailed,
     pendingCount,
     resolvedCount,
     optedOut,
@@ -152,7 +155,16 @@ function formatLlmInterpretationsRow(
   } = inputs;
   const total = pendingCount + resolvedCount;
 
-  // Opt-out override is unconditional — it suppresses the status mapping
+  if (decisionsFailed) {
+    const stale = total > 0 ? " The list may be out of date." : "";
+    return {
+      summaryText: `We couldn't load your open decisions.${stale} Retry loading decisions in chat.`,
+      icon: "status-warning",
+      ariaStatusLabel: "Warning",
+    };
+  }
+
+  // With current counts the opt-out override suppresses the status mapping
   // entirely. Per spec lines 665-669, the opt-out summary surfaces even
   // when the backend status is `not_applicable` as long as the session
   // has at least one event in the store. When opt-out is true and there
@@ -305,6 +317,16 @@ export function AuditReadinessPanel({
   const optedOutInterpretationsBySession = useInterpretationEventsStore(
     (s) => s.optedOutBySession,
   );
+  const refreshFailed = useInterpretationEventsStore(
+    (s) => activeSessionId !== null && s.refreshFailedBySession[activeSessionId] === true,
+  );
+  const optedOut = activeSessionId !== null && optedOutInterpretationsBySession[activeSessionId] === true;
+  const decisionsFailed = refreshFailed && snapshot?.rows.some(
+    (row) => row.id === "llm_interpretations" && (
+      optedOut || row.status === "ok" || row.status === "warning" ||
+      (row.status === "not_applicable" && compositionHasLlmTransform(compositionState))
+    ),
+  ) === true;
 
   const compositionHasContent = hasCompositionContent(compositionState);
 
@@ -312,10 +334,11 @@ export function AuditReadinessPanel({
   // it while this panel is unmounted; see useAuditReadinessSync).
   useAuditReadinessSync();
 
-  const anyActionable = useMemo(
+  const snapshotActionable = useMemo(
     () => snapshot?.rows.some((r) => isActionable(r.status)) ?? false,
     [snapshot],
   );
+  const anyActionable = decisionsFailed || snapshotActionable;
 
   // Tracks the user's explicit expand/collapse intent. Auto-expansion on
   // actionable snapshots is computed atomically as `anyActionable ||
@@ -560,11 +583,9 @@ export function AuditReadinessPanel({
               const resolvedCount = counts
                 ? counts.accepted_as_drafted + counts.amended + counts.opted_out
                 : 0;
-              const optedOut = activeSessionId
-                ? (optedOutInterpretationsBySession[activeSessionId] ?? false)
-                : false;
               const formatted = formatLlmInterpretationsRow({
                 status: row.status,
+                decisionsFailed,
                 pendingCount,
                 resolvedCount,
                 optedOut,
@@ -580,7 +601,7 @@ export function AuditReadinessPanel({
               const heading = row.label || rowHeading(row.id);
               const presentation: RowPresentation = {
                 id: row.id,
-                status: row.status,
+                status: decisionsFailed ? "warning" : row.status,
                 heading,
                 summaryText: formatted.summaryText,
                 icon: formatted.icon,
@@ -592,17 +613,13 @@ export function AuditReadinessPanel({
                 extraClassName: "audit-readiness-row--llm-interpretations",
                 testId: "audit-readiness-row-llm-interpretations",
               };
-              // Clickability mirrors the generic `isActionable` semantics
-              // — only warning/error open the detail drawer. The opt-out
-              // and "not yet surfaced" overrides land on `not_applicable`
-              // statuses, which are not clickable. Users access the
-              // session-level opt-out via the chat widget, not via the
-              // audit panel.
+              // The load warning points to chat. The detail drawer describes
+              // the backend snapshot, which is independent of the card load.
               return (
                 <AuditReadinessRow
                   key={row.id}
                   row={presentation}
-                  onSelect={setSelectedRowId}
+                  onSelect={decisionsFailed ? undefined : setSelectedRowId}
                 />
               );
             }

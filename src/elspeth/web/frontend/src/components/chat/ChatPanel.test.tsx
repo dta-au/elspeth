@@ -10,10 +10,13 @@ import {
   waitFor,
   within,
 } from "@testing-library/react";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { flushSync } from "react-dom";
+import { beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
+import * as chatInput from "./ChatInput";
 import { ChatPanel } from "./ChatPanel";
 import {
   _resetSubscriptionsForTesting,
+  initStoreSubscriptions,
 } from "@/stores/subscriptions";
 import { useSessionStore } from "@/stores/sessionStore";
 import { usePreferencesStore } from "@/stores/preferencesStore";
@@ -2167,6 +2170,98 @@ describe("ChatPanel interpretation-review inline-message dispatch", () => {
     expect(
       screen.queryByTestId("acknowledgement-card"),
     ).not.toBeInTheDocument();
+  });
+
+  async function confirmLastReviewOptOut() {
+    const { ChatInput } = await vi.importActual<typeof import("./ChatInput")>("./ChatInput");
+    const input = vi.spyOn(chatInput, "ChatInput").mockImplementation(ChatInput);
+    onTestFinished(() => input.mockRestore());
+    _resetSubscriptionsForTesting();
+    onTestFinished(() => {
+      _resetSubscriptionsForTesting();
+      resetStore(useExecutionStore);
+    });
+    resetStore(useExecutionStore);
+    useExecutionStore.setState({ validate: useExecutionStore.getInitialState().validate });
+    const draft = makeComposition(7, { session_id: sessionFixture.id });
+    const event = makeInterpretationEvent({ composition_state_id: draft.id });
+    const otherSession = { ...sessionFixture, id: "session-other" };
+    useSessionStore.setState({
+      activeSessionId: sessionFixture.id, sessions: [sessionFixture, otherSession], messages: [],
+      applyResolvedInterpretation: useSessionStore.getInitialState().applyResolvedInterpretation,
+    });
+    const answer = deferred<Awaited<ReturnType<typeof apiClient.optOutOfInterpretations>>>();
+    const stop = vi.spyOn(apiClient, "optOutOfInterpretations").mockReturnValueOnce(answer.promise);
+    vi.spyOn(apiClient, "fetchRuns").mockResolvedValue([]);
+    vi.spyOn(apiClient, "listInterpretationEvents").mockResolvedValueOnce([event]).mockResolvedValue([]);
+    const validate = vi.spyOn(apiClient, "validatePipeline").mockResolvedValue({
+      is_valid: true, checks: [], warnings: [], errors: [],
+      readiness: { authoring_valid: true, execution_ready: true, completion_ready: true, blockers: [] },
+    });
+
+    // Let the queue cache the version before the user stops reviewing.
+    initStoreSubscriptions();
+    useSessionStore.setState({ compositionState: draft });
+    await waitFor(() => {
+      expect(useInterpretationEventsStore.getState().pendingBySession[sessionFixture.id]?.[event.id]).toEqual(event);
+    });
+    expect(validate).toHaveBeenCalledExactlyOnceWith(sessionFixture.id, draft.id);
+    validate.mockClear();
+    render(<><ChatPanel /><button type="button">Other control</button></>);
+    expect(screen.getByTestId("acknowledgement-card")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Stop reviewing interpretations this session" }));
+    fireEvent.click(screen.getByRole("button", { name: "Stop reviewing for this session" }));
+    expect(stop).toHaveBeenCalledExactlyOnceWith(sessionFixture.id);
+
+    async function finishOptOut() {
+      await act(async () => {
+        answer.resolve({
+          session_id: sessionFixture.id,
+          interpretation_review_disabled: true,
+          opted_out_at: "2026-05-18T12:00:00Z",
+        });
+      });
+      expect(useInterpretationEventsStore.getState().optedOutBySession[sessionFixture.id]).toBe(true);
+    }
+    const otherControl = screen.getByRole("button", { name: "Other control" });
+    return { draft, otherSession, validate, finishOptOut, otherControl };
+  }
+
+  it("rechecks the unchanged version and focuses the message box once when stopping removes the last card", async () => {
+    const { draft, validate, finishOptOut, otherControl } = await confirmLastReviewOptOut();
+    otherControl.focus();
+    const box = screen.getByRole("textbox", { name: "Message input" });
+    const focus = vi.spyOn(box, "focus");
+    // Commit the store update before the awaiting click handler resumes.
+    let panelRemoved = false;
+    onTestFinished(useInterpretationEventsStore.subscribe((state, previous) => {
+      if (state.optedOutBySession[sessionFixture.id] && !previous.optedOutBySession[sessionFixture.id]) {
+        flushSync(() => {});
+        panelRemoved = screen.queryByTestId("decision-panel") === null;
+      }
+    }));
+    await finishOptOut();
+    expect(panelRemoved).toBe(true);
+    expect(screen.queryByTestId("acknowledgement-stack")).toBeNull();
+    expect(useSessionStore.getState().compositionState?.version).toBe(draft.version);
+    expect(validate).toHaveBeenCalledExactlyOnceWith(sessionFixture.id, draft.id);
+    expect(focus).toHaveBeenCalledOnce();
+    expect(box).toHaveFocus();
+  });
+
+  it("keeps focus and validation in the new session when an earlier stop finishes", async () => {
+    const { otherSession, validate, finishOptOut, otherControl } = await confirmLastReviewOptOut();
+    const next = makeComposition(8, { id: "state-2", session_id: otherSession.id });
+    await act(async () => {
+      useSessionStore.setState({ activeSessionId: otherSession.id, compositionState: next });
+    });
+    expect(screen.queryByTestId("acknowledgement-stack")).toBeNull();
+    expect(validate).toHaveBeenCalledExactlyOnceWith(otherSession.id, next.id);
+    validate.mockClear();
+    otherControl.focus();
+    await finishOptOut();
+    expect(validate).not.toHaveBeenCalled();
+    expect(otherControl).toHaveFocus();
   });
 
   // Test 17: negative-case routing predicate. An inline_blob proposal whose

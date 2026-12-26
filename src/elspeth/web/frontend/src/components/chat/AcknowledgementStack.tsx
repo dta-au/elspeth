@@ -16,7 +16,7 @@
 // via `useInterpretationResolver` inside each AcknowledgementCard.
 // ============================================================================
 
-import { type JSX, useEffect, useMemo, useRef, useState } from "react";
+import { type JSX, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { CompositionState } from "@/types/index";
 import type { InterpretationEvent } from "@/types/interpretation";
 import { Button } from "@/components/ui";
@@ -33,7 +33,7 @@ import {
   type DisplayedError,
 } from "@/hooks/useInterpretationResolver";
 import { useInterpretationEventsStore } from "@/stores/interpretationEventsStore";
-import { useSessionStore } from "@/stores/sessionStore";
+import { captureSessionPublicationGuard, useSessionStore } from "@/stores/sessionStore";
 
 /**
  * The single predicate that defines a "pending acknowledgement": a user-approved
@@ -133,6 +133,19 @@ export function AcknowledgementStack({
   const [showOptOutConfirm, setShowOptOutConfirm] = useState(false);
   const [optOutInFlight, setOptOutInFlight] = useState(false);
   const [optOutError, setOptOutError] = useState<DisplayedError | null>(null);
+  const optOutRequest = useRef<symbol | null>(null);
+
+  useLayoutEffect(() => {
+    setShowOptOutConfirm(false);
+    setOptOutInFlight(false);
+    setOptOutError(null);
+  }, [sessionId, optedOut]);
+
+  // Reset on session change. Clearing the last card can unmount the stack
+  // before the successful request resumes.
+  useLayoutEffect(() => {
+    optOutRequest.current = null;
+  }, [sessionId]);
 
   // ── Focus restoration on per-card resolve ─────────────────────────────────
   //
@@ -172,16 +185,26 @@ export function AcknowledgementStack({
   }, [pending, focusTargetId]);
 
   async function handleConfirmOptOut(): Promise<void> {
+    const request = Symbol();
+    const isCurrent = captureSessionPublicationGuard(sessionId);
+    optOutRequest.current = request;
     setShowOptOutConfirm(false);
+    setOptOutError(null);
     setOptOutInFlight(true);
     try {
       await optOut(sessionId);
+      if (optOutRequest.current !== request) return;
       onResolved?.(null, null);
-      onFocusFallback?.();
+      if (isCurrent()) onFocusFallback?.();
     } catch (err) {
-      setOptOutError(describeError(err));
+      if (optOutRequest.current === request && !useInterpretationEventsStore.getState().optedOutBySession[sessionId]) {
+        setOptOutError(describeError(err));
+      }
     } finally {
-      setOptOutInFlight(false);
+      if (optOutRequest.current === request) {
+        optOutRequest.current = null;
+        setOptOutInFlight(false);
+      }
     }
   }
 
