@@ -285,8 +285,9 @@ on needs no row. The check does not follow a copy (`dict(x.value)`) or a call.
 
 The check reads annotations by name, so some open types are not counted: a key read by
 a method (`x.text("key")`), a model with `extra="allow"`, a `NewType`, the bound or
-default of a type parameter, the parameters of a generic alias, a star import, and an
-alias that is not at module level or is written as text.
+default of a type parameter, the parameters of a generic alias, open arguments given to
+a class over a `ParamSpec` (`Handler[...]`), a star import, and an alias that is not at
+module level or is written as text.
 
 Outside the `scope` folders a new soft site shows only in the pinned counts. The
 account runs with `--census-base`, so CI applies it and the commit hook does not.

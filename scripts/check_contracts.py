@@ -1794,13 +1794,12 @@ def _annotation_name(expr: ast.expr) -> str | None:
     return None
 
 
-def _adapted_type(call: ast.Call) -> ast.expr | None:
-    """Return the type a ``TypeAdapter`` call is made for, else ``None``. The type in brackets is what its users see."""
-    if isinstance(call.func, ast.Subscript) and _annotation_name(call.func.value) == "TypeAdapter":
-        return call.func.slice
-    if _annotation_name(call.func) != "TypeAdapter":
-        return None
-    return next(iter([*call.args, *(keyword.value for keyword in call.keywords if keyword.arg == "type")]), None)
+def _adapted_types(call: ast.Call) -> list[ast.expr]:
+    """Return what a ``TypeAdapter`` call checks and, in brackets, what it says it returns. They can differ."""
+    brackets = [call.func.slice] if isinstance(call.func, ast.Subscript) else []
+    if _annotation_name(call.func.value if isinstance(call.func, ast.Subscript) else call.func) != "TypeAdapter":
+        return []
+    return [*call.args[:1], *(keyword.value for keyword in call.keywords if keyword.arg == "type"), *brackets]
 
 
 def _no_aliases(expr: ast.expr) -> SoftForms | None:
@@ -1847,7 +1846,7 @@ def _count_data_of(
     if head == "Callable":
         if not in_callable:
             return 0
-        taken = parts[0]
+        taken = _unquoted(parts[0])
         if isinstance(taken, ast.Subscript) and _annotation_name(taken.value) == "Concatenate" and isinstance(taken.slice, ast.Tuple):
             taken = taken.slice.elts[-1]
         unchecked = isinstance(taken, ast.Constant) and taken.value is ...
@@ -2038,11 +2037,12 @@ def census_file(
     sites: list[CensusSite] = []
     relative_path = str(file_path)
 
-    def record(line: int, context: str, position: str, annotation: ast.expr, *, boundary: bool) -> None:
-        forms = iter_soft_mapping_forms(annotation, resolve)
-        if include_erasure:
-            forms.extend(erasure_forms(annotation, aliases))
-        for form in forms:
+    def record(line: int, context: str, position: str, *annotations: ast.expr, boundary: bool) -> None:
+        """Add the open parts of an annotation. A type that is written twice counts once."""
+        forms: Counter[str] = Counter()
+        for annotation in annotations:
+            forms |= Counter(iter_soft_mapping_forms(annotation, resolve) + (erasure_forms(annotation, aliases) if include_erasure else []))
+        for form in forms.elements():
             sites.append(CensusSite(relative_path, line, context, position, form, boundary))
 
     for node in ast.walk(tree):
@@ -2066,8 +2066,8 @@ def census_file(
             record(node.lineno, context_of(node), f"annassign:{_annassign_target(node)}", node.annotation, boundary=False)
         elif include_erasure and isinstance(node, ast.Call) and _annotation_name(node.func) == "cast" and node.args:
             record(node.lineno, context_of(node), CAST_POSITION, node.args[0], boundary=False)
-        elif include_erasure and isinstance(node, ast.Call) and (made_for := _adapted_type(node)) is not None:
-            record(node.lineno, context_of(node), ADAPTER_POSITION, made_for, boundary=False)
+        elif include_erasure and isinstance(node, ast.Call) and (adapted := _adapted_types(node)):
+            record(node.lineno, context_of(node), ADAPTER_POSITION, *adapted, boundary=False)
         elif include_erasure and isinstance(node, ast.ClassDef):
             own_context = context_of(node)
             context = f"{own_context}.{node.name}" if own_context != "<module>" else node.name
@@ -2608,21 +2608,31 @@ def check_scope(
 def _judgement_lines(policy: CensusPolicy, base: CensusPolicy | None) -> list[str]:
     """Return one line per owed place of the base that now has a reason: owed fell by a judgement, not by a type.
 
-    The form may change in the same step, so a place is known without it.
+    The form may change in the same step, so a place is known without it and the
+    numbers per place decide. All casts of a function are one place. If one
+    with a reason is typed and an owed one takes over its row, the lists look
+    as if the owed one had been typed, and no line says otherwise.
     """
     if base is None:
         return []
-    owed: dict[tuple[str, str, str], Counter[str]] = defaultdict(Counter)
-    reasoned: dict[tuple[str, str, str], Counter[str]] = defaultdict(Counter)
-    for site, count in (base.owed - policy.owed).items():
-        owed[site.file, site.context, site.position][site.form] += count
-    for site, count in (policy.reasoned - base.reasoned).items():
-        reasoned[site.file, site.context, site.position][site.form] += count
-    return [
-        f"  Owed in the base, now open for a reason: {place[0]}: {place[1]} {place[2]} {_forms_line(owed[place])}"
-        + ("" if owed[place] == reasoned[place] else f", now {_forms_line(reasoned[place])}")
-        for place in sorted(owed.keys() & reasoned.keys())
-    ]
+    owed_before, owed = _forms_by_place(base.owed), _forms_by_place(policy.owed)
+    reasoned_before, reasoned = _forms_by_place(base.reasoned), _forms_by_place(policy.reasoned)
+    lines = []
+    for place in sorted(owed_before.keys() & reasoned.keys()):
+        if owed_before[place].total() > owed[place].total() and reasoned[place].total() > reasoned_before[place].total():
+            was, now = owed_before[place] - owed[place], reasoned[place] - reasoned_before[place]
+            lines.append(
+                f"  Owed in the base, now open for a reason: {place[0]}: {place[1]} {place[2]} {_forms_line(was)}"
+                + ("" if was == now else f", now {_forms_line(now)}")
+            )
+    return lines
+
+
+def _forms_by_place(sites: Counter[CensusIdentity]) -> defaultdict[tuple[str, str, str], Counter[str]]:
+    places: defaultdict[tuple[str, str, str], Counter[str]] = defaultdict(Counter)
+    for site, count in sites.items():
+        places[site.file, site.context, site.position][site.form] += count
+    return places
 
 
 def _forms_line(forms: Counter[str]) -> str:

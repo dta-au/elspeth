@@ -2626,6 +2626,51 @@ def test_an_owed_place_that_gets_a_reason_under_another_form_is_named(tmp_path: 
     assert ("Owed in the base" in result.stdout) is (listed == "reasons")
 
 
+@pytest.mark.parametrize(
+    ("first", "second", "named"),
+    [("int", "dict[str, Any]", False), ("dict[str, Any]", "Mapping[str, Any]", True), ("int", "Mapping[str, Any]", False)],
+    ids=["owed-typed-other-rewritten", "owed-gets-a-reason", "owed-typed"],
+)
+def test_a_judgement_is_told_from_a_typed_cast_beside_it(tmp_path: Path, ratchet_base: str, first: str, second: str, named: bool) -> None:
+    """The casts of a function are one place. The first one is owed in the base, the second one has a reason."""
+
+    def casts(*types: str) -> None:
+        body = "".join(f"    cast({name}, None)\n" for name in types)
+        _write_ratchet_probe(tmp_path, f"{_BASE_PROBE}def added() -> None:\n{body}")
+
+    def rows(*types: str) -> _Entry:
+        kept = [name for name in types if name != "int"]
+        return {"reason": "An example.", "sites": [_site(position="cast", form=name) for name in kept]}
+
+    casts("dict[str, Any]", "Mapping[str, Any]")
+    _write_ratchet_policy(tmp_path, rows("Mapping[str, Any]"), owed=[_owed_entry(position="cast")])
+    base = _repin_ratchet_head(tmp_path, ratchet_base)
+    casts(first, second)
+    _write_ratchet_policy(tmp_path, rows(first, second))
+    _repin_ratchet_head(tmp_path, base)
+    result = _ratchet_cli(tmp_path, "--census-base", base)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert ("Owed in the base, now open for a reason" in result.stdout) is named
+
+
+@pytest.mark.parametrize("listed", ["owed", "reason"])
+def test_a_typed_place_drops_its_row(tmp_path: Path, ratchet_base: str, listed: str) -> None:
+    """The step this check asks for: the type is written, the row goes, and nothing is red."""
+    row = {"context": "existing", "position": "annassign:previous"}
+    reasons, owed = ([], [_owed_entry(**row)]) if listed == "owed" else ([_ratchet_reason(**row)], [])
+    _write_ratchet_policy(tmp_path, *reasons, unsorted=1, owed=owed)
+    base = _repin_ratchet_head(tmp_path, ratchet_base)
+
+    typed = _SOFT_LOCAL.replace("dict[str, Any]", "dict[str, int]")
+    assert typed != _SOFT_LOCAL
+    _write_ratchet_probe(tmp_path, _BASE_PROBE.replace(_SOFT_LOCAL, typed))
+    _write_ratchet_policy(tmp_path, unsorted=1)
+    _repin_ratchet_head(tmp_path, base)
+    result = _ratchet_cli(tmp_path, "--census-base", base)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "Entry removed" not in result.stdout and "Owed in the base" not in result.stdout
+
+
 @pytest.mark.parametrize("listed", ["owed", "reason"])
 @pytest.mark.parametrize("other", ["typed", "judged", "untouched"])
 def test_a_row_cannot_go_behind_another_place_of_its_file(tmp_path: Path, ratchet_base: str, listed: str, other: str) -> None:
@@ -2924,6 +2969,22 @@ def test_open_type_count_holds_against_a_base_that_already_has_the_use(tmp_path:
     assert f"{_RATCHET_FILE}: PluginOptions (recorded 1, live 0)" in result.stdout
 
 
+def test_a_place_that_leaves_the_scope_as_a_named_open_type_is_no_debt(tmp_path: Path, ratchet_base: str) -> None:
+    """The list of open types holds it, inside the scope and outside."""
+    moved = "src/elspeth/web/moved.py"
+    _write_ratchet_probe(tmp_path, (Path(__file__).resolve().parents[3] / _OPEN_MODULE).read_text(), _OPEN_MODULE)
+    _write_ratchet_probe(
+        tmp_path, "from elspeth.contracts.open_mappings import PluginOptions\ndef handler(value: PluginOptions) -> None: ...\n", moved
+    )
+    _write_ratchet_probe(tmp_path, _BASE_PROBE.replace("handler(value: dict[str, Any])", "handler()"))
+    (tmp_path / "config/cicd/contracts-whitelist.yaml").write_text("allowed_dict_patterns: []\n")
+    _write_open_policy(tmp_path, _open_entry("PluginOptions", file=moved))
+    _repin_ratchet_head(tmp_path, ratchet_base)
+    result = _ratchet_cli(tmp_path, "--census-base", ratchet_base)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "Gone from the scope" not in result.stdout
+
+
 def test_open_type_uses_outside_the_ratchet_scope_are_counted(tmp_path: Path, ratchet_base: str) -> None:
     _write_open_policy(tmp_path, _open_entry("PluginOptions"))
     _move_handler_into(tmp_path, ratchet_base, "PluginOptions")
@@ -3098,6 +3159,8 @@ def test_every_scope_line_holds_its_files(tmp_path: Path, ratchet_base: str, lin
         ("Callable[Concatenate[int, ...], str]", [CALLABLE_FORM]),
         ("Callable[Concatenate[Any, ...], str]", [CALLABLE_FORM, CALLABLE_FORM]),
         ("Callable[Concatenate[int, P], str]", []),
+        ("Callable['Concatenate[int, ...]', str]", [CALLABLE_FORM]),
+        ("Callable['Concatenate[int, P]', str]", []),
         ("type[Callable]", []),
         ("Callable[[tuple[int, ...]], int]", []),
         ("tuple[int, ...]", []),
@@ -3192,6 +3255,26 @@ def test_a_type_adapter_for_an_open_type_is_a_site(tmp_path: Path, call: str, ma
     assert census_file(module) == []
     found = [(site.context, site.position, site.form) for site in census_file(module, include_erasure=True)]
     assert found == [("read", ADAPTER_POSITION, form) for form in forms]
+
+
+@pytest.mark.parametrize(
+    ("call", "forms"),
+    [
+        ("TypeAdapter[Spec](JsonValue)", [BARE_JSON_FORM]),
+        ("TypeAdapter[Spec](type=dict[str, Any])", ["dict[str, Any]"]),
+        ("TypeAdapter[JsonValue](Spec)", [BARE_JSON_FORM]),
+        ("TypeAdapter[tuple[Any, Any]](tuple[Any, Any])", [NESTED_FORM, NESTED_FORM]),
+        ("TypeAdapter[Spec](Spec)", []),
+        ("TypeAdapter()", []),
+        ("Reader[JsonValue](JsonValue)", []),
+    ],
+)
+def test_a_type_adapter_counts_what_it_checks_and_what_it_promises(tmp_path: Path, call: str, forms: list[str]) -> None:
+    """A type in brackets does not check anything, and the same type in both places is one open place."""
+    module = tmp_path / "probe.py"
+    module.write_text(f"READER = {call}\n")
+    found = [(site.context, site.position, site.form) for site in census_file(module, include_erasure=True)]
+    assert found == [("<module>", ADAPTER_POSITION, form) for form in forms]
 
 
 @pytest.mark.parametrize(
