@@ -23,6 +23,7 @@ from elspeth.contracts.plugin_assistance import ComposerHint, PluginAssistance
 from elspeth.contracts.safe_validation_errors import safe_validation_error_text
 from elspeth.contracts.schema_contract_factory import create_contract_from_config
 from elspeth.contracts.source_read_verification import MAX_JSON_DEPTH
+from elspeth.core.file_queries import stat_if_present
 from elspeth.plugins.infrastructure.base import BaseSource
 from elspeth.plugins.infrastructure.config_base import (
     NormalizedFieldMappingOption,
@@ -149,7 +150,7 @@ class JSONSource(BaseSource):
     name = "json"
     determinism = Determinism.IO_READ
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:1c14b61f59ee53f4"
+    source_file_hash: str | None = "sha256:e305dbfef82a1474"
     config_model = JSONSourceConfig
     # Override parent type - SourceDataConfig requires this to be set
     _on_validation_failure: str
@@ -247,7 +248,7 @@ class JSONSource(BaseSource):
             FileNotFoundError: If file does not exist.
             ValueError: If JSON is invalid or not an array.
         """
-        if not self._path.exists():
+        if stat_if_present(self._path) is None:
             raise FileNotFoundError(f"JSON file not found: {self._path}")
 
         # Track first valid row for FLEXIBLE/OBSERVED type inference

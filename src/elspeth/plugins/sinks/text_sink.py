@@ -31,6 +31,7 @@ from elspeth.contracts.sink_effects import (
     SinkEffectPrepareRequest,
     SinkEffectReconcileResult,
 )
+from elspeth.core.file_queries import stat_if_present
 from elspeth.plugins.infrastructure.base import BaseSink
 from elspeth.plugins.infrastructure.config_base import LocalFileSinkConfig, OutputCollisionPolicy
 from elspeth.plugins.infrastructure.output_paths import (
@@ -49,6 +50,7 @@ from elspeth.plugins.sinks._local_file_effects import (
     predecessor_local_path,
     prepare_local_effect,
     reconcile_local_effect,
+    target_was_present,
 )
 
 
@@ -88,7 +90,7 @@ class TextSink(BaseSink, ReplanningSinkEffectCapability):
     name = "text"
     determinism = Determinism.IO_WRITE
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:d94387c80c0aff59"
+    source_file_hash: str | None = "sha256:8c2516428d7eda4f"
     config_model = TextSinkConfig
     supports_resume = True
     effect_protocol_version = SINK_EFFECT_PROTOCOL_VERSION
@@ -170,7 +172,8 @@ class TextSink(BaseSink, ReplanningSinkEffectCapability):
 
     def validate_output_target(self) -> OutputValidationResult:
         """Validate that an existing target is canonical for safe append."""
-        if not self._path.exists() or self._path.stat().st_size == 0:
+        present = stat_if_present(self._path)
+        if present is None or present.st_size == 0:
             return OutputValidationResult.success()
         try:
             saw_content = False
@@ -228,7 +231,7 @@ class TextSink(BaseSink, ReplanningSinkEffectCapability):
         diversion_attribution: list[DiversionAttribution] = []
 
         def chunks() -> Iterator[bytes]:
-            if include_baseline and target.exists():
+            if include_baseline and target_was_present(request.inspection):
                 validation = self.validate_output_target()
                 if not validation.valid:
                     raise ValueError(f"Existing text output is incompatible: {validation.error_message}")

@@ -1146,7 +1146,11 @@ EXPECTED_EVIDENCE_REGISTRY_SHA256 = "ce864e47072455449fc0498e7f0d5e39bf7f0fe25dd
 # recorded gate settings. The gate node keys, the settings digest of the run and
 # the projection digests derived from them move; with those mapped back, every
 # case equals its previous run. Previous registry pin 696da74e...
-EXPECTED_CASE_REGISTRY_SHA256 = "083880a09c09adddc7dc16eac2aabb0058406e58b592ae66509c175132d86f04"
+# The JSON sink and the JSON source ask the disk for their file in another
+# way: their digests move in their node records and in the reopen-resume full
+# history (7d9f0d6c... -> 04f5de7c..., measured by the production harness).
+# With the former digests the previous registry pin 083880a0... comes out.
+EXPECTED_CASE_REGISTRY_SHA256 = "01354a83bc0d065268c6f60545672c86f194e5f6fb1b8cbd489b7b2ec0dea827"
 B2_COALESCE_POSITIVE_CASE_IDS = (
     "require-all-union",
     "require-all-nested",

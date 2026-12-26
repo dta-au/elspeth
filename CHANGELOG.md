@@ -890,6 +890,9 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
 - An output whose own options hold a credential, such as a database URL with a password or an Azure connection string, takes
   its rows. So does an output with a column title for a name like `customer_key`. The run ended with exit code 4 at the first write.
 - A Web run writes to a database output whose `url` names a secret. It failed at its start, before a row was read.
+- A failed query of the disk is no longer taken for "there is no file". An appending text, CSV or JSONL output could replace
+  its file without the earlier rows, and `collision_policy` could take a used name for a free one. A JSON source called its
+  file missing. The run now ends with the error of the disk.
 - The closing line of `elspeth run` and `elspeth resume`, and their JSON output, count the records that a source discarded.
 - A `.json` file with one record per line inside an object is no longer stored on upload, or reported to the model, as JSON Lines.
   A pipeline built on that report lost records.
