@@ -1759,12 +1759,12 @@ class ResumeCoordinator:
                 stopped = interrupted_run(run_id, loop_ctx.counters)
                 cleanup_pending_exc = stopped
                 raise stopped from exc
-            except Exception as exc:
+            except (Exception, KeyboardInterrupt) as exc:
                 outgoing_exc = _RunFailedWithPartialResultError(
                     original_error=exc,
                     partial_result=loop_ctx.counters.to_run_result(run_id, status=RunStatus.FAILED),
                 )
-                cleanup_pending_exc = outgoing_exc
+                cleanup_pending_exc = outgoing_exc if isinstance(exc, Exception) else exc
                 raise outgoing_exc from exc
             except BaseException as exc:
                 cleanup_pending_exc = exc

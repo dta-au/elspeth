@@ -17,9 +17,9 @@ from tests.e2e.recovery.test_join_leaves_its_row_undecided_on_ctrl_c import _PRO
 from tests.helpers.postgres_target import postgres_test_target
 from tests.helpers.run_coordination import register_run_leader
 from tests.integration.pipeline.test_a_cancelled_run_waits_for_held_locks import (
-    _STOPPED_AT_THE_SECOND_ROW,
     APART,
     SAYS_WHAT_ARRIVES,
+    WHERE,
     CommandThatWaits,
     Stopped,
     shorten_payload_steps,
@@ -475,8 +475,9 @@ def test_a_second_ctrl_c_ends_the_wait_of_a_command_inside_the_server(
 
 
 @APART
+@WHERE
 def test_a_third_ctrl_c_ends_a_command_that_waits_inside_the_server(
-    audits: Callable[[], tuple[str, LandscapeDB]], tmp_path: Path, apart: float
+    audits: Callable[[], tuple[str, LandscapeDB]], tmp_path: Path, apart: float, script: str
 ) -> None:
     url, db = audits()
     holder = _Holder(url)
@@ -485,8 +486,8 @@ def test_a_third_ctrl_c_ends_a_command_that_waits_inside_the_server(
         with db.engine.connect() as conn:
             return list(conn.scalars(select(runs_table.c.status)))
 
-    script = SAYS_WHAT_ARRIVES + _STOPPED_AT_THE_SECOND_ROW
-    with CommandThatWaits(tmp_path, holder, landscape={"backend": "postgresql", "url": url}, script=script) as command:
+    landscape = {"backend": "postgresql", "url": url}
+    with CommandThatWaits(tmp_path, holder, landscape=landscape, script=SAYS_WHAT_ARRIVES + script) as command:
         command.waits(lambda: _waits_in_the_server(db))
         three_ctrl_c_end_the_command(command, holder, status, apart=apart)
 

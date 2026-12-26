@@ -396,6 +396,10 @@ class PhaseWaits:
             self._attempt_since = now
             _PHASE_RETRIES.add(1, labels)
             return
+        if self._reason == "lock" and self._held.asks_once:
+            # As in ``begin_write``: a stopped run that gave up waiting writes its end soon or not at all.
+            self._exhausted(exc)
+            raise exc
         self._tell()
         now = monotonic()
         remaining = deadline_end(self.deadline) - now

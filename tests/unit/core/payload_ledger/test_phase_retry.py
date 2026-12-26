@@ -386,9 +386,13 @@ class PhaseRetryCases:
             assert waits.gave_up
             with pytest.raises(LockWaitStopped if signals == 2 else KeyboardInterrupt):
                 if signals == 3:
-                    # It comes in the pause of a write that ends the run.
                     waits.limit()
-                    arbitration.PhaseWaits(ledger_db, OperationDeadline(start + 9), "claim").absorb(PayloadContentionError("held"))
+                    ending = arbitration.PhaseWaits(ledger_db, OperationDeadline(start + 9), "claim")
+                    # A write that ends the run asks once now, and does not pause.
+                    with pytest.raises(PayloadContentionError, match="held"):
+                        ending.absorb(PayloadContentionError("held"))
+                    # It comes in a pause for another reason.
+                    ending._sleep(0.1)
                 pause.absorb(PayloadContentionError("held"))
         assert monotonic() - start < 20
 

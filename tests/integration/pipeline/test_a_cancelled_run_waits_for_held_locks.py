@@ -366,6 +366,34 @@ app()
 """
 
 
+#: The payload of a row is installed then, and the write that registers it waits.
+_STOPPED_WITH_A_STAGED_PAYLOAD = """
+import sys, time
+from pathlib import Path
+
+from elspeth.cli import app
+from elspeth.core.payload_ledger import inline
+
+folder, stage, begun = Path(sys.argv[1]), inline.stage, 0
+
+
+def staged(*args, **kwargs):
+    global begun
+    result = stage(*args, **kwargs)
+    begun += 1
+    if begun == 3:
+        (folder / "reached").touch()
+        while not (folder / "go").exists():
+            time.sleep(0.01)
+    return result
+
+
+inline.stage = staged
+sys.argv = ["elspeth", "run", "--settings", str(folder / "settings.yaml"), "--execute"]
+app()
+"""
+
+
 #: A test run in the background of a shell ignores SIGINT, and hands that down. A command in a terminal does not.
 _AS_IN_A_TERMINAL = "import signal\nsignal.signal(signal.SIGINT, signal.default_int_handler)\n"
 
@@ -470,6 +498,8 @@ class CommandThatWaits:
 
 #: A second Ctrl-C ends the wait within this time. The first one alone leaves the lock 80 s.
 SOON = 20.0
+#: After a third one each write on the way out asks once for the lock, or not at all.
+AT_ONCE = 10.0
 
 
 def two_ctrl_c_end_the_wait(
@@ -516,6 +546,16 @@ def test_a_wait_of_the_heartbeat_alone_does_not_take_the_second_ctrl_c(tmp_path:
         two_ctrl_c_end_the_step(command, holder, lambda: waits._status(tmp_path))
 
 
+def test_a_second_ctrl_c_in_a_step_says_how_many_rows_the_run_took(tmp_path: Path) -> None:
+    """No lock is held. The run is recorded as failed, and its second row was in hand."""
+    with CommandThatWaits(tmp_path, _Holder(tmp_path / "landscape.db")) as command:
+        command.until((tmp_path / "reached").exists, 60)
+        command.press(2, apart=0.5)
+        assert command.process.wait(SOON) in {130, -signal.SIGINT}, command.said
+        assert "Run FAILED: 2 rows processed | " in command.said
+    assert waits._status(tmp_path) == [RunStatus.FAILED.value]
+
+
 #: The system keeps one signal of a kind that a process has not received yet. So the test sends the next one when the last has arrived.
 SAYS_WHAT_ARRIVES = """
 from elspeth.engine.orchestrator.shutdown import _ReceivedSignals
@@ -538,20 +578,23 @@ def three_ctrl_c_end_the_command(command: CommandThatWaits, holder: Holder, stat
         command.press(1, apart=0)
         command.until_said(f"arrived {signals}", 10)
         time.sleep(apart if signals < 3 else 0)
-    assert command.process.wait(SOON) in {130, -signal.SIGINT}, command.said
+    assert command.process.wait(AT_ONCE) in {130, -signal.SIGINT}, command.said
     assert not holder.release.is_set()
     holder.end()
     assert status() == [RunStatus.RUNNING.value], command.said
 
 
 #: All in one request for the lock, and the last one when the writes on the way out ask for it.
-APART = pytest.mark.parametrize("apart", [0.0, 0.3, 1.0])
+APART = pytest.mark.parametrize("apart", [0.0, 0.05, 0.3, 1.0])
+#: Where the lock is taken: in a step of a row, or after the payload of a row was installed.
+WHERE = pytest.mark.parametrize("script", [_STOPPED_AT_THE_SECOND_ROW, _STOPPED_WITH_A_STAGED_PAYLOAD], ids=["step", "staged payload"])
 
 
 @APART
-def test_a_third_ctrl_c_ends_the_command(tmp_path: Path, apart: float) -> None:
+@WHERE
+def test_a_third_ctrl_c_ends_the_command(tmp_path: Path, apart: float, script: str) -> None:
     """With a lock that nobody releases. No signal records the run as failed."""
     holder = _Holder(tmp_path / "landscape.db", at_most=200)
-    with CommandThatWaits(tmp_path, holder, script=SAYS_WHAT_ARRIVES + _STOPPED_AT_THE_SECOND_ROW) as command:
+    with CommandThatWaits(tmp_path, holder, script=SAYS_WHAT_ARRIVES + script) as command:
         command.waits(lambda: "The run is waiting for the SQLite write lock" in command.said)
         three_ctrl_c_end_the_command(command, holder, lambda: waits._status(tmp_path), apart=apart)
