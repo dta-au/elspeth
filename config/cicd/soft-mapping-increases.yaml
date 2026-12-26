@@ -212,7 +212,7 @@ owed:
     closes_with: The typing of the model request.
     sites:
       - {file: src/elspeth/contracts/prompt_guard.py, context: 'DetachedPromptGuardEvidence', position: 'annassign:_bound_messages', form: 'Mapping[str, object]', boundary: false, count: 1}
-      - {file: src/elspeth/contracts/prompt_guard.py, context: 'DetachedPromptGuardEvidence.for_transport', position: 'param:messages', form: 'dict[str, object]', boundary: false, count: 1}
+      - {file: src/elspeth/contracts/prompt_guard.py, context: 'DetachedPromptGuardEvidence.for_transport', position: 'param:messages', form: 'Mapping[str, object]', boundary: false, count: 1}
       - {file: src/elspeth/contracts/prompt_guard.py, context: 'validate_prompt_guard_content_parts', position: 'param:messages', form: 'Mapping[str, Any]', boundary: false, count: 1}
       - {file: src/elspeth/contracts/prompt_guard.py, context: 'validate_prompt_guard_thinking_parts', position: 'param:messages', form: 'Mapping[str, Any]', boundary: false, count: 1}
       - {file: src/elspeth/contracts/prompt_guard.py, context: 'validate_prompt_guard_tool_argument_parts', position: 'param:messages', form: 'Mapping[str, Any]', boundary: false, count: 1}
@@ -245,7 +245,6 @@ owed:
     closes_with: The typing of the model request.
     sites:
       - {file: src/elspeth/web/composer/pipeline_planner.py, context: '_Completion.__call__', position: 'param:**kwargs', form: 'erasure:Any', boundary: false, count: 1}
-      - {file: src/elspeth/web/composer/provider_gateway.py, context: '_litellm_acompletion', position: 'param:**kwargs', form: 'erasure:Any', boundary: false, count: 1}
   - data: 'The shape record of a refused value: kind, size and children.'
     closes_with: The typing of the model request.
     sites:
@@ -388,11 +387,6 @@ owed:
     closes_with: The typing of the audit records.
     sites:
       - {file: src/elspeth/web/composer/provider_telemetry.py, context: 'record_settled_composer_audit_message', position: 'cast', form: 'Mapping[str, object]', boundary: false, count: 3}
-  - data: The arguments of a model request.
-    closes_with: The typing of the session, preference and review records.
-    sites:
-      - {file: src/elspeth/web/sessions/_auto_title.py, context: '_maybe_auto_title_session_required', position: 'param:kwargs', form: 'Mapping[str, Any]', boundary: false, count: 1}
-      - {file: src/elspeth/web/sessions/_auto_title.py, context: 'maybe_auto_title_session', position: 'annassign:kwargs', form: 'dict[str, Any]', boundary: false, count: 1}
   - data: The composer metadata column, written by ELSPETH.
     closes_with: The typing of the session, preference and review records.
     sites:
@@ -574,25 +568,13 @@ owed:
   - data: The messages, tools or arguments of a model request.
     closes_with: The typing of the model request.
     sites:
-      - {file: src/elspeth/web/composer/advisor_checkpoint.py, context: 'AdvisorCheckpointOwner._call_advisor_with_audit_body', position: 'annassign:kwargs', form: 'dict[str, Any]', boundary: false, count: 1}
-      - {file: src/elspeth/web/composer/advisor_output.py, context: 'advisor_abandonment_response_format', position: 'return', form: 'dict[str, object]', boundary: false, count: 1}
-      - {file: src/elspeth/web/composer/advisor_request.py, context: 'build_advisor_request_options', position: 'annassign:kwargs', form: 'dict[str, object]', boundary: false, count: 1}
-      - {file: src/elspeth/web/composer/advisor_request.py, context: 'build_advisor_request_options', position: 'return', form: 'dict[str, object]', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/boot_probe.py, context: 'ComposerProbeRequest', position: 'annassign:kwargs', form: 'Mapping[str, Any]', boundary: false, count: 1}
-      - {file: src/elspeth/web/composer/boot_probe.py, context: 'ComposerProbeRequest._strict_flags', position: 'return', form: 'erasure:nested Any', boundary: false, count: 1}
-      - {file: src/elspeth/web/composer/boot_probe.py, context: 'ComposerProbeRequest.to_litellm_kwargs', position: 'annassign:thawed', form: 'dict[str, Any]', boundary: false, count: 1}
-      - {file: src/elspeth/web/composer/boot_probe.py, context: 'ComposerProbeRequest.to_litellm_kwargs', position: 'return', form: 'dict[str, Any]', boundary: false, count: 1}
-      - {file: src/elspeth/web/composer/boot_probe.py, context: 'build_composer_probe_requests', position: 'annassign:advisor_kwargs', form: 'dict[str, Any]', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/capability_skill.py, context: 'build_planner_capability_manifest', position: 'param:messages', form: 'Mapping[str, Any]', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/context_budget_apply.py, context: 'detached_request_wire_bytes', position: 'param:messages', form: 'Mapping[str, object]', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/llm_response_parsing.py, context: 'build_llm_call_record', position: 'param:messages', form: 'dict[str, Any]', boundary: false, count: 1}
-      - {file: src/elspeth/web/composer/pipeline_planner.py, context: '_complete_planner_provider', position: 'param:request', form: 'Mapping[str, Any]', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/pipeline_planner.py, context: '_fit_planner_context_budget', position: 'annassign:request_payload', form: 'dict[str, Any]', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/pipeline_planner.py, context: '_plan_pipeline_inner', position: 'annassign:provider_request', form: 'dict[str, Any]', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/pipeline_planner.py, context: '_planner_request_size', position: 'param:messages', form: 'Mapping[str, Any]', boundary: false, count: 1}
-      - {file: src/elspeth/web/composer/pipeline_planner.py, context: 'build_planner_request_kwargs', position: 'annassign:kwargs', form: 'dict[str, Any]', boundary: false, count: 1}
-      - {file: src/elspeth/web/composer/pipeline_planner.py, context: 'build_planner_request_kwargs', position: 'param:messages', form: 'Mapping[str, Any]', boundary: false, count: 1}
-      - {file: src/elspeth/web/composer/pipeline_planner.py, context: 'build_planner_request_kwargs', position: 'return', form: 'dict[str, Any]', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/prompt_guard.py, context: '_request', position: 'param:messages', form: 'Mapping[str, Any]', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/prompt_guard.py, context: 'enforce_prompt_guard', position: 'param:messages', form: 'Mapping[str, Any]', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/prompts.py, context: 'build_run_diagnostics_messages', position: 'param:snapshot', form: 'Mapping[str, object]', boundary: false, count: 1}
@@ -602,13 +584,6 @@ owed:
       - {file: src/elspeth/web/composer/provider_context.py, context: '_check_tools_memoized', position: 'param:tools', form: 'erasure:JsonValue', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/provider_context.py, context: '_message_content', position: 'param:content', form: 'erasure:JsonValue', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/provider_context.py, context: '_tools_memo_key', position: 'param:tools', form: 'erasure:JsonValue', boundary: false, count: 1}
-      - {file: src/elspeth/web/composer/provider_gateway.py, context: '_apply_endpoint_kwargs', position: 'param:kwargs', form: 'dict[str, Any]', boundary: false, count: 1}
-      - {file: src/elspeth/web/composer/provider_gateway.py, context: '_apply_openrouter_app_identity', position: 'param:kwargs', form: 'dict[str, Any]', boundary: false, count: 1}
-      - {file: src/elspeth/web/composer/provider_gateway.py, context: '_apply_openrouter_usage_accounting', position: 'param:kwargs', form: 'dict[str, Any]', boundary: false, count: 1}
-      - {file: src/elspeth/web/composer/provider_gateway.py, context: 'build_composer_loop_request_kwargs', position: 'annassign:kwargs', form: 'dict[str, Any]', boundary: false, count: 1}
-      - {file: src/elspeth/web/composer/provider_gateway.py, context: 'build_composer_loop_request_kwargs', position: 'param:messages', form: 'Mapping[str, Any]', boundary: false, count: 1}
-      - {file: src/elspeth/web/composer/provider_gateway.py, context: 'build_composer_loop_request_kwargs', position: 'return', form: 'dict[str, Any]', boundary: false, count: 1}
-      - {file: src/elspeth/web/composer/reasoning.py, context: 'apply_reasoning_kwargs', position: 'param:kwargs', form: 'dict[str, object]', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/service.py, context: 'ComposerServiceImpl.explain_run_diagnostics', position: 'param:snapshot', form: 'Mapping[str, object]', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/service.py, context: '_has_quoted_tool_result_fields', position: 'param:wire', form: 'dict[str, object]', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/turn_effects.py, context: 'TurnEvidence.prepare_delivery', position: 'param:messages', form: 'Mapping[str, Any]', boundary: false, count: 1}

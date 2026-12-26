@@ -92,6 +92,19 @@ def test_planner_request_sends_the_planner_tool_list_with_the_planner_token_cap(
     assert (request.strict_true_count, request.strict_false_count, request.strict_key_omitted) == (0, 0, len(planner_tools))
 
 
+def test_strict_counts_distinguish_true_false_and_omitted(settings_factory: Any) -> None:
+    kwargs = _request(settings_factory(composer_model="gpt-5.5"), "loop_tools").to_litellm_kwargs()
+    tools = list(kwargs["tools"][:3])
+    tools[0]["function"]["strict"] = True
+    tools[1]["function"]["strict"] = False
+    assert "strict" not in tools[2]["function"]
+    kwargs["tools"] = tools
+    request = bp.ComposerProbeRequest(surface="loop_tools", role="planner", model="gpt-5.5", kwargs=kwargs)
+
+    assert request._strict_flags() == (True, False, None)
+    assert (request.strict_true_count, request.strict_false_count, request.strict_key_omitted) == (1, 1, 1)
+
+
 def test_strict_counts_are_computed_from_the_sent_tools(settings_factory: Any) -> None:
     """Control for the counts above: they read the wire list, not a constant."""
     request = _request(settings_factory(composer_model="gpt-5.5"), "loop_tools")

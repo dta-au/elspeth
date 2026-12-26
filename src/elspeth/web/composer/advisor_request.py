@@ -7,6 +7,7 @@ from urllib.parse import urlsplit
 
 from elspeth.web.composer.advisor_checkpoint_telemetry import AdvisorCheckpointPhase
 from elspeth.web.composer.advisor_output import advisor_abandonment_response_format, advisor_response_format
+from elspeth.web.composer.provider_request_kwargs import ProviderRequestOptions
 from elspeth.web.composer.reasoning import apply_reasoning_kwargs
 
 
@@ -27,7 +28,7 @@ def build_advisor_request_options(
     structured_output: bool,
     checkpoint_phase: AdvisorCheckpointPhase | None,
     abandonment_review: bool = False,
-) -> dict[str, object]:
+) -> ProviderRequestOptions:
     """Keep checkpoint capabilities identical at boot and during a turn.
 
     Hint calls remain prose. OpenRouter's default routing can ignore unsupported
@@ -37,7 +38,7 @@ def build_advisor_request_options(
     """
     # The checkpoint loop owns its two audited attempts. Keep LiteLLM and the
     # underlying SDK from retrying inside one admitted provider call.
-    kwargs: dict[str, object] = {"model": model, "max_tokens": max_tokens, "num_retries": 0, "max_retries": 0}
+    kwargs: ProviderRequestOptions = {"model": model, "max_tokens": max_tokens, "num_retries": 0, "max_retries": 0}
     if temperature is not None:
         kwargs["temperature"] = temperature
     if seed is not None:

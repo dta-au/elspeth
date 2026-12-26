@@ -68,7 +68,7 @@ from elspeth.contracts.composer_planner_audit import (
     ComposerPlannerInformationClass,
 )
 from elspeth.contracts.composer_progress import ComposerProgressSink, ProviderSizeReason
-from elspeth.contracts.composer_provider_request import FunctionTool
+from elspeth.contracts.composer_provider_request import FunctionTool, ProviderMessage
 from elspeth.contracts.composer_result_origin import ToolResultOrigin, ToolResultVariant
 from elspeth.contracts.composer_state import CompositionStatePayload
 from elspeth.contracts.errors import AuditIntegrityError, FrameworkBugError
@@ -217,6 +217,7 @@ from elspeth.web.composer.provider_quota import (
     quota_provider_calls,
     required_provider_audit_scope,
 )
+from elspeth.web.composer.provider_request_kwargs import ProviderRequestKwargs
 from elspeth.web.composer.provider_retry import retry_delay_seconds
 from elspeth.web.composer.reasoning import ReasoningEffort, apply_reasoning_kwargs
 from elspeth.web.composer.received_arguments import ReceivedToolArguments, ReviewedPipelineArguments
@@ -1829,7 +1830,7 @@ def planner_terminal_tool_definition(
 def build_planner_request_kwargs(
     *,
     model: str,
-    messages: Sequence[Mapping[str, Any]],
+    messages: list[ProviderMessage],
     tools: Sequence[FunctionTool],
     max_completion_tokens: int,
     temperature: float | None,
@@ -1837,14 +1838,14 @@ def build_planner_request_kwargs(
     reasoning_effort: str | None,
     api_base: str | None,
     api_key: str | None,
-) -> dict[str, Any]:
+) -> ProviderRequestKwargs:
     """Build the LiteLLM kwargs of one pipeline-planner provider call.
 
     The planner's ``call_model`` and the boot probe's planner-list request
     both build their request here, so the token cap, the retry pins,
     sampling, reasoning and endpoint kwargs cannot drift between them.
     """
-    kwargs: dict[str, Any] = {
+    kwargs: ProviderRequestKwargs = {
         "model": model,
         "messages": messages,
         "tools": tools,
@@ -3260,7 +3261,7 @@ def _new_planner_custody(provider_owner: ProviderInvocationOwner) -> ProviderCal
 async def _complete_planner_provider(
     *,
     provider_custody: ProviderCallCustody,
-    request: Mapping[str, Any],
+    request: ProviderRequestKwargs,
     mount: PromptGuardMount | None,
     mode: PromptGuardMode,
     advisor_hatch: bool,
@@ -3276,7 +3277,7 @@ async def _complete_planner_provider(
         prompt_guard_user_prompt=user_prompt,
         prompt_guard_evidence=prompt_guard_evidence,
         prepared_advisor_content=prepared_advisor_content,
-        **dict(request),
+        **request,
     )
 
 
