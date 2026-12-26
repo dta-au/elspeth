@@ -936,7 +936,10 @@ EXPECTED_SITES: dict[str, tuple[Site, ...]] = {
     "core/payload_ledger/rejections.py": (
         ("", "import", "elspeth.core.payload_ledger.store.LedgerStore"),
         ("record_rejection", "construct value", "ledger: LedgerStore"),
+        ("_deadline", "construct value", "ledger: LedgerStore"),
+        ("_save_rejection", "construct value", "ledger: LedgerStore"),
         ("record_refused_references", "construct value", "ledger: LedgerStore"),
+        ("_save_refused", "construct value", "ledger: LedgerStore"),
     ),
     "core/payload_ledger/retirement.py": (
         ("", "import", "elspeth.core.payload_ledger.provisioning.require_ready_registration_on"),
@@ -1138,7 +1141,7 @@ EXPECTED_SITES: dict[str, tuple[Site, ...]] = {
         (
             "RunPayloadStore._prepare_seals",
             "route",
-            "self._ledger.acquire_many(supplied=(), adopt=batch, deadline=deadline, deferred=True)",
+            "self._ledger.acquire_many(supplied=(), adopt=batch, deadline=self._policy.deadline(), deferred=True)",
         ),
         ("RunPayloadContext", "construct value", "store: RunPayloadStore"),
         ("RunPayloadContext.__post_init__", "store value", "isinstance(self.store, RunPayloadStore)"),
@@ -1537,8 +1540,11 @@ EXPECTED_SITES: dict[str, tuple[Site, ...]] = {
         ("RunLifecycleCoordinator._retire_failed_staging", "construct value", "context: RunPayloadContext"),
         ("RunLifecycleCoordinator._source_payloads", "construct value", "RunPayloadContext | None"),
         ("RunLifecycleCoordinator._source_payloads", "construct value", "RunPayloadContext | None"),
+        ("RunLifecycleCoordinator._source_payloads", "store value", "context.store.policy"),
+        ("RunLifecycleCoordinator._source_payloads", "store value", "context.store.policy"),
         ("RunLifecycleCoordinator.initialize_database_phase", "capability", "PayloadStore"),
         ("RunLifecycleCoordinator.initialize_database_phase", "construct value", "RunPayloadContext | None"),
+        ("RunLifecycleCoordinator.initialize_database_phase", "store value", "payload_context.store.policy"),
         ("RunLifecycleCoordinator.initialize_database_phase", "argument", "self._payload_context[0] = payload_store"),
         (
             "RunLifecycleCoordinator.initialize_database_phase",
@@ -1586,7 +1592,7 @@ EXPECTED_SITES: dict[str, tuple[Site, ...]] = {
         (
             "RunLifecycleCoordinator.run",
             "store value",
-            "initialize_database_phase(config, payload_store, secret_resolutions, run_id=run_id, initiated_by_user_id=initiated_by_user_id, auth_provider_type=auth_provider_type, openrouter_catalog_sha256=openrouter_catalog_sha256, openrouter_catalog_source=openrouter_catalog_source, web_plugin_policy_evidence=web_plugin_policy_evidence, run_prompt_inputs=run_prompt_inputs, run_start_permit=run_start_permit, payload_admission=payload_admission, payload_associations=payload_associations, payload_context=payload_context, payload_dependencies=dependencies, pre_effect_guard=pre_effect_guard if run_start_permit is not None else None)",
+            "initialize_database_phase(config, payload_store, secret_resolutions, run_id=run_id, initiated_by_user_id=initiated_by_user_id, auth_provider_type=auth_provider_type, openrouter_catalog_sha256=openrouter_catalog_sha256, openrouter_catalog_source=openrouter_catalog_source, answered_beats=answered_beats, web_plugin_policy_evidence=web_plugin_policy_evidence, run_prompt_inputs=run_prompt_inputs, run_start_permit=run_start_permit, payload_admission=payload_admission, payload_associations=payload_associations, payload_context=payload_context, payload_dependencies=dependencies, pre_effect_guard=pre_effect_guard if run_start_permit is not None else None)",
         ),
         ("RunLifecycleCoordinator.run", "bind", "payload_store = factory.payload_store"),
         (

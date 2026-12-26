@@ -17,6 +17,7 @@ from elspeth.contracts.errors import RunWorkerEvictedError
 from elspeth.core.landscape import LandscapeDB
 from elspeth.core.landscape.factory import RecorderFactory
 from elspeth.core.payload_ledger.provisioning import provision_payload_root
+from elspeth.engine.answered_beats import AnsweredBeats
 from elspeth.engine.orchestrator.follower import FollowerProcessor
 from elspeth.engine.orchestrator.heartbeat import RunHeartbeatThread
 from tests.fixtures.run_payload_admission import active_run_payload
@@ -45,7 +46,7 @@ class _HeartbeatRepository:
 def _observed_error(loss: Literal["membership", "seat"] | None) -> RunWorkerEvictedError:
     if loss is None:
         return RunWorkerEvictedError(worker_id=_WORKER_ID, run_id=_RUN_ID)
-    heartbeat = RunHeartbeatThread(_HeartbeatRepository(loss), member_token=_TOKEN)
+    heartbeat = RunHeartbeatThread(_HeartbeatRepository(loss), member_token=_TOKEN, answered_beats=AnsweredBeats())
     heartbeat._step_beat()
     with pytest.raises(RunWorkerEvictedError) as raised:
         heartbeat.check_and_raise()

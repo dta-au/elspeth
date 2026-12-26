@@ -54,6 +54,7 @@ if TYPE_CHECKING:
     from elspeth.core.dag import ExecutionGraph
     from elspeth.core.landscape.factory import RecorderFactory
     from elspeth.core.rate_limit import RateLimitRegistry
+    from elspeth.engine.answered_beats import AnsweredBeats
     from elspeth.engine.barrier_coordination import BarrierJournalRestoreContext
     from elspeth.engine.orchestrator.ceremony import RunCeremony
     from elspeth.engine.orchestrator.processor_factory import ProcessorFactory
@@ -121,6 +122,7 @@ class RunContextFactory:
         payload_store: PayloadStore,
         *,
         shutdown_event: threading.Event,
+        answered_beats: AnsweredBeats | None,
         include_source_on_start: bool = True,
         admitted_run: AdmittedRun | None = None,
         barrier_restore: BarrierJournalRestoreContext | None = None,
@@ -132,6 +134,7 @@ class RunContextFactory:
 
         Args:
             shutdown_event: Active event shared by plugin execution and limiter waits.
+            answered_beats: The leader's record of answered beats, for its sweep. None only without a coordination token.
             include_source_on_start: If True, call source.on_start(). False for resume
                 (source was fully consumed in original run).
             barrier_restore: Resume-only journal-restore inputs (F1); None on
@@ -279,6 +282,7 @@ class RunContextFactory:
                 config_gate_id_map=config_gate_id_map,
                 coalesce_id_map=coalesce_id_map,
                 payload_store=payload_store,
+                answered_beats=answered_beats,
                 barrier_restore=barrier_restore,
                 coordination_token=coordination_token,
                 check_coordination_latch=check_coordination_latch,

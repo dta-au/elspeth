@@ -3,13 +3,12 @@
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
-from unittest.mock import patch
 from uuid import uuid4
 
 import pytest
 from sqlalchemy import Connection, create_engine, event, make_url
 from tests.helpers.postgres_target import postgres_test_target
-from tests.unit.core.payload_ledger.test_arbitration import limits
+from tests.unit.core.payload_ledger.test_arbitration import limits, one_clock
 from tests.unit.core.payload_ledger.test_durability import _INSERT, DurabilityCases, create_cases, exact_readback
 
 from elspeth.core.landscape.database import WRITE_INTENT_OPTION, LandscapeDB
@@ -59,19 +58,20 @@ def test_fresh_read_only_confirmation_has_a_budget_of_its_own(ledger_db: Landsca
         assert writer.closed and reader is not writer and reader.in_transaction()
         assert reader.exec_driver_sql("SHOW transaction_read_only").scalar_one() == "on"
         assert reader.exec_driver_sql("SHOW lock_timeout").scalar_one() == "80ms"
-        # The writer has 500 ms left. The read is given the confirmation limit instead.
-        assert reader.exec_driver_sql("SHOW statement_timeout").scalar_one() == "1s"
+        # The confirmation budget of 1 s limits the waiting. The statement itself keeps its whole limit.
+        assert reader.exec_driver_sql("SHOW statement_timeout").scalar_one() == "2s"
         assert reader.exec_driver_sql("SHOW idle_in_transaction_session_timeout").scalar_one() == "3s"
         return exact_readback(reader)
 
     with (
-        patch.object(arbitration, "monotonic", return_value=10.0) as clock,
+        one_clock(10.0) as clock,
         arbitration.arbitrate(ledger_db, binding, LockMode.EXCLUSIVE, limits=limits(), deadline=20.0, owner_id="cleanup") as scope,
         durable_transaction(ledger_db, transaction=scope.transaction, confirm=confirm) as writer,
     ):
         assert writer.exec_driver_sql("SHOW statement_timeout").scalar_one() == "2s"
         writer.exec_driver_sql(_INSERT)
-        clock.return_value = 19.5
+        # Nothing is left of the writer's budget when its commit is confirmed.
+        clock.return_value = 20.5
     with ledger_db.connection() as check:
         assert check.exec_driver_sql("SHOW statement_timeout").scalar_one() == "12s"
         assert exact_readback(check)

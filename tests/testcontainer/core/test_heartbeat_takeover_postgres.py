@@ -22,6 +22,7 @@ from elspeth.core.checkpoint.recovery import NonResumableRunError
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.run_coordination_repository import RunCoordinationRepository, _bound_heartbeat_statement_waits
 from elspeth.core.landscape.schema import run_coordination_events_table, run_coordination_table, run_workers_table
+from elspeth.engine.answered_beats import AnsweredBeats
 
 pytestmark = pytest.mark.testcontainer
 
@@ -171,7 +172,9 @@ def test_postgresql_blocked_heartbeat_returns_and_stop_completes(postgres_url: s
             beat_pid.append(conn.exec_driver_sql("SELECT pg_backend_pid()").scalar_one())
 
     event.listen(db.engine, "before_cursor_execute", capture_pid)
-    heartbeat = RunHeartbeatThread(repo, member_token=token.membership, heartbeat_seconds=0.01, degraded_threshold=1)
+    heartbeat = RunHeartbeatThread(
+        repo, member_token=token.membership, heartbeat_seconds=0.01, degraded_threshold=1, answered_beats=AnsweredBeats()
+    )
     stopped = threading.Event()
     errors: list[BaseException] = []
 

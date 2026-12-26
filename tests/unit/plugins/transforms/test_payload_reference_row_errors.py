@@ -13,6 +13,7 @@ import inspect
 from collections.abc import Callable
 from hashlib import sha256
 from pathlib import Path
+from time import monotonic
 from typing import Any
 
 import pytest
@@ -151,7 +152,7 @@ def test_reader_stops_only_the_row_when_the_file_is_not_shown_yet(name: str, tmp
         policy = RunPayloadPolicy.for_storage(shared=True)
         port = PluginPayloadStore(RunPayloadStore.resume(run.db, binding=run.store.binding, token=run.token, policy=policy))
         # Another server's file is late only after its claim is committed.
-        inline.settle_naming(run.store._ledger, [digest], deadline=files.monotonic() + 10)
+        inline.settle_naming(run.store._ledger, [digest], deadline=monotonic() + 10)
         path = tmp_path / "payloads" / digest[:2] / digest
         path.rename(path.with_name("not-shown-yet"))
         # The engine records this class as the failure of the row and follows on_error.

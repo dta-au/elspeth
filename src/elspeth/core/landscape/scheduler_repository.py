@@ -480,14 +480,16 @@ class TokenSchedulerRepository:
         expected_lease_owner: str,
         group_losses: tuple[GroupLossSpec, ...] = (),
         follower_result: FollowerResultFact | None = None,
+        one_try: bool = False,
     ) -> TokenWorkItem:
-        """Mark a leased work item failed after retries are exhausted."""
+        """Mark a leased work item failed after retries are exhausted. ``one_try`` asks once for a held lock."""
         return self.dispositions.mark_failed(
             follower_result=follower_result,
             member_token=member_token,
             work_item_id=work_item_id,
             expected_lease_owner=expected_lease_owner,
             group_losses=group_losses,
+            one_try=one_try,
         )
 
     def mark_failed_with_ready_children(

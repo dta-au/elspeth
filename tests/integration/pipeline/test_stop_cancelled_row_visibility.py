@@ -38,6 +38,7 @@ from elspeth.plugins.transforms.type_coerce import TypeCoerce
 from elspeth.plugins.transforms.value_transform import ValueTransform
 from elspeth.web.execution.discard_summary import load_discard_summaries_from_db
 from tests.fixtures.passthrough_batch_plugins import passthrough_batch_plugins
+from tests.helpers.stop_reads import is_look_of_a_write
 
 _REASON = "cancelled_after_partial_work"
 _DOCS = [{"id": 1, "value": 10, "items": [1, 2], "more": [7, 8]}]
@@ -194,6 +195,7 @@ class _Window:
             and code is threading.Event.is_set.__code__
             and self.signal is not None
             and frame.f_locals["self"] is self.signal
+            and not is_look_of_a_write(frame.f_back)
         ):
             self.reads += 1
             if self.reads == self.stop_at:

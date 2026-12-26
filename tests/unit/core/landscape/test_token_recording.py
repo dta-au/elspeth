@@ -2194,7 +2194,7 @@ class TestRecordTokenOutcomeAtomicity:
         work_item = claim_test_work_item(factory, member_token=member_token, token_id=token.token_id, node_id=None)
 
         @contextmanager
-        def fail_begin(engine):
+        def fail_begin(engine, **options):
             raise OperationalError("BEGIN IMMEDIATE", {}, RuntimeError("injected begin failure"))
             yield  # pragma: no cover - contextmanager shape only
 
@@ -2224,8 +2224,8 @@ class TestRecordTokenOutcomeAtomicity:
         original_begin_write = run_coordination_repository.begin_write
 
         @contextmanager
-        def fail_commit(engine):
-            with original_begin_write(engine) as conn:
+        def fail_commit(engine, **options):
+            with original_begin_write(engine, **options) as conn:
                 yield conn
                 raise OperationalError("COMMIT", {}, RuntimeError("injected commit failure"))
 

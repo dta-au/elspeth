@@ -20,6 +20,7 @@ from elspeth.core.landscape.scheduler_repository import TokenSchedulerRepository
 from elspeth.core.landscape.schema import group_losses_table, group_records_table, token_lineage_frames_table, token_outcomes_table
 from elspeth.plugins.transforms.value_transform import ValueTransform
 from tests.helpers.postgres_target import postgres_test_target
+from tests.helpers.stop_reads import asked_by_a_write
 from tests.integration.pipeline.test_nested_loss_stop_and_crash import (
     _INNER_COALESCE,
     _INNER_FORK,
@@ -118,6 +119,8 @@ def _cut_after_escalation(tmp_path: Path, shape: str, database_url: str | None) 
 
     class FaultAfterEscalation(threading.Event):
         def is_set(self) -> bool:
+            if asked_by_a_write():
+                return False
             # Cut on the first stop read that can see the durable enclosing loss.
             with db.connection() as conn:
                 if conn.execute(select(group_losses_table.c.token_id).where(group_losses_table.c.reason == "group_failed")).first():
@@ -197,6 +200,8 @@ def test_outer_roster_waits_for_in_flight_release(tmp_path: Path, monkeypatch: p
 
     class ObserveRelease(threading.Event):
         def is_set(self) -> bool:
+            if asked_by_a_write():
+                return False
             if observed:
                 return False
             losses = group_losses_table.c
@@ -260,6 +265,8 @@ def test_escalation_waits_for_release_children(tmp_path: Path, monkeypatch: pyte
 
     class ObserveEscalation(threading.Event):
         def is_set(self) -> bool:
+            if asked_by_a_write():
+                return False
             db = env["db"]
             with db.connection() as conn:
                 sibling = conn.execute(select(losses.run_id, losses.group_id).where(losses.member_key == "outer_b")).first()

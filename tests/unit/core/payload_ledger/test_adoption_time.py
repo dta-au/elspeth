@@ -18,7 +18,7 @@ from unittest.mock import patch
 
 import pytest
 from sqlalchemy import ColumnElement, Connection, Table, event, func, select, text
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, OperationalError
 
 from elspeth.contracts import ReproducibilityGrade as Grade
 from elspeth.contracts.enums import RunMode
@@ -35,6 +35,7 @@ from elspeth.contracts.payload_identity import (
 from elspeth.contracts.payload_policy import RunPayloadPolicy
 from elspeth.core.landscape.database import WRITE_INTENT_OPTION, LandscapeDB
 from elspeth.core.landscape.database_clock import read_landscape_decision_time
+from elspeth.core.landscape.held_locks import LockWaitStopped, RunLockWaits
 from elspeth.core.landscape.schema import PayloadClaimState, PayloadHolderState
 from elspeth.core.landscape.schema import payload_associations_table as associations
 from elspeth.core.landscape.schema import payload_claims_table as claims
@@ -45,8 +46,9 @@ from elspeth.core.landscape.schema import payload_pin_members_table as pin_membe
 from elspeth.core.landscape.schema import payload_pins_table as pins
 from elspeth.core.landscape.schema import payload_publications_table as publications
 from elspeth.core.landscape.schema import runs_table as runs
-from elspeth.core.payload_ledger import bulk_rows, cleanup, files, inheritance, publication
-from elspeth.core.payload_ledger.arbitration import ArbitrationScope, arbitrate
+from elspeth.core.payload_ledger import arbitration, bulk_rows, cleanup, files, inheritance, publication
+from elspeth.core.payload_ledger import store as ledger_store
+from elspeth.core.payload_ledger.arbitration import ArbitrationScope, PayloadContentionError, PayloadDeadlineError, arbitrate
 from elspeth.core.payload_ledger.authority import PREPARATION_RELEASED, renew_staging_on, reserve_holder_on
 from elspeth.core.payload_ledger.discovery import PurgeCursor, preview_purge
 from elspeth.core.payload_ledger.grants import ShareGrants
@@ -61,6 +63,7 @@ from tests.unit.core.payload_ledger.test_arbitration import limits, purge
 from tests.unit.core.payload_ledger.test_executor import _cutoff, _pass
 from tests.unit.core.payload_ledger.test_grants import _FILES, _SNAPSHOT
 from tests.unit.core.payload_ledger.test_inline import _another_process
+from tests.unit.core.payload_ledger.test_phase_retry import hold_database
 from tests.unit.core.payload_ledger.test_publication import _Writer
 from tests.unit.core.payload_ledger.test_retirement import _finish
 from tests.unit.core.payload_ledger.test_runtime import promoted, staged
@@ -843,6 +846,92 @@ class AdoptionTimeCases:
             finally:
                 over.set()
             assert running.result() > 0
+
+    @contextmanager
+    def _held_at_the_second_page(self, db: LandscapeDB, *, seconds: float, then: Callable[[], object]) -> Iterator[None]:
+        """Another writer takes the lock after the first page and keeps it until ``then`` has run, or to the end."""
+        release = Event()
+        with ExitStack() as held, ThreadPoolExecutor(1) as pool:
+
+            def hold(page: int) -> None:
+                if page == 1:
+                    held.enter_context(hold_database(db, release))
+                    pool.submit(lambda: (sleep(seconds), then(), release.set()))
+
+            with _after_each_page(hold):
+                yield
+
+    def test_a_page_of_a_takeover_does_not_count_the_wait_for_a_held_lock(self, ledger_db: LandscapeDB, tmp_path: Path) -> None:
+        _completed(ledger_db, tmp_path, payloads=8)
+        context, pin = _begin(ledger_db, tmp_path, policy=RunPayloadPolicy(limits=limits(), operation_seconds=1.0, adopt_members=4))
+        with (
+            RunLockWaits(ledger_db.engine, stop=Event()).at_work(),
+            self._held_at_the_second_page(ledger_db, seconds=2.5, then=lambda: None),
+        ):
+            start = monotonic()
+            adopted = context.inherit(pin)
+            assert monotonic() - start >= 2.5
+        assert len(adopted.store._receipts.by_digest) == 8
+
+    def test_a_stop_ends_the_wait_inside_a_page_of_a_takeover(self, ledger_db: LandscapeDB, tmp_path: Path) -> None:
+        _completed(ledger_db, tmp_path, payloads=8)
+        context, pin = _begin(ledger_db, tmp_path, policy=RunPayloadPolicy(limits=limits(), operation_seconds=1.0, adopt_members=4))
+        stop, seen = Event(), Event()
+
+        def ask() -> None:
+            stop.set()
+            # The lock is still held when the wait ends.
+            assert seen.wait(20)
+
+        with (
+            RunLockWaits(ledger_db.engine, stop=stop).at_work(),
+            self._held_at_the_second_page(ledger_db, seconds=2.0, then=ask),
+        ):
+            start = monotonic()
+            with pytest.raises(LockWaitStopped):
+                context.inherit(pin)
+            assert 2.0 <= monotonic() - start < 6
+            seen.set()
+
+    def test_a_page_of_a_takeover_still_ends_when_the_time_that_counts_is_used_up(self, ledger_db: LandscapeDB, tmp_path: Path) -> None:
+        """After a wait that did not count, a database that answers nothing any more ends the page at its own limit."""
+        _completed(ledger_db, tmp_path, payloads=8)
+        context, pin = _begin(ledger_db, tmp_path, policy=RunPayloadPolicy(limits=limits(), operation_seconds=1.0, adopt_members=4))
+        reason, claim_on = arbitration.transient_reason, ledger_store.claim_on
+        released, refused = Event(), 0
+
+        def told(exc: BaseException, engine: Any) -> str | None:
+            return "connect" if isinstance(exc, OperationalError) and str(exc.orig) == "no session" else reason(exc, engine)
+
+        def claim(conn: Connection, *arguments: Any, **options: Any) -> Any:
+            nonlocal refused
+            if not released.is_set():
+                return claim_on(conn, *arguments, **options)
+            refused += 1
+            raise OperationalError("SELECT 1", None, ConnectionResetError("no session"))
+
+        with (
+            RunLockWaits(ledger_db.engine, stop=Event()).at_work(),
+            patch.object(arbitration, "transient_reason", told),
+            patch.object(ledger_store, "claim_on", claim),
+            self._held_at_the_second_page(ledger_db, seconds=2.0, then=released.set),
+        ):
+            start = monotonic()
+            with pytest.raises(OperationalError, match="no session"):
+                context.inherit(pin)
+            assert 2.0 + 0.7 <= monotonic() - start < 8
+        assert refused >= 2
+
+    def test_a_page_outside_a_run_at_work_ends_at_its_limit_beside_a_held_lock(self, ledger_db: LandscapeDB, tmp_path: Path) -> None:
+        _completed(ledger_db, tmp_path, payloads=8)
+        context, pin = _begin(ledger_db, tmp_path, policy=RunPayloadPolicy(limits=limits(), operation_seconds=1.0, adopt_members=4))
+        done = Event()
+        with self._held_at_the_second_page(ledger_db, seconds=0, then=lambda: done.wait(20)):
+            start = monotonic()
+            with pytest.raises((PayloadContentionError, PayloadDeadlineError)):
+                context.inherit(pin)
+            assert monotonic() - start < 6
+            done.set()
 
 
 class TestAdoptionTime(AdoptionTimeCases):

@@ -357,17 +357,17 @@ def durable_phase[T](
 def _attempt[T](
     db: LandscapeDB,
     transaction: Callable[[], AbstractContextManager[Connection]],
-    body: Callable[[Connection], T],
+    ledger_step: Callable[[Connection], T],
     confirm: Callable[[Connection, T], bool],
 ) -> T:
     done: list[T] = []
 
     def committed(conn: Connection) -> bool:
-        # A commit is sent only after the body returned.
+        # A commit is sent only after the step returned.
         return confirm(conn, done[0])
 
     with durable_transaction(db, transaction=transaction, confirm=committed) as conn:
-        done.append(body(conn))
+        done.append(ledger_step(conn))
     return done[0]
 
 

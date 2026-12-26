@@ -200,6 +200,18 @@ def test_openai_chain_with_non_413_wrapper_keeps_rate_limit_policy() -> None:
 
 
 @pytest.mark.parametrize(("status", "reason"), [(413, "request_too_large"), (400, None)])
+def test_litellm_bad_request_without_a_chain_uses_its_own_status(status: int, reason: str | None) -> None:
+    mapped: APIStatusError = BadRequestError(_SECRET, model=_MODEL, llm_provider=_PROVIDER)
+    mapped.status_code = status
+    assert mapped.__context__ is None and mapped.__cause__ is None
+
+    result = classify_provider_failure(mapped)
+    assert result is not None and result.kind == "bad_request"
+    assert result.request_rejection is not None
+    assert result.request_rejection.reason_code == reason
+
+
+@pytest.mark.parametrize(("status", "reason"), [(413, "request_too_large"), (400, None)])
 def test_direct_claude_provider_chain_uses_its_typed_status(status: int, reason: str | None) -> None:
     request = httpx.Request("POST", "https://example.invalid")
     response = httpx.Response(status, request=request)

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from hashlib import sha256
 from pathlib import Path
+from time import monotonic
 
 import pytest
 
@@ -64,7 +65,7 @@ def test_the_journal_records_a_late_file_as_a_read_failure(tmp_path: Path) -> No
         run.store.store(_CONTENT)
         hold = _shared(run).journal_hold(refs=(_DIGEST,))
         # Commit the claims of this process, as another server's are when its file is late here.
-        inline.settle_naming(run.store._ledger, [_DIGEST], deadline=files.monotonic() + 10)
+        inline.settle_naming(run.store._ledger, [_DIGEST], deadline=monotonic() + 10)
         path = _file(tmp_path, _DIGEST)
         path.rename(path.with_name("not-shown-yet"))
         reader = FilesystemPayloadStore(tmp_path / "payloads")

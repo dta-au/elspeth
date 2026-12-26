@@ -12,6 +12,7 @@ from dataclasses import dataclass, replace
 from datetime import timedelta
 from pathlib import Path
 from threading import Event
+from time import sleep
 from typing import Any
 from unittest.mock import patch
 from uuid import uuid4
@@ -438,20 +439,43 @@ def test_exhausted_lookups_distinguish_visibility_from_confirmed_missing(
 
 
 def test_reopen_budget_exhaustion_cannot_confirm_absence(root: _Root, monkeypatch: pytest.MonkeyPatch) -> None:
-    now = 0.0
     waits: list[float] = []
     policy = replace(LOCAL, retry_seconds=0.25, budget_seconds=0.375)
 
-    def advance(delay: float) -> None:
-        nonlocal now
-        waits.append(delay)
-        now += delay
-
-    monkeypatch.setattr(files, "monotonic", lambda: now)
-    monkeypatch.setattr(files, "sleep", advance)
+    monkeypatch.setattr(files, "sleep", waits.append)
     with pytest.raises(files.PayloadUnavailableError):
         files.read_held(root.binding, _held(), policy=policy)
     assert waits == [0.25, 0.125]
+
+
+@pytest.mark.parametrize("shared", [False, True])
+def test_reading_that_takes_longer_than_the_budget_does_not_end_the_lookup(
+    root: _Root, monkeypatch: pytest.MonkeyPatch, shared: bool
+) -> None:
+    """Another writer installs the same payload while a slow storage reads it. The count of reopens stays the limit."""
+    policy = replace(RunPayloadPolicy.for_storage(shared=shared).reopen_policy, budget_seconds=0.5, retry_seconds=0.05 if shared else 0)
+    root.plant()
+    verify = files._verify_bytes
+    replacements = 3
+    reads: list[bytes | None] = []
+
+    def slow(fd: int, *args: Any, **kwargs: Any) -> bytes | None:
+        content = verify(fd, *args, **kwargs)
+        sleep(0.3)
+        if len(reads) < replacements:
+            other = root.path.with_name("peer")
+            other.write_bytes(DATA)
+            other.replace(root.path)
+        reads.append(content)
+        return content
+
+    monkeypatch.setattr(files, "_verify_bytes", slow)
+    assert files.read_held(root.binding, _held(), policy=policy) == DATA
+    assert len(reads) == replacements + 1
+    replacements = len(reads) + 100
+    with pytest.raises(files.PayloadUnavailableError):
+        files.read_held(root.binding, _held(), policy=policy)
+    assert len(reads) == 4 + policy.max_reopens + 1
 
 
 def test_a_bounded_read_that_went_stale_before_its_bound_starts_again(root: _Root, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -881,22 +905,18 @@ def test_competing_replacement_during_sync_requires_fresh_readback(root: _Root, 
     assert not os.path.samestat(synced[0], root.path.stat())
 
 
-@pytest.mark.parametrize("limit", ["within", "slow", "count", "clock"])
+@pytest.mark.parametrize("limit", ["within", "slow", "count"])
 def test_four_writers_reverify_each_replacement_within_runtime_budget(root: _Root, monkeypatch: pytest.MonkeyPatch, limit: str) -> None:
-    """Every replacement is verified again, until the count or the clock of the budget ends it.
+    """Every replacement is verified again, until the count of reopens ends it.
 
-    The clock is the test's own, so a loaded machine cannot end the budget early. It starts at the
-    first repeat: in the slow case the first verification alone takes ten budgets, and the one
-    identical install that follows is still verified again and accepted.
+    The budget counts pauses only. In the slow case each verification takes longer than the
+    whole budget, and every replacement is still verified again and accepted.
     """
     policy = RunPayloadPolicy().reopen_policy
+    if limit == "slow":
+        policy = replace(policy, budget_seconds=0.05)
     pending = root.claim()
-    now = [1000.0]
-    monkeypatch.setattr(files, "monotonic", lambda: now[0])
-    competing = {"within": 3, "slow": 1, "count": policy.max_reopens + 1, "clock": 4}[limit]
-    # In the clock case each replacement costs 0.4 of the budget, which starts at the first repeat:
-    # the fourth replacement ends it, long before the count does.
-    step = policy.budget_seconds * 0.4 if limit == "clock" else 0.0
+    competing = policy.max_reopens + 1 if limit == "count" else 3
     assert competing <= policy.max_reopens or limit == "count"
     sync = os.fsync
     synced: list[os.stat_result] = []
@@ -905,13 +925,12 @@ def test_four_writers_reverify_each_replacement_within_runtime_budget(root: _Roo
         sync(fd)
         if root.path.exists() and os.path.samestat(os.fstat(fd), root.path.stat()):
             synced.append(os.fstat(fd))
-            if limit == "slow" and len(synced) == 1:
-                now[0] += policy.budget_seconds * 10
+            if limit == "slow":
+                sleep(policy.budget_seconds * 2)
             if len(synced) <= competing:
                 other = root.path.with_name("peer")
                 other.write_bytes(DATA)
                 other.replace(root.path)
-                now[0] += step
 
     monkeypatch.setattr(os, "fsync", install_peer)
     if limit in ("within", "slow"):
@@ -1030,14 +1049,8 @@ def test_rename_retries_share_one_budget_across_precheck_and_install(root: _Root
     pending = root.pending()
     root.plant()
     read, sync = os.read, os.fsync
-    now = 0.0
     waits: list[float] = []
     swaps: list[str] = []
-
-    def advance(seconds: float) -> None:
-        nonlocal now
-        waits.append(seconds)
-        now += seconds
 
     def install_peer(stage: str) -> None:
         other = root.path.with_name("peer")
@@ -1056,8 +1069,7 @@ def test_rename_retries_share_one_budget_across_precheck_and_install(root: _Root
         if swaps == ["precheck"] and os.path.samestat(os.fstat(fd), root.path.stat()):
             install_peer("installed")
 
-    monkeypatch.setattr(files, "monotonic", lambda: now)
-    monkeypatch.setattr(files, "sleep", advance)
+    monkeypatch.setattr(files, "sleep", waits.append)
     monkeypatch.setattr(os, "read", swap_precheck)
     monkeypatch.setattr(os, "fsync", swap_installed)
     policy = replace(LOCAL, max_reopens=1) if limit == "count" else replace(LOCAL, retry_seconds=0.25, budget_seconds=0.375)

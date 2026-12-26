@@ -56,6 +56,7 @@ from elspeth.core.landscape.database import LandscapeDB, Tier1Engine
 from elspeth.core.landscape.database_clock import read_landscape_transaction_time
 from elspeth.core.landscape.run_coordination_repository import RunCoordinationRepository
 from elspeth.core.landscape.schema import metadata, run_coordination_events_table, run_coordination_table, run_workers_table, runs_table
+from elspeth.engine.answered_beats import AnsweredBeats
 from elspeth.engine.orchestrator.heartbeat import RunHeartbeatThread
 from tests.fixtures.audit_hashing import fake_sha256
 from tests.fixtures.landscape import assert_stamped_between, landscape_database_now, member_token_for
@@ -310,7 +311,7 @@ class TestBusyToleranceNeverEvicts:
                 attempted_reads.append(statement)
                 raise OperationalError(statement, {}, Exception("post-refusal connection lost"))
 
-        thread = RunHeartbeatThread(repo, member_token=member)
+        thread = RunHeartbeatThread(repo, member_token=member, answered_beats=AnsweredBeats())
         event.listen(engine, "before_cursor_execute", fail_read_after_refusal)
         try:
             thread._step_beat()
@@ -374,6 +375,7 @@ class TestBusyToleranceNeverEvicts:
             now_fn=lambda: NOW,
             wait_fn=lambda _: False,
             degraded_threshold=3,
+            answered_beats=AnsweredBeats(),
         )
 
         # Drive two busy ticks — latch must NOT be set.
@@ -400,6 +402,7 @@ class TestBusyToleranceNeverEvicts:
             member_token=token2,
             now_fn=lambda: NOW,
             wait_fn=lambda _: False,
+            answered_beats=AnsweredBeats(),
         )
         thread2._step_beat()
         assert thread2._coordination_lost_event.is_set(), "membership refusal must set latch"
@@ -447,6 +450,7 @@ class TestHeartbeatDegradedEvent:
             now_fn=lambda: NOW,
             wait_fn=lambda _: False,
             degraded_threshold=k,
+            answered_beats=AnsweredBeats(),
         )
 
         # Drive k-1 ticks: event must NOT be written yet.
@@ -498,6 +502,7 @@ class TestHeartbeatDegradedEvent:
             now_fn=lambda: NOW,
             wait_fn=lambda _: False,
             degraded_threshold=3,
+            answered_beats=AnsweredBeats(),
         )
         # k ticks with degraded write failing: must not raise.
         for _ in range(3):
@@ -545,6 +550,7 @@ class TestForeignLeaderFatalLatch:
             member_token=token,
             now_fn=lambda: NOW,
             wait_fn=lambda _: False,
+            answered_beats=AnsweredBeats(),
         )
         thread._step_beat()
 
@@ -573,6 +579,7 @@ class TestForeignLeaderFatalLatch:
             member_token=token,
             now_fn=lambda: NOW,
             wait_fn=lambda _: False,
+            answered_beats=AnsweredBeats(),
         )
         thread._step_beat()
         assert thread._coordination_lost_event.is_set()
@@ -601,6 +608,7 @@ class TestForeignLeaderFatalLatch:
             member_token=token,
             now_fn=lambda: NOW,
             wait_fn=lambda _: False,
+            answered_beats=AnsweredBeats(),
         )
         thread._step_beat()
         # Vacant seat is not foreign: latch must NOT be set.

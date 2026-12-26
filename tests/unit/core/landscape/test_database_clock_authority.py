@@ -60,6 +60,7 @@ _CLOCK_AUTHORITY_VERBS = frozenset(
         "heartbeat_lease",
         "live_leader",
         "seat_holder",
+        "leader_gone",
         "peer_active_leases",
         "recover_expired_leases",
         "register_run_leader_on",
@@ -196,9 +197,10 @@ _AUTHORITY_SCOPE_PREFIXES = (
 # Export renewal, its live-seat predicate, fresh readback and the four
 # transaction callbacks that consume that readback.
 # Scheduler discovery and rotation preparation use their own decision clocks.
-# SinkEffectLifecycle.reopen_plan opens one fenced_leader_transaction: 68dc30ac… → the
-# value below, +1 identity. Re-derived by RUNNING the gate.
-_CLOCK_BOUNDARY_DIGEST = "a6a711d441500491f47ff78711da25b94e3e721e75c1f6691b294298680683fe"
+# SinkEffectLifecycle.reopen_plan opens one fenced_leader_transaction, +1 identity.
+# RunCoordinationRepository.leader_gone reads its own decision time under the seat lock.
+# Re-derived by RUNNING the gate.
+_CLOCK_BOUNDARY_DIGEST = "d346a7f987aa270bc12daafc06a8da0819b155d46d5fea94392eeef1bc18b4ac"
 
 
 def _name_has_clock_marker(name: str) -> bool:
@@ -343,6 +345,7 @@ _REVIEWED_CLOCK_BOUNDARY_IDENTITIES = frozenset(
         ("src/elspeth/core/landscape/run_coordination_repository.py", "RunCoordinationRepository.dead_non_leader_workers"),
         ("src/elspeth/core/landscape/run_coordination_repository.py", "RunCoordinationRepository.evict_worker"),
         ("src/elspeth/core/landscape/run_coordination_repository.py", "RunCoordinationRepository.seat_holder"),
+        ("src/elspeth/core/landscape/run_coordination_repository.py", "RunCoordinationRepository.leader_gone"),
         ("src/elspeth/core/landscape/run_coordination_repository.py", "RunCoordinationRepository.live_leader"),
         ("src/elspeth/core/landscape/run_coordination_repository.py", "RunCoordinationRepository.register_run_leader_on"),
         ("src/elspeth/core/landscape/run_coordination_repository.py", "RunCoordinationRepository.release_seat"),
@@ -442,6 +445,7 @@ _REQUIRED_AUTHORITY_PUBLIC_SURFACE = frozenset(
         ("src/elspeth/core/landscape/run_coordination_repository.py", "RunCoordinationRepository.acquire_run_leadership"),
         ("src/elspeth/core/landscape/run_coordination_repository.py", "RunCoordinationRepository.admit_follower"),
         ("src/elspeth/core/landscape/run_coordination_repository.py", "RunCoordinationRepository.seat_holder"),
+        ("src/elspeth/core/landscape/run_coordination_repository.py", "RunCoordinationRepository.leader_gone"),
         ("src/elspeth/core/landscape/run_coordination_repository.py", "RunCoordinationRepository.live_leader"),
         ("src/elspeth/core/landscape/run_coordination_repository.py", "RunCoordinationRepository.renew_export_leadership"),
         ("src/elspeth/core/landscape/run_coordination_repository.py", "RunCoordinationRepository.worker_heartbeat"),
@@ -4642,6 +4646,7 @@ def _finalize_follower_admission_on(conn, *, run_id, worker_id, window_seconds):
     if renewed.rowcount != 1:
         raise AuditIntegrityError(f"Newly admitted follower {worker_id!r} has no active same-run membership")
     record_issued_deadline(conn, key=_worker_deadline_key(run_id=run_id, worker_id=worker_id), expires_at=expires, window_seconds=window_seconds)
+    return expires
 """
 
 
@@ -5460,10 +5465,12 @@ def test_paired_registration_finalizer_returns_the_last_registered_expiry() -> N
     owner = _function(ast.parse(source), "_finalize_leader_registration_on")
     assert ast.unparse(owner.body[-1]) == "return expires"
     assert not _leader_registration_contract_violations(source)
-    control = _split_fence_source()
-    assert control.count("return expires") == 1
+    leader, follower, rest = _split_fence_source().split("return expires")
     for changed in ("return database_now", "return expires + timedelta(seconds=1)", "return None", "pass"):
-        assert _leader_registration_contract_violations(control.replace("return expires", changed)), changed
+        assert _leader_registration_contract_violations(leader + changed + follower + "return expires" + rest), changed
+        admission = leader + "return expires" + follower + changed + rest
+        assert not _leader_registration_contract_violations(admission), changed
+        assert "unproven-follower-admission-finalizer" in _follower_admission_contract_violations(admission), changed
 
 
 def test_follower_admission_finalizer_and_combined_source_proof_positive_control() -> None:

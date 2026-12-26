@@ -52,6 +52,7 @@ from elspeth.contracts.coordination import (
 )
 from elspeth.contracts.errors import HeartbeatUnansweredError, RunWorkerEvictedError
 from elspeth.core.landscape.lease_deadlines import LeaseDeadlineExpiredError
+from elspeth.engine.answered_beats import AnsweredBeats
 from elspeth.engine.orchestrator.heartbeat import RunHeartbeatThread
 
 # ---------------------------------------------------------------------------
@@ -168,6 +169,7 @@ def _make_thread(
         now_fn=now_fn,
         wait_fn=lambda _: False,  # never blocks; stop_event NOT waited
         degraded_threshold=degraded_threshold,
+        answered_beats=AnsweredBeats(),
     )
 
 
@@ -850,7 +852,7 @@ class TestLifecycle:
         monkeypatch.setattr(heartbeat.logger, "debug", fail_log)
         repo = _StubRepo()
         repo.side_effect = _busy_error()
-        thread = RunHeartbeatThread(repo, member_token=_TOKEN)
+        thread = RunHeartbeatThread(repo, member_token=_TOKEN, answered_beats=AnsweredBeats())
         thread.start()
         thread.stop()
 
@@ -867,7 +869,7 @@ class TestLifecycle:
         repo = _StubRepo()
         repo.side_effect = _busy_error() if degraded else failure
         repo.degraded_exception = failure if degraded else None
-        thread = RunHeartbeatThread(repo, member_token=_TOKEN, degraded_threshold=1)
+        thread = RunHeartbeatThread(repo, member_token=_TOKEN, degraded_threshold=1, answered_beats=AnsweredBeats())
         thread.start()
         thread.stop()
 
@@ -879,7 +881,7 @@ class TestLifecycle:
     def test_final_membership_departure_is_not_a_fatal_thread_failure(self) -> None:
         repo = _StubRepo()
         repo.snapshot = _EVICTED_OUTCOME
-        thread = RunHeartbeatThread(repo, member_token=_TOKEN)
+        thread = RunHeartbeatThread(repo, member_token=_TOKEN, answered_beats=AnsweredBeats())
         thread.start()
         thread.stop()
 
@@ -896,7 +898,8 @@ class TestLifecycle:
         thread_obj = RunHeartbeatThread(
             repo,
             member_token=_TOKEN,
-            wait_fn=None,  # default: stop_event.wait
+            wait_fn=None,
+            answered_beats=AnsweredBeats(),  # default: stop_event.wait
         )
         thread_obj.start()
         thread_obj.stop()
@@ -912,6 +915,7 @@ class TestLifecycle:
             repo,
             member_token=_TOKEN,
             wait_fn=None,
+            answered_beats=AnsweredBeats(),
         )
         thread_obj.start()
         thread_obj.stop()
@@ -927,6 +931,7 @@ class TestLifecycle:
             repo,
             member_token=_TOKEN,
             wait_fn=None,
+            answered_beats=AnsweredBeats(),
         )
         thread_obj.start()
 
@@ -944,6 +949,7 @@ class TestLifecycle:
         thread_obj = RunHeartbeatThread(
             _StubRepo(),
             member_token=_TOKEN,
+            answered_beats=AnsweredBeats(),
         )
         assert thread_obj._thread.daemon is True
 
@@ -957,6 +963,7 @@ class TestLifecycle:
             repo,
             member_token=_TOKEN,
             wait_fn=None,
+            answered_beats=AnsweredBeats(),
         )
         thread_obj.start()
         # Simulate the finally safety-net: stop() called unconditionally.
@@ -976,6 +983,7 @@ class TestLifecycle:
             repo,
             member_token=_TOKEN,
             wait_fn=None,
+            answered_beats=AnsweredBeats(),
         )
         thread_obj.start()
 
@@ -1031,6 +1039,7 @@ class TestFollowerHeartbeatRoleGating:
             heartbeat_seconds=DEFAULT_RUN_HEARTBEAT_SECONDS,
             window_seconds=DEFAULT_RUN_LIVENESS_WINDOW_SECONDS,
             wait_fn=lambda _: False,
+            answered_beats=AnsweredBeats(),
         )
         thread._step_beat()
 
@@ -1051,6 +1060,7 @@ class TestFollowerHeartbeatRoleGating:
             heartbeat_seconds=DEFAULT_RUN_HEARTBEAT_SECONDS,
             window_seconds=DEFAULT_RUN_LIVENESS_WINDOW_SECONDS,
             wait_fn=lambda _: False,
+            answered_beats=AnsweredBeats(),
         )
         thread._step_beat()
 
@@ -1103,7 +1113,9 @@ def test_stop_timeout_reports_live_thread_and_skips_later_final_beat() -> None:
 
     repo = BlockedRepo()
     repo.snapshot = _HEALTHY_SNAPSHOT
-    thread = RunHeartbeatThread(repo, member_token=_TOKEN, heartbeat_seconds=0.001, stop_timeout_seconds=0.05)
+    thread = RunHeartbeatThread(
+        repo, member_token=_TOKEN, heartbeat_seconds=0.001, stop_timeout_seconds=0.05, answered_beats=AnsweredBeats()
+    )
     thread.start()
     try:
         assert entered.wait(2)
@@ -1124,4 +1136,4 @@ def test_stop_before_start_is_safe() -> None:
 @pytest.mark.parametrize("timeout", [0, -1, float("inf"), float("nan")])
 def test_stop_timeout_requires_finite_positive_budget(timeout: float) -> None:
     with pytest.raises(ValueError, match="finite and positive"):
-        RunHeartbeatThread(_StubRepo(), member_token=_TOKEN, stop_timeout_seconds=timeout)
+        RunHeartbeatThread(_StubRepo(), member_token=_TOKEN, stop_timeout_seconds=timeout, answered_beats=AnsweredBeats())
