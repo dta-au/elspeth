@@ -853,7 +853,6 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
 
 ### Fixed
 
-- A forked session asks for its own reviews of prompts read from files and the terms in those prompts.
 - In a session where you chose "stop asking", a Composer message goes on from
   the reviews the server decides during that message. The message ends with its
   reply, and a proposal it makes can be accepted. A change from another tab is
@@ -904,6 +903,7 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
   first 8,192 bytes end inside a character, such as an accented letter.
 - The model looks up a validation error by its code. By the text of the message it could get the explanation of another error.
 - A message in a fork of a conversation with a refused plugin option no longer ends with an error; a fork that failed this way can continue.
+- A forked session asks for its own reviews of prompts read from files and the terms in those prompts.
   The tool rows of a conversation can be listed after such a refusal and in a draft with more than 64 findings.
 - On shared network storage, a file named in row data that shows late fails only
   the row that reads it. Once the file shows, it can be read and stored normally.

@@ -23,7 +23,6 @@ from pydantic import JsonValue
 
 from elspeth.contracts.blobs_inline import is_widened_blob_ref
 from elspeth.contracts.composer_interpretation import InterpretationKind
-from elspeth.contracts.composer_state import CompositionJsonObject
 from elspeth.contracts.enums import CreationModality
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.freeze import deep_thaw, freeze_fields
@@ -3688,7 +3687,7 @@ def _pending_authoring_shell(requirement: InterpretationRequirement) -> Interpre
     return shell
 
 
-def reopen_prompt_terms(options: CompositionJsonObject) -> tuple[list[InterpretationRequirement], str | None]:
+def reopen_prompt_terms(options: Mapping[str, JsonValue]) -> tuple[list[InterpretationRequirement], str | None]:
     """Return the fork's review rows and the rendered text for a structured prompt."""
     rows = _requirements_by_id(options)
     parts = _prompt_parts(options)
