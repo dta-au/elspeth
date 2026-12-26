@@ -166,6 +166,22 @@ def canonical_json_loads(
     )
 
 
+def declared_json(document: object) -> str:
+    """Write a document that is read back as a pipeline, every mapping in the order it is given.
+
+    ``canonical_json`` sorts keys and is for hashes and comparisons. The order in
+    which a pipeline declares its sources and branches decides what it computes,
+    so a stored pipeline is written here and read with :func:`declared_json_loads`.
+    A digest of this text covers the order.
+    """
+    return json.dumps(document, separators=(",", ":"), allow_nan=False)
+
+
+def declared_json_loads(text: str) -> Any:
+    """Read text of :func:`declared_json`: the same content and order, every number as it was written."""
+    return json.loads(text, parse_float=_parse_canonical_float_literal, parse_constant=_refuse_non_finite_literal)
+
+
 def stable_hash(obj: Any) -> str:
     """Compute SHA-256 hash of canonical JSON for primitive data.
 

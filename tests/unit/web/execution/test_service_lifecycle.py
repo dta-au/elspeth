@@ -71,7 +71,6 @@ from tests.helpers.session_fences import make_blob_read_context
 from tests.unit.core.test_audit_export_config import _enabled_config
 from tests.unit.web.execution import test_service as _service_tests
 from tests.unit.web.execution.test_service import (
-    _RESOLVED_TEST_PIPELINE_YAML,
     _TEST_PIPELINE_YAML,
     _admitted_runtime_setup,
     _blob_service_stub,
@@ -297,7 +296,7 @@ class TestExecutionFlow:
         assert create_call.kwargs == {
             "session_id": session_id,
             "state_id": state_record.id,
-            "pipeline_yaml": _RESOLVED_TEST_PIPELINE_YAML,
+            "pipeline_yaml": _TEST_PIPELINE_YAML,
             "execution_input": execution_input,
             "requested_run_id": None,
             # The exact context of the EXECUTE lease execute() was handed.

@@ -179,12 +179,18 @@ def load_bounded_pipeline_yaml(yaml_content: str) -> Any:
 
 
 RenderedPipelineYamlText = NewType("RenderedPipelineYamlText", str)
-"""YAML text :func:`render_pipeline_yaml` rendered from a document in memory."""
+"""YAML text that :func:`render_pipeline_yaml` wrote from a document in memory."""
 
 
 def render_pipeline_yaml(document: object) -> RenderedPipelineYamlText:
-    """Render an in-memory pipeline configuration as ``yaml.dump(document, default_flow_style=False)``."""
-    return RenderedPipelineYamlText(yaml.dump(document, default_flow_style=False))
+    """Write a pipeline document as YAML text, every mapping in the order it is declared.
+
+    The order of a mapping is part of the pipeline: the last branch of a union
+    merge wins, and sources are read in the order they stand. This is the one
+    writer of pipeline YAML in the product
+    (``tests/unit/architecture/test_pipeline_text_keeps_the_declared_order.py``).
+    """
+    return RenderedPipelineYamlText(yaml.dump(document, default_flow_style=False, sort_keys=False))
 
 
 def load_rendered_pipeline_yaml(rendered: RenderedPipelineYamlText) -> Any:

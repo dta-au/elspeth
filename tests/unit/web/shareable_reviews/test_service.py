@@ -45,6 +45,7 @@ from sqlalchemy.pool import StaticPool
 
 from elspeth.contracts.blobs import BlobCreator, BlobNotFoundError, BlobRecord, BlobStatus, StorageMimeType
 from elspeth.contracts.enums import CreationModality
+from elspeth.contracts.hashing import declared_json
 from elspeth.contracts.payload_identity import ShareGrant
 from elspeth.contracts.payload_store import PayloadNotFoundError
 from elspeth.contracts.session_operation import SessionOperationContext, SessionOperationKind
@@ -3184,13 +3185,13 @@ def test_parse_blob_reads_v2_snapshot_files() -> None:
     assert parsed.files[0]["sha256"] == "a" * 64
 
 
-def test_parse_blob_preserves_canonical_double_in_snapshot() -> None:
-    blob = _v2_blob(composition_snapshot={"threshold": float(2**60)})
+@pytest.mark.parametrize("number", [float(2**60), 2**60 + 1, 1.0, 1])
+def test_a_number_in_a_snapshot_keeps_its_value_and_type(number: float) -> None:
+    blob = _v2_blob(composition_snapshot={"threshold": number})
 
-    parsed = ShareableReviewService.parse_snapshot(canonical_json(blob).encode())
+    parsed = ShareableReviewService.parse_snapshot(declared_json(blob).encode())
 
-    assert parsed.blob["composition_snapshot"]["threshold"] == float(2**60)
-    assert type(parsed.blob["composition_snapshot"]["threshold"]) is float
+    assert repr(parsed.blob["composition_snapshot"]["threshold"]) == repr(number)
 
 
 def _file_entry(**overrides: object) -> dict[str, Any]:
@@ -3651,7 +3652,7 @@ async def test_exact_grant_is_active_before_signing_and_readers_require_it(
 
     async with service.hold_snapshot(token=marked.token) as (_, parsed, held):
         assert held.grant == grant
-        assert parsed.canonical_bytes == payload_store.read(grant.grant_hash)
+        assert parsed.snapshot_bytes == payload_store.read(grant.grant_hash)
         with payload_store.db.read_only_connection() as conn:
             pin = conn.execute(select(payload_pins_table)).one()
             assert pin.pin_id == held.pin_id and pin.released_at is None

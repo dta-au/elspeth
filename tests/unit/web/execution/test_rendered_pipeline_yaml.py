@@ -4,7 +4,7 @@ The properties under test:
 
 * ``_resolved(doc).load()`` returns or raises exactly what the deleted round
   trip did, kept here as a test-local reference implementation,
-  ``load_bounded_pipeline_yaml(yaml.dump(doc, default_flow_style=False))``,
+  ``load_bounded_pipeline_yaml(yaml.dump(doc, default_flow_style=False, sort_keys=False))``,
   for every document that round trip admitted by size;
 * a plain document is neither rendered nor parsed;
 * the resolved configuration's size is judged as text bytes of its data
@@ -56,7 +56,7 @@ def _of_text(text: str) -> Any:
 
 def _reference_round_trip(document: object) -> object:
     """The deleted path: dump the document, then parse the text back."""
-    return load_bounded_pipeline_yaml(yaml.dump(document, default_flow_style=False))
+    return load_bounded_pipeline_yaml(yaml.dump(document, default_flow_style=False, sort_keys=False))
 
 
 def _identical(left: object, right: object) -> bool:
@@ -187,12 +187,12 @@ def test_seeded_random_strings_load_as_the_round_trip_did() -> None:
         _assert_same_as_reference({"value": text, "list": [text], **({text: 1} if text else {})})
 
 
-def test_unsorted_mapping_loads_with_the_sorted_key_order_a_reload_gives(monkeypatch: pytest.MonkeyPatch) -> None:
-    _forbid_render_and_parse(monkeypatch)
+def test_every_mapping_loads_in_the_order_it_is_declared(monkeypatch: pytest.MonkeyPatch) -> None:
     document = {"zeta": {"y": 1, "b": 2}, "alpha": [{"k2": "v", "k1": "w"}], "mid": "x"}
-    loaded = _resolved(document).load()
-    assert _identical(loaded, {"alpha": [{"k1": "w", "k2": "v"}], "mid": "x", "zeta": {"b": 2, "y": 1}})
-    assert list(document) == ["zeta", "alpha", "mid"]  # the caller's document is untouched
+    parsed = {**document, "when": datetime.date(2020, 1, 1)}  # not plain data: rendered and parsed
+    assert _identical(_resolved(parsed).load(), parsed)
+    _forbid_render_and_parse(monkeypatch)
+    assert _identical(_resolved(document).load(), document)
 
 
 @pytest.mark.parametrize(
@@ -242,11 +242,11 @@ def test_each_load_returns_a_fresh_plain_tree_detached_from_the_caller(monkeypat
     assert second is not first
 
 
-def test_text_is_exactly_what_yaml_dump_renders() -> None:
+def test_text_is_exactly_what_yaml_dump_renders_in_the_declared_order() -> None:
     plain = {"b": [1, "yes"], "a": {"multi": "x\ny\n"}}
-    assert _resolved(plain).text == yaml.dump(plain, default_flow_style=False)
+    assert _resolved(plain).text == yaml.dump(plain, default_flow_style=False, sort_keys=False)
     not_plain = {"when": datetime.date(2020, 1, 1), "b": [1, "yes"]}
-    assert _resolved(not_plain).text == yaml.dump(not_plain, default_flow_style=False)
+    assert _resolved(not_plain).text == yaml.dump(not_plain, default_flow_style=False, sort_keys=False)
 
 
 def test_a_plain_resolved_document_is_never_rendered_or_parsed(monkeypatch: pytest.MonkeyPatch) -> None:

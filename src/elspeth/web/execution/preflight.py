@@ -10,8 +10,6 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, cast
 
-import yaml
-
 from elspeth.contracts import SinkProtocol
 from elspeth.contracts.aws_s3 import S3_PROFILED_AUDIT_SAFE_OPTION_NAMES, S3ProfiledAuditIdentities
 from elspeth.contracts.aws_textract import TEXTRACT_PROFILED_AUDIT_SAFE_OPTION_NAMES, TextractProfiledAuditIdentities
@@ -23,6 +21,7 @@ from elspeth.contracts.trust_boundary import trust_boundary
 from elspeth.core.config import (
     ElspethSettings,
     load_bounded_pipeline_yaml,
+    render_pipeline_yaml,
     resolve_config,
 )
 from elspeth.core.dag.graph import ExecutionGraph
@@ -253,7 +252,7 @@ def resolve_runtime_yaml_paths(
                         else resolve_sink_data_path(value, data_dir, session_id=session_id)
                     )
 
-    return yaml.dump(config, default_flow_style=False)
+    return render_pipeline_yaml(config)
 
 
 def runtime_preflight_settings_hash(settings: ValidationSettings) -> str:
