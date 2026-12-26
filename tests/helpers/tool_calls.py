@@ -23,6 +23,7 @@ from elspeth.web.composer.tools import _dispatch
 from elspeth.web.composer.tools._common import ToolContext, ToolResult
 from elspeth.web.composer.tools.admitted_arguments import AdmittedArguments
 from tests.helpers.proposal_admission import stand_in_admission
+from tests.helpers.source_proof import checked_preview
 
 SESSION_SCOPE = "session:test-tool-call"
 
@@ -45,7 +46,7 @@ def execute_tool(
             baseline=options.get("baseline"),
             baseline_kind=options.get("baseline_kind"),
         )
-    return _dispatch.execute_tool(tool_name, arguments, state, catalog, admission=admission, **options)
+    return checked_preview(tool_name, _dispatch.execute_tool(tool_name, arguments, state, catalog, admission=admission, **options))
 
 
 def execute_discovery_tool_with_context(
@@ -58,7 +59,8 @@ def execute_discovery_tool_with_context(
 ) -> ToolResult:
     if admission is None:
         admission = open_call(tool_name, state, context)
-    return _dispatch.execute_discovery_tool_with_context(tool_name, arguments, state, context, admission=admission)
+    result = _dispatch.execute_discovery_tool_with_context(tool_name, arguments, state, context, admission=admission)
+    return checked_preview(tool_name, result)
 
 
 def open_call(tool_name: str, state: CompositionState, context: ToolContext) -> AdmissionCapture:

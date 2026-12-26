@@ -16,13 +16,22 @@ from uuid import UUID
 
 import pytest
 
+from elspeth.composer_mcp.server import _dispatch_tool
+from elspeth.contracts.composer_effect_receipts import UserRequest
+from elspeth.contracts.freeze import deep_thaw
+from elspeth.contracts.session_operation import SessionOperationKind
+from elspeth.contracts.tier_registry import FrameworkBugError
 from elspeth.core.expression_parser import ExpressionParser
+from elspeth.web.blobs.service import BlobServiceImpl
 from elspeth.web.composer.discovery_response import admit_discovery_result
-from elspeth.web.composer.state import CompositionState, NodeSpec, SourceSpec
+from elspeth.web.composer.state import CompositionState, NodeSpec, OutputSpec, PipelineMetadata, SourceSpec
 from elspeth.web.composer.tools import generation
-from elspeth.web.composer.tools._generation_responses import ProofDiagnostic
+from elspeth.web.composer.tools._common import _serialize_set_pipeline_arguments
+from elspeth.web.composer.tools._generation_responses import PreviewResponse
 from elspeth.web.coordination.sqlite_authority import SQLiteLocalSessionOperationAuthority
+from elspeth.web.dependencies import create_catalog_service
 from tests.helpers.session_fences import fenced_operation_context
+from tests.helpers.source_proof import checked_source_proof
 from tests.helpers.tool_calls import execute_tool
 from tests.integration.web.composer.test_csv_blob_header_mismatch import (
     _catalog,
@@ -30,6 +39,13 @@ from tests.integration.web.composer.test_csv_blob_header_mismatch import (
     _passing_runtime_preflight,
     _session_engine,
 )
+from tests.integration.web.composer.test_freeform_proposal_prevalidation import (
+    _harness,
+    _raw_tool_turn,
+    _ScriptedProvider,
+)
+from tests.unit.web.composer.conftest import _fake_llm_response
+from tests.unit.web.composer.test_service import _assert_checkpoint_reply
 from tests.unit.web.composer.tools.test_gate_check_verdict import _converted, _gate, _node, _source_and_blob, _transform
 
 _GATE = "gate_expression_type_mismatch_against_source_schema"
@@ -70,6 +86,102 @@ def test_a_warning_without_a_failed_row_reaches_the_model(tmp_path: Path) -> Non
     assert "sample_row_index" not in found["evidence_locator"]
 
 
+def test_a_preview_of_the_standalone_server_fits_the_same_answer(tmp_path: Path) -> None:
+    """That server has no stored files, so its proof reports the source as unavailable."""
+    state, _blob = _source_and_blob(b"x\na\n", _TO_TEXT, _gate("row['x'] > 0", reads="after"))
+    preview = _dispatch_tool("preview_pipeline", {}, state, create_catalog_service(), tmp_path)
+    assert preview["success"] is True
+    answer = PreviewResponse.model_validate(json.loads(json.dumps(preview["data"])))
+    assert [(found.code, found.severity) for found in answer.proof_diagnostics] == [("source_blob_unavailable", "blocking")]
+
+
+@pytest.mark.asyncio
+async def test_gate_warning_allows_the_turn_to_propose_the_renamed_pipeline(tmp_path: Path) -> None:
+    harness = _harness(tmp_path)
+    session_id = UUID(harness.session_id)
+    with fenced_operation_context(harness.engine, session_id, operation_kind=SessionOperationKind.CREATE) as operation:
+        blob = await BlobServiceImpl(harness.engine, tmp_path).create_blob(
+            session_id, "a.csv", b"x\na\n", "text/csv", session_operation_context=operation, origin=UserRequest()
+        )
+    state = CompositionState(
+        source=SourceSpec(
+            plugin="csv",
+            on_success="rows",
+            options={"path": blob.storage_path, "blob_ref": str(blob.id), "schema": {"mode": "observed"}},
+            on_validation_failure="discard",
+        ),
+        nodes=(_TO_TEXT, _gate("row['x'] > 0", reads="after")),
+        edges=(),
+        outputs=(
+            OutputSpec(
+                name="out",
+                plugin="json",
+                options={
+                    "path": str(tmp_path / "outputs" / harness.session_id / "result.jsonl"),
+                    "schema": {"mode": "observed"},
+                    "format": "jsonl",
+                    "mode": "write",
+                    "collision_policy": "auto_increment",
+                },
+                on_write_failure="discard",
+            ),
+        ),
+        metadata=PipelineMetadata(),
+        version=1,
+    )
+    # Submit the whole graph for prevalidation, changing only its name.
+    arguments, error = _serialize_set_pipeline_arguments(state)
+    assert arguments is not None, error
+    arguments["metadata"]["name"] = "Reviewed orders"
+    reply = "The renamed pipeline is ready for review."
+    model = _ScriptedProvider(
+        _raw_tool_turn("preview", "preview_pipeline", {}),
+        _raw_tool_turn("rename", "set_pipeline", arguments),
+        _fake_llm_response(content=reply),
+    )
+    with patch("litellm.acompletion", new=model.complete):
+        result = await harness.service.compose(
+            "Preview the pipeline, then propose renaming it to Reviewed orders.",
+            [],
+            state,
+            session_id=harness.session_id,
+            user_id="proposal-prevalidation-user",
+            user_message_id=harness.user_message_id,
+        )
+
+    requests = model.message_snapshots
+    (preview,) = [m for m in requests[1] if m["role"] == "tool" and m["tool_call_id"] == "preview"]
+    answer = json.loads(preview["content"])
+    assert answer["success"] is True
+    assert answer["validation"]["errors"] == answer["runtime_preflight"]["errors"] == answer["data"]["preview_errors"] == []
+    assert answer["data"]["preview_is_valid"] is True
+    (finding,) = answer["data"]["proof_diagnostics"]
+    assert (finding["code"], finding["severity"]) == (_GATE, "warning")
+    evidence = finding["evidence_locator"]
+    assert (evidence["blob_id"], evidence["field"]) == (str(blob.id), "x")
+    assert "sample_row_index" not in evidence
+
+    assert [call.tool_name for call in result.tool_invocations] == ["preview_pipeline", "set_pipeline"]
+    assert len(requests) == 3
+    (renamed,) = [m for m in requests[2] if m["role"] == "tool" and m["tool_call_id"] == "rename"]
+    feedback = json.loads(renamed["content"])
+    assert feedback["success"] is True
+    _assert_checkpoint_reply(result, reply, count=0)
+
+    (proposal,) = await harness.sessions.list_composition_proposals(session_id)
+    assert feedback["data"]["status"] == "APPROVAL_REQUIRED"
+    assert feedback["data"]["proposal_id"] == str(proposal.id)
+    assert (proposal.tool_call_id, proposal.tool_name, proposal.status) == ("rename", "set_pipeline", "pending")
+    proposed = deep_thaw(proposal.arguments_json)
+    assert proposed == arguments
+    assert proposed["source"]["blob_id"] == str(blob.id)
+    step, gate = proposed["nodes"]
+    assert step["plugin"] == "type_coerce" and step["options"]["conversions"] == [{"field": "x", "to": "str"}]
+    assert gate["input"] == step["on_success"] and gate["condition"] == "row['x'] > 0"
+    assert proposed["metadata"]["name"] == "Reviewed orders"
+    assert result.state is state
+
+
 @dataclass(frozen=True)
 class _Case:
     name: str
@@ -78,7 +190,7 @@ class _Case:
 
 
 def _proof(state: CompositionState, blob: generation.ResolvedProofBlob | None) -> _Findings:
-    result = generation.compute_proof_diagnostics(state, context=generation._AuthoritativeProofContext(resolve=lambda _: blob))
+    result = checked_source_proof(state, context=generation._AuthoritativeProofContext(resolve=lambda _: blob))
     assert type(result) is not generation.ProofNotApplicable
     return result.diagnostics
 
@@ -100,7 +212,7 @@ def _unavailable(*, with_context: bool) -> _Findings:
     state, _blob = _source_and_blob(_TWO_ROWS)
     if with_context:
         return _proof(state, None)
-    result = generation.compute_proof_diagnostics(state, context=None)
+    result = checked_source_proof(state, context=None)
     assert type(result) is generation.ProofUnavailable
     return result.diagnostics
 
@@ -208,13 +320,25 @@ _CASES = (
 def test_the_response_admits_each_finding(case: _Case) -> None:
     findings = case.produce()
     assert set(case.finds) <= {(found["code"], found["severity"]) for found in findings}
-    for found in findings:
-        ProofDiagnostic.model_validate(dict(found))
+
+
+def test_the_helper_refuses_a_finding_that_the_response_refuses() -> None:
+    state, _blob = _source_and_blob(_TWO_ROWS)
+    good, *_rest = _csv(_TWO_ROWS, _gate("row['x'] > 0"))()
+    bad = {**good, "evidence_locator": {**good["evidence_locator"], "sample_row_index": None}}
+    outcome = generation.ProofEvaluated((good, bad))
+    with (
+        patch("tests.helpers.source_proof.compute_proof_diagnostics", new=lambda _state, *, context: outcome),
+        pytest.raises(FrameworkBugError, match="Unexpected null proof evidence"),
+    ):
+        checked_source_proof(state, context=None)
 
 
 def test_the_cases_cover_every_finding_of_the_proof() -> None:
     warnings = {_GATE, _NUMERIC, _DECLARED, "json_fixed_schema_sample_omits_fields", "text_source_url_without_web_scrape"}
-    assert {pair for case in _CASES for pair in case.finds} == {
+    listed = {pair for case in _CASES for pair in case.finds}
+    assert listed == {(found["code"], found["severity"]) for case in _CASES for found in case.produce()}
+    assert listed == {
         *((code, "blocking") for code in generation._BLOCKING_DIAGNOSTIC_CODES),
         *((code, "warning") for code in warnings),
         ("source_inspection_warning", "info"),
