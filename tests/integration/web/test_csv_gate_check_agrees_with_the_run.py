@@ -7,6 +7,7 @@ run once more without the check, and has to fail.
 
 from __future__ import annotations
 
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -17,6 +18,7 @@ from elspeth.web.composer.tools import generation
 from tests.helpers.source_check_run import validate_and_run
 
 _MISMATCH = "gate_expression_type_mismatch_against_source_schema"
+_LONG = b"id,status\n" + b"".join(b"%d,ok\n" % number for number in range(120))
 
 
 def _gate(
@@ -132,6 +134,23 @@ async def test_a_row_that_an_earlier_gate_sends_elsewhere_does_not_count(tmp_pat
     assert outcome.values("without_status", "id") == ["3"]
 
 
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_a_rejected_row_beyond_the_sample_can_be_delivered(tmp_path: Path) -> None:
+    """No row gets through the gate, but the run hands the short row to an output, so it is not refused."""
+    outcome = await validate_and_run(
+        tmp_path,
+        _LONG + b"short\n",
+        nodes=(_gate("row['id'] > 1", on_false="matched", on_error="discard"),),
+        output_names=("matched", "rejected"),
+        on_validation_failure="rejected",
+    )
+
+    assert (outcome.validation["is_valid"], outcome.blocking_codes, outcome.execute_status) == (True, [], 202)
+    assert outcome.run is not None and outcome.run["status"] == "completed_with_failures", outcome.run
+    assert len(outcome.outputs["rejected"]) == 1
+
+
 _COPY = NodeSpec(
     id="copy",
     node_type="transform",
@@ -149,6 +168,18 @@ _COPY = NodeSpec(
 )
 
 _CERTAIN_TO_FAIL = [
+    pytest.param(
+        _LONG + b"short\n", {}, (_gate("row['id'] > 1", on_error="discard"),), id="text against number, more rows than the sample"
+    ),
+    pytest.param(
+        _LONG,
+        {},
+        (
+            replace(_COPY, options={"schema": {"mode": "observed", "guaranteed_fields": []}}),
+            _gate("row['id'] > 1", reads="copied", on_error="discard"),
+        ),
+        id="text against number behind a copy that guarantees no field",
+    ),
     pytest.param(b"id,status\n1,ok\n2,late\n", {}, (_gate("row['id'] > 1"),), id="text against number"),
     pytest.param(b"id,status\n1,ok\n2,late\n", {}, (_gate("row['id'] > 1", on_error="discard"),), id="text against number, on_error"),
     pytest.param(

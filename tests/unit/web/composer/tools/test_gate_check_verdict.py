@@ -3,7 +3,9 @@
 Without ``on_error`` one failing row ends the run, so one sampled row that
 fails and provably reaches the gate is enough. With ``on_error`` only the
 failing rows leave the pipeline: the run fails for certain when every row of
-the source does, and the source is the only one. All else is a warning.
+the source does, and the source is the only one. Of a file longer than the
+sample that is known when the condition fails for any text. All else is a
+warning.
 """
 
 from __future__ import annotations
@@ -24,6 +26,7 @@ _BLOB_ID = "11111111-1111-4111-8111-111111111111"
 _MISMATCH = "gate_expression_type_mismatch_against_source_schema"
 _ONE_BAD_ROW = b"id,status\n1,ok\n2,\n3,late\n"
 _FIRST_LETTER = "row['status'][0] == 'o'"
+_LONGER_THAN_THE_SAMPLE = b"id,status\n" + b"1,ok\n" * 101
 
 
 def _node(node_id: str, node_type: Any, reads: str, **fields: Any) -> NodeSpec:
@@ -69,11 +72,20 @@ def _found(
     options: Mapping[str, Any] | None = None,
     plugin: str = "csv",
     other_sources: Mapping[str, SourceSpec] | None = None,
+    on_validation_failure: str = "discard",
 ) -> list[tuple[str, str]]:
     """``(node, severity)`` of every gate finding over ``content``, in the order of the nodes."""
     return [
         (found["evidence_locator"]["node_id"], found["severity"])
-        for found in _diagnostics(content, *nodes, on_success=on_success, options=options, plugin=plugin, other_sources=other_sources)
+        for found in _diagnostics(
+            content,
+            *nodes,
+            on_success=on_success,
+            options=options,
+            plugin=plugin,
+            other_sources=other_sources,
+            on_validation_failure=on_validation_failure,
+        )
     ]
 
 
@@ -84,12 +96,13 @@ def _diagnostics(
     options: Mapping[str, Any] | None = None,
     plugin: str = "csv",
     other_sources: Mapping[str, SourceSpec] | None = None,
+    on_validation_failure: str = "discard",
 ) -> list[Mapping[str, Any]]:
     source = SourceSpec(
         plugin=plugin,
         on_success=on_success,
         options={"blob_ref": _BLOB_ID, "path": "blobs/a.csv", "schema": {"mode": "observed"}, **(options or {})},
-        on_validation_failure="discard",
+        on_validation_failure=on_validation_failure,
     )
     state = CompositionState(
         sources={"main": source, **(other_sources or {})},
@@ -132,12 +145,64 @@ def test_a_condition_that_holds_for_every_row_gives_no_finding() -> None:
 
 
 def test_with_on_error_every_row_of_the_whole_file_has_to_fail() -> None:
+    by_value = "1 / (len(row['status']) - 2) > 0"
+    assert _found(b"id,status\n1,ok\n2,ok\n", _gate(by_value, on_error="discard")) == [("the_gate", "blocking")]
+    assert _found(_LONGER_THAN_THE_SAMPLE, _gate(by_value, on_error="discard")) == [("the_gate", "warning")]
+    assert _found(_LONGER_THAN_THE_SAMPLE, _gate(by_value)) == [("the_gate", "blocking")]
+
+
+@pytest.mark.parametrize(
+    ("condition", "severity"),
+    [
+        ("row['id'] > 1", "blocking"),
+        ("1 >= row['id']", "blocking"),
+        ("row['id'] < -1", "blocking"),
+        ("row.get('id') <= 1.5", "blocking"),
+        ("0 < row['id'] < 9", "blocking"),
+        ("row['id'] > 1 and row['status'] == 'ok'", "blocking"),
+        ("(row['id'] > 1 or row['status'] == 'ok') and row['status'] != ''", "blocking"),
+        ("row['status'] == 'ok' and row['id'] > 1", "warning"),
+        ("'0' < row['id'] < 9", "warning"),
+        ("row['status'][5] > 1", "warning"),
+        ("row['id'] > row['status'][5]", "warning"),
+        ("row['id'] == 1 or row['status'][5] == 'x'", "warning"),
+        ("len(row['status']) / 0 > 1", "warning"),
+    ],
+)
+def test_beyond_the_sample_only_a_condition_that_fails_for_any_text_is_refused(condition: str, severity: str) -> None:
+    """All of them fail on each of the 101 rows; only a first comparison with a number fails whatever the text is."""
+    assert _found(_LONGER_THAN_THE_SAMPLE, _gate(condition, on_error="discard")) == [("the_gate", severity)]
+
+
+def test_beyond_the_sample_every_row_has_to_reach_the_gate() -> None:
     numbers = "row['id'] > 1"
-    whole = b"id,status\n1,ok\n2,late\n"
-    assert _found(whole, _gate(numbers, on_error="discard")) == [("the_gate", "blocking")]
-    longer_than_the_sample = b"id,status\n" + b"1,ok\n" * 300
-    assert _found(longer_than_the_sample, _gate(numbers, on_error="discard")) == [("the_gate", "warning")]
-    assert _found(longer_than_the_sample, _gate(numbers)) == [("the_gate", "blocking")]
+    copy = _transform("passthrough", {"schema": {"mode": "observed"}})
+    queue = _node("joined", "queue", "joined")
+    assert _found(_LONGER_THAN_THE_SAMPLE, copy, _gate(numbers, reads="after", on_error="discard")) == [("the_gate", "blocking")]
+    assert _found(_LONGER_THAN_THE_SAMPLE, queue, _gate(numbers, reads="joined", on_error="discard"), on_success="joined") == [
+        ("the_gate", "blocking")
+    ]
+    earlier = _gate("row['status'] == 'ok'", node_id="earlier", on_true="checked")
+    assert _found(_LONGER_THAN_THE_SAMPLE, earlier, _gate(numbers, reads="checked", on_error="discard")) == [("the_gate", "warning")]
+
+
+def test_beyond_the_sample_a_rejected_row_may_go_to_an_output() -> None:
+    gate = _gate("row['id'] > 1", on_error="discard")
+    assert _found(_LONGER_THAN_THE_SAMPLE, gate, on_validation_failure="out") == [("the_gate", "warning")]
+    short_row = b"id,status\n3\n" + b"1,ok\n" * 101
+    assert _found(short_row, gate) == [("the_gate", "blocking")]
+    assert _found(short_row, gate, on_validation_failure="out") == [("the_gate", "warning")]
+
+
+def test_beyond_the_sample_another_source_can_still_deliver_rows() -> None:
+    other = {"second": SourceSpec(plugin="null", on_success="out", options={}, on_validation_failure="discard")}
+    assert _found(_LONGER_THAN_THE_SAMPLE, _gate("row['id'] > 1", on_error="discard"), other_sources=other) == [("the_gate", "warning")]
+
+
+@pytest.mark.parametrize(("guaranteed", "severity"), [([], "blocking"), (["id"], "warning")])
+def test_a_copying_step_that_guarantees_no_field_copies_every_row(guaranteed: list[str], severity: str) -> None:
+    copy = _transform("passthrough", {"schema": {"mode": "observed", "guaranteed_fields": guaranteed}})
+    assert _found(b"id\n1\n", copy, _gate("row['id'] > 1", reads="after", on_error="discard")) == [("the_gate", severity)]
 
 
 def test_with_on_error_another_source_can_still_deliver_rows() -> None:
@@ -381,7 +446,7 @@ def test_the_text_offers_on_error_only_where_it_helps() -> None:
 
 
 def test_the_text_says_when_no_sampled_row_passed() -> None:
-    (found,) = _diagnostics(b"id\n" + b"1\n" * 101, _gate("row['id'] > 1", on_error="discard"))
+    (found,) = _diagnostics(_LONGER_THAN_THE_SAMPLE, _gate("1 / (len(row['status']) - 2) > 0", on_error="discard"))
     assert found["severity"] == "warning"
     assert "fails on every sampled row" in found["message"]
 
@@ -391,6 +456,13 @@ def test_the_type_to_declare_is_offered_for_the_name_in_the_run() -> None:
         b"id,Order Amount\n1,12\n", _gate("row['Order Amount'] > 1"), options={"field_mapping": {"order_amount": "amount"}}
     )
     assert "including amount: int" in found["suggested_repair"]
+
+
+def test_no_type_is_offered_for_a_name_that_a_schema_cannot_declare() -> None:
+    """A source that declares a name with a leading underscore refuses every row."""
+    options = {"field_mapping": {"order_amount": "_amount"}}
+    (found,) = _diagnostics(b"id,Order Amount\n1,12\n", _gate("row['_amount'] > 1"), options=options)
+    assert "_amount: int" not in found["suggested_repair"] and "field_mapping" in found["suggested_repair"]
 
 
 @pytest.mark.parametrize("condition", [_FIRST_LETTER, "row['id'] > 1", "row['statsu'] == 'ok'", "row.get('statsu') > 'a'"])

@@ -3151,6 +3151,42 @@ def _row_fields_referenced_by_condition(condition: str) -> tuple[str, ...]:
     return tuple(dict.fromkeys(fields))
 
 
+def _compares_text_with_a_number_first(condition: str) -> bool:
+    """Whether the condition starts by ordering a field of the row against a number.
+
+    Such a comparison fails for any text, so for every row of an observed CSV.
+    """
+    node = ast.parse(condition, mode="eval").body
+    while True:
+        match node:
+            case ast.BoolOp(values=[first, *_]):
+                node = first
+            case ast.Compare(left=left, ops=[ast.Lt() | ast.LtE() | ast.Gt() | ast.GtE(), *_], comparators=[right, *_]):
+                return (_is_row_field(left) and _is_number(right)) or (_is_number(left) and _is_row_field(right))
+            case _:
+                return False
+
+
+def _is_row_field(node: ast.expr) -> bool:
+    match node:
+        case ast.Subscript(value=ast.Name(id="row"), slice=ast.Constant(value=str())):
+            return True
+        case ast.Call(func=ast.Attribute(value=ast.Name(id="row"), attr="get"), args=[ast.Constant(value=str())]):
+            return True
+        case _:
+            return False
+
+
+def _is_number(node: ast.expr) -> bool:
+    match node:
+        case ast.UnaryOp(op=ast.USub() | ast.UAdd(), operand=ast.Constant(value=int() | float())):
+            return True
+        case ast.Constant(value=int() | float()):
+            return True
+        case _:
+            return False
+
+
 @dataclass(frozen=True, slots=True)
 class _GateSampleFailure:
     """A sampled row on which a gate's condition could not be evaluated."""
@@ -3278,6 +3314,7 @@ def _gate_expression_type_diagnostics_for_observed_csv(
                 failures,
                 node=node,
                 sample=sample,
+                source=source,
                 single_source=len(state.sources) == 1,
                 paths=paths,
             )
@@ -3345,11 +3382,11 @@ def _gate_failure_text_with_verdict(
         message += " No row of the source gets through, so the run cannot succeed."
     elif every_sampled_row_fails:
         message += (
-            " It fails on every sampled row. Rows that fail here leave through on_error. Whether the run succeeds without them "
-            "is not certain, so this finding does not stop the run."
+            " The condition fails on every sampled row. A row that reaches the gate and fails leaves through on_error. "
+            "Whether the run succeeds without such rows is not certain, so this finding does not stop the run."
         )
     else:
-        message += " Rows that fail here leave through on_error; this finding does not stop the run."
+        message += " A row that reaches the gate and fails leaves through on_error; this finding does not stop the run."
     return message, repair
 
 
@@ -3400,13 +3437,23 @@ def _gate_evaluation_failure_text(
                     "example schema.mode='fixed' or 'flexible' with schema.fields including <field>: int, then "
                     "re-run preview_pipeline.",
                 )
+            if field is not None and field.startswith("_"):
+                declaration = (
+                    f"A schema cannot declare {field!r}, because the name starts with an underscore. Give the column another name in "
+                    "the source's field_mapping, read that name in the condition, and declare it with an explicit numeric type in "
+                    "schema.fields under schema.mode='fixed' or 'flexible', then re-run preview_pipeline. "
+                )
+            else:
+                declaration = (
+                    "Patch the source schema to declare the compared field with an explicit numeric "
+                    "type, for example schema.mode='fixed' or 'flexible' with schema.fields including "
+                    f"{field + ': int' if field is not None else '<field>: int'}, then re-run preview_pipeline. "
+                )
             return (
                 f"{subject} fails against sampled observed CSV rows before runtime. Observed CSV "
                 "source values are strings unless the source schema declares explicit field types. "
                 f"{_GATE_EVALUATION_WITHHELD_NOTE}",
-                "Patch the source schema to declare the compared field with an explicit numeric "
-                "type, for example schema.mode='fixed' or 'flexible' with schema.fields including "
-                f"{field + ': int' if field is not None else '<field>: int'}, then re-run preview_pipeline. "
+                f"{declaration}"
                 "If the field is meant to stay text, the incompatibility is elsewhere in the condition: check "
                 "the operand and argument types of each comparison, function call and index in it, and correct "
                 "the one that mixes types.",
@@ -3638,6 +3685,20 @@ class _SampledRowPaths:
             self._paths[row_index] = self._follow(self._rows[row_index])
         return self._paths[row_index]
 
+    def every_row_reaches(self, node: NodeSpec) -> bool:
+        """Whether only queues and copying steps lie before the node, so that the rows beyond the sample arrive too."""
+        connection = self._start
+        seen: set[str] = set()
+        while connection not in seen and connection in self._readers and len(self._readers[connection]) == 1:
+            seen.add(connection)
+            reader = self._readers[connection][0]
+            if reader.id == node.id:
+                return True
+            if not _copies_every_row(reader) or reader.on_success is None:
+                return False
+            connection = reader.on_success
+        return False
+
     def _follow(self, row: PipelineRow) -> _RowPath:
         fails_at: set[str] = set()
         may_pass = False
@@ -3669,7 +3730,7 @@ def _copies_every_row(node: NodeSpec) -> bool:
         node.node_type == "transform"
         and node.plugin == "passthrough"
         and "schema" in node.options
-        and node.options["schema"] == {"mode": "observed"}
+        and deep_thaw(node.options["schema"]) in ({"mode": "observed"}, {"mode": "observed", "guaranteed_fields": []})
     )
 
 
@@ -3678,6 +3739,7 @@ def _blocking_gate_failure(
     *,
     node: NodeSpec,
     sample: CSVSourceSample,
+    source: SourceSpec,
     single_source: bool,
     paths: _SampledRowPaths,
 ) -> _GateSampleFailure | None:
@@ -3685,11 +3747,19 @@ def _blocking_gate_failure(
 
     Without on_error the first failing row that arrives ends the run. With it,
     only the failing rows leave: the run fails when no row can get through.
+    Of a longer file that is known when every row reaches this gate and its
+    condition fails for any text. A row that the source sends to an output of
+    its own counts as delivered, and one may follow after the sample.
     """
-    if node.on_error is not None and not (
-        single_source and sample.is_every_row and not any(paths.path(row_index).may_pass for row_index in range(len(sample.rows)))
-    ):
-        return None
+    if node.on_error is not None:
+        no_other_row = sample.is_every_row or (
+            source.on_validation_failure == "discard"
+            and node.condition is not None
+            and _compares_text_with_a_number_first(node.condition)
+            and paths.every_row_reaches(node)
+        )
+        if not (single_source and no_other_row) or any(paths.path(row_index).may_pass for row_index in range(len(sample.rows))):
+            return None
     return next((failure for failure in failures if node.id in paths.path(failure.row_index).fails_at), None)
 
 

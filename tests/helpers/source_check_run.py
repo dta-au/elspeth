@@ -87,6 +87,7 @@ async def validate_and_run(
     options: dict[str, Any] | None = None,
     nodes: tuple[NodeSpec, ...] = (),
     output_names: tuple[str, ...] = ("rows",),
+    on_validation_failure: str = "discard",
 ) -> SourceRunOutcome:
     """Bind ``content`` to a source that feeds the connection ``rows``, and follow the pipeline to the end of its run."""
     app = create_app(settings=_settings(tmp_path))
@@ -119,7 +120,7 @@ async def validate_and_run(
                     plugin=plugin,
                     on_success="rows",
                     options={"path": blob.storage_path, "blob_ref": str(blob.id), "schema": {"mode": "observed"}, **(options or {})},
-                    on_validation_failure="discard",
+                    on_validation_failure=on_validation_failure,
                 )
             },
             nodes=nodes,
