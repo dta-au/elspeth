@@ -191,6 +191,32 @@ def test_interrupted_summary_reads_durable_collector_failure_count() -> None:
         setup.db.close()
 
 
+def test_an_interrupted_run_whose_discarded_rows_cannot_be_read_announces_no_end_without_its_summary() -> None:
+    setup = make_diagnostic_recorder(run_id="run-interrupted-discards")
+    try:
+        event_bus, telemetry = RecordingEvents(), RecordingTelemetry()
+        with (
+            patch.object(setup.factory.run_status_projection, "count_rows_discarded_by_source", side_effect=RuntimeError("unreadable")),
+            pytest.raises(RuntimeError, match="unreadable"),
+        ):
+            RunCeremony(events=event_bus, telemetry=telemetry).emit_interrupted_ceremony(
+                setup.run_id,
+                setup.factory,
+                GracefulShutdownError(rows_processed=0, run_id=setup.run_id),
+                0.0,
+                finalization=RunFinalization(),
+                coordination_token=setup.coordination_token,
+            )
+
+        assert telemetry.events == []
+        assert event_bus.events == []
+        run = setup.factory.run_lifecycle.get_run(setup.run_id)
+        assert run is not None
+        assert run.status is RunStatus.INTERRUPTED
+    finally:
+        setup.db.close()
+
+
 def test_a_failed_run_names_the_rows_that_its_source_discarded() -> None:
     setup = make_diagnostic_recorder(run_id="run-failed-discards")
     try:

@@ -293,6 +293,7 @@ class RunCeremony:
 
         summary_status, exit_code = cli_completion_for(RunStatus.INTERRUPTED)
         collector_groups_failed = factory.run_status_projection.count_failed_collector_groups(run_id)
+        rows_discarded_by_source = factory.run_status_projection.count_rows_discarded_by_source(run_id)
 
         self.emit_run_finished(
             run_id=run_id,
@@ -309,7 +310,7 @@ class RunCeremony:
             rows_quarantined=shutdown_exc.rows_quarantined,
             rows_sent_to_fallback=shutdown_exc.rows_sent_to_fallback,
             rows_split_or_combined=shutdown_exc.rows_split_or_combined,
-            rows_discarded_by_source=factory.run_status_projection.count_rows_discarded_by_source(run_id),
+            rows_discarded_by_source=rows_discarded_by_source,
             duration_seconds=total_duration,
             exit_code=exit_code,
             rows_routed_success=shutdown_exc.rows_routed_success,
