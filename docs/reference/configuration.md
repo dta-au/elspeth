@@ -814,16 +814,29 @@ The `csv`, `azure_blob` and `aws_s3` sources accept up to 1,000,000
 decoded characters in one CSV field. A doubled quote counts as one field
 character. The local and Azure record limit is 10,000,000 decoded
 characters including delimiters, quotes and embedded line breaks. The
-final record terminator is excluded. S3 uses its own `max_record_chars`
-and stops reading the object if a record exceeds that setting.
+final record terminator is excluded. S3 uses its own `max_record_chars`.
 
-For an oversized field, the source drains the complete data record,
-applies `on_validation_failure` and continues at the next record.
-Local and Azure sources also do this for oversized records. Split
-oversized fields or records before retrying.
+For an oversized field or record, the source drains the complete data
+record, applies `on_validation_failure` and continues at the next record.
+Split oversized fields or records before retrying.
 An oversize header or a quotation error that makes the next boundary
 uncertain stops the reader. Local `skip_rows` counts a complete preamble
 record as one skip even if it exceeds the size limits.
+
+### Bytes that do not fit the encoding
+
+If a CSV record, a JSON line or a text line holds bytes that are not valid in
+the configured `encoding`, the source refuses that record alone, applies
+`on_validation_failure` and continues at the next one. The reason names the
+line and the encoding. The rejected row holds the bytes of the record in
+`__raw_bytes_hex__`. A header with such bytes gives no column names, so no row
+of the file is read.
+
+- With `big5`, `big5hkscs`, `cp932`, `cp950` and `johab`, `__raw_bytes_hex__`
+  can show another valid spelling of a character that stands beside the
+  invalid bytes.
+- In a UTF-16 or UTF-32 file, two stray bytes at different places turn all rows
+  between them into one rejected record, and nothing shows that it was several.
 
 ### Multi-Source Pipelines
 

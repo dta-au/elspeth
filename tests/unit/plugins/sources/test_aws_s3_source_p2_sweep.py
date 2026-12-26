@@ -121,17 +121,17 @@ class TestRecordsAfterUnreadableRecord:
 
         assert [(row.is_quarantined, row.source_row_index) for row in rows] == [(False, 0), (True, 1)]
 
-    def test_csv_oversized_record_states_processing_stopped(self) -> None:
+    def test_csv_resumes_after_oversized_record(self) -> None:
+        # The reader can find the end of an oversized record in bounded pieces,
+        # so the records after it are read, as for JSONL.
         payload = b"id,name\n1,Ada\n2," + b"x" * 50 + b"\n3,Grace\n4,Linus\n"
         source, _, ctx = _source_for(payload, format="csv", max_record_chars=20)
         rows = list(source.load(ctx))
 
-        assert [row.is_quarantined for row in rows] == [False, True]
-        message = rows[1].quarantine_error
-        assert message is not None
-        assert "stopped at row 2" in message
-        assert "later records were not read" in message
-        assert ctx.validation_errors[-1]["error"] == message
+        assert [(row.is_quarantined, row.source_row_index) for row in rows] == [(False, 0), (True, 1), (False, 2), (False, 3)]
+        assert rows[1].quarantine_error == "CSV record exceeds 20 characters"
+        assert ctx.validation_errors[-1]["error"] == rows[1].quarantine_error
+        assert [rows[2].row["name"], rows[3].row["name"]] == ["Grace", "Linus"]
 
     def test_csv_parse_error_states_processing_stopped(self) -> None:
         payload = b'id,name\n1,Ada\n2,"Gr"ace\n3,Grace\n'

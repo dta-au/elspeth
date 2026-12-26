@@ -573,6 +573,10 @@ class TestCSVSourceQuarantineYielding:
                 def line_num(self):
                     return real_reader.line_num
 
+                @property
+                def record_is_undecodable(self):
+                    return real_reader.record_is_undecodable
+
             return ErrorInjectingReader()
 
         with patch("elspeth.plugins.sources.csv_source.CSVRecordReader", side_effect=patched_reader):

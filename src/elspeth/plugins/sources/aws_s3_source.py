@@ -53,6 +53,7 @@ from elspeth.plugins.infrastructure.sample_connection_options import require_dep
 from elspeth.plugins.infrastructure.schema_factory import create_schema_from_config
 from elspeth.plugins.infrastructure.text_decoding import (
     BYTE_ESCAPE_ERRORS,
+    EscapedTextPieces,
     contains_escaped_bytes,
     decoding_codec,
     escaped_line_to_bytes,
@@ -941,7 +942,7 @@ class AWSS3Source(BaseSource):
     name = "aws_s3"
     determinism = Determinism.IO_READ
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:b1fb855b62ab6607"
+    source_file_hash: str | None = "sha256:e189a19ae347693d"
     config_model = AWSS3SourceConfig
     web_config_authority = WebConfigAuthority.OPERATOR_PROFILED
 
@@ -1220,122 +1221,119 @@ class AWSS3Source(BaseSource):
             )
 
     def _load_csv(self, handle: BinaryIO, ctx: SourceContext) -> Generator[SourceRow, None, None]:
-        stream = io.TextIOWrapper(handle, encoding=decoding_codec(self._csv_options.encoding), errors="strict", newline="")
-        lines = _BoundedDecodedLineIterator(stream, self._max_record_chars)
-        reader = CSVRecordReader(lines, delimiter=self._csv_options.delimiter)
-        try:
-            if self._csv_options.has_header:
-                try:
-                    # CSVRecordReader yields [] for a blank physical line. Skip those
-                    # before header discovery (as the data loop below and
-                    # csv_source do) so a leading blank line cannot become a
-                    # zero-column header; a blank-only object reaches EOF and
-                    # takes the empty-file path.
-                    while True:
-                        raw_headers = next(reader, _ROW_EXHAUSTED)
-                        lines.finish_record()
-                        if raw_headers != []:
-                            break
-                except (_RecordLimitExceeded, csv.Error, UnicodeDecodeError):
-                    yield from self._file_error(ctx, "CSV header could not be parsed safely")
-                    return
-                if raw_headers is _ROW_EXHAUSTED:
-                    yield from self._file_error(ctx, "CSV parse error: empty file contains no header row")
-                    return
-                try:
-                    self._field_resolution = resolve_field_names(
-                        raw_headers=raw_headers,
-                        field_mapping=self._field_mapping,
-                        columns=None,
-                    )
-                except ExternalHeaderError:
-                    yield from self._file_error(ctx, "CSV header could not be resolved safely")
-                    return
-                headers = self._field_resolution.final_headers
-            elif self._columns is not None:
-                self._field_resolution = resolve_field_names(
-                    raw_headers=None,
-                    field_mapping=self._field_mapping,
-                    columns=self._columns,
+        encoding = self._csv_options.encoding
+        pieces = EscapedTextPieces(handle, encoding)
+        reader = CSVRecordReader(pieces, delimiter=self._csv_options.delimiter, max_record_chars=self._max_record_chars)
+        if self._csv_options.has_header:
+            try:
+                # CSVRecordReader yields [] for a blank physical line. Skip those
+                # before header discovery (as the data loop below and
+                # csv_source do) so a leading blank line cannot become a
+                # zero-column header; a blank-only object reaches EOF and
+                # takes the empty-file path.
+                while True:
+                    raw_headers = next(reader, _ROW_EXHAUSTED)
+                    if raw_headers != []:
+                        break
+            except (csv.Error, UnicodeDecodeError):
+                yield from self._file_error(ctx, "CSV header could not be parsed safely")
+                return
+            if raw_headers is _ROW_EXHAUSTED:
+                yield from self._file_error(ctx, "CSV parse error: empty file contains no header row")
+                return
+            if reader.record_is_undecodable:
+                yield from self._file_error(
+                    ctx, f"CSV decode error at {reader.record_lines}: the header holds bytes that are not valid {encoding}"
                 )
-                headers = self._field_resolution.final_headers
-            elif not self._schema_config.is_observed and self._schema_config.fields:
-                schema_names = [field_definition.name for field_definition in self._schema_config.fields]
+                return
+            try:
                 self._field_resolution = resolve_field_names(
-                    raw_headers=None,
+                    raw_headers=raw_headers,
                     field_mapping=self._field_mapping,
-                    columns=schema_names,
+                    columns=None,
                 )
-                headers = self._field_resolution.final_headers
+            except ExternalHeaderError:
+                yield from self._file_error(ctx, "CSV header could not be resolved safely")
+                return
+            headers = self._field_resolution.final_headers
+        elif self._columns is not None:
+            self._field_resolution = resolve_field_names(
+                raw_headers=None,
+                field_mapping=self._field_mapping,
+                columns=self._columns,
+            )
+            headers = self._field_resolution.final_headers
+        elif not self._schema_config.is_observed and self._schema_config.fields:
+            schema_names = [field_definition.name for field_definition in self._schema_config.fields]
+            self._field_resolution = resolve_field_names(
+                raw_headers=None,
+                field_mapping=self._field_mapping,
+                columns=schema_names,
+            )
+            headers = self._field_resolution.final_headers
+        else:
+            raise AssertionError("headerless CSV field names must be validated before loading")
+
+        if self._contract_builder is None:
+            initial_contract = create_contract_from_config(
+                self._schema_config,
+                field_resolution=self._field_resolution.resolution_mapping,
+            )
+            if initial_contract.locked:
+                self.set_schema_contract(initial_contract)
             else:
-                raise AssertionError("headerless CSV field names must be validated before loading")
+                self._contract_builder = ContractBuilder(initial_contract)
 
-            if self._contract_builder is None:
-                initial_contract = create_contract_from_config(
-                    self._schema_config,
-                    field_resolution=self._field_resolution.resolution_mapping,
-                )
-                if initial_contract.locked:
-                    self.set_schema_contract(initial_contract)
-                else:
-                    self._contract_builder = ContractBuilder(initial_contract)
-
-            row_count = 0
-            while True:
-                try:
-                    values = next(reader, _ROW_EXHAUSTED)
-                    lines.finish_record()
-                except CSVSizeError as exc:
-                    # The reader reached a verified boundary within the S3
-                    # record budget. Only the decoded cell was too large.
-                    lines.finish_record()
-                    row_count += 1
-                    yield from self._quarantine_parse_row(ctx, {"__row_number__": str(row_count)}, str(exc), row_count - 1)
-                    continue
-                # A CSV record may span physical lines and a csv.Error or
-                # decode failure leaves the reader state untrustworthy, so the
-                # loader cannot resync: it stops and says so in the record.
-                except _RecordLimitExceeded:
-                    row_count += 1
-                    yield from self._quarantine_parse_row(
-                        ctx,
-                        {"__row_number__": str(row_count)},
-                        "CSV record exceeds configured character limit; "
-                        f"processing stopped at row {row_count} and later records were not read",
-                        row_count - 1,
-                    )
-                    return
-                except (csv.Error, UnicodeDecodeError):
-                    row_count += 1
-                    yield from self._quarantine_parse_row(
-                        ctx,
-                        {"__row_number__": str(row_count)},
-                        f"CSV record could not be parsed safely; processing stopped at row {row_count} and later records were not read",
-                        row_count - 1,
-                    )
-                    return
-                if values is _ROW_EXHAUSTED:
-                    return
-                if not values:
-                    continue
+        row_count = 0
+        while True:
+            try:
+                values = next(reader, _ROW_EXHAUSTED)
+            except CSVSizeError as exc:
+                # The reader read this record to its verified end in
+                # bounded pieces and kept nothing of it.
                 row_count += 1
-                if len(values) != len(headers):
-                    yield from self._quarantine_parse_row(
-                        ctx,
-                        {"__row_number__": str(row_count), "__field_count__": len(values)},
-                        f"CSV parse error: expected {len(headers)} fields, got {len(values)}",
-                        row_count - 1,
-                    )
-                    continue
-                row = dict(zip(headers, values, strict=True))
-                yield from self._validate_and_yield(row, ctx, source_row_index=row_count - 1)
-        finally:
-            # The spool belongs to _DownloadedObject: detach so the wrapper's
-            # teardown cannot close it. A closed wrapper means the owner already
-            # closed the spool (close() while suspended) and there is nothing to
-            # hand back.
-            if not stream.closed:
-                stream.detach()
+                yield from self._quarantine_parse_row(ctx, {"__row_number__": str(row_count)}, str(exc), row_count - 1)
+                continue
+            # A CSV record may span physical lines and a csv.Error or
+            # decode failure leaves the reader state untrustworthy, so the
+            # loader cannot resync: it stops and says so in the record.
+            except (csv.Error, UnicodeDecodeError):
+                row_count += 1
+                yield from self._quarantine_parse_row(
+                    ctx,
+                    {"__row_number__": str(row_count)},
+                    f"CSV record could not be parsed safely; processing stopped at row {row_count} and later records were not read",
+                    row_count - 1,
+                )
+                return
+            if values is _ROW_EXHAUSTED:
+                return
+            if not values:
+                continue
+            row_count += 1
+            if reader.record_is_undecodable:
+                raw_bytes = escaped_line_to_bytes(reader.raw_record, pieces.line_codec, line_number=reader.start_line)
+                yield from self._quarantine_parse_row(
+                    ctx,
+                    {
+                        "__raw_bytes_hex__": raw_bytes.hex(),
+                        "__line_number__": str(reader.line_num),
+                        "__row_number__": str(row_count),
+                    },
+                    f"CSV decode error at {reader.record_lines}: the record holds bytes that are not valid {encoding}",
+                    row_count - 1,
+                )
+                continue
+            if len(values) != len(headers):
+                yield from self._quarantine_parse_row(
+                    ctx,
+                    {"__row_number__": str(row_count), "__field_count__": len(values)},
+                    f"CSV parse error: expected {len(headers)} fields, got {len(values)}",
+                    row_count - 1,
+                )
+                continue
+            row = dict(zip(headers, values, strict=True))
+            yield from self._validate_and_yield(row, ctx, source_row_index=row_count - 1)
 
     def _load_jsonl(self, handle: BinaryIO, ctx: SourceContext) -> Generator[SourceRow, None, None]:
         # BYTE_ESCAPE_ERRORS keeps an undecodable code unit on its own line for

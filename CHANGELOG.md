@@ -853,6 +853,9 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
 
 ### Fixed
 
+- A CSV record with bytes that are not valid in the configured encoding costs that row only. The `csv` source and the S3
+  source ended there, and the rows after it were missing. The reason names the line and the encoding, and the rejected row
+  holds the bytes of the record. An S3 record over `max_record_chars` also costs only itself.
 - A relative `--settings` path reads the file under the directory where you start the command. If a file of the same
   relative path lay beside the installed command or in a folder above it, that file's values were used without a message.
 - A run started from the Web keeps the order in which its pipeline declares sources and branches, also after another

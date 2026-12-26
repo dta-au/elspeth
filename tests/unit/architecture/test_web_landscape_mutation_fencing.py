@@ -1180,7 +1180,12 @@ _EXPECTED_DML_WRITE_SET: frozenset[tuple[str, str]] = frozenset(
 # The collector guard delegates one atomic release in place of separate flush, hold and quarantine writes.
 # An attempt that a stop cut off in a lock wait is closed in a method of its own:
 # NodeStateGuard._close_after_a_stopped_wait -> complete_node_state, with the guard's member token.
-_EXPECTED_CALL_COUNT = 274
+# A bad byte costs its row: 274 -> 276. Arrived 2, departed 0, moved 0:
+# CSVSource._load_from_file -> ctx.record_validation_error#11 and #12 (the header
+# record and the data record that hold undecodable bytes). Measured with
+# scripts/fencing_inventory.py's caller scan against a git archive of f64bcfb19,
+# which reproduces 274.
+_EXPECTED_CALL_COUNT = 276
 # Release integration retains the ACA callers and the Dataverse lifecycle
 # wrapper: six validation writes move from load() to _load_rows().
 # AGG-ERROR-EDGE: 0b7a9382… -> d82c45a5…, the one caller added above.
@@ -1235,7 +1240,7 @@ _EXPECTED_CALL_COUNT = 274
 # NodeStateGuard._close_after_a_stopped_wait -> complete_node_state: one arrival, 273 -> 274.
 # update_node_output_contract moves within SinkExecutor from _run_sink_boundary_checks to
 # _bind_original_headers with the same member token. Still 274.
-_EXPECTED_PRODUCTION_CALLER_SHA256 = "415796171c5fa1e569e9e9a2c007ead987635daea09b91430d5712eec028d3c4"
+_EXPECTED_PRODUCTION_CALLER_SHA256 = "b6c53aa61a3d6a5141d2a35035377de48dd6b679c86009f92144761d98183c35"
 # C4 (recorded FAILED verdict): 138 -> 143, d3b83b4c… -> the value below. Arrived:
 # ExecutionRepository.complete_aggregation_failure -> insert_batch_transform_errors_on,
 # -> NodeStateRepository.record_routing_event_on, -> NodeStateRepository.complete_node_state_on,

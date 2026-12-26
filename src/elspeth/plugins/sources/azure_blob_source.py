@@ -394,7 +394,7 @@ class AzureBlobSource(BaseSource):
     name = "azure_blob"
     determinism = Determinism.IO_READ
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:986d12b990e193fd"
+    source_file_hash: str | None = "sha256:ba92116b96be3fe4"
     config_model = AzureBlobSourceConfig
 
     usage_when_to_use: str = (
@@ -797,9 +797,9 @@ class AzureBlobSource(BaseSource):
                     )
                 return
 
-            if contains_escaped_bytes(reader.raw_record):
+            if reader.record_is_undecodable:
                 yield from _quarantine_undecodable_file(
-                    f"Failed to decode CSV blob header as {encoding}: undecodable bytes in the header record"
+                    f"CSV decode error at {reader.record_lines}: the header holds bytes that are not valid {encoding}"
                 )
                 return
 
@@ -925,15 +925,14 @@ class AzureBlobSource(BaseSource):
 
             # Undecodable bytes — quarantine this record only, with its exact
             # raw bytes (mirrors _load_jsonl), and keep reading.
-            raw_record = reader.raw_record
-            if contains_escaped_bytes(raw_record):
-                raw_bytes = escaped_line_to_bytes(raw_record, line_codec, line_number=reader.start_line)
+            if reader.record_is_undecodable:
+                raw_bytes = escaped_line_to_bytes(reader.raw_record, line_codec, line_number=reader.start_line)
                 raw_row = {
                     "__raw_bytes_hex__": raw_bytes.hex(),
                     "__line_number__": str(physical_line),
                     "__row_number__": str(row_count),
                 }
-                error_msg = f"CSV parse error at line {physical_line}: invalid {encoding} encoding"
+                error_msg = f"CSV decode error at {reader.record_lines}: the record holds bytes that are not valid {encoding}"
                 ctx.record_validation_error(
                     row=raw_row,
                     error=error_msg,

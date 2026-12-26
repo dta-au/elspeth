@@ -7,10 +7,9 @@ For CSV, only fixed and flexible schemas declare types to coerce into;
 observed schemas preserve parsed cells as strings.
 """
 
-import codecs
 import csv
 from collections.abc import Iterator, Mapping
-from typing import Any, BinaryIO
+from typing import Any
 
 from pydantic import Field, ValidationError
 
@@ -29,39 +28,10 @@ from elspeth.contracts.schema_contract_factory import create_contract_from_confi
 from elspeth.plugins.infrastructure.base import BaseSource
 from elspeth.plugins.infrastructure.config_base import CSVDelimiter, TabularSourceDataConfig, TextEncoding
 from elspeth.plugins.infrastructure.schema_factory import create_schema_from_config
-from elspeth.plugins.infrastructure.text_decoding import decoding_codec
+from elspeth.plugins.infrastructure.text_decoding import EscapedTextPieces, escaped_line_to_bytes
 from elspeth.plugins.sources._csv_records import CSVRecordReader, CSVSizeError
 from elspeth.plugins.sources._schema_admission import admit_source_row
 from elspeth.plugins.sources.field_normalization import ExternalHeaderError, FieldResolution, UnencodableHeaderError, resolve_field_names
-
-_DECODE_CHUNK_BYTES = 64 * 1024
-
-
-def _iter_decoded_text(raw: BinaryIO, encoding: str) -> Iterator[str]:
-    """Strictly decode ``raw`` and raise only once the text before the bad byte is out.
-
-    A text-mode ``open()`` decodes ~8 KB chunks and raises when the first line
-    of the failing chunk is requested, so the error lands on an earlier, clean
-    line and the rows in between are lost. Here a failing chunk is replayed one
-    byte at a time from the decoder state before it, so every character ahead
-    of the bad byte is yielded before the ``UnicodeDecodeError`` propagates.
-    """
-    decoder = codecs.getincrementaldecoder(encoding)(errors="strict")
-    while True:
-        chunk = raw.read(_DECODE_CHUNK_BYTES)
-        final = chunk == b""
-        state = decoder.getstate()
-        try:
-            text = decoder.decode(chunk, final=final)
-        except UnicodeDecodeError:
-            decoder.setstate(state)
-            for index in range(len(chunk)):
-                yield decoder.decode(chunk[index : index + 1])
-            yield decoder.decode(b"", final=final)
-            raise
-        yield text
-        if final:
-            return
 
 
 class CSVSourceConfig(TabularSourceDataConfig):
@@ -122,7 +92,7 @@ class CSVSource(BaseSource):
     name = "csv"
     determinism = Determinism.IO_READ
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:d4cd4b36e1c026bb"
+    source_file_hash: str | None = "sha256:da51be37fdc7d54d"
     # Structural observed-cell fact (elspeth-e6e552ce34): CSVRecordReader yields
     # strings, and observed schemas preserve parsed cells untouched (module
     # docstring), so under mode: observed EVERY emitted cell is str by
@@ -234,18 +204,14 @@ class CSVSource(BaseSource):
         if not self._path.exists():
             raise FileNotFoundError(f"CSV file not found: {self._path}")
 
-        # The file is opened in binary and decoded by _iter_decoded_text so a
-        # decode failure is attributed to the physical line holding the bad
-        # byte (a text-mode open() decodes ~8 KB chunks and raises early).
-        # Keep the decoder's bounded pieces, even for a single very long line.
+        # The file is decoded in bounded pieces, even for a single very long
+        # line. An undecodable byte stays escaped in the record that holds it.
         with open(self._path, "rb") as f:
             try:
-                yield from self._load_from_file(_iter_decoded_text(f, decoding_codec(self._encoding)), ctx)
+                yield from self._load_from_file(EscapedTextPieces(f, self._encoding), ctx)
             except UnicodeDecodeError as e:
-                # A decode failure that escapes _load_from_file happened before
-                # any data row was read (skip_rows or the header line itself);
-                # data-row failures are recorded there with their exact line.
-                # Record a file-level parse error and stop.
+                # The codec refuses the file as a whole, and did so before any
+                # data row was read. Record a file-level parse error and stop.
                 raw_row = {
                     "file_path": str(self._path),
                     "__encoding__": self._encoding,
@@ -265,7 +231,7 @@ class CSVSource(BaseSource):
                         source_row_index=0,
                     )
 
-    def _load_from_file(self, f: Iterator[str], ctx: SourceContext) -> Iterator[SourceRow]:
+    def _load_from_file(self, f: EscapedTextPieces, ctx: SourceContext) -> Iterator[SourceRow]:
         """Load rows from an iterator of decoded CSV chunks.
 
         Extracted from load() to allow UnicodeDecodeError handling at the
@@ -418,6 +384,29 @@ class CSVSource(BaseSource):
                         destination=self._on_validation_failure,
                     )
                 return
+
+            if reader.record_is_undecodable:
+                # A column name that cannot be read leaves no names for the rows.
+                raw_row = {
+                    "file_path": str(self._path),
+                    "__raw_bytes_hex__": escaped_line_to_bytes(reader.raw_record, f.line_codec, line_number=reader.start_line).hex(),
+                    "__line_number__": reader.line_num,
+                }
+                error_msg = f"CSV decode error at {reader.record_lines}: the header holds bytes that are not valid {self._encoding}"
+                ctx.record_validation_error(
+                    row=raw_row,
+                    error=error_msg,
+                    schema_mode="parse",
+                    destination=self._on_validation_failure,
+                )
+                if self._on_validation_failure != "discard":
+                    yield SourceRow.quarantined(
+                        row=raw_row,
+                        error=error_msg,
+                        destination=self._on_validation_failure,
+                        source_row_index=0,
+                    )
+                return
         # Resolve field names (normalization + mapping).
         # External-header faults (normalization collision, empty/duplicate headers) are
         # Tier 3 (the source's own header bytes are bad): record + quarantine/discard
@@ -484,10 +473,10 @@ class CSVSource(BaseSource):
                 # signal, not a Tier-3 data error); csv.Error still propagates.
                 values = next_nonblank_record()
             except UnicodeDecodeError as e:
-                # Decode failure while reading the next data row. At this point
-                # row_num counts data rows already emitted/quarantined, so it is
-                # also the correct zero-based SourceRow identity for this failed
-                # next row.
+                # A codec that takes no error handler (punycode) refuses the
+                # stream here. row_num counts the data rows already emitted or
+                # quarantined, so it is also the zero-based SourceRow identity
+                # of the row that could not be read.
                 source_row_index = row_num
                 physical_line = reader.line_num + 1 if reader.line_num > 0 else self._skip_rows + 1
                 raw_row = {
@@ -549,6 +538,29 @@ class CSVSource(BaseSource):
             row_num += 1
             # reader.line_num tracks physical file line position (including multiline fields)
             physical_line = reader.line_num
+
+            # Undecodable bytes cost this record only; its exact bytes are the evidence.
+            if reader.record_is_undecodable:
+                raw_row = {
+                    "__raw_bytes_hex__": escaped_line_to_bytes(reader.raw_record, f.line_codec, line_number=reader.start_line).hex(),
+                    "__line_number__": physical_line,
+                    "__row_number__": row_num,
+                }
+                error_msg = f"CSV decode error at {reader.record_lines}: the record holds bytes that are not valid {self._encoding}"
+                ctx.record_validation_error(
+                    row=raw_row,
+                    error=error_msg,
+                    schema_mode="parse",
+                    destination=self._on_validation_failure,
+                )
+                if self._on_validation_failure != "discard":
+                    yield SourceRow.quarantined(
+                        row=raw_row,
+                        error=error_msg,
+                        destination=self._on_validation_failure,
+                        source_row_index=row_num - 1,
+                    )
+                continue
 
             # Column count validation - quarantine malformed rows in both header and headerless modes
             # Per Three-Tier Trust Model: source data is Tier 3 (zero trust), quarantine bad rows

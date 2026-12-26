@@ -16,9 +16,12 @@ Two rules must hold identically in every reader, so they live here:
 from __future__ import annotations
 
 import codecs
+import re
+from collections.abc import Iterator
 from dataclasses import dataclass
 from itertools import groupby
 from pathlib import Path
+from typing import BinaryIO
 
 
 def decoding_codec(encoding: str) -> str:
@@ -55,9 +58,13 @@ def _escape_undecodable_bytes(exc: UnicodeError) -> tuple[str, int]:
 codecs.register_error(BYTE_ESCAPE_ERRORS, _escape_undecodable_bytes)
 
 
+_ESCAPED_BYTE = re.compile("[\udc00-\udcff]")
+
+
 def contains_escaped_bytes(value: str) -> bool:
     """Return True when value carries bytes escaped by ``BYTE_ESCAPE_ERRORS``."""
-    return any(0xDC00 <= ord(char) <= 0xDCFF for char in value)
+    # Asked once per record. An ASCII text knows that it is one without a scan.
+    return not value.isascii() and _ESCAPED_BYTE.search(value) is not None
 
 
 @dataclass(frozen=True, slots=True)
@@ -109,3 +116,50 @@ def escaped_line_to_bytes(value: str, line_codec: LineByteCodec, *, line_number:
             raw.extend(encoder.encode("".join(run)))
     raw.extend(encoder.encode("", final=True))
     return bytes(raw)
+
+
+DECODE_CHUNK_BYTES = 64 * 1024
+
+
+class EscapedTextPieces(Iterator[str]):
+    """The text of a byte stream in bounded pieces, with undecodable bytes escaped.
+
+    Every undecodable byte stays in the record that holds it, so a reader can
+    refuse that record alone and go on. ``line_codec`` turns such a record back
+    into its bytes. It is known once the first piece was taken, and comes from
+    the stream itself, which is read once and never rewound: a pipe has no
+    second reading.
+
+    A codec that refuses the whole stream, such as ``utf-16`` without a
+    byte-order mark, still raises ``UnicodeDecodeError``.
+    """
+
+    def __init__(self, raw: BinaryIO, encoding: str) -> None:
+        self._raw = raw
+        self._read_encoding = decoding_codec(encoding)
+        self._decoder = _escaping_decoder(self._read_encoding)
+        self._started = False
+        self._finished = False
+        self.line_codec = LineByteCodec(codec=self._read_encoding, first_line_prefix=b"")
+
+    def __next__(self) -> str:
+        if self._finished:
+            raise StopIteration
+        chunk = self._raw.read(DECODE_CHUNK_BYTES)
+        if not self._started:
+            self._started = True
+            self.line_codec = line_byte_codec_from_head(chunk, self._read_encoding)
+        self._finished = chunk == b""
+        return self._decoder.decode(chunk, final=self._finished)
+
+
+def _escaping_decoder(read_encoding: str) -> codecs.IncrementalDecoder:
+    """The codec's decoder with ``BYTE_ESCAPE_ERRORS``, or strict if the codec takes no error handler."""
+    factory = codecs.getincrementaldecoder(read_encoding)
+    decoder = factory(errors=BYTE_ESCAPE_ERRORS)
+    try:
+        # A codec such as punycode looks at the handler's name before the bytes.
+        decoder.decode(b"")
+    except UnicodeError:
+        return factory(errors="strict")
+    return decoder

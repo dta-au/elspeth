@@ -99,10 +99,10 @@ def test_s3_record_budget_counts_embedded_crlf_but_excludes_framing() -> None:
 
     limited, _, limited_ctx = _source_for(data, max_record_chars=len(record) - 1)
     rejected = list(limited.load(limited_ctx))
-    assert rejected[0].is_quarantined
-    assert rejected[0].quarantine_error is not None
-    assert "exceeds configured character limit" in rejected[0].quarantine_error
-    assert len(rejected) == 1
+    assert [row.is_quarantined for row in rejected] == [True, False]
+    assert rejected[0].quarantine_error == f"CSV record exceeds {len(record) - 1} characters"
+    # The oversized record costs itself only: the reader finds its end.
+    assert rejected[1].row == {"id": "2", "body": "after"}
 
 
 @pytest.mark.parametrize("plugin", ["csv", "azure_blob", "aws_s3"])
@@ -177,8 +177,9 @@ def test_local_decode_failure_after_multiline_record_has_physical_line_number(tm
     path.write_bytes(b'id,body\r\n1,"' + b"x" * 150_000 + b'\r\ninside"\r\n2,bad\xff\r\n3,after\r\n')
     source = CSVSource({"path": str(path), "schema": {"mode": "observed"}, "on_validation_failure": "quarantine"})
     rows = list(source.load(make_source_context(plugin_name="csv")))
-    assert [(row.source_row_index, row.is_quarantined) for row in rows] == [(0, False), (1, True)]
+    assert [(row.source_row_index, row.is_quarantined) for row in rows] == [(0, False), (1, True), (2, False)]
     assert rows[1].row["__line_number__"] == 4
+    assert rows[2].row == {"id": "3", "body": "after"}
 
 
 def test_discard_drains_oversized_multiline_record_without_emitting_its_contents(tmp_path: Path) -> None:
