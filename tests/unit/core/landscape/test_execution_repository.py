@@ -181,6 +181,14 @@ def _complete_many(repo: ExecutionRepository, completions: Any, *, conn: Connect
 
 
 @dataclass(frozen=True)
+class _ReturnedRows:
+    rows: list[Any]
+
+    def all(self) -> list[Any]:
+        return self.rows
+
+
+@dataclass(frozen=True)
 class _RowcountResult:
     rowcount: int
 
@@ -600,7 +608,7 @@ class TestCompleteNodeStateCrashPaths:
         ]
 
     def test_batch_begin_rowcount_mismatch_rolls_back_inserted_open_states(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """Rowcount mismatches must abort inside the write transaction."""
+        """A row that the database does not return must abort inside the write transaction."""
         db, repo, fac, tok = _make_repo_with_token()
         fac.data_flow.create_row_with_token(
             "source-0",
@@ -617,20 +625,20 @@ class TestCompleteNodeStateCrashPaths:
         from contextlib import contextmanager
 
         @contextmanager
-        def rowcount_mismatch_connection(engine):
+        def one_row_missing_connection(engine):
             with original_connection(engine) as conn:
                 original_execute = conn.execute
 
                 def patched_execute(stmt, *args: Any, **kwargs: Any):
                     result = original_execute(stmt, *args, **kwargs)
                     if stmt.is_insert and stmt.table is node_states_table:
-                        return _RowcountResult(rowcount=1)
+                        return _ReturnedRows(result.all()[:1])
                     return result
 
                 conn.execute = patched_execute
                 yield conn
 
-        monkeypatch.setattr(run_coordination_repository, "begin_write", rowcount_mismatch_connection)
+        monkeypatch.setattr(run_coordination_repository, "begin_write", one_row_missing_connection)
 
         with pytest.raises(LandscapeRecordError, match="affected 1 rows for 2 states"):
             repo.begin_node_states_many(

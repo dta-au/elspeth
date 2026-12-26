@@ -818,11 +818,12 @@ class NodeStateRepository:
             ) as conn:
                 if not entries:
                     return []
-                result = conn.execute(node_states_table.insert(), values)
-                if result.rowcount not in (-1, len(values)):
+                # Rows are counted as the database returns them. A driver may send
+                # them in pages, and its row count is then that of the last page.
+                written = len(conn.execute(node_states_table.insert().returning(node_states_table.c.state_id), values).all())
+                if written != len(values):
                     raise LandscapeRecordError(
-                        f"begin_node_states_many affected {result.rowcount} rows for {len(values)} states; "
-                        "expected one audit row per token."
+                        f"begin_node_states_many affected {written} rows for {len(values)} states; expected one audit row per token."
                     )
         except SQLAlchemyError as exc:
             raise LandscapeRecordError(
