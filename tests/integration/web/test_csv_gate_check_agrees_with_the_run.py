@@ -1,4 +1,4 @@
-"""Run each refused pipeline without the preview check and verify the gate's failures."""
+"""The preview check of a CSV file against the run: what it refuses delivers no row, and what delivers rows is not refused."""
 
 from __future__ import annotations
 
@@ -355,3 +355,146 @@ async def test_admitted_conditions_report_only_sample_failures_and_route_the_rig
     assert outcome.values("other", "id") == (ids if case == "typed" else [])
     assert not outcome.outputs.get("rejected")
     _assert_gate_failures(tmp_path, failures)
+
+
+_AGGREGATION = "aggregation_numeric_value_field_type_mismatch_against_source_schema"
+_DECLARED = "declared_input_type_mismatch_against_source_schema"
+_AMOUNTS = b"id,amount\n1,5\n2,12\n3,40\n"
+
+
+def _step(plugin: str, options: dict[str, Any], *, node_id: str = "the_step", guaranteed: bool = True) -> NodeSpec:
+    schema = {"mode": "observed", **({"guaranteed_fields": ["id"]} if guaranteed else {})}
+    return replace(_COPY, id=node_id, plugin=plugin, options={"schema": schema, **options})
+
+
+def _coerce(to: str, *, guaranteed: bool = True) -> NodeSpec:
+    return _step("type_coerce", {"conversions": [{"field": "amount", "to": to}]}, guaranteed=guaranteed)
+
+
+def _written(expression: str) -> NodeSpec:
+    return _step("value_transform", {"operations": [{"target": "amount", "expression": expression}]})
+
+
+def _consumer(kind: str, reads: str) -> tuple[NodeSpec, dict[str, Any], str]:
+    """The step that needs a number, the schema of the outputs, and the code of its refusal."""
+    observed: dict[str, Any] = {"mode": "observed"}
+    if kind == "gate":
+        return _gate("row['amount'] > 1", reads=reads, on_false="matched"), observed, _MISMATCH
+    if kind == "aggregation":
+        options = {"schema": observed, "value_field": "amount"}
+        node = replace(_COPY, id="stats", node_type="aggregation", plugin="batch_stats", input=reads, on_success="matched", options=options)
+        return replace(node, trigger={"count": 3}, output_mode="transform"), observed, _AGGREGATION
+    typed = {"mode": "flexible", "fields": ["amount: int?" if kind.endswith("?") else "amount: int"]}
+    declares = kind.startswith("step")
+    last = replace(_COPY, id="last", input=reads, on_success="matched", options={"schema": typed if declares else observed})
+    return last, observed if declares else typed, _DECLARED
+
+
+_CONSUMERS = ["gate", "aggregation", "step", "step?", "output?"]
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+@pytest.mark.parametrize("consumer", _CONSUMERS)
+@pytest.mark.parametrize(
+    "step",
+    [
+        pytest.param(_coerce("int"), id="converted, only the id guaranteed"),
+        pytest.param(_coerce("int", guaranteed=False), id="converted, nothing guaranteed"),
+        pytest.param(_written("7"), id="set to a number"),
+    ],
+)
+async def test_a_number_that_a_step_wrote_is_not_judged_by_the_text_in_the_file(tmp_path: Path, step: NodeSpec, consumer: str) -> None:
+    node, schema, _ = _consumer(consumer, "copied")
+    outcome = await validate_and_run(tmp_path, _AMOUNTS, nodes=(step, node), output_names=("matched",), output_schema=schema)
+
+    assert (outcome.validation["is_valid"], outcome.blocking_codes, outcome.execute_status) == (True, [], 202), outcome.validation
+    assert outcome.run is not None and outcome.run["status"] == "completed", outcome.run
+    assert len(outcome.outputs["matched"]) == (1 if consumer == "aggregation" else 3)
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+@pytest.mark.parametrize("consumer", ["step?", "output?"])
+async def test_text_that_may_be_empty_is_no_proof_against_an_optional_number(tmp_path: Path, consumer: str) -> None:
+    node, schema, _ = _consumer(consumer, "copied")
+    step = _written("'z' if row['id'] == '1' else None")
+    outcome = await validate_and_run(tmp_path, _AMOUNTS, nodes=(step, node), output_names=("matched",), output_schema=schema)
+
+    assert (outcome.validation["is_valid"], outcome.blocking_codes, outcome.execute_status) == (True, [], 202), outcome.validation
+    assert outcome.run is not None and outcome.run["status"] == "completed_with_failures", outcome.run
+    assert outcome.values("matched", "id") == ["2", "3"]
+
+
+_TEXT = {
+    "straight": None,
+    "copied": _COPY,
+    "shortened": _step("truncate", {"fields": {"amount": 1}}),
+    "another field converted": _step("type_coerce", {"conversions": [{"field": "id", "to": "int"}]}),
+}
+#: A gate is judged by the values of the file, so a step that writes new ones leaves it unjudged.
+#: A step that requires a number after a declared text is refused earlier, when the graph is built.
+_TEXT_WRITTEN_ANEW = {"converted to text": _coerce("str"), "set to a text": _written("'z'")}
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("step", "consumer"),
+    [pytest.param(step, consumer, id=f"{name}, {consumer}") for name, step in _TEXT.items() for consumer in _CONSUMERS]
+    + [
+        pytest.param(step, consumer, id=f"{name}, {consumer}")
+        for name, step in _TEXT_WRITTEN_ANEW.items()
+        for consumer in _CONSUMERS
+        if consumer not in ("gate", "step")
+    ],
+)
+async def test_text_that_reaches_a_step_that_needs_a_number_is_refused(tmp_path: Path, step: NodeSpec | None, consumer: str) -> None:
+    node, schema, code = _consumer(consumer, "copied" if step else "rows")
+    nodes = (step, node) if step else (node,)
+    checked, unchecked = tmp_path / "checked", tmp_path / "unchecked"
+    checked.mkdir()
+    unchecked.mkdir()
+    refused = await validate_and_run(checked, _AMOUNTS, nodes=nodes, output_names=("matched",), output_schema=schema)
+    assert (refused.validation["is_valid"], refused.blocking_codes, refused.execute_status) == (False, [code], 422)
+
+    with patch.object(generation, "compute_proof_diagnostics", return_value=generation.ProofEvaluated(())):
+        outcome = await validate_and_run(unchecked, _AMOUNTS, nodes=nodes, output_names=("matched",), output_schema=schema)
+    assert outcome.run is not None and outcome.run["status"] in ("failed", "completed_with_failures"), outcome.run
+    assert not outcome.outputs.get("matched")
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+@pytest.mark.parametrize("consumer", _CONSUMERS)
+async def test_text_of_two_sources_is_left_to_the_run(tmp_path: Path, consumer: str) -> None:
+    """The check reads one file at a time; what the other source brings is unknown to it, so it does not refuse."""
+    node, schema, _ = _consumer(consumer, "rows")
+    outcome = await validate_and_run(
+        tmp_path, _AMOUNTS, nodes=(_QUEUE, node), second_csv=(_AMOUNTS, {}), output_names=("matched",), output_schema=schema
+    )
+
+    assert (outcome.validation["is_valid"], outcome.blocking_codes, outcome.execute_status) == (True, [], 202), outcome.validation
+    assert outcome.run is not None and outcome.run["status"] in ("failed", "completed_with_failures"), outcome.run
+    assert not outcome.outputs.get("matched")
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+@pytest.mark.parametrize("consumer", _CONSUMERS)
+async def test_numbers_of_a_second_source_are_not_refused_for_the_text_of_the_first(tmp_path: Path, consumer: str) -> None:
+    node, schema, _ = _consumer(consumer, "rows")
+    if node.trigger is not None:
+        node = replace(node, trigger={"count": 1})
+    outcome = await validate_and_run(
+        tmp_path,
+        _AMOUNTS,
+        nodes=(_QUEUE, node),
+        second_csv=(b"id,amount\nsecond,1000\n", _NUMERIC),
+        output_names=("matched",),
+        output_schema=schema,
+    )
+
+    assert (outcome.validation["is_valid"], outcome.blocking_codes, outcome.execute_status) == (True, [], 202), outcome.validation
+    assert outcome.run is not None and outcome.run["status"] == "completed_with_failures", outcome.run
+    assert len(outcome.outputs["matched"]) == 1
