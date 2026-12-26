@@ -11,6 +11,7 @@ from pydantic import JsonValue
 
 from elspeth.contracts.errors import FrameworkBugError
 from elspeth.contracts.freeze import freeze_fields
+from elspeth.contracts.open_mappings import JsonSchemaNode
 from elspeth.web.composer._response_json import FrozenResponseJSON, encode_response_json, parse_frozen_response_json, parse_response_json
 
 _JSON_SCHEMA_PROSE_KEYS: Final[frozenset[str]] = frozenset(
@@ -257,7 +258,7 @@ class JSONSchemaSnapshot:
     def __post_init__(self) -> None:
         freeze_fields(self, "keywords")
 
-    def to_wire(self) -> dict[str, JsonValue]:
+    def to_wire(self) -> JsonSchemaNode:
         """Encode admitted leaves; cached values must pass readmission first."""
         return {key: encode_response_json(value) for key, value in self.keywords.items()}
 

@@ -310,3 +310,71 @@ def test_audit_info_admission_refuses_each_missing_field(field: str) -> None:
     del raw[field]
     with pytest.raises(FrameworkBugError, match="Malformed audit information response"):
         contract.admit(raw)
+
+
+@pytest.mark.parametrize(
+    "tool_name",
+    [
+        "list_sources",
+        "list_transforms",
+        "get_plugin_schema",
+        "read_attachment",
+        "get_blob_metadata",
+        "get_blob_content",
+        "list_blobs",
+        "list_composer_blobs",
+    ],
+)
+def test_named_discovery_wire(tool_name: str) -> None:
+    import hashlib
+    from typing import get_args
+
+    from elspeth.contracts.plugin_assistance import ComposerHintWire
+    from elspeth.web.composer._attachment_response import CompleteAttachmentDataModel
+    from elspeth.web.composer.inventory_response_contracts import (
+        InventoryPluginWire,
+        PluginIndexEntryWire,
+        PluginIndexWire,
+        PluginInventoryWire,
+    )
+    from elspeth.web.composer.redaction import BlobReadSuggestion
+    from elspeth.web.composer.tools import blobs
+    from elspeth.web.composer.tools._generation_schema_response import PluginSchemaWire
+    from tests.unit.web.composer.test_blob_response_contracts import _CONTENT, _INLINE, _INVENTORY, _METADATA
+    from tests.unit.web.composer.test_generation_schema_response import schema
+    from tests.unit.web.composer.test_inventory_inspection_response_contracts import _GOLDEN_INVENTORY
+    from tests.unit.web.composer.test_pipeline_proposal import _container_ids
+    from tests.unit.web.composer.test_transform_inventory_index import _GOLDEN_INDEX
+
+    content = _CONTENT["content"].encode("utf-8")
+    attachment = CompleteAttachmentDataModel.model_validate(
+        {**_CONTENT, "size_bytes": len(content), "content_hash": hashlib.sha256(content).hexdigest()}
+    )
+    (suggestion,) = get_args(BlobReadSuggestion.__value__)
+    page = {**_CONTENT, "truncated": True, "total_chars": 7, "next_offset_chars": 6, "read_attachment_suggestion": suggestion}
+    raw, record, row_key, row_record = {
+        "list_sources": (json.loads(_GOLDEN_INVENTORY), PluginInventoryWire, "available", InventoryPluginWire),
+        "list_transforms": (json.loads(_GOLDEN_INDEX), PluginIndexWire, "available", PluginIndexEntryWire),
+        "get_plugin_schema": (schema(), PluginSchemaWire, "composer_hints", ComposerHintWire),
+        "read_attachment": (attachment, None, None, None),
+        "get_blob_metadata": (_METADATA, blobs.BlobMetadataPayload, None, None),
+        "get_blob_content": (page, blobs.BlobContentPayload, None, None),
+        "list_blobs": ([_INVENTORY], None, None, blobs.BlobInventoryPayload),
+        "list_composer_blobs": ({"blobs": [_INLINE]}, blobs.ComposerBlobsPayload, "blobs", blobs.BlobInlineDescriptor),
+    }[tool_name]
+    contract = _declaration(tool_name).response_contract
+    assert contract is not None
+    admitted = contract.admit(raw)
+    wire = admitted.to_wire()
+    expected = raw.model_dump(mode="json") if isinstance(raw, BaseModel) else raw
+    assert json.dumps(wire) == json.dumps(expected)
+    assert json.dumps(wire) == json.dumps(admitted.readmit(contract).to_wire())
+    assert _container_ids(wire).isdisjoint(_container_ids(admitted.to_wire()))
+    if tool_name == "read_attachment":
+        assert list(wire) == list(attachment.model_dump(mode="json"))
+    elif record is not None:
+        assert list(wire) == list(record.__annotations__)
+    if row_record is not None:
+        rows = wire if row_key is None else wire[row_key]
+        assert isinstance(rows, list)
+        assert list(rows[0]) == list(row_record.__annotations__)

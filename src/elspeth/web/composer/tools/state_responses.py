@@ -6,7 +6,7 @@ import math
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from types import MappingProxyType
-from typing import Literal, NotRequired, TypedDict
+from typing import Literal, NotRequired, TypedDict, cast
 
 from pydantic import JsonValue, TypeAdapter
 
@@ -18,10 +18,14 @@ from elspeth.web.composer.state import CompositionState, EdgeSpec, EdgeType, Nod
 from elspeth.web.composer.state import _serialize_composition_edge as _serialize_edge
 from elspeth.web.composer.tools._common import (
     _FULL_STATE_COMPONENT_ALIASES,
+    _DiagnosticOutputStatePayload,
+    _DiagnosticSourceStatePayload,
+    _FullPipelineStatePayload,
     _serialize_node,
     _serialize_output,
     _serialize_source,
     _SetPipelineArgumentsPayload,
+    _SetPipelineNodePayload,
     _SetPipelineSourcePayload,
 )
 
@@ -139,6 +143,29 @@ class StateChangesPayload(TypedDict):
     changes: list[StateChangePayload]
 
 
+class SourceStateWire(TypedDict):
+    sources: dict[str, _DiagnosticSourceStatePayload]
+
+
+class NodeStateWire(TypedDict):
+    node: _SetPipelineNodePayload
+
+
+class OutputStateWire(TypedDict):
+    output: _DiagnosticOutputStatePayload
+
+
+type PipelineStateWire = (
+    SourceStateWire
+    | NodeStateWire
+    | OutputStateWire
+    | _FullPipelineStatePayload
+    | _SetPipelineArgumentsPayload
+    | StateChangesPayload
+    | StateInspectionPagePayload
+)
+
+
 type PipelineStateResponse = (
     SourceStateResponse
     | NodeStateResponse
@@ -207,6 +234,11 @@ def _json(value: object) -> JsonValue:
     if isinstance(value, list | tuple):
         return [_json(item) for item in _array(value)]
     return {key: _json(item) for key, item in _mapping(value).items()}
+
+
+def _json_record[T](value: T) -> T:
+    """Detach a wire record while retaining its declared JSON shape."""
+    return cast(T, _json(value))
 
 
 def _options(value: object) -> dict[str, JsonValue]:
@@ -711,23 +743,26 @@ def state_changes_payload(value: StateChangesResponse) -> StateChangesPayload:
     }
 
 
-def _encode(value: PipelineStateResponse) -> JsonValue:
+def _encode(value: PipelineStateResponse) -> PipelineStateWire:
     if type(value) is StateInspectionPage:
-        return _json(state_inspection_page_payload(value))
+        return _json_record(state_inspection_page_payload(value))
     if type(value) is StateChangesResponse:
-        return _json(state_changes_payload(value))
+        return _json_record(state_changes_payload(value))
     if type(value) is SourceStateResponse:
-        return {"sources": {name: _json(_serialize_source(source)) for name, source in value.sources.items()}}
+        sources: SourceStateWire = {"sources": {name: _json_record(_serialize_source(source)) for name, source in value.sources.items()}}
+        return sources
     if type(value) is NodeStateResponse:
-        return {"node": _json(_serialize_node(value.node))}
+        node_wire: NodeStateWire = {"node": _json_record(_serialize_node(value.node))}
+        return node_wire
     if type(value) is OutputStateResponse:
-        return {"output": _json(_serialize_output(value.output))}
+        output_wire: OutputStateWire = {"output": _json_record(_serialize_output(value.output))}
+        return output_wire
     if type(value) is FullStateResponse:
-        return {
-            "sources": {name: _json(_serialize_source(source)) for name, source in value.sources.items()},
-            "nodes": [_json(_serialize_node(node)) for node in value.nodes],
-            "outputs": [_json(_serialize_output(output)) for output in value.outputs],
-            "edges": [_json(_serialize_edge(edge)) for edge in value.edges],
+        full: _FullPipelineStatePayload = {
+            "sources": {name: _json_record(_serialize_source(source)) for name, source in value.sources.items()},
+            "nodes": [_json_record(_serialize_node(node)) for node in value.nodes],
+            "outputs": [_json_record(_serialize_output(output)) for output in value.outputs],
+            "edges": [_json_record(_serialize_edge(edge)) for edge in value.edges],
             "metadata": {"name": value.metadata.name, "description": value.metadata.description},
             "inspection": {
                 "requested_component": value.inspection.requested_component,
@@ -735,6 +770,7 @@ def _encode(value: PipelineStateResponse) -> JsonValue:
                 "accepted_full_state_aliases": list(value.inspection.accepted_full_state_aliases),
             },
         }
+        return full
     if not isinstance(value, AuthoringStateResponse) or type(value) is not AuthoringStateResponse:
         raise FrameworkBugError(_ERROR)
     result: _SetPipelineArgumentsPayload = {
@@ -748,7 +784,7 @@ def _encode(value: PipelineStateResponse) -> JsonValue:
     else:
         assert value.sources is not None
         result["sources"] = {name: _authoring_source_wire(source) for name, source in value.sources.items()}
-    return _json(result)
+    return _json_record(result)
 
 
 @dataclass(frozen=True, slots=True)
@@ -757,7 +793,7 @@ class AdmittedPipelineStateResponse(AdmittedResponse):
     contract: PipelineStateResponseContract
     _value_type: type[PipelineStateResponse]
 
-    def to_wire(self) -> JsonValue:
+    def to_wire(self) -> PipelineStateWire:
         return _encode(self.value)
 
     def readmit(self, contract: ResponseContract) -> AdmittedPipelineStateResponse:

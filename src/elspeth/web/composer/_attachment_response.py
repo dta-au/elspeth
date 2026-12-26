@@ -5,9 +5,9 @@ from __future__ import annotations
 import hashlib
 from dataclasses import dataclass
 from types import MappingProxyType
-from typing import cast
+from typing import TypedDict
 
-from pydantic import JsonValue, ValidationError, model_validator
+from pydantic import ValidationError, model_validator
 
 from elspeth.contracts.enums import CreationModality
 from elspeth.contracts.errors import FrameworkBugError
@@ -16,6 +16,30 @@ from elspeth.web.composer.redaction import ReadAttachmentDataModel
 from elspeth.web.composer.response_contracts import AdmittedResponse, ResponseContract
 
 _ATTACHMENT_GUARD_UNIT_CHARACTERS = 8_000
+
+
+class AttachmentContentPayload(TypedDict):
+    """Closed content and origin fields shared by both text readers.
+
+    Read ``created_by`` and ``creation_modality`` together. The composer, the
+    upload route and pipeline output all write ``verbatim``; only
+    ``created_by`` separates them. Both are stored columns and say what the
+    row records, so no derived statement about authorship stands beside them.
+    """
+
+    blob_id: str
+    filename: str
+    mime_type: str
+    content: str
+    truncated: bool
+    size_bytes: int
+    created_by: str
+    creation_modality: str
+    content_hash: str
+    total_chars: int
+    start_char: int
+    end_char: int
+    next_offset_chars: int | None
 
 
 class CompleteAttachmentDataModel(ReadAttachmentDataModel):
@@ -42,8 +66,23 @@ class AdmittedAttachmentResponse(AdmittedResponse):
     attachment: CompleteAttachmentDataModel
     contract: ReadAttachmentResponseContract
 
-    def to_wire(self) -> JsonValue:
-        return cast(JsonValue, self.attachment.model_dump(mode="json"))
+    def to_wire(self) -> AttachmentContentPayload:
+        value = self.attachment
+        return {
+            "blob_id": value.blob_id,
+            "filename": value.filename,
+            "mime_type": value.mime_type,
+            "content": value.content,
+            "truncated": value.truncated,
+            "size_bytes": value.size_bytes,
+            "content_hash": value.content_hash,
+            "total_chars": value.total_chars,
+            "start_char": value.start_char,
+            "end_char": value.end_char,
+            "next_offset_chars": value.next_offset_chars,
+            "created_by": value.created_by,
+            "creation_modality": value.creation_modality,
+        }
 
     def readmit(self, contract: ResponseContract) -> AdmittedAttachmentResponse:
         if contract is not self.contract:

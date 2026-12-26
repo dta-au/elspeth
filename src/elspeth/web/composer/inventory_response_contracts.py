@@ -10,17 +10,70 @@ from __future__ import annotations
 from collections.abc import Mapping
 from dataclasses import dataclass
 from types import MappingProxyType
-from typing import Final, cast
+from typing import TYPE_CHECKING, Final, Literal, TypedDict, cast
 
 from pydantic import JsonValue
 
 from elspeth.contracts.enums import AuditCharacteristic
 from elspeth.contracts.errors import FrameworkBugError
 from elspeth.contracts.plugin_capabilities import CapabilityDeclaration, ControlRole, PluginCapability, WebConfigAuthority
-from elspeth.web.catalog.schemas import AggregationOutputMode, ConfigFieldSummary, PluginSecretRequirement, PluginSummary
+from elspeth.web.catalog.schemas import AggregationOutputMode, ConfigFieldSummary, PluginKind, PluginSecretRequirement, PluginSummary
 from elspeth.web.composer._response_json import FrozenResponseJSON, encode_response_json, parse_frozen_response_json, parse_response_json
+from elspeth.web.composer.plugin_policy_disclosure import ProhibitedPluginDisclosure
 from elspeth.web.composer.response_contracts import SelectedResponseContract
 from elspeth.web.plugin_policy.models import PluginUnavailableReason
+
+if TYPE_CHECKING:
+    from elspeth.web.composer.tools._generation_schema_response import SchemaSecretRequirementWire
+
+
+class PolicyCapabilityWire(TypedDict):
+    capability: str
+    control_role: str | None
+    blocks_positive_detection: bool
+
+
+class PluginIndexEntryWire(TypedDict):
+    name: str
+    description: str
+    capability_tags: list[str]
+    web_config_authority: str
+    policy_capabilities: list[PolicyCapabilityWire]
+
+
+class InventoryConfigFieldWire(TypedDict):
+    name: str
+    type: str
+    required: bool
+    description: str | None
+    default: JsonValue
+
+
+class InventoryPluginWire(TypedDict):
+    name: str
+    description: str
+    plugin_type: PluginKind
+    config_fields: list[InventoryConfigFieldWire]
+    usage_when_to_use: str | None
+    usage_when_not_to_use: str | None
+    example_use: str | None
+    capability_tags: list[str]
+    aggregation_output_modes: list[AggregationOutputMode]
+    web_config_authority: str
+    policy_capabilities: list[PolicyCapabilityWire]
+    audit_characteristics: list[str]
+    secret_requirements: list[SchemaSecretRequirementWire]
+
+
+class PluginInventoryWire(TypedDict):
+    available: list[InventoryPluginWire]
+    prohibited: list[ProhibitedPluginDisclosure]
+
+
+class PluginIndexWire(TypedDict):
+    available: list[PluginIndexEntryWire]
+    prohibited: list[ProhibitedPluginDisclosure]
+    details_tool: Literal["get_plugin_schema"]
 
 
 def _bad() -> FrameworkBugError:
@@ -80,7 +133,7 @@ class InventorySecretRequirement:
 class InventoryPlugin:
     name: str
     description: str
-    plugin_type: str
+    plugin_type: PluginKind
     config_fields: tuple[InventoryConfigField, ...]
     usage_when_to_use: str | None
     usage_when_not_to_use: str | None
@@ -237,9 +290,11 @@ def _plugin(value: object) -> InventoryPlugin:
             "secret_requirements": value.secret_requirements,
         }
     row = _record(value, _PLUGIN_FIELDS)
-    plugin_type = _text(row["plugin_type"])
-    if plugin_type not in ("source", "transform", "sink"):
-        raise _bad()
+    match _text(row["plugin_type"]):
+        case "source" | "transform" | "sink" as plugin_type:
+            pass
+        case _:
+            raise _bad()
     modes = _texts(row["aggregation_output_modes"])
     if modes not in ((), ("transform",), ("transform", "passthrough")) or (plugin_type != "transform" and modes):
         raise _bad()
@@ -300,7 +355,7 @@ def parse_plugin_inventory(value: object) -> PluginInventoryResponse:
         raise _bad() from None
 
 
-def _plugin_wire(value: InventoryPlugin) -> dict[str, JsonValue]:
+def _plugin_wire(value: InventoryPlugin) -> InventoryPluginWire:
     return {
         "name": value.name,
         "description": value.description,
@@ -334,7 +389,7 @@ def _plugin_wire(value: InventoryPlugin) -> dict[str, JsonValue]:
     }
 
 
-def encode_plugin_inventory(value: PluginInventoryResponse) -> JsonValue:
+def encode_plugin_inventory(value: PluginInventoryResponse) -> PluginInventoryWire:
     return {
         "available": [_plugin_wire(item) for item in value.available],
         "prohibited": [{"name": item.name, "reason": item.reason, "explanation": item.explanation} for item in value.prohibited],
@@ -395,7 +450,7 @@ def parse_plugin_index(value: object) -> PluginIndexResponse:
         raise _bad() from None
 
 
-def encode_plugin_index(value: PluginIndexResponse) -> JsonValue:
+def encode_plugin_index(value: PluginIndexResponse) -> PluginIndexWire:
     return {
         "available": [
             {
