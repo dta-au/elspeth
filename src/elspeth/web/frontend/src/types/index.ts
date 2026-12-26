@@ -940,24 +940,17 @@ export interface RunEventFailed {
   node_id: string | null;
 }
 
-/** Live progress state derived from RunEvents.
- *
- * Mirrors the explicit source/token counters from ``RunEventProgress`` plus
- * the recent-error ring buffer. Completed events additionally attach the
- * closed Landscape accounting projection.
+/** The six counters arrive together. Before a measurement, and after a
+ * terminal transition without final accounting, none is known.
  */
-export interface RunProgress {
-  source_rows_processed: number;
-  tokens_succeeded: number;
-  tokens_failed: number;
-  tokens_quarantined: number;
-  tokens_routed_success: number;
-  tokens_routed_failure: number;
+export type RunCounters = RunEventProgress | Record<keyof RunEventProgress, null>;
+
+export type RunProgress = RunCounters & {
   cancel_requested?: boolean;
   accounting: RunAccounting | null;
   recent_errors: RunEventError[];
   status: RunStatus;
-}
+};
 
 export interface RunDiagnosticNodeState {
   state_id: string;

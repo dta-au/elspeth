@@ -100,7 +100,7 @@ export const RUN_ACCOUNTING_LABELS = {
   tokensStructural: "Tokens structural",
   tokensPending: "Tokens pending",
   tokensAbandoned: "Tokens abandoned",
-  rowsDiscarded: "Rows discarded",
+  tokensDiscarded: "Tokens discarded",
   collectorGroupsFailed: "Collector groups failed",
   auditClosure: "Audit closure",
   missingTerminal: "Missing terminal",
