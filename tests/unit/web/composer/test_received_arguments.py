@@ -17,7 +17,7 @@ from elspeth.web.composer import received_arguments
 from elspeth.web.composer.pipeline_proposal import owned_composition_state_authority
 from elspeth.web.composer.received_arguments import ReceivedToolArguments, ReviewedPipelineArguments
 from elspeth.web.composer.tools import _dispatch
-from elspeth.web.interpretation_state import INTERPRETATION_REQUIREMENTS_KEY
+from elspeth.web.interpretation_state import INTERPRETATION_REQUIREMENTS_KEY, RAW_HTML_CLEANUP_USER_TERM
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
 from tests.helpers.call_arguments import stand_in_reviewed
 from tests.helpers.tool_calls import execute_tool
@@ -29,7 +29,7 @@ _SRC = Path(__file__).resolve().parents[4] / "src" / "elspeth"
 _REVIEW_ROW = {
     "id": "row-1",
     "kind": "pipeline_decision",
-    "user_term": "trusted_term",
+    "user_term": RAW_HTML_CLEANUP_USER_TERM,
     "status": "pending",
     "draft": "Review this decision.",
 }
@@ -134,6 +134,7 @@ def test_the_type_alone_decides_how_review_rows_are_read() -> None:
     received = _execute("set_pipeline", _draft(), _empty_state(), catalog=_catalog())
     reviewed = _execute("set_pipeline", _draft(), _empty_state(), catalog=_catalog(), interpretation_requirements_are_internal=True)
     assert not received.success and reviewed.success, (received.validation.errors, reviewed.validation.errors)
+    assert ["includes resolver-owned field(s): id, status." in error.message for error in received.validation.errors] == [True]
 
 
 def test_the_checks_before_admission_get_exact_json(monkeypatch: pytest.MonkeyPatch) -> None:
