@@ -28,6 +28,7 @@ from elspeth.web.composer.advisor_abandonment import (
 from elspeth.web.composer.advisor_output import AdvisorAbandonmentResponse
 from elspeth.web.composer.advisor_transcript import AdvisorTranscriptHistory, AdvisorTranscriptOwner, AdvisorVisibleTranscript
 from elspeth.web.composer.discovery_response import AdmittedDiscoveryResult, serialize_admitted_discovery_result
+from elspeth.web.composer.pipeline_proposal import composition_content_hash
 from elspeth.web.composer.protocol import RetainedOperationContext
 from elspeth.web.composer.redaction import GetBlobContentDataModel
 from elspeth.web.composer.source_inspection import SourceKind, facts_from_dict
@@ -60,9 +61,8 @@ CHECKPOINT_SCOPE_TEMPLATES: Final = (
 
 
 def authored_state_hash(state: CompositionState) -> str:
-    payload = dict(state.to_dict())
-    del payload["version"]
-    return stable_hash(payload)
+    """The content of a draft without its version, in its declared order."""
+    return composition_content_hash(state)
 
 
 def _abandonment_decision_projection(

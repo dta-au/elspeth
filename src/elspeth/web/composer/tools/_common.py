@@ -1144,6 +1144,11 @@ class _StateDiffPayload(_StateDiffBody):
     total_changes: int
 
 
+def _differs[Component](old: Component, new: Component, serialize: Callable[[Component], object]) -> bool:
+    """Whether two components differ; an edit keeps the components that it does not touch."""
+    return old is not new and not same_value(serialize(old), serialize(new))
+
+
 def diff_states(
     baseline: CompositionState,
     current: CompositionState,
@@ -1185,7 +1190,7 @@ def diff_states(
     modified_sources = sorted(
         name
         for name in baseline_names & current_names
-        if not same_value(_serialize_composition_source(baseline.sources[name]), _serialize_composition_source(current.sources[name]))
+        if _differs(baseline.sources[name], current.sources[name], _serialize_composition_source)
     )
     if baseline_names != current_names or modified_sources:
         changes["sources_changed"] = True
@@ -1206,9 +1211,7 @@ def diff_states(
     for nid in current_nodes:
         if nid not in baseline_nodes:
             changes["nodes"]["added"].append(nid)
-        elif nid in reordered_nodes or not same_value(
-            _serialize_composition_node(baseline_nodes[nid]), _serialize_composition_node(current_nodes[nid])
-        ):
+        elif nid in reordered_nodes or _differs(baseline_nodes[nid], current_nodes[nid], _serialize_composition_node):
             changes["nodes"]["modified"].append(nid)
     for nid in baseline_nodes:
         if nid not in current_nodes:
@@ -1220,7 +1223,7 @@ def diff_states(
     for eid in current_edges:
         if eid not in baseline_edges:
             changes["edges"]["added"].append(eid)
-        elif not same_value(_serialize_edge(baseline_edges[eid]), _serialize_edge(current_edges[eid])):
+        elif _differs(baseline_edges[eid], current_edges[eid], _serialize_edge):
             changes["edges"]["modified"].append(eid)
     for eid in baseline_edges:
         if eid not in current_edges:
@@ -1232,7 +1235,7 @@ def diff_states(
     for name in current_outputs:
         if name not in baseline_outputs:
             changes["outputs"]["added"].append(name)
-        elif not same_value(_serialize_composition_output(baseline_outputs[name]), _serialize_composition_output(current_outputs[name])):
+        elif _differs(baseline_outputs[name], current_outputs[name], _serialize_composition_output):
             changes["outputs"]["modified"].append(name)
     for name in baseline_outputs:
         if name not in current_outputs:

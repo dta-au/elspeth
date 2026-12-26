@@ -107,7 +107,8 @@ class DiffResponse(_ResponseRecord):
     def _sources_presence(self) -> Self:
         if ("sources" in self.model_fields_set) != self.sources_changed or ("sources" in self.model_fields_set and self.sources is None):
             raise FrameworkBugError("Invalid source diff presence")
-        if "order_changed" in self.model_fields_set and not self.order_changed:
+        order = self.order_changed or ()
+        if ("order_changed" in self.model_fields_set and not order) or len(set(order)) != len(order) or self.total_changes < len(order):
             raise FrameworkBugError("Invalid order diff presence")
         return self
 

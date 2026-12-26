@@ -16,7 +16,7 @@ from elspeth.web.composer.redaction import SetPipelineArgumentsModel, redact_sou
 from elspeth.web.composer.response_contracts import AdmittedResponse, ResponseContract
 from elspeth.web.composer.state import CompositionState, EdgeSpec, EdgeType, NodeSpec, NodeType, OutputSpec, PipelineMetadata, SourceSpec
 from elspeth.web.composer.state import _serialize_composition_edge as _serialize_edge
-from elspeth.web.composer.state_comparison import is_reordered, reordered_branches
+from elspeth.web.composer.state_comparison import is_reordered, reordered_branches, same_value
 from elspeth.web.composer.tools._common import (
     _FULL_STATE_COMPONENT_ALIASES,
     _serialize_node,
@@ -529,7 +529,7 @@ def pipeline_state_changes(baseline: CompositionState, current: CompositionState
                 changes.append(StateFieldRemoval((*path, str(index))))
             for index in range(len(old), len(new)):
                 changes.append(StateFieldSet((*path, str(index)), new[index]))
-        elif type(old) is not type(new) or old != new:
+        elif not same_value(old, new):
             changes.append(StateFieldSet(path, new))
 
     compare(_changes_projection(baseline), _changes_projection(current), ())

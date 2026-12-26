@@ -9,6 +9,7 @@ from __future__ import annotations
 from collections.abc import Iterable
 from types import MappingProxyType
 
+from elspeth.web.composer.authority_hashing import ORDERED_BRANCH_NODE_TYPES
 from elspeth.web.composer.state import CompositionState
 
 
@@ -22,20 +23,26 @@ def same_value(old: object, new: object) -> bool:
 
 
 def is_reordered(old: Iterable[str], new: Iterable[str]) -> bool:
-    """Whether ``new`` is more than ``old`` without the removed names and with the added ones at its end."""
+    """Whether the order of ``new`` cannot be told from its added and removed names.
+
+    Every report lists added names sorted. Added to the end of the kept ones in
+    that order, they give ``new``, or the report has to name the order.
+    """
     before, after = dict.fromkeys(old), dict.fromkeys(new)
     kept = [name for name in before if name in after]
-    return list(after) != kept + [name for name in after if name not in before]
+    return list(after) != kept + sorted(after.keys() - before.keys())
 
 
 def reordered_branches(old: CompositionState, new: CompositionState) -> dict[str, tuple[str, ...]]:
-    """The branches in their declared order, by node, where that order changed."""
+    """The branches in their declared order, by merge, where that order changed."""
     before = {node.id: node.branches for node in old.nodes}
+    after = {node.id: node for node in new.nodes}
     return {
-        node.id: tuple(node.branches)
-        for node in new.nodes
-        if node.id in before
+        node_id: tuple(node.branches)
+        for node_id, node in after.items()
+        if node.node_type in ORDERED_BRANCH_NODE_TYPES
+        and node_id in before
         and type(node.branches) is MappingProxyType
-        and type(branches := before[node.id]) is MappingProxyType
+        and type(branches := before[node_id]) is MappingProxyType
         and is_reordered(branches, node.branches)
     }

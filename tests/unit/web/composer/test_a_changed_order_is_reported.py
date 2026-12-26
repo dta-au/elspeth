@@ -19,7 +19,7 @@ from elspeth.web.composer.pipeline_proposal import composition_content_hash
 from elspeth.web.composer.state import CompositionState, ValidationSummary
 from elspeth.web.composer.tools._common import diff_states
 from elspeth.web.composer.tools.state_responses import pipeline_state_changes
-from elspeth.web.composer.turn_effects import _changed_fields
+from elspeth.web.composer.turn_effects import _changed_fields, authored_state_hash
 from tests.unit.web.composer.test_tools import _mock_catalog, execute_tool
 
 _NAMES = ("b", "a", "c")
@@ -73,24 +73,50 @@ def _draft(
 
 _PARTS = st.fixed_dictionaries(
     {
-        "sources": st.permutations(_NAMES) | st.sampled_from([("b", "a"), ("a", "c")]),
-        "coalesce": st.permutations(_NAMES) | st.just(("a", "b")),
+        "sources": st.permutations(_NAMES) | st.sampled_from([("b", "a"), ("a", "c"), ("b", "e", "a", "d"), ("b", "a", "d", "e")]),
+        "coalesce": st.permutations(_NAMES) | st.sampled_from([("a", "b"), ("b", "a", "c", "e", "d")]),
         "row_union": st.permutations(_NAMES),
         "nodes": st.permutations(("step", "merge", "union")),
         "outputs": st.permutations(("out", "rest")),
-        "value": st.sampled_from([0, 1, False, True, "1", [1], [True], {"deep": 0}, {"deep": False}, None]),
+        "value": st.sampled_from([0, 1, 1.0, -0.0, False, True, "1", [1], [True], {"deep": 0}, {"deep": False}, None]),
     }
 )
 
 
 @given(old=_PARTS, new=_PARTS)
 def test_a_change_is_reported_exactly_when_the_content_hash_differs(old: dict[str, Any], new: dict[str, Any]) -> None:
-    before, after = _draft(**old), _draft(**new)
+    # One part at a time as well, so that no other edit hides a missed one.
+    for changed in ({part: new[part]} for part in new):
+        _compare(_draft(**old), _draft(**{**old, **changed}))
+    _compare(_draft(**old), _draft(**new))
+
+
+def _compare(before: CompositionState, after: CompositionState) -> None:
     differs = composition_content_hash(before) != composition_content_hash(after)
     diff = diff_states(before, after, baseline_validation=_NO_FINDINGS, current_validation=_NO_FINDINGS)
+    changes = pipeline_state_changes(before, after)["changes"]
     assert (diff["total_changes"] > 0) == differs
-    assert bool(pipeline_state_changes(before, after)["changes"]) == differs
+    assert bool(changes) == differs
     assert bool(_changed_fields(before, after)) == differs
+    assert (authored_state_hash(before) != authored_state_hash(after)) == differs
+    assert _names_after(list(before.sources), changes, ("sources",), "sources_order") == list(after.sources)
+    for node_id in ("merge", "union"):
+        branches = {node.id: list(node.branches or ()) for node in (*before.nodes, *after.nodes)}
+        kept = next(list(node.branches or ()) for node in before.nodes if node.id == node_id)
+        assert _names_after(kept, changes, ("nodes", node_id, "branches"), "branches_order") == branches[node_id]
+
+
+def _names_after(names: list[str], changes: list[Any], parent: tuple[str, ...], order: str) -> list[str]:
+    """The names a reader has who applies the changes in the order they stand in."""
+    for change in changes:
+        path = tuple(change["path"])
+        if path == (*parent[:-1], order):
+            names = change["value"]
+        elif path[:-1] == parent and change["operation"] == "remove":
+            names = [name for name in names if name != path[-1]]
+        elif path[:-1] == parent and path[-1] not in names:
+            names = [*names, path[-1]]
+    return names
 
 
 def _reported(before: CompositionState, after: CompositionState) -> tuple[dict[str, Any], list[Any], tuple[str, ...]]:
@@ -134,6 +160,31 @@ def test_the_place_of_a_source_added_before_others_is_reported_once() -> None:
     assert (diff["sources"]["added"], diff["total_changes"], "order_changed" in diff) == (["d"], 1, False)
     assert {"operation": "set", "path": ["sources_order"], "value": ["d", "b", "a", "c"]} in changes
     assert "sources_order" in fields
+
+
+@pytest.mark.parametrize("part", ["sources", "coalesce", "row_union"])
+@pytest.mark.parametrize(("names", "named"), [((*_NAMES, "e", "d"), True), ((*_NAMES, "d", "e"), False)])
+def test_two_names_added_at_the_end_are_told_apart_by_their_order(part: str, names: tuple[str, ...], named: bool) -> None:
+    before, after = _draft(), _draft(**{part: names})
+    _compare(before, after)
+    assert ("_order" in json.dumps(pipeline_state_changes(before, after))) == named
+
+
+def test_the_branches_of_a_node_that_is_no_merge_have_no_order() -> None:
+    def draft(branches: Sequence[str]) -> CompositionState:
+        state = _draft().to_dict()
+        state["nodes"][0]["branches"] = {name: name for name in branches}
+        return CompositionState.from_dict(state)
+
+    _compare(draft(("a", "b")), draft(("b", "a")))
+
+
+def test_a_draft_with_one_name_twice_does_not_differ_from_itself() -> None:
+    state = _draft().to_dict()
+    state["nodes"].append({**state["nodes"][1], "branches": {"c": "c_out", "a": "a_out"}})
+    draft = CompositionState.from_dict(state)
+    diff = diff_states(draft, draft, baseline_validation=_NO_FINDINGS, current_validation=_NO_FINDINGS)
+    assert (diff["total_changes"], _changed_fields(draft, draft)) == (0, ())
 
 
 def test_a_step_added_between_others_does_not_reorder_them() -> None:
