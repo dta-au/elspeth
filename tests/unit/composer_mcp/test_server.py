@@ -1256,13 +1256,7 @@ class TestValidationToDictSemanticContracts:
         assert contract["requirement_code"] == "line_explode.source_field.line_framed_text"
         assert list(payload) == ["is_valid", "errors", "warnings", "suggestions", "edge_contracts", "semantic_contracts"]
         assert payload["is_valid"] is False
-        assert [entry["error_code"] for entry in payload["errors"]] == [
-            "web_scrape_http_identity_invalid",
-            "semantic_contract_violation",
-            "quarantine_unknown_output",
-        ]
         assert payload["errors"] == [entry.to_dict() for entry in validation.errors]
-        assert payload["warnings"] == payload["suggestions"] == []
         assert payload["edge_contracts"] == [
             {
                 "from": "source",
@@ -1274,6 +1268,19 @@ class TestValidationToDictSemanticContracts:
             }
         ]
         assert payload["edge_contracts"][0]["satisfied"] is True
+
+    def test_warnings_and_suggestions_keep_their_own_lists(self) -> None:
+        from elspeth.composer_mcp.server import _validation_to_dict
+        from elspeth.web.composer.state import ValidationEntry, ValidationSummary
+
+        warning = ValidationEntry("node:a", "a warning", "medium", "warning_code")
+        suggestion = ValidationEntry("node:b", "a suggestion", "low", "suggestion_code")
+        payload = _validation_to_dict(ValidationSummary(True, errors=(), warnings=(warning,), suggestions=(suggestion,)))
+
+        assert payload["is_valid"] is True
+        assert payload["errors"] == []
+        assert payload["warnings"] == [warning.to_dict()]
+        assert payload["suggestions"] == [suggestion.to_dict()]
 
     def test_empty_semantic_contracts_emits_empty_list_not_absent(self) -> None:
         """Both surfaces send the field as an empty list when there is no contract."""

@@ -209,7 +209,15 @@ def test_end_producer_retains_publication_review() -> None:
             '{"name":"b","type":"int","required":false,"nullable":true}],'
             '"guaranteed_fields":["a"],"required_fields":["a"],"audit_fields":["b"]}',
         ),
+        (
+            {"mode": "flexible", "fields": [{"name": "a", "type": "float", "required": True, "nullable": True}]},
+            '{"mode":"flexible","fields":[{"name":"a","type":"float","required":true,"nullable":true}]}',
+        ),
         ({"mode": "observed", "guaranteed_fields": []}, '{"mode":"observed","fields":null,"guaranteed_fields":[]}'),
+        (
+            {"mode": "observed", "required_fields": ["a"], "audit_fields": ["b"]},
+            '{"mode":"observed","fields":null,"required_fields":["a"],"audit_fields":["b"]}',
+        ),
     ],
 )
 def test_schema_text_for_the_advisor_does_not_follow_the_audit_form(monkeypatch, raw, text) -> None:
@@ -218,3 +226,8 @@ def test_schema_text_for_the_advisor_does_not_follow_the_audit_form(monkeypatch,
         audit_form = owner.to_dict
         monkeypatch.setattr(owner, "to_dict", lambda self, audit_form=audit_form: {**audit_form(self), "added_for_audit": 1})
     assert _render_schema_for_advisor(raw) == text
+
+
+@pytest.mark.parametrize("raw", [{"mode": "fixed"}, "mode: observed"], ids=["malformed", "not-a-mapping"])
+def test_schema_the_parser_refuses_gives_the_advisor_a_fixed_marker(raw) -> None:
+    assert _render_schema_for_advisor(raw) == "<invalid schema>"
