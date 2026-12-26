@@ -220,6 +220,32 @@ describe("AcknowledgementStack — accessibility", () => {
 });
 
 describe("AcknowledgementStack — foot-of-stack opt-out", () => {
+  it("keeps a decision answerable after reviews stop and closes the opt-out dialog", async () => {
+    const user = userEvent.setup();
+    const card = makeEvent("shield", {
+      kind: "pipeline_decision",
+      user_term: "prompt_injection_shield_recommendation",
+      llm_draft: "Run without a prompt shield.",
+      decision: { shown_by_value: true, llm_gave_text: true, facts: [{ name: "llm_step", value: "Rate rows", label: null }] },
+    });
+    seedPending([card]);
+    vi.mocked(api.resolveInterpretation).mockResolvedValueOnce({
+      event: { ...card, choice: "accepted_as_drafted", accepted_value: card.llm_draft },
+      new_state: makeCompositionState([]),
+    });
+    render(<AcknowledgementStack sessionId={SID} />);
+    const stop = /stop reviewing interpretations this session/i;
+    await user.click(screen.getByRole("button", { name: stop }));
+    expect(screen.getByRole("alertdialog")).toBeInTheDocument();
+    act(() => { useInterpretationEventsStore.setState({ optedOutBySession: { [SID]: true } }); });
+    expect(screen.queryByRole("alertdialog")).toBeNull();
+    expect(screen.queryByRole("button", { name: stop })).toBeNull();
+
+    await user.click(screen.getByRole("button", { name: "Acknowledge the pipeline decision" }));
+    await waitFor(() => expect(screen.queryByTestId("acknowledgement-card")).toBeNull());
+    expect(useInterpretationEventsStore.getState().resolvedBySession[SID][0].id).toBe(card.id);
+  });
+
   it("renders exactly one opt-out link", () => {
     seedPending([makeEvent("e1"), makeEvent("e2")]);
     render(<AcknowledgementStack sessionId={SID} />);

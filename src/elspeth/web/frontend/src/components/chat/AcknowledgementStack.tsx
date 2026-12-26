@@ -111,6 +111,7 @@ export function AcknowledgementStack({
 }: AcknowledgementStackProps): JSX.Element | null {
   const compositionState = useSessionStore((s) => s.compositionState);
   const optOut = useInterpretationEventsStore((s) => s.optOut);
+  const optedOut = useInterpretationEventsStore((s) => s.optedOutBySession[sessionId] === true);
 
   const refreshPending = useInterpretationEventsStore((s) => s.refreshPending);
 
@@ -239,7 +240,8 @@ export function AcknowledgementStack({
         ))}
       </ul>
 
-      <div className="ack-stack-opt-out">
+      {!optedOut && (
+        <div className="ack-stack-opt-out">
           {optOutError !== null && (
             <div role="alert" className="ack-stack-error">
               <strong className="ack-stack-error-heading">
@@ -256,9 +258,10 @@ export function AcknowledgementStack({
           >
             Stop reviewing interpretations this session
           </Button>
-      </div>
+        </div>
+      )}
 
-      {showOptOutConfirm && (
+      {!optedOut && showOptOutConfirm && (
         <ConfirmDialog
           title="Stop reviewing interpretations"
           message={

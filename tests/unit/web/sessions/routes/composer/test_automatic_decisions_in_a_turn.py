@@ -13,18 +13,23 @@ and the advisor's verdict are scripted.
 from __future__ import annotations
 
 import ast
+import asyncio
 import json
 from collections.abc import Awaitable, Callable
 from dataclasses import replace
+from itertools import pairwise
 from pathlib import Path
-from typing import Any
+from types import MappingProxyType
+from typing import Any, Literal
+from unittest.mock import patch
 from uuid import UUID, uuid4
 
 import pytest
 from httpx import ASGITransport, AsyncClient
-from tests.helpers.composer_operations import message_body
+from tests.helpers.composer_operations import current_head_state_id, message_body, recompose_body, running_operation_async
 from tests.helpers.session_fences import acquire_compose_context
 from tests.unit.web.composer._helpers import _clean_advisor_checkpoint, _make_llm_response
+from tests.unit.web.composer.test_row_union_authority_hashing import _node as _row_union
 from tests.unit.web.sessions.routes.composer.test_decision_cards_follow_the_draft import (
     DECIDED_GATE,
     ROW,
@@ -35,6 +40,7 @@ from tests.unit.web.sessions.routes.composer.test_decision_cards_follow_the_draf
 )
 from tests.unit.web.sessions.routes.composer.test_explicit_approve_accept_review_cards import (
     NODE,
+    OTHER_MODEL,
     _accept,
     _Harness,
     _harness,
@@ -49,6 +55,7 @@ from elspeth.web.composer import interpretation_surfacing
 from elspeth.web.composer.advisor_audit import AdvisorCheckpointPassRecord, persist_advisor_checkpoint_pass
 from elspeth.web.composer.advisor_checkpoint import AdvisorCheckpointVerdict
 from elspeth.web.composer.state import CompositionState
+from elspeth.web.coordination.contracts import FenceLossReason, SessionOperationFenceLost
 from elspeth.web.coordination.repository import SessionOperationConflictError
 from elspeth.web.interpretation_state import (
     GATE_CONDITION_AUTHORED_USER_TERM,
@@ -60,7 +67,12 @@ from elspeth.web.interpretation_state import (
 )
 from elspeth.web.sessions import prompt_file_review
 from elspeth.web.sessions.converters import state_from_record
-from elspeth.web.sessions.protocol import CompositionStateData, StaleComposeStateError
+from elspeth.web.sessions.protocol import (
+    CompositionStateData,
+    CompositionStateRecord,
+    PendingInterpretationCreationResult,
+    StaleComposeStateError,
+)
 
 Call = tuple[str, dict[str, Any]]
 # What a session that asks for no reviews settles without the user. A new kind
@@ -441,6 +453,54 @@ async def test_change_made_together_with_the_request_is_not_lost(tmp_path: Path,
     assert DRAFT in node.options["prompt_template"]
 
 
+def _with_three_branches(state: CompositionState) -> CompositionState:
+    [step] = state.nodes
+    fork = replace(
+        step,
+        id="split_rows",
+        node_type="gate",
+        plugin=None,
+        options={},
+        on_success=None,
+        condition="True",
+        routes={"true": "fork", "false": "fork"},
+        fork_to=("a", "b", "c"),
+    )
+    arms = tuple(
+        replace(
+            step, id=f"pass_{name}", input=name, on_success=f"{name}_in", plugin="passthrough", options={"schema": {"mode": "observed"}}
+        )
+        for name in ("a", "b", "c")
+    )
+    return replace(state, nodes=(fork, *arms, _row_union("abc"), replace(step, input="union_out")))
+
+
+@pytest.mark.asyncio
+async def test_turn_saves_branch_order_alongside_a_review_of_another_step(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    harness = await _session(tmp_path, monkeypatch, seed=_with_three_branches)
+    await _stop_asking(harness)
+    reorder: Call = (
+        "upsert_node",
+        {
+            "id": "union",
+            "node_type": "row_union",
+            "input": "a_in",
+            "on_success": "union_out",
+            "branches": {"a": "a_in", "c": "c_in", "b": "b_in"},
+            "timeout_seconds": 30.0,
+        },
+    )
+
+    answer = await _message(harness, VAGUE, (reorder, ASK))
+
+    assert answer.status_code == 200, answer.text
+    assert (NODE, "vague_term", DRAFT) in await _decided(harness)
+    head = await harness.service.get_current_state(harness.session_id)
+    [node] = [step for step in state_from_record(head).nodes if step.id == "union"]
+    assert type(node.branches) is MappingProxyType
+    assert list(node.branches.items()) == [("a", "a_in"), ("c", "c_in"), ("b", "b_in")]
+
+
 @pytest.mark.asyncio
 async def test_last_answer_of_a_spent_turn_stands_on_the_decided_draft(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     harness = await _session(tmp_path, monkeypatch)
@@ -606,6 +666,118 @@ async def test_every_decision_names_the_draft_it_was_taken_on(
     assert len(set(named)) == len(named), "two decisions name the same draft"
     head = await harness.service.get_current_state(harness.session_id)
     assert head.id not in named
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("end", "retry"), [("stop", False), ("stop", True), ("lease", False)], ids=["stop", "stop_retry", "lease"])
+async def test_turn_ends_between_decisions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, end: Literal["stop", "lease"], retry: bool
+) -> None:
+    harness = await _session(tmp_path, monkeypatch)
+    service = harness.service
+    sid = harness.session_id
+    model: Call = ("patch_node_options", {"node_id": NODE, "patch": {"model": OTHER_MODEL}})
+    assert (await _message(harness, (VAGUE, model))).status_code == 200
+    cards = await _open_cards(harness)
+    assert sorted(card["kind"] for card in cards) == ["llm_model_choice", "llm_prompt_template", "vague_term"]
+    await _stop_asking(harness)
+    base = await service.get_current_state(sid)
+    earlier_users = [message.id for message in await service.get_messages(sid) if message.role == "user"]
+    calls = harness.provider.calls
+    create = service.create_pending_interpretation_event
+    committed = asyncio.Event()
+    refused: list[FenceLossReason] = []
+
+    async def _between_decisions(**kwargs: Any) -> PendingInterpretationCreationResult:
+        if not committed.is_set():
+            first = await create(**kwargs)
+            assert first.produced_state is not None
+            committed.set()
+            if end == "stop":
+                await asyncio.Event().wait()  # The worker cancels this task on the user's request.
+            return first
+        context: SessionOperationContext = kwargs["session_operation_context"]
+        await service._run_sync(service.session_operation_authority.release, context)
+        async with acquire_compose_context(service, sid) as other:
+            assert other.fence.operation_epoch > context.fence.operation_epoch
+        try:
+            return await create(**kwargs)
+        except SessionOperationFenceLost as exc:
+            refused.append(exc.reason)
+            raise
+
+    async with _client(harness) as client:
+        with patch.object(service, "create_pending_interpretation_event", _between_decisions):
+            async with running_operation_async(
+                client, harness.app, path=f"/api/sessions/{sid}/messages", body=message_body("Check these rows", state_id=base.id)
+            ) as operation:
+                await asyncio.wait_for(committed.wait(), timeout=30)
+                if end == "stop":
+                    stopped = await client.post(f"{operation.poll_path}/cancel")
+                    assert stopped.status_code in (200, 202), stopped.text
+                await operation.drive
+                terminal = await client.get(operation.poll_path)
+        assert terminal.status_code == 200, terminal.text
+        outcome = terminal.json()
+        assert outcome["status"] == "failed"
+        if end == "stop":
+            assert outcome["error"]["http_status"] == 499
+            assert outcome["error"]["error_type"] == "request_cancelled"
+            assert outcome["error"]["failure_code"] == "request_cancelled"
+        else:
+            assert outcome["error"]["http_status"] == 503
+            assert refused == [FenceLossReason.STALE_EPOCH]
+        assert harness.provider.calls == calls
+        users = [message for message in await service.get_messages(sid) if message.role == "user"]
+        assert [message.id for message in users[:-1]] == earlier_users
+        user = users[-1]
+        assert user.content == "Check these rows"
+        assert user.composition_state_id == base.id
+        head = await current_head_state_id(client, sid)
+        await _assert_decision_history(harness, base, cards, count=1)
+        assert head == str((await service.get_current_state(sid)).id)
+
+        if retry:
+            harness.provider.load(_make_llm_response(content=REPLY))
+            answer = await _settled_composer_response_async(
+                client, harness.app, path=f"/api/sessions/{sid}/recompose", body=recompose_body(user.id, state_id=head)
+            )
+            assert answer.status_code == 200, answer.text
+            assert [m.id for m in await service.get_messages(sid) if m.role == "user"] == [*earlier_users, user.id]
+        else:
+            assert (await _message(harness)).status_code == 200
+    await _assert_decision_history(harness, base, cards, count=3)
+
+
+async def _assert_decision_history(harness: _Harness, base: CompositionStateRecord, cards: list[dict[str, Any]], *, count: int) -> None:
+    service, sid = harness.service, harness.session_id
+    drafts = [draft for draft in await service.get_state_versions(sid) if draft.version >= base.version]
+    assert len(drafts) == count + 1
+    assert drafts[0].id == base.id
+    assert drafts[-1].id == (await service.get_current_state(sid)).id
+    events = await service.list_interpretation_events(sid)
+    original_ids = {card["id"] for card in cards}
+    [marker] = [event for event in events if event.kind is None]
+    assert marker.choice is InterpretationChoice.OPTED_OUT
+    assert marker.composition_state_id is None
+    decisions = [event for event in events if event.id != marker.id and str(event.id) not in original_ids]
+    assert len(decisions) == count
+    remaining = {card["kind"]: card for card in cards}
+    for before, after in pairwise(drafts):
+        [event] = [decision for decision in decisions if decision.composition_state_id == before.id]
+        assert event.choice is InterpretationChoice.OPTED_OUT
+        if before.id == base.id:
+            assert event.kind is InterpretationKind.LLM_PROMPT_TEMPLATE
+        assert after.derived_from_state_id == before.id
+        assert event.kind is not None
+        card = remaining.pop(event.kind.value)
+        assert event.llm_draft == card["llm_draft"]
+        assert (event.affected_node_id, event.user_term, event.accepted_value) == (NODE, card["user_term"], card["llm_draft"])
+        assert sorted(site.kind.value for site in interpretation_sites(state_from_record(after))) == sorted(remaining)
+    assert sorted(card["id"] for card in await _open_cards(harness)) == sorted(card["id"] for card in remaining.values())
+    assert {str(event.id) for event in events if event.choice is InterpretationChoice.SUPERSEDED} == original_ids - {
+        card["id"] for card in remaining.values()
+    }
 
 
 @pytest.mark.asyncio

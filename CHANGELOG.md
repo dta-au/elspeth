@@ -860,6 +860,8 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
   and the message ends in HTTP 409 (`stale_compose_state`).
 - After "stop asking", the identity of web requests and an LLM step without a
   prompt shield still wait for your decision, as a prompt read from a file does.
+- After you stop reviews, you can still answer open cards. If Composer can't
+  load your open decisions, you can try again without starting another run.
 - The advisor's objection to a pipeline stays with every draft that a message, an
   accepted proposal or an answered review saves after it, also when a message ends
   early.

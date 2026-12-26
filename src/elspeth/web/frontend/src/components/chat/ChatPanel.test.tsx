@@ -2000,6 +2000,23 @@ describe("ChatPanel interpretation-review inline-message dispatch", () => {
     });
   });
 
+  it("offers a retry with no cards and clears the notice when decisions load", async () => {
+    const sid = sessionFixture.id;
+    const card = makeInterpretationEvent({ session_id: sid });
+    useSessionStore.setState({ activeSessionId: sid, sessions: [sessionFixture], messages: [] });
+    const fetchCards = vi.spyOn(apiClient, "listInterpretationEvents")
+      .mockRejectedValueOnce(new Error("Offline"))
+      .mockResolvedValueOnce([card]);
+    await expect(useInterpretationEventsStore.getState().refreshAll(sid)).rejects.toThrow("Offline");
+    render(<ChatPanel />);
+    const notice = "We couldn't load your open decisions.";
+    expect(screen.getByText(notice)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Retry loading decisions" }));
+    expect(await screen.findByTestId("acknowledgement-card")).toBeInTheDocument();
+    expect(fetchCards).toHaveBeenLastCalledWith(sid, "all");
+    expect(screen.queryByText(notice)).toBeNull();
+  });
+
   it("updates the persisted handoff notice when its pending review resolves", () => {
     const notice = "Interpretation review cards are ready for this pipeline. Review the pending assumptions to continue.";
     const event = makeInterpretationEvent({

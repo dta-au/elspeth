@@ -844,7 +844,7 @@ export const useExecutionStore = create<ExecutionState>((set, get) => ({
       // Validation is also the backend repair seam for review-event debt.
       // Refresh the independent projection so a repaired card is visible
       // without requiring a full session reload.
-      void useInterpretationEventsStore.getState().refreshAll(sessionId);
+      useInterpretationEventsStore.getState().refreshInBackground(sessionId);
       return true;
     } catch (err) {
       if (requestSeq !== validationRequestSeq) return false;
@@ -1042,7 +1042,7 @@ export const useExecutionStore = create<ExecutionState>((set, get) => ({
       });
       if (apiErr.error_type === "interpretation_placeholder_unresolved") {
         // The refusal names open cards this page may not hold yet.
-        void useInterpretationEventsStore.getState().refreshAll(sessionId);
+        useInterpretationEventsStore.getState().refreshInBackground(sessionId);
       }
       return null;
     }
