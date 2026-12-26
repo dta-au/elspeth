@@ -50,8 +50,8 @@ or an image.
   sorted order.** A shared review and a copy imported from it now keep the
   declared order. A copy that was imported before has them sorted by name.
   Import it again from a new link, or put its branches and sources in order.
-- **Check the order in a Composer MCP session file of an earlier release.** The
-  file has its sources, branches and routes sorted by name, and it is read in
+- **If a Composer MCP session file of an earlier release loads, check its
+  order.** It has its sources, branches and routes sorted by name and is read in
   the order it has. Put them in order after loading it. The same can hold for a
   long pipeline that the model read in parts and then submitted again.
 - **Start `elspeth` from the folder that holds your `.env`, or name the file
