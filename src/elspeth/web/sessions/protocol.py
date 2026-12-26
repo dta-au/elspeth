@@ -1978,6 +1978,16 @@ class InterpretationPlaceholderConsumedError(InterpretationResolveError):
     """The affected LLM node no longer carries the expected placeholder."""
 
 
+class InterpretationDecisionValuesMissingError(InterpretationResolveError):
+    """The step of an open decision does not state the values the user would accept."""
+
+    def __init__(self, *, component_id: str, missing: str) -> None:
+        super().__init__(
+            f"Step {component_id!r} has no {missing}, so there is nothing to accept yet. "
+            "Ask the composer to complete the step; the decision stays open until then."
+        )
+
+
 class InterpretationSourceDataContractDriftError(InterpretationResolveError):
     """The source demand changed after its data-contract card was shown."""
 

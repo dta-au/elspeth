@@ -353,7 +353,7 @@ def test_reconcile_node_review_hash_drift_raises_typed_integrity_error() -> None
     }
 
     with pytest.raises(InterpretationReviewIntegrityError) as caught:
-        reconcile_authoritative_reviews(_state_with_llm(options), _state_with_llm(dict(options)))
+        reconcile_authoritative_reviews(_state_with_llm(options), _state_with_llm(dict(options)), turn_start=None)
 
     _assert_integrity_error(
         caught.value,
@@ -368,7 +368,7 @@ def test_reconcile_resolved_decision_the_previous_node_no_longer_implements_rais
     gate = _gate(condition="   ", options={INTERPRETATION_REQUIREMENTS_KEY: [requirement]})
 
     with pytest.raises(InterpretationReviewIntegrityError) as caught:
-        reconcile_authoritative_reviews(_gate_state(gate), _gate_state(gate))
+        reconcile_authoritative_reviews(_gate_state(gate), _gate_state(gate), turn_start=None)
 
     _assert_integrity_error(
         caught.value,
@@ -387,7 +387,7 @@ def test_reconcile_proposed_node_that_no_longer_implements_a_decision_stays_a_pl
     proposed = _gate(condition="   ", options={INTERPRETATION_REQUIREMENTS_KEY: [dict(requirement)]})
 
     with pytest.raises(ValueError) as caught:
-        reconcile_authoritative_reviews(_gate_state(previous), _gate_state(proposed))
+        reconcile_authoritative_reviews(_gate_state(previous), _gate_state(proposed), turn_start=None)
 
     assert type(caught.value) is ValueError
     assert "'score_gate'" in str(caught.value)
@@ -397,7 +397,7 @@ def test_reconcile_vague_term_hash_drift_raises_typed_integrity_error() -> None:
     previous, proposed = _two_vague_term_fixtures(tone_hash=stable_hash("chilly"), audience_hash=stable_hash("new users"))
 
     with pytest.raises(InterpretationReviewIntegrityError) as caught:
-        reconcile_authoritative_reviews(previous, proposed)
+        reconcile_authoritative_reviews(previous, proposed, turn_start=None)
 
     _assert_integrity_error(
         caught.value,
@@ -415,7 +415,7 @@ def test_reconcile_vague_term_prompt_drift_raises_typed_integrity_error() -> Non
     )
 
     with pytest.raises(InterpretationReviewIntegrityError) as caught:
-        reconcile_authoritative_reviews(previous, proposed)
+        reconcile_authoritative_reviews(previous, proposed, turn_start=None)
 
     _assert_integrity_error(
         caught.value,
@@ -432,7 +432,9 @@ def test_reconcile_source_data_contract_evidence_drift_raises_typed_integrity_er
     previous = _contract_state(options, required=["colour"])
 
     with pytest.raises(InterpretationReviewIntegrityError) as caught:
-        reconcile_authoritative_reviews(previous, _contract_state(_resolved_contract_options(["colour"]), required=["colour"]))
+        reconcile_authoritative_reviews(
+            previous, _contract_state(_resolved_contract_options(["colour"]), required=["colour"]), turn_start=None
+        )
 
     _assert_integrity_error(
         caught.value,
@@ -467,7 +469,7 @@ def test_reconcile_invented_source_hash_drift_raises_typed_integrity_error() -> 
     state = _reconciliation_state(nodes=(_reconciliation_node(plugin="passthrough"),), source_options=source_options)
 
     with pytest.raises(InterpretationReviewIntegrityError) as caught:
-        reconcile_authoritative_reviews(state, state)
+        reconcile_authoritative_reviews(state, state, turn_start=None)
 
     _assert_integrity_error(
         caught.value,

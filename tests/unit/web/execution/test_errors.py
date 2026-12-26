@@ -105,9 +105,9 @@ class TestUnresolvedInterpretationPlaceholderError:
         assert "rate_node" in message
         assert "{{interpretation:important}}" in message
         assert "summarise_node" in message
-        # Operator-actionable: the message MUST tell the operator HOW
-        # to resolve the gate, not just WHAT failed.
-        assert "request_interpretation_review" in message
+        # The reader is the user: the message names what they do, not a tool.
+        assert "decide on the open cards" in message
+        assert "request_interpretation_review" not in message
 
     def test_rejects_empty_placeholders_tuple(self) -> None:
         """Offensive guard — an empty placeholders tuple is a caller bug."""

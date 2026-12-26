@@ -18,12 +18,15 @@ from elspeth.web.interpretation_state import (
     NO_LLM_TEXT_DRAFT,
     PROMPT_SHIELD_USER_TERM,
     WEB_SCRAPE_HTTP_IDENTITY_USER_TERM,
+    DecisionValuesMissingError,
+    InterpretationReviewIntegrityError,
     InterpretationReviewPending,
     interpretation_sites,
     materialize_state_for_execution,
     pipeline_decision_artifact_hash,
     pipeline_decision_facts,
     reconcile_authoritative_reviews,
+    validate_pipeline_decision_node_semantics,
 )
 from tests.unit.web.composer.test_tools import execute_tool
 
@@ -272,7 +275,7 @@ def _shield_rows(state: CompositionState) -> list[dict[str, Any]]:
 def test_shield_decision_left_out_on_the_same_path_keeps_the_row(accepted: bool) -> None:
     before = _decided(_unshielded(upstream="scraped"), "model", PROMPT_SHIELD_USER_TERM, accepted=accepted)
 
-    after = reconcile_authoritative_reviews(before, _without_rows(before, "model"))
+    after = reconcile_authoritative_reviews(before, _without_rows(before, "model"), turn_start=None)
 
     assert _shield_rows(after) == _shield_rows(before)
 
@@ -280,7 +283,7 @@ def test_shield_decision_left_out_on_the_same_path_keeps_the_row(accepted: bool)
 def test_shield_decision_left_out_on_another_path_is_owed_again() -> None:
     before = _decided(_unshielded(upstream="scraped"), "model", PROMPT_SHIELD_USER_TERM, accepted=True)
 
-    after = reconcile_authoritative_reviews(before, _unshielded(upstream="passed"))
+    after = reconcile_authoritative_reviews(before, _unshielded(upstream="passed"), turn_start=None)
 
     [row] = _shield_rows(after)
     assert (row["status"], row["draft"]) == ("pending", NO_LLM_TEXT_DRAFT)
@@ -358,9 +361,38 @@ def test_facts_of_a_shield_decision_are_the_llm_step_and_the_steps_before_it() -
     ]
 
 
-def test_facts_of_a_gate_without_a_condition_are_refused() -> None:
-    with pytest.raises(ValueError, match="states no condition"):
-        _facts(_state(replace(_gate(), condition=None)), "g", GATE_CONDITION_AUTHORED_USER_TERM)
+@pytest.mark.parametrize(
+    ("node", "user_term", "missing"),
+    [
+        pytest.param(replace(_gate(), condition=None), GATE_CONDITION_AUTHORED_USER_TERM, "condition", id="no_condition"),
+        pytest.param(replace(_gate(), condition=" "), GATE_CONDITION_AUTHORED_USER_TERM, "condition", id="blank_condition"),
+        pytest.param(replace(_gate(), routes=None), GATE_CONDITION_AUTHORED_USER_TERM, "routes for its rows", id="no_routes"),
+        pytest.param(replace(_gate(), routes={}), GATE_CONDITION_AUTHORED_USER_TERM, "routes for its rows", id="empty_routes"),
+        pytest.param(
+            _node("g", "web_scrape", {"http": {"scraping_reason": "Synthetic test page"}}),
+            WEB_SCRAPE_HTTP_IDENTITY_USER_TERM,
+            "contact address and reason for its web requests",
+            id="no_contact",
+        ),
+        pytest.param(
+            _node("g", "web_scrape", {"http": {**IDENTITY, "allowed_hosts": []}}),
+            WEB_SCRAPE_HTTP_IDENTITY_USER_TERM,
+            "allowed hosts for its web requests",
+            id="empty_hosts",
+        ),
+        pytest.param(
+            _node("g", "web_scrape", {"http": {**IDENTITY, "allowed_hosts": 7}}),
+            WEB_SCRAPE_HTTP_IDENTITY_USER_TERM,
+            "allowed hosts for its web requests",
+            id="unreadable_hosts",
+        ),
+    ],
+)
+def test_facts_that_the_step_does_not_state_are_named(node: NodeSpec, user_term: str, missing: str) -> None:
+    with pytest.raises(DecisionValuesMissingError) as refused:
+        _facts(_state(node), "g", user_term)
+
+    assert (refused.value.component_id, refused.value.missing) == ("g", missing)
 
 
 def _pair(*, decided: str) -> CompositionState:
@@ -408,7 +440,7 @@ def test_row_on_a_step_it_is_not_about_binds_no_gate() -> None:
     row = _rows(_decided(_state(_gate()), "g", GATE_CONDITION_AUTHORED_USER_TERM, accepted=False), "g")
     before = _state(replace(step, options={**step.options, INTERPRETATION_REQUIREMENTS_KEY: row}), gate)
 
-    after = reconcile_authoritative_reviews(before, _state(replace(gate, input="rows", condition=LOWER)))
+    after = reconcile_authoritative_reviews(before, _state(replace(gate, input="rows", condition=LOWER)), turn_start=None)
 
     assert _owed(after) == set()
 
@@ -419,7 +451,7 @@ def test_row_of_another_kind_does_not_answer_the_decision() -> None:
     other |= {"event_id": None, "accepted_value": None, "accepted_artifact_hash": None}
     changed = replace(_gate(), condition=LOWER, options={INTERPRETATION_REQUIREMENTS_KEY: [other]})
 
-    after = reconcile_authoritative_reviews(before, _state(changed))
+    after = reconcile_authoritative_reviews(before, _state(changed), turn_start=None)
 
     assert GATE_CONDITION_AUTHORED_USER_TERM in {row["user_term"] for row in _rows(after, "g") if row["kind"] == "pipeline_decision"}
 
@@ -457,3 +489,112 @@ def test_gate_added_in_a_later_turn_does_not_inherit_the_decision() -> None:
     after = reconcile_authoritative_reviews(_state(), _state(_gate()), turn_start=_state())
 
     assert _owed(after) == set()
+
+
+def test_new_gate_without_an_error_route_is_no_decision() -> None:
+    """A setting that is merely missing was not decided by anyone."""
+    after = _apply(_state(), ("upsert_node", {key: value for key, value in GATE.items() if key != "on_error"}))
+
+    assert _owed(after) == set()
+
+
+def test_accepted_row_that_does_not_fit_its_own_step_is_not_carried_on() -> None:
+    before = _decided(_state(_gate()), "g", GATE_CONDITION_AUTHORED_USER_TERM, accepted=True)
+    drifted = _state(replace(before.nodes[0], condition=LOWER))
+
+    with pytest.raises(InterpretationReviewIntegrityError, match="hash drifted"):
+        reconcile_authoritative_reviews(drifted, _state(_gate()), turn_start=None)
+
+
+def _scraping(node_id: str, http: Mapping[str, Any], *, input_name: str = "rows", output: str = "main") -> NodeSpec:
+    return _node(node_id, "web_scrape", _scrape_options(http), input_name=input_name, output=output)
+
+
+@pytest.mark.parametrize("accepted", [True, False], ids=["accepted", "open"])
+def test_new_web_request_step_owes_the_decision_when_a_decided_one_is_gone(accepted: bool) -> None:
+    before = _decided(_state(_scraping("scrape", IDENTITY)), "scrape", WEB_SCRAPE_HTTP_IDENTITY_USER_TERM, accepted=accepted)
+
+    after = reconcile_authoritative_reviews(before, _state(_scraping("fetch", OTHER_IDENTITY)), turn_start=None)
+
+    assert _owed(after) == {("fetch", WEB_SCRAPE_HTTP_IDENTITY_USER_TERM)}
+
+
+def test_step_that_does_not_state_its_values_owes_the_decision_when_a_decided_one_is_gone() -> None:
+    """Without a contact there is nothing to compare, so the step does not count as unchanged."""
+    silent = _scraping("other", {"scraping_reason": "Synthetic test page"}, input_name="kept")
+    decided = _scraping("scrape", IDENTITY, output="kept")
+    before = _decided(_state(decided, silent), "scrape", WEB_SCRAPE_HTTP_IDENTITY_USER_TERM, accepted=True)
+
+    after = reconcile_authoritative_reviews(before, _state(replace(silent, input="rows")), turn_start=None)
+
+    assert _owed(after) == {("other", WEB_SCRAPE_HTTP_IDENTITY_USER_TERM)}
+
+
+@pytest.mark.parametrize("accepted", [True, False], ids=["accepted", "open"])
+def test_web_request_step_removed_and_added_again_since_the_turn_began_owes_the_decision(accepted: bool) -> None:
+    start = _decided(_state(_scraping("scrape", IDENTITY)), "scrape", WEB_SCRAPE_HTTP_IDENTITY_USER_TERM, accepted=accepted)
+
+    after = reconcile_authoritative_reviews(_state(), _state(_scraping("scrape", OTHER_IDENTITY)), turn_start=start)
+
+    assert _owed(after) == {("scrape", WEB_SCRAPE_HTTP_IDENTITY_USER_TERM)}
+
+
+def _renamed_model(state: CompositionState) -> CompositionState:
+    return replace(state, nodes=tuple(replace(node, id="writer") if node.id == "model" else node for node in state.nodes))
+
+
+@pytest.mark.parametrize("accepted", [True, False], ids=["accepted", "open"])
+def test_new_llm_step_owes_the_shield_decision_when_a_decided_one_is_gone(accepted: bool) -> None:
+    before = _decided(_unshielded(upstream="scraped"), "model", PROMPT_SHIELD_USER_TERM, accepted=accepted)
+
+    after = reconcile_authoritative_reviews(before, _renamed_model(_unshielded(upstream="scraped")), turn_start=None)
+
+    assert ("writer", PROMPT_SHIELD_USER_TERM) in _owed(after)
+
+
+@pytest.mark.parametrize("accepted", [True, False], ids=["accepted", "open"])
+def test_llm_step_removed_and_added_again_since_the_turn_began_owes_the_shield_decision(accepted: bool) -> None:
+    start = _decided(_unshielded(upstream="scraped"), "model", PROMPT_SHIELD_USER_TERM, accepted=accepted)
+
+    after = reconcile_authoritative_reviews(_state(), _unshielded(upstream="passed"), turn_start=start)
+
+    assert ("model", PROMPT_SHIELD_USER_TERM) in _owed(after)
+
+
+SHIELD_OPTIONS = {
+    "endpoint": "https://example.cognitiveservices.azure.com",
+    "api_key": "synthetic-key",
+    "fields": ["content"],
+    "schema": {"mode": "observed"},
+}
+
+
+def _shielded(state: CompositionState) -> CompositionState:
+    """The same steps with an authorized shield between the scraped text and the LLM step."""
+    shield = _node("shield", "azure_prompt_shield", SHIELD_OPTIONS, input_name="scraped", output="checked")
+    model = next(node for node in state.nodes if node.id == "model")
+    return replace(state, nodes=(state.nodes[0], shield, replace(model, input="checked")))
+
+
+@pytest.mark.parametrize("accepted", [True, False], ids=["accepted", "open"])
+def test_shield_on_every_path_settles_the_shield_decision(accepted: bool) -> None:
+    before = _decided(_unshielded(upstream="scraped"), "model", PROMPT_SHIELD_USER_TERM, accepted=accepted)
+
+    after = reconcile_authoritative_reviews(before, _shielded(_unshielded(upstream="scraped")), turn_start=None)
+
+    assert _shield_rows(after) == []
+
+
+@pytest.mark.parametrize("node_id", ["scrape", "middle"])
+def test_shield_card_is_made_for_an_llm_step_only(node_id: str) -> None:
+    """An imported pipeline passes no tool, so the card itself asks for the kind of step."""
+    state = _unshielded(upstream="passed")
+    nodes = {node.id: node for node in state.nodes}
+
+    validate_pipeline_decision_node_semantics(
+        node=nodes["model"], all_nodes=state.nodes, user_term=PROMPT_SHIELD_USER_TERM, draft="No shield.", context="card"
+    )
+    with pytest.raises(ValueError, match="is no LLM step"):
+        validate_pipeline_decision_node_semantics(
+            node=nodes[node_id], all_nodes=state.nodes, user_term=PROMPT_SHIELD_USER_TERM, draft="No shield.", context="card"
+        )

@@ -20,6 +20,7 @@ import pytest
 from asgi_lifespan import LifespanManager
 from httpx import ASGITransport, AsyncClient
 
+from elspeth.contracts.blobs import BlobRecord
 from elspeth.contracts.composer_effect_receipts import UserRequest
 from elspeth.contracts.session_operation import SessionOperationKind
 from elspeth.web.app import create_app
@@ -97,8 +98,12 @@ async def validate_and_run(
     output_names: tuple[str, ...] = ("rows",),
     output_schema: Mapping[str, Any] | None = None,
     on_validation_failure: str = "discard",
+    upload: bool = False,
 ) -> SourceRunOutcome:
-    """Bind ``content`` to a source that feeds the connection ``rows``, and follow the pipeline to the end of its run."""
+    """Bind ``content`` to a source that feeds the connection ``rows``, and follow the pipeline to the end of its run.
+
+    With ``upload`` the file goes through the upload route, which must store it as ``mime_type``.
+    """
     app = create_app(settings=_settings(tmp_path))
     app.state.auth_provider.create_user("check-user", "check-pass-123", display_name="Check User")
     wire_test_pipeline_user_authority(app, identity_id="check-user", engine=app.state.session_engine)
@@ -112,10 +117,11 @@ async def validate_and_run(
         created = await client.post("/api/sessions", headers=headers, json={"title": "Source check against its run"})
         assert created.status_code == 201, created.text
         session_id = UUID(created.json()["id"])
+        blob_service = app.state.blob_service
 
-        async def upload(name: str, data: bytes, media_type: str, config: dict[str, Any]) -> SourceSpec:
+        async def store(name: str, data: bytes, media_type: str) -> BlobRecord:
             async with acquire_operation_context(app.state.session_service, session_id, SessionOperationKind.CREATE) as create_context:
-                blob = await app.state.blob_service.create_blob(
+                return await blob_service.create_blob(
                     session_id,
                     name,
                     data,
@@ -124,6 +130,8 @@ async def validate_and_run(
                     session_operation_context=create_context,
                     origin=UserRequest(),
                 )
+
+        def bound(blob: BlobRecord, config: dict[str, Any]) -> SourceSpec:
             return SourceSpec(
                 plugin=plugin,
                 on_success="rows",
@@ -131,9 +139,19 @@ async def validate_and_run(
                 on_validation_failure=on_validation_failure,
             )
 
-        sources = {"source": await upload(filename, content, mime_type, options or {})}
+        if upload:
+            uploaded = await client.post(
+                f"/api/sessions/{session_id}/blobs", headers=headers, files={"file": (filename, content, "application/json")}
+            )
+            assert uploaded.status_code == 201, uploaded.text
+            async with acquire_operation_context(app.state.session_service, session_id, SessionOperationKind.BLOB_READ) as read_context:
+                blob = await blob_service.get_blob(UUID(uploaded.json()["id"]), session_operation_context=read_context)
+            assert blob.mime_type == mime_type
+        else:
+            blob = await store(filename, content, mime_type)
+        sources = {"source": bound(blob, options or {})}
         if second_csv is not None:
-            sources["second"] = await upload("second.csv", second_csv[0], "text/csv", second_csv[1])
+            sources["second"] = bound(await store("second.csv", second_csv[0], "text/csv"), second_csv[1])
         output_dir = tmp_path / "outputs" / str(session_id)
         state = CompositionState(
             sources=sources,

@@ -4253,8 +4253,8 @@ def _unregistered_pipeline_decision_term_errors(node: NodeSpec) -> tuple[Validat
     here would attribute one defect twice.
     """
     from elspeth.web.interpretation_state import (
-        REGISTERED_PIPELINE_DECISION_USER_TERMS,
         composer_pipeline_decision_user_term_error,
+        is_registered_decision_term,
     )
 
     authored_requirements = node.options.get("interpretation_requirements")
@@ -4267,7 +4267,7 @@ def _unregistered_pipeline_decision_term_errors(node: NodeSpec) -> tuple[Validat
         if requirement.get("kind") != "pipeline_decision":
             continue
         term = requirement.get("user_term")
-        if isinstance(term, str) and term.strip() in REGISTERED_PIPELINE_DECISION_USER_TERMS:
+        if isinstance(term, str) and is_registered_decision_term(term):
             continue
         repair = (
             composer_pipeline_decision_user_term_error(

@@ -298,7 +298,7 @@ def test_reconciliation_retires_moot_shield_review_for_alternate_llm_name(
     previous = _state(node)
     proposed = _state(node, upstream_nodes=(shield,))
 
-    reconciled = reconcile_authoritative_reviews(previous, proposed)
+    reconciled = reconcile_authoritative_reviews(previous, proposed, turn_start=None)
     reconciled_node = next(candidate for candidate in reconciled.nodes if candidate.id == node.id)
 
     assert INTERPRETATION_REQUIREMENTS_KEY not in reconciled_node.options

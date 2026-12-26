@@ -69,13 +69,6 @@ type PromptReviewState =
   | { status: "ready"; snapshot: PromptReviewSnapshotResponse; display: PromptDisplayResult }
   | { status: "error"; reason: string };
 
-/** The decisions whose card shows the values it is about (`InterpretationEvent.decision`). */
-const DECISIONS_SHOWN_BY_VALUE: ReadonlySet<string> = new Set([
-  "gate_condition_authored",
-  "web_scrape_http_identity",
-  "prompt_injection_shield_recommendation",
-]);
-
 const DECISION_VALUES_MISSING =
   "The current values of this step are not available, so this decision cannot be acknowledged. Ask the composer to check the step.";
 
@@ -573,9 +566,9 @@ export function AcknowledgementCard({
   const acceptDisabled = primaryButtonsDisabled;
   // A decision that is shown by value is acknowledged by value: no values, no
   // acknowledgement.
-  const shownByValue = event.kind === "pipeline_decision" && DECISIONS_SHOWN_BY_VALUE.has(event.user_term ?? "");
-  const decisionMatter = shownByValue && event.decision != null && event.decision.facts.length > 0 ? event.decision : null;
-  const decisionGated = shownByValue && decisionMatter === null;
+  const decision = event.kind === "pipeline_decision" ? (event.decision ?? null) : null;
+  const decisionMatter = decision !== null && decision.shown_by_value && decision.facts.length > 0 ? decision : null;
+  const decisionGated = event.kind === "pipeline_decision" && decisionMatter === null && decision?.shown_by_value !== false;
   // An open disclosure shows the complete prompt as soon as loading finishes.
   // A closed preview never counts as viewing the subsequently loaded content.
   const approveGated = requiresPromptView && (!promptReviewAvailable || (!promptViewed && !expanded));

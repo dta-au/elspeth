@@ -192,7 +192,9 @@ describe("AcknowledgementCard — per-kind copy", () => {
     renderCard(
       makeEvent({
         kind: "pipeline_decision",
+        user_term: "drop_raw_html_fields",
         llm_draft: "Drop the scraped raw HTML before saving the JSON output.",
+        decision: { shown_by_value: false, facts: [], llm_gave_text: true },
       }),
       { stepLabel: "Output", showAmend: false },
     );
@@ -200,11 +202,12 @@ describe("AcknowledgementCard — per-kind copy", () => {
     expect(screen.getByText(/drop the scraped raw html/i)).toBeTruthy();
     expect(
       screen.getByRole("button", { name: /acknowledge the pipeline decision/i }),
-    ).toBeTruthy();
+    ).not.toHaveAttribute("aria-disabled");
   });
 
   describe("a decision shown by its values", () => {
     const GATE_MATTER = {
+      shown_by_value: true,
       facts: [
         { name: "condition" as const, value: "row['score'] >= 50", label: null },
         { name: "route" as const, value: "discard", label: "false" },
@@ -240,8 +243,33 @@ describe("AcknowledgementCard — per-kind copy", () => {
       expect(screen.queryByText(/no text from the llm/i)).toBeNull();
     });
 
+    it("goes by what the server says, not by the name of the decision", () => {
+      renderCard(gateEvent({ user_term: "gate_condition_authored " }), { showAmend: false });
+      expect(screen.getByText("row['score'] >= 50")).toBeTruthy();
+      expect(screen.getByText("The LLM wrote: Use 80 as cutoff.")).toBeTruthy();
+    });
+
+    it("cannot be acknowledged when the server does not know the decision", async () => {
+      renderCard(gateEvent({ user_term: "another_decision", decision: null }), { showAmend: false });
+      const accept = screen.getByRole("button", { name: /acknowledge the pipeline decision/i });
+      expect(accept).toHaveAttribute("aria-disabled", "true");
+      await userEvent.click(accept);
+      expect(api.resolveInterpretation).not.toHaveBeenCalled();
+    });
+
+    it("says what the step lacks when the server finds nothing to accept", async () => {
+      vi.mocked(api.resolveInterpretation).mockRejectedValue({
+        status: 422,
+        error_type: "interpretation_decision_values_missing",
+        detail: "Step 'g' has no condition, so there is nothing to accept yet.",
+      });
+      renderCard(gateEvent(), { showAmend: false });
+      await userEvent.click(screen.getByRole("button", { name: /acknowledge the pipeline decision/i }));
+      expect(await screen.findByText(/step 'g' has no condition/i)).toBeTruthy();
+    });
+
     it.each([
-      ["no values in the draft", { facts: [], llm_gave_text: true }],
+      ["no values in the draft", { shown_by_value: true, facts: [], llm_gave_text: true }],
       ["no matter at all", null],
     ])("cannot be acknowledged with %s", async (_label, decision) => {
       renderCard(gateEvent({ decision }), { showAmend: false });
