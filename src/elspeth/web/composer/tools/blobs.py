@@ -2368,6 +2368,16 @@ def _blob_update_bytes(validated: UpdateBlobArgumentsModel) -> bytes:
         ) from exc
 
 
+def _blob_update_type_refusal(state: CompositionState, record: BlobRecord) -> ToolResult | None:
+    if record.mime_type in ALLOWED_MIME_TYPES:
+        return None
+    return _failure_result(
+        state,
+        f"update_blob changes text files only, so nothing was changed for blob '{record.id}' ({record.mime_type}). "
+        "Use create_blob to create a new text file.",
+    )
+
+
 def _blob_replacement_record(
     expected: BlobRecord, content_bytes: bytes, provenance: _BlobCreationProvenance, context: ToolContext
 ) -> BlobRecord:
@@ -2467,6 +2477,10 @@ def admit_blob_mutation(
             return _failure_result(state, f"Blob '{blob_id}' not found.")
         if expected.status != "ready":
             return _failure_result(state, f"Blob '{blob_id}' is not ready and cannot be proposed for mutation.")
+        if not deleting:
+            refusal = _blob_update_type_refusal(state, expected)
+            if refusal is not None:
+                return refusal
         if _state_references_blob(state, blob_id, expected.storage_path):
             return _failure_result(
                 state,
@@ -2535,6 +2549,9 @@ def _execute_update_blob(
             operation,
             lambda transaction: transaction.blobs.read_blob(blob_id=UUID(blob_id)),
         )
+        refusal = _blob_update_type_refusal(state, expected)
+        if refusal is not None:
+            return refusal
         if _state_references_blob(state, blob_id, expected.storage_path):
             return _failure_result(
                 state,
@@ -2578,9 +2595,9 @@ _UPDATE_BLOB_DECLARATION = ToolDeclaration(
     ),
     kind=ToolKind.BLOB_MUTATION,
     description=(
-        "Update the content of an existing blob (file). Keeps the filename and MIME type; content you write makes the file yours, "
-        "not the user's, so binding it as a source then needs the user's review. "
-        "Returns `blob_id`, `filename`, `mime_type`, and the new `content_hash` and `size_bytes`."
+        "Replace a text file's content; for a PDF or image, create a new text file. Keeps name and MIME type; content you write "
+        "makes the file yours, not the user's, so binding it as a source needs the user's review. "
+        "Returns `blob_id`, `filename`, `mime_type`, `content_hash`, `size_bytes`."
     ),
     json_schema={
         "type": "object",

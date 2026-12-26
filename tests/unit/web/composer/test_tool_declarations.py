@@ -88,9 +88,9 @@ _EXPECTED_CREATE_BLOB_DEFINITION: dict[str, object] = {
 _EXPECTED_UPDATE_BLOB_DEFINITION: dict[str, object] = {
     "name": "update_blob",
     "description": (
-        "Update the content of an existing blob (file). Keeps the filename and MIME type; content you write makes the file yours, "
-        "not the user's, so binding it as a source then needs the user's review. "
-        "Returns `blob_id`, `filename`, `mime_type`, and the new `content_hash` and `size_bytes`."
+        "Replace a text file's content; for a PDF or image, create a new text file. Keeps name and MIME type; content you write "
+        "makes the file yours, not the user's, so binding it as a source needs the user's review. "
+        "Returns `blob_id`, `filename`, `mime_type`, `content_hash`, `size_bytes`."
     ),
     "parameters": {
         "type": "object",
