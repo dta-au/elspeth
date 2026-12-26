@@ -39,6 +39,7 @@ from elspeth.contracts.composer_audit import ComposerToolInvocation, ComposerToo
 from elspeth.contracts.composer_interpretation import (
     InterpretationChoice,
     InterpretationEventRecord,
+    InterpretationKind,
     InterpretationSource,
 )
 from elspeth.contracts.composer_llm_audit import ComposerLLMCall
@@ -133,7 +134,14 @@ from elspeth.web.execution.completion_gates import (
 )
 from elspeth.web.execution.schemas import RunAccounting, RunStatusResponse, ValidationResult
 from elspeth.web.execution.validation import validate_pipeline
-from elspeth.web.interpretation_state import EarlierReleaseStoredDataError
+from elspeth.web.interpretation_state import (
+    NO_LLM_TEXT_DRAFT,
+    STANDING_PIPELINE_DECISION_USER_TERMS,
+    DecisionValuesMissingError,
+    EarlierReleaseStoredDataError,
+    is_registered_decision_term,
+    pipeline_decision_facts,
+)
 from elspeth.web.middleware.rate_limit import WebRateLimiter, get_rate_limiter
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot, PluginId, PluginUnavailableReason
 from elspeth.web.plugin_policy.profiles import OperatorProfileRegistry
@@ -159,6 +167,7 @@ from elspeth.web.sessions.protocol import (
     CompositionStateData,
     CompositionStateRecord,
     CompositionValidationError,
+    InterpretationDecisionValuesMissingError,
     InterpretationEventAlreadyResolvedError,
     InterpretationEventNotFoundError,
     InterpretationNodeMissingError,
@@ -193,6 +202,8 @@ from elspeth.web.sessions.schemas import (
     CompositionStateResponse,
     CompositionValidationErrorResponse,
     CreateSessionRequest,
+    DecisionFactResponse,
+    DecisionMatterResponse,
     ForkSessionRequest,
     ForkSessionResponse,
     InterpretationEventResponse,
@@ -1180,10 +1191,61 @@ def _recovery_partial_state_response(state: CompositionStateRecord) -> dict[str,
     return _state_response(state).model_dump(mode="json")
 
 
-def _interpretation_event_response(event: InterpretationEventRecord) -> InterpretationEventResponse:
+def _open_decision_matter(event: InterpretationEventRecord, state: CompositionState) -> DecisionMatterResponse:
+    """The values one open decision card is about, from the draft the card belongs to."""
+    node = next((candidate for candidate in state.nodes if candidate.id == event.affected_node_id), None)
+    if node is None or event.user_term is None:
+        raise AuditIntegrityError(f"Open decision event {event.id} names no step of its own composition state")
+    try:
+        facts = pipeline_decision_facts(node, state.nodes, user_term=event.user_term)
+    except DecisionValuesMissingError:
+        facts = ()
+    return DecisionMatterResponse(
+        shown_by_value=True,
+        facts=tuple(DecisionFactResponse(name=fact.name, value=fact.value, label=fact.label) for fact in facts),
+        llm_gave_text=event.llm_draft != NO_LLM_TEXT_DRAFT,
+    )
+
+
+async def _open_decision_matters(
+    service: SessionServiceProtocol,
+    session_id: UUID,
+    events: Sequence[InterpretationEventRecord],
+) -> dict[UUID, DecisionMatterResponse]:
+    """The matter of every open decision in ``events``; each draft is read once.
+
+    An open decision without an entry here is one this release does not know;
+    the page offers no Acknowledge for it.
+    """
+    states: dict[UUID, CompositionState] = {}
+    matters: dict[UUID, DecisionMatterResponse] = {}
+    for event in events:
+        if (
+            event.choice is not InterpretationChoice.PENDING
+            or event.kind is not InterpretationKind.PIPELINE_DECISION
+            or event.user_term is None
+            or not is_registered_decision_term(event.user_term)
+            or event.composition_state_id is None
+        ):
+            continue
+        if event.user_term not in STANDING_PIPELINE_DECISION_USER_TERMS:
+            matters[event.id] = DecisionMatterResponse(shown_by_value=False, facts=(), llm_gave_text=event.llm_draft != NO_LLM_TEXT_DRAFT)
+            continue
+        state_id = event.composition_state_id
+        if state_id not in states:
+            states[state_id] = _state_from_record(await service.get_state_in_session(state_id, session_id))
+        matters[event.id] = _open_decision_matter(event, states[state_id])
+    return matters
+
+
+def _interpretation_event_response(
+    event: InterpretationEventRecord,
+    decision: DecisionMatterResponse | None = None,
+) -> InterpretationEventResponse:
     """Project an :class:`InterpretationEventRecord` to its wire shape.
 
-    Field set is 1:1 with :class:`InterpretationEventResponse`. The
+    Field set is 1:1 with :class:`InterpretationEventResponse`, except
+    ``decision``, which the list route reads from the card's draft. The
     response model declares ``id``/``session_id``/``composition_state_id``
     as ``UUID``, matching the record; Pydantic passes UUID values through
     untouched (no str↔UUID coercion).
@@ -1197,6 +1259,7 @@ def _interpretation_event_response(event: InterpretationEventRecord) -> Interpre
         user_term=event.user_term,
         kind=event.kind,
         llm_draft=event.llm_draft,
+        decision=decision,
         accepted_value=event.accepted_value,
         choice=event.choice,
         created_at=event.created_at,
@@ -4002,6 +4065,7 @@ __all__ = [
     "GraphValidationError",
     "HTTPException",
     "InterpretationChoice",
+    "InterpretationDecisionValuesMissingError",
     "InterpretationEventAlreadyResolvedError",
     "InterpretationEventNotFoundError",
     "InterpretationEventRecord",
@@ -4100,6 +4164,7 @@ __all__ = [
     "_llm_calls_from_exception",
     "_log_last_resort_diagnostic",
     "_message_response",
+    "_open_decision_matters",
     "_pending_proposal_responses",
     "_persist_llm_calls",
     "_persist_tool_invocations",

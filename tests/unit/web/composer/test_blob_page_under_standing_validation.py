@@ -113,7 +113,7 @@ def _valid_graph_with_warnings() -> CompositionState:
         plugin=None,
         input="shared",
         on_success=None,
-        on_error=None,
+        on_error="discard",
         options={},
         condition="True",
         routes={"true": "fork", "false": "fork"},

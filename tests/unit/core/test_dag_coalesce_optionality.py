@@ -1143,6 +1143,7 @@ class TestBuilderBranchExclusiveFieldDowngrade:
             name="splitter",
             input="source_out",
             condition="True",
+            on_error="discard",
             routes={"true": "fork", "false": "output"},
             fork_to=["branch_a", "branch_b"],
         )
@@ -1293,6 +1294,7 @@ class TestBuilderBranchExclusiveFieldDowngrade:
             name="splitter",
             input="source_out",
             condition="True",
+            on_error="discard",
             routes={"true": "fork", "false": "output"},
             fork_to=["branch_a", "branch_b"],
         )
@@ -1382,6 +1384,7 @@ class TestBuilderBranchExclusiveFieldDowngrade:
             name="splitter",
             input="source_out",
             condition="True",
+            on_error="discard",
             routes={"true": "fork", "false": "output"},
             fork_to=["branch_a", "branch_b"],
         )
@@ -1485,6 +1488,7 @@ class TestBuilderBranchExclusiveFieldDowngrade:
             name="splitter",
             input="source_out",
             condition="True",
+            on_error="discard",
             routes={"true": "fork", "false": "output"},
             fork_to=["branch_a", "branch_b"],
         )
@@ -2672,6 +2676,7 @@ class TestBuilderCoalescePassThroughGuaranteePropagation:
             name="splitter",
             input="source_out",
             condition="True",
+            on_error="discard",
             routes={"true": "fork", "false": "output"},
             fork_to=["branch_a", "branch_b"],
         )
@@ -2756,6 +2761,7 @@ class TestBuilderCoalescePassThroughGuaranteePropagation:
             name="splitter",
             input="source_out",
             condition="True",
+            on_error="discard",
             routes={"true": "fork", "false": "fork"},
             fork_to=["branch_a", "branch_b"],
         )

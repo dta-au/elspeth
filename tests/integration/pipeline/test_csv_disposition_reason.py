@@ -68,7 +68,11 @@ def _configuration(
             transforms=[as_transform(transform)] if mixed else [],
             gates=[
                 GateSettings(
-                    name="quality_check", input="checked", condition="row['accepted']", routes={"true": "default", "false": "retained"}
+                    name="quality_check",
+                    input="checked",
+                    condition="row['accepted']",
+                    on_error="discard",
+                    routes={"true": "default", "false": "retained"},
                 )
             ],
             sinks={"default": as_sink(ordinary), "retained": as_sink(retention)},
@@ -154,7 +158,15 @@ def test_disposition_mode_refuses_a_string_route_with_boolean_spelling(tmp_path:
     config, _ordinary = _configuration(target)
     config = replace(
         config,
-        gates=[GateSettings(name="quality_check", input="checked", condition="'false'", routes={"true": "default", "false": "retained"})],
+        gates=[
+            GateSettings(
+                name="quality_check",
+                input="checked",
+                condition="'false'",
+                on_error="discard",
+                routes={"true": "default", "false": "retained"},
+            )
+        ],
     )
     db = make_landscape_db()
     try:

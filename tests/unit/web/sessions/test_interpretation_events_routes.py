@@ -825,7 +825,7 @@ async def test_resolve_source_data_contract_drift_names_source_and_field_change(
     ],
 )
 @pytest.mark.asyncio
-async def test_resolve_after_site_death_is_already_resolved_not_eternal_drift(
+async def test_resolve_after_site_death_says_the_pipeline_changed_not_eternal_drift(
     test_client: TestClient,
     tmp_path: Path,
     current_fields: list[str],
@@ -834,7 +834,7 @@ async def test_resolve_after_site_death_is_already_resolved_not_eternal_drift(
     """A commit that EXTINGUISHES the review site (demand collapses, or the
     source is removed) supersedes the pending card in the same transaction
     (elspeth-d73139155a), so a late Acknowledge gets the ordinary 409
-    already-resolved refusal — never the old unactionable drift alert whose
+    refusal of a replaced card — never the old unactionable drift alert whose
     'reload and review' instruction re-rendered the same dead card."""
     csv_path = tmp_path / "upload.csv"
     csv_path.write_text("colour,size\nred,10\n", encoding="utf-8")
@@ -890,7 +890,7 @@ async def test_resolve_after_site_death_is_already_resolved_not_eternal_drift(
         json={"choice": "accepted_as_drafted"},
     )
     assert response.status_code == 409, response.text
-    assert response.json()["detail"]["code"] == "interpretation_already_resolved"
+    assert response.json()["detail"]["code"] == "interpretation_superseded"
 
 
 @pytest.mark.asyncio

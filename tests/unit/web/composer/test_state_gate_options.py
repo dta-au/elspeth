@@ -11,6 +11,7 @@ design, so only keys outside ``AUTHORING_METADATA_OPTION_KEYS`` are refused.
 
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import Any
 
 import pytest
@@ -36,7 +37,7 @@ def _gate(options: dict[str, Any]) -> NodeSpec:
         plugin=None,
         input="rows",
         on_success=None,
-        on_error=None,
+        on_error="discard",
         options=options,
         condition="row['x'] > 1",
         routes={"true": "main", "false": "main"},
@@ -93,7 +94,7 @@ def _gate_arguments(options: dict[str, Any]) -> dict[str, Any]:
         "plugin": None,
         "input": "rows",
         "on_success": None,
-        "on_error": None,
+        "on_error": "discard",
         "options": options,
         "condition": "row['x'] > 1",
         "routes": {"true": "main", "false": "main"},
@@ -189,6 +190,44 @@ class TestGateOptionsMutationsRollBack:
         assert result.validation.errors[0].error_code == _CODE
         [gate] = state.nodes
         assert dict(gate.options) == {}
+
+
+@pytest.mark.parametrize("choice", [None, "", "   "])
+def test_missing_gate_choice_names_the_gate_and_both_repairs(choice: str | None) -> None:
+    state = _state(replace(_gate({}), on_error=choice))
+    result = state.validate()
+    assert not result.is_valid
+    [error] = [entry for entry in result.errors if entry.error_code == "gate_missing_on_error"]
+    assert error.component == "node:g1"
+    assert error.message == (
+        "Gate 'g1' is missing required field 'on_error'. Set on_error to a sink name "
+        "that receives the rows the gate cannot route, or to 'discard' to send them to no output."
+    )
+    if choice is not None:
+        assert any(entry.message == "on_error must be a sink name or 'discard'" for entry in result.errors)
+
+
+@pytest.mark.parametrize("tool", ["upsert_node", "set_pipeline"])
+def test_no_gate_authoring_tool_supplies_the_failure_choice(tool: str) -> None:
+    state = _state(_gate({}))
+    args = _set_pipeline_arguments({})
+    gate = args["nodes"][0]
+    del gate["on_error"]
+    before = state.without_node("g1")
+    assert before is not None
+    result = execute_tool(tool, gate if tool == "upsert_node" else args, before, _mock_catalog())
+    assert not result.success and result.updated_state == before
+    assert result.validation.errors[0].error_code == "failure_route_required"
+
+
+@pytest.mark.parametrize("choice", ["main", "discard", "unknown"])
+def test_gate_upsert_checks_the_chosen_route_against_the_outputs(choice: str) -> None:
+    result = execute_tool("upsert_node", {**_gate_arguments({}), "on_error": choice}, _state(_gate({})), _mock_catalog())
+    assert result.updated_state.nodes[0].on_error == choice
+    if choice == "unknown":
+        assert "gate_on_error_unknown_sink" in {error.error_code for error in result.validation.errors}
+    else:
+        assert result.success and result.validation.is_valid
 
 
 class TestGateConfigInvalidIsCatalogued:

@@ -773,6 +773,7 @@ class TestPassThroughNodesInheritComputedSchema:
             name="quality_gate",
             input="gate_in",
             condition="True",
+            on_error="discard",
             routes={"true": "output", "false": "output"},
         )
 
@@ -817,6 +818,7 @@ class TestPassThroughNodesInheritComputedSchema:
             name="quality_gate",
             input="gate_in",
             condition="True",
+            on_error="discard",
             routes={"true": "output", "false": "output"},
         )
 
@@ -859,6 +861,7 @@ class TestPassThroughNodesInheritComputedSchema:
             name="splitter",
             input="fork_in",
             condition="True",
+            on_error="discard",
             routes={"true": "fork", "false": "output"},
             fork_to=["branch_a", "branch_b"],
         )
@@ -914,6 +917,7 @@ class TestPassThroughNodesInheritComputedSchema:
             name="splitter",
             input="fork_in",
             condition="True",
+            on_error="discard",
             routes={"true": "fork", "false": "output"},
             fork_to=["branch_a", "branch_b"],
         )
@@ -930,6 +934,7 @@ class TestPassThroughNodesInheritComputedSchema:
             name="final_check",
             input="merger",
             condition="True",
+            on_error="discard",
             routes={"true": "output", "false": "output"},
         )
 
@@ -961,6 +966,7 @@ class TestPassThroughNodesInheritComputedSchema:
             name="fork_a",
             input="fork_a_input",
             condition="True",
+            on_error="discard",
             routes={"true": "fork", "false": "output"},
             fork_to=["branch_a1", "branch_a2"],
         )
@@ -974,6 +980,7 @@ class TestPassThroughNodesInheritComputedSchema:
             name="fork_b",
             input="merge_a",
             condition="True",
+            on_error="discard",
             routes={"true": "fork", "false": "output"},
             fork_to=["branch_b1", "branch_b2"],
         )
@@ -1025,6 +1032,7 @@ class TestPassThroughNodesUseTypedSchema:
             name="quality_gate",
             input="gate_in",
             condition="True",
+            on_error="discard",
             routes={"true": "output", "false": "output"},
         )
 
@@ -1069,6 +1077,7 @@ class TestPassThroughNodesUseTypedSchema:
             name="splitter",
             input="fork_in",
             condition="True",
+            on_error="discard",
             routes={"true": "fork", "false": "output"},
             fork_to=["branch_a", "branch_b"],
         )
@@ -1206,6 +1215,7 @@ class TestCoalesceMaterializedSchemaFromBuilder:
             name="splitter",
             input="source_out",
             condition="True",
+            on_error="discard",
             routes={"true": "fork", "false": "output"},
             fork_to=["branch_a", "branch_b"],
         )

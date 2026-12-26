@@ -535,6 +535,7 @@ gates:
   - name: safety_check
     input: source_out
     condition: "row['suspicious'] == True"
+    on_error: discard
     routes:
       "true": flagged
       "false": results
@@ -716,6 +717,7 @@ gates:
   - name: quality_check
     input: source_out
     condition: "row['confidence'] >= 0.85"
+    on_error: discard
     routes:
       "true": quality_ok
       "false": review
@@ -749,6 +751,7 @@ gates:
   - name: parallel_analysis
     input: source_out
     condition: "True"
+    on_error: discard
     routes:
       "true": fork
       "false": output
@@ -796,6 +799,7 @@ gates:
   - name: priority_router
     input: source_out
     condition: "row['priority']"
+    on_error: discard
     routes:
       High: urgent
       Medium: standard
@@ -832,6 +836,7 @@ gates:
   - name: priority_router
     input: source_out
     condition: "row['priority']"
+    on_error: discard
     routes:
       SCHEMA: schema_sink
       fallback: output
@@ -1794,6 +1799,7 @@ gates:
   - name: quality_gate
     input: quality_gate
     condition: "True"
+    on_error: discard
     routes:
       "true": fork
       "false": output

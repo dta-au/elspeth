@@ -18,7 +18,7 @@ from elspeth.web.composer.state import CompositionState, NodeSpec, OutputSpec, P
 def _state(options: Mapping[str, Any] | None = None) -> CompositionState:
     source = SourceSpec("not_registered", "rows", {}, "discard")
     node = NodeSpec.from_dict(
-        {"id": "gate", "node_type": "gate", "plugin": None, "input": "rows", "on_success": None, "on_error": None, "options": {}}
+        {"id": "gate", "node_type": "gate", "plugin": None, "input": "rows", "on_success": None, "on_error": "discard", "options": {}}
     )
     output = OutputSpec("out", "json", {}, "discard")
     state = CompositionState(source=source, nodes=(node,), edges=(), outputs=(output,), metadata=PipelineMetadata(), version=1)

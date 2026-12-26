@@ -43,6 +43,7 @@ from elspeth.contracts.trust_boundary import trust_boundary
 from elspeth.plugins.infrastructure.text_decoding import decoding_codec
 from elspeth.plugins.sources.field_normalization import ExternalHeaderError, extend_field_resolution, resolve_field_names
 from elspeth.plugins.sources.json_source import JSONSourceConfig
+from elspeth.web.blobs.sniff import json_layout
 from elspeth.web.composer.invariants import InvariantError
 from elspeth.web.composer.response_contracts import SelectedResponseContract
 
@@ -148,7 +149,7 @@ def inspect_blob_content(
         content_hash=content_hash,
     )
 
-    kind = _detect_kind(filename, mime_type, inspected)
+    kind = _detect_kind(filename, mime_type, inspected, truncated=truncated)
 
     if kind == "csv":
         # Per `_detect_kind`, both `.csv` and `.tsv` map to `kind="csv"`.
@@ -172,7 +173,11 @@ def inspect_blob_content(
         observed_headers=None,
         inferred_types=None,
         url_candidates=_url_candidates_from_text(_safe_decode(inspected)),
-        warnings=(f"unrecognised mime_type {mime_type!r} and filename {filename!r}",),
+        warnings=(
+            _JSON_KIND_UNDECIDED
+            if _is_named_json(filename, mime_type)
+            else f"unrecognised mime_type {mime_type!r} and filename {filename!r}",
+        ),
     )
 
 
@@ -332,7 +337,7 @@ def inspect_json_source_content(
         if leading_records and kind == "json":
             text = decode_leading_text(sample, config.encoding, complete=complete)
         else:
-            text = sample.decode(config.encoding, errors="surrogateescape" if kind == "jsonl" else "strict")
+            text = sample.decode(decoding_codec(config.encoding), errors="surrogateescape" if kind == "jsonl" else "strict")
     except LookupError as exc:
         # Registry-known codecs can still be nontext codecs. The plugin config
         # admits them, but file/bytes decoding refuses them at this boundary.
@@ -439,7 +444,17 @@ def _redacted_identity(
     return redacted_identity
 
 
-def _detect_kind(filename: str, mime_type: str, sample: bytes) -> SourceKind:
+_JSON_KIND_UNDECIDED: Final[str] = (
+    f"json_or_jsonl_undecided: the {_MAX_BYTES} bytes inspected show no second line, so this is either one JSON document "
+    "(format json) or one JSON object per line (format jsonl); read on with get_blob_content or, if it refuses the file, ask the user"
+)
+
+
+def _is_named_json(filename: str, mime_type: str) -> bool:
+    return mime_type.lower() == "application/json" or filename.lower().endswith(".json")
+
+
+def _detect_kind(filename: str, mime_type: str, sample: bytes, *, truncated: bool) -> SourceKind:
     """Detect source kind from MIME first, filename next, content peek last."""
     mime = mime_type.lower()
     name = filename.lower()
@@ -447,30 +462,26 @@ def _detect_kind(filename: str, mime_type: str, sample: bytes) -> SourceKind:
         return "csv"
     if mime in ("application/x-jsonlines", "application/jsonl") or name.endswith((".jsonl", ".ndjson")):
         return "jsonl"
-    if mime == "application/json" or name.endswith(".json"):
-        # Decide json vs jsonl from content shape — repeated single-line objects
-        # separated by newlines is jsonl, even when the file ends in .json.
-        decoded = _safe_decode(sample).strip()
-        if decoded.startswith("{") and "\n{" in decoded:
-            return "jsonl"
-        return "json"
+    if _is_named_json(filename, mime_type):
+        layout = json_layout(_decode_csv_sample(sample)[0], truncated=truncated)
+        return "unknown" if layout is None else "jsonl" if layout == "lines" else "json"
     if mime.startswith("text/") or name.endswith((".txt", ".log", ".md")):
         return "text"
     return "unknown"
 
 
 def _safe_decode(content: bytes) -> str:
-    """Decode bytes as utf-8 with replacement; never raises."""
-    return content.decode("utf-8", errors="replace")
+    """Decode bytes as utf-8 with replacement, without a leading byte-order mark, which no source reads as data."""
+    return content.decode("utf-8-sig", errors="replace")
 
 
 # Ordered longest-BOM-first, mirroring ``elspeth.web.blobs.sniff._BOM_CODECS``
 # (the upload sniffer that decides whether a blob is accepted as text/csv).
 # The 4-byte UTF-32 markers must precede the 2-byte UTF-16 ones because
 # ``\xff\xfe\x00\x00`` (UTF-32 LE) shares its first two bytes with
-# ``\xff\xfe`` (UTF-16 LE). Kept as a local copy (not imported) to avoid a
-# web.blobs -> web.composer import edge; sniff._BOM_CODECS is the source of
-# truth — keep the two in sync.
+# ``\xff\xfe`` (UTF-16 LE). A table of its own, because it also names the
+# UTF-8 mark, which the sniffer strips; for the other codecs
+# sniff._BOM_CODECS is the source of truth — keep the two in sync.
 _BOM_CODECS: Final[tuple[tuple[bytes, str], ...]] = (
     (b"\x00\x00\xfe\xff", "utf-32-be"),
     (b"\xff\xfe\x00\x00", "utf-32-le"),

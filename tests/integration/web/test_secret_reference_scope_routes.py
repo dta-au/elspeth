@@ -108,7 +108,15 @@ def _pipeline_yaml(position: str | None, out_dir: str, reference: str = _REF) ->
                 },
             }
         ],
-        "gates": [{"name": "split", "input": "scored", "condition": _VALID_CONDITION, "routes": {"true": "a", "false": "b"}}],
+        "gates": [
+            {
+                "name": "split",
+                "input": "scored",
+                "condition": _VALID_CONDITION,
+                "on_error": "discard",
+                "routes": {"true": "a", "false": "b"},
+            }
+        ],
         "sinks": {
             name: {
                 "plugin": "json",

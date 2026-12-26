@@ -30,7 +30,6 @@ from elspeth.contracts.types import (
 from elspeth.core.clock import Clock
 from elspeth.core.landscape.factory import RecorderFactory
 from elspeth.engine.clock import DEFAULT_CLOCK
-from elspeth.engine.executors.sink import DiversionCounts
 from elspeth.engine.orchestrator.outcomes import (
     reconcile_sink_write_diversions,
 )
@@ -180,7 +179,7 @@ class SinkFlushCoordinator:
         coordination_token: CoordinationToken | None = None,
         check_coordination_latch: Callable[[], None] | None = None,
         work_prevented: WorkPrevented | None = None,
-    ) -> DiversionCounts:
+    ) -> None:
         """Write pending tokens to sinks using SinkExecutor.
 
         Extracted from _execute_run() and _process_resumed_rows() to eliminate
@@ -211,7 +210,7 @@ class SinkFlushCoordinator:
         """
         from itertools import groupby
 
-        from elspeth.engine.executors.sink import DiversionCounts, SinkExecutor
+        from elspeth.engine.executors.sink import SinkExecutor
 
         def _shutdown_during_sink_effect_wait() -> GracefulShutdownError:
             # A sink effect another writer holds is not finished, so the rows
@@ -222,8 +221,7 @@ class SinkFlushCoordinator:
                 rows_processed=counters.rows_processed,
                 run_id=run_id,
                 rows_succeeded=counters.rows_succeeded,
-                # The caller adds the discarded rows only when all outputs are written.
-                rows_failed=counters.rows_failed + total_diversions.discard_mode,
+                rows_failed=counters.rows_failed,
                 rows_quarantined=counters.rows_quarantined,
                 rows_sent_to_fallback=counters.rows_sent_to_fallback,
                 rows_split_or_combined=counters.rows_split_or_combined,
@@ -252,7 +250,6 @@ class SinkFlushCoordinator:
             declared_input_proof=declared_input_proof,
         )
         step = sink_step
-        total_diversions = DiversionCounts()
 
         for sink_name, token_outcome_pairs in self._open_writes_first(factory, run_id, pending_tokens):
             if not token_outcome_pairs:
@@ -377,10 +374,11 @@ class SinkFlushCoordinator:
                         pending_outcome=pending_outcome,
                         diversions=diversion_counts,
                     )
-                    total_diversions = DiversionCounts(
-                        failsink_mode=total_diversions.failsink_mode + diversion_counts.failsink_mode,
-                        discard_mode=total_diversions.discard_mode + diversion_counts.discard_mode,
-                    )
+                    # ADR-019: failsink-mode diversions are TRANSIENT structural evidence;
+                    # discard-mode diversions are FAILURE predicate inputs as well. Counted
+                    # here, so that the counters agree when a later output ends the run.
+                    counters.rows_diverted += diversion_counts.total
+                    counters.rows_failed += diversion_counts.discard_mode
             finally:
                 if consumed_count == len(sorted_pairs):
                     del token_outcome_pairs[:consumed_count]
@@ -388,8 +386,6 @@ class SinkFlushCoordinator:
                     # Preserve intake order among the unwritten groups on failure.
                     consumed_ids = {id(pair) for pair in sorted_pairs[:consumed_count]}
                     token_outcome_pairs[:] = [pair for pair in token_outcome_pairs if id(pair) not in consumed_ids]
-
-        return total_diversions
 
     def flush_and_write_sinks(
         self,
@@ -423,7 +419,7 @@ class SinkFlushCoordinator:
         """
         counters = loop_ctx.counters
 
-        diversion_counts = self.write_pending_to_sinks(
+        self.write_pending_to_sinks(
             factory=factory,
             run_id=run_id,
             config=loop_ctx.config,
@@ -441,10 +437,6 @@ class SinkFlushCoordinator:
             coordination_token=loop_ctx.processor.coordination_token,
             check_coordination_latch=check_coordination_latch,
         )
-        # ADR-019: failsink-mode diversions are TRANSIENT structural evidence;
-        # discard-mode diversions are FAILURE predicate inputs as well.
-        loop_ctx.counters.rows_diverted += diversion_counts.total
-        loop_ctx.counters.rows_failed += diversion_counts.discard_mode
 
         # If shutdown interrupted the loop, raise after all pending work is flushed.
         # At this point: sink writes are done, and any buffered aggregation/coalesce

@@ -45,7 +45,7 @@ def _stale_state(*, pending: bool = False) -> CompositionState:
     options = deep_thaw(state.nodes[0].options)
     _prompt_row(options)["draft"] = _STALE
     state = state.with_node(replace(state.nodes[0], options=options))
-    state = reconcile_authoritative_reviews(state, state)
+    state = reconcile_authoritative_reviews(state, state, turn_start=None)
     assert _prompt_row(deep_thaw(state.nodes[0].options))["draft"] == _STALE
     return state
 
@@ -211,7 +211,7 @@ def _prompt_review_only_state() -> CompositionState:
     row["resolved_prompt_template_hash"] = prompt_review_anchor_hash_from_options(options)
     options["approved_prompt_artifact_hash"] = approved_prompt_artifact_hash_from_options(options)
     state = state.with_node(replace(state.nodes[0], options=options))
-    state = reconcile_authoritative_reviews(state, state)
+    state = reconcile_authoritative_reviews(state, state, turn_start=None)
     stored = _stored_options(state)
     assert _kinds(stored) == [_PROMPT_KIND] and _prompt_row(stored)["status"] == "resolved"
     assert isinstance(materialize_state_for_execution(state), CompositionState)

@@ -490,8 +490,8 @@ class TokenTraversalEngine:
             # transform's own enclosing region's closer settles EXACTLY as
             # this branch — same terminal path, same branch_loss_reason,
             # same group_losses row (closer/group/member/reason) — because
-            # spec §7 rule 9 requires the explicit route to settle "exactly
-            # as the omitted-on_error twin does". The DIVERT edge into the
+            # spec §7 rule 9 requires the explicit route to settle exactly
+            # as on_error: discard. The DIVERT edge into the
             # closer is a STRUCTURAL AUDIT MARKER only (WS2 Task 11's build
             # side, recorded separately via record_routing_event) — the
             # failing token must NEVER arrive at the closer as a
@@ -892,8 +892,8 @@ class TokenTraversalEngine:
             # naming this gate's own enclosing region's closer settles
             # EXACTLY as this branch — same terminal path, same reason,
             # same group_losses row — because spec §7 rule 9 requires the
-            # explicit route to settle "exactly as the omitted-on_error
-            # twin does". The DIVERT edge into the closer is a STRUCTURAL
+            # explicit route to settle exactly as on_error: discard.
+            # The DIVERT edge into the closer is a STRUCTURAL
             # AUDIT MARKER only (WS2 Task 11's build side, recorded
             # separately via record_routing_event) — the failing token
             # must NEVER arrive at the closer as a pseudo-member through

@@ -576,7 +576,7 @@ another, re-point the later step's `input` at the earlier step's output
 connection with `upsert_node`: for a transform add `routing_only=true`, which
 keeps its plugin and options; any other kind is re-sent whole. If each
 step needs the same rows, build a fork yourself: `upsert_node` a gate
-(`node_type` `gate`, no `plugin`, `condition='True'`,
+(`node_type` `gate`, no `plugin`, `condition='True'`, `on_error='discard'`,
 `routes={"true": "fork", "false": "fork"}`) whose `input` is the shared
 connection and whose `fork_to` lists one new branch name per step (at most
 32), and re-point each step's `input` to its own branch the same way. An
@@ -796,7 +796,7 @@ and let each branch terminate in its OWN sink — no coalesce, because nothing
 rejoins:
 
 - Gate: `condition='True'`, `routes={"true": "fork", "false": "fork"}`,
-  `fork_to=["branch_one", "branch_two"]`.
+  `fork_to=["branch_one", "branch_two"]`, `on_error="discard"`.
 - Each branch's transform consumes its branch connection (`input=
   "branch_one"`) and sets `on_success` DIRECTLY to its own sink's
   `sink_name` (this is the terminal hop, so sink-publishing is correct here
@@ -1234,6 +1234,9 @@ interpretation kind except `pipeline_decision` is dropped and never surfaces —
 never stage `vague_term` on a gate. Before any mutation that creates or updates
 a gate:
 
+- Name `on_error` on the gate and state the choice in your stage reply.
+  Name a declared sink when those rows matter. Choose `discard` to send
+  those rows to no output. Ask the user if the choice is unclear.
 - Use the user's stated thresholds, cutoffs, and comparison values verbatim in
   `condition`; never substitute a rounder or "safer" number.
 - Never invent category literals: compare only against values the user stated
@@ -1247,9 +1250,11 @@ a gate:
   `user_term: "gate_condition_authored"` — the registered term for exactly this
   escalation — and call
   `request_interpretation_review(kind="pipeline_decision", ...)` for it. That
-  term is valid ONLY on a gate node, and its review pins the gate's `condition`
-  and every route destination, so a later silent re-cut of the threshold or an
-  inverted route re-stages the card instead of executing unreviewed.
+  term is valid only on a gate. Changing the condition, route destinations,
+  fork targets or `on_error` reopens the review. Leaving
+  the requirement out of a later write does not settle it; only the user does,
+  on the card. When you make another kind of step out of a decided step, leave
+  its decision row out: the write is refused with it.
 - State the gate's condition and each route's destination in your stage reply,
   in the user's terms, so the routing decision is visible before review.
 
@@ -1725,11 +1730,11 @@ These are common one-shot mappings:
 | Missing source or sink schema/options | Patch the exact source/sink/node with the full replacement options object required by `get_plugin_schema`. |
 | Source or node options rejected with extra/unknown fields | Remove the rejected fields from that component's options, put them only on the plugin that owns them, and retry the call that failed. |
 | Generated source bytes and source options disagree | Preserve the same artifact and use the selected source's live schema, assistance, and diagnostic to align its framing and options without dropping requested data. |
-| `gate_expression_type_mismatch_against_source_schema` | `severity` `blocking`: the run is certain to fail. `warning`: the gate fails on sampled rows, but the run may succeed; change the gate only when the request needs those rows. If only some rows fail and that is expected, set the gate's `on_error`. Apply the diagnostic's own `suggested_repair`; it names the cause (a misspelt field, a zero divisor, a string compared with a number). For the string-vs-number case: declare numeric fields in source schema, or insert a `type_coerce` before the gate with a `conversions` entry targeting the numeric type. A `type_coerce` node's `schema:` block declares what ARRIVES at the node (e.g. `score: str` from a string-typed source); its output conversion type comes from `conversions`. A `value_transform` target's output type is derived from its expression over declared inputs unless the target has an authored type. Add `type_coerce` before the calculation when the input type is unknown. |
-| `gate_expression_unbounded_string_amplification` | The gate multiplies (`*`) or %-formats a field that is string-typed under the observed source, so preview refuses to evaluate it (string repetition allocates output proportional to the literal). If the field is meant to be numeric, declare it in the source schema (or insert a `type_coerce` with a numeric `conversions` entry before the gate); string repetition/formatting is never a routable gate condition. |
+| `gate_expression_type_mismatch_against_source_schema` | `blocking` means the condition fails for every row at the gate: correct the field name or type. `warning` allows the run. Failing rows leave through `on_error`, so change the gate only when the request needs those rows. Apply the diagnostic's own `suggested_repair` for the cause, such as a misspelt field, a zero divisor or a string compared with a number. For the string-vs-number case: declare numeric fields in source schema, or insert a `type_coerce` before the gate with a `conversions` entry targeting the numeric type. A `type_coerce` node's `schema:` block declares what ARRIVES at the node (e.g. `score: str` from a string-typed source); its output conversion type comes from `conversions`. A `value_transform` target's output type is derived from its expression over declared inputs unless the target has an authored type. Add `type_coerce` before the calculation when the input type is unknown. |
+| `gate_expression_unbounded_string_amplification` | The gate multiplies (`*`) or %-formats a field that is string-typed under the observed source, so preview refuses to evaluate it (string repetition allocates output proportional to the literal). If the field is meant to be numeric, declare it in the source schema (or insert a `type_coerce` with a numeric `conversions` entry before the gate). If text is meant, compare the text itself instead of a repeated or formatted copy. |
 | `gate_expression_preview_memory_exhaustion` | Preview ran out of memory evaluating the gate against sampled rows — a resource failure, not a typing mismatch. Simplify the gate condition so it does not build large intermediate values, then re-run `preview_pipeline`. |
-| `aggregation_numeric_value_field_type_mismatch_against_source_schema` | A batch node's numeric `value_field` flows unchanged from an observed CSV source, so it arrives as `str` and the batch is rejected at runtime. Fires for the plugin wherever it is hosted — an `aggregation` OR a `collector` (the code name is historical; the diagnostic message names the actual node kind). Declare the field with a numeric type in the SOURCE schema (the source coerces at ingestion), or insert a `type_coerce` upstream of the batch node with a `conversions` entry targeting the numeric type. For a **collector**, that `type_coerce` may sit either inside the EXPAND scope (between the scope opener and the collector) or upstream of the scope opener — both are valid. If the field is categorical, use `batch_top_k` instead of a numeric batch plugin. |
-| `declared_input_type_mismatch_against_source_schema` | A transform or output declares an input field with a concrete non-str type (e.g. `id: int`) while the field flows unchanged from an observed CSV source — it arrives as `str` and every row fails that consumer's input validation. Inspection's `inferred_types` are LEXICAL observations; they do not change what arrives. Declare the field's type in the SOURCE schema (e.g. `schema.mode='flexible'` with `schema.fields` including `id: int` — the source coerces at ingestion), or insert a `type_coerce` upstream converting the field, or declare the field as `str` on the consumer if string values are acceptable. For this consumed field, declare the type that actually arrives: `str` before conversion, or the converted type after an upstream `type_coerce`. A separately created target can have an authored output type or a type derived from a provable `value_transform` expression. |
+| `aggregation_numeric_value_field_type_mismatch_against_source_schema` | Rows that bring an observed CSV string to a numeric `value_field` fail. A warning allows the run when other paths may supply numbers. Declare the field with a numeric type in the SOURCE schema (the source coerces at ingestion), or insert a `type_coerce` upstream of the batch node with a `conversions` entry targeting the numeric type. For a **collector**, that `type_coerce` may sit either inside the EXPAND scope (between the scope opener and the collector) or upstream of the scope opener — both are valid. If the field is categorical, use `batch_top_k` instead of a numeric batch plugin. |
+| `declared_input_type_mismatch_against_source_schema` | Rows that bring an observed CSV string to a transform or output declaring a non-string input fail validation. A warning allows the run when other paths may supply the declared type. Inspection's `inferred_types` are LEXICAL observations; they do not change what arrives. Declare the field's type in the SOURCE schema (e.g. `schema.mode='flexible'` with `schema.fields` including `id: int` — the source coerces at ingestion), or insert a `type_coerce` upstream converting the field, or declare the field as `str` on the consumer if string values are acceptable. For this consumed field, declare the type that actually arrives: `str` before conversion, or the converted type after an upstream `type_coerce`. A separately created target can have an authored output type or a type derived from a provable `value_transform` expression. |
 | `field_name_header_spelling` | A declaration on the named consumer spells a field by its source HEADER (`Name`) instead of the normalized name rows carry (`name`). Rewrite each name in `missing_fields` to the name the message says to declare on that consumer (its normalized form, the source `field_mapping` target that renames it, or the name an upstream rename gave it) (`patch_node_options` / `patch_output_options`) — schema fields, `required_input_fields`, column-naming options, custom output-header keys. For a created name the normalized form overwrites the arriving field; for a new field pick a name no arriving field normalizes to. Do not insert a renaming node to restore the header spelling. |
 | `field_name_lookup_unreachable` | A template reads a declared field by a spelling other than its name (`row['Score_Text']` under `required_input_fields: [score_text]`), and no row reaching the node carries that spelling as the field's source header: on every path the field comes from a headerless source, a source `field_mapping` or rename target, a node that creates it, or a statistics-style aggregation or collector (each records the field under its own name only), or a transform renames the field that header names away. Rewrite the lookup to the declared name the message gives (`row['score_text']` / `row.score_text`) with `patch_node_options`; do not add a node to recreate the header spelling. |
 | `union_field_collision` (runtime reason) | A union merge received two values for the same field and the externally configured collision policy failed that merge group. Inspect the contributing branches and their field names in the run diagnostics; give branch results distinct names or change the external runtime policy outside Composer. Composer cannot author that policy. |

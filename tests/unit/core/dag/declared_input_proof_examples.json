@@ -209,6 +209,7 @@
       "id",
       "message"
     ],
+    "sink:gate_errors": [],
     "sink:rejected": [
       "approved",
       "id",
@@ -310,6 +311,7 @@
       "notes",
       "term_months"
     ],
+    "sink:gate_errors": [],
     "sink:high_risk": [
       "applicant_name",
       "application_id",
@@ -434,6 +436,7 @@
     "transform:truncate_notes": []
   },
   "examples/explicit_routing/settings.yaml": {
+    "sink:gate_errors": [],
     "sink:high_value": [
       "amount",
       "currency",
@@ -958,6 +961,7 @@
     ]
   },
   "examples/threshold_gate/settings.yaml": {
+    "sink:gate_errors": [],
     "sink:high_values": [
       "amount",
       "category",
@@ -972,6 +976,7 @@
     ]
   },
   "examples/threshold_gate_container/settings.yaml": {
+    "sink:gate_errors": [],
     "sink:high_values": [
       "amount",
       "category",

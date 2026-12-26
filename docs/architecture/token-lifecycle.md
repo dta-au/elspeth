@@ -67,9 +67,8 @@ Common token paths:
 - A transform may continue the same token, drop/filter it, fail it, or produce
   child tokens.
 - A gate may continue default flow, route to a sink, intentionally discard, or
-  fork. A row-scoped expression-evaluation failure may instead divert to a
-  configured error sink or terminate as `gate_error_discarded`; omission of the
-  gate's `on_error` policy preserves fail-fast execution.
+  fork. If the condition fails or yields no matching route, the required
+  `on_error` sends just that row to a sink or ends it as `gate_error_discarded`.
 - A batch/coalesce path may mark a token transient while creating or waiting for
   downstream tokens.
 - A sink records success or failure through a producer-declared terminal path.

@@ -15,7 +15,8 @@
         "input": "gate_in",
         "condition": "True",
         "routes": {"true": "fork", "false": "fork"},
-        "fork_to": ["path_a", "path_b"]
+        "fork_to": ["path_a", "path_b"],
+        "on_error": "discard"
       },
       {
         "id": "merge_results",

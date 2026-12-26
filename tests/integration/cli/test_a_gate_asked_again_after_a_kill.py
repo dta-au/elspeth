@@ -138,6 +138,7 @@ gates:
   - name: quality_check
     input: checked
     condition: "row['accepted'] == 'yes'"
+    on_error: discard
     routes: {{"true": out, "false": kept}}
 sinks:
   out:
@@ -203,10 +204,12 @@ gates:
   - name: which_way
     input: answered
     condition: "row['answer'] == 'straight'"
+    on_error: discard
     routes: {{"true": ready, "false": held}}
   - name: quality_check
     input: ready
     condition: "row['accepted'] == 'yes'"
+    on_error: discard
     routes: {{"true": out, "false": kept}}
 sinks:
   out:
@@ -360,6 +363,7 @@ def _settings_with_two_gates_to_one_output(root: Path, *, after_the_step: str, b
   - name: second_check
     input: checked
     condition: "row['answer'] == 'accept'"
+    on_error: discard
     routes: {{"true": {"kept" if both_routes else "out"}, "false": kept}}
 """
     out = f"""
@@ -401,6 +405,7 @@ gates:
   - name: first_check
     input: answered
     condition: "row['answer'] != 'stop'"
+    on_error: discard
     routes: {{"true": passed, "false": kept}}
 {second_check if after_the_step == "checked" else ""}
 sinks:

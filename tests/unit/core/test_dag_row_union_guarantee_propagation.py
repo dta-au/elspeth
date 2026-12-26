@@ -251,6 +251,7 @@ def _build_row_union_graph(
                 name="variant_fork",
                 input="routed",
                 condition="True",
+                on_error="discard",
                 routes={"true": "fork", "false": "output"},
                 fork_to=list(branch_transforms),
             )

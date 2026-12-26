@@ -623,6 +623,10 @@ _LOAD_SITES: dict[str, tuple[frozenset[str], Disposition]] = {
         frozenset({"_row_to_state_record", "state_from_committed_record"}),
         Behind((_PIPELINE_SETTLEMENT,), "hashes a committed head to verify a replay binding; the settlement refuses it before any write"),
     ),
+    "web/sessions/routes/_helpers.py:_open_decision_matters": (
+        frozenset({"get_state_in_session", "_state_from_record"}),
+        ReadOnlyRender("GET list of the cards; reads what each open decision is about from its card's draft and writes nothing"),
+    ),
     "web/sessions/routes/composer/pipeline_settlement.py:_settle_pipeline_proposal_under_compose_lock": (
         frozenset({"get_state", "_state_from_record"}),
         Refuses(),

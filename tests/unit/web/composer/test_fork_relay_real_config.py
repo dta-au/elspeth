@@ -118,6 +118,7 @@ def _gate(gate_id: str, connection: str, branches: list[str]) -> dict[str, Any]:
     return {
         "id": gate_id,
         "node_type": "gate",
+        "on_error": "discard",
         "input": connection,
         "condition": "True",
         "routes": {"true": "fork", "false": "fork"},
@@ -258,6 +259,7 @@ def _barrier_graph(barrier: str) -> CompositionState:
         "fork_rows",
         "gate",
         input="rows",
+        on_error="discard",
         condition="True",
         routes={"true": "fork", "false": "fork"},
         fork_to=("control_branch", "treatment_branch"),

@@ -59,6 +59,7 @@ def _fork(name: str, reads: str, first: str, second: str) -> str:
   - name: {name}
     input: {reads}
     condition: "True"
+    on_error: discard
     routes: {{{{"true": fork, "false": discard}}}}
     fork_to: [{first}, {second}]"""
 

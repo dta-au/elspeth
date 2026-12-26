@@ -12,11 +12,13 @@ gates:
   - name: first_fork
     input: first_fork_input
     condition: "True"
+    on_error: discard
     routes: {"true": fork, "false": output}
     fork_to: [branch_a1, branch_a2]
   - name: second_fork
     input: merge_a
     condition: "True"
+    on_error: discard
     routes: {"true": fork, "false": output}
     fork_to: [branch_b1, branch_b2]
 coalesce:

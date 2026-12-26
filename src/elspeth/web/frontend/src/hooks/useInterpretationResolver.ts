@@ -53,6 +53,11 @@ const PROMPT_REVIEW_CHANGED_CODES: ReadonlySet<string> = new Set([
   "prompt_review_snapshot_missing",
 ]);
 
+/** The card's draft moved on and the server closed the card; a current one may stand in its place. */
+export function isCardReplaced(err: unknown): boolean {
+  return isApiError(err) && err.status === 409 && err.error_type === "interpretation_superseded";
+}
+
 export function isPromptReviewChanged(err: unknown): boolean {
   return isApiError(err) && err.status === 409 &&
     err.error_type !== undefined && PROMPT_REVIEW_CHANGED_CODES.has(err.error_type);
@@ -89,6 +94,12 @@ export function describeError(err: unknown): DisplayedError {
         body: "A prompt file behind this review changed. Reload the session and review the current files.",
       };
     }
+    if (isCardReplaced(err)) {
+      return {
+        heading: "Pipeline changed",
+        body: "The pipeline changed since this card was made. A decision that is still needed has a card of its own.",
+      };
+    }
     if (
       err.status === 409 &&
       err.error_type === "interpretation_already_resolved"
@@ -110,6 +121,12 @@ export function describeError(err: unknown): DisplayedError {
           body:
             err.detail ||
             "The source data contract changed. Reload the session and review the current contract.",
+        };
+      }
+      if (err.error_type === "interpretation_decision_values_missing") {
+        return {
+          heading: "Nothing to accept yet",
+          body: err.detail || "The step does not state the values of this decision yet. Ask the composer to complete it.",
         };
       }
       if (err.error_type === "interpretation_placeholder_unavailable") {
@@ -183,6 +200,12 @@ export interface UseInterpretationResolverParams {
    * the hook shows no error of its own for these codes.
    */
   onPromptReviewChanged?: () => void;
+  /**
+   * Called with the words for the user when the server had already closed the
+   * card because its draft moved on. The parent shows them and loads the
+   * current cards; this card goes with that load.
+   */
+  onCardReplaced?: (notice: DisplayedError) => void;
 }
 
 export interface UseInterpretationResolverResult {
@@ -239,6 +262,7 @@ export function useInterpretationResolver({
   onResolved,
   reviewedAnchor = null,
   onPromptReviewChanged,
+  onCardReplaced,
 }: UseInterpretationResolverParams): UseInterpretationResolverResult {
   // Store actions.  Selecting individual actions (rather than the whole
   // state) keeps re-renders scoped: this hook never reads pendingBySession
@@ -299,6 +323,8 @@ export function useInterpretationResolver({
     } catch (err) {
       if (onPromptReviewChanged !== undefined && isPromptReviewChanged(err)) {
         onPromptReviewChanged();
+      } else if (onCardReplaced !== undefined && isCardReplaced(err)) {
+        onCardReplaced(describeError(err));
       } else {
         setDisplayedError(describeError(err));
       }

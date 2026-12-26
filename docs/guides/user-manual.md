@@ -240,7 +240,7 @@ trail, but the run exits `0` when every ingested row succeeds. The web shows
 such rows as rejected by the source. A rejected row that the source sends to an
 output did enter the run: it counts as failed and quarantined wherever it ends,
 also when that output refuses it and it is discarded there. A transform's
-`on_error: discard` is different — the dropped row is recorded as a
+`on_error: discard` is different — the row goes to no output and is recorded as a
 quarantined outcome, so the run reports completed-with-failures (exit `1`).
 
 ---
@@ -622,7 +622,9 @@ elspeth run -s examples/boolean_routing/settings.yaml --execute
 ```
 
 **Input:** CSV with `approved` column (true/false)
-**Output:** Separate CSVs for approved and rejected rows
+**Output:** Separate CSVs for approved and rejected rows.
+The required `on_error: gate_errors` keeps any row the gate cannot route
+in `gate_errors.csv`. All ten example rows have a route.
 
 **Verify:**
 ```bash
@@ -640,7 +642,9 @@ elspeth run -s examples/threshold_gate/settings.yaml --execute
 ```
 
 **Input:** CSV with `amount` column
-**Output:** High values (>1000) and normal values in separate files
+**Output:** High values (>1000) and normal values in separate files.
+The gate sends only rows it cannot judge to `gate_errors.csv`. All eight
+example rows have numeric amounts.
 
 **Verify:**
 ```bash

@@ -54,7 +54,14 @@ class _Run:
 
 
 def _fork_gate(branches: list[str]) -> dict[str, Any]:
-    return {"name": "fork_gate", "input": "raw", "condition": "True", "routes": {"true": "fork", "false": "out"}, "fork_to": branches}
+    return {
+        "name": "fork_gate",
+        "input": "raw",
+        "condition": "True",
+        "on_error": "discard",
+        "routes": {"true": "fork", "false": "out"},
+        "fork_to": branches,
+    }
 
 
 def _passthrough(name: str, branch: str, out: str) -> dict[str, Any]:

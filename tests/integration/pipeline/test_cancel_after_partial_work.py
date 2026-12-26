@@ -88,6 +88,7 @@ gates:
   - name: keep
     input: arrived
     condition: "row['id'] > 0"
+    on_error: discard
     routes: {{"true": kept, "false": discard}}
 transforms:
 """ + _LAST.replace("INPUT", "kept")

@@ -378,10 +378,10 @@ _UPSERT_NODE_DECLARATION_JSON_SCHEMA: dict[str, Any] = {
             "minLength": 1,
             "description": (
                 "Node-level error policy (transform/aggregation/gate): 'discard' or an eligible named sink. "
-                "New transforms/aggregations require an explicit non-empty choice; omission on an update preserves "
-                "the same node kind's existing choice. Null/empty is invalid for transforms/aggregations. "
-                "For a gate it covers row expression-evaluation errors and is authored here, never as an "
-                "edge; omit it to preserve fail-fast behavior. A failed aggregation batch applies this policy to every buffered row; discard records quarantine outcomes."
+                "Transforms, aggregations and gates require an explicit choice. Omit it only to keep the same node kind's "
+                "existing choice. Set it on the gate, never as an edge, for evaluation failures, unknown routes or results "
+                "other than booleans or text. A failed aggregation batch applies this policy to every buffered row. "
+                "Discard records quarantine outcomes."
             ),
         },
         "options": {
@@ -543,7 +543,7 @@ _UPSERT_NODE_DECLARATION = ToolDeclaration(
         "re-opens when the rewire changes that fact; each one must be approved again before a run. "
         "Fields are node_type-dependent: "
         "transform/aggregation use plugin+options; "
-        "gate uses condition+routes (or fork_to) and optional node-level on_error; "
+        "gate uses condition+routes (or fork_to) and required node-level on_error; "
         "coalesce uses branches+policy+merge; "
         "row_union is a plugin-free require_all N-to-N barrier: provide at least "
         "two ordered branches, set input to the first branch connection, set "
@@ -799,7 +799,7 @@ def _execute_upsert_node(
 ) -> ToolResult:
     """Add or update a pipeline node."""
     if validated.routing_only:
-        return _execute_routing_only_upsert(validated, state)
+        return _execute_routing_only_upsert(validated, state, turn_start=context.turn_start_state)
     node_ref = f"node:{validated.id}"
     if validated.node_type == "aggregation" and (validated.output_mode is None or validated.output_mode in OutputMode):
         mode = OutputMode.TRANSFORM if validated.output_mode is None else OutputMode(validated.output_mode)
@@ -835,7 +835,7 @@ def _execute_upsert_node(
         )
     prior_node = existing_node if existing_node is not None and existing_node.node_type == node_type else None
     on_error = validated.on_error
-    if node_type in ("transform", "aggregation"):
+    if node_type in ("transform", "aggregation", "gate"):
         try:
             on_error = resolve_failure_route_choice(
                 supplied_failure_route(on_error)
@@ -844,9 +844,9 @@ def _execute_upsert_node(
                 field="on_error",
             ).value
         except FailureRouteChoiceError as exc:
-            return _saved_graph_rejection_result(state, str(exc), error_code="failure_route_required", rejected_component=node_ref)
-    elif node_type == "gate" and "on_error" not in validated.model_fields_set and prior_node is not None:
-        on_error = prior_node.on_error
+            return _saved_graph_rejection_result(
+                state, f"Node '{validated.id}': {exc}", error_code="failure_route_required", rejected_component=node_ref
+            )
     # Echo tolerance (elspeth-c67fbbbd83): requirement rows echoed verbatim
     # from the stored node reduce to author shells; the reconciliation pass
     # below restores the server rows. Non-matching values still reject.
@@ -1102,7 +1102,7 @@ def _execute_upsert_node(
         message, error_code = row_union_contract_error
         return _saved_graph_rejection_result(state, message, error_code=error_code, rejected_component=node_ref)
 
-    committed = _commit_node_candidate(state, node)
+    committed = _commit_node_candidate(state, node, turn_start=context.turn_start_state)
     if type(committed) is ToolResult:
         return committed
     new_state = cast(CompositionState, committed)
@@ -1124,7 +1124,12 @@ def _execute_upsert_node(
     return _mutation_result(new_state, affected, data=data or None)
 
 
-def _commit_node_candidate(state: CompositionState, node: NodeSpec) -> CompositionState | ToolResult:
+def _commit_node_candidate(
+    state: CompositionState,
+    node: NodeSpec,
+    *,
+    turn_start: CompositionState | None,
+) -> CompositionState | ToolResult:
     """Commit one built node: the graph-mutation tail every node write shares.
 
     ``upsert_node`` and its ``routing_only`` form both end here, so the two
@@ -1143,7 +1148,7 @@ def _commit_node_candidate(state: CompositionState, node: NodeSpec) -> Compositi
         message, error_code = invariant_error
         return _saved_graph_rejection_result(state, message, error_code=error_code, rejected_component=None)
     try:
-        new_state = reconcile_authoritative_reviews(state, proposed_state)
+        new_state = reconcile_authoritative_reviews(state, proposed_state, turn_start=turn_start)
     except (KeyError, TypeError, ValueError) as exc:
         return _saved_graph_rejection_result(
             state,
@@ -1226,7 +1231,12 @@ def _authored_options_identical(before: NodeSpec, after: NodeSpec) -> bool:
     )
 
 
-def _execute_routing_only_upsert(validated: _UpsertNodeArgumentsModel, state: CompositionState) -> ToolResult:
+def _execute_routing_only_upsert(
+    validated: _UpsertNodeArgumentsModel,
+    state: CompositionState,
+    *,
+    turn_start: CompositionState | None,
+) -> ToolResult:
     """Change only ``input`` / ``on_success`` / ``on_error`` of an existing transform.
 
     The stored node is the base: ``replace`` changes the three routing fields
@@ -1296,7 +1306,7 @@ def _execute_routing_only_upsert(validated: _UpsertNodeArgumentsModel, state: Co
         # A repeat of the stored routes changes nothing: the same state object,
         # so the batch records no change and no proposal.
         return _mutation_result(state, _node_affected_ids(state, node_id), data=_routing_update_payload(existing, ()), component_echo=False)
-    committed = _commit_node_candidate(state, candidate)
+    committed = _commit_node_candidate(state, candidate, turn_start=turn_start)
     if type(committed) is ToolResult:
         return committed
     new_state = cast(CompositionState, committed)
@@ -1480,7 +1490,7 @@ def _clear_removed_sink_edge_route(state: CompositionState, edge: EdgeSpec) -> C
             return state.with_node(replace(node, on_success=None))
         return state
     if edge.edge_type == "on_error":
-        if node.on_error == edge.to_node:
+        if node.node_type != "gate" and node.on_error == edge.to_node:
             return state.with_node(replace(node, on_error=None))
         return state
     if edge.edge_type in ("route_true", "route_false"):
@@ -1808,7 +1818,7 @@ def _execute_splice_transform(
             rejected_component=None,
         )
     try:
-        reconciled = reconcile_authoritative_reviews(state, proposed)
+        reconciled = reconcile_authoritative_reviews(state, proposed, turn_start=context.turn_start_state)
     except (KeyError, TypeError, ValueError) as exc:
         return _saved_graph_rejection_result(
             state,
@@ -2001,7 +2011,6 @@ def _execute_upsert_edge(
     node's connection field so that generate_yaml() produces a
     working pipeline.  Edges to non-output nodes are visual only.
     """
-    del context  # unused; signature uniformity with the other handlers.
     from_node = validated.from_node
     to_node = validated.to_node
     edge_type = validated.edge_type
@@ -2067,7 +2076,7 @@ def _execute_upsert_edge(
     if invariant_error is not None:
         message, error_code = invariant_error
         return _saved_graph_rejection_result(state, message, error_code=error_code, rejected_component=None)
-    reconciled = _reconcile_graph_mutation_reviews(state, new_state)
+    reconciled = _reconcile_graph_mutation_reviews(state, new_state, turn_start=context.turn_start_state)
     if type(reconciled) is ToolResult:
         return reconciled
     return _mutation_result(cast(CompositionState, reconciled), (from_node, to_node))
@@ -2076,6 +2085,8 @@ def _execute_upsert_edge(
 def _reconcile_graph_mutation_reviews(
     state: CompositionState,
     proposed: CompositionState,
+    *,
+    turn_start: CompositionState | None,
 ) -> CompositionState | ToolResult:
     """Reconcile resolved reviews after a graph-only mutation.
 
@@ -2088,7 +2099,7 @@ def _reconcile_graph_mutation_reviews(
     ``upsert_node`` use.
     """
     try:
-        return reconcile_authoritative_reviews(state, proposed)
+        return reconcile_authoritative_reviews(state, proposed, turn_start=turn_start)
     except (KeyError, TypeError, ValueError) as exc:
         return _saved_graph_rejection_result(
             state,
@@ -2104,7 +2115,6 @@ def _execute_remove_node(
     context: ToolContext,
 ) -> ToolResult:
     """Remove a node and its edges."""
-    del context  # unused; signature uniformity with the other handlers.
     node_id = validated.id
 
     # Collect affected nodes before removal (edges that reference this node)
@@ -2120,7 +2130,7 @@ def _execute_remove_node(
             state, f"Node '{node_id}' not found.", error_code="node_not_found", rejected_component=f"node:{node_id}"
         )
 
-    reconciled = _reconcile_graph_mutation_reviews(state, new_state)
+    reconciled = _reconcile_graph_mutation_reviews(state, new_state, turn_start=context.turn_start_state)
     if type(reconciled) is ToolResult:
         return reconciled
     return _mutation_result(cast(CompositionState, reconciled), tuple(sorted(affected)))
@@ -2132,7 +2142,6 @@ def _execute_remove_edge(
     context: ToolContext,
 ) -> ToolResult:
     """Remove an edge."""
-    del context  # unused; signature uniformity with the other handlers.
     edge_id = validated.id
 
     # Find the edge to get affected nodes
@@ -2147,7 +2156,7 @@ def _execute_remove_edge(
     if not _sink_route_still_expressed(new_state, edge):
         new_state = _clear_removed_sink_edge_route(new_state, edge)
 
-    reconciled = _reconcile_graph_mutation_reviews(state, new_state)
+    reconciled = _reconcile_graph_mutation_reviews(state, new_state, turn_start=context.turn_start_state)
     if type(reconciled) is ToolResult:
         return reconciled
     return _mutation_result(cast(CompositionState, reconciled), affected)
@@ -2468,7 +2477,7 @@ def _apply_guarded_node_option_patch(
             recomputed_artifact_hash = approved_prompt_artifact_hash_from_options(current.options)
             if recomputed_artifact_hash is not None and current.options["approved_prompt_artifact_hash"] != recomputed_artifact_hash:
                 raise ValueError("Stored approved_prompt_artifact_hash does not match the current prompt artifact")
-        new_state = reconcile_authoritative_reviews(state, proposed_state)
+        new_state = reconcile_authoritative_reviews(state, proposed_state, turn_start=context.turn_start_state)
     except (KeyError, TypeError, ValueError) as exc:
         return _saved_graph_rejection_result(
             state,

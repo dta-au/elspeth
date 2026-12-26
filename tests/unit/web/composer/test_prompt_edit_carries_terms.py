@@ -78,7 +78,7 @@ def test_after_a_carried_edit_the_prompt_review_row_is_pending(shape: str, edit:
     previous = state.with_node(replace(state.nodes[0], options=options))
     proposed = state.with_node(replace(state.nodes[0], options=edited_options))
 
-    reconciled = reconcile_authoritative_reviews(previous, proposed).nodes[0].options
+    reconciled = reconcile_authoritative_reviews(previous, proposed, turn_start=None).nodes[0].options
 
     rows = {row["id"]: row for row in reconciled["interpretation_requirements"]}
     assert rows["category"] == next(row for row in options["interpretation_requirements"] if row["id"] == "category")

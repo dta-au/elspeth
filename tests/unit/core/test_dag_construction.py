@@ -970,6 +970,7 @@ class TestExecutionGraphFromConfig:
                     GateSettings,
                     name="safety_gate",
                     condition="row['suspicious'] == True",
+                    on_error="discard",
                     routes={"true": "flagged", "false": "results"},
                 ),
             ],
@@ -1023,6 +1024,7 @@ class TestExecutionGraphFromConfig:
                     GateSettings,
                     name="bad_gate",
                     condition="True",
+                    on_error="discard",
                     routes={"true": "nonexistent_sink", "false": "output"},
                 ),
             ],
@@ -1258,8 +1260,15 @@ class TestExecutionGraphFromConfig:
                 ),
             ],
             gates=[
-                _gate_settings(GateSettings, name="g1", condition="True", routes={"true": "g2_in", "false": "flagged"}),
-                _gate_settings(GateSettings, name="g2", input="g2_in", condition="True", routes={"true": "output", "false": "output"}),
+                _gate_settings(GateSettings, name="g1", condition="True", on_error="discard", routes={"true": "g2_in", "false": "flagged"}),
+                _gate_settings(
+                    GateSettings,
+                    name="g2",
+                    input="g2_in",
+                    condition="True",
+                    on_error="discard",
+                    routes={"true": "output", "false": "output"},
+                ),
             ],
             sinks={
                 "output": SinkSettings(

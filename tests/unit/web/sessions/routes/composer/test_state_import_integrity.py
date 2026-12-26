@@ -316,6 +316,9 @@ def _yaml_with_decision(component: str, user_term: str) -> str:
         pytest.param("Source 'source'", _UNKNOWN_TERM, id="source-unknown-term"),
         pytest.param("Node 'score'", _UNKNOWN_TERM, id="node-unknown-term"),
         pytest.param("Sink 'main'", "drop_raw_html_fields", id="sink-registered-term"),
+        pytest.param("Node 'score'", "'prompt_injection_shield_recommendation '", id="node-blank-behind"),
+        pytest.param("Node 'score'", "' prompt_injection_shield_recommendation'", id="node-blank-before"),
+        pytest.param("Node 'score'", '"prompt_injection_shield_recommendation\\u00a0"', id="node-no-break-space"),
     ],
 )
 async def test_import_refuses_a_review_row_that_the_saved_pipeline_could_not_hold(tmp_path: Path, component: str, user_term: str) -> None:

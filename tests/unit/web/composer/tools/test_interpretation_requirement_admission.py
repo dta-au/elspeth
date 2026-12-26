@@ -1655,9 +1655,9 @@ def test_internal_revalidation_normalizes_trusted_legacy_pending_row_once() -> N
     legacy_pending = {
         "id": "trusted-legacy-id",
         "kind": "pipeline_decision",
-        "user_term": "trusted_legacy_term",
+        "user_term": "drop_raw_html_fields",
         "status": "pending",
-        "draft": "Review the trusted legacy decision.",
+        "draft": "Drop the scraped raw HTML and fingerprint fields before saving the output.",
     }
 
     result = _execute(

@@ -54,6 +54,7 @@ gates:
   - name: split
     input: buffered
     condition: "row['v'] < 3"
+    on_error: discard
     routes: {{"true": other, "false": out}}
 """
 

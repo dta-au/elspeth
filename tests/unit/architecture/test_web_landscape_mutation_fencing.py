@@ -892,7 +892,11 @@ _EXPECTED_DML_COUNT = 269
 # against the base tree: three moved, 270 remain, write set unchanged.
 # The grade update of the former purge, a4f2c3af5ca85199, is deleted: it had no caller. Measured
 # by the gate's scanner against the base tree: one gone, none new, 269 remain, write set unchanged.
-_EXPECTED_DML_INVENTORY_SHA256 = "4b3429715d79134f3a66f6b9d21afb58939945e582e8f0bcaad37c6cf775f849"
+# The member insert of retry_batch and the insert of begin_node_states_many return the rows
+# they wrote, which are counted instead of the driver's row count: 5d82bd4bfb3e493a ->
+# b34f43446cff7b89 and 282125e94dd77df6 -> 7a0b3ffaa332d417. Measured by the gate's scanner
+# against the base tree: two moved, 269 remain, write set unchanged.
+_EXPECTED_DML_INVENTORY_SHA256 = "56cd9f384281de17dbede0e944bcc8a064537c903342c024e5ff7a5e37235be4"
 _EXPECTED_DML_WRITE_SET: frozenset[tuple[str, str]] = frozenset(
     {
         ("aggregation_result_members", "insert"),

@@ -197,7 +197,7 @@ class TestSetPipeline:
     def test_set_pipeline_rejects_a_plugin_on_a_gate_without_mutating_state(self) -> None:
         """The whole atomic replacement rolls back; the stray plugin never reaches the state."""
         state = _empty_state()
-        args = self._gate_pipeline_args(on_error=None, include_on_error=False)
+        args = self._gate_pipeline_args(on_error="discard", include_on_error=True)
         args["nodes"][0]["plugin"] = "fork"
 
         result = execute_tool("set_pipeline", args, state, _mock_catalog())
@@ -217,16 +217,39 @@ class TestSetPipeline:
         assert result.validation.is_valid is True
         assert result.updated_state.version == 2  # incremented from 1
 
-    def test_set_pipeline_gate_omitted_on_error_preserves_fail_fast_policy(self) -> None:
-        result = execute_tool(
-            "set_pipeline",
-            self._gate_pipeline_args(on_error=None, include_on_error=False),
-            _empty_state(),
-            _mock_catalog(),
-        )
+    @pytest.mark.parametrize(("include", "choice"), [(False, None), (True, None), (True, "   ")], ids=["missing", "null", "blank"])
+    def test_set_pipeline_refuses_a_gate_without_an_explicit_failure_choice(self, include: bool, choice: str | None) -> None:
+        state = _empty_state()
+        result = execute_tool("set_pipeline", self._gate_pipeline_args(on_error=choice, include_on_error=include), state, _mock_catalog())
 
-        assert result.success is True
-        assert result.updated_state.nodes[0].on_error is None
+        assert result.success is False
+        assert result.updated_state == state
+        error = result.validation.errors[0]
+        assert error.error_code == "failure_route_required"
+        assert "on_error" in error.message and "'discard'" in error.message and "named route" in error.message
+
+    def test_set_pipeline_does_not_reuse_a_gate_failure_choice(self) -> None:
+        catalog = _mock_catalog()
+        saved = execute_tool(
+            "set_pipeline", self._gate_pipeline_args(on_error="gate_errors", include_on_error=True), _empty_state(), catalog
+        )
+        assert saved.success
+        args = self._gate_pipeline_args(on_error="gate_errors", include_on_error=True)
+        del args["nodes"][0]["on_error"]
+
+        result = execute_tool("set_pipeline", args, saved.updated_state, catalog)
+
+        assert not result.success
+        assert result.validation.errors[0].error_code == "failure_route_required"
+        assert result.updated_state == saved.updated_state
+        assert result.updated_state.nodes[0].on_error == "gate_errors"
+
+    def test_set_pipeline_reports_an_unknown_gate_error_sink(self) -> None:
+        args = self._gate_pipeline_args(on_error="unknown", include_on_error=True)
+        result = execute_tool("set_pipeline", args, _empty_state(), _mock_catalog())
+
+        assert not result.validation.is_valid
+        assert "gate_on_error_unknown_sink" in {error.error_code for error in result.validation.errors}
 
     @pytest.mark.parametrize("on_error", ["discard", "gate_errors"])
     def test_set_pipeline_gate_accepts_explicit_non_empty_on_error_policy(self, on_error: str) -> None:
@@ -1965,7 +1988,7 @@ class TestSetPipeline:
                 "plugin": None,
                 "input": "source_out",
                 "on_success": None,
-                "on_error": None,
+                "on_error": "discard",
                 "options": {},
                 "condition": "__import__('os').system('whoami')",
                 "routes": {"true": "main", "false": "main"},
@@ -1988,7 +2011,7 @@ class TestSetPipeline:
                 "plugin": None,
                 "input": "source_out",
                 "on_success": None,
-                "on_error": None,
+                "on_error": "discard",
                 "options": {},
                 "condition": "row['x'] >>>= 5",
                 "routes": {"true": "main", "false": "main"},
@@ -2066,7 +2089,7 @@ class TestSetPipeline:
                 "plugin": None,
                 "input": "source_out",
                 "on_success": None,
-                "on_error": None,
+                "on_error": "discard",
                 "options": {},
                 "condition": "row['score'] >= 0.5",
                 "routes": {"true": "main", "false": "main"},

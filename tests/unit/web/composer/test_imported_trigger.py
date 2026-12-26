@@ -2,8 +2,7 @@
 
 The draft is stored and marked invalid so that the user can repair it. Every
 reader of the draft must therefore show such a value instead of failing on it.
-The known values are an aggregation's trigger and an empty ``on_error`` of a
-gate; the last test goes through every field that the import reads.
+An aggregation's trigger can be invalid. A gate must name its error route at import.
 """
 
 from __future__ import annotations
@@ -149,14 +148,23 @@ async def test_a_turn_that_reads_an_imported_draft_shows_its_trigger_and_ends(tr
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("on_error", ["discard", ""], ids=["control-fits", "empty"])
-async def test_a_turn_that_reads_an_imported_gate_shows_its_on_error_and_ends(on_error: str) -> None:
-    data, reply = await _turn(
-        composition_state_from_runtime_yaml(_GATE.replace("ON_ERROR", json.dumps(on_error))), "set_pipeline_arguments"
-    )
+@pytest.mark.parametrize("on_error", ["discard", "totals", ""])
+async def test_a_turn_that_reads_a_gate_shows_its_stored_on_error_and_ends(on_error: str) -> None:
+    if on_error:
+        state = composition_state_from_runtime_yaml(_GATE.replace("ON_ERROR", json.dumps(on_error)))
+    else:
+        state = composition_state_from_runtime_yaml(_GATE.replace("ON_ERROR", "discard"))
+        state = replace(state, nodes=(replace(state.nodes[0], on_error=""),))
+    data, reply = await _turn(state, "set_pipeline_arguments")
 
     assert _node(data)["on_error"] == on_error
     assert reply
+
+
+def test_import_refuses_an_empty_gate_error_route() -> None:
+    with pytest.raises(RuntimeYamlImportError, match="on_error") as caught:
+        composition_state_from_runtime_yaml(_GATE.replace("ON_ERROR", "''"))
+    assert "sink name" in str(caught.value) and "'discard'" in str(caught.value)
 
 
 @pytest.mark.parametrize("arguments", _VIEWS)
@@ -529,7 +537,7 @@ def test_control_the_import_refuses_a_wrong_failure_choice_of_an_aggregation(on_
         pytest.param(_DRAFT.replace("TRIGGER", '{"count": "five"}'), "aggregations.0.trigger.count", id="text-as-count"),
         pytest.param(_DRAFT.replace("TRIGGER", '{"batch": {"size": 5}}'), "aggregations.0.trigger.batch", id="nested"),
         pytest.param(_GATE.replace("ON_ERROR", "discard"), None, id="control-on-error-fits"),
-        pytest.param(_GATE.replace("ON_ERROR", "''"), "gates.0.on_error", id="empty-on-error"),
+        pytest.param(_GATE.replace("ON_ERROR", "discard"), "Gate 'split' has no on_error", id="empty-on-error"),
     ],
 )
 def test_the_run_check_refuses_an_unfit_draft_and_names_the_field(tmp_path: Path, text: str, refusal: str | None) -> None:
@@ -539,6 +547,8 @@ def test_the_run_check_refuses_an_unfit_draft_and_names_the_field(tmp_path: Path
     sink = tmp_path / "outputs" / "offline-test" / "out.jsonl"
     sink.parent.mkdir(parents=True)
     state = composition_state_from_runtime_yaml(text.replace("input.csv", str(source)).replace("out.jsonl", str(sink)))
+    if refusal == "Gate 'split' has no on_error":
+        state = replace(state, nodes=(replace(state.nodes[0], on_error=""),))
 
     result = validate_pipeline_for_trained_operator(state, _make_settings(str(tmp_path)), yaml_generator, session_id="offline-test")
 

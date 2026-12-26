@@ -78,6 +78,7 @@ def test_fork_identity_gate_recopies_bound_type_and_delivers(tmp_path: Path, mon
                 "name": "split_after_vt",
                 "input": "calculated",
                 "condition": "True",
+                "on_error": "discard",
                 "routes": {"true": "fork", "false": "output"},
                 "fork_to": ["path_a", "path_b"],
             }

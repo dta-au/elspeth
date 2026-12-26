@@ -155,6 +155,7 @@ def _yaml_for_gate_route(rows: list[dict[str, object]]) -> str:
                 "name": "gate",
                 "input": "default",
                 "condition": "row['route'] == 'move'",
+                "on_error": "discard",
                 "routes": {"true": "routed", "false": "gate_default_sink"},
             }
         ],

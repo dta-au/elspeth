@@ -106,7 +106,7 @@ def test_preservation_guard_refuses_a_stored_earlier_release_review() -> None:
 def test_reconcile_refuses_a_stored_earlier_release_review_instead_of_leaving_it_behind() -> None:
     stored = _stored_state()
     with pytest.raises(UnregisteredStoredDecisionReviewError) as raised:
-        reconcile_authoritative_reviews(stored, _without_row(stored, EARLIER_RELEASE_NODE_ID))
+        reconcile_authoritative_reviews(stored, _without_row(stored, EARLIER_RELEASE_NODE_ID), turn_start=None)
     _assert_refused(raised, EARLIER_RELEASE_NODE_ID)
 
 

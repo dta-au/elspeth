@@ -105,6 +105,7 @@ gates:
   - name: best
     input: ranked
     condition: "row['rank_rank'] == 1"
+    on_error: discard
     routes: {{"true": out, "false": discard}}
 """
         )
@@ -113,6 +114,7 @@ gates:
   - name: split
     input: source_rows
     condition: "True"
+    on_error: discard
     routes: {"true": fork, "false": discard}
     fork_to: [left, right]
 """
@@ -125,19 +127,23 @@ gates:
   - name: inner
     input: left
     condition: "True"
+    on_error: discard
     routes: {{"true": fork, "false": discard}}
     fork_to: [alpha, beta]
   - name: route
     input: {routed}
     condition: "True"
+    on_error: discard
     routes: {{"true": out, "false": discard}}
   - name: drop_alpha
     input: {discarded}
     condition: "True"
+    on_error: discard
     routes: {{"true": discard, "false": out}}
   - name: drop_beta
     input: beta
     condition: "True"
+    on_error: discard
     routes: {{"true": discard, "false": out}}
 """
         )

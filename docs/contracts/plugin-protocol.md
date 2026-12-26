@@ -1325,6 +1325,7 @@ pipeline:
     routes:
       high: continue          # Continue to next node
       low: review_sink        # Route to named sink
+    on_error: review_sink
 
   - transform: enrich_data
 
@@ -1440,6 +1441,7 @@ pipeline:
       - sentiment_path
       - entity_path
       - summary_path
+    on_error: discard
 
   # Parallel paths defined separately
   paths:

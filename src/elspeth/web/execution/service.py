@@ -235,6 +235,7 @@ from elspeth.web.execution.schemas import (
     ValidationReadiness,
     ValidationReadinessBlocker,
     ValidationResult,
+    ValidationWarning,
 )
 from elspeth.web.execution.secret_guard import (
     ExecutionSecretApprovalRequired,
@@ -561,7 +562,14 @@ def _merge_authoritative_proof_diagnostics(
     affected_nodes: list[str] = []
     errors: list[ValidationError] = []
     blockers: list[ValidationReadinessBlocker] = []
-    for diagnostic in bounded_blocking:
+    warnings = list(result.warnings)
+    existing = {(w.warning_code, w.component_id, w.component_type, w.message) for w in warnings}
+    seen: set[tuple[str, str | None, str, str, str | None]] = set()
+    components: set[tuple[str, str | None]] = set()
+    first: list[ValidationWarning] = []
+    additional: list[ValidationWarning] = []
+    advisory = [diagnostic for diagnostic in diagnostics if diagnostic["severity"] == "warning"]
+    for diagnostic in (*bounded_blocking, *advisory):
         code = _bounded_proof_text(diagnostic["code"], field_name="code")
         message = _bounded_proof_text(diagnostic["message"], field_name="message")
         repair = diagnostic["suggested_repair"]
@@ -571,9 +579,33 @@ def _merge_authoritative_proof_diagnostics(
             raise RuntimeError("proof diagnostic evidence_locator must be a mapping")
         raw_node_id = evidence["node_id"] if "node_id" in evidence else None
         node_id = raw_node_id if type(raw_node_id) is str and raw_node_id else None
+        component_type = _proof_component_type(code, evidence)
+        if diagnostic["severity"] == "warning":
+            original = diagnostic["message"]
+            source = evidence["source_name"] if "source_name" in evidence else None
+            key = (code, node_id, component_type, original)
+            if key in existing or (*key, source) in seen:
+                continue
+            seen.add((*key, source))
+            component = (component_type, node_id)
+            # Reserve one place per component before filling the remaining places.
+            target = additional if component in components else first
+            components.add(component)
+            if len(target) < _MAX_AUTHORITATIVE_PROOF_DIAGNOSTICS:
+                if source is not None:
+                    message = _bounded_proof_text(f"Source '{source}': {message}", field_name="message")
+                target.append(
+                    ValidationWarning(
+                        component_id=node_id,
+                        component_type=component_type,
+                        message=message,
+                        suggestion=suggestion,
+                        warning_code=code,
+                    )
+                )
+            continue
         if node_id is not None and node_id not in affected_nodes:
             affected_nodes.append(node_id)
-        component_type = _proof_component_type(code, evidence)
         errors.append(
             ValidationError(
                 component_id=node_id,
@@ -594,6 +626,19 @@ def _merge_authoritative_proof_diagnostics(
             )
         )
 
+    warnings.extend((first + additional)[:_MAX_AUTHORITATIVE_PROOF_DIAGNOSTICS])
+    omitted = len(seen) - _MAX_AUTHORITATIVE_PROOF_DIAGNOSTICS
+    if omitted > 0:
+        warnings.append(
+            ValidationWarning(
+                component_id=None,
+                component_type="pipeline",
+                warning_code="proof_diagnostics",
+                suggestion=None,
+                message=f"{omitted} additional source proof warning(s) omitted from this response.",
+            )
+        )
+
     proof_check = ValidationCheck(
         name=CHECK_PROOF_DIAGNOSTICS,
         passed=not blocking,
@@ -607,7 +652,7 @@ def _merge_authoritative_proof_diagnostics(
     )
     checks = _insert_proof_check(result.checks, proof_check)
     if not blocking:
-        return result.model_copy(update={"checks": checks})
+        return result.model_copy(update={"checks": checks, "warnings": warnings})
 
     if len(blocking) > len(bounded_blocking):
         blockers.append(
@@ -627,6 +672,7 @@ def _merge_authoritative_proof_diagnostics(
         update={
             "is_valid": False,
             "checks": checks,
+            "warnings": warnings,
             "errors": [*result.errors, *errors],
             "readiness": ValidationReadiness(
                 authoring_valid=result.readiness.authoring_valid

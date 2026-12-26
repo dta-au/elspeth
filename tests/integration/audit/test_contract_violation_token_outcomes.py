@@ -582,6 +582,7 @@ def _run_fork_coalesce_to_eof_flush_crash(
         name="fork_gate",
         input="to_gate",
         condition="True",
+        on_error="discard",
         routes={"true": "fork", "false": "default"},
         fork_to=["path_a", "path_b"],
     )

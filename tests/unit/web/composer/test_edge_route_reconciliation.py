@@ -303,6 +303,20 @@ class TestEdgeLowerabilityAdmission:
             ("set_output", _output_args("out_sink")),
         )
 
+    @pytest.mark.parametrize("remove", [True, False], ids=["removed", "replaced"])
+    def test_removing_a_stored_gate_error_edge_keeps_the_node_choice(self, remove: bool) -> None:
+        state = self._gate_state()
+        gate = replace(_node(state, "g1"), on_error="out_sink")
+        edge = EdgeSpec(id="e1", from_node="g1", to_node="out_sink", edge_type="on_error", label=None)
+        state = state.with_node(gate).with_edge(edge)
+        if remove:
+            result = execute_tool("remove_edge", {"id": edge.id}, state, self._catalog())
+        else:
+            result = execute_tool("upsert_edge", _edge_args(edge.id, "g1", "t2", "on_success"), state, self._catalog())
+        assert result.success, result.validation.errors
+        assert edge not in result.updated_state.edges
+        assert _node(result.updated_state, "g1").on_error == "out_sink"
+
     def test_queue_on_success_edge_to_sink_rejected(self) -> None:
         state = self._queue_state()
         result = execute_tool("upsert_edge", _edge_args("e1", "inbound", "out_sink", "on_success"), state, self._catalog())
@@ -373,6 +387,7 @@ class TestEdgeLowerabilityAdmission:
                 {
                     "id": "g1",
                     "node_type": "gate",
+                    "on_error": "discard",
                     "plugin": None,
                     "input": "in",
                     "on_success": None,
@@ -479,6 +494,7 @@ class TestStageOneGateStructuralParity:
                     "g1",
                     "gate",
                     input_="in",
+                    on_error="discard",
                     condition=condition,
                     routes=routes,
                     fork_to=fork_to,
@@ -866,7 +882,8 @@ def test_graph_late_review_refusal_preserves_private_changes_and_saved_review_an
     anchors, before = _node(state, reviewed_node).options, state.to_dict()
     observed = []
 
-    def reconcile(previous: CompositionState, proposed: CompositionState) -> CompositionState:
+    def reconcile(previous: CompositionState, proposed: CompositionState, *, turn_start: CompositionState | None) -> CompositionState:
+        assert turn_start is None
         assert previous is state and proposed is not previous and proposed.version > previous.version
         assert proposed.nodes != previous.nodes or proposed.edges != previous.edges
         if tool == "upsert_edge":

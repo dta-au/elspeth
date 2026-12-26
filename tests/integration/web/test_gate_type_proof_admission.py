@@ -97,7 +97,7 @@ def _state(
             plugin=None,
             input=gate_input,
             on_success=None,
-            on_error=None,
+            on_error="discard",
             options={},
             condition="row['amount'] > 500",
             routes={"true": "high_value", "false": "standard"},

@@ -19,6 +19,8 @@ gates:
   routes:
     'true': corporate
     'false': non_corporate
+  # The source requires a text category.
+  on_error: discard
 sinks:
   non_corporate:
     plugin: csv
