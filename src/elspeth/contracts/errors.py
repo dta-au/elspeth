@@ -1081,6 +1081,7 @@ class GracefulShutdownError(Exception):
         )
 
 
+# TIER-2: Control-flow signal for a stop (SIGINT/SIGTERM or a cancel) in the wait for a held lock at a start or takeover — not an audit fault.
 class RunStartStoppedError(GracefulShutdownError):
     """A stop ended the start or the takeover of a run while it waited for a held lock. No row was read."""
 
