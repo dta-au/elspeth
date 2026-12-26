@@ -1716,8 +1716,9 @@ class ExecutionServiceImpl:
         # failure that showed it; replaced as a whole.
         self._damaged_runs: Mapping[str, str] = {}
         # Runs whose worker failed without an ending, with the failure that was
-        # logged. Each recovery pass may start such a run again.
-        self._left_open: dict[str, tuple[str, ...]] = {}
+        # logged, and whether as the run's failure. Each recovery pass may
+        # start such a run again.
+        self._left_open: dict[str, tuple[tuple[str, ...], bool]] = {}
         self._lease_completion_futures: set[Future[None]] = set()
         # Runs whose worker reached the engine and then left them to recovery,
         # by the obligation that still holds their session lease. The worker
@@ -6081,11 +6082,15 @@ class ExecutionServiceImpl:
             # An error that says nothing about how the run would go on is the
             # worker's, and the run's only once its audit record ends it below.
             class_chain = tuple(_exception_class_chain(exc))
-            logged = self._left_open.get(run_id) == class_chain
+            earlier_chain, failure_logged = self._left_open.get(run_id, ((), False))
+            logged = earlier_chain == class_chain
             only_the_worker_ended = self._waits_for_its_repair(exc)
-            tells_failure = exc is not diagnosed_failure and (may_have_an_audit_record or not exc_is_signal) and not logged
+            tells_failure = (
+                exc is not diagnosed_failure and (may_have_an_audit_record or not exc_is_signal) and not (logged and failure_logged)
+            )
             if tells_failure and only_the_worker_ended:
-                _log_worker_ended_early(run_id=run_id, exc=exc, failed_node_id=failed_node_id)
+                if not logged:
+                    _log_worker_ended_early(run_id=run_id, exc=exc, failed_node_id=failed_node_id)
             elif tells_failure:
                 _log_failure_before_recording("run_pipeline_failed", run_id=run_id, exc=exc, failed_node_id=failed_node_id)
             # Only a run that recovery started reads kept inputs, and it does so
@@ -6104,7 +6109,7 @@ class ExecutionServiceImpl:
                         handed_to_engine=handed_to_engine,
                         operator_action="none; the next recovery pass settles or continues this run",
                     )
-                self._left_open[run_id] = class_chain
+                self._left_open[run_id] = (class_chain, not only_the_worker_ended or (logged and failure_logged))
                 if handed_to_engine:
                     # A failure before the engine waits for the periodic pass:
                     # asking at once would repeat the same setup at once.

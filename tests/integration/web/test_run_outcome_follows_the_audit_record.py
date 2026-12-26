@@ -141,6 +141,11 @@ def told(run: _HeldRun, message: str) -> str:
     return f"{message} {WRITTEN_AGAIN if rows_written else NOTHING_WRITTEN}"
 
 
+def _told(logs: list[Any], run: _HeldRun, event: str) -> list[Any]:
+    """The lines of this event about the run."""
+    return [entry for entry in logs if entry["event"] == event and entry.get("run_id") == run.run_id]
+
+
 def _early_requests(run: _HeldRun, monkeypatch: pytest.MonkeyPatch) -> list[str]:
     """Every early recovery pass asked for from here on, by run."""
     requests: list[str] = []
@@ -337,11 +342,16 @@ async def test_a_worker_that_finds_its_runs_own_record_damaged_records_nothing_a
 
 
 @pytest.mark.integration
+@pytest.mark.parametrize("left_open_before", [False, True], ids=["the first worker", "a later worker with the same error"])
 @_bounded
 async def test_a_worker_that_finds_the_audit_store_itself_damaged_records_its_run_as_failed(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, left_open_before: bool
 ) -> None:
-    """A store that is no database any more is an answer: a run left on it would fail every recovery pass. Its own error is still told."""
+    """A store that is no database any more is an answer: a run left on it would fail every recovery pass.
+
+    Its own error is still told, once, and so is the run's failure: also when
+    an earlier worker left the run open with the same error.
+    """
     no_database = tmp_path / "no-database.db"
     no_database.write_bytes(b"this is not a database file" * 200)
     with structlog.testing.capture_logs() as logs:
@@ -351,15 +361,34 @@ async def test_a_worker_that_finds_the_audit_store_itself_damaged_records_its_ru
             def read_a_damaged_store(settings: Any, run_id: str) -> Any:
                 return read(settings.model_copy(update={"landscape_url": f"sqlite:///{no_database}"}), run_id)
 
+            coordinator = _coordinator(run)
+            if left_open_before:
+                await _leave_the_run_to_driven_passes(run, monkeypatch)
+                # The first takeover that the store does not answer for: its error is told, and the run is left once more.
+                with _audit_store_held(run):
+                    await coordinator.recover()
+                    await run.until(lambda: len(_told(logs, run, "run_worker_ended_early")) == 2)
+                    await run.until(run.thread_has_left_the_run)
+                    await run.until(lambda: not _lease_is_held(run))
             monkeypatch.setattr(service_module, "read_audit_run_status", read_a_damaged_store)
             with _audit_store_held(run):
-                held_until = asyncio.create_task(run.until(lambda: "run_worker_ended_early" in {entry["event"] for entry in logs}))
-                run.release.set()
-                await held_until
+                if left_open_before:
+                    # The next one meets the same error, and this time the run has failed.
+                    await coordinator.recover()
+                    await run.until(lambda: "run_audit_record_not_read" in {entry["event"] for entry in logs})
+                else:
+                    held_until = asyncio.create_task(run.until(lambda: "run_worker_ended_early" in {entry["event"] for entry in logs}))
+                    run.release.set()
+                    await held_until
             await run.until(lambda: run.stored_status() != "running")
             assert (run.stored_status(), run.output_finalisations) == ("failed", [False])
     told = [entry["event"] for entry in logs if "run_id" in entry and entry["run_id"] == run.run_id]
-    assert (told.count("run_worker_ended_early"), told.count("run_pipeline_failed")) == (1, 1)
+    (failed,) = _told(logs, run, "run_pipeline_failed")
+    ended_early = [entry["exc_class_chain"] for entry in _told(logs, run, "run_worker_ended_early")]
+    # Each error once, however many workers met it, and the last one is the run's failure.
+    assert len(ended_early) == (2 if left_open_before else 1)
+    assert ended_early[0] not in ended_early[1:]
+    assert failed["exc_class_chain"] == ended_early[-1]
     assert told.index("run_worker_ended_early") < told.index("run_audit_record_not_read") < told.index("run_pipeline_failed")
     assert [entry["unanswered"] for entry in logs if entry["event"] == "run_audit_record_not_read"] == [False]
 
