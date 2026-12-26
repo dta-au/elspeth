@@ -900,15 +900,17 @@ class TestFactsToDict:
         "facts,expected",
         [
             (
-                SourceInspectionFacts("text", {"filename": "a.txt"}, (0, 1), 0, None, None, (), ()),
-                '{"source_kind": "text", "redacted_identity": {"filename": "a.txt"}, "byte_range_inspected": [0, 1], '
+                SourceInspectionFacts(
+                    "text", {"filename": "a.txt", "mime_type": "text/plain", "byte_size": "1"}, (0, 1), 0, None, None, (), ()
+                ),
+                '{"source_kind": "text", "redacted_identity": {"filename": "a.txt", "mime_type": "text/plain", "byte_size": "1"}, "byte_range_inspected": [0, 1], '
                 '"sample_row_count": 0, "observed_headers": null, "inferred_types": null, "url_candidates": [], '
                 '"warnings": [], "runtime_headers": null, "field_name_mapping": null}',
             ),
             (
                 SourceInspectionFacts(
                     source_kind="csv",
-                    redacted_identity={"filename": "a.csv"},
+                    redacted_identity={"filename": "a.csv", "mime_type": "text/csv", "byte_size": "5"},
                     byte_range_inspected=(0, 5),
                     sample_row_count=1,
                     observed_headers=("ID",),
@@ -918,7 +920,7 @@ class TestFactsToDict:
                     runtime_headers=("id",),
                     field_name_mapping={"ID": "id"},
                 ),
-                '{"source_kind": "csv", "redacted_identity": {"filename": "a.csv"}, "byte_range_inspected": [0, 5], '
+                '{"source_kind": "csv", "redacted_identity": {"filename": "a.csv", "mime_type": "text/csv", "byte_size": "5"}, "byte_range_inspected": [0, 5], '
                 '"sample_row_count": 1, "observed_headers": ["ID"], "inferred_types": {"ID": "int"}, '
                 '"url_candidates": ["https://example.org"], "warnings": ["truncated"], "runtime_headers": ["id"], '
                 '"field_name_mapping": {"ID": "id"}}',

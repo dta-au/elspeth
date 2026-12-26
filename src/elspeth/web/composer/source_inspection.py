@@ -39,7 +39,6 @@ from elspeth.contracts.blobs import BlobContentMissingError, BlobIntegrityError
 from elspeth.contracts.freeze import freeze_fields
 from elspeth.contracts.json_parser import parse_json_strict
 from elspeth.contracts.literal_values import literal_values
-from elspeth.contracts.open_mappings import UnparsedObject
 from elspeth.contracts.schema import FieldDefinition
 from elspeth.plugins.infrastructure.text_decoding import decoding_codec
 from elspeth.plugins.sources.field_normalization import ExternalHeaderError, extend_field_resolution, resolve_field_names
@@ -1139,11 +1138,7 @@ class SourceInspectionWire(TypedDict):
 
 
 def facts_to_dict(facts: SourceInspectionFacts) -> SourceInspectionWire:
-    """Serialize facts into a JSON-safe dict for tool results / proof diagnostics.
-
-    Used by ``inspect_source`` MCP tool and by ``preview_pipeline``'s proof
-    step so consumers can iterate without depending on the dataclass shape.
-    """
+    """Write the facts out as fresh JSON containers, for the ``inspect_source`` answer."""
     return {
         "source_kind": facts.source_kind,
         "redacted_identity": dict(facts.redacted_identity),
@@ -1279,7 +1274,7 @@ def _strict_inferred_types(value: Any) -> dict[str, InferredType] | None:
     return result
 
 
-def facts_from_dict(d: UnparsedObject) -> SourceInspectionFacts:
+def facts_from_dict(d: Mapping[str, Any]) -> SourceInspectionFacts:
     """Reconstruct persisted inspection facts. Tier 1 strict, no fabrication."""
     try:
         source_kind_raw = d["source_kind"]

@@ -8,7 +8,8 @@ from typing import Annotated, Any, ReadOnly, Required, TypeAliasType, Union, get
 from unittest.mock import patch
 
 import pytest
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel, TypeAdapter, ValidationError
+from pydantic_core import PydanticSerializationError
 
 from elspeth.contracts.declaration_contracts import resolve_payload_schema_key_sets
 from elspeth.contracts.errors import AuditIntegrityError, FrameworkBugError
@@ -268,7 +269,7 @@ def test_assistance_example_wire_has_fresh_containers() -> None:
         "suggested_fixes": [],
         "examples": [
             {"title": "Fields", "before": {"fields": ["a"]}, "after": {"fields": ["b"]}},
-            {"title": "Empty", "before": None, "after": None},
+            {"title": "Empty", "before": {}, "after": None},
         ],
         "composer_hints": [],
     }
@@ -276,6 +277,10 @@ def test_assistance_example_wire_has_fresh_containers() -> None:
     response = responses.AssistanceResponse.model_validate(json.loads(expected_json))
     first = response.model_dump(mode="json")
     second = response.model_dump(mode="json")
+    assert TypeAdapter(responses.AssistanceExample).json_schema(mode="serialization") == {
+        "$defs": {"JsonValue": {}},
+        "$ref": "#/$defs/JsonValue",
+    }
     assert first == second == expected
     assert json.dumps(first) == json.dumps(second) == expected_json
     assert first is not second
@@ -286,7 +291,27 @@ def test_assistance_example_wire_has_fresh_containers() -> None:
         for key in ("before", "after"):
             if left[key] is not None:
                 assert left[key] is not right[key]
-                assert left[key]["fields"] is not right[key]["fields"]
+                assert all(left[key][name] is not right[key][name] for name in left[key])
+
+
+@pytest.mark.parametrize("side", ["before", "after"])
+@pytest.mark.parametrize("damaged", ["text", 1, ("a",)])
+def test_assistance_example_that_is_neither_object_nor_null_is_refused(side: str, damaged: object) -> None:
+    response = responses.AssistanceResponse.model_validate(
+        {
+            "plugin_type": "source",
+            "plugin_name": "csv",
+            "issue_code": None,
+            "summary": None,
+            "suggested_fixes": [],
+            "examples": [{"title": "Fields", "before": {"fields": ["a"]}, "after": None}],
+            "composer_hints": [],
+        }
+    )
+    object.__setattr__(response.examples[0], side, damaged)
+    # Pydantic wraps what a serializer raises.
+    with pytest.raises(PydanticSerializationError, match=f"FrameworkBugError: .* {side} is neither an object nor null"):
+        responses.PLUGIN_ASSISTANCE_RESPONSE_CONTRACT.encode(response)
 
 
 def test_assistance_reuses_owned_examples_and_closes_json_leaves(producer_results):

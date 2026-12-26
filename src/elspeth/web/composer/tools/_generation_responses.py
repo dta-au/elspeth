@@ -159,20 +159,21 @@ class _PluginAssistanceExamplePayload(TypedDict):
     after: dict[str, object] | None
 
 
+def _encode_example_config(value: object, *, label: str) -> dict[str, object] | None:
+    """Recheck one frozen side of an example and write it out as fresh JSON."""
+    admitted = parse_frozen_response_json(value, label=label)
+    if admitted is None:
+        return None
+    if not isinstance(admitted, Mapping):
+        raise FrameworkBugError(f"{label} is neither an object nor null")
+    return {key: encode_response_json(item) for key, item in admitted.items()}
+
+
 def _encode_example(value: PluginAssistanceExample) -> _PluginAssistanceExamplePayload:
-    # _example admits only mappings and nulls. Recheck each frozen member before encoding its leaves.
     return {
         "title": value.title,
-        "before": (
-            {key: encode_response_json(item) for key, item in before.items()}
-            if isinstance(before := parse_frozen_response_json(value.before, label="Cached assistance example before"), Mapping)
-            else None
-        ),
-        "after": (
-            {key: encode_response_json(item) for key, item in after.items()}
-            if isinstance(after := parse_frozen_response_json(value.after, label="Cached assistance example after"), Mapping)
-            else None
-        ),
+        "before": _encode_example_config(value.before, label="Cached assistance example before"),
+        "after": _encode_example_config(value.after, label="Cached assistance example after"),
     }
 
 
