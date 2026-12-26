@@ -26,7 +26,7 @@ from elspeth.core.landscape import database
 from elspeth.core.landscape.auth_audit_repository import AuthAuditRepository
 from elspeth.core.landscape.database import LandscapeDB, Tier1Engine, begin_write
 from elspeth.core.landscape.errors import LandscapeRecordError
-from elspeth.core.landscape.held_locks import LockStillHeld, LockWaitStopped, RunLockWaits, seconds_waited_in_this_process
+from elspeth.core.landscape.held_locks import HeldLockWait, LockStillHeld, LockWaitStopped, RunLockWaits, seconds_waited_in_this_process
 from elspeth.core.landscape.run_coordination_repository import (
     BestEffortEventOutcome,
     RunCoordinationRepository,
@@ -555,3 +555,23 @@ def test_the_sign_in_audit_asks_once(tmp_path: Path, monkeypatch: pytest.MonkeyP
             )
         waited = time.monotonic() - started
     assert waited < _HOLD_SECONDS / 2
+
+
+@pytest.mark.parametrize("in_flight", [KeyboardInterrupt, ValueError])
+@pytest.mark.parametrize("spent", [False, True], ids=["second signal", "third signal"])
+def test_only_a_third_signal_outlives_the_refused_clean_up_writes_on_its_way_out(in_flight: type[BaseException], spent: bool) -> None:
+    """The second one ends the waits, and the run then ends in order. So does a failed step that finds the lock held."""
+    engine = create_engine("sqlite://")
+    stop = threading.Event()
+    waits = RunLockWaits(engine, run_id="a-run", stop=None)
+    with waits.at_work(), waits.stopped_by(stop):
+        stop.set()
+        waits.give_up()
+        if spent:
+            waits.interrupting_signal()
+        with pytest.raises((LockWaitStopped, KeyboardInterrupt)) as ended:
+            try:
+                raise in_flight
+            finally:
+                HeldLockWait(engine, "a lock").may_repeat()
+    assert ended.type is (KeyboardInterrupt if spent and in_flight is KeyboardInterrupt else LockWaitStopped)

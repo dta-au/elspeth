@@ -6126,8 +6126,8 @@ _REVIEWED_NON_SESSION_CONNECTIONS: tuple[WriterIdentity, ...] = (
         None,
         connection_escape=True,
     ),
-    # Who waits for a lock of the audit database. The engine is the run's own
-    # there, or one that the page opens from the audit database's address. Each
+    # Who waits for a lock of the audit database. The watcher of a run and the
+    # page each have an engine of their own on the audit database's address. Each
     # connection goes to one function of server_lock_waits.py, which reads the
     # server's lists of sessions and locks and keeps nothing of it. The watcher
     # of a stopped run also cancels the waiting statements of its own process.
@@ -6136,7 +6136,7 @@ _REVIEWED_NON_SESSION_CONNECTIONS: tuple[WriterIdentity, ...] = (
         "_ServerWatch._tell_of_a_wait",
         "<sessions-write-connection>",
         "write_connection",
-        "9d4660c3e3df4c0f",
+        "af000739b0bb8ff2",
         1,
         None,
         connection_escape=True,
@@ -6146,7 +6146,7 @@ _REVIEWED_NON_SESSION_CONNECTIONS: tuple[WriterIdentity, ...] = (
         "_ServerWatch._watch",
         "<sessions-write-connection>",
         "write_connection",
-        "e898d27123cfdaa4",
+        "3f7db3984e5f8844",
         1,
         None,
         connection_escape=True,

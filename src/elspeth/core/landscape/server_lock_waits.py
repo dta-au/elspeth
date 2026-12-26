@@ -7,6 +7,7 @@ sent it learns nothing before that, and no signal reaches it.
 
 from __future__ import annotations
 
+import os
 import re
 from hashlib import sha256
 from secrets import token_hex
@@ -27,6 +28,7 @@ __all__ = [
 ]
 
 _NAMED = "elspeth_session_name"
+_NAME_IT = "SELECT pg_catalog.set_config('application_name', %s, false)"
 
 # The sessions of one kind that wait for a lock which any other session holds.
 # Those that wait for each other only go on by themselves.
@@ -34,7 +36,8 @@ _WAITERS = """
 SELECT a.pid, coalesce(extract(epoch FROM clock_timestamp() - min(l.waitstart)), 0)::float8 AS seconds
   FROM pg_catalog.pg_stat_activity AS a
   JOIN pg_catalog.pg_locks AS l ON l.pid = a.pid AND NOT l.granted
- WHERE"""
+ WHERE a.datname = pg_catalog.current_database()
+   AND"""
 _AND_A_BLOCKER = """
    AND EXISTS (
        SELECT 1
@@ -55,8 +58,8 @@ _END = "SELECT count(*) FROM (" + _WAITING + ") AS w WHERE CASE WHEN w.seconds >
 
 # One name in the server serves two questions. The part before the last colon
 # is the same for every process of a run; the last part is this process.
-_PROCESS = token_hex(4)
-_LONGEST_RUN_ID = 63 - len(f"elspeth::{_PROCESS}")  # PostgreSQL keeps 63 bytes of a name.
+_TOKEN = token_hex(16)
+_LONGEST_RUN_ID = 63 - len("elspeth::") - 8  # PostgreSQL keeps 63 bytes of a name.
 
 
 class _Sessions:
@@ -70,6 +73,11 @@ class _Sessions:
 
 _SESSIONS: WeakKeyDictionary[Engine, _Sessions] = WeakKeyDictionary()
 _GUARD = Lock()
+
+
+def _this_process() -> str:
+    # Its number is read at each use: a forked process has the same token.
+    return sha256(f"{_TOKEN}:{os.getpid()}".encode()).hexdigest()[:8]
 
 
 def _name_of_run(run_id: str) -> str:
@@ -98,14 +106,14 @@ def let_a_run_name_its_sessions(engine: Engine) -> None:
         connection.autocommit = True
         try:
             with connection.cursor() as cursor:
-                cursor.execute("SELECT pg_catalog.set_config('application_name', %s, false)", (sessions.name,))
+                cursor.execute(_NAME_IT, (sessions.name,))
+            record.info[_NAMED] = sessions.name
         except driver.Error:
-            # Without the name nobody finds its waits, and it works as before.
+            # Without the name nobody finds its waits, and it works as before. The next use asks for it again.
             pass
         finally:
             if not connection.closed:
                 connection.autocommit = False
-        record.info[_NAMED] = sessions.name
 
     @event.listens_for(engine, "checkin")
     def given_back(_connection: object, record: ConnectionPoolEntry) -> None:
@@ -125,7 +133,7 @@ def name_sessions(engine: Engine, run_id: str) -> str | None:
         sessions = _SESSIONS.get(engine)
     if sessions is None:
         return None
-    sessions.name = f"{_name_of_run(run_id)}{_PROCESS}"
+    sessions.name = f"{_name_of_run(run_id)}{_this_process()}"
     return sessions.name
 
 

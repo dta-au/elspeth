@@ -1207,6 +1207,8 @@ class ResumeCoordinator:
         resume_failure_counter_baseline: ExecutionCounters | None = None
         prior_follower_results: Counter[FollowerResultFact] = Counter()
         trace_stack = ExitStack()
+        # As in a fresh run: one rule for a stop, until the last write.
+        until_the_last_write = ExitStack()
         try:
             if isinstance(payload_store, FilesystemPayloadStore):
                 active = factory.payload_store
@@ -1308,106 +1310,26 @@ class ResumeCoordinator:
             has_owed_group_work = bool(
                 pending_empty_collector_groups or collector_groups_awaiting_verdict or has_unadopted_group_loss or has_owed_group_failure
             )
-            with (
-                shutdown_ctx as (active_event, active_cause),
-                lock_waits.stopped_by(active_event, ends_waits=stop_ends_waits, tells=shutdown_event is None),
-            ):
-                if state.has_restored_barrier_work or has_active_scheduler_work or has_owed_group_work or snapshot_rows:
-                    resume_failure_counter_baseline = _derive_resume_failure_counter_baseline(factory, run_id)
-                else:
-                    check_combined_coordination_latch()
-                    # No work and no restored barrier holds: nothing remains for a
-                    # journal restore to mint, so the coverage check is complete here.
-                    refuse_unaccounted_resume(factory, coordination_token)
-                    factory.data_flow.sweep_deferred_invariants_or_crash(run_id)
-
-                    # No scheduler work remains - complete the run.
-                    #
-                    # Phase 2.2 (elspeth-0de989c56d): the resume's local counters
-                    # are 0 here because nothing was reprocessed, but the audit DB
-                    # carries the truth.  Aggregate token_outcomes to derive the
-                    # correct four-value terminal status and feed it to both the
-                    # Landscape finalize and the local RunResult.
-                    return self._finalize_successful_resume(
-                        factory=factory,
-                        run_id=run_id,
-                        graph=graph,
-                        coordination_token=coordination_token,
-                        heartbeat=_heartbeat,
-                        finalization=finalization,
-                        duration_seconds=0.0,
-                    )
-
+            active_event, active_cause = until_the_last_write.enter_context(shutdown_ctx)
+            until_the_last_write.enter_context(
+                lock_waits.stopped_by(active_event, ends_waits=stop_ends_waits, tells=shutdown_event is None)
+            )
+            if state.has_restored_barrier_work or has_active_scheduler_work or has_owed_group_work or snapshot_rows:
+                resume_failure_counter_baseline = _derive_resume_failure_counter_baseline(factory, run_id)
+            else:
                 check_combined_coordination_latch()
-                # F1: bundle the journal-restore inputs (checkpoint scalars +
-                # batch remap) for the processor's construction-time restore
-                # sweep (BarrierRecoveryCoordinator.restore_from_journal).
-                barrier_restore = BarrierJournalRestoreContext(
-                    resume_checkpoint_id=resume_checkpoint_id,
-                    barrier_scalars=resume_point.barrier_scalars,
-                    batch_id_remap=state.batch_id_remap,
-                )
-                # Return value (the loop's resume-local counters) is deliberately
-                # unused: finalization derives everything from the audit trail
-                # below (single bookkeeper, elspeth-7294de558e).
-                self.process_resumed_rows(
-                    factory=factory,
-                    run_id=run_id,
-                    config=config,
-                    graph=graph,
-                    barrier_restore=barrier_restore,
-                    settings=settings,
-                    payload_store=payload_store,
-                    shutdown_event=active_event,
-                    coordination_token=coordination_token,
-                    answered_beats=answered_beats,
-                    check_coordination_latch=check_combined_coordination_latch,
-                    stop_cause=active_cause,
-                    source_snapshot_rows=snapshot_rows,
-                    next_ingest_sequence=next_ingest_sequence,
-                )
+                # No work and no restored barrier holds: nothing remains for a
+                # journal restore to mint, so the coverage check is complete here.
+                refuse_unaccounted_resume(factory, coordination_token)
+                factory.data_flow.sweep_deferred_invariants_or_crash(run_id)
 
-                check_combined_coordination_latch()
-                # 6. Complete the run with reproducibility grade
-                # SUCCESS PATH: Must be inside try block so RunFinished is emitted
-                # BEFORE the finally block flushes telemetry to exporters.
-                # Fix: elspeth-rapid-sg0q — previously this was after the finally block,
-                # meaning RunFinished was emitted after telemetry flush (never exported).
+                # No scheduler work remains - complete the run.
                 #
-                # F2 (resume-fork-reemit) — UNIFY both resume branches on the audit
-                # trail.  This processing branch previously derived its
-                # terminal status + counters from the resume loop's *local* counters
-                # (only what THIS resume call reprocessed), so a resumed run's
-                # RunResult disagreed field-for-field with an uninterrupted run
-                # (e.g. a resumed 1-row 2-branch fork reported rows_succeeded=1,
-                # rows_forked=0 instead of the cumulative 2, 1) — while the
-                # no-work branch already reconstructed cumulative
-                # counters from token_outcomes.  Both branches now finalize from the
-                # SAME audit-derived cumulative (status, counters).
-                #
-                # ORDERING: this runs AFTER _process_resumed_rows returned, i.e.
-                # after run_resume_processing_loop's end-of-source aggregation /
-                # coalesce flushes, after flush_and_write_sinks recorded sink
-                # diversions, and after sweep_deferred_invariants_or_crash — so every
-                # outcome this resume wrote is committed and visible to the derive
-                # query.  Deriving before those flushes commit would undercount.
-                #
-                # SINGLE BOOKKEEPER (elspeth-7294de558e): every counter field —
-                # including rows_coalesce_failed — is now derived from the durable
-                # audit trail. rows_coalesce_failed historically had no audit arm
-                # (the coalesce-operation roll-up went to telemetry only) and was
-                # GRAFTED here from the resume loop's live `result` counter, which
-                # only saw failures during THIS resume's re-drive and forgot run-1
-                # failures consumed before the interrupt. derive() now reconstructs
-                # it cumulatively from the FAILED node_states _fail_pending writes
-                # at the run's coalesce nodes (one barrier == one DISTINCT
-                # (node, row) pair; see QueryRepository.count_failed_coalesce_
-                # barrier_rows), so the audit-derived value IS the final value and
-                # the terminal status is already a pure function of the final
-                # counters — same construction as the uninterrupted path. Parity
-                # pin: test_adr_019_resume_counter_parity.py::
-                # test_resume_derives_rows_coalesce_failed_from_durable_audit
-                # (resumed run_B == uninterrupted oracle run_A).
+                # Phase 2.2 (elspeth-0de989c56d): the resume's local counters
+                # are 0 here because nothing was reprocessed, but the audit DB
+                # carries the truth.  Aggregate token_outcomes to derive the
+                # correct four-value terminal status and feed it to both the
+                # Landscape finalize and the local RunResult.
                 return self._finalize_successful_resume(
                     factory=factory,
                     run_id=run_id,
@@ -1415,13 +1337,96 @@ class ResumeCoordinator:
                     coordination_token=coordination_token,
                     heartbeat=_heartbeat,
                     finalization=finalization,
-                    duration_seconds=time.perf_counter() - resume_start_time,
+                    duration_seconds=0.0,
                 )
+
+            check_combined_coordination_latch()
+            # F1: bundle the journal-restore inputs (checkpoint scalars +
+            # batch remap) for the processor's construction-time restore
+            # sweep (BarrierRecoveryCoordinator.restore_from_journal).
+            barrier_restore = BarrierJournalRestoreContext(
+                resume_checkpoint_id=resume_checkpoint_id,
+                barrier_scalars=resume_point.barrier_scalars,
+                batch_id_remap=state.batch_id_remap,
+            )
+            # Return value (the loop's resume-local counters) is deliberately
+            # unused: finalization derives everything from the audit trail
+            # below (single bookkeeper, elspeth-7294de558e).
+            self.process_resumed_rows(
+                factory=factory,
+                run_id=run_id,
+                config=config,
+                graph=graph,
+                barrier_restore=barrier_restore,
+                settings=settings,
+                payload_store=payload_store,
+                shutdown_event=active_event,
+                coordination_token=coordination_token,
+                answered_beats=answered_beats,
+                check_coordination_latch=check_combined_coordination_latch,
+                stop_cause=active_cause,
+                source_snapshot_rows=snapshot_rows,
+                next_ingest_sequence=next_ingest_sequence,
+            )
+
+            check_combined_coordination_latch()
+            # 6. Complete the run with reproducibility grade
+            # SUCCESS PATH: Must be inside try block so RunFinished is emitted
+            # BEFORE the finally block flushes telemetry to exporters.
+            # Fix: elspeth-rapid-sg0q — previously this was after the finally block,
+            # meaning RunFinished was emitted after telemetry flush (never exported).
+            #
+            # F2 (resume-fork-reemit) — UNIFY both resume branches on the audit
+            # trail.  This processing branch previously derived its
+            # terminal status + counters from the resume loop's *local* counters
+            # (only what THIS resume call reprocessed), so a resumed run's
+            # RunResult disagreed field-for-field with an uninterrupted run
+            # (e.g. a resumed 1-row 2-branch fork reported rows_succeeded=1,
+            # rows_forked=0 instead of the cumulative 2, 1) — while the
+            # no-work branch already reconstructed cumulative
+            # counters from token_outcomes.  Both branches now finalize from the
+            # SAME audit-derived cumulative (status, counters).
+            #
+            # ORDERING: this runs AFTER _process_resumed_rows returned, i.e.
+            # after run_resume_processing_loop's end-of-source aggregation /
+            # coalesce flushes, after flush_and_write_sinks recorded sink
+            # diversions, and after sweep_deferred_invariants_or_crash — so every
+            # outcome this resume wrote is committed and visible to the derive
+            # query.  Deriving before those flushes commit would undercount.
+            #
+            # SINGLE BOOKKEEPER (elspeth-7294de558e): every counter field —
+            # including rows_coalesce_failed — is now derived from the durable
+            # audit trail. rows_coalesce_failed historically had no audit arm
+            # (the coalesce-operation roll-up went to telemetry only) and was
+            # GRAFTED here from the resume loop's live `result` counter, which
+            # only saw failures during THIS resume's re-drive and forgot run-1
+            # failures consumed before the interrupt. derive() now reconstructs
+            # it cumulatively from the FAILED node_states _fail_pending writes
+            # at the run's coalesce nodes (one barrier == one DISTINCT
+            # (node, row) pair; see QueryRepository.count_failed_coalesce_
+            # barrier_rows), so the audit-derived value IS the final value and
+            # the terminal status is already a pure function of the final
+            # counters — same construction as the uninterrupted path. Parity
+            # pin: test_adr_019_resume_counter_parity.py::
+            # test_resume_derives_rows_coalesce_failed_from_durable_audit
+            # (resumed run_B == uninterrupted oracle run_A).
+            return self._finalize_successful_resume(
+                factory=factory,
+                run_id=run_id,
+                graph=graph,
+                coordination_token=coordination_token,
+                heartbeat=_heartbeat,
+                finalization=finalization,
+                duration_seconds=time.perf_counter() - resume_start_time,
+            )
         except BaseException as caught:
-            lock_waits.limit()
             exc = interrupted_run(run_id) if isinstance(caught, LockWaitStopped) else caught
-            with best_effort("Stop resume heartbeat during failure", run_id=run_id):
-                finalization.stop_heartbeat(_heartbeat)
+            if not isinstance(exc, GracefulShutdownError):
+                # A failure is recorded with ordinary limits.
+                until_the_last_write.close()
+                lock_waits.limit()
+                with best_effort("Stop resume heartbeat during failure", run_id=run_id):
+                    finalization.stop_heartbeat(_heartbeat)
             pending = exc.original_error if isinstance(exc, _RunFailedWithPartialResultError) else exc
             caller_authority.raise_on_loss(pending)
             if finalization.status is RunStatus.RUNNING:
@@ -1439,7 +1444,7 @@ class ResumeCoordinator:
                 )
             if finalization.status is RunStatus.RUNNING and not left_for_successor:
                 if isinstance(exc, GracefulShutdownError):
-                    with best_effort("Interrupted ceremony on resume", run_id=run_id):
+                    with finalization.may_be_left_open(run_id), best_effort("Interrupted ceremony on resume", run_id=run_id):
                         self._ceremony.emit_interrupted_ceremony(
                             run_id,
                             factory,
@@ -1466,6 +1471,8 @@ class ResumeCoordinator:
                         )
             if isinstance(exc, _RunFailedWithPartialResultError):
                 raise_keeping_own_links(exc.original_error.with_traceback(exc.original_traceback))
+            if finalization.left_open_by is not None:
+                raise exc from finalization.left_open_by
             if exc is not caught:
                 raise exc from caught
             raise
@@ -1480,14 +1487,17 @@ class ResumeCoordinator:
                     left_for_successor=left_for_successor,
                 )
             finally:
-                lock_waits.end()
                 try:
-                    self._ceremony.safe_flush_telemetry()
+                    until_the_last_write.close()
                 finally:
+                    lock_waits.end()
                     try:
-                        trace_stack.close()
+                        self._ceremony.safe_flush_telemetry()
                     finally:
-                        finalization.check_final_heartbeat(_heartbeat)
+                        try:
+                            trace_stack.close()
+                        finally:
+                            finalization.check_final_heartbeat(_heartbeat)
 
     def process_resumed_rows(
         self,

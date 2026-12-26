@@ -130,11 +130,14 @@ def shutdown_handler_context(
 
     signals = _ReceivedSignals(shutdown_event, ends_waits)
 
-    def _handler(_signum: int, _frame: FrameType | None) -> None:
+    def _handler(signum: int, frame: FrameType | None) -> None:
         # A second signal inside this handler enters it again.
         signal.signal(signal.SIGINT, signals.interrupt)
         signal.signal(signal.SIGTERM, signal.SIG_DFL)
         signals.settle()
+        if signals.arrived > 2:
+            # All of them came during one call of a driver, and no other handler runs for them.
+            signals.interrupt(signum, frame)
 
     with _handled(signals, {signal.SIGINT: _handler, signal.SIGTERM: _handler}):
         yield shutdown_event, _the_host_stops
@@ -214,6 +217,10 @@ class _ReceivedSignals:
         self._main_thread = threading.main_thread().ident
         self.thread = threading.Thread(target=self._receive, name="elspeth-stop-signal", daemon=True)
 
+    @property
+    def arrived(self) -> int:
+        return self._arrived
+
     def settle(self) -> None:
         """Called by a handler: let the thread do what the signals until now ask for."""
         self.arrivals.send(bytes([_THE_HANDLER_RAN]))
@@ -223,7 +230,7 @@ class _ReceivedSignals:
             time.sleep(_HANDLER_LOOKS_EVERY_SECONDS)
 
     def interrupt(self, _signum: int, _frame: FrameType | None) -> None:
-        """The handler of a SIGINT that may interrupt. If the thread decides only after this call, it calls it once more."""
+        """The handler of a signal that may interrupt. If the thread decides only after this call, it calls it once more."""
         self._interrupt_was_called = True
         self.settle()
         if self._interrupts:

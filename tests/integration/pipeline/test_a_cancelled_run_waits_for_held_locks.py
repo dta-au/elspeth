@@ -298,9 +298,10 @@ def test_a_stop_gives_a_lock_that_nobody_releases_the_time_of_one_write(
     assert undecided(env)[0] == 1
 
 
+@pytest.mark.parametrize("before", [False, True], ids=["stop during", "stop before"])
 @pytest.mark.parametrize("execute", [run_pipeline, resume_pipeline], ids=["run", "resume"])
 def test_a_stop_ends_the_wait_of_a_terminal_write_that_gets_no_lock_and_does_not_fail_the_run(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, execute: Callable[..., Any]
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, execute: Callable[..., Any], before: bool
 ) -> None:
     """Every row is decided then, so the row loop does not see this stop. The run's own end records it."""
     holder = _Holder(tmp_path / "audit.db")
@@ -312,13 +313,17 @@ def test_a_stop_ends_the_wait_of_a_terminal_write_that_gets_no_lock_and_does_not
     orchestrator, finalize = env["orchestrator"], RunFinalization.finalize
     entry = orchestrator.run if execute is run_pipeline else orchestrator.resume
     recorded: list[RunStatus] = []
+    monkeypatch.setattr(database, "DEFAULT_RUN_LIVENESS_WINDOW_SECONDS", _WINDOW)
     monkeypatch.setattr(held_locks, "_AFTER_A_STOP_SECONDS", _AFTER_THE_STOP)
 
     def finalizing(finalization: RunFinalization, factory: Any, status: RunStatus, **kwargs: Any) -> Any:
         recorded.append(status)
         if len(recorded) == 1:
             holder.take(None)
-            threading.Timer(0.5, stop.set).start()
+            if before:
+                stop.set()
+            else:
+                threading.Timer(0.5, stop.set).start()
         else:
             holder.end()
         return finalize(finalization, factory, status, **kwargs)
@@ -439,6 +444,13 @@ class CommandThatWaits:
             assert self.process.poll() is None and time.monotonic() < deadline, self.said
             time.sleep(0.05)
 
+    def until_said(self, words: str, seconds: float) -> None:
+        deadline = time.monotonic() + seconds
+        # It may end at once after it said them.
+        while words not in self.said:
+            assert time.monotonic() < deadline, self.said
+            time.sleep(0.01)
+
     def waits(self, seen: Callable[[], bool], *, in_the_step: bool = False) -> None:
         """Take the lock before the second row and let the run come to it, or only its heartbeat."""
         self.until((self._folder / "reached").exists, 60)
@@ -504,13 +516,42 @@ def test_a_wait_of_the_heartbeat_alone_does_not_take_the_second_ctrl_c(tmp_path:
         two_ctrl_c_end_the_step(command, holder, lambda: waits._status(tmp_path))
 
 
-def test_a_third_ctrl_c_ends_the_command(tmp_path: Path) -> None:
+#: The system keeps one signal of a kind that a process has not received yet. So the test sends the next one when the last has arrived.
+SAYS_WHAT_ARRIVES = """
+from elspeth.engine.orchestrator.shutdown import _ReceivedSignals
+
+decides = _ReceivedSignals._interrupts_the_process
+
+
+def telling(self, signum):
+    answer = decides(self, signum)
+    print("arrived", self._arrived, flush=True)
+    return answer
+
+
+_ReceivedSignals._interrupts_the_process = telling
+"""
+
+
+def three_ctrl_c_end_the_command(command: CommandThatWaits, holder: Holder, status: Callable[[], list[str]], *, apart: float) -> None:
+    for signals in (1, 2, 3):
+        command.press(1, apart=0)
+        command.until_said(f"arrived {signals}", 10)
+        time.sleep(apart if signals < 3 else 0)
+    assert command.process.wait(SOON) in {130, -signal.SIGINT}, command.said
+    assert not holder.release.is_set()
+    holder.end()
+    assert status() == [RunStatus.RUNNING.value], command.said
+
+
+#: All in one request for the lock, and the last one when the writes on the way out ask for it.
+APART = pytest.mark.parametrize("apart", [0.0, 0.3, 1.0])
+
+
+@APART
+def test_a_third_ctrl_c_ends_the_command(tmp_path: Path, apart: float) -> None:
     """With a lock that nobody releases. No signal records the run as failed."""
     holder = _Holder(tmp_path / "landscape.db", at_most=200)
-    with CommandThatWaits(tmp_path, holder) as command:
+    with CommandThatWaits(tmp_path, holder, script=SAYS_WHAT_ARRIVES + _STOPPED_AT_THE_SECOND_ROW) as command:
         command.waits(lambda: "The run is waiting for the SQLite write lock" in command.said)
-        command.press(60, apart=0.3)
-        assert command.process.wait(1) in {130, -signal.SIGINT}, command.said
-        assert not holder.release.is_set()
-        holder.end()
-        assert waits._status(tmp_path) == [RunStatus.RUNNING.value]
+        three_ctrl_c_end_the_command(command, holder, lambda: waits._status(tmp_path), apart=apart)

@@ -12,6 +12,7 @@ registered run keeps each caller's own limit: a web request, a purge.
 from __future__ import annotations
 
 import logging
+import sys
 import threading
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
@@ -20,11 +21,12 @@ from time import monotonic
 from types import TracebackType
 from weakref import WeakKeyDictionary
 
-from sqlalchemy import event
+from sqlalchemy import create_engine, event
 from sqlalchemy.engine import Connection, Engine, ExceptionContext
 from sqlalchemy.exc import SQLAlchemyError
 
 from elspeth.contracts.coordination import DEFAULT_RUN_LIVENESS_WINDOW_SECONDS
+from elspeth.core.landscape.connection_keepalive import keep_connections_alive
 from elspeth.core.landscape.server_lock_waits import (
     end_waits,
     longest_wait_of_run,
@@ -223,6 +225,11 @@ class RunLockWaits:
         if self.stopping or self._was_stopped:
             self._gave_up.set()
 
+    @property
+    def second_signal_is_spent(self) -> bool:
+        """Whether a signal has ended the waits, so that the next one interrupts the process."""
+        return self._interrupted
+
     def interrupted(self) -> bool:
         """Whether an interrupt only ends the waits. If not, it must reach the process."""
         if self._interrupted or not (self.stopping or self._was_stopped):
@@ -273,6 +280,16 @@ class _ServerWatch:
     def __init__(self, run: RunLockWaits, engine: Engine, name: str, *, tells: bool) -> None:
         self._run, self._engine, self._name, self._tells = run, engine, name, tells
         self.ended_waits = False
+        # The waits of a run may use up all connections of its pool.
+        self._looks = create_engine(
+            engine.url,
+            pool_size=1,
+            max_overflow=0,
+            pool_pre_ping=True,
+            hide_parameters=True,
+            connect_args={"connect_timeout": int(_ANSWER_SECONDS)},
+        )
+        keep_connections_alive(self._looks)
         self._requests: SimpleQueue[SimpleQueue[bool] | None] = SimpleQueue()
         self._thread = threading.Thread(target=self._watch, name="elspeth-server-waits", daemon=True)
         self._thread.start()
@@ -280,6 +297,7 @@ class _ServerWatch:
     def end(self) -> None:
         self._requests.put(None)
         self._thread.join(timeout=_ANSWER_SECONDS)
+        self._looks.dispose()
 
     def ends_a_wait(self) -> bool:
         """End the waits of the run in the server now. False: the main thread has none there, or the server does not answer."""
@@ -308,7 +326,7 @@ class _ServerWatch:
             waits: frozenset[int] = frozenset()
             of_main_thread = False
             try:
-                with self._engine.connect() as conn:
+                with self._looks.connect() as conn:
                     waits = waiting_sessions(conn, self._name)
                     # Asked before the end of the wait: the main thread then gives its session back.
                     of_main_thread = not waits.isdisjoint(sessions_of_the_main_thread(self._engine))
@@ -328,7 +346,7 @@ class _ServerWatch:
     def _tell_of_a_wait(self) -> None:
         """Say in the log what the run's own thread cannot say while it is inside the server."""
         try:
-            with self._engine.connect() as conn:
+            with self._looks.connect() as conn:
                 waited = longest_wait_of_run(conn, self._run.run_id)
         except SQLAlchemyError as exc:
             logger.debug("The lock waits of the run could not be read: %s", type(exc).__name__)
@@ -338,6 +356,23 @@ class _ServerWatch:
             told = self._run.told
             if told is None or monotonic() - told >= _REPORT_SECONDS:
                 self._run.tell(_IN_THE_SERVER, waited)
+
+
+def _stopped(run: RunLockWaits, message: str) -> LockWaitStopped | KeyboardInterrupt:
+    """What ends a wait of a stopped run.
+
+    A third signal interrupts whatever the run does. The clean-up writes on its
+    way out ask for the same lock, and their stops do not take its place.
+    """
+    stopped = LockWaitStopped(message)
+    in_flight = sys.exception() if run.second_signal_is_spent else None
+    while in_flight is not None and not isinstance(in_flight, KeyboardInterrupt):
+        in_flight = in_flight.__context__
+    if in_flight is None:
+        return stopped
+    interrupt = KeyboardInterrupt()
+    interrupt.__cause__ = stopped
+    return interrupt
 
 
 _REGISTERED: WeakKeyDictionary[Engine, RunLockWaits] = WeakKeyDictionary()
@@ -410,14 +445,13 @@ def report_ended_waits_as_stops(engine: Engine) -> None:
             run = _REGISTERED.get(engine)
         if run is None or run.limited or not run.ended_in_server:
             return None
-        return LockWaitStopped("Stopped while waiting for a lock of the Landscape database. The waiting transaction saved nothing.")
+        return _stopped(run, "Stopped while waiting for a lock of the Landscape database. The waiting transaction saved nothing.")
 
 
 class HeldLockWait:
     """One transaction's wait for a lock. Create it before the lock is first asked for.
 
-    A transaction that starts after a stop that ends the waits belongs to the
-    orderly end of the run and keeps its caller's own limit.
+    A stop just before the wait counts as one during it.
 
     The wait is over when the lock is granted, when a request ends with an
     error, or at the end of a ``with`` block. A caller that calls only
@@ -426,9 +460,7 @@ class HeldLockWait:
 
     def __init__(self, engine: Engine, lock: str) -> None:
         with _REGISTERED_GUARD:
-            run = _REGISTERED.get(engine)
-        self._registered = run
-        self._run = None if run is None or run.limited or run.stopping else run
+            self._run = _REGISTERED.get(engine)
         self._stopped_since: float | None = None
         self._lock = lock
         self.since = monotonic()
@@ -446,14 +478,14 @@ class HeldLockWait:
 
     def over(self) -> None:
         """The caller no longer waits. For a signal and for a reader of the run's state the run then waits for nothing here."""
-        if self._registered is not None:
-            self._registered.waiting.discard(self)
+        if self._run is not None:
+            self._run.waiting.discard(self)
 
     @contextmanager
     def asking(self) -> Iterator[None]:
         """One request for the lock. An interrupt that only ends the waits ends here, and the caller asks once more."""
-        if self._registered is not None:
-            self._registered.waiting.add(self)
+        if self._run is not None:
+            self._run.waiting.add(self)
         try:
             yield
         except KeyboardInterrupt:
@@ -473,25 +505,25 @@ class HeldLockWait:
     def writing(self) -> Iterator[None]:
         """The caller has the lock in this block, so another write of the run that waits then waits for the run itself."""
         self.granted()
-        if self._registered is None:
+        if self._run is None:
             yield
             return
-        self._registered.writing.add(self)
+        self._run.writing.add(self)
         try:
             yield
         finally:
-            self._registered.writing.discard(self)
-            self._registered.wrote_until = monotonic()
+            self._run.writing.discard(self)
+            self._run.wrote_until = monotonic()
 
     @property
     def asks_once(self) -> bool:
         """Whether this write no longer waits, because the run was stopped and a wait before it was long enough."""
-        return self._registered is not None and self._registered.gave_up
+        return self._run is not None and self._run.gave_up
 
     def give_up(self) -> None:
         """Let the writes that follow ask once each, if the run is stopped: this one has used up its time."""
-        if self._registered is not None:
-            self._registered.give_up()
+        if self._run is not None:
+            self._run.give_up()
 
     def interrupted(self) -> bool:
         """Whether a KeyboardInterrupt in this wait is the second signal of a stop.
@@ -500,15 +532,12 @@ class HeldLockWait:
         lock lets it. Without a stop, and from the third signal on, the answer
         is no: the interrupt then ends the process.
         """
-        return self._registered is not None and self._registered.interrupted()
+        return self._run is not None and self._run.interrupted()
 
     def may_repeat(self) -> bool:
         """Whether a run at work may start the transaction again. Raise when it lost its authority or a stop ends the wait."""
         run = self._run
         if run is None or run.limited:
-            registered = self._registered
-            if registered is not None and registered.gave_up and not registered.limited:
-                raise self._stopped()
             return False
         run.check_authority()
         if run.stopping:
@@ -520,13 +549,13 @@ class HeldLockWait:
                     run.waiting.add(self)
                     return True
                 run.give_up()
-            raise self._stopped()
+            raise self._stopped(run)
         run.waiting.add(self)
         return True
 
-    def _stopped(self) -> LockWaitStopped:
+    def _stopped(self, run: RunLockWaits) -> LockWaitStopped | KeyboardInterrupt:
         waited = monotonic() - self.since
-        return LockWaitStopped(f"Stopped after {waited:.0f} s of waiting for {self._lock}. The waiting transaction did not run.")
+        return _stopped(run, f"Stopped after {waited:.0f} s of waiting for {self._lock}. The waiting transaction did not run.")
 
     def goes_on(self) -> bool:
         """Whether the lock, which is held, may be asked for again without a limit.

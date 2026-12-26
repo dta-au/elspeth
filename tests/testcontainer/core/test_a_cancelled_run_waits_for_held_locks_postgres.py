@@ -7,25 +7,32 @@ import time
 from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 import pytest
-from sqlalchemy import make_url, select, text, update
+from sqlalchemy import create_engine, make_url, select, text, update
 from sqlalchemy.exc import OperationalError
 from tests.e2e.recovery.test_join_applies_settings_retry import a_running_run_with_one_ready_row
 from tests.e2e.recovery.test_join_leaves_its_row_undecided_on_ctrl_c import _PROCESSING_YAML, one_ctrl_c_ends_a_join_that_waits
 from tests.helpers.postgres_target import postgres_test_target
 from tests.helpers.run_coordination import register_run_leader
 from tests.integration.pipeline.test_a_cancelled_run_waits_for_held_locks import (
+    _STOPPED_AT_THE_SECOND_ROW,
+    APART,
+    SAYS_WHAT_ARRIVES,
     CommandThatWaits,
     Stopped,
     shorten_payload_steps,
     stop_ends_as_with_the_lock_free,
+    three_ctrl_c_end_the_command,
     two_ctrl_c_end_the_step,
     two_ctrl_c_end_the_wait,
 )
 from tests.integration.pipeline.test_a_stop_in_the_closing_writes import (
+    a_second_ctrl_c_ends_the_wait_for_the_record,
     closing_command,
     exporting_command,
+    interrupted_command,
     one_ctrl_c_ends_the_wait_of_an_export,
 )
 from tests.integration.pipeline.test_barrier_hold_payload import run_pipeline
@@ -139,9 +146,11 @@ def test_a_stop_ends_only_waits_of_its_own_process_for_somebody_elses_lock(postg
     with LandscapeDB(url) as run, LandscapeDB(url) as worker, LandscapeDB(url) as other:
         name = name_sessions(run.engine, "one-run")
         assert name is not None
-        monkeypatch.setattr(server_lock_waits, "_PROCESS", "00000000")
+        # A worker that was forked from this process.
+        monkeypatch.setattr(server_lock_waits.os, "getpid", lambda: 7)
         workers = name_sessions(worker.engine, "one-run")
-        assert workers == "elspeth:one-run:00000000" != name
+        assert workers is not None and workers != name
+        assert workers[:-8] == name[:-8] == "elspeth:one-run:"
         for holder, seen in ((run, False), (worker, True), (other, True)):
             cut: list[BaseException] = []
 
@@ -172,6 +181,92 @@ def test_a_stop_ends_only_waits_of_its_own_process_for_somebody_elses_lock(postg
             waiter.join(20)
             assert not waiter.is_alive()
             assert len(cut) == int(seen)
+
+
+def test_a_wait_in_another_database_of_the_server_is_not_the_runs(postgres_url: str) -> None:
+    """A copy of the audit database on the same server has the same run."""
+    lock = text("SELECT pg_advisory_xact_lock(7)")
+    copy = f"copy_{uuid4().hex}"
+    copys_url = make_url(postgres_url).set(database=copy).render_as_string(hide_password=False)
+    admin = create_engine(postgres_url, isolation_level="AUTOCOMMIT")
+    with admin.connect() as conn:
+        conn.execute(text(f"CREATE DATABASE {copy}"))
+    try:
+        with LandscapeDB(new_schema(postgres_url)) as run, LandscapeDB(copys_url) as other:
+            name = name_sessions(run.engine, "one-run")
+            assert name == name_sessions(other.engine, "one-run")
+            holder = create_engine(other.engine.url)
+
+            def wait() -> None:
+                with other.engine.begin() as conn:
+                    conn.execute(lock)
+
+            waiter = threading.Thread(target=wait)
+            with run.engine.connect() as look, holder.connect() as beside, holder.begin() as held:
+                held.execute(lock)
+                waiter.start()
+                deadline = time.monotonic() + 20
+                while not waiting_sessions(beside, name):
+                    assert time.monotonic() < deadline
+                    time.sleep(0.05)
+                assert waiting_sessions(look, name) == frozenset()
+                assert longest_wait_of_run(look, "one-run") is None
+                assert end_waits(look, name, at_least=0.0) == 0
+            waiter.join(20)
+            holder.dispose()
+    finally:
+        with admin.connect() as conn:
+            conn.execute(text(f"DROP DATABASE {copy} WITH (FORCE)"))
+        admin.dispose()
+
+
+def test_a_session_whose_naming_failed_is_named_at_its_next_use(postgres_url: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    named = text("SELECT current_setting('application_name')")
+    with LandscapeDB(new_schema(postgres_url)) as db:
+        with db.engine.connect() as conn:
+            before = conn.scalar(named)
+            session = conn.scalar(text("SELECT pg_backend_pid()"))
+        wanted = name_sessions(db.engine, "a-run")
+        with monkeypatch.context() as patch:
+            patch.setattr(server_lock_waits, "_NAME_IT", "SELECT 1 / 0, %s")
+            with db.engine.connect() as conn:
+                assert conn.scalar(named) == before
+        with db.engine.connect() as conn:
+            assert (conn.scalar(named), conn.scalar(text("SELECT pg_backend_pid()"))) == (wanted, session)
+
+
+def test_a_stop_ends_the_waits_of_a_run_that_uses_every_connection_it_may_have(postgres_url: str) -> None:
+    url = new_schema(postgres_url)
+    lock = text("SELECT pg_advisory_xact_lock(7)")
+    ended: list[str] = []
+    with LandscapeDB.from_url(url, pool_size=1, max_overflow=0, pool_timeout=1) as run, LandscapeDB(url) as other:
+        stop = threading.Event()
+        waits = RunLockWaits(run.engine, run_id="a-run", stop=None)
+
+        def signalled() -> None:
+            with other.engine.connect() as look:
+                deadline = time.monotonic() + 20
+                while not look.scalar(text("SELECT count(*) FROM pg_locks WHERE NOT granted")) and time.monotonic() < deadline:
+                    time.sleep(0.05)
+            stop.set()
+            ended.append(f"taken: {waits.second_signal()}")
+
+        with waits.at_work(), waits.stopped_by(stop), other.engine.begin() as held:
+            held.execute(lock)
+            # Without an end of the wait the test would hang here.
+            release = threading.Timer(15, held.rollback)
+            release.start()
+            aside = threading.Thread(target=signalled)
+            aside.start()
+            try:
+                with run.engine.begin() as conn:
+                    conn.execute(lock)
+                ended.append("got the lock")
+            except LockWaitStopped:
+                ended.append("stopped")
+            release.cancel()
+            aside.join(20)
+    assert sorted(ended) == ["stopped", "taken: True"]
 
 
 def test_a_wait_of_a_session_that_lost_its_name_is_not_found_and_goes_on(postgres_url: str) -> None:
@@ -379,6 +474,23 @@ def test_a_second_ctrl_c_ends_the_wait_of_a_command_inside_the_server(
         two_ctrl_c_end_the_wait(command, holder, status, apart=apart, released=released)
 
 
+@APART
+def test_a_third_ctrl_c_ends_a_command_that_waits_inside_the_server(
+    audits: Callable[[], tuple[str, LandscapeDB]], tmp_path: Path, apart: float
+) -> None:
+    url, db = audits()
+    holder = _Holder(url)
+
+    def status() -> list[str]:
+        with db.engine.connect() as conn:
+            return list(conn.scalars(select(runs_table.c.status)))
+
+    script = SAYS_WHAT_ARRIVES + _STOPPED_AT_THE_SECOND_ROW
+    with CommandThatWaits(tmp_path, holder, landscape={"backend": "postgresql", "url": url}, script=script) as command:
+        command.waits(lambda: _waits_in_the_server(db))
+        three_ctrl_c_end_the_command(command, holder, status, apart=apart)
+
+
 @pytest.mark.parametrize("released", [False, True], ids=["held", "released"])
 def test_a_stop_in_the_last_write_of_a_command_inside_the_server_follows_the_same_rules(
     audits: Callable[[], tuple[str, LandscapeDB]], tmp_path: Path, released: bool
@@ -402,6 +514,24 @@ def test_a_stop_in_the_last_write_of_a_command_inside_the_server_follows_the_sam
         holder.release.set()
         assert command.process.wait(30) == 0, command.said
         assert status() == [RunStatus.COMPLETED.value]
+
+
+@pytest.mark.parametrize("driver", ["psycopg", "psycopg2"])
+def test_a_second_ctrl_c_ends_the_wait_of_a_command_that_records_the_first(
+    audits: Callable[[], tuple[str, LandscapeDB]], tmp_path: Path, driver: str
+) -> None:
+    """psycopg2 does not notice an interrupt while the server lets it wait."""
+    url, db = audits()
+    holder = _Holder(url)
+
+    def status() -> list[str]:
+        with db.engine.connect() as conn:
+            return list(conn.scalars(select(runs_table.c.status)))
+
+    commands_url = make_url(url).set(drivername=f"postgresql+{driver}").render_as_string(hide_password=False)
+    with interrupted_command(tmp_path, holder, landscape={"backend": "postgresql", "url": commands_url}) as command:
+        command.waits(lambda: _waits_in_the_server(db))
+        a_second_ctrl_c_ends_the_wait_for_the_record(command, holder, status)
 
 
 def test_one_ctrl_c_ends_an_export_that_waits_inside_the_server(audits: Callable[[], tuple[str, LandscapeDB]], tmp_path: Path) -> None:

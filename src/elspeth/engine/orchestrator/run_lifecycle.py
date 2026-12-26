@@ -926,6 +926,8 @@ class RunLifecycleCoordinator:
         completed_result: RunResult | None = None
         run_start_time = time.perf_counter()
         run_span_stack = ExitStack()
+        # One rule for a stop, from the first row to the last write of the run, whichever that is.
+        until_the_last_write = ExitStack()
 
         try:
             self._record_preflight_results(factory, preflight_results, coordination_token=coordination_token)
@@ -959,123 +961,122 @@ class RunLifecycleCoordinator:
                     trace_started_at=run.started_at,
                 )
             )
-            with (
-                stop_signal_context(shutdown_event, stop_cause, ends_waits=lock_waits.second_signal) as (active_event, active_cause),
-                lock_waits.stopped_by(active_event, ends_waits=stop_ends_waits, tells=shutdown_event is None),
-            ):
-                result = execute_run(
-                    factory,
-                    run.run_id,
-                    config,
-                    graph,
-                    settings,
-                    admitted_run=admitted_run,
-                    payload_store=payload_store,
-                    shutdown_event=active_event,
-                    coordination_token=coordination_token,
-                    answered_beats=answered_beats,
-                    # ADR-030 §A.3 / §C.2: wire the heartbeat latch into the
-                    # per-row drain boundary so a deposed leader raises
-                    # RunWorkerEvictedError without waiting for the next fenced
-                    # write to refuse.  The latch is an optimization on top of the
-                    # epoch/membership fences — both independently refuse the same
-                    # writes — but the latch surfaces the condition proactively.
-                    check_coordination_latch=_check_combined_coordination_latch,
-                    stop_cause=active_cause,
-                    before_plugin_effects=begin_plugin_effects,
-                )
+            active_event, active_cause = until_the_last_write.enter_context(
+                stop_signal_context(shutdown_event, stop_cause, ends_waits=lock_waits.second_signal)
+            )
+            until_the_last_write.enter_context(
+                lock_waits.stopped_by(active_event, ends_waits=stop_ends_waits, tells=shutdown_event is None)
+            )
+            result = execute_run(
+                factory,
+                run.run_id,
+                config,
+                graph,
+                settings,
+                admitted_run=admitted_run,
+                payload_store=payload_store,
+                shutdown_event=active_event,
+                coordination_token=coordination_token,
+                answered_beats=answered_beats,
+                # ADR-030 §A.3 / §C.2: wire the heartbeat latch into the
+                # per-row drain boundary so a deposed leader raises
+                # RunWorkerEvictedError without waiting for the next fenced
+                # write to refuse.  The latch is an optimization on top of the
+                # epoch/membership fences — both independently refuse the same
+                # writes — but the latch surfaces the condition proactively.
+                check_coordination_latch=_check_combined_coordination_latch,
+                stop_cause=active_cause,
+                before_plugin_effects=begin_plugin_effects,
+            )
 
-                # ADR-030 §D (audit-derived terminal status on ALL paths — bug
-                # elspeth-ff6d48c180): the normal completion arm now derives its
-                # terminal status AND counters from the audit trail, exactly like
-                # both resume branches. Sequencing is sound here: _execute_run
-                # returned only after the end-of-source flushes, the sink writes
-                # and sweep_deferred_invariants_or_crash committed, so every
-                # outcome is visible to the derive. The live loop counters are
-                # demoted to a parity cross-check (loud on unexplained mismatch;
-                # the one documented rows_coalesce_failed corner, audit exceeding
-                # live, is tolerated — see assert_terminal_counter_parity).
+            # ADR-030 §D (audit-derived terminal status on ALL paths — bug
+            # elspeth-ff6d48c180): the normal completion arm now derives its
+            # terminal status AND counters from the audit trail, exactly like
+            # both resume branches. Sequencing is sound here: _execute_run
+            # returned only after the end-of-source flushes, the sink writes
+            # and sweep_deferred_invariants_or_crash committed, so every
+            # outcome is visible to the derive. The live loop counters are
+            # demoted to a parity cross-check (loud on unexplained mismatch;
+            # the one documented rows_coalesce_failed corner, audit exceeding
+            # live, is tolerated — see assert_terminal_counter_parity).
+            _check_combined_coordination_latch()
+            # Durable post-condition beside the deferred-invariant sweep: no
+            # bound group converged unsettled (elspeth-76e936568e). Same
+            # contract — the run is still RUNNING, a refusal propagates to the
+            # except arms below and finalizes FAILED.
+            assert_bound_groups_settled_from_audit(self._db, run.run_id, graph)
+            terminal_status, audit_counters = derive_terminal_status_from_audit(factory, run.run_id)
+            assert_terminal_counter_parity(live=result, audit=audit_counters, run_id=run.run_id)
+
+            # Complete run with reproducibility grade computation
+            _check_combined_coordination_latch()
+            result = audit_counters.to_run_result(run.run_id, terminal_status)
+            rows_discarded_by_source = factory.run_status_projection.count_rows_discarded_by_source(run.run_id)
+            completed_result = result
+            finalization.finalize(factory, terminal_status, coordination_token=coordination_token)
+
+            # Delete checkpoints on successful completion (checkpoints are
+            # for recovery, not needed after success). LEADER WORK: the
+            # delete is epoch-fenced (ADR-030 §C.4 row 5), so it must run
+            # BEFORE the seat release vacates the fence's CAS target.
+            _check_combined_coordination_latch()
+            with cleanup_after_the_end(run.run_id):
+                self._delete_checkpoints_after_success(coordination_token=coordination_token)
+
+            # Emit telemetry AFTER Landscape finalize succeeds
+            run_duration = time.perf_counter() - run_start_time
+            self._ceremony.emit_run_finished(
+                run_id=run.run_id,
+                status=terminal_status,
+                row_count=result.rows_processed,
+                duration_seconds=run_duration,
+            )
+
+            # EXPORT phase - post-run landscape export (if enabled)
+            if settings is not None and settings.landscape.export.enabled:
+                if sink_factory is None:
+                    raise ValueError(
+                        "Export is enabled but no sink_factory was provided to orchestrator.run(). "
+                        "The caller must supply a sink_factory so the export phase can create "
+                        "a fresh sink instance (the pipeline's sinks are already closed)."
+                    )
+                if audit_export_content_store is None:
+                    raise ValueError(
+                        "Export is enabled but no audit_export_content_store was provided; "
+                        "the durable winning store must be resolved explicitly."
+                    )
+                if audit_export_content_store_resolver is None:
+                    raise ValueError(
+                        "Export is enabled but no audit_export_content_store_resolver was provided; "
+                        "prior immutable winning store IDs must remain resolvable."
+                    )
                 _check_combined_coordination_latch()
-                # Durable post-condition beside the deferred-invariant sweep: no
-                # bound group converged unsettled (elspeth-76e936568e). Same
-                # contract — the run is still RUNNING, a refusal propagates to the
-                # except arms below and finalizes FAILED.
-                assert_bound_groups_settled_from_audit(self._db, run.run_id, graph)
-                terminal_status, audit_counters = derive_terminal_status_from_audit(factory, run.run_id)
-                assert_terminal_counter_parity(live=result, audit=audit_counters, run_id=run.run_id)
+                # The run is complete, and the export does not look for a stop. So the
+                # first Ctrl-C ends it, also while it waits for a lock.
+                with interrupt_context(active_event, end_waits=lock_waits.interrupting_signal) if shutdown_event is None else nullcontext():
+                    self.execute_export_phase(
+                        factory,
+                        run.run_id,
+                        settings,
+                        sink_factory,
+                        payload_store=payload_store,
+                        audit_export_content_store=audit_export_content_store,
+                        audit_export_content_store_resolver=audit_export_content_store_resolver,
+                        worker_id=coordination_token.worker_id,
+                        coordination_token=coordination_token,
+                    )
 
-                # Complete run with reproducibility grade computation
-                _check_combined_coordination_latch()
-                result = audit_counters.to_run_result(run.run_id, terminal_status)
-                rows_discarded_by_source = factory.run_status_projection.count_rows_discarded_by_source(run.run_id)
-                completed_result = result
-                finalization.finalize(factory, terminal_status, coordination_token=coordination_token)
+            # ADR-030 §A.3: stop the heartbeat thread BEFORE releasing the
+            # seat — the thread must not beat the seat after it is vacated.
+            finalization.stop_heartbeat(_heartbeat)
 
-                # Delete checkpoints on successful completion (checkpoints are
-                # for recovery, not needed after success). LEADER WORK: the
-                # delete is epoch-fenced (ADR-030 §C.4 row 5), so it must run
-                # BEFORE the seat release vacates the fence's CAS target.
-                _check_combined_coordination_latch()
-                with cleanup_after_the_end(run.run_id):
-                    self._delete_checkpoints_after_success(coordination_token=coordination_token)
-
-                # Emit telemetry AFTER Landscape finalize succeeds
-                run_duration = time.perf_counter() - run_start_time
-                self._ceremony.emit_run_finished(
-                    run_id=run.run_id,
-                    status=terminal_status,
-                    row_count=result.rows_processed,
-                    duration_seconds=run_duration,
-                )
-
-                # EXPORT phase - post-run landscape export (if enabled)
-                if settings is not None and settings.landscape.export.enabled:
-                    if sink_factory is None:
-                        raise ValueError(
-                            "Export is enabled but no sink_factory was provided to orchestrator.run(). "
-                            "The caller must supply a sink_factory so the export phase can create "
-                            "a fresh sink instance (the pipeline's sinks are already closed)."
-                        )
-                    if audit_export_content_store is None:
-                        raise ValueError(
-                            "Export is enabled but no audit_export_content_store was provided; "
-                            "the durable winning store must be resolved explicitly."
-                        )
-                    if audit_export_content_store_resolver is None:
-                        raise ValueError(
-                            "Export is enabled but no audit_export_content_store_resolver was provided; "
-                            "prior immutable winning store IDs must remain resolvable."
-                        )
-                    _check_combined_coordination_latch()
-                    # The run is complete, and the export does not look for a stop. So the
-                    # first Ctrl-C ends it, also while it waits for a lock.
-                    with (
-                        interrupt_context(active_event, end_waits=lock_waits.interrupting_signal)
-                        if shutdown_event is None
-                        else nullcontext()
-                    ):
-                        self.execute_export_phase(
-                            factory,
-                            run.run_id,
-                            settings,
-                            sink_factory,
-                            payload_store=payload_store,
-                            audit_export_content_store=audit_export_content_store,
-                            audit_export_content_store_resolver=audit_export_content_store_resolver,
-                            worker_id=coordination_token.worker_id,
-                            coordination_token=coordination_token,
-                        )
-
-                # ADR-030 §A.3: stop the heartbeat thread BEFORE releasing the
-                # seat — the thread must not beat the seat after it is vacated.
-                finalization.stop_heartbeat(_heartbeat)
-
-                # Seat hygiene (ADR-030 §D): the leader releases its seat AFTER
-                # the terminal finalize succeeds AND after the export phase, whose
-                # status writes are leader-fenced (ADR-048): a vacated seat would
-                # refuse them. Best-effort — a failed release leaves the seat to
-                # lapse on its liveness window; it must never un-complete a run.
-                finalization.release(factory, coordination_token=coordination_token)
+            # Seat hygiene (ADR-030 §D): the leader releases its seat AFTER
+            # the terminal finalize succeeds AND after the export phase, whose
+            # status writes are leader-fenced (ADR-048): a vacated seat would
+            # refuse them. Best-effort — a failed release leaves the seat to
+            # lapse on its liveness window; it must never un-complete a run.
+            finalization.release(factory, coordination_token=coordination_token)
+            until_the_last_write.close()
 
             _heartbeat.raise_fatal_failure()
 
@@ -1106,10 +1107,13 @@ class RunLifecycleCoordinator:
             return result
 
         except BaseException as caught:
-            lock_waits.limit()
             exc = interrupted_run(run.run_id) if isinstance(caught, LockWaitStopped) else caught
-            with best_effort("Stop fresh run heartbeat during failure", run_id=run.run_id):
-                finalization.stop_heartbeat(_heartbeat)
+            if not isinstance(exc, GracefulShutdownError):
+                # A failure is recorded with ordinary limits.
+                until_the_last_write.close()
+                lock_waits.limit()
+                with best_effort("Stop fresh run heartbeat during failure", run_id=run.run_id):
+                    finalization.stop_heartbeat(_heartbeat)
             pending = exc.original_error if isinstance(exc, _RunFailedWithPartialResultError) else exc
             caller_authority.raise_on_loss(pending)
             if finalization.status is RunStatus.RUNNING:
@@ -1126,7 +1130,7 @@ class RunLifecycleCoordinator:
                     heartbeat_failure=finalization.heartbeat_failure(_heartbeat),
                 )
             if not left_for_successor:
-                with best_effort("Report fresh run failure", run_id=run.run_id):
+                with finalization.may_be_left_open(run.run_id), best_effort("Report fresh run failure", run_id=run.run_id):
                     if finalization.status is RunStatus.RUNNING:
                         if isinstance(exc, GracefulShutdownError):
                             self._ceremony.emit_interrupted_ceremony(
@@ -1150,6 +1154,8 @@ class RunLifecycleCoordinator:
                         )
             if isinstance(exc, _RunFailedWithPartialResultError):
                 raise_keeping_own_links(exc.original_error.with_traceback(exc.original_traceback))
+            if finalization.left_open_by is not None:
+                raise exc from finalization.left_open_by
             if exc is not caught:
                 raise exc from caught
             raise
@@ -1164,12 +1170,15 @@ class RunLifecycleCoordinator:
                     left_for_successor=left_for_successor,
                 )
             finally:
-                lock_waits.end()
-                self._source_progress.forget(run.run_id)
                 try:
-                    run_span_stack.__exit__(*sys.exc_info())
+                    until_the_last_write.close()
                 finally:
+                    lock_waits.end()
+                    self._source_progress.forget(run.run_id)
                     try:
-                        self._ceremony.safe_flush_telemetry()
+                        run_span_stack.__exit__(*sys.exc_info())
                     finally:
-                        finalization.check_final_heartbeat(_heartbeat)
+                        try:
+                            self._ceremony.safe_flush_telemetry()
+                        finally:
+                            finalization.check_final_heartbeat(_heartbeat)
