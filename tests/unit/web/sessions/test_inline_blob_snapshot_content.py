@@ -19,18 +19,20 @@ from elspeth.web.sessions.inline_blob_preflight import (
 )
 
 
-def test_inline_discovery_uses_last_output_with_dict_options() -> None:
+def test_inline_discovery_uses_last_output_with_dict_options_in_first_seen_order() -> None:
     state = InlinePreflightState(
         sources={},
         nodes=[],
         outputs=[
             {"name": "out", "options": {"path": "first.csv"}},
+            {"name": "early", "options": {}},
             {"name": "out", "options": {"path": "last.csv"}},
             {"name": "invalid", "options": []},
         ],
     )
 
-    assert _inline_discovery_config(state)["outputs"] == {"out": {"options": {"path": "last.csv"}}}
+    outputs = _inline_discovery_config(state)["outputs"]
+    assert list(outputs.items()) == [("out", {"options": {"path": "last.csv"}}), ("early", {"options": {}})]
 
 
 def _record(blob_id: UUID, session_id: UUID, content: bytes) -> BlobRecord:

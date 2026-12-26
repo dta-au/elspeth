@@ -209,6 +209,8 @@ ComposerSeedMetaUpdates = LibraryForkMetaUpdates | SharedImportMetaUpdates
 
 
 class SeedIngressUpdate(TypedDict):
+    """The origin of an imported draft's text, after the facts of a fork or of a shared import; never both."""
+
     library_fork: NotRequired[LibraryForkFacts]
     shared_import: NotRequired[SharedImportFacts]
     ingress: CompositionIngressRecord

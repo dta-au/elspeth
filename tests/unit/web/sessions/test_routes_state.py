@@ -5337,7 +5337,7 @@ transforms:
         assert (await service.get_session(session.id)).id == session.id
         assert imports.lookup(key) == replace(accepted, status=ImportStatus.PUBLISHED, session_id=session.id, state_id=record.id)
         assert deep_thaw(record.composer_meta["shared_import"]) == facts["shared_import"]
-        assert "ingress" in record.composer_meta
+        assert [key for key in record.composer_meta if key in {"shared_import", "ingress"}] == ["shared_import", "ingress"]
         assert record.nodes[0]["options"]["tables"]["t"]["reference_content"]["blob_ref"] == str(blob.id)
 
 
