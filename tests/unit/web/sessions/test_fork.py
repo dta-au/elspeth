@@ -61,6 +61,7 @@ from elspeth.web.sessions.protocol import (
     SessionForkSettlementCommand,
 )
 from elspeth.web.sessions.routes import create_session_router
+from elspeth.web.sessions.routes.sessions import _copied_blob_for_inline_marker
 from elspeth.web.sessions.schema import initialize_session_schema
 from elspeth.web.sessions.schemas import ForkSessionResponse
 from elspeth.web.sessions.service import SessionServiceImpl
@@ -72,6 +73,17 @@ from tests.helpers.session_fences import acquire_compose_context, create_blob_un
 from tests.unit.web._sync_asgi_client import SyncASGITestClient as TestClient
 from tests.unit.web.sessions.session_test_authority import FencedSessionServiceHarness
 from tests.unit.web.sessions.test_service import _admit_durable_ingress
+
+
+def test_inline_marker_rejects_non_text_blob_ref_before_missing_sha256() -> None:
+    with pytest.raises(AuditIntegrityError, match="inline_content blob_ref type int"):
+        _copied_blob_for_inline_marker(
+            {"mode": "inline_content", "blob_ref": 42},
+            {},
+            composition_state_id=uuid.uuid4(),
+            new_session_id=uuid.uuid4(),
+            field_path="nodes[0].options",
+        )
 
 
 @pytest.fixture

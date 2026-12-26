@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import sys
-from collections.abc import Awaitable, Mapping
+from collections.abc import Awaitable
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Annotated, Any
@@ -11,6 +11,7 @@ from uuid import uuid4
 from elspeth.contracts import errors as contract_errors
 from elspeth.contracts.blobs import BLOB_REF_PATH_PREFIX, StorageAccountingUnavailableError
 from elspeth.contracts.composer_interpretation import InterpretationKind
+from elspeth.contracts.open_mappings import UnparsedObject
 from elspeth.web.blobs.protocol import (
     BlobContentMissingError,
     BlobError,
@@ -155,7 +156,7 @@ def _bounded_fork_diagnostics(notes: list[str]) -> tuple[str, ...]:
 
 
 def _copied_blob_for_inline_marker(
-    marker: Mapping[str, Any],
+    marker: UnparsedObject,
     blob_map: dict[UUID, BlobRecord],
     *,
     composition_state_id: UUID,
