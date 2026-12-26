@@ -11,6 +11,9 @@ from elspeth.web.sessions.models import identities_table, run_events_table, runs
 from elspeth.web.sessions.protocol import SESSION_RUN_EVENT_TYPE_VALUES, RunEventRecord, SessionRunEventType
 from elspeth.web.sessions.time_normalization import restore_utc
 
+#: Each of them ends the stream of a run.
+_LAST_EVENTS = ("completed", "cancelled", "failed")
+
 
 class RepositoryRunProgressReader:
     """Read committed progress on any replica; never acquire a writer fence.
@@ -18,7 +21,9 @@ class RepositoryRunProgressReader:
     Every call uses a fresh snapshot so authorization, sequence validation and
     the bounded page describe one database state. No database handles escape
     the call. Every time has its timezone. No call reads more
-    than its page, however many events the run has stored.
+    than its page, however many events the run has stored. Only a page with the
+    run's last event is compared with the number of all of them: a listener
+    that began with the newest ones has not seen whether one is missing.
 
     ``runs_in_this_process`` says that every run of this store belongs to this
     process, as with SQLite: its events then also arrive without the store.
@@ -94,6 +99,12 @@ class RepositoryRunProgressReader:
                     raise AuditIntegrityError("Tier 1: run_events.sequence is noncontiguous")
                 if row.event_type not in SESSION_RUN_EVENT_TYPE_VALUES or type(row.data) is not dict:
                     raise AuditIntegrityError("Tier 1: persisted run event has an unknown type or no JSON object")
+            if rows and rows[-1].event_type in _LAST_EVENTS:
+                stored = conn.execute(
+                    select(func.count()).select_from(run_events_table).where(run_events_table.c.run_id == str(run_id))
+                ).scalar_one()
+                if stored != last:
+                    raise AuditIntegrityError("Tier 1: run_events.sequence is noncontiguous")
             try:
                 return tuple(
                     RunEventRecord(

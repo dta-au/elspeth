@@ -17,13 +17,15 @@ from uuid import UUID, uuid4
 
 import pytest
 import uvicorn
-from sqlalchemy import func, insert, make_url, select
+from sqlalchemy import delete, func, insert, make_url, select, update
 from websockets.asyncio.client import ClientConnection, connect
 from websockets.exceptions import ConnectionClosed
 
+from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.core.payload_ledger.activation import ActivationTarget
 from elspeth.plugins.transforms.passthrough import PassThrough
 from elspeth.web.execution import audit_waits, routes
+from elspeth.web.execution.run_progress_reader import RepositoryRunProgressReader
 from elspeth.web.sessions.models import run_events_table
 from tests.helpers.recovered_run_app import pass_often
 from tests.helpers.sqlite_steps import sqlite_steps
@@ -174,6 +176,44 @@ async def test_a_new_listener_costs_the_same_after_1000_stored_events_as_after_1
                     go_on.set()
                     assert json.loads(await asyncio.wait_for(page.recv(), 20))["event_sequence"] == 1001
             assert costs[10] == costs[1000]
+    finally:
+        go_on.set()
+
+
+@_bounded
+async def test_a_listener_that_began_with_the_newest_events_is_told_at_the_end_that_one_is_missing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, deployment: ActivationTarget
+) -> None:
+    """The present state is right without the event. The end of the run does not pass over it."""
+    reached, go_on = _hold_a_row(monkeypatch)
+    try:
+        async with _run_with_a_held_write(
+            tmp_path / "data", monkeypatch, hold="nothing", deployment=deployment, through_a_transform=True
+        ) as run:
+            await run.until(reached.is_set)
+            reader = RepositoryRunProgressReader(run.session_engine)
+            newest = partial(reader.read_newest, identity_id="testuser", run_id=UUID(run.run_id))
+            mine = run_events_table.c.run_id == run.run_id
+
+            def put(sequence: int, event_type: str) -> None:
+                values = {"id": str(uuid4()), "run_id": run.run_id, "timestamp": datetime.now(UTC), "data": {}}
+                with run.session_engine.begin() as conn:
+                    conn.execute(insert(run_events_table).values(**values, sequence=sequence, event_type=event_type))
+
+            _store_progress_up_to(run, 10)
+            put(11, "completed")
+            assert [record.sequence for record in newest(after_sequence=0) or ()] == [10, 11]
+            with run.session_engine.begin() as conn:
+                conn.execute(delete(run_events_table).where(mine, run_events_table.c.sequence.in_([5, 11])))
+            assert [record.sequence for record in newest(after_sequence=0) or ()] == [9, 10]
+            put(11, "completed")
+            for after in (0, 10):
+                with pytest.raises(AuditIntegrityError, match="noncontiguous"):
+                    newest(after_sequence=after)
+            with run.session_engine.begin() as conn:
+                conn.execute(delete(run_events_table).where(mine, run_events_table.c.sequence == 11))
+                conn.execute(update(run_events_table).where(mine, run_events_table.c.sequence == 10).values(sequence=5))
+            go_on.set()
     finally:
         go_on.set()
 
