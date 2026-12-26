@@ -47,9 +47,15 @@ from elspeth.plugins.transforms.llm.model_catalog import (
 )
 from elspeth.web.blobs.protocol import BlobIntegrityError
 from elspeth.web.catalog.protocol import PluginKind
-from elspeth.web.composer._producer_resolver import ProducerEntry, ProducerResolver, is_source_producer_id, source_producer_id
+from elspeth.web.composer._producer_resolver import (
+    ProducerEntry,
+    ProducerResolver,
+    is_source_producer_id,
+    published_success_connection,
+    source_producer_id,
+)
 from elspeth.web.composer._validation_probe import prepare_validation_probe_options
-from elspeth.web.composer.csv_source_sample import sample_csv_source
+from elspeth.web.composer.csv_source_sample import CSVSourceSample, sample_csv_source
 from elspeth.web.composer.error_codes import EXACT_VALIDATION_EXPLANATION_FACTS as EXACT_VALIDATION_EXPLANATION_FACTS
 from elspeth.web.composer.hint_requirements import validate_hint_requirements
 from elspeth.web.composer.redaction import _JsonInteger, _OmittableString
@@ -84,6 +90,7 @@ from elspeth.web.composer.state import (
     COMPOSER_NODE_TYPES,
     NESTED_MERGE_FIELDS_REWIRE,
     CompositionState,
+    NodeSpec,
     SourceSpec,
     ValidationEntryDict,
     _coalesce_branch_connections,
@@ -3035,6 +3042,9 @@ class _WarningDiagnosticPayload(_DiagnosticDetails):
     severity: Literal["warning"]
 
 
+type _DiagnosticPayload = _BlockingDiagnosticPayload | _WarningDiagnosticPayload
+
+
 def _warning_diagnostic(**details: Unpack[_DiagnosticDetails]) -> _WarningDiagnosticPayload:
     return {**details, "severity": "warning"}
 
@@ -3800,13 +3810,13 @@ def _numeric_aggregation_diagnostics_for_observed_csv(
     blob_id: str,
     inferred_types: Mapping[str, str] | None,
     rows: tuple[PipelineRow, ...],
-) -> list[Mapping[str, Any]]:
+) -> list[_DiagnosticPayload]:
     """Check numeric batch plugins, wherever they stand.
 
     Keyed on the plugin alone: the placement rules already keep these plugins
     out of row-by-row steps, and a filter on the node kind would lose collectors.
     """
-    diagnostics: list[Mapping[str, Any]] = []
+    diagnostics: list[_DiagnosticPayload] = []
     for node in state.nodes:
         if node.plugin not in _NUMERIC_VALUE_FIELD_AGGREGATION_PLUGINS:
             continue
@@ -3872,6 +3882,129 @@ def _numeric_aggregation_diagnostics_for_observed_csv(
         )
 
     return diagnostics
+
+
+def _with_run_verdict(
+    findings: list[_DiagnosticPayload], *, state: CompositionState, source: SourceSpec, sample: CSVSourceSample
+) -> list[_DiagnosticPayload]:
+    """Keep the certain type findings as blocking only when no row can get past them, and warn otherwise."""
+    certain = [finding for finding in findings if finding["severity"] == "blocking"]
+    if not certain:
+        return findings
+    places = [finding["evidence_locator"] for finding in certain]
+    blocks = _no_row_gets_past(
+        steps=frozenset(place["node_id"] for place in places if "node_id" in place),
+        outputs=frozenset(place["output_name"] for place in places if "output_name" in place),
+        state=state,
+        source=source,
+        sample=sample,
+    )
+    verdict = (
+        " No row of the source gets through, so the run cannot succeed."
+        if blocks
+        else " Other rows may get through, so this finding does not stop the run."
+    )
+    emit = _blocking_diagnostic if blocks else _warning_diagnostic
+    return [
+        emit(
+            code=finding["code"],
+            message=finding["message"] + verdict,
+            suggested_repair=finding["suggested_repair"],
+            evidence_locator=finding["evidence_locator"],
+        )
+        if finding["severity"] == "blocking"
+        else finding
+        for finding in findings
+    ]
+
+
+def _no_row_gets_past(
+    *, steps: frozenset[str], outputs: frozenset[str], state: CompositionState, source: SourceSpec, sample: CSVSourceSample
+) -> bool:
+    """Whether each row of the only source is certain to end at one of the steps and outputs.
+
+    Of a file that was read to its end the rows themselves are followed. Of a
+    longer one nothing is known about the later rows: no way may lead past, and
+    a row that the source refuses must not go to an output. A row that a step
+    or gate sends to its ``on_error`` output counts as failed, as in the run.
+    """
+    if len(state.sources) != 1:
+        return False
+    whole_row_steps = _pass_through_transform_plugin_names()
+    parsers: dict[str, ExpressionParser] = {}
+    readers: dict[str, list[NodeSpec]] = {}
+    for node in state.nodes:
+        if node.node_type in ("coalesce", "row_union"):
+            for connection in _coalesce_branch_connections(node.branches):
+                readers.setdefault(connection, []).append(node)
+        elif node.node_type != "queue":
+            # A queue's id is the connection its producers write to and its reader reads from.
+            readers.setdefault(node.input, []).append(node)
+        if node.node_type == "gate" and node.condition is not None and _validate_gate_expression(node.condition) is None:
+            parsers[node.id] = ExpressionParser(node.condition)
+
+    def may_get_past(first_row: PipelineRow | None) -> bool:
+        """Follow one row, or any row for None, along each way that it can take."""
+        pending: list[tuple[str, PipelineRow | None]] = [(source.on_success, first_row)]
+        seen: set[tuple[str, bool]] = set()
+        while pending:
+            connection, row = pending.pop()
+            if connection in outputs or (connection, row is None) in seen:
+                continue
+            seen.add((connection, row is None))
+            if connection not in readers or len(readers[connection]) != 1:
+                return True
+            reader = readers[connection][0]
+            if reader.id in steps:
+                continue
+            if reader.node_type == "gate":
+                targets = _gate_targets(reader, row, parsers[reader.id]) if row is not None and reader.id in parsers else None
+                pending.extend((target, row) for target in (_all_gate_targets(reader) if targets is None else targets))
+                continue
+            published = published_success_connection(reader)
+            keeps_the_row = reader.node_type in ("coalesce", "row_union") or (
+                reader.node_type == "transform" and reader.plugin in whole_row_steps
+            )
+            if published is None or not keeps_the_row:
+                return True
+            pending.append((published, row if _copies_every_row(reader) else None))
+        return False
+
+    if sample.is_every_row:
+        return bool(sample.rows) and not any(may_get_past(row) for row in sample.rows)
+    return source.on_validation_failure == "discard" and not may_get_past(None)
+
+
+def _all_gate_targets(gate: NodeSpec) -> tuple[str, ...]:
+    """Every connection that the gate can send a row to."""
+    routes = tuple((gate.routes or {}).values())
+    return tuple(target for target in routes if target != "fork") + (tuple(gate.fork_to or ()) if "fork" in routes else ())
+
+
+def _gate_targets(gate: NodeSpec, row: PipelineRow, parser: ExpressionParser) -> tuple[str, ...] | None:
+    """The connections the gate sends the row to, none when the row fails its condition, and None when that is not known."""
+    if parser.has_string_amplification_risk():
+        return None
+    try:
+        result = parser.evaluate(row)
+    except ExpressionEvaluationError as exc:
+        return None if exc.kind == "unexpected_error" else ()
+    except MemoryError:
+        return None
+    label = ("true" if result else "false") if type(result) is bool else result
+    routes = gate.routes or {}
+    if type(label) is not str or label not in routes:
+        return None
+    return tuple(gate.fork_to or ()) if routes[label] == "fork" else (routes[label],)
+
+
+def _copies_every_row(node: NodeSpec) -> bool:
+    return (
+        node.node_type == "transform"
+        and node.plugin == "passthrough"
+        and "schema" in node.options
+        and deep_thaw(node.options["schema"]) in ({"mode": "observed"}, {"mode": "observed", "guaranteed_fields": []})
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -4393,19 +4526,19 @@ def _compute_proof_diagnostics_for_source(
                         )
 
     if facts.source_kind == "csv" and source.plugin == "csv" and _source_schema_mode(source) == "observed":
-        rows = sample_csv_source(source, content=content, total_size_bytes=total_size_bytes)
+        sample = sample_csv_source(source, content=content, total_size_bytes=total_size_bytes)
+        rows = sample.rows
         if rows:
             diagnostics.extend(_gate_expression_type_diagnostics_for_observed_csv(state, source_name, walks, blob_id=blob_id, rows=rows))
-            diagnostics.extend(
-                _numeric_aggregation_diagnostics_for_observed_csv(
-                    state,
-                    source_name,
-                    walks,
-                    blob_id=blob_id,
-                    rows=rows,
-                    inferred_types=facts.inferred_types,
-                )
+            batch_findings = _numeric_aggregation_diagnostics_for_observed_csv(
+                state,
+                source_name,
+                walks,
+                blob_id=blob_id,
+                rows=rows,
+                inferred_types=facts.inferred_types,
             )
+            diagnostics.extend(_with_run_verdict(batch_findings, state=state, source=source, sample=sample))
             diagnostics.extend(
                 _declared_input_type_diagnostics_for_observed_csv(
                     state,

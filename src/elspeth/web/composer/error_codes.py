@@ -523,7 +523,10 @@ EXACT_VALIDATION_EXPLANATION_FACTS: Final = MappingProxyType(
         "web_fetch_resource_limit_exceeded": "An HTTP-fetch transform sets a resource limit above the fixed web-execution maximum.",
         "web_scrape_private_network_not_allowed": "The deployment does not allow authoring private-network access for web_scrape.",
         # Preview's bounded source proof.
-        "aggregation_numeric_value_field_type_mismatch_against_source_schema": "A plugin's numeric value_field receives strings unchanged from an observed-mode CSV source.",
+        "aggregation_numeric_value_field_type_mismatch_against_source_schema": (
+            "A plugin's numeric value_field receives strings unchanged from an observed-mode CSV source. "
+            "With severity blocking no row can get through; with severity warning other rows may."
+        ),
         "csv_duplicate_headers": "The CSV header row or declared columns repeat an identical value before normalization.",
         "csv_fixed_schema_omits_observed_columns": "A fixed source schema omits observed fields and the configured validation failure route discards those rows.",
         "csv_source_blob_header_mismatch": "The bound CSV header has no matching column for a required field, and the source discards rows that fail validation.",
