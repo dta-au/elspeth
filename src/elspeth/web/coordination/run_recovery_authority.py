@@ -96,8 +96,8 @@ def _recoverable_run_predicate() -> ColumnElement[bool]:
     crash, a missing event or a failed finalize (which may already have marked
     the blob ``error``), and nothing else would ever close it. A run whose
     closing steps finished has saga ``terminal`` and is never revisited. A run
-    whose stored status is none of the known ones is visited whatever its saga
-    says, so that its damaged record is reported.
+    whose stored status is none of the known ones is visited too, unless its
+    saga is ``recovery_required``, so that its damaged record is reported.
     """
     return (runs_table.c.saga_state != "recovery_required") & (
         runs_table.c.status.in_(("pending", "running"))

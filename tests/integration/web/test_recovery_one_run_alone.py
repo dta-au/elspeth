@@ -48,6 +48,7 @@ from tests.helpers.recovered_run_app import (
     recovery_app,
     request,
 )
+from tests.helpers.session_store_errors import busy_store
 from tests.helpers.start_permits import store_issued_permit
 from tests.unit.web.coordination.test_ended_run_leases import damage_the_record
 
@@ -374,10 +375,15 @@ async def test_an_administrator_can_end_a_run_whose_resume_record_is_damaged_and
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("unanswered", [0, 3], ids=["the audit store answers", "the audit store answers only later passes"])
 async def test_a_run_whose_owners_account_is_not_active_is_reported_once_and_its_user_can_stop_it_later(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, unanswered: int
 ) -> None:
-    """With workflow governance; without it the run's admission is refused, and the run ends with that reason."""
+    """With workflow governance; without it the run's admission is refused, and the run ends with that reason.
+
+    A pass that could not read the run's audit record decides nothing: the
+    next one looks again, so the run is not said to stand still yet.
+    """
     run = await kill_during_the_step(monkeypatch, tmp_path, **_STEP_ALLOWED)
     app = recovery_app(tmp_path, workflow_governance="on", **_STEP_ALLOWED)
 
@@ -386,18 +392,40 @@ async def test_a_run_whose_owners_account_is_not_active_is_reported_once_and_its
             conn.execute(update(identities_table).values(access_state=access_state))
 
     passes = _count_passes(monkeypatch, lambda: set_accounts("disabled"))
+    _refuse_the_decisions_own_look(monkeypatch, times=unanswered)
     pass_often(monkeypatch)
     with capture_logs() as logs:
         async with app.router.lifespan_context(app):
-            await _until(lambda: len(passes) > 2)
+            await _until(lambda: len(passes) > unanswered + 2)
             told = [(entry["event"], entry["log_level"]) for entry in logs if "run_id" in entry and entry["run_id"] == str(run.id)]
-            assert told == [("run_not_continued_for_its_owner", "warning")]
+            assert told == [
+                *[("run_audit_record_not_read", "warning"), ("run_worker_refusal_deferred_to_recovery", "warning")] * unanswered,
+                ("run_not_continued_for_its_owner", "warning"),
+            ]
             assert (await app.state.session_service.get_run(run.id)).status == "running"
 
             set_accounts("active")
             stopped = await request(app, "POST", f"/api/runs/{run.id}/cancel")
             assert stopped.status_code == 200, stopped.text
             assert (await ended(app, run)).status == "cancelled"
+
+
+def _refuse_the_decisions_own_look(monkeypatch: pytest.MonkeyPatch, *, times: int) -> None:
+    """The audit store answers a pass's look at the run, and not the look that decides whether the run is set aside."""
+    decide = ExecutionServiceImpl._settle_worker_recovery_refusal
+    refused: list[None] = []
+
+    async def decide_without_an_answer(*args: Any) -> Any:
+        def unanswered(*_: Any, **__: Any) -> Any:
+            refused.append(None)
+            raise busy_store()
+
+        with monkeypatch.context() as meanwhile:
+            if len(refused) < times:
+                meanwhile.setattr(recovery_module, "observe_run", unanswered)
+            return await decide(*args)
+
+    monkeypatch.setattr(ExecutionServiceImpl, "_settle_worker_recovery_refusal", decide_without_an_answer)
 
 
 def _audit_status(landscape_url: str, run: RunRecord) -> str:
