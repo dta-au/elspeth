@@ -56,6 +56,7 @@ from elspeth.web.composer.state import (
     SourceSpec,
     _coalesce_branch_connections,
     _well_formed_query_entries,
+    llm_common_prompt_supplied,
     llm_queries_without_prompt,
 )
 from elspeth.web.plugin_policy.coverage import (
@@ -3463,7 +3464,7 @@ def llm_prompt_review_refusal(options: Mapping[str, Any]) -> str | None:
     prompt = options["prompt_template"] if "prompt_template" in options else None
     if type(prompt) is not str and not _is_inline_prompt_blob(prompt):
         return "options.prompt_template is not a string"
-    return None if prompt else "must declare non-empty options.prompt_template"
+    return None if llm_common_prompt_supplied(options) else "must declare non-empty options.prompt_template"
 
 
 @observation_boundary(

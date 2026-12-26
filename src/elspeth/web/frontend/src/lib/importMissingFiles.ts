@@ -47,7 +47,7 @@ export function summarisePromptAnswers(steps: readonly StepPrompts[], answers: P
       if (asksForCommon && offersCommon) summary.commonPromptQueries.push(prompt.field_path);
       else if (answer !== "" && !asksForCommon) summary.inlineBlobBindings[prompt.field_path] = { blob_id: answer };
       else if (prompt.role === "query" && offersCommon) summary.undecided += 1;
-      else if (prompt.needed) summary.open += 1;
+      else if (prompt.needed && prompt.role !== "other") summary.open += 1;
     }
   }
   return summary;

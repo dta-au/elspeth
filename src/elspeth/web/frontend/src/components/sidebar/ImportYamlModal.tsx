@@ -944,10 +944,9 @@ export function ImportYamlModal({ onClose }: ImportYamlModalProps): JSX.Element 
   }
 
   async function doImport(): Promise<void> {
-    if (useSessionStore.getState().isComposing) return;
-    if (!activeSessionId) return;
+    if (useSessionStore.getState().isComposing || !activeSessionId) return setPhase("draft");
     const isCurrent = captureSessionPublicationGuard(activeSessionId);
-    if (!isCurrent()) return;
+    if (!isCurrent()) return setPhase("draft");
     setError(null);
     setPhase("submitting");
     try {
@@ -982,7 +981,7 @@ export function ImportYamlModal({ onClose }: ImportYamlModalProps): JSX.Element 
         : sourceIds
           ? await api.importCompositionYaml(activeSessionId, yamlText, sourceIds)
           : await api.importCompositionYaml(activeSessionId, yamlText);
-      if (!isCurrent()) return;
+      if (!isCurrent()) return setPhase("draft");
       setSuccessInfo({
         version: result.version,
         isValid: result.is_valid,
@@ -1011,8 +1010,7 @@ export function ImportYamlModal({ onClose }: ImportYamlModalProps): JSX.Element 
         requestValidateAfterImport(importedSessionId);
       });
     } catch (err) {
-      if (!isCurrent()) return;
-      setError(describeImportError(err as ApiError));
+      if (isCurrent()) setError(describeImportError(err as ApiError));
       setPhase("draft");
     }
   }
@@ -1199,6 +1197,11 @@ export function ImportYamlModal({ onClose }: ImportYamlModalProps): JSX.Element 
                   {`The export does not say which files these steps read: ${missingFiles.steps_without_names.join(", ")}. Attach them in the session after the import.`}
                 </p>
               )}
+              {missingPrompts.filter((file) => file.role === "other" && !promptAnswers[file.field_path]).map((file) => (
+                <p key={file.field_path} className="import-yaml-preview-warning" role="status">
+                  {`Step ${file.step} will run without the file for ${file.name}. The results may change.`}
+                </p>
+              ))}
               {filesStatus !== "" && <p className="import-yaml-preview-warning" role="status">{filesStatus}</p>}
               <div className="import-yaml-actions">
                 <Button onClick={onClose} disabled={isSubmitting}>

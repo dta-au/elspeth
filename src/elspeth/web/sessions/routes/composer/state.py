@@ -579,6 +579,12 @@ def _step_missing_prompts(node: NodeSpec, lost: frozenset[str] | None) -> list[I
     prompt_paths: set[str] = set()
     if node.plugin == "llm":
         unprompted = llm_queries_without_own_prompt(node.options)
+        if lost is not None:
+            # A renamed or removed query leaves its file unaccounted for. Ask about every
+            # query without a prompt of its own, keeping the other files on the same line.
+            stale = {path for path in lost if path.startswith("queries.") and not _has_option_at(node, path.rpartition(".")[0])}
+            if stale:
+                lost = (lost - stale).union(path for path, _label in unprompted)
         prompt_paths = {"system_prompt", "prompt_template", *(option_path for option_path, _label in unprompted)}
         may_be_lost = prompt_paths if lost is None else prompt_paths & lost
         if "system_prompt" in may_be_lost and not llm_system_prompt_supplied(node):

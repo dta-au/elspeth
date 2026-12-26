@@ -186,6 +186,20 @@ async def test_import_without_the_files_saves_a_draft_that_names_each_query(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("prompt", "cards"), [("", 0), ("  ", 0), ("  Rate this review.  ", 1)])
+async def test_single_prompt_card_requires_nonblank_text(tmp_path: Path, prompt: str, cards: int) -> None:
+    env = _env(tmp_path)
+    session_id = await env.session()
+    document = _yaml(f'    prompt_template: "{prompt}"\n', marker="")
+
+    response = await _import(env, session_id, document)
+
+    assert response.status_code == 200, response.text
+    assert ("llm_user_prompt_missing" in _error_codes(response)) == (cards == 0)
+    assert len(await _prompt_cards(env, session_id)) == cards
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("queries", [pytest.param(MAPPING, id="mapping"), pytest.param(LISTED, id="list")])
 async def test_the_one_card_appears_when_the_last_prompt_is_attached(tmp_path: Path, queries: str) -> None:
     env = _env(tmp_path)
@@ -383,6 +397,16 @@ def test_the_composer_cannot_ask_for_a_review_of_an_incomplete_prompt() -> None:
         pytest.param(STEP_ONLY, LISTED, ["0", "1"], [], id="list-form"),
         pytest.param(_options_line("queries.q02.template"), MAPPING, ["q02"], ["q01"], id="named-only"),
         pytest.param(_options_line("queries[1].template"), LISTED, ["1"], ["0"], id="named-in-list-form"),
+        pytest.param(
+            _options_line("queries.q01.template"), MAPPING.replace("q01", "question1"), ["question1", "q02"], ["q01"], id="renamed-query"
+        ),
+        pytest.param(
+            _options_line("queries[1].template"),
+            "    queries:\n    - {name: q02, input_fields: {review: review}}\n",
+            ["0"],
+            ["1"],
+            id="removed-first-query",
+        ),
     ],
 )
 async def test_import_asks_before_a_lost_file_becomes_the_common_prompt(
@@ -577,6 +601,12 @@ async def test_the_check_lists_a_source_exactly_when_the_import_refuses_it(
         pytest.param(_options_line("queries.q02.template"), COMMON + MAPPING, [("query", "q02", True)], id="named-only"),
         pytest.param(_options_line("prompt_template"), MAPPING, [("common", "prompt_template", False)], id="lost-common-prompt"),
         pytest.param(_options_line("lookup"), COMMON, [("other", "lookup", False)], id="another-option"),
+        pytest.param(
+            _options_line("queries.old.template", "lookup"),
+            COMMON + MAPPING_ONE_INLINE,
+            [("query", "q02", True), ("other", "lookup", False)],
+            id="renamed-query-beside-another-file",
+        ),
         pytest.param("", COMMON + MAPPING, [], id="control-no-line"),
     ],
 )

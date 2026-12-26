@@ -848,6 +848,23 @@ describe("ImportYamlModal", () => {
       await waitFor(() => expect(api.importCompositionYaml).toHaveBeenCalledWith("sess-1", PIPELINE_YAML));
     });
 
+    it("names a missing lookup file separately from prompts needed to run", async () => {
+      const blob = makeBlob({ id: "file-1", filename: "review.txt", mime_type: "text/plain" });
+      vi.mocked(api.listBlobs).mockResolvedValue([blob]);
+      await open({ prompts: [query("q01"), query("lookup", { role: "other", field_path: "node:rate.options.lookup" })] });
+
+      expect(screen.getByText(/1 prompt without a file.*cannot run/)).toBeInTheDocument();
+      const prompt = screen.getByRole("combobox", { name: "File for q01 in rate" });
+      await waitFor(() => expect(prompt).toBeEnabled());
+      fireEvent.change(prompt, { target: { value: blob.id } });
+      expect(screen.queryByText(/cannot run/)).not.toBeInTheDocument();
+      expect(screen.getByText(/step rate.*without the file for lookup/i)).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: /^import$/i })).toBeEnabled();
+
+      fireEvent.change(screen.getByRole("combobox", { name: "File for lookup in rate" }), { target: { value: blob.id } });
+      expect(screen.queryByText(/without the file for lookup/i)).not.toBeInTheDocument();
+    });
+
     it("keeps Import closed until each query has a file or the common prompt", async () => {
       const blob = makeBlob({ id: "file-q01", filename: "q01.txt", mime_type: "text/plain" });
       vi.mocked(api.listBlobs).mockResolvedValue([blob]);

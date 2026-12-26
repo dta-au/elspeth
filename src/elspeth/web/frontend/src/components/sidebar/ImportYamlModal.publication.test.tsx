@@ -44,6 +44,25 @@ it("can be used again when the check answers after the sign-in changed, and impo
   expect(screen.getByRole("button", { name: /^import$/i })).toBeEnabled();
   expect(api.importCompositionYaml).not.toHaveBeenCalled();
 });
+it("allows Cancel if the Composer starts working during the file check", async () => {
+  const onClose = vi.fn();
+  let release!: (value: api.ImportMissingFiles) => void;
+  vi.mocked(api.listFilesMissingFromImport).mockReturnValue(new Promise((resolve) => { release = resolve; }));
+  render(<ImportYamlModal onClose={onClose} />);
+  fireEvent.change(screen.getByLabelText(/pipeline yaml/i), { target: { value: yaml } });
+  await waitFor(() => expect(screen.getByRole("button", { name: /^import$/i })).toBeEnabled());
+  fireEvent.click(screen.getByRole("button", { name: /^import$/i }));
+  const cancel = screen.getByRole("button", { name: "Cancel" });
+  expect(cancel).toBeDisabled();
+  await act(async () => {
+    useSessionStore.setState({ isComposing: true });
+    release({ sources: [], prompts: [], outputs: [], steps_without_names: [] });
+  });
+  expect(api.importCompositionYaml).not.toHaveBeenCalled();
+  expect(cancel).toBeEnabled();
+  fireEvent.click(cancel);
+  expect(onClose).toHaveBeenCalledOnce();
+});
 it.each(["session", "auth"])("a held import cannot publish or reselect after %s ownership changes", async (change) => {
   let release!: (value: typeof result) => void;
   vi.mocked(api.importCompositionYaml).mockReturnValue(new Promise((resolve) => { release = resolve; }));
@@ -51,4 +70,5 @@ it.each(["session", "auth"])("a held import cannot publish or reselect after %s 
   await act(async () => { if (change === "session") useSessionStore.getState().resetForTutorialSession(other); else advanceAuthGeneration(); release(result); });
   expect(select).not.toHaveBeenCalled(); expect(validate).not.toHaveBeenCalled();
   expect(screen.queryByText("Imported as version 2.")).not.toBeInTheDocument();
+  expect(screen.getByRole("button", { name: "Cancel" })).toBeEnabled();
 });
