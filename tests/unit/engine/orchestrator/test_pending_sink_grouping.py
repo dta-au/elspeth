@@ -500,7 +500,6 @@ def test_sink_effect_mode_partition_must_cover_runtime_sinks_before_executor_con
 
 
 def test_flush_threads_live_coordination_worker_into_sink_effects() -> None:
-    from elspeth.engine.executors.sink import DiversionCounts
 
     coordinator = SinkFlushCoordinator(span_factory=object(), checkpoints=object())
     processor = SimpleNamespace(
@@ -517,7 +516,7 @@ def test_flush_threads_live_coordination_worker_into_sink_effects() -> None:
         processor=processor,
     )
 
-    with patch.object(coordinator, "write_pending_to_sinks", return_value=DiversionCounts()) as write_pending:
+    with patch.object(coordinator, "write_pending_to_sinks") as write_pending:
         coordinator.flush_and_write_sinks(
             factory=_recorder_factory_fake(),  # type: ignore[arg-type]
             run_id="run-1",

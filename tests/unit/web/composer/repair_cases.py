@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Any
 
 from elspeth.web.composer.error_codes import NON_EMITTING_REGISTERED_ERROR_CODES
-from elspeth.web.interpretation_state import RAW_HTML_CLEANUP_USER_TERM
+from elspeth.web.interpretation_state import PROMPT_SHIELD_USER_TERM, RAW_HTML_CLEANUP_USER_TERM
 from tests.unit.web.composer.test_fork_relay_real_config import _gate, _separate_fork_gates
 from tests.unit.web.composer.test_set_pipeline_candidate import _linear_args, _structured_llm_args
 from tests.unit.web.composer.test_set_pipeline_review_finalization import _wire_pending_tone_review
@@ -310,6 +310,11 @@ def _case(code: str, rejected: Build, repaired: Build, *taught: str, name: str |
     return RepairCase(code if name is None else f"{code}-{name}", code, rejected, repaired, taught, stored)
 
 
+_SHIELD_ROW = {
+    "kind": "pipeline_decision",
+    "user_term": PROMPT_SHIELD_USER_TERM,
+    "draft": "Add a prompt shield before the model reads the page.",
+}
 _LINEAR = _graph(_step("copy", "rows", "main"))
 _GATED = _graph(_route())
 _LEFT_UNION_FIELDS = {"mode": "flexible", "fields": ["x: int"]}
@@ -1150,9 +1155,9 @@ CASES: tuple[RepairCase, ...] = (
     ),
     _case(
         "interpretation_requirements_invalid",
-        _llm(_set(interpretation_requirements=[{"kind": "vague_term", "user_term": "", "draft": "x"}])),
-        _llm(),
-        "omit interpretation_requirements entirely",
+        _llm(_set(interpretation_requirements=[_SHIELD_ROW | {"draft": ""}])),
+        _llm(_set(interpretation_requirements=[_SHIELD_ROW])),
+        "Correct the malformed entry and send it again: each entry is an object {kind, user_term, draft} with non-empty string values",
     ),
     # --- more shared names ---
     _case(

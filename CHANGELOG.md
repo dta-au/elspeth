@@ -585,7 +585,7 @@ or an image.
   wrote nothing. Now the row goes to the `on_write_failure` output, or is dropped if that says `discard`, and the other
   rows are written. Read the closing line and the exit code. If at least one row was written where it was meant to go, a
   run with dropped rows is `completed_with_failures` with exit code 1, and one whose refused rows all went to the
-  `on_write_failure` output is `completed` with exit code 0 if nothing else failed. If every row was refused, the run is
+  `on_write_failure` output is `completed` with exit code 0 if nothing else failed. If every row was refused by its output, the run is
   `failed` with exit code 2, also if the `on_write_failure` output took them all. If each row must be kept, set
   `on_write_failure` to an output with `schema: {mode: observed}`, or `require_all_rows: true` on a CSV output, which
   still ends the run at the first refused row.
@@ -867,7 +867,7 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
   Other evaluation failures on sampled rows produce a warning.
 - A text file that contains a link runs without a step that fetches the page. The check of the source refused such a pipeline.
 - The closing line of a run that took no row now says `Run EMPTY` as the audit record does, and why: the source discarded
-  all it read, or it gave none. The exit code stays 0, and the JSON events are unchanged.
+  all it read, or it gave none. The exit code stays 0. In the JSON events only the count `discarded_by_source` is new.
 - A row that does not fit what its output declares no longer ends the run. A null, a wrong type, an extra field or a missing
   field costs that row: it goes the `on_write_failure` way of the output, the audit record names the field and the error
   type, and the other rows are written. A message about a row that does not fit a step no longer calls it a schema bug.
@@ -880,6 +880,8 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
 - With PostgreSQL and the `psycopg2` driver (an audit database URL that begins with `postgresql://` or `postgresql+psycopg2://`),
   a run no longer fails when one output takes more than 1,000 rows in one write. It ended with exit code 4 before that write
   reached the output, and so did its resume. The `psycopg` driver was not affected.
+- An output whose options hold a list or mapping of more than 512 entries, such as a schema that declares every column of a
+  wide table, takes its rows. The run ended with exit code 4 at the first write, after every earlier step had run.
 - The closing line of `elspeth run` and `elspeth resume`, and their JSON output, count the records that a source discarded.
 - A `.json` file with one record per line inside an object is no longer stored on upload, or reported to the model, as JSON Lines.
   A pipeline built on that report lost records.
